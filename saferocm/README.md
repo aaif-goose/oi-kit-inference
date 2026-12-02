@@ -220,6 +220,11 @@ view of a larger buffer.
   outlive the call. Bool bytes must be 0 or 1. `to_bytes`, `to_vec` and
   `to_bools` make the array contiguous if needed and read back through the
   staging pool (`Stream::read_staged`), which waits.
+- **Sequences.** `arange(dtype, start, step, len)` writes the 1-D array
+  `start + i * step` on the device in one launch: each element is computed
+  in wrapping 64-bit integer arithmetic and converted by the casting rules
+  below (floats rounded once). Bool is rejected. Positions and causal
+  masks are built this way without a host upload.
 - **Byte views.** `from_buffer_at` places a layout at a byte offset into a
   buffer that must be a multiple of the element size. `reinterpret(dtype)`
   views the same bytes as another dtype; with a different element size it
