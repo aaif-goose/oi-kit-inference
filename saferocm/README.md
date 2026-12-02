@@ -7,10 +7,29 @@ an error.
 
 ## Execution model
 
-- **Asynchronous submission.** Every operation enqueues on a `Stream`
-  (created with `hipStreamNonBlocking`) and returns an `Event` that completes
-  with it. `Event::is_complete` polls, `Event::synchronize` blocks and
-  `Stream::wait` orders another stream after an event on the device.
+- **Asynchronous submission on a timeline.** Every operation enqueues on a
+  `Stream` (created with `hipStreamNonBlocking`) and returns a `Completion`.
+  Each submission takes the stream's next sequence number under the
+  stream's submission lock together with the enqueue, so sequence order is
+  execution order. A completion is a set of `(stream, sequence number)`
+  points, at most one per stream.
+  `Completion::wait` blocks in the runtime until the work completes;
+  `Completion::wait_timeout` polls until a deadline instead, so it returns
+  also for work that never completes.
+- **Lazily recorded, pooled events.** Submitting records no event. An event
+  from the device's pool is recorded at the stream's tail only when a
+  completion is observed, waited for, ordered after with `Stream::wait`, or
+  used for retention, and one event covers every earlier sequence number.
+  Each stream advances a completed watermark by polling its recorded events
+  in order and returns completed ones to the pool. With 32 events in flight
+  a stream re-records its newest event when nothing else holds it, so the
+  number of events stays bounded without blocking.
+- **Retention and failure.** `Device::retain_until(completion, value)` keeps
+  any value until the completion is releasable: its work completed without
+  failure. A failed event or recording fails its stream from that sequence
+  number on. Failure is sticky: affected completions report the error forever, never become
+  releasable, and the values and memory retained until them are
+  quarantined. `Device::failure` reports the first failure on the device.
 - **Explicit devices.** Every object carries its `Device`, and every entry
   point selects that device for the calling thread before calling HIP, so no
   API depends on the thread's current device.
@@ -31,16 +50,29 @@ cached memory to HIP, and `Device::set_cache_limit` bounds the cache. On
 `hipErrorOutOfMemory` the allocator waits for retiring memory, trims the
 cache and retries once.
 
-`DeviceBuffer` is reference-counted. Each stream operation that uses a
-buffer records one event after submission and stores it as that stream's
-last use of the buffer. When the last handle drops, the allocation joins the
-device's retirement queue with those events and only becomes reusable after
-all of them complete. The queue is polled without blocking on every
-allocation and by `Device::poll_retired`. No host callbacks are used.
+`DeviceBuffer` is reference-counted. Each submission that uses a buffer
+stores its sequence number as that stream's last use, keeping the maximum
+per stream, so concurrent submitters cannot replace a newer use with an
+older one; uses whose stream already completed past them are dropped. When
+the last handle drops, the allocation joins the device's deferred queue
+with a completion over those uses, the same queue `retain_until` uses. It
+moves to the cache once releasable and is quarantined if that completion
+failed. Quarantined and lost bytes (including a failed `hipFree`) are
+reported in `MemoryStats` and never block further allocation. The queue is
+polled without blocking on every allocation, retention and drop, and by
+`Device::poll_retired`. No host callbacks are used.
+
+`MemoryStats` maps to the neutral `NativeMemoryFacts` as follows:
+`active_allocation_bytes` is `active_bytes + retiring_bytes +
+quarantined_bytes`, `allocator_cache_bytes` is `cached_bytes`, and
+`device_allocated_bytes` is `reserved_bytes`. `DeviceInfo::integrated`
+selects unified or separate physical memory.
 
 `PinnedBuffer` (`hipHostMalloc`) is the source and destination of
-asynchronous host transfers. Host access and drop wait for the transfers
-recorded against it. `Stream::upload` and `Stream::download` copy from and to
+asynchronous host transfers. Device-to-host copies take it by `&mut`, and
+host access waits for every recorded transfer, so a host reference never
+overlaps a pending device write. Dropping it defers the free through the
+deferred queue. `Stream::upload` and `Stream::download` copy from and to
 ordinary slices and wait for completion.
 
 ## Kernels
@@ -76,11 +108,12 @@ The returned `GemmPath` records which implementation ran and why.
 
 ## Thread safety
 
-`Device`, `DeviceBuffer` and `PinnedBuffer` are `Send` and `Sync`. Their
-shared state is behind mutexes, and device addresses are stored as
-integers. `Stream`, `Event`, `Function` and the loaded module implement
-`Send` and `Sync` explicitly: HIP allows these opaque handles to be used from
-any host thread, and they are destroyed only on drop. hipBLASLt calls through
+`Device`, `DeviceBuffer`, `PinnedBuffer`, `Stream` and `Completion` are
+`Send` and `Sync`. Their shared state is behind mutexes, and device
+addresses are stored as integers. Streams, events, `Function` and the loaded
+module implement `Send` and `Sync` explicitly: HIP allows these opaque
+handles to be used from any host thread, and they are destroyed only on
+drop. hipBLASLt calls through
 a device's handle are serialized.
 
 ## Validation

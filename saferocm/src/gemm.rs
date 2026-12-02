@@ -8,6 +8,8 @@
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+use crate::completion::Completion;
+
 use saferocm_sys as sys;
 
 use crate::device::Device;
@@ -15,7 +17,7 @@ use crate::error::{blas_check, mul, Error, Result};
 use crate::kernel::{check_extent, DType, KernelCompiler};
 use crate::kernels::{launch_gemm_fallback, FallbackGemm};
 use crate::memory::{DeviceBuffer, Tracked};
-use crate::stream::{Event, Stream};
+use crate::stream::Stream;
 use crate::sync::lock;
 
 /// Workspace limit offered to the hipBLASLt heuristic.
@@ -237,7 +239,7 @@ fn layout(
 /// Why hipBLASLt could not run a problem, distinguishing "no algorithm" from
 /// genuine errors.
 enum BlasOutcome {
-    Ran(Arc<Event>),
+    Ran(Completion),
     Unsupported(String),
 }
 
@@ -296,7 +298,7 @@ impl Gemm {
         a: &DeviceBuffer,
         b: &DeviceBuffer,
         c: &DeviceBuffer,
-    ) -> Result<(Arc<Event>, GemmPath)> {
+    ) -> Result<(Completion, GemmPath)> {
         for buffer in [a, b, c] {
             self.device.same_as(buffer.device())?;
         }
@@ -305,7 +307,7 @@ impl Gemm {
         let reason = match self.policy {
             GemmPolicy::FallbackOnly => "fallback requested".to_owned(),
             policy => match self.hipblaslt(stream, spec, strides, a, b, c) {
-                Ok(BlasOutcome::Ran(event)) => return Ok((event, GemmPath::HipBlasLt)),
+                Ok(BlasOutcome::Ran(completion)) => return Ok((completion, GemmPath::HipBlasLt)),
                 Ok(BlasOutcome::Unsupported(reason)) if policy == GemmPolicy::Auto => reason,
                 Ok(BlasOutcome::Unsupported(reason)) => {
                     return Err(Error::InvalidArgument(format!("hipBLASLt: {reason}")))
@@ -318,7 +320,7 @@ impl Gemm {
         let (m, n, k) = (to_i64(spec.m)?, to_i64(spec.n)?, to_i64(spec.k)?);
         let a_layout = if spec.transpose_a { [1, m] } else { [k, 1] };
         let b_layout = if spec.transpose_b { [1, k] } else { [n, 1] };
-        let event = launch_gemm_fallback(
+        let completion = launch_gemm_fallback(
             &self.device,
             stream,
             &self.compiler,
@@ -335,7 +337,7 @@ impl Gemm {
                 beta: spec.beta,
             },
         )?;
-        Ok((event, GemmPath::Fallback(reason)))
+        Ok((completion, GemmPath::Fallback(reason)))
     }
 
     fn hipblaslt(
@@ -484,32 +486,38 @@ impl Gemm {
             None
         };
         let (alpha, beta) = (spec.alpha, spec.beta);
-        // SAFETY: operand extents were validated against their buffers, the
-        // workspace holds `workspaceSize` bytes, and every buffer is kept
-        // alive by the use recorded after submission. Host scalars are read
-        // during the call.
-        let status = unsafe {
-            lt.hipblasLtMatmul(
-                raw_handle,
-                desc.0,
-                (&alpha as *const f32).cast(),
-                b.device_ptr() as *const c_void,
-                a_layout.0,
-                a.device_ptr() as *const c_void,
-                b_layout.0,
-                (&beta as *const f32).cast(),
-                c.device_ptr() as *const c_void,
-                c_layout.0,
-                c.device_ptr() as *mut c_void,
-                c_layout.0,
-                &heuristic.algo,
-                workspace
-                    .as_ref()
-                    .map_or(std::ptr::null_mut(), |w| w.device_ptr() as *mut c_void),
-                heuristic.workspaceSize,
-                stream.raw(),
-            )
-        };
+        let mut tracked: Vec<&dyn Tracked> = vec![a, b, c];
+        if let Some(workspace) = &workspace {
+            tracked.push(workspace);
+        }
+        let (completion, status) = stream.inner.submit(&tracked, |_, raw| {
+            // SAFETY: operand extents were validated against their buffers,
+            // the workspace holds `workspaceSize` bytes, and every buffer is
+            // kept alive by the recorded use. Host scalars are read during
+            // the call.
+            Ok(unsafe {
+                lt.hipblasLtMatmul(
+                    raw_handle,
+                    desc.0,
+                    (&alpha as *const f32).cast(),
+                    b.device_ptr() as *const c_void,
+                    a_layout.0,
+                    a.device_ptr() as *const c_void,
+                    b_layout.0,
+                    (&beta as *const f32).cast(),
+                    c.device_ptr() as *const c_void,
+                    c_layout.0,
+                    c.device_ptr() as *mut c_void,
+                    c_layout.0,
+                    &heuristic.algo,
+                    workspace
+                        .as_ref()
+                        .map_or(std::ptr::null_mut(), |w| w.device_ptr() as *mut c_void),
+                    heuristic.workspaceSize,
+                    raw,
+                )
+            })
+        })?;
         drop(guard);
         if status == sys::HIPBLAS_STATUS_NOT_SUPPORTED {
             return Ok(BlasOutcome::Unsupported(
@@ -517,10 +525,6 @@ impl Gemm {
             ));
         }
         blas_check(status, "hipblasLtMatmul")?;
-        let mut tracked: Vec<&dyn Tracked> = vec![a, b, c];
-        if let Some(workspace) = &workspace {
-            tracked.push(workspace);
-        }
-        stream.mark_used(&tracked).map(BlasOutcome::Ran)
+        Ok(BlasOutcome::Ran(completion))
     }
 }

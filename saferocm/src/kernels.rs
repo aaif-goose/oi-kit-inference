@@ -1,14 +1,13 @@
 //! Kernel sources shipped with the crate and their safe launchers.
 
-use std::sync::Arc;
-
+use crate::completion::Completion;
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernel::{
     check_extent, CacheOutcome, DType, KernelArgs, KernelCompiler, KernelSource, LaunchConfig,
 };
 use crate::memory::DeviceBuffer;
-use crate::stream::{Event, Stream};
+use crate::stream::Stream;
 
 const AXPY_F32: &str = r#"
 extern "C" __global__ void saferocm_axpy_f32(float* y, const float* x, float a, unsigned int n) {
@@ -94,7 +93,7 @@ pub fn axpy_f32(
     x: &DeviceBuffer,
     y: &DeviceBuffer,
     n: usize,
-) -> Result<(Arc<Event>, CacheOutcome)> {
+) -> Result<(Completion, CacheOutcome)> {
     check_extent(x.len(), 0, n, 4)?;
     check_extent(y.len(), 0, n, 4)?;
     let count = u32::try_from(n).map_err(|_| Error::Overflow("axpy element count"))?;
@@ -103,8 +102,8 @@ pub fn axpy_f32(
     args.buffer(y).buffer(x).scalar(a).scalar(count);
     // SAFETY: the arguments match the kernel signature and both buffers hold
     // at least `n` floats, the only elements the kernel touches.
-    let event = unsafe { function.launch(stream, LaunchConfig::linear(n, 256)?, &args)? };
-    Ok((event, outcome))
+    let completion = unsafe { function.launch(stream, LaunchConfig::linear(n, 256)?, &args)? };
+    Ok((completion, outcome))
 }
 
 /// Operand geometry for [`launch_gemm_fallback`], already validated.
@@ -126,7 +125,7 @@ pub(crate) fn launch_gemm_fallback(
     stream: &Stream,
     compiler: &KernelCompiler,
     gemm: FallbackGemm<'_>,
-) -> Result<Arc<Event>> {
+) -> Result<Completion> {
     let int = |value: usize, what| i32::try_from(value).map_err(|_| Error::Overflow(what));
     let tiles =
         |extent: usize, what| u32::try_from(extent.div_ceil(16)).map_err(|_| Error::Overflow(what));

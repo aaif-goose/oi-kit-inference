@@ -2,10 +2,11 @@
 //! devices, streams and events, device and pinned memory with deferred
 //! retirement, runtime-compiled kernels, and GEMM.
 //!
-//! Every operation enqueues on a [`Stream`] and returns an [`Event`] marking
-//! its completion. Every object carries its [`Device`] and selects it for the
+//! Every operation enqueues on a [`Stream`] and returns a [`Completion`]
+//! for its position on the stream's timeline. Every object carries its [`Device`] and selects it for the
 //! calling thread before touching native state.
 
+mod completion;
 mod device;
 mod error;
 mod gemm;
@@ -14,7 +15,9 @@ pub mod kernels;
 mod memory;
 mod stream;
 mod sync;
+mod timeline;
 
+pub use completion::Completion;
 pub use device::{
     device_count, device_info, versions, Device, DeviceInfo, MemoryInfo, RuntimeVersions,
 };
@@ -26,4 +29,4 @@ pub use kernel::{
 };
 pub use memory::{size_class, DeviceBuffer, MemoryStats, PinnedBuffer, Pod};
 pub use saferocm_sys as sys;
-pub use stream::{Event, Stream};
+pub use stream::{EventStats, Stream};

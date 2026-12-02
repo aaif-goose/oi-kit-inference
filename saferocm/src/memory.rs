@@ -4,25 +4,34 @@
 //! byte accounting and a size-class cache on top of plain `hipMalloc` and
 //! `hipFree`.
 //!
-//! Buffers are reference-counted. Each stream operation that reads or writes
-//! a buffer records one event on its stream after submission and stores it
-//! in the buffer as that stream's last use, replacing the stream's previous
-//! event (stream order makes the earlier one redundant). When the last
-//! handle is dropped, the allocation moves to the device's retirement queue
-//! together with those events and becomes reusable only once every event has
-//! completed. The queue is polled without blocking on each allocation and by
-//! [`Device::poll_retired`]; no host callbacks are involved.
+//! Buffers are reference-counted. Each submission that reads or writes a
+//! buffer stores its `(stream, sequence number)` as that stream's last use
+//! of the buffer, keeping the maximum per stream. When the last handle is
+//! dropped, the allocation joins the device's deferred queue with a
+//! [`Completion`] over those uses, the same queue that holds values passed
+//! to [`Device::retain_until`]. It becomes reusable once that completion is
+//! releasable. The queue is polled without blocking on each allocation,
+//! retention and buffer drop, and by [`Device::poll_retired`]; no host
+//! callbacks are involved.
+//!
+//! When a completion fails, its allocation or value is quarantined: the
+//! memory is never reused or freed, and the bytes are reported in
+//! [`MemoryStats`]. Quarantine never blocks further allocation; the device
+//! separately reports the failure through [`Device::failure`].
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use saferocm_sys as sys;
 
+use crate::completion::Completion;
 use crate::device::{activate, Device};
 use crate::error::{add, hip_check, mul, Error, Result};
-use crate::stream::{Event, Stream};
+use crate::stream::{Stream, StreamInner};
 use crate::sync::lock;
+use crate::timeline::{DeferredQueue, UseSet};
 
 /// Plain-old-data element types that may be copied to and from device
 /// memory byte-for-byte.
@@ -81,130 +90,175 @@ pub fn size_class(bytes: usize) -> Result<usize> {
     }
 }
 
-/// Byte accounting of one device's allocator.
+/// Byte accounting of one device's allocator and deferred queue.
+///
+/// For the neutral `NativeMemoryFacts`, `active_allocation_bytes`
+/// corresponds to `active_bytes + retiring_bytes + quarantined_bytes`
+/// (device memory not available for reuse), `allocator_cache_bytes` to
+/// `cached_bytes`, and `device_allocated_bytes` to `reserved_bytes`.
+/// `DeviceInfo::integrated` decides between unified and separate physical
+/// memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryStats {
     /// Size-class bytes held by live buffers.
     pub active_bytes: usize,
-    /// Bytes of dropped buffers whose last use has not completed yet.
+    /// Bytes of dropped buffers whose last use is not releasable yet.
     pub retiring_bytes: usize,
     /// Bytes held in the size-class cache, ready for reuse.
     pub cached_bytes: usize,
-    /// All bytes currently obtained from `hipMalloc`.
+    /// All bytes currently obtained from `hipMalloc` and not freed,
+    /// including quarantined bytes.
     pub reserved_bytes: usize,
     /// The maximum of `reserved_bytes` so far.
     pub peak_reserved_bytes: usize,
+    /// Device bytes that are never reused or freed because their last use
+    /// failed or `hipFree` failed.
+    pub quarantined_bytes: usize,
+    /// Pinned host bytes that are never freed because their last use failed.
+    pub quarantined_host_bytes: usize,
+    /// Values retained until a completion that has not become releasable.
+    pub retained_values: usize,
+    /// Values kept forever because their completion failed.
+    pub quarantined_values: usize,
     /// Allocations served from the cache.
     pub cache_hits: u64,
     /// Allocations that called `hipMalloc`.
     pub cache_misses: u64,
 }
 
-struct Retiring {
-    ptr: usize,
-    class: usize,
-    events: Vec<Arc<Event>>,
+enum Retained {
+    Device { ptr: usize, class: usize },
+    Host { ptr: usize, len: usize },
+    Value(#[allow(dead_code)] Box<dyn Any + Send>),
 }
 
 pub(crate) struct AllocatorState {
     ordinal: i32,
     cache: BTreeMap<usize, Vec<usize>>,
-    retiring: Vec<Retiring>,
+    deferred: DeferredQueue<Completion, Retained>,
+    /// Pointers whose `hipFree` failed; their bytes count as quarantined.
+    lost: Vec<usize>,
     cache_limit: Option<usize>,
     stats: MemoryStats,
 }
+
+/// Values released by a poll. They are dropped by the caller after the
+/// allocator lock is released, because dropping them may drop buffers.
+#[must_use]
+struct Released(#[allow(dead_code)] Vec<Box<dyn Any + Send>>);
 
 impl AllocatorState {
     pub(crate) fn new(ordinal: i32) -> Self {
         Self {
             ordinal,
             cache: BTreeMap::new(),
-            retiring: Vec::new(),
+            deferred: DeferredQueue::default(),
+            lost: Vec::new(),
             cache_limit: None,
             stats: MemoryStats::default(),
         }
     }
 
+    /// Returns `class` bytes at `ptr` to HIP. On failure the pointer is
+    /// kept and its bytes are reported as quarantined.
     fn free(&mut self, ptr: usize, class: usize) -> Result<()> {
-        let hip = activate(self.ordinal)?;
-        // SAFETY: `ptr` came from `hipMalloc` on this device and no queued
-        // work uses it any more.
-        hip_check(unsafe { hip.hipFree(ptr as *mut _) }, "hipFree")?;
-        self.stats.reserved_bytes -= class;
-        Ok(())
+        let result = activate(self.ordinal).and_then(|hip| {
+            // SAFETY: `ptr` came from `hipMalloc` on this device and no queued
+            // work uses it any more.
+            hip_check(unsafe { hip.hipFree(ptr as *mut _) }, "hipFree")
+        });
+        match result {
+            Ok(()) => self.stats.reserved_bytes -= class,
+            Err(_) => {
+                self.lost.push(ptr);
+                self.stats.quarantined_bytes += class;
+            }
+        }
+        result
     }
 
-    fn release_to_cache(&mut self, ptr: usize, class: usize) -> Result<()> {
+    fn release_to_cache(&mut self, ptr: usize, class: usize) {
         let over_limit = self
             .cache_limit
             .is_some_and(|limit| self.stats.cached_bytes.saturating_add(class) > limit);
         if over_limit {
-            self.free(ptr, class)
+            // A failure is accounted as quarantined by `free`.
+            let _ = self.free(ptr, class);
         } else {
             self.cache.entry(class).or_default().push(ptr);
             self.stats.cached_bytes += class;
-            Ok(())
         }
     }
 
-    /// Moves every retiring allocation whose events completed into the
-    /// cache. An event error leaves the allocation retiring, so memory that
-    /// may still be in use is never reused.
-    fn poll(&mut self) -> Result<usize> {
-        let mut retired = 0;
-        let mut index = 0;
-        let mut first_error = None;
-        while index < self.retiring.len() {
-            let mut complete = true;
-            for event in &self.retiring[index].events {
-                match event.is_complete() {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        complete = false;
-                        break;
-                    }
-                    Err(error) => {
-                        complete = false;
-                        first_error.get_or_insert(error);
-                        break;
+    /// Releases every deferred entry whose completion is releasable and
+    /// quarantines those whose completion failed.
+    fn poll(&mut self) -> (usize, Released) {
+        let stats = &mut self.stats;
+        let released = self.deferred.poll(|payload, _| match payload {
+            Retained::Device { class, .. } => {
+                stats.retiring_bytes -= class;
+                stats.quarantined_bytes += class;
+            }
+            Retained::Host { len, .. } => stats.quarantined_host_bytes += len,
+            Retained::Value(_) => {
+                stats.retained_values -= 1;
+                stats.quarantined_values += 1;
+            }
+        });
+        let count = released.len();
+        let mut values = Vec::new();
+        for payload in released {
+            match payload {
+                Retained::Device { ptr, class } => {
+                    self.stats.retiring_bytes -= class;
+                    self.release_to_cache(ptr, class);
+                }
+                Retained::Host { ptr, .. } => {
+                    if let Ok(hip) = activate(self.ordinal) {
+                        // SAFETY: `ptr` came from `hipHostMalloc` and the work
+                        // that used it is complete.
+                        unsafe {
+                            hip.hipHostFree(ptr as *mut _);
+                        }
                     }
                 }
-            }
-            if complete {
-                let entry = self.retiring.swap_remove(index);
-                self.stats.retiring_bytes -= entry.class;
-                self.release_to_cache(entry.ptr, entry.class)?;
-                retired += 1;
-            } else {
-                index += 1;
+                Retained::Value(value) => {
+                    self.stats.retained_values -= 1;
+                    values.push(value);
+                }
             }
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(retired),
-        }
+        (count, Released(values))
     }
 
-    fn wait_retiring(&mut self) -> Result<()> {
-        for entry in &self.retiring {
-            for event in &entry.events {
-                event.synchronize()?;
-            }
+    /// Blocks until every deferred entry's own work completed or failed,
+    /// then polls.
+    fn wait_deferred(&mut self) -> Released {
+        for (completion, _) in self.deferred.pending() {
+            // Failures are quarantined by the poll below.
+            let _ = completion.wait();
         }
-        self.poll().map(drop)
+        self.poll().1
     }
 
-    fn trim(&mut self) -> Result<usize> {
+    /// Frees every cached allocation. Continues past failures and returns
+    /// the bytes released and the first failure.
+    fn trim(&mut self) -> (usize, Option<Error>) {
         let mut freed = 0;
+        let mut first_error = None;
         let cache = std::mem::take(&mut self.cache);
         for (class, ptrs) in cache {
             for ptr in ptrs {
                 self.stats.cached_bytes -= class;
-                self.free(ptr, class)?;
-                freed += class;
+                match self.free(ptr, class) {
+                    Ok(()) => freed += class,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
             }
         }
-        Ok(freed)
+        (freed, first_error)
     }
 
     fn malloc(&mut self, class: usize) -> Result<usize> {
@@ -220,8 +274,8 @@ impl AllocatorState {
         Ok(ptr as usize)
     }
 
-    fn allocate(&mut self, class: usize) -> Result<usize> {
-        self.poll()?;
+    fn allocate(&mut self, class: usize, released: &mut Vec<Released>) -> Result<usize> {
+        released.push(self.poll().1);
         if let Some(ptr) = self.cache.get_mut(&class).and_then(Vec::pop) {
             self.stats.cached_bytes -= class;
             self.stats.cache_hits += 1;
@@ -231,8 +285,8 @@ impl AllocatorState {
         match self.malloc(class) {
             Err(error) if error.is_out_of_memory() => {
                 // Return everything that is reclaimable to HIP, then retry.
-                self.wait_retiring()?;
-                self.trim()?;
+                released.push(self.wait_deferred());
+                let _ = self.trim();
                 self.malloc(class)
             }
             other => other,
@@ -240,43 +294,43 @@ impl AllocatorState {
     }
 }
 
-impl Drop for AllocatorState {
-    fn drop(&mut self) {
-        let _ = self.wait_retiring();
-        let _ = self.trim();
-    }
-}
-
-/// The last-use events of one buffer, one per stream that used it.
+/// The last use of one resource on each stream that used it.
 #[derive(Default)]
-pub(crate) struct Uses(Mutex<Vec<(u64, Arc<Event>)>>);
+pub(crate) struct Uses(Mutex<UseSet<Arc<StreamInner>>>);
 
 impl Uses {
-    fn lock(&self) -> MutexGuard<'_, Vec<(u64, Arc<Event>)>> {
+    fn lock(&self) -> MutexGuard<'_, UseSet<Arc<StreamInner>>> {
         lock(&self.0)
     }
 
-    pub(crate) fn record(&self, stream: u64, event: &Arc<Event>) {
-        let mut uses = self.lock();
-        match uses.iter_mut().find(|(id, _)| *id == stream) {
-            Some(slot) => slot.1 = Arc::clone(event),
-            None => uses.push((stream, Arc::clone(event))),
-        }
+    pub(crate) fn record(&self, stream: &Arc<StreamInner>, seq: u64) {
+        self.lock().record(Arc::clone(stream), seq);
     }
 
-    fn take(&self) -> Vec<Arc<Event>> {
-        self.lock().drain(..).map(|(_, event)| event).collect()
+    /// Removes every use and returns their completion, with events recorded.
+    pub(crate) fn take(&self) -> Completion {
+        let completion = Completion::from_points(self.lock().take());
+        completion.ensure_recorded();
+        completion
+    }
+
+    /// The completion of every recorded use, with events recorded.
+    pub(crate) fn completion(&self) -> Completion {
+        let completion = Completion::from_points(self.lock().snapshot());
+        completion.ensure_recorded();
+        completion
     }
 
     /// Blocks until every recorded use has completed, then forgets them.
-    fn wait(&self) -> Result<()> {
-        let events = self.lock().clone();
-        for (_, event) in &events {
-            event.synchronize()?;
-        }
-        let mut uses = self.lock();
-        uses.retain(|(_, event)| !events.iter().any(|(_, done)| Arc::ptr_eq(done, event)));
+    pub(crate) fn wait(&self) -> Result<()> {
+        let snapshot = self.lock().snapshot();
+        Completion::from_points(snapshot.clone()).wait()?;
+        self.lock().forget(&snapshot);
         Ok(())
+    }
+
+    pub(crate) fn streams(&self) -> usize {
+        self.lock().len()
     }
 }
 
@@ -296,17 +350,19 @@ struct BufferInner {
 
 impl Drop for BufferInner {
     fn drop(&mut self) {
-        let events = self.uses.take();
-        let mut state = lock(&self.device.inner.allocator);
-        state.stats.active_bytes -= self.class;
-        state.stats.retiring_bytes += self.class;
-        state.retiring.push(Retiring {
-            ptr: self.ptr,
-            class: self.class,
-            events,
-        });
-        // Errors here leave the allocation retiring; a later poll retries.
-        let _ = state.poll();
+        let completion = self.uses.take();
+        let class = self.class;
+        self.device.defer(
+            completion,
+            Retained::Device {
+                ptr: self.ptr,
+                class,
+            },
+            |stats| {
+                stats.active_bytes -= class;
+                stats.retiring_bytes += class;
+            },
+        );
     }
 }
 
@@ -351,6 +407,16 @@ impl DeviceBuffer {
         self.inner.ptr
     }
 
+    /// The completion of every recorded use of this buffer so far.
+    pub fn last_use(&self) -> Completion {
+        self.inner.uses.completion()
+    }
+
+    /// The number of streams with a recorded use that is not known complete.
+    pub fn tracked_streams(&self) -> usize {
+        self.inner.uses.streams()
+    }
+
     /// Checks that `offset..offset + bytes` lies within the buffer and
     /// returns the device address of `offset`.
     pub(crate) fn range(&self, offset: usize, bytes: usize) -> Result<usize> {
@@ -376,17 +442,38 @@ impl Device {
         lock(&self.inner.allocator)
     }
 
+    /// Adds `payload` to the deferred queue until `completion` is
+    /// releasable, then polls. `account` updates the statistics under the
+    /// same lock.
+    fn defer(
+        &self,
+        completion: Completion,
+        payload: Retained,
+        account: impl FnOnce(&mut MemoryStats),
+    ) {
+        let mut state = self.allocator();
+        account(&mut state.stats);
+        state.deferred.push(completion, payload);
+        let (_, released) = state.poll();
+        drop(state);
+        drop(released);
+    }
+
     /// Allocates `len` bytes of device memory.
     pub fn allocate(&self, len: usize) -> Result<DeviceBuffer> {
         let class = size_class(len)?;
+        let mut released = Vec::new();
         let mut state = self.allocator();
-        let ptr = state.allocate(class)?;
-        state.stats.active_bytes = add(state.stats.active_bytes, class, "active bytes")?;
+        let allocated = state.allocate(class, &mut released).and_then(|ptr| {
+            state.stats.active_bytes = add(state.stats.active_bytes, class, "active bytes")?;
+            Ok(ptr)
+        });
         drop(state);
+        drop(released);
         Ok(DeviceBuffer {
             inner: Arc::new(BufferInner {
                 device: self.clone(),
-                ptr,
+                ptr: allocated?,
                 len,
                 class,
                 uses: Uses::default(),
@@ -399,22 +486,41 @@ impl Device {
         self.allocate(mul(count, std::mem::size_of::<T>(), "buffer bytes")?)
     }
 
+    /// Keeps `value` alive until `completion` is releasable, then drops it
+    /// during a later poll. If the completion fails, `value` is quarantined:
+    /// it is never dropped.
+    pub fn retain_until<T: Send + 'static>(&self, completion: &Completion, value: T) {
+        completion.ensure_recorded();
+        self.defer(
+            completion.clone(),
+            Retained::Value(Box::new(value)),
+            |stats| stats.retained_values += 1,
+        );
+    }
+
     /// Current allocator accounting.
     pub fn memory_stats(&self) -> MemoryStats {
         self.allocator().stats
     }
 
-    /// Moves completed retiring allocations into the cache without blocking
-    /// and returns how many were retired.
-    pub fn poll_retired(&self) -> Result<usize> {
-        self.allocator().poll()
+    /// Releases every deferred allocation and value whose completion is
+    /// releasable, without blocking, and returns how many were released.
+    pub fn poll_retired(&self) -> usize {
+        let (count, released) = self.allocator().poll();
+        drop(released);
+        count
     }
 
-    /// Frees every cached allocation and returns the bytes released.
+    /// Frees every cached allocation and returns the bytes released. Every
+    /// cached allocation is processed; the first `hipFree` failure is
+    /// returned after the others were freed.
     pub fn trim_cache(&self) -> Result<usize> {
         let mut state = self.allocator();
-        state.poll()?;
-        state.trim()
+        let (_, released) = state.poll();
+        let (freed, error) = state.trim();
+        drop(state);
+        drop(released);
+        error.map_or(Ok(freed), Err)
     }
 
     /// Limits the bytes kept in the cache. Allocations released beyond the
@@ -423,7 +529,9 @@ impl Device {
         let mut state = self.allocator();
         state.cache_limit = limit;
         if limit.is_some_and(|limit| state.stats.cached_bytes > limit) {
-            state.trim()?;
+            if let (_, Some(error)) = state.trim() {
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -432,12 +540,17 @@ impl Device {
 /// Page-locked host memory from `hipHostMalloc`, the source or destination
 /// of asynchronous host transfers.
 ///
-/// Host access waits for every recorded transfer that uses the buffer, so
-/// reads never observe an in-flight copy and writes never race one. Dropping
-/// the buffer also waits for those transfers before freeing it.
+/// Transfers that write the buffer from the device take `&mut self`, so no
+/// host reference obtained earlier can still be alive while they are
+/// enqueued. Host access waits for every recorded transfer, so a host
+/// reference never coexists with a pending device write. Transfers that only
+/// read the buffer take `&self` and may overlap host reads.
 ///
-/// `PinnedBuffer` is `Send` and `Sync`: it owns its memory like a `Vec<u8>`
-/// and hands out host references only through `&self`/`&mut self`.
+/// Dropping the buffer does not block: the allocation is freed once every
+/// recorded transfer completed, and is quarantined if one failed.
+///
+/// `PinnedBuffer` is `Send` and `Sync`: it owns its memory like a `Vec<u8>`,
+/// and through `&self` both the host and the device only read it.
 pub struct PinnedBuffer {
     device: Device,
     ptr: usize,
@@ -501,15 +614,17 @@ impl PinnedBuffer {
     /// The contents, after waiting for every recorded transfer.
     pub fn as_slice(&self) -> Result<&[u8]> {
         self.uses.wait()?;
-        // SAFETY: the allocation holds `len` initialized bytes and no device
-        // work writes it any more.
+        // SAFETY: the allocation holds `len` initialized bytes. Device writes
+        // are enqueued only through `&mut self`, which cannot coexist with the
+        // returned borrow, and every earlier one has completed.
         Ok(unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) })
     }
 
     /// The contents for writing, after waiting for every recorded transfer.
     pub fn as_mut_slice(&mut self) -> Result<&mut [u8]> {
         self.uses.wait()?;
-        // SAFETY: as above, and `&mut self` excludes other host references.
+        // SAFETY: as above, and `&mut self` excludes other host references
+        // and new device reads.
         Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) })
     }
 
@@ -553,49 +668,41 @@ impl Tracked for PinnedBuffer {
 
 impl Drop for PinnedBuffer {
     fn drop(&mut self) {
-        let _ = self.uses.wait();
-        if let Ok(hip) = self.device.activate() {
-            // SAFETY: `ptr` came from `hipHostMalloc` and no work uses it.
-            unsafe {
-                hip.hipHostFree(self.ptr as *mut _);
-            }
-        }
+        let completion = self.uses.take();
+        self.device.defer(
+            completion,
+            Retained::Host {
+                ptr: self.ptr,
+                len: self.len,
+            },
+            |_| {},
+        );
     }
 }
 
 impl Stream {
-    /// Records one event after the work just submitted and stores it as the
-    /// last use of every resource on this stream.
-    ///
-    /// If the event cannot be recorded, the stream is synchronized instead so
-    /// that the resources can be released safely.
-    pub(crate) fn mark_used(&self, resources: &[&dyn Tracked]) -> Result<Arc<Event>> {
-        match self.record() {
-            Ok(event) => {
-                for resource in resources {
-                    resource.uses().record(self.id(), &event);
-                }
-                Ok(event)
-            }
-            Err(error) => {
-                let _ = self.synchronize();
-                Err(error)
-            }
-        }
-    }
-
     fn check_device(&self, buffer: &DeviceBuffer) -> Result<()> {
         self.device().same_as(buffer.device())
     }
 
-    fn memcpy(&self, dst: usize, src: usize, bytes: usize, kind: sys::hipMemcpyKind) -> Result<()> {
-        let hip = self.device().activate()?;
-        // SAFETY: callers checked both ranges against live allocations, which
-        // are kept alive by the use recorded right after submission.
-        hip_check(
-            unsafe { hip.hipMemcpyAsync(dst as *mut _, src as *const _, bytes, kind, self.raw()) },
-            "hipMemcpyAsync",
-        )
+    fn memcpy(
+        &self,
+        resources: &[&dyn Tracked],
+        dst: usize,
+        src: usize,
+        bytes: usize,
+        kind: sys::hipMemcpyKind,
+    ) -> Result<Completion> {
+        self.inner
+            .submit(resources, |hip, raw| {
+                // SAFETY: callers checked both ranges against live
+                // allocations, which the recorded uses keep alive.
+                hip_check(
+                    unsafe { hip.hipMemcpyAsync(dst as *mut _, src as *const _, bytes, kind, raw) },
+                    "hipMemcpyAsync",
+                )
+            })
+            .map(|(completion, ())| completion)
     }
 
     /// Copies `bytes` from pinned host memory into a device buffer.
@@ -606,28 +713,29 @@ impl Stream {
         dst: &DeviceBuffer,
         dst_offset: usize,
         bytes: usize,
-    ) -> Result<Arc<Event>> {
+    ) -> Result<Completion> {
         self.check_device(dst)?;
         let s = src.range(src_offset, bytes)?;
         let d = dst.range(dst_offset, bytes)?;
-        self.memcpy(d, s, bytes, sys::hipMemcpyHostToDevice)?;
-        self.mark_used(&[src, dst])
+        self.memcpy(&[src, dst], d, s, bytes, sys::hipMemcpyHostToDevice)
     }
 
-    /// Copies `bytes` from a device buffer into pinned host memory.
+    /// Copies `bytes` from a device buffer into pinned host memory. Taking
+    /// `dst` mutably keeps host references out while the write is enqueued;
+    /// later host access waits for it.
     pub fn copy_device_to_host(
         &self,
         src: &DeviceBuffer,
         src_offset: usize,
-        dst: &PinnedBuffer,
+        dst: &mut PinnedBuffer,
         dst_offset: usize,
         bytes: usize,
-    ) -> Result<Arc<Event>> {
+    ) -> Result<Completion> {
         self.check_device(src)?;
         let s = src.range(src_offset, bytes)?;
         let d = dst.range(dst_offset, bytes)?;
-        self.memcpy(d, s, bytes, sys::hipMemcpyDeviceToHost)?;
-        self.mark_used(&[src, dst])
+        let dst: &PinnedBuffer = dst;
+        self.memcpy(&[src, dst], d, s, bytes, sys::hipMemcpyDeviceToHost)
     }
 
     /// Copies `bytes` between two buffers of this stream's device.
@@ -638,13 +746,12 @@ impl Stream {
         dst: &DeviceBuffer,
         dst_offset: usize,
         bytes: usize,
-    ) -> Result<Arc<Event>> {
+    ) -> Result<Completion> {
         self.check_device(src)?;
         self.check_device(dst)?;
         let s = src.range(src_offset, bytes)?;
         let d = dst.range(dst_offset, bytes)?;
-        self.memcpy(d, s, bytes, sys::hipMemcpyDeviceToDevice)?;
-        self.mark_used(&[src, dst])
+        self.memcpy(&[src, dst], d, s, bytes, sys::hipMemcpyDeviceToDevice)
     }
 
     /// Sets `bytes` bytes of `dst` to `value`.
@@ -654,17 +761,34 @@ impl Stream {
         offset: usize,
         bytes: usize,
         value: u8,
-    ) -> Result<Arc<Event>> {
+    ) -> Result<Completion> {
         self.check_device(dst)?;
         let d = dst.range(offset, bytes)?;
-        let hip = self.device().activate()?;
-        // SAFETY: the range was checked and the buffer is kept alive by the
-        // recorded use.
-        hip_check(
-            unsafe { hip.hipMemsetD8Async(d as sys::hipDeviceptr_t, value, bytes, self.raw()) },
-            "hipMemsetD8Async",
-        )?;
-        self.mark_used(&[dst])
+        self.inner
+            .submit(&[dst], |hip, raw| {
+                // SAFETY: the range was checked and the buffer is kept alive
+                // by the recorded use.
+                hip_check(
+                    unsafe { hip.hipMemsetD8Async(d as sys::hipDeviceptr_t, value, bytes, raw) },
+                    "hipMemsetD8Async",
+                )
+            })
+            .map(|(completion, ())| completion)
+    }
+
+    /// Waits for a copy from or to pageable memory. If waiting fails, the
+    /// stream is synchronized as a last resort so the host memory is not
+    /// reused while the copy might still run.
+    fn finish_pageable(&self, completion: Result<Completion>) -> Result<()> {
+        let completion = completion?;
+        completion.wait().inspect_err(|_| {
+            if let Ok(hip) = self.device().activate() {
+                // SAFETY: the stream is live.
+                unsafe {
+                    hip.hipStreamSynchronize(self.inner.raw());
+                }
+            }
+        })
     }
 
     /// Copies `values` into `dst` from pageable memory and waits for the copy,
@@ -673,16 +797,14 @@ impl Stream {
         self.check_device(dst)?;
         let bytes = as_bytes(values);
         let d = dst.range(0, bytes.len())?;
-        self.memcpy(
+        let completion = self.memcpy(
+            &[dst],
             d,
             bytes.as_ptr() as usize,
             bytes.len(),
             sys::hipMemcpyHostToDevice,
-        )?;
-        let event = self.mark_used(&[dst])?;
-        event.synchronize().inspect_err(|_| {
-            let _ = self.synchronize();
-        })
+        );
+        self.finish_pageable(completion)
     }
 
     /// Copies the start of `src` into `values` and waits for the copy.
@@ -690,15 +812,13 @@ impl Stream {
         self.check_device(src)?;
         let bytes = as_bytes_mut(values);
         let s = src.range(0, bytes.len())?;
-        self.memcpy(
+        let completion = self.memcpy(
+            &[src],
             bytes.as_mut_ptr() as usize,
             s,
             bytes.len(),
             sys::hipMemcpyDeviceToHost,
-        )?;
-        let event = self.mark_used(&[src])?;
-        event.synchronize().inspect_err(|_| {
-            let _ = self.synchronize();
-        })
+        );
+        self.finish_pageable(completion)
     }
 }

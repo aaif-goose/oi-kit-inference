@@ -188,7 +188,7 @@ fn transfers_and_kernel(device: &Device, stream: &Stream) -> Result<(), Failure>
     );
     let _ = std::fs::remove_dir_all(&dir);
 
-    stream.copy_device_to_host(&dy, 0, &pinned, 0, n * 4)?;
+    stream.copy_device_to_host(&dy, 0, &mut pinned, 0, n * 4)?;
     let out = pinned.as_elements::<f32>()?;
     let bad = (0..n).find(|&i| (out[i] - (1.0 + 6.0 * i as f32)).abs() > 1e-3);
     if let Some(i) = bad {
@@ -212,15 +212,15 @@ fn events_and_retirement(device: &Device, stream: &Stream) -> Result<(), Failure
         stream.memset(&big, 0, n * 4, 0)?;
         stream.copy_device_to_device(&big, 0, &other, 0, n * 4)?;
     }
-    let event = stream.record()?;
+    let event = stream.completion();
     let pending = !event.is_complete()?;
     let class = saferocm::size_class(n * 4)?;
     let before = device.memory_stats();
     drop(big);
     let after_drop = device.memory_stats();
-    event.synchronize()?;
+    event.wait()?;
     let complete = event.is_complete()?;
-    device.poll_retired()?;
+    device.poll_retired();
     let after_poll = device.memory_stats();
     let reused = device.allocate_elements::<f32>(n)?;
     let after_reuse = device.memory_stats();
@@ -240,7 +240,7 @@ fn events_and_retirement(device: &Device, stream: &Stream) -> Result<(), Failure
     let second = Stream::new(device)?;
     let buffer = device.allocate_elements::<f32>(1024)?;
     stream.memset(&buffer, 0, 4096, 0x3f)?;
-    let marker = stream.record()?;
+    let marker = stream.completion();
     second.wait(&marker)?;
     let mut values = vec![0u8; 4096];
     second.download(&buffer, &mut values)?;
@@ -386,7 +386,7 @@ fn gemms(device: &Device, stream: &Stream) -> Result<(), Failure> {
                 let outcome = gemm.matmul(stream, &spec, &da, &db, &dc);
                 let (path, ok, worst) = match outcome {
                     Ok((event, path)) => {
-                        event.synchronize()?;
+                        event.wait()?;
                         let got = download_as(stream, dtype, &dc, c.len())?;
                         let mut worst = 0.0f32;
                         let mut ok = true;
