@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use saferocm_sys as sys;
 
 use crate::error::{c_string, hip_check, Result};
-use crate::kernel::Module;
+use crate::kernel::{Function, Module};
 use crate::memory::AllocatorState;
 use crate::sync::lock;
 
@@ -119,10 +119,14 @@ pub struct MemoryInfo {
     pub total: usize,
 }
 
+pub(crate) type FunctionKey = ([u8; 32], [u8; 32]);
+
 pub(crate) struct DeviceInner {
     pub(crate) info: DeviceInfo,
     pub(crate) allocator: Mutex<AllocatorState>,
     pub(crate) modules: Mutex<HashMap<[u8; 32], Arc<Module>>>,
+    /// Loaded functions keyed by source digest and compile-options digest.
+    pub(crate) functions: Mutex<HashMap<FunctionKey, Function>>,
     pub(crate) blas: OnceLock<std::result::Result<crate::gemm::BlasHandle, String>>,
     pub(crate) events: crate::stream::EventPool,
     failure: Mutex<Option<String>>,
@@ -187,6 +191,7 @@ impl Device {
             info,
             allocator: Mutex::new(AllocatorState::new(ordinal)),
             modules: Mutex::new(HashMap::new()),
+            functions: Mutex::new(HashMap::new()),
             blas: OnceLock::new(),
             events: Default::default(),
             failure: Mutex::new(None),

@@ -13,8 +13,9 @@ use crate::completion::Completion;
 use saferocm_sys as sys;
 
 use crate::device::Device;
+use crate::dtype::DType;
 use crate::error::{blas_check, mul, Error, Result};
-use crate::kernel::{check_extent, DType, KernelCompiler};
+use crate::kernel::{check_extent, KernelCompiler};
 use crate::kernels::{launch_gemm_fallback, FallbackGemm};
 use crate::memory::{DeviceBuffer, Tracked};
 use crate::stream::Stream;
@@ -24,7 +25,7 @@ use crate::sync::lock;
 pub const DEFAULT_WORKSPACE_LIMIT: usize = 32 << 20;
 
 /// A row-major batched matrix product `C = alpha * op(A) * op(B) + beta * C`
-/// with `float` accumulation. `op(A)` is `m x k`, `op(B)` is `k x n` and `C`
+/// with `float` accumulation for the dtypes in [`DType::GEMM`]. `op(A)` is `m x k`, `op(B)` is `k x n` and `C`
 /// is `m x n`, all densely packed within each batch. A transposed operand is
 /// stored as its transpose (`k x m` for A, `n x k` for B). All operands
 /// share `dtype`.
@@ -76,6 +77,7 @@ impl MatmulSpec {
     }
 
     fn validate(&self, a: &DeviceBuffer, b: &DeviceBuffer, c: &DeviceBuffer) -> Result<[usize; 3]> {
+        data_type(self.dtype)?;
         if self.m == 0 || self.n == 0 || self.k == 0 || self.batch == 0 {
             return Err(Error::InvalidArgument(
                 "GEMM extents must be positive".into(),
@@ -162,11 +164,14 @@ fn handle(device: &Device) -> std::result::Result<&BlasHandle, String> {
         .map_err(Clone::clone)
 }
 
-fn data_type(dtype: DType) -> sys::hipDataType {
+fn data_type(dtype: DType) -> Result<sys::hipDataType> {
     match dtype {
-        DType::F32 => sys::HIP_R_32F,
-        DType::F16 => sys::HIP_R_16F,
-        DType::BF16 => sys::HIP_R_16BF,
+        DType::F32 => Ok(sys::HIP_R_32F),
+        DType::F16 => Ok(sys::HIP_R_16F),
+        DType::BF16 => Ok(sys::HIP_R_16BF),
+        other => Err(Error::InvalidArgument(format!(
+            "GEMM does not support {other}"
+        ))),
     }
 }
 
@@ -210,12 +215,13 @@ fn layout(
     batch: i32,
     stride: i64,
 ) -> Result<Layout> {
+    let data_type = data_type(dtype)?;
     let mut raw = std::ptr::null_mut();
     let ld = i64::try_from(ld).map_err(|_| Error::Overflow("leading dimension"))?;
     // SAFETY: valid out-pointer.
     blas_check(
         unsafe {
-            lt.hipblasLtMatrixLayoutCreate(&mut raw, data_type(dtype), rows as u64, cols as u64, ld)
+            lt.hipblasLtMatrixLayoutCreate(&mut raw, data_type, rows as u64, cols as u64, ld)
         },
         "hipblasLtMatrixLayoutCreate",
     )?;
