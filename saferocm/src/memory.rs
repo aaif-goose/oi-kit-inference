@@ -140,6 +140,43 @@ pub struct MemoryStats {
     pub staging_waits: u64,
 }
 
+/// Bounds of one device's allocator.
+///
+/// `cache_limit` bounds the bytes kept in the size-class cache: an
+/// allocation released beyond it is freed instead of cached.
+/// `retiring_limit` bounds the bytes of dropped buffers whose last use has
+/// not completed yet: an allocation that misses the cache while more than
+/// this many bytes are retiring first waits on the host for the oldest
+/// retiring buffers until the retiring bytes are back within the limit, so a
+/// host that enqueues faster than the device runs cannot grow device memory
+/// with queued temporaries. `None` leaves either unbounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocatorPolicy {
+    pub cache_limit: Option<usize>,
+    pub retiring_limit: Option<usize>,
+}
+
+impl AllocatorPolicy {
+    /// No cache bound and no backpressure.
+    pub const UNBOUNDED: Self = Self {
+        cache_limit: None,
+        retiring_limit: None,
+    };
+
+    /// The default policy for a device with `total_bytes` of memory of
+    /// which `free_bytes` are free: with `basis` the smaller of the two,
+    /// the cache holds at most `basis / 4` and retiring buffers at most
+    /// `basis / 32` (at least 2 MiB) before an allocation that misses the
+    /// cache waits for them.
+    pub fn for_device_memory(total_bytes: usize, free_bytes: usize) -> Self {
+        let basis = total_bytes.min(free_bytes);
+        Self {
+            cache_limit: Some(basis / 4),
+            retiring_limit: Some((basis / 32).max(LARGE_GRANULE)),
+        }
+    }
+}
+
 enum Retained {
     Device { ptr: usize, class: usize },
     Host { ptr: usize, len: usize },
@@ -152,7 +189,7 @@ pub(crate) struct AllocatorState {
     deferred: DeferredQueue<Completion, Retained>,
     /// Pointers whose `hipFree` failed; their bytes count as quarantined.
     lost: Vec<usize>,
-    cache_limit: Option<usize>,
+    policy: AllocatorPolicy,
     stats: MemoryStats,
 }
 
@@ -162,13 +199,13 @@ pub(crate) struct AllocatorState {
 struct Released(#[allow(dead_code)] Vec<Box<dyn Any + Send>>);
 
 impl AllocatorState {
-    pub(crate) fn new(ordinal: i32) -> Self {
+    pub(crate) fn new(ordinal: i32, policy: AllocatorPolicy) -> Self {
         Self {
             ordinal,
             cache: BTreeMap::new(),
             deferred: DeferredQueue::default(),
             lost: Vec::new(),
-            cache_limit: None,
+            policy,
             stats: MemoryStats::default(),
         }
     }
@@ -193,6 +230,7 @@ impl AllocatorState {
 
     fn release_to_cache(&mut self, ptr: usize, class: usize) {
         let over_limit = self
+            .policy
             .cache_limit
             .is_some_and(|limit| self.stats.cached_bytes.saturating_add(class) > limit);
         if over_limit {
@@ -254,6 +292,18 @@ impl AllocatorState {
             .collect()
     }
 
+    /// The completion of the oldest retiring device buffer, if the retiring
+    /// bytes exceed the policy's limit.
+    fn over_retiring_limit(&self) -> Option<Completion> {
+        let limit = self.policy.retiring_limit?;
+        if self.stats.retiring_bytes <= limit {
+            return None;
+        }
+        self.deferred
+            .oldest(|payload| matches!(payload, Retained::Device { .. }))
+            .cloned()
+    }
+
     /// Frees every cached allocation. Continues past failures and returns
     /// the bytes released and the first failure.
     fn trim(&mut self) -> (usize, Option<Error>) {
@@ -287,11 +337,16 @@ impl AllocatorState {
         Ok(ptr as usize)
     }
 
+    fn cached(&mut self, class: usize) -> Option<usize> {
+        let ptr = self.cache.get_mut(&class).and_then(Vec::pop)?;
+        self.stats.cached_bytes -= class;
+        self.stats.cache_hits += 1;
+        Some(ptr)
+    }
+
     fn allocate(&mut self, class: usize, released: &mut Vec<Released>) -> Result<usize> {
         released.push(self.poll().1);
-        if let Some(ptr) = self.cache.get_mut(&class).and_then(Vec::pop) {
-            self.stats.cached_bytes -= class;
-            self.stats.cache_hits += 1;
+        if let Some(ptr) = self.cached(class) {
             return Ok(ptr);
         }
         self.stats.cache_misses += 1;
@@ -493,10 +548,27 @@ impl Device {
     }
 
     /// Allocates `len` bytes of device memory.
+    ///
+    /// A request the cache cannot serve while the retiring bytes exceed the
+    /// policy's `retiring_limit` first waits on the host for the oldest
+    /// retiring buffers (see [`AllocatorPolicy`]); these waits are counted in
+    /// [`crate::EventStats::host_waits`]. Out of memory is reported as an
+    /// error for which [`Error::is_out_of_memory`] holds, after waiting for
+    /// every retiring buffer, trimming the cache and retrying once.
     pub fn allocate(&self, len: usize) -> Result<DeviceBuffer> {
         let class = size_class(len)?;
         let mut released = Vec::new();
         let mut state = self.allocator();
+        released.push(state.poll().1);
+        if !state.cache.get(&class).is_some_and(|ptrs| !ptrs.is_empty()) {
+            while let Some(oldest) = state.over_retiring_limit() {
+                drop(state);
+                // A failure is quarantined by the poll below.
+                let _ = oldest.wait();
+                state = self.allocator();
+                released.push(state.poll().1);
+            }
+        }
         let mut allocated = state.allocate(class, &mut released);
         if allocated.as_ref().is_err_and(Error::is_out_of_memory) {
             // Wait for the deferred work without the lock, so other threads
@@ -583,18 +655,40 @@ impl Device {
         error.map_or(Ok(freed), Err)
     }
 
-    /// The limit set with [`Self::set_cache_limit`], or `None` when the
-    /// cache is unbounded.
+    /// The cache limit of the allocator policy, or `None` when the cache
+    /// is unbounded. The default is derived from the device's memory (see
+    /// [`AllocatorPolicy::for_device_memory`]).
     pub fn cache_limit(&self) -> Option<usize> {
-        self.allocator().cache_limit
+        self.allocator().policy.cache_limit
     }
 
     /// Limits the bytes kept in the cache. Allocations released beyond the
     /// limit are freed instead of cached. `None` removes the limit.
     pub fn set_cache_limit(&self, limit: Option<usize>) -> Result<()> {
+        let policy = AllocatorPolicy {
+            cache_limit: limit,
+            ..self.allocator_policy()
+        };
+        self.set_allocator_policy(policy)
+    }
+
+    /// The allocator's current bounds. A device starts with
+    /// [`AllocatorPolicy::for_device_memory`] of its total memory and the
+    /// memory free when it was first opened in this process.
+    pub fn allocator_policy(&self) -> AllocatorPolicy {
+        self.allocator().policy
+    }
+
+    /// Replaces the allocator's bounds, for example with
+    /// [`AllocatorPolicy::UNBOUNDED`] or a policy derived from a smaller
+    /// memory size. A cache above the new limit is trimmed.
+    pub fn set_allocator_policy(&self, policy: AllocatorPolicy) -> Result<()> {
         let mut state = self.allocator();
-        state.cache_limit = limit;
-        if limit.is_some_and(|limit| state.stats.cached_bytes > limit) {
+        state.policy = policy;
+        if policy
+            .cache_limit
+            .is_some_and(|limit| state.stats.cached_bytes > limit)
+        {
             if let (_, Some(error)) = state.trim() {
                 return Err(error);
             }

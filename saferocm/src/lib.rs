@@ -34,6 +34,6 @@ pub use kernel::{
     KernelSource, KernelTemplate, KernelValue, LaunchConfig, TemplateArg,
     MAX_KERNEL_ARGUMENT_BYTES,
 };
-pub use memory::{size_class, DeviceBuffer, MemoryStats, PinnedBuffer, Pod};
+pub use memory::{size_class, AllocatorPolicy, DeviceBuffer, MemoryStats, PinnedBuffer, Pod};
 pub use saferocm_sys as sys;
 pub use stream::{EventStats, Stream};
