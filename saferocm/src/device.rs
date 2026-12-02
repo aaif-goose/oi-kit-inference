@@ -233,6 +233,7 @@ impl Device {
     /// Blocks until all work on this device completes.
     pub fn synchronize(&self) -> Result<()> {
         let hip = self.activate()?;
+        self.count_host_wait();
         // SAFETY: plain call.
         hip_check(
             unsafe { hip.hipDeviceSynchronize() },

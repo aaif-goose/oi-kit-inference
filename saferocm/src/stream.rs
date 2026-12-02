@@ -63,12 +63,17 @@ pub struct EventStats {
     pub created: u64,
     /// Events idle in the pool.
     pub pooled: usize,
+    /// Times the host blocked on submitted work of this device: a wait on a
+    /// completion point not yet known to be complete (including readbacks
+    /// and staging waits), or a device synchronization.
+    pub host_waits: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct EventPool {
     free: Mutex<Vec<usize>>,
     created: AtomicU64,
+    host_waits: AtomicU64,
 }
 
 impl Device {
@@ -103,7 +108,12 @@ impl Device {
         EventStats {
             created: self.inner.events.created.load(Ordering::Relaxed),
             pooled: lock(&self.inner.events.free).len(),
+            host_waits: self.inner.events.host_waits.load(Ordering::Relaxed),
         }
+    }
+
+    pub(crate) fn count_host_wait(&self) {
+        self.inner.events.host_waits.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -232,6 +242,9 @@ impl StreamInner {
 
     /// Blocks until submission `seq` completes.
     pub(crate) fn wait(&self, seq: u64) -> Result<()> {
+        if seq > self.completed.load(Ordering::Acquire) {
+            self.device.count_host_wait();
+        }
         loop {
             match self.status(seq) {
                 Status::Complete => return Ok(()),
@@ -328,6 +341,16 @@ impl Drop for StreamInner {
 #[derive(Clone)]
 pub struct Stream {
     pub(crate) inner: Arc<StreamInner>,
+}
+
+impl std::fmt::Debug for Stream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stream")
+            .field("device", &self.inner.device.ordinal())
+            .field("id", &self.inner.id)
+            .field("tail", &self.inner.tail())
+            .finish()
+    }
 }
 
 impl Stream {

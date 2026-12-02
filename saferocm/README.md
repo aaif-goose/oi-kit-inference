@@ -23,7 +23,11 @@ an error.
   Each stream advances a completed watermark by polling its recorded events
   in order and returns completed ones to the pool. With 32 events in flight
   a stream re-records its newest event when nothing else holds it, so the
-  number of events stays bounded without blocking.
+  number of events stays bounded without blocking. `Device::event_stats`
+  reports the events created and pooled and counts host waits: every time
+  the host blocks on a completion point not yet known to be complete
+  (waits, readbacks, staging waits) or synchronizes the device, so callers
+  can check that a sequence of submissions never waited.
 - **Retention and failure.** `Device::retain_until(completion, value)` keeps
   any value until the completion is releasable: its work completed without
   failure. A failed event or recording fails its stream from that sequence
@@ -46,7 +50,8 @@ it shares one allocator over plain `hipMalloc`/`hipFree`. Requests are
 rounded to size classes (powers of two up to 1 MiB, then multiples of 2 MiB),
 and released allocations are kept in a per-class cache. `MemoryStats` reports
 active, retiring, cached and reserved bytes. `Device::trim_cache` returns
-cached memory to HIP, and `Device::set_cache_limit` bounds the cache. On
+cached memory to HIP, and `Device::set_cache_limit` bounds the cache
+(`Device::cache_limit` reports the bound). On
 `hipErrorOutOfMemory` the allocator waits for retiring memory, trims the
 cache and retries once.
 

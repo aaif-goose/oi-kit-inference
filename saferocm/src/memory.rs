@@ -551,6 +551,12 @@ impl Device {
         error.map_or(Ok(freed), Err)
     }
 
+    /// The limit set with [`Self::set_cache_limit`], or `None` when the
+    /// cache is unbounded.
+    pub fn cache_limit(&self) -> Option<usize> {
+        self.allocator().cache_limit
+    }
+
     /// Limits the bytes kept in the cache. Allocations released beyond the
     /// limit are freed instead of cached. `None` removes the limit.
     pub fn set_cache_limit(&self, limit: Option<usize>) -> Result<()> {
