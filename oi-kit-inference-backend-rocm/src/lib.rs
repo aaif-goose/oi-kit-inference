@@ -17,9 +17,10 @@
 //! page-locked host memory or on disk as the neutral residency ledger
 //! decides, uploading copies without waiting. Text invocations
 //! ([`RocmTextScope`]) own the index faults of their work and release their
-//! resources after it completed. Native failures are reported as the
-//! neutral `BackendFailure`, attached as the source of the tensor
-//! contract's errors ([`backend_failure`], [`into_failure`]).
+//! resources after it completed; token ids are uploaded without waiting
+//! ([`upload_token_ids`]). Native failures are reported as the neutral
+//! `BackendFailure`, attached as the source of the tensor contract's errors
+//! ([`backend_failure`], [`into_failure`]).
 
 mod attention;
 mod backend;
@@ -30,6 +31,7 @@ mod completion;
 mod device;
 mod error;
 mod grouped;
+mod input_transfer;
 mod intervention;
 mod memory;
 mod operators;
@@ -53,6 +55,7 @@ pub use completion::RocmCompletion;
 pub use device::{CachePrefixCopies, OperandPromotions, RocmContext, RocmPlacement};
 pub use error::{backend_failure, into_failure};
 pub use grouped::{RocmGatedProductGroups, RocmLinearGroups, RocmRelu2Groups, RocmSelector};
+pub use input_transfer::{upload_token_ids, RocmInputInspector, RocmPromptTransfer};
 pub use intervention::{intervention_mechanisms, RocmInterventionCosts};
 pub use operators::{RocmEmbedding, RocmLinear, RocmNormalization};
 pub use residency::{
