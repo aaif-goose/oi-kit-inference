@@ -197,11 +197,11 @@ pub(crate) fn launch_gemm_fallback(
     let (function, _) =
         device.load_kernel(gemm_fallback_source(gemm.dtype)?, &KernelCompiler::global())?;
     let mut args = KernelArgs::new();
-    args.buffer_at(gemm.a.0, gemm.a.1)?
-        .buffer_at(gemm.b.0, gemm.b.1)?
+    args.input_at(gemm.a.0, gemm.a.1)?
+        .input_at(gemm.b.0, gemm.b.1)?
         .buffer_at(gemm.c.0, gemm.c.1)?;
     match gemm.bias {
-        Some((buffer, offset)) => args.buffer_at(buffer, offset)?,
+        Some((buffer, offset)) => args.input_at(buffer, offset)?,
         None => args.value(0u64),
     };
     args.value(int(gemm.m, "gemm m")?)

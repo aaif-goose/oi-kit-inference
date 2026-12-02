@@ -6,7 +6,9 @@
 //! (pooled HIP events) are recorded only at sequence points that something
 //! depends on. [`Watermark`] keeps the recorded markers in order and advances
 //! the stream's completed watermark by polling them. [`UseSet`] remembers the
-//! highest sequence number per stream at which a resource was used.
+//! highest sequence number per stream at which a resource was used; a
+//! resource keeps one for all uses and one for writes, so that a submission
+//! can be ordered after conflicting work of other streams.
 //! [`DeferredQueue`] holds values until their completion becomes releasable,
 //! and quarantines them when it fails.
 //!
@@ -181,6 +183,95 @@ impl<M: Marker> Watermark<M> {
     }
 }
 
+/// A list that keeps one element inline and moves to the heap only for a
+/// second one, so the common single-stream case allocates nothing.
+#[derive(Default)]
+pub(crate) enum SmallList<T> {
+    #[default]
+    Empty,
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T: Clone> Clone for SmallList<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::One(item) => Self::One(item.clone()),
+            Self::Many(items) => Self::Many(items.clone()),
+        }
+    }
+}
+
+impl<T> SmallList<T> {
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Empty => &[],
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(items) => items,
+        }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(item) => std::slice::from_mut(item),
+            Self::Many(items) => items,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub(crate) fn push(&mut self, item: T) {
+        match std::mem::take(self) {
+            Self::Empty => *self = Self::One(item),
+            Self::One(first) => *self = Self::Many(vec![first, item]),
+            Self::Many(mut items) => {
+                items.push(item);
+                *self = Self::Many(items);
+            }
+        }
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        match self {
+            Self::Empty => {}
+            Self::One(item) => {
+                if !keep(item) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(items) => items.retain(keep),
+        }
+    }
+
+    /// Removes the first element, if any.
+    pub(crate) fn remove_first(&mut self) {
+        match self {
+            Self::Empty => {}
+            Self::One(_) => *self = Self::Empty,
+            Self::Many(items) => {
+                items.remove(0);
+            }
+        }
+    }
+}
+
+impl<T> IntoIterator for SmallList<T> {
+    type Item = T;
+    type IntoIter = std::iter::Chain<std::option::IntoIter<T>, std::vec::IntoIter<T>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => None.into_iter().chain(Vec::new()),
+            Self::One(item) => Some(item).into_iter().chain(Vec::new()),
+            Self::Many(items) => None.into_iter().chain(items),
+        }
+    }
+}
+
 /// A stream as seen by use tracking.
 pub(crate) trait Timeline {
     fn id(&self) -> u64;
@@ -188,15 +279,23 @@ pub(crate) trait Timeline {
     fn completed(&self) -> u64;
 }
 
+/// How a submission uses a resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    Read,
+    /// Written, and possibly read.
+    Write,
+}
+
 /// The last use of a resource on each stream: the maximum sequence number.
 pub(crate) struct UseSet<K> {
-    entries: Vec<(K, u64)>,
+    entries: SmallList<(K, u64)>,
 }
 
 impl<K> Default for UseSet<K> {
     fn default() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: SmallList::Empty,
         }
     }
 }
@@ -205,28 +304,42 @@ impl<K: Timeline> UseSet<K> {
     /// Records a use at `seq` on `stream`, keeping the maximum per stream so
     /// that a late-arriving older use never hides a newer one. Entries whose
     /// stream already completed past their use are dropped.
-    pub(crate) fn record(&mut self, stream: K, seq: u64) {
+    pub(crate) fn record(&mut self, stream: &K, seq: u64)
+    where
+        K: Clone,
+    {
         self.entries
             .retain(|(other, used)| *used > other.completed());
         match self
             .entries
+            .as_mut_slice()
             .iter_mut()
             .find(|(other, _)| other.id() == stream.id())
         {
             Some(slot) => slot.1 = slot.1.max(seq),
             None => {
                 if seq > stream.completed() {
-                    self.entries.push((stream, seq));
+                    self.entries.push((stream.clone(), seq));
                 }
             }
         }
     }
 
-    pub(crate) fn take(&mut self) -> Vec<(K, u64)> {
+    /// Calls `found` for every use on a stream other than `stream` that is
+    /// not known to be complete.
+    pub(crate) fn others(&self, stream: u64, mut found: impl FnMut(&K, u64)) {
+        for (other, used) in self.entries.as_slice() {
+            if other.id() != stream && *used > other.completed() {
+                found(other, *used);
+            }
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> SmallList<(K, u64)> {
         std::mem::take(&mut self.entries)
     }
 
-    pub(crate) fn snapshot(&self) -> Vec<(K, u64)>
+    pub(crate) fn snapshot(&self) -> SmallList<(K, u64)>
     where
         K: Clone,
     {

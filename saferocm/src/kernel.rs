@@ -25,6 +25,7 @@ use crate::error::{c_string, hip_check, hiprtc_check, Error, Result};
 use crate::memory::{DeviceBuffer, Tracked};
 use crate::stream::Stream;
 use crate::sync::lock;
+use crate::timeline::Access;
 
 /// A self-contained HIP kernel source with one `extern "C"` entry point.
 ///
@@ -571,13 +572,16 @@ const CHUNK: usize = std::mem::size_of::<Chunk>();
 /// type. Pointers to the arguments, as `kernelParams` expects them, are
 /// built from the offsets just before the launch and live until
 /// `hipModuleLaunchKernel` returns. Buffers passed as arguments are kept and
-/// recorded as used by the launch.
+/// recorded as used by the launch: those passed with [`Self::input`] or
+/// [`Self::input_at`] as read, all others as written. The launch is ordered
+/// after other streams' pending writes of the buffers it reads and after
+/// every pending use of the buffers it writes.
 #[derive(Default)]
 pub struct KernelArgs {
     storage: Vec<Chunk>,
     len: usize,
     offsets: Vec<usize>,
-    buffers: Vec<DeviceBuffer>,
+    buffers: Vec<(DeviceBuffer, Access)>,
     invalid: Option<String>,
 }
 
@@ -624,16 +628,33 @@ impl KernelArgs {
         self
     }
 
-    /// Appends a device pointer to the start of `buffer`.
+    /// Appends a device pointer to the start of `buffer`, which the kernel
+    /// may write.
     pub fn buffer(&mut self, buffer: &DeviceBuffer) -> &mut Self {
-        self.buffers.push(buffer.clone());
+        self.buffers.push((buffer.clone(), Access::Write));
         self.value(buffer.device_ptr() as u64)
     }
 
-    /// Appends a device pointer to byte `offset` of `buffer`.
+    /// Appends a device pointer to byte `offset` of `buffer`, which the
+    /// kernel may write.
     pub fn buffer_at(&mut self, buffer: &DeviceBuffer, offset: usize) -> Result<&mut Self> {
         let address = buffer.range(offset, 0)?;
-        self.buffers.push(buffer.clone());
+        self.buffers.push((buffer.clone(), Access::Write));
+        Ok(self.value(address as u64))
+    }
+
+    /// Appends a device pointer to the start of `buffer`, which the kernel
+    /// only reads.
+    pub fn input(&mut self, buffer: &DeviceBuffer) -> &mut Self {
+        self.buffers.push((buffer.clone(), Access::Read));
+        self.value(buffer.device_ptr() as u64)
+    }
+
+    /// Appends a device pointer to byte `offset` of `buffer`, which the
+    /// kernel only reads.
+    pub fn input_at(&mut self, buffer: &DeviceBuffer, offset: usize) -> Result<&mut Self> {
+        let address = buffer.range(offset, 0)?;
+        self.buffers.push((buffer.clone(), Access::Read));
         Ok(self.value(address as u64))
     }
 
@@ -687,12 +708,13 @@ impl Function {
     }
 
     /// Launches the kernel on `stream` and records the use of every buffer
-    /// argument.
+    /// argument, after ordering the stream behind conflicting work of other
+    /// streams on those buffers (see [`KernelArgs`]).
     ///
     /// # Safety
     /// `args` must match the kernel's parameter list in count, order and
     /// type, and the kernel must only access memory within the buffers it is
-    /// given.
+    /// given and write only buffers not passed as inputs.
     pub unsafe fn launch(
         &self,
         stream: &Stream,
@@ -705,7 +727,7 @@ impl Function {
                 stream.device().ordinal(),
             ));
         }
-        for buffer in &args.buffers {
+        for (buffer, _) in &args.buffers {
             stream.device().same_as(buffer.device())?;
         }
         let threads = config
@@ -727,7 +749,11 @@ impl Function {
             .iter()
             .map(|&offset| unsafe { base.add(offset) }.cast_mut().cast())
             .collect();
-        let tracked: Vec<&dyn Tracked> = args.buffers.iter().map(|b| b as &dyn Tracked).collect();
+        let tracked: Vec<(&dyn Tracked, Access)> = args
+            .buffers
+            .iter()
+            .map(|(buffer, access)| (buffer as &dyn Tracked, *access))
+            .collect();
         stream
             .inner
             .submit(&tracked, |hip, raw| {

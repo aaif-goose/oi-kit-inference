@@ -32,15 +32,15 @@
 //!   including interleaved views whose spans overlap but whose elements are
 //!   disjoint, is rejected conservatively.
 //!
-//! Ordering is the stream's job, as for reads. Work on one stream executes
-//! in submission order, so a read enqueued before a write on the same stream
-//! sees the old values and one enqueued after sees the new ones. Across
-//! streams the caller orders work with [`Stream::wait`]: a write on stream B
-//! of elements that stream A reads or writes needs `B.wait(&completion_of_A)`
-//! first, and a read on A of B's write needs the converse. Disjoint regions
-//! of one buffer (earlier cache tokens read on A while new tokens are
-//! written on B) need no ordering between each other. Buffer lifetime does
-//! not depend on this ordering: every use on every stream keeps the
+//! Work on one stream executes in submission order, so a read enqueued
+//! before a write on the same stream sees the old values and one enqueued
+//! after sees the new ones. Across streams the order of submission is kept
+//! automatically: an operation on stream B that reads a buffer with a
+//! pending write on stream A, or writes a buffer with any pending use on A,
+//! is ordered on the device after that work (see the crate README). The
+//! tracking is per buffer, not per element, so disjoint regions of one
+//! buffer written on different streams are ordered as well. Buffer lifetime
+//! does not depend on this ordering: every use on every stream keeps the
 //! allocation alive.
 //!
 //! Every operation enqueues on the given [`Stream`] and returns without
@@ -773,9 +773,13 @@ fn prepare_write(
     let kernel = kernel(rank);
     let mut args = KernelArgs::new();
     let operands = std::iter::once(&*dst).chain(inputs.iter().copied());
-    for (operand, layout) in operands.zip(&layouts) {
+    for (index, (operand, layout)) in operands.zip(&layouts).enumerate() {
         let offset = mul(layout.offset(), operand.dtype.size(), "operand offset")?;
-        args.buffer_at(&operand.buffer, offset)?;
+        if index == 0 {
+            args.buffer_at(&operand.buffer, offset)?;
+        } else {
+            args.input_at(&operand.buffer, offset)?;
+        }
     }
     let value_width = inputs.first().map_or(dst.dtype, |a| a.dtype).size();
     match right {

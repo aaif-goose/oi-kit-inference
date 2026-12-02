@@ -364,7 +364,11 @@ fn run(
     let (function, _) = device.load_kernel(kernel.source()?, &KernelCompiler::global())?;
     let launch = |stage: i32, group: u32, segs: u64, seg_len: u64| -> Result<Completion> {
         let mut args = KernelArgs::new();
-        push_pointer(&mut args, Some(operands.input))?;
+        let input = operands.input;
+        args.input_at(
+            &input.buffer,
+            mul(input.layout.offset(), input.dtype.size(), "operand offset")?,
+        )?;
         push_pointer(&mut args, Some(operands.out0))?;
         push_pointer(&mut args, operands.out1)?;
         push_scratch(&mut args, part.as_ref());

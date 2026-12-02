@@ -5,11 +5,11 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::stream::StreamInner;
-use crate::timeline::{Releasable, Status};
+use crate::timeline::{Releasable, SmallList, Status};
 
 struct CompletionInner {
     /// At most one sequence point per stream.
-    points: Vec<(Arc<StreamInner>, u64)>,
+    points: SmallList<(Arc<StreamInner>, u64)>,
 }
 
 /// The completion of submitted work: a set of `(stream, sequence number)`
@@ -32,6 +32,7 @@ impl std::fmt::Debug for Completion {
         let points: Vec<(u64, u64)> = self
             .inner
             .points
+            .as_slice()
             .iter()
             .map(|(stream, seq)| (stream.id(), *seq))
             .collect();
@@ -44,16 +45,16 @@ impl std::fmt::Debug for Completion {
 impl Completion {
     pub(crate) fn point(stream: Arc<StreamInner>, seq: u64) -> Self {
         let points = if seq == 0 {
-            Vec::new()
+            SmallList::Empty
         } else {
-            vec![(stream, seq)]
+            SmallList::One((stream, seq))
         };
         Self::from_points(points)
     }
 
     /// Builds a completion from per-stream points, which must name each
     /// stream at most once.
-    pub(crate) fn from_points(points: Vec<(Arc<StreamInner>, u64)>) -> Self {
+    pub(crate) fn from_points(points: SmallList<(Arc<StreamInner>, u64)>) -> Self {
         Self {
             inner: Arc::new(CompletionInner { points }),
         }
@@ -61,15 +62,16 @@ impl Completion {
 
     /// A completion that is already complete.
     pub fn ready() -> Self {
-        Self::from_points(Vec::new())
+        Self::from_points(SmallList::Empty)
     }
 
     /// The completion of all of `completions`: the latest point per stream.
     pub fn join<'a>(completions: impl IntoIterator<Item = &'a Completion>) -> Self {
-        let mut points: Vec<(Arc<StreamInner>, u64)> = Vec::new();
+        let mut points: SmallList<(Arc<StreamInner>, u64)> = SmallList::Empty;
         for completion in completions {
-            for (stream, seq) in &completion.inner.points {
+            for (stream, seq) in completion.inner.points.as_slice() {
                 match points
+                    .as_mut_slice()
                     .iter_mut()
                     .find(|(other, _)| other.id() == stream.id())
                 {
@@ -82,13 +84,13 @@ impl Completion {
     }
 
     pub(crate) fn points(&self) -> &[(Arc<StreamInner>, u64)] {
-        &self.inner.points
+        self.inner.points.as_slice()
     }
 
     /// Records events covering every point, so that the completion can be
     /// observed later.
     pub(crate) fn ensure_recorded(&self) {
-        for (stream, seq) in &self.inner.points {
+        for (stream, seq) in self.inner.points.as_slice() {
             stream.ensure_recorded(*seq);
         }
     }
@@ -96,6 +98,7 @@ impl Completion {
     pub(crate) fn status(&self) -> Status {
         self.inner
             .points
+            .as_slice()
             .iter()
             .fold(Status::Complete, |status, (stream, seq)| {
                 status.and(stream.status(*seq))
@@ -114,7 +117,7 @@ impl Completion {
 
     /// Blocks until the submitted work completes.
     pub fn wait(&self) -> Result<()> {
-        for (stream, seq) in &self.inner.points {
+        for (stream, seq) in self.inner.points.as_slice() {
             stream.wait(*seq)?;
         }
         Ok(())

@@ -450,7 +450,10 @@ impl Array {
             args.buffer_at(&array.buffer, offset)?;
             Ok(())
         };
-        pointer(&mut args, self)?;
+        args.input_at(
+            &self.buffer,
+            mul(self.layout.offset(), self.dtype.size(), "operand offset")?,
+        )?;
         pointer(&mut args, values)?;
         if mode == UNIQUE {
             args.value(0u64);

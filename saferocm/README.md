@@ -34,6 +34,31 @@ an error.
   number on. Failure is sticky: affected completions report the error forever, never become
   releasable, and the values and memory retained until them are
   quarantined. `Device::failure` reports the first failure on the device.
+- **Cross-stream ordering.** Each buffer (and pinned host buffer) keeps,
+  per stream, the sequence number of its last use and of its last write.
+  Before a submission is enqueued, its stream is ordered on the device
+  (`hipStreamWaitEvent`, no host wait) after the conflicting work of other
+  streams: a read after their pending writes, a write after all their
+  pending uses (reads and writes). Reads never order streams after each
+  other, so a weight read by several streams creates no dependency between
+  them. Kernel arguments passed with `KernelArgs::input`/`input_at` count
+  as reads and all other buffer arguments as writes; copies read their
+  source and write their destination. Entries are dropped once their
+  stream's completed watermark passes them, so a buffer holds at most one
+  entry per stream with pending work, and each stream remembers the last
+  16 producer points it was ordered after so a repeated read of the same
+  pending write waits once. On a single stream the check finds nothing:
+  one extra lock of the buffer's use record per operand and no event.
+  Ordering is established against submissions that returned before this
+  one started; two threads that submit conflicting work at the same time
+  get one of the two orders. Buffers are device-local (every operation
+  rejects operands of another device), so conflicts on device memory are
+  always on one device. A pinned host buffer can be used from several
+  devices: a use that conflicts with pending work of a stream on another
+  device fails with `DeviceMismatch` before anything is enqueued; the
+  caller waits for the producer's completion on the host first (a
+  host-mediated hand-off). `Stream::wait` remains available for ordering
+  that is not expressed through a buffer.
 - **Explicit devices.** Every object carries its `Device`, and every entry
   point selects that device for the calling thread before calling HIP, so no
   API depends on the thread's current device.
@@ -196,8 +221,8 @@ view of a larger buffer.
   A destination that addresses an element twice, and an input in the same
   allocation whose byte span overlaps the destination without reading
   exactly the element written at each index, are rejected. Cross-stream
-  ordering of writes is the caller's, through `Stream::wait`, as for reads.
-  The module documentation of `array` states the full contract.
+  ordering of reads and writes is automatic (see "Execution model"). The module documentation of `array` states the full
+  contract.
 - **Indexing.** `take` (index select: the axis is replaced by the index
   array's shape), `take_along_axis`, `index_put` and `scatter_along_axis`
   (their inverses, writing into an existing array), `masked_scatter`,
