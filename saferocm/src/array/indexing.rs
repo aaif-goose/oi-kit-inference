@@ -657,6 +657,12 @@ fn push_operand(args: &mut KernelArgs, array: &Array) -> Result<()> {
     Ok(())
 }
 
+fn push_input(args: &mut KernelArgs, array: &Array) -> Result<()> {
+    let offset = mul(array.layout.offset(), array.dtype.size(), "operand offset")?;
+    args.input_at(&array.buffer, offset)?;
+    Ok(())
+}
+
 fn push_status(args: &mut KernelArgs, status: Option<&IndexStatus>) -> Result<()> {
     match status {
         Some(status) => push_operand(args, &status.word),
@@ -787,8 +793,8 @@ fn gather_prepare(
     }
     let mut args = KernelArgs::new();
     push_operand(&mut args, dst)?;
-    push_operand(&mut args, src)?;
-    push_operand(&mut args, indices)?;
+    push_input(&mut args, src)?;
+    push_input(&mut args, indices)?;
     push_status(&mut args, status)?;
     args.value(to_i64(axis_len, "axis length")?);
     args.value(axis_stride);
@@ -1018,7 +1024,7 @@ impl Array {
             return Ok(Completion::ready());
         }
         let mut args = KernelArgs::new();
-        push_operand(&mut args, self)?;
+        push_input(&mut args, self)?;
         push_status(&mut args, Some(status))?;
         args.value(to_i64(len, "axis length")?);
         args.value(n as u64);
@@ -1144,9 +1150,9 @@ impl Array {
         let mut args = KernelArgs::new();
         let mut values_view = values.clone();
         values_view.layout = plan.values;
-        push_operand(&mut args, &values_view)?;
+        push_input(&mut args, &values_view)?;
         push_operand(&mut args, self)?;
-        push_operand(&mut args, plan.indices)?;
+        push_input(&mut args, plan.indices)?;
         match &claims {
             Some(claims) => push_operand(&mut args, claims)?,
             None => {
@@ -1245,7 +1251,7 @@ impl Array {
         };
         let positions = Array::empty(stream.device(), DType::I64, mask.shape())?;
         let mut args = KernelArgs::new();
-        push_operand(&mut args, &mask)?;
+        push_input(&mut args, &mask)?;
         push_operand(&mut args, &positions)?;
         push_status(&mut args, status)?;
         args.value(count as u64);
@@ -1409,7 +1415,7 @@ impl Array {
             // rejected padding an empty axis).
             args.value(0u64);
         } else {
-            push_operand(&mut args, self)?;
+            push_input(&mut args, self)?;
         }
         let bits = match mode {
             PadMode::Constant(value) => value.to_bits(self.dtype),

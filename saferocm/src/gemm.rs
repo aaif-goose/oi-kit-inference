@@ -24,6 +24,7 @@ use crate::kernels::{launch_gemm_fallback, FallbackGemm, FALLBACK_GEMM_TILE};
 use crate::memory::{DeviceBuffer, Tracked};
 use crate::stream::Stream;
 use crate::sync::lock;
+use crate::timeline::Access;
 
 /// Workspace limit offered to the hipBLASLt heuristic.
 const WORKSPACE_LIMIT: usize = 32 << 20;
@@ -651,13 +652,16 @@ impl Gemm {
         } else {
             None
         };
-        let mut tracked: Vec<&dyn Tracked> =
-            vec![problem.a.buffer, problem.b.buffer, problem.c.buffer];
+        let mut tracked: Vec<(&dyn Tracked, Access)> = vec![
+            (problem.a.buffer, Access::Read),
+            (problem.b.buffer, Access::Read),
+            (problem.c.buffer, Access::Write),
+        ];
         if let Some((bias, _)) = problem.bias {
-            tracked.push(bias);
+            tracked.push((bias, Access::Read));
         }
         if let Some(workspace) = &workspace {
-            tracked.push(workspace);
+            tracked.push((workspace, Access::Write));
         }
         let address = |operand: &Operand<'_>| operand.buffer.device_ptr() + operand.offset * size;
         let (alpha, beta) = (problem.alpha, problem.beta);

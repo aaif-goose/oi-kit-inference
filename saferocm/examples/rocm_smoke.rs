@@ -218,7 +218,7 @@ fn axpy_f32(
     }
     let (function, outcome) = stream.device().load_kernel(source, compiler)?;
     let mut args = KernelArgs::new();
-    args.buffer(y).buffer(x).value(a).value(u32::try_from(n)?);
+    args.buffer(y).input(x).value(a).value(u32::try_from(n)?);
     // SAFETY: the arguments match the kernel's parameters and both buffers
     // hold at least `n` floats, the only elements the kernel touches.
     let completion = unsafe { function.launch(stream, LaunchConfig::linear(n, 256)?, &args)? };

@@ -32,7 +32,7 @@ use crate::error::{add, hip_check, mul, Error, Result};
 use crate::staging::{Acquire, StagingLedger};
 use crate::stream::{Stream, StreamInner};
 use crate::sync::lock;
-use crate::timeline::{DeferredQueue, UseSet};
+use crate::timeline::{Access, DeferredQueue, UseSet};
 
 /// Plain-old-data element types that may be copied to and from device
 /// memory byte-for-byte.
@@ -299,38 +299,70 @@ impl AllocatorState {
     }
 }
 
-/// The last use of one resource on each stream that used it.
 #[derive(Default)]
-pub(crate) struct Uses(Mutex<UseSet<Arc<StreamInner>>>);
+struct UseState {
+    all: UseSet<Arc<StreamInner>>,
+    writes: UseSet<Arc<StreamInner>>,
+}
+
+/// The last use and the last write of one resource on each stream that used
+/// it.
+#[derive(Default)]
+pub(crate) struct Uses(Mutex<UseState>);
 
 impl Uses {
-    fn lock(&self) -> MutexGuard<'_, UseSet<Arc<StreamInner>>> {
+    fn lock(&self) -> MutexGuard<'_, UseState> {
         lock(&self.0)
     }
 
-    pub(crate) fn record(&self, stream: &Arc<StreamInner>, seq: u64) {
-        self.lock().record(Arc::clone(stream), seq);
+    pub(crate) fn record(&self, stream: &Arc<StreamInner>, seq: u64, access: Access) {
+        let mut state = self.lock();
+        state.all.record(stream, seq);
+        if access == Access::Write {
+            state.writes.record(stream, seq);
+        }
+    }
+
+    /// Calls `found` for every use of other streams than `stream` that a
+    /// new use with `access` must be ordered after: their writes for a
+    /// read, every use for a write.
+    pub(crate) fn conflicts(
+        &self,
+        stream: u64,
+        access: Access,
+        found: impl FnMut(&Arc<StreamInner>, u64),
+    ) {
+        let state = self.lock();
+        match access {
+            Access::Read => state.writes.others(stream, found),
+            Access::Write => state.all.others(stream, found),
+        }
     }
 
     /// Removes every use and returns their completion, with events recorded.
     pub(crate) fn take(&self) -> Completion {
-        let completion = Completion::from_points(self.lock().take());
+        let mut state = self.lock();
+        drop(state.writes.take());
+        let completion = Completion::from_points(state.all.take());
+        drop(state);
         completion.ensure_recorded();
         completion
     }
 
     /// The completion of every recorded use, with events recorded.
     pub(crate) fn completion(&self) -> Completion {
-        let completion = Completion::from_points(self.lock().snapshot());
+        let completion = Completion::from_points(self.lock().all.snapshot());
         completion.ensure_recorded();
         completion
     }
 
     /// Blocks until every recorded use has completed, then forgets them.
     pub(crate) fn wait(&self) -> Result<()> {
-        let snapshot = self.lock().snapshot();
+        let snapshot = self.lock().all.snapshot();
         Completion::from_points(snapshot.clone()).wait()?;
-        self.lock().forget(&snapshot);
+        let mut state = self.lock();
+        state.all.forget(snapshot.as_slice());
+        state.writes.forget(snapshot.as_slice());
         Ok(())
     }
 }
@@ -719,14 +751,36 @@ impl Stream {
         self.device().same_as(buffer.device())
     }
 
+    /// Copies `bytes` from `src` to `dst`; `read` and `written` are the
+    /// tracked resources holding them, `None` for pageable host memory that
+    /// the caller waits for.
+    #[allow(clippy::too_many_arguments)]
     fn memcpy(
         &self,
-        resources: &[&dyn Tracked],
+        read: Option<&dyn Tracked>,
+        written: Option<&dyn Tracked>,
         dst: usize,
         src: usize,
         bytes: usize,
         kind: sys::hipMemcpyKind,
     ) -> Result<Completion> {
+        let pair;
+        let one;
+        let resources: &[(&dyn Tracked, Access)] = match (read, written) {
+            (Some(read), Some(written)) => {
+                pair = [(read, Access::Read), (written, Access::Write)];
+                &pair
+            }
+            (Some(read), None) => {
+                one = [(read, Access::Read)];
+                &one
+            }
+            (None, Some(written)) => {
+                one = [(written, Access::Write)];
+                &one
+            }
+            (None, None) => &[],
+        };
         self.inner
             .submit(resources, |hip, raw| {
                 // SAFETY: callers checked both ranges against live
@@ -751,7 +805,14 @@ impl Stream {
         self.check_device(dst)?;
         let s = src.range(src_offset, bytes)?;
         let d = dst.range(dst_offset, bytes)?;
-        self.memcpy(&[src, dst], d, s, bytes, sys::hipMemcpyHostToDevice)
+        self.memcpy(
+            Some(src),
+            Some(dst),
+            d,
+            s,
+            bytes,
+            sys::hipMemcpyHostToDevice,
+        )
     }
 
     /// Copies `bytes` from a device buffer into pinned host memory. Taking
@@ -769,7 +830,14 @@ impl Stream {
         let s = src.range(src_offset, bytes)?;
         let d = dst.range(dst_offset, bytes)?;
         let dst: &PinnedBuffer = dst;
-        self.memcpy(&[src, dst], d, s, bytes, sys::hipMemcpyDeviceToHost)
+        self.memcpy(
+            Some(src),
+            Some(dst),
+            d,
+            s,
+            bytes,
+            sys::hipMemcpyDeviceToHost,
+        )
     }
 
     /// Copies `bytes` between two buffers of this stream's device.
@@ -785,7 +853,14 @@ impl Stream {
         self.check_device(dst)?;
         let s = src.range(src_offset, bytes)?;
         let d = dst.range(dst_offset, bytes)?;
-        self.memcpy(&[src, dst], d, s, bytes, sys::hipMemcpyDeviceToDevice)
+        self.memcpy(
+            Some(src),
+            Some(dst),
+            d,
+            s,
+            bytes,
+            sys::hipMemcpyDeviceToDevice,
+        )
     }
 
     /// Sets `bytes` bytes of `dst` to `value`.
@@ -799,7 +874,7 @@ impl Stream {
         self.check_device(dst)?;
         let d = dst.range(offset, bytes)?;
         self.inner
-            .submit(&[dst], |hip, raw| {
+            .submit(&[(dst, Access::Write)], |hip, raw| {
                 // SAFETY: the range was checked and the buffer is kept alive
                 // by the recorded use.
                 hip_check(
@@ -834,7 +909,8 @@ impl Stream {
         let bytes = as_bytes(values);
         let d = dst.range(0, bytes.len())?;
         let completion = self.memcpy(
-            &[dst],
+            None,
+            Some(dst),
             d,
             bytes.as_ptr() as usize,
             bytes.len(),
@@ -849,7 +925,8 @@ impl Stream {
         let bytes = as_bytes_mut(values);
         let s = src.range(0, bytes.len())?;
         let completion = self.memcpy(
-            &[src],
+            Some(src),
+            None,
             bytes.as_mut_ptr() as usize,
             s,
             bytes.len(),
@@ -1054,7 +1131,14 @@ impl Stream {
         let s = src.range(src_offset, len)?;
         let chunk = self.device().acquire_staging(len)?;
         let d = chunk.range(len)?;
-        let completion = self.memcpy(&[src, &chunk], d, s, len, sys::hipMemcpyDeviceToHost)?;
+        let completion = self.memcpy(
+            Some(src),
+            Some(&chunk),
+            d,
+            s,
+            len,
+            sys::hipMemcpyDeviceToHost,
+        )?;
         Ok(PendingRead {
             chunk,
             len,
@@ -1088,7 +1172,8 @@ impl Stream {
             chunk.host(n)?.copy_from_slice(&bytes[start..start + n]);
             let s = chunk.range(n)?;
             let d = dst.range(dst_offset + start, n)?;
-            completion = self.memcpy(&[&chunk, dst], d, s, n, sys::hipMemcpyHostToDevice)?;
+            completion =
+                self.memcpy(Some(&chunk), Some(dst), d, s, n, sys::hipMemcpyHostToDevice)?;
             start += n;
         }
         Ok(completion)
@@ -1120,7 +1205,7 @@ impl Stream {
             let n = chunk.capacity().min(len - start);
             let d = chunk.range(n)?;
             let s = src.range(src_offset + start, n)?;
-            self.memcpy(&[src, &chunk], d, s, n, sys::hipMemcpyDeviceToHost)?;
+            self.memcpy(Some(src), Some(&chunk), d, s, n, sys::hipMemcpyDeviceToHost)?;
             pending.push_back((chunk, start, n));
             if pending.len() >= 2 {
                 drain(pending.pop_front().expect("non-empty"), &mut out)?;

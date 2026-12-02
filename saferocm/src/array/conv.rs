@@ -407,11 +407,11 @@ impl Gemm {
         let size = conv.dtype.size();
         let mut args = KernelArgs::new();
         args.buffer_at(&out.buffer, 0)?
-            .buffer_at(
+            .input_at(
                 &conv.input.buffer,
                 mul(conv.input.layout.offset(), size, "input offset")?,
             )?
-            .buffer_at(
+            .input_at(
                 &conv.weight.buffer,
                 mul(conv.weight.layout.offset(), size, "weight offset")?,
             )?
@@ -460,7 +460,7 @@ impl Gemm {
             geometry.rows = to_i64(count)?;
             let mut args = KernelArgs::new();
             args.buffer_at(&col.buffer, 0)?
-                .buffer_at(
+                .input_at(
                     &conv.input.buffer,
                     mul(conv.input.layout.offset(), size, "input offset")?,
                 )?

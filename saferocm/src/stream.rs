@@ -11,7 +11,7 @@ use crate::device::{activate, Device};
 use crate::error::{hip_check, Error, Result};
 use crate::memory::Tracked;
 use crate::sync::lock;
-use crate::timeline::{Marker, RecordPlan, Status, Watermark};
+use crate::timeline::{Access, Marker, RecordPlan, SmallList, Status, Watermark};
 
 /// Recorded events a stream keeps in flight before it re-records its newest
 /// unshared event instead of taking another one from the pool.
@@ -19,6 +19,10 @@ pub(crate) const MAX_PENDING_EVENTS: usize = 32;
 
 /// The polling interval of a bounded wait.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(100);
+
+/// Producer points a stream remembers having been ordered after, so that
+/// repeated reads of another stream's pending write wait for it once.
+const ORDERED_MEMO: usize = 16;
 
 /// A HIP event from the device's pool. Dropping it returns it to the pool.
 pub(crate) struct PooledEvent {
@@ -125,6 +129,9 @@ pub(crate) struct StreamInner {
     tail: Mutex<u64>,
     timeline: Mutex<Watermark<PooledEvent>>,
     completed: AtomicU64,
+    /// `(producer stream id, sequence number)` points of other streams that
+    /// later work on this stream is already ordered after.
+    ordered: Mutex<SmallList<(u64, u64)>>,
 }
 
 // SAFETY: the stream handle is an opaque runtime object that HIP allows to be
@@ -155,28 +162,81 @@ impl StreamInner {
     }
 
     /// Enqueues work through `enqueue` under the submission lock and assigns
-    /// it the next sequence number, recording it as the last use of every
-    /// resource. The number is consumed and the uses are recorded even when
-    /// `enqueue` fails, because a failing call may have enqueued part of its
-    /// work.
+    /// it the next sequence number, recording it as the last use (and, for
+    /// writes, the last write) of every resource. The number is consumed and
+    /// the uses are recorded even when `enqueue` fails, because a failing
+    /// call may have enqueued part of its work.
+    ///
+    /// Before that, the stream is ordered on the device after the conflicting
+    /// work of other streams on the same resources: for a read, their pending
+    /// writes; for a write, every pending use. Conflicting work of a stream on
+    /// another device fails with [`Error::DeviceMismatch`] before anything is
+    /// enqueued.
     pub(crate) fn submit<T>(
         self: &Arc<Self>,
-        resources: &[&dyn Tracked],
+        resources: &[(&dyn Tracked, Access)],
         enqueue: impl FnOnce(&sys::Hip, sys::hipStream_t) -> Result<T>,
     ) -> Result<(Completion, T)> {
         if let Some((_, reason)) = lock(&self.timeline).failure() {
             return Err(Error::ExecutionFailed(reason.clone()));
         }
+        self.order_after_conflicts(resources)?;
         let hip = self.device.activate()?;
         let mut tail = lock(&self.tail);
         let result = enqueue(hip, self.raw);
         *tail += 1;
         let seq = *tail;
-        for resource in resources {
-            resource.uses().record(self, seq);
+        for (resource, access) in resources {
+            resource.uses().record(self, seq, *access);
         }
         drop(tail);
         result.map(|value| (Completion::point(Arc::clone(self), seq), value))
+    }
+
+    /// Orders later work on this stream after every use of `resources` by
+    /// other streams that conflicts with the given access. Runs without the
+    /// submission lock, because ordering records events on the producers
+    /// under theirs.
+    fn order_after_conflicts(&self, resources: &[(&dyn Tracked, Access)]) -> Result<()> {
+        let mut conflicts: SmallList<(Arc<StreamInner>, u64)> = SmallList::Empty;
+        for (resource, access) in resources {
+            resource
+                .uses()
+                .conflicts(self.id, *access, |producer, seq| {
+                    conflicts.push((Arc::clone(producer), seq));
+                });
+        }
+        for (producer, seq) in conflicts {
+            if producer.device.ordinal() != self.device.ordinal() {
+                return Err(Error::DeviceMismatch(
+                    producer.device.ordinal(),
+                    self.device.ordinal(),
+                ));
+            }
+            let known = lock(&self.ordered)
+                .as_slice()
+                .iter()
+                .any(|&(id, ordered)| id == producer.id && ordered >= seq);
+            if known {
+                continue;
+            }
+            self.order_after(&producer, seq)?;
+            let mut ordered = lock(&self.ordered);
+            match ordered
+                .as_mut_slice()
+                .iter_mut()
+                .find(|(id, _)| *id == producer.id)
+            {
+                Some(entry) => entry.1 = entry.1.max(seq),
+                None => {
+                    if ordered.len() >= ORDERED_MEMO {
+                        ordered.remove_first();
+                    }
+                    ordered.push((producer.id, seq));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The newest assigned sequence number.
@@ -371,6 +431,7 @@ impl Stream {
                 tail: Mutex::new(0),
                 timeline: Mutex::new(Watermark::default()),
                 completed: AtomicU64::new(0),
+                ordered: Mutex::new(SmallList::Empty),
             }),
         })
     }
