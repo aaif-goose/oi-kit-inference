@@ -62,12 +62,12 @@ pod!(
     half::bf16
 );
 
-fn as_bytes<T: Pod>(values: &[T]) -> &[u8] {
+pub(crate) fn as_bytes<T: Pod>(values: &[T]) -> &[u8] {
     // SAFETY: `T: Pod` has no padding, so every byte is initialized.
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
 
-fn as_bytes_mut<T: Pod>(values: &mut [T]) -> &mut [u8] {
+pub(crate) fn as_bytes_mut<T: Pod>(values: &mut [T]) -> &mut [u8] {
     // SAFETY: `T: Pod` accepts every bit pattern.
     unsafe {
         std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), std::mem::size_of_val(values))
