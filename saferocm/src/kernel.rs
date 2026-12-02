@@ -212,6 +212,36 @@ pub fn default_cache_dir() -> Option<PathBuf> {
     Some(base.join("saferocm").join("kernels"))
 }
 
+/// Magic of an on-disk code object file: the magic, the payload length as
+/// a little-endian `u64`, the payload's SHA-256 digest, then the payload.
+const CACHE_MAGIC: &[u8; 8] = b"SRCOBJ01";
+const CACHE_HEADER: usize = 8 + 8 + 32;
+
+fn encode_cached(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CACHE_HEADER + payload.len());
+    out.extend_from_slice(CACHE_MAGIC);
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&Sha256::digest(payload));
+    out.extend_from_slice(payload);
+    out
+}
+
+/// The payload of an on-disk code object file, or `None` if the file is
+/// truncated, corrupted or not in this format; such a file is recompiled
+/// and overwritten.
+fn decode_cached(file: Vec<u8>) -> Option<Vec<u8>> {
+    let header = file.get(..CACHE_HEADER)?;
+    if &header[..8] != CACHE_MAGIC {
+        return None;
+    }
+    let len = u64::from_le_bytes(header[8..16].try_into().ok()?);
+    let payload = &file[CACHE_HEADER..];
+    if len == 0 || payload.len() as u64 != len || Sha256::digest(payload)[..] != header[16..] {
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
 impl KernelCompiler {
     /// A compiler with an on-disk cache in `dir`, or memory-only for `None`.
     pub fn new(dir: Option<PathBuf>) -> Self {
@@ -272,19 +302,17 @@ impl KernelCompiler {
             return Ok((object(Arc::clone(bytes)), CacheOutcome::Memory));
         }
         if let Some(path) = self.disk_path(&key) {
-            if let Ok(bytes) = std::fs::read(&path) {
-                if !bytes.is_empty() {
-                    let bytes: Arc<[u8]> = bytes.into();
-                    memory.insert(key, Arc::clone(&bytes));
-                    return Ok((object(bytes), CacheOutcome::Disk));
-                }
+            if let Some(bytes) = std::fs::read(&path).ok().and_then(decode_cached) {
+                let bytes: Arc<[u8]> = bytes.into();
+                memory.insert(key, Arc::clone(&bytes));
+                return Ok((object(bytes), CacheOutcome::Disk));
             }
         }
         let started = Instant::now();
         let bytes: Arc<[u8]> = self.run_hiprtc(source, arch)?.into();
         let elapsed = started.elapsed();
         if let Some(path) = self.disk_path(&key) {
-            write_atomically(&path, &bytes)?;
+            write_atomically(&path, &encode_cached(&bytes))?;
         }
         memory.insert(key, Arc::clone(&bytes));
         Ok((object(bytes), CacheOutcome::Compiled(elapsed)))

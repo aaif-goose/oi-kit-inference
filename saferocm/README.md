@@ -111,6 +111,8 @@ it is built. Code objects are cached in memory and on disk, keyed by that
 digest, the compile options, target, HIP runtime version and hipRTC
 version. The disk cache defaults to `$SAFEROCM_KERNEL_CACHE_DIR`, then
 `$XDG_CACHE_HOME/saferocm/kernels`, then `~/.cache/saferocm/kernels`.
+Each disk entry stores the code object's length and SHA-256 digest; an entry
+that fails either check is recompiled and overwritten rather than loaded.
 `Device::load_kernel` additionally caches the loaded `Function` per device
 by source digest and options, so repeated launches neither hash the source
 nor call `hipModuleGetFunction`.

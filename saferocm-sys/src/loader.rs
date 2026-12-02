@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::{Hip, HipBlasLt, HipRtc};
@@ -83,16 +83,32 @@ impl<T> std::ops::Deref for LoadedLibrary<T> {
     }
 }
 
-/// Candidate paths in search order: `$ROCM_PATH/lib`, `$ROCM_PATH/lib64`,
+/// Candidate paths in search order.
+///
+/// For every library other than the HIP runtime, the first candidate is the
+/// directory the HIP runtime was loaded from, so hipRTC and hipBLASLt come
+/// from the same ROCm installation as HIP whenever it provides them.
+/// The remaining candidates are `$ROCM_PATH/lib`, `$ROCM_PATH/lib64`,
 /// `$HIP_PATH/lib`, `$HIP_PATH/lib64`, then the bare soname for the default
 /// dynamic-loader search.
 fn candidates(library: NativeLibrary) -> Vec<OsString> {
-    let mut paths = Vec::new();
+    let mut paths: Vec<OsString> = Vec::new();
+    if library != NativeLibrary::Hip {
+        if let Some(dir) = hip()
+            .ok()
+            .and_then(|hip| loaded_dir(NativeLibrary::Hip, &hip.path))
+        {
+            let path = dir.join(library.soname());
+            if path.exists() {
+                paths.push(path.into_os_string());
+            }
+        }
+    }
     for variable in ["ROCM_PATH", "HIP_PATH"] {
         if let Some(root) = std::env::var_os(variable).filter(|root| !root.is_empty()) {
             for dir in ["lib", "lib64"] {
                 let path = PathBuf::from(&root).join(dir).join(library.soname());
-                if path.exists() {
+                if path.exists() && !paths.contains(&path.clone().into_os_string()) {
                     paths.push(path.into_os_string());
                 }
             }
@@ -102,32 +118,57 @@ fn candidates(library: NativeLibrary) -> Vec<OsString> {
     paths
 }
 
+/// The directory a library was loaded from. A library opened by its bare
+/// soname is located through the process's memory map.
+fn loaded_dir(library: NativeLibrary, path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        return Some(parent.to_path_buf());
+    }
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let suffix = format!("/{}", library.soname());
+    maps.lines()
+        .filter_map(|line| line.split_whitespace().nth(5))
+        .find(|mapped| mapped.ends_with(&suffix))
+        .and_then(|mapped| Path::new(mapped).parent().map(Path::to_path_buf))
+}
+
+/// Opens the first candidate that loads and provides every symbol. A
+/// candidate that opens but lacks a symbol is recorded and the search
+/// continues; if no candidate succeeds, the first missing-symbol failure is
+/// reported, otherwise every failed attempt.
 fn open<T>(
     library: NativeLibrary,
     bind: impl Fn(libloading::Library) -> Result<T, libloading::Error>,
 ) -> Result<LoadedLibrary<T>, LoadError> {
     let mut attempts = Vec::new();
+    let mut missing = None;
     for candidate in candidates(library) {
         let display = candidate.to_string_lossy().into_owned();
         // SAFETY: opening a ROCm library runs its initializers, which the
         // ROCm libraries permit from any thread.
         match unsafe { libloading::Library::new(&candidate) } {
-            Ok(handle) => {
-                return bind(handle)
-                    .map(|api| LoadedLibrary {
-                        api,
-                        path: display.clone(),
-                    })
-                    .map_err(|error| LoadError::MissingSymbol {
+            Ok(handle) => match bind(handle) {
+                Ok(api) => {
+                    return Ok(LoadedLibrary { api, path: display });
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    attempts.push((display.clone(), message.clone()));
+                    missing.get_or_insert(LoadError::MissingSymbol {
                         library,
                         path: display,
-                        message: error.to_string(),
+                        message,
                     });
-            }
+                }
+            },
             Err(error) => attempts.push((display, error.to_string())),
         }
     }
-    Err(LoadError::NotFound { library, attempts })
+    Err(missing.unwrap_or(LoadError::NotFound { library, attempts }))
 }
 
 macro_rules! loader {

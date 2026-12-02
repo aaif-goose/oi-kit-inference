@@ -128,7 +128,7 @@ pub(crate) struct DeviceInner {
     pub(crate) modules: Mutex<HashMap<[u8; 32], Arc<Module>>>,
     /// Loaded functions keyed by source digest and compile-options digest.
     pub(crate) functions: Mutex<HashMap<FunctionKey, Function>>,
-    pub(crate) blas: OnceLock<std::result::Result<crate::gemm::BlasHandle, String>>,
+    pub(crate) blas: OnceLock<crate::gemm::BlasHandle>,
     pub(crate) events: crate::stream::EventPool,
     failure: Mutex<Option<String>>,
 }

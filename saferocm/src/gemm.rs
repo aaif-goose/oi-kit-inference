@@ -197,27 +197,27 @@ impl Drop for BlasHandle {
     }
 }
 
+/// The device's hipBLASLt handle. Only a successfully created handle is
+/// kept, so a failed creation is retried on the next use. A handle created
+/// by a thread that loses the race to store it is destroyed again.
 fn handle(device: &Device) -> std::result::Result<&BlasHandle, String> {
-    device
-        .inner
-        .blas
-        .get_or_init(|| {
-            let create = || -> Result<BlasHandle> {
-                let lt = sys::hipblaslt()?;
-                device.activate()?;
-                let mut raw = std::ptr::null_mut();
-                // SAFETY: valid out-pointer with the device selected.
-                blas_check(unsafe { lt.hipblasLtCreate(&mut raw) }, "hipblasLtCreate")?;
-                Ok(BlasHandle {
-                    ordinal: device.ordinal(),
-                    raw: Mutex::new(raw as usize),
-                    plans: Mutex::new(HashMap::new()),
-                })
-            };
-            create().map_err(|error| error.to_string())
+    if let Some(handle) = device.inner.blas.get() {
+        return Ok(handle);
+    }
+    let create = || -> Result<BlasHandle> {
+        let lt = sys::hipblaslt()?;
+        device.activate()?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: valid out-pointer with the device selected.
+        blas_check(unsafe { lt.hipblasLtCreate(&mut raw) }, "hipblasLtCreate")?;
+        Ok(BlasHandle {
+            ordinal: device.ordinal(),
+            raw: Mutex::new(raw as usize),
+            plans: Mutex::new(HashMap::new()),
         })
-        .as_ref()
-        .map_err(Clone::clone)
+    };
+    let created = create().map_err(|error| error.to_string())?;
+    Ok(device.inner.blas.get_or_init(|| created))
 }
 
 fn data_type(dtype: DType) -> Result<sys::hipDataType> {
