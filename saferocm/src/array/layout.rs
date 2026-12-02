@@ -114,7 +114,20 @@ impl Layout {
         if shape.len() != strides.len() {
             return Err(layout_error("layout", "shape and strides differ in length"));
         }
-        let mut layout = Self::contiguous(shape, offset)?;
+        if shape.len() > MAX_RANK {
+            return Err(layout_error(
+                "layout",
+                format!("rank {} exceeds {MAX_RANK}", shape.len()),
+            ));
+        }
+        element_count(shape)?;
+        let mut layout = Self {
+            rank: shape.len(),
+            dims: [1; MAX_RANK],
+            strides: [0; MAX_RANK],
+            offset,
+        };
+        layout.dims[..shape.len()].copy_from_slice(shape);
         layout.strides[..strides.len()].copy_from_slice(strides);
         layout.span()?;
         Ok(layout)
@@ -306,18 +319,21 @@ impl Layout {
         let old_strides = self.strides();
         let mut new_strides = [0i64; MAX_RANK];
         let mut view_d = shape.len() as isize - 1;
-        let mut chunk_base = old_strides[old_strides.len() - 1];
-        let mut tensor_count: i64 = 1;
-        let mut view_count: i64 = 1;
+        // Counts are bounded by the element count and strides are i64, so
+        // their products fit in i128.
+        let mut chunk_base = i128::from(old_strides[old_strides.len() - 1]);
+        let mut tensor_count: i128 = 1;
+        let mut view_count: i128 = 1;
         for tensor_d in (0..old_shape.len()).rev() {
-            tensor_count *= old_shape[tensor_d] as i64;
+            tensor_count *= old_shape[tensor_d] as i128;
             let chunk_ends = tensor_d == 0
                 || (old_shape[tensor_d - 1] != 1
-                    && old_strides[tensor_d - 1] != tensor_count * chunk_base);
+                    && i128::from(old_strides[tensor_d - 1]) != tensor_count * chunk_base);
             if chunk_ends {
                 while view_d >= 0 && (view_count < tensor_count || shape[view_d as usize] == 1) {
-                    new_strides[view_d as usize] = view_count * chunk_base;
-                    view_count *= shape[view_d as usize] as i64;
+                    new_strides[view_d as usize] = i64::try_from(view_count * chunk_base)
+                        .map_err(|_| Error::Overflow("reshape stride"))?;
+                    view_count *= shape[view_d as usize] as i128;
                     view_d -= 1;
                 }
                 if view_count != tensor_count {
@@ -331,7 +347,7 @@ impl Layout {
                     ));
                 }
                 if tensor_d > 0 {
-                    chunk_base = old_strides[tensor_d - 1];
+                    chunk_base = i128::from(old_strides[tensor_d - 1]);
                     tensor_count = 1;
                     view_count = 1;
                 }

@@ -107,19 +107,18 @@ impl std::fmt::Debug for Array {
 
 impl Array {
     /// An array over `buffer`. Fails if the layout addresses elements
-    /// outside the buffer.
+    /// outside the buffer, or if an empty layout's offset lies beyond it.
     pub fn from_buffer(buffer: DeviceBuffer, dtype: DType, layout: Layout) -> Result<Self> {
-        if let Some((_, end)) = layout.span()? {
-            let bytes = mul(end, dtype.size(), "array extent")?;
-            if bytes > buffer.len() {
-                return Err(Error::Layout {
-                    op: "from_buffer",
-                    reason: format!(
-                        "layout needs {bytes} bytes but the buffer holds {}",
-                        buffer.len()
-                    ),
-                });
-            }
+        let end = layout.span()?.map_or(layout.offset(), |(_, end)| end);
+        let bytes = mul(end, dtype.size(), "array extent")?;
+        if bytes > buffer.len() {
+            return Err(Error::Layout {
+                op: "from_buffer",
+                reason: format!(
+                    "layout needs {bytes} bytes but the buffer holds {}",
+                    buffer.len()
+                ),
+            });
         }
         Ok(Self {
             buffer,
@@ -225,6 +224,9 @@ impl Array {
     /// the pinned staging pool, then waits for them and everything before
     /// them on `stream`.
     pub fn to_bytes(&self, stream: &Stream) -> Result<Vec<u8>> {
+        if self.element_count() == 0 {
+            return Ok(Vec::new());
+        }
         let source = self.contiguous(stream)?;
         let len = source.byte_len()?;
         let offset = mul(source.layout.offset(), self.dtype.size(), "array offset")?;
@@ -641,6 +643,68 @@ fn write(
     right: Option<Option<u64>>,
     kernel: impl Fn(usize) -> ElementwiseKernel,
 ) -> Result<Completion> {
+    match prepare_write(stream, op, dst, inputs, right, kernel)? {
+        Some(prepared) => prepared.run(stream),
+        None => Ok(Completion::ready()),
+    }
+}
+
+/// A kernel launch whose operands, arguments and launch shape are resolved
+/// and whose function is loaded, so running it only enqueues. Operations
+/// that enqueue several launches prepare every one before running the
+/// first, so a failure leaves nothing enqueued.
+pub(crate) struct PreparedLaunch {
+    function: crate::kernel::Function,
+    config: LaunchConfig,
+    args: KernelArgs,
+}
+
+impl PreparedLaunch {
+    /// # Safety
+    /// `args` must match the kernel's parameters, and the kernel must stay
+    /// within the buffers for the launch shape `config`.
+    pub(crate) unsafe fn new(
+        function: crate::kernel::Function,
+        config: LaunchConfig,
+        args: KernelArgs,
+    ) -> Self {
+        Self {
+            function,
+            config,
+            args,
+        }
+    }
+
+    pub(crate) fn run(&self, stream: &Stream) -> Result<Completion> {
+        // SAFETY: established by the caller of `PreparedLaunch::new`.
+        unsafe { self.function.launch(stream, self.config, &self.args) }
+    }
+}
+
+impl Array {
+    /// [`Self::copy_into`], prepared without enqueuing; `None` when there is
+    /// nothing to copy.
+    pub(crate) fn prepare_copy(
+        &self,
+        stream: &Stream,
+        dst: &mut Array,
+    ) -> Result<Option<PreparedLaunch>> {
+        self.expect_dtype_of("copy_into", dst.dtype)?;
+        let width = self.dtype.size();
+        prepare_write(stream, "copy_into", dst, &[self], None, |rank| {
+            ElementwiseKernel::Copy { width, rank }
+        })
+    }
+}
+
+fn prepare_write(
+    stream: &Stream,
+    op: &'static str,
+    dst: &mut Array,
+    inputs: &[&Array],
+    right: Option<Option<u64>>,
+    kernel: impl Fn(usize) -> ElementwiseKernel,
+) -> Result<Option<PreparedLaunch>> {
     dst.check_device(stream)?;
     for input in inputs {
         input.check_device(stream)?;
@@ -652,7 +716,7 @@ fn write(
     check_write(op, dst, inputs)?;
     let n = dst.element_count();
     if n == 0 {
-        return Ok(Completion::ready());
+        return Ok(None);
     }
     let collapsed = Collapsed::new(&shape, &layouts);
     let rank = kernels::rank_bucket(collapsed.is_flat(), collapsed.dims.len());
@@ -695,7 +759,7 @@ fn write(
     // layout have zero strides, and `check_write` rejected destinations that
     // address an element twice and inputs that overlap it other than in
     // place, so no thread reads an element another thread writes.
-    unsafe { launch(stream, kernel, n, &args) }
+    unsafe { prepare(stream, kernel, n, args) }.map(Some)
 }
 
 fn push_bits(args: &mut KernelArgs, bits: u64, width: usize) {
@@ -734,23 +798,23 @@ fn push_geometry<const R: usize, const N: usize>(args: &mut KernelArgs, collapse
     args.value(geometry);
 }
 
-/// Loads `kernel` on the stream's device and launches it over `n`
+/// Loads `kernel` on the stream's device and prepares its launch over `n`
 /// elements with a grid-stride loop.
 ///
 /// # Safety
 /// `args` must match the kernel's parameters, and the kernel must stay
 /// within the buffers for `n` elements.
-unsafe fn launch(
+unsafe fn prepare(
     stream: &Stream,
     kernel: ElementwiseKernel,
     n: usize,
-    args: &KernelArgs,
-) -> Result<Completion> {
+    args: KernelArgs,
+) -> Result<PreparedLaunch> {
     let device = stream.device();
-    let compiler = KernelCompiler::global();
-    let (function, _) = device.load_kernel(kernel.source()?, &compiler)?;
+    let (function, _) = device.load_kernel(kernel.source()?, &KernelCompiler::global())?;
+    let config = launch_config(device, n)?;
     // SAFETY: forwarded from the caller.
-    unsafe { function.launch(stream, launch_config(device, n)?, args) }
+    Ok(unsafe { PreparedLaunch::new(function, config, args) })
 }
 
 /// Eight wavefronts per block, using the device's wavefront size (32 on
