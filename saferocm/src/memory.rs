@@ -32,7 +32,7 @@ use crate::error::{add, hip_check, mul, Error, Result};
 use crate::staging::{Acquire, StagingLedger};
 use crate::stream::{Stream, StreamInner};
 use crate::sync::lock;
-use crate::timeline::{Access, DeferredQueue, SmallList, UseSet};
+use crate::timeline::{Access, DeferredQueue, SmallList, Status, UseSet};
 
 /// Plain-old-data element types that may be copied to and from device
 /// memory byte-for-byte.
@@ -499,6 +499,22 @@ impl Uses {
         completion
     }
 
+    /// Forgets every use that has completed, observing the streams'
+    /// events without blocking, so that a resource kept for later reuse no
+    /// longer holds the streams of its finished uses.
+    pub(crate) fn forget_completed(&self) {
+        let snapshot = self.lock().all.snapshot();
+        let mut done: SmallList<(Arc<StreamInner>, u64)> = SmallList::Empty;
+        for (stream, seq) in snapshot {
+            if stream.status(seq) == Status::Complete {
+                done.push((stream, seq));
+            }
+        }
+        let mut state = self.lock();
+        state.all.forget(done.as_slice());
+        state.writes.forget(done.as_slice());
+    }
+
     /// Blocks until every recorded use has completed, then forgets them.
     pub(crate) fn wait(&self) -> Result<()> {
         let snapshot = self.lock().all.snapshot();
@@ -722,11 +738,14 @@ impl Device {
     /// Releases every deferred allocation and value whose completion is
     /// releasable, without blocking, and returns how many were released.
     /// Staging chunks whose copies are releasable return to the staging
-    /// cache as well, which lets go of the streams those copies ran on.
+    /// cache as well, and the pooled index status slabs of this device
+    /// forget their finished copies, which lets go of the streams those
+    /// copies ran on.
     pub fn poll_retired(&self) -> usize {
         let (count, released) = self.allocator().poll();
         drop(released);
         self.staging().poll();
+        crate::array::poll_status_slabs(self.ordinal());
         count
     }
 
@@ -850,6 +869,11 @@ impl PinnedBuffer {
         })
     }
 
+    /// The device whose streams may use this buffer.
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -893,6 +917,28 @@ impl PinnedBuffer {
         let count = element_count::<T>(bytes.as_ptr() as usize, bytes.len())?;
         // SAFETY: as in `as_elements`.
         Ok(unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), count) })
+    }
+
+    /// The `u32` at byte `offset`, read without waiting for recorded
+    /// transfers.
+    ///
+    /// # Safety
+    /// Every transfer that writes these four bytes must have completed, and
+    /// no other transfer may write them until the read returns. Transfers
+    /// into other bytes of the buffer may be pending.
+    pub(crate) unsafe fn read_u32_unsynchronized(&self, offset: usize) -> Result<u32> {
+        if !offset.is_multiple_of(4) {
+            return Err(Error::InvalidArgument(format!(
+                "unaligned pinned u32 offset {offset}"
+            )));
+        }
+        let address = self.range(offset, 4)?;
+        // SAFETY: the four bytes lie within the allocation and are aligned
+        // (page-aligned base, offset a multiple of four); by the caller's
+        // contract no device write to them is pending, and a volatile read
+        // of these bytes creates no reference that overlaps bytes the device
+        // may be writing.
+        Ok(unsafe { std::ptr::read_volatile(address as *const u32) })
     }
 
     fn range(&self, offset: usize, bytes: usize) -> Result<usize> {
@@ -1282,67 +1328,6 @@ impl Drop for StagingChunk {
         self.device
             .staging()
             .release(self.ptr, self.class, completion);
-    }
-}
-
-/// A readback of a few bytes through one staging chunk that is enqueued
-/// but not waited for.
-pub(crate) struct PendingRead {
-    chunk: StagingChunk,
-    len: usize,
-    completion: Completion,
-}
-
-impl PendingRead {
-    pub(crate) fn completion(&self) -> &Completion {
-        &self.completion
-    }
-
-    /// The bytes once the copy has completed, or `None` while it is
-    /// pending. Never blocks.
-    pub(crate) fn try_bytes(&mut self) -> Result<Option<&[u8]>> {
-        if !self.completion.is_complete()? {
-            return Ok(None);
-        }
-        // The copy is complete and the watermark has passed it, so taking
-        // the host view does not block.
-        Ok(Some(self.chunk.host(self.len)?))
-    }
-
-    /// The bytes, after waiting for the copy.
-    pub(crate) fn wait_bytes(&mut self) -> Result<&[u8]> {
-        self.completion.wait()?;
-        Ok(self.chunk.host(self.len)?)
-    }
-}
-
-impl Stream {
-    /// Enqueues a copy of `len` bytes of `src` from `src_offset` into one
-    /// staging chunk and returns without waiting for it. `len` must fit
-    /// the smallest staging class (64 KiB).
-    pub(crate) fn read_staged_pending(
-        &self,
-        src: &DeviceBuffer,
-        src_offset: usize,
-        len: usize,
-    ) -> Result<PendingRead> {
-        self.check_device(src)?;
-        let s = src.range(src_offset, len)?;
-        let chunk = self.device().acquire_staging(len)?;
-        let d = chunk.range(len)?;
-        let completion = self.memcpy(
-            Some(src),
-            Some(&chunk),
-            d,
-            s,
-            len,
-            sys::hipMemcpyDeviceToHost,
-        )?;
-        Ok(PendingRead {
-            chunk,
-            len,
-            completion,
-        })
     }
 }
 

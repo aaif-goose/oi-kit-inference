@@ -25,7 +25,7 @@
 //! the other extents. [`Array::validate_indices`] checks an index array
 //! synchronously.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::completion::Completion;
 use crate::dtype::DType;
@@ -34,6 +34,7 @@ use crate::kernel::{
     KernelArgs, KernelCompiler, KernelSource, KernelValue, LaunchConfig, TemplateArg,
 };
 use crate::kernels::{instantiated, SourceTable};
+use crate::memory::{PinnedBuffer, Tracked};
 use crate::stream::Stream;
 use crate::sync::lock;
 
@@ -483,9 +484,118 @@ impl IndexKernel {
 }
 
 /// A device word of error flags that indexed kernels set and never clear.
+///
+/// Clones share the word and the pinned slots its observations are copied
+/// into.
 #[derive(Clone, Debug)]
 pub struct IndexStatus {
     word: Array,
+    mailbox: Arc<Mutex<Mailbox>>,
+}
+
+/// Slots of one page of pinned memory per slab.
+const MAILBOX_SLOTS: usize = 1024;
+
+/// Four-byte pinned slots that observations copy the status word into.
+/// A slot returns to `free` when its flags were read, or, for an
+/// observation dropped unread, once its copy is releasable; a slot whose
+/// copy failed is never reused. A dropped mailbox hands its slabs to
+/// [`SLAB_POOL`] instead of freeing them.
+#[derive(Default)]
+struct Mailbox {
+    slabs: Vec<PinnedBuffer>,
+    free: Vec<(usize, usize)>,
+    pending: Vec<(Completion, usize, usize)>,
+}
+
+/// A slab of a dropped mailbox with the copies into it that may still be
+/// pending; it is handed out again once all of them are releasable.
+struct PooledSlab {
+    slab: PinnedBuffer,
+    pending: Vec<Completion>,
+}
+
+/// Status slabs of dropped mailboxes, for every device. Freeing pinned
+/// memory (`hipHostFree`) blocks the host until the device is idle, so a
+/// status dropped with its context (a forked executor, say) must not free
+/// its slabs while other streams are busy; they are kept for the next
+/// status instead, for the life of the process.
+static SLAB_POOL: Mutex<Vec<PooledSlab>> = Mutex::new(Vec::new());
+
+/// Forgets the finished copies of the pooled slabs of device `ordinal`, so
+/// that the pool does not keep the streams of closed timelines alive.
+pub(crate) fn poll_status_slabs(ordinal: i32) {
+    let mut pool = lock(&SLAB_POOL);
+    for entry in pool
+        .iter_mut()
+        .filter(|entry| entry.slab.device().ordinal() == ordinal)
+    {
+        entry
+            .pending
+            .retain(|completion| !completion.resources_releasable());
+        entry.slab.uses().forget_completed();
+    }
+}
+
+impl std::fmt::Debug for Mailbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mailbox")
+            .field("slabs", &self.slabs.len())
+            .field("free", &self.free.len())
+            .field("pending", &self.pending.len())
+            .finish()
+    }
+}
+
+impl Mailbox {
+    fn acquire(&mut self, stream: &Stream) -> Result<(usize, usize)> {
+        let free = &mut self.free;
+        self.pending.retain(|(completion, slab, slot)| {
+            if completion.resources_releasable() {
+                free.push((*slab, *slot));
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(slot) = self.free.pop() {
+            return Ok(slot);
+        }
+        let ordinal = stream.device().ordinal();
+        let pooled = {
+            let mut pool = lock(&SLAB_POOL);
+            pool.iter()
+                .position(|entry| {
+                    entry.slab.device().ordinal() == ordinal
+                        && entry
+                            .pending
+                            .iter()
+                            .all(|completion| completion.resources_releasable())
+                })
+                .map(|index| pool.swap_remove(index).slab)
+        };
+        let slab = self.slabs.len();
+        self.slabs.push(match pooled {
+            Some(slab) => slab,
+            None => PinnedBuffer::new(stream.device(), MAILBOX_SLOTS * 4)?,
+        });
+        self.free
+            .extend((1..MAILBOX_SLOTS).rev().map(|slot| (slab, slot)));
+        Ok((slab, 0))
+    }
+}
+
+impl Drop for Mailbox {
+    fn drop(&mut self) {
+        let mut pending: Vec<Vec<Completion>> = vec![Vec::new(); self.slabs.len()];
+        for (completion, slab, _) in self.pending.drain(..) {
+            pending[slab].push(completion);
+        }
+        let mut pool = lock(&SLAB_POOL);
+        for (slab, pending) in self.slabs.drain(..).zip(pending) {
+            pool.push(PooledSlab { slab, pending });
+        }
+    }
 }
 
 impl IndexStatus {
@@ -501,6 +611,7 @@ impl IndexStatus {
     pub fn new(stream: &Stream) -> Result<Self> {
         Ok(Self {
             word: Array::zeros(stream, DType::U32, &[1])?,
+            mailbox: Arc::default(),
         })
     }
 
@@ -530,8 +641,11 @@ impl IndexStatus {
     }
 
     /// Enqueues a copy of the flags set by work enqueued before on
-    /// `stream` into pinned host memory and returns without waiting. The
-    /// observation reports them once its copy has completed.
+    /// `stream` into a four-byte pinned slot and returns without waiting.
+    /// The observation reports them once its copy has completed. Slots
+    /// come from pinned pages owned by this status (shared by its clones),
+    /// not from the staging pool, so live observations hold four bytes
+    /// each.
     pub fn observe(&self, stream: &Stream) -> Result<StatusObservation> {
         self.word.check_device(stream)?;
         let offset = mul(
@@ -539,9 +653,26 @@ impl IndexStatus {
             DType::U32.size(),
             "status offset",
         )?;
-        let read = stream.read_staged_pending(&self.word.buffer, offset, DType::U32.size())?;
+        let mut mailbox = lock(&self.mailbox);
+        let (slab, slot) = mailbox.acquire(stream)?;
+        let copied = stream.copy_device_to_host(
+            &self.word.buffer,
+            offset,
+            &mut mailbox.slabs[slab],
+            slot * 4,
+            4,
+        );
+        let completion = match copied {
+            Ok(completion) => completion,
+            Err(error) => {
+                mailbox.free.push((slab, slot));
+                return Err(error);
+            }
+        };
         Ok(StatusObservation {
-            read: Mutex::new(read),
+            mailbox: Arc::clone(&self.mailbox),
+            slot: Mutex::new(Some((slab, slot))),
+            completion,
             flags: OnceLock::new(),
         })
     }
@@ -564,10 +695,13 @@ fn flags_result(flags: u32) -> Result<()> {
 }
 
 /// A pending host copy of an [`IndexStatus`] word, from
-/// [`IndexStatus::observe`]. Dropping it before the copy completes is
-/// safe: the pinned memory is reused only once the copy is releasable.
+/// [`IndexStatus::observe`]. Its pinned slot is released when the flags
+/// are first read; dropping it unread releases the slot once the copy is
+/// releasable.
 pub struct StatusObservation {
-    read: Mutex<crate::memory::PendingRead>,
+    mailbox: Arc<Mutex<Mailbox>>,
+    slot: Mutex<Option<(usize, usize)>>,
+    completion: Completion,
     flags: OnceLock<u32>,
 }
 
@@ -582,7 +716,24 @@ impl std::fmt::Debug for StatusObservation {
 impl StatusObservation {
     /// The completion of the copy.
     pub fn completion(&self) -> Completion {
-        lock(&self.read).completion().clone()
+        self.completion.clone()
+    }
+
+    /// Reads the slot after the copy completed and releases it.
+    fn take(&self) -> Result<u32> {
+        let mut slot = lock(&self.slot);
+        if let Some(flags) = self.flags.get() {
+            return Ok(*flags);
+        }
+        let (slab, index) = slot.expect("an unread observation holds its slot");
+        let mut mailbox = lock(&self.mailbox);
+        // SAFETY: the only transfer writing this slot is this
+        // observation's copy, which has completed, and the slot is not
+        // reused before it is released below.
+        let flags = unsafe { mailbox.slabs[slab].read_u32_unsynchronized(index * 4)? };
+        mailbox.free.push((slab, index));
+        *slot = None;
+        Ok(*self.flags.get_or_init(|| flags))
     }
 
     /// The observed flags once the copy has completed, or `None` while it
@@ -591,12 +742,10 @@ impl StatusObservation {
         if let Some(flags) = self.flags.get() {
             return Ok(Some(*flags));
         }
-        let mut read = lock(&self.read);
-        let Some(bytes) = read.try_bytes()? else {
+        if !self.completion.is_complete()? {
             return Ok(None);
-        };
-        let flags = u32::from_ne_bytes(bytes.try_into().expect("four status bytes"));
-        Ok(Some(*self.flags.get_or_init(|| flags)))
+        }
+        self.take().map(Some)
     }
 
     /// The observed flags, after waiting for the copy.
@@ -604,16 +753,29 @@ impl StatusObservation {
         if let Some(flags) = self.flags.get() {
             return Ok(*flags);
         }
-        let mut read = lock(&self.read);
-        let bytes = read.wait_bytes()?;
-        let flags = u32::from_ne_bytes(bytes.try_into().expect("four status bytes"));
-        Ok(*self.flags.get_or_init(|| flags))
+        self.completion.wait()?;
+        self.take()
     }
 
     /// [`Self::flags`], failing with [`Error::IndexCheck`] when a flag is
     /// set.
     pub fn check(&self) -> Result<()> {
         flags_result(self.flags()?)
+    }
+}
+
+impl Drop for StatusObservation {
+    fn drop(&mut self) {
+        let slot = self
+            .slot
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some((slab, index)) = slot {
+            lock(&self.mailbox)
+                .pending
+                .push((self.completion.clone(), slab, index));
+        }
     }
 }
 
