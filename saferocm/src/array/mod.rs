@@ -2,19 +2,55 @@
 //!
 //! An [`Array`] is a [`DeviceBuffer`] with a dtype and a [`Layout`]. Views
 //! share the buffer, so every use recorded by any view keeps the one
-//! allocation alive until that work completes. Arrays are immutable
-//! values: every operator writes a new contiguous array, so views never
-//! observe writes.
+//! allocation alive until that work completes.
+//!
+//! Operators come in two forms. The value form (`unary`, `binary`, `cast`,
+//! ...) allocates a new contiguous output. The write form (`copy_into`,
+//! `cast_into`, `unary_into`, `binary_into`, `binary_scalar_into`,
+//! `where_into`, `fill`) writes into an existing destination array, which
+//! may be any strided view, for example a token range of a larger cache
+//! buffer; the inputs broadcast to the destination's shape.
+//!
+//! # Aliasing contract for writes
+//!
+//! A write takes the destination as `&mut Array`, so the destination handle
+//! is exclusively borrowed and cannot also be passed as an input. Other
+//! handles and views of the same buffer may exist and may be read or
+//! written by other operations: a write changes exactly the elements its
+//! destination layout addresses, and every view addressing those elements
+//! observes the new values once the write has executed. Before anything is
+//! enqueued, a write fails with a `Layout` error if
+//!
+//! - the destination addresses some element more than once (a broadcast
+//!   view, or strides that fold onto each other), or
+//! - an input lies in the same allocation, its byte span overlaps the
+//!   destination's, and it does not read, for every index, exactly the
+//!   element written at that index with the same element size. Reading the
+//!   destination's own elements in place (`a.unary_into(op, &mut a_view)`
+//!   through two handles of one layout) is allowed; any other overlap,
+//!   including interleaved views whose spans overlap but whose elements are
+//!   disjoint, is rejected conservatively.
+//!
+//! Ordering is the stream's job, as for reads. Work on one stream executes
+//! in submission order, so a read enqueued before a write on the same stream
+//! sees the old values and one enqueued after sees the new ones. Across
+//! streams the caller orders work with [`Stream::wait`]: a write on stream B
+//! of elements that stream A reads or writes needs `B.wait(&completion_of_A)`
+//! first, and a read on A of B's write needs the converse. Disjoint regions
+//! of one buffer (earlier cache tokens read on A while new tokens are
+//! written on B) need no ordering between each other. Buffer lifetime does
+//! not depend on this ordering: every use on every stream keeps the
+//! allocation alive.
 //!
 //! Every operation enqueues on the given [`Stream`] and returns without
-//! waiting, except readbacks to the host. Work on different streams is
-//! ordered by the caller with [`Stream::wait`]. Shape, dtype and device
+//! waiting, except readbacks to the host. Shape, dtype, aliasing and device
 //! checks happen before anything is enqueued.
 
 mod kernels;
 mod layout;
 mod scalar;
 
+use crate::completion::Completion;
 use crate::device::Device;
 use crate::dtype::{DType, Element};
 use crate::error::{mul, Error, Result};
@@ -22,7 +58,9 @@ use crate::kernel::{KernelArgs, KernelCompiler, KernelValue, LaunchConfig};
 use crate::memory::{as_bytes, as_bytes_mut, DeviceBuffer, PinnedBuffer};
 use crate::stream::Stream;
 
-pub use kernels::{storage_dtype, BinaryOp, ElementwiseKernel, UnaryOp, RANK_BUCKETS};
+pub use kernels::{
+    cast_is_copy, storage_dtype, BinaryOp, ElementwiseKernel, UnaryOp, RANK_BUCKETS, WIDTHS,
+};
 pub use layout::{broadcast_shapes, element_count, Layout, MAX_RANK};
 pub use scalar::Scalar;
 
@@ -92,25 +130,8 @@ impl Array {
 
     /// A new array with every element `value` cast to `dtype`.
     pub fn full(stream: &Stream, dtype: DType, shape: &[usize], value: Scalar) -> Result<Self> {
-        let array = Self::empty(stream.device(), dtype, shape)?;
-        let n = array.element_count();
-        if n == 0 {
-            return Ok(array);
-        }
-        let bits = value.to_bits(dtype);
-        let storage = storage_dtype(dtype);
-        let mut args = KernelArgs::new();
-        args.buffer(&array.buffer);
-        match storage {
-            DType::U8 => args.value(bits as u8),
-            DType::U16 => args.value(bits as u16),
-            DType::U32 => args.value(bits as u32),
-            _ => args.value(bits),
-        };
-        args.value(n as u64);
-        // SAFETY: the fill kernel takes (T* out, T value, u64 n) and writes
-        // `n` elements of the freshly allocated output.
-        unsafe { launch(stream, ElementwiseKernel::Fill { storage }, n, &args)? };
+        let mut array = Self::empty(stream.device(), dtype, shape)?;
+        array.fill(stream, value)?;
         Ok(array)
     }
 
@@ -272,6 +293,11 @@ impl Array {
         Ok(self.with_layout(self.layout.narrow(axis, start, len)?))
     }
 
+    /// A view with the elements of `axis` in reverse order.
+    pub fn flip(&self, axis: usize) -> Result<Self> {
+        Ok(self.with_layout(self.layout.flip(axis)?))
+    }
+
     pub fn expand_dims(&self, axis: usize) -> Result<Self> {
         Ok(self.with_layout(self.layout.expand_dims(axis)?))
     }
@@ -290,14 +316,8 @@ impl Array {
         if self.is_contiguous() {
             return Ok(self.clone());
         }
-        let storage = storage_dtype(self.dtype);
-        let out = elementwise(stream, "contiguous", self.dtype, &[self], |rank| {
-            ElementwiseKernel::Cast {
-                from: storage,
-                to: storage,
-                rank,
-            }
-        })?;
+        let mut out = Self::empty(stream.device(), self.dtype, self.shape())?;
+        self.copy_into(stream, &mut out)?;
         Ok(out)
     }
 
@@ -307,90 +327,196 @@ impl Array {
         if dtype == self.dtype {
             return Ok(self.clone());
         }
-        let from = self.dtype;
-        elementwise(stream, "cast", dtype, &[self], |rank| {
-            ElementwiseKernel::Cast {
-                from,
-                to: dtype,
-                rank,
-            }
-        })
+        let mut out = Self::empty(stream.device(), dtype, self.shape())?;
+        self.cast_into(stream, &mut out)?;
+        Ok(out)
     }
 
     /// `op` applied to every element.
     pub fn unary(&self, stream: &Stream, op: UnaryOp) -> Result<Self> {
-        if !op.supports(self.dtype) {
-            return Err(Error::UnsupportedDType {
-                op: op.name(),
-                dtype: self.dtype,
-            });
-        }
-        let dtype = self.dtype;
-        elementwise(stream, op.name(), dtype, &[self], |rank| {
-            ElementwiseKernel::Unary { op, dtype, rank }
-        })
+        op.check(self.dtype)?;
+        let mut out = Self::empty(stream.device(), self.dtype, self.shape())?;
+        self.unary_into(stream, op, &mut out)?;
+        Ok(out)
     }
 
     /// `op` applied to broadcast pairs of elements. Both operands must have
     /// the same dtype.
     pub fn binary(&self, stream: &Stream, op: BinaryOp, rhs: &Array) -> Result<Self> {
-        if rhs.dtype != self.dtype {
-            return Err(Error::DTypeMismatch {
-                op: op.name(),
-                expected: self.dtype,
-                found: rhs.dtype,
-            });
-        }
-        if !op.supports(self.dtype) {
-            return Err(Error::UnsupportedDType {
-                op: op.name(),
-                dtype: self.dtype,
-            });
-        }
-        let dtype = self.dtype;
-        elementwise(stream, op.name(), op.output(dtype), &[self, rhs], |rank| {
-            ElementwiseKernel::Binary { op, dtype, rank }
-        })
+        self.check_binary(op, rhs)?;
+        let shape = broadcast_shapes(op.name(), self.shape(), rhs.shape())?;
+        let mut out = Self::empty(stream.device(), op.output(self.dtype), &shape)?;
+        self.binary_into(stream, op, rhs, &mut out)?;
+        Ok(out)
     }
 
     /// `op` with `value`, cast to this array's dtype, as the right operand.
+    /// The value is passed to the kernel by value.
     pub fn binary_scalar(&self, stream: &Stream, op: BinaryOp, value: Scalar) -> Result<Self> {
-        if !op.supports(self.dtype) {
-            return Err(Error::UnsupportedDType {
-                op: op.name(),
-                dtype: self.dtype,
-            });
-        }
-        self.check_device(stream)?;
-        let rhs = Self::full(stream, self.dtype, &[], value)?;
-        self.binary(stream, op, &rhs)
+        op.check(self.dtype)?;
+        let mut out = Self::empty(stream.device(), op.output(self.dtype), self.shape())?;
+        self.binary_scalar_into(stream, op, value, &mut out)?;
+        Ok(out)
     }
 
     /// Elements of `on_true` where this Bool array is true, else of
     /// `on_false`, with all three broadcast together. `on_true` and
     /// `on_false` must have the same dtype.
     pub fn where_select(&self, stream: &Stream, on_true: &Array, on_false: &Array) -> Result<Self> {
-        self.expect_dtype("where", DType::Bool)?;
-        if on_true.dtype != on_false.dtype {
-            return Err(Error::DTypeMismatch {
-                op: "where",
-                expected: on_true.dtype,
-                found: on_false.dtype,
-            });
-        }
-        let storage = storage_dtype(on_true.dtype);
-        elementwise(
+        self.check_where(on_true, on_false)?;
+        let shape = broadcast_shapes("where", self.shape(), on_true.shape())?;
+        let shape = broadcast_shapes("where", &shape, on_false.shape())?;
+        let mut out = Self::empty(stream.device(), on_true.dtype, &shape)?;
+        self.where_into(stream, on_true, on_false, &mut out)?;
+        Ok(out)
+    }
+
+    /// Writes this array, broadcast to `dst`'s shape, into `dst`. Both must
+    /// have the same dtype. See the module documentation for the aliasing
+    /// contract.
+    pub fn copy_into(&self, stream: &Stream, dst: &mut Array) -> Result<Completion> {
+        self.expect_dtype_of("copy_into", dst.dtype)?;
+        let width = self.dtype.size();
+        write(stream, "copy_into", dst, &[self], None, |rank| {
+            ElementwiseKernel::Copy { width, rank }
+        })
+    }
+
+    /// Writes this array converted to `dst`'s dtype, broadcast to `dst`'s
+    /// shape, into `dst`.
+    pub fn cast_into(&self, stream: &Stream, dst: &mut Array) -> Result<Completion> {
+        let (from, to) = (self.dtype, dst.dtype);
+        write(stream, "cast_into", dst, &[self], None, |rank| {
+            if cast_is_copy(from, to) {
+                ElementwiseKernel::Copy {
+                    width: from.size(),
+                    rank,
+                }
+            } else {
+                ElementwiseKernel::Cast { from, to, rank }
+            }
+        })
+    }
+
+    /// Writes `op` of every element, broadcast to `dst`'s shape, into
+    /// `dst`, which must have this array's dtype.
+    pub fn unary_into(&self, stream: &Stream, op: UnaryOp, dst: &mut Array) -> Result<Completion> {
+        op.check(self.dtype)?;
+        self.expect_dtype_of(op.name(), dst.dtype)?;
+        let dtype = self.dtype;
+        write(stream, op.name(), dst, &[self], None, |rank| {
+            ElementwiseKernel::Unary { op, dtype, rank }
+        })
+    }
+
+    /// Writes `op` of broadcast pairs into `dst`, whose dtype must be
+    /// `op.output` of the operands' dtype.
+    pub fn binary_into(
+        &self,
+        stream: &Stream,
+        op: BinaryOp,
+        rhs: &Array,
+        dst: &mut Array,
+    ) -> Result<Completion> {
+        self.check_binary(op, rhs)?;
+        expect(op.name(), op.output(self.dtype), dst.dtype)?;
+        let dtype = self.dtype;
+        write(stream, op.name(), dst, &[self, rhs], Some(None), |rank| {
+            ElementwiseKernel::Binary { op, dtype, rank }
+        })
+    }
+
+    /// [`Self::binary_into`] with `value`, cast to this array's dtype, as
+    /// the right operand, passed to the kernel by value.
+    pub fn binary_scalar_into(
+        &self,
+        stream: &Stream,
+        op: BinaryOp,
+        value: Scalar,
+        dst: &mut Array,
+    ) -> Result<Completion> {
+        op.check(self.dtype)?;
+        expect(op.name(), op.output(self.dtype), dst.dtype)?;
+        let dtype = self.dtype;
+        let bits = value.to_bits(dtype);
+        write(stream, op.name(), dst, &[self], Some(Some(bits)), |rank| {
+            ElementwiseKernel::Binary { op, dtype, rank }
+        })
+    }
+
+    /// Writes the selection of [`Self::where_select`], broadcast to
+    /// `dst`'s shape, into `dst`, which must have the branches' dtype.
+    pub fn where_into(
+        &self,
+        stream: &Stream,
+        on_true: &Array,
+        on_false: &Array,
+        dst: &mut Array,
+    ) -> Result<Completion> {
+        self.check_where(on_true, on_false)?;
+        on_true.expect_dtype_of("where", dst.dtype)?;
+        let width = on_true.dtype.size();
+        write(
             stream,
             "where",
-            on_true.dtype,
+            dst,
             &[self, on_true, on_false],
-            |rank| ElementwiseKernel::Where { storage, rank },
+            None,
+            |rank| ElementwiseKernel::Where { width, rank },
         )
+    }
+
+    /// Writes `value`, cast to this array's dtype, to every element of
+    /// this array.
+    pub fn fill(&mut self, stream: &Stream, value: Scalar) -> Result<Completion> {
+        let width = self.dtype.size();
+        let bits = value.to_bits(self.dtype);
+        write(stream, "fill", self, &[], Some(Some(bits)), |rank| {
+            ElementwiseKernel::Fill { width, rank }
+        })
+    }
+
+    fn check_binary(&self, op: BinaryOp, rhs: &Array) -> Result<()> {
+        self.expect_dtype_of(op.name(), rhs.dtype)?;
+        op.check(self.dtype)
+    }
+
+    fn check_where(&self, on_true: &Array, on_false: &Array) -> Result<()> {
+        self.expect_dtype("where", DType::Bool)?;
+        on_true.expect_dtype_of("where", on_false.dtype)
+    }
+
+    /// Fails unless `other` equals this array's dtype.
+    fn expect_dtype_of(&self, op: &'static str, other: DType) -> Result<()> {
+        expect(op, self.dtype, other)
     }
 
     fn check_device(&self, stream: &Stream) -> Result<()> {
         stream.device().same_as(self.device())
     }
+
+    /// The lowest and one-past-highest byte addressed, or `None` if empty.
+    fn byte_span(&self) -> Result<Option<(usize, usize)>> {
+        let size = self.dtype.size();
+        Ok(match self.layout.span()? {
+            Some((low, high)) => Some((
+                mul(low, size, "array span")?,
+                mul(high, size, "array span")?,
+            )),
+            None => None,
+        })
+    }
+}
+
+fn expect(op: &'static str, expected: DType, found: DType) -> Result<()> {
+    if expected != found {
+        return Err(Error::DTypeMismatch {
+            op,
+            expected,
+            found,
+        });
+    }
+    Ok(())
 }
 
 fn zeroed<T: Element>() -> T {
@@ -398,66 +524,132 @@ fn zeroed<T: Element>() -> T {
     unsafe { std::mem::zeroed() }
 }
 
-/// Broadcast shape, strides and launch of one elementwise kernel over
-/// `inputs`, writing a new contiguous array of `out_dtype`.
-fn elementwise(
+/// Checks the aliasing contract for a write of `inputs` into `dst`: the
+/// destination addresses every element at most once, and an input in the
+/// same allocation either does not overlap the destination's byte span or
+/// reads, for every index, exactly the element written at that index.
+fn check_write(op: &'static str, dst: &Array, inputs: &[&Array]) -> Result<()> {
+    if !dst.layout.is_non_overlapping() {
+        return Err(Error::Layout {
+            op,
+            reason: format!(
+                "destination {:?} addresses some element more than once",
+                dst.layout
+            ),
+        });
+    }
+    let Some((dst_low, dst_high)) = dst.byte_span()? else {
+        return Ok(());
+    };
+    for input in inputs {
+        if !input.buffer.same_allocation(&dst.buffer) {
+            continue;
+        }
+        let Some((low, high)) = input.byte_span()? else {
+            continue;
+        };
+        if high <= dst_low || dst_high <= low {
+            continue;
+        }
+        let in_place = input.dtype.size() == dst.dtype.size()
+            && input
+                .layout
+                .broadcast_to(dst.shape())
+                .is_ok_and(|layout| layout.same_positions(&dst.layout));
+        if !in_place {
+            return Err(Error::Layout {
+                op,
+                reason: "an input overlaps the destination in the same buffer without \
+                         reading exactly the elements written"
+                    .into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Launches one elementwise kernel writing `dst` from `inputs` broadcast to
+/// its shape. `right` is `Some` for kernels taking a trailing
+/// (pointer-or-null, value) pair: `Some(None)` pairs the last input's
+/// pointer with a zero value, `Some(Some(bits))` passes a null pointer (or
+/// no pointer for fill) with `bits` by value.
+fn write(
     stream: &Stream,
     op: &'static str,
-    out_dtype: DType,
+    dst: &mut Array,
     inputs: &[&Array],
+    right: Option<Option<u64>>,
     kernel: impl Fn(usize) -> ElementwiseKernel,
-) -> Result<Array> {
+) -> Result<Completion> {
+    dst.check_device(stream)?;
     for input in inputs {
         input.check_device(stream)?;
     }
-    let mut shape = inputs[0].shape().to_vec();
-    for input in &inputs[1..] {
-        shape = broadcast_shapes(op, &shape, input.shape())?;
-    }
-    if shape.len() > MAX_RANK {
-        return Err(Error::Layout {
-            op,
-            reason: format!("rank {} exceeds {MAX_RANK}", shape.len()),
-        });
-    }
-    let layouts: Vec<Layout> = inputs
-        .iter()
-        .map(|input| input.layout.broadcast_to(&shape))
+    let shape = dst.shape().to_vec();
+    let layouts: Vec<Layout> = std::iter::once(Ok(dst.layout))
+        .chain(inputs.iter().map(|input| input.layout.broadcast_to(&shape)))
         .collect::<Result<_>>()?;
-    let out = Array::empty(stream.device(), out_dtype, &shape)?;
-    let n = out.element_count();
+    check_write(op, dst, inputs)?;
+    let n = dst.element_count();
     if n == 0 {
-        return Ok(out);
+        return Ok(Completion::ready());
     }
     let collapsed = Collapsed::new(&shape, &layouts);
     let rank = kernels::rank_bucket(collapsed.is_flat(), collapsed.dims.len());
+    let kernel = kernel(rank);
     let mut args = KernelArgs::new();
-    args.buffer(&out.buffer);
-    for (input, layout) in inputs.iter().zip(&layouts) {
-        let offset = mul(layout.offset(), input.dtype.size(), "operand offset")?;
-        args.buffer_at(&input.buffer, offset)?;
+    let operands = std::iter::once(&*dst).chain(inputs.iter().copied());
+    for (operand, layout) in operands.zip(&layouts) {
+        let offset = mul(layout.offset(), operand.dtype.size(), "operand offset")?;
+        args.buffer_at(&operand.buffer, offset)?;
+    }
+    let value_width = inputs.first().map_or(dst.dtype, |a| a.dtype).size();
+    match right {
+        None => {}
+        Some(None) => push_bits(&mut args, 0, value_width),
+        Some(Some(bits)) => {
+            if !inputs.is_empty() {
+                args.value(0u64);
+            }
+            push_bits(&mut args, bits, value_width);
+        }
     }
     args.value(n as u64);
-    match (rank, inputs.len()) {
+    match (rank, kernel.operands()) {
         (0, _) => {}
         (4, 1) => push_geometry::<4, 1>(&mut args, &collapsed),
         (4, 2) => push_geometry::<4, 2>(&mut args, &collapsed),
         (4, 3) => push_geometry::<4, 3>(&mut args, &collapsed),
+        (4, 4) => push_geometry::<4, 4>(&mut args, &collapsed),
         (8, 1) => push_geometry::<8, 1>(&mut args, &collapsed),
         (8, 2) => push_geometry::<8, 2>(&mut args, &collapsed),
         (8, 3) => push_geometry::<8, 3>(&mut args, &collapsed),
+        (8, 4) => push_geometry::<8, 4>(&mut args, &collapsed),
         _ => unreachable!("rank buckets and operand counts are fixed"),
     }
-    // SAFETY: every family takes (out, inputs..., u64 n[, geometry]) in this
-    // order with matching element types, and every input element the
-    // broadcast layouts address lies within its buffer (an `Array`
-    // invariant), as does every output element below `n`.
-    unsafe { launch(stream, kernel(rank), n, &args)? };
-    Ok(out)
+    // SAFETY: every family takes (out, inputs..., [right pointer, value,]
+    // u64 n[, geometry]) in this order with matching element types; a
+    // binary kernel reads its value only when the right pointer is null.
+    // Every element the output and broadcast input layouts address lies
+    // within its buffer (an `Array` invariant), geometry operands without a
+    // layout have zero strides, and `check_write` rejected destinations that
+    // address an element twice and inputs that overlap it other than in
+    // place, so no thread reads an element another thread writes.
+    unsafe { launch(stream, kernel, n, &args) }
 }
 
-/// Output shape and per-operand strides for the strided path, with unused
-/// leading dimensions of size 1.
+fn push_bits(args: &mut KernelArgs, bits: u64, width: usize) {
+    match width {
+        1 => args.value(bits as u8),
+        2 => args.value(bits as u16),
+        4 => args.value(bits as u32),
+        _ => args.value(bits),
+    };
+}
+
+/// Shape and per-operand strides (the output's first) for the strided
+/// path, with unused leading dimensions of size 1. Operands beyond the
+/// collapsed ones keep zero strides.
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Geometry<const R: usize, const N: usize> {
@@ -475,8 +667,8 @@ fn push_geometry<const R: usize, const N: usize>(args: &mut KernelArgs, collapse
     let lead = R - collapsed.dims.len();
     for (d, &dim) in collapsed.dims.iter().enumerate() {
         geometry.dims[lead + d] = dim as i64;
-        for k in 0..N {
-            geometry.strides[k][lead + d] = collapsed.strides[k][d];
+        for (k, strides) in collapsed.strides.iter().enumerate().take(N) {
+            geometry.strides[k][lead + d] = strides[d];
         }
     }
     args.value(geometry);
@@ -493,13 +685,12 @@ unsafe fn launch(
     kernel: ElementwiseKernel,
     n: usize,
     args: &KernelArgs,
-) -> Result<()> {
+) -> Result<Completion> {
     let device = stream.device();
     let compiler = KernelCompiler::global();
     let (function, _) = device.load_kernel(kernel.source()?, &compiler)?;
     // SAFETY: forwarded from the caller.
-    unsafe { function.launch(stream, launch_config(device, n)?, args)? };
-    Ok(())
+    unsafe { function.launch(stream, launch_config(device, n)?, args) }
 }
 
 /// Eight wavefronts per block, using the device's wavefront size (32 on

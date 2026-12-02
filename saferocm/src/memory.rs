@@ -412,6 +412,11 @@ impl DeviceBuffer {
         self.inner.uses.completion()
     }
 
+    /// Whether `self` and `other` are handles to the same allocation.
+    pub fn same_allocation(&self, other: &DeviceBuffer) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// The number of streams with a recorded use that is not known complete.
     pub fn tracked_streams(&self) -> usize {
         self.inner.uses.streams()

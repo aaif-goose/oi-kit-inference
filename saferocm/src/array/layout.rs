@@ -11,9 +11,8 @@ pub const MAX_RANK: usize = 8;
 /// The position of an array's elements in its buffer: element `index` lives
 /// at `offset + sum(index[d] * strides[d])`, all in elements.
 ///
-/// Strides are signed so that layouts with descending addresses can be
-/// expressed; every view produced by this crate has non-negative strides.
-/// A stride of 0 repeats an element (broadcasting).
+/// Strides are signed: [`Layout::flip`] produces descending addresses. A
+/// stride of 0 repeats an element (broadcasting).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Layout {
     rank: usize,
@@ -185,6 +184,46 @@ impl Layout {
         true
     }
 
+    /// Whether no two indices address the same element. Checks the
+    /// sufficient condition that, ordered by magnitude, every stride
+    /// exceeds the reach of the smaller ones, which holds for every layout
+    /// built from a contiguous one by views other than broadcasting.
+    pub fn is_non_overlapping(&self) -> bool {
+        if self.shape().contains(&0) {
+            return true;
+        }
+        let mut axes: Vec<(u128, u128)> = self
+            .shape()
+            .iter()
+            .zip(self.strides())
+            .filter(|(&dim, _)| dim > 1)
+            .map(|(&dim, &stride)| (u128::from(stride.unsigned_abs()), dim as u128))
+            .collect();
+        axes.sort_unstable();
+        let mut reach = 0u128;
+        for (stride, dim) in axes {
+            if stride <= reach {
+                return false;
+            }
+            reach += stride * (dim - 1);
+        }
+        true
+    }
+
+    /// Whether `self` and `other` address the same position for every
+    /// index: equal shapes and offsets, and equal strides wherever the
+    /// dimension has more than one element.
+    pub fn same_positions(&self, other: &Layout) -> bool {
+        self.shape() == other.shape()
+            && (self.element_count() == 0
+                || (self.offset == other.offset
+                    && self
+                        .shape()
+                        .iter()
+                        .zip(self.strides().iter().zip(other.strides()))
+                        .all(|(&dim, (a, b))| dim <= 1 || a == b)))
+    }
+
     /// The same elements with shape `shape`, without moving data. Fails when
     /// the strides cannot express the new shape; the caller then makes the
     /// array contiguous first.
@@ -320,6 +359,21 @@ impl Layout {
             layout.strides[axis] = self.strides[axis]
                 .checked_mul(to_i64(step, "slice step")?)
                 .ok_or(Error::Overflow("slice stride"))?;
+        }
+        Ok(layout)
+    }
+
+    /// The elements of `axis` in reverse order, with a negated stride.
+    pub fn flip(&self, axis: usize) -> Result<Self> {
+        self.check_axis("flip", axis)?;
+        let mut layout = *self;
+        if self.dims[axis] > 1 && self.element_count() > 0 {
+            let shift = i128::from(self.strides[axis]) * (self.dims[axis] as i128 - 1);
+            layout.offset = usize::try_from(self.offset as i128 + shift)
+                .map_err(|_| Error::Overflow("flip offset"))?;
+            layout.strides[axis] = self.strides[axis]
+                .checked_neg()
+                .ok_or(Error::Overflow("flip stride"))?;
         }
         Ok(layout)
     }
