@@ -1,7 +1,8 @@
 //! ROCm placement and the native execution context.
 
+use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, MutexGuard,
 };
 
@@ -76,6 +77,29 @@ struct ContextInner {
     gemm: saferocm::Gemm,
     validation: Mutex<Validation>,
     fenced: AtomicBool,
+    /// Device tables shared by this timeline's operators, by key.
+    tables: Mutex<HashMap<TableKey, saferocm::Array>>,
+    promotions: AtomicU64,
+    promoted_largest: AtomicU64,
+}
+
+/// Identity of a cached device table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TableKey {
+    /// One F32 zero, broadcast into parameter placeholders.
+    Zero,
+    /// `base^(-2 i / dims)` for `i < dims / 2`, as F32.
+    RotaryFrequencies { base_bits: u32, dims: usize },
+}
+
+/// Floating operands of products and elementwise operations that were cast
+/// to a wider dtype because the other operand was wider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OperandPromotions {
+    /// Operands cast so far.
+    pub count: u64,
+    /// Elements of the largest operand cast so far.
+    pub largest_elements: u64,
 }
 
 impl std::fmt::Debug for RocmContext {
@@ -128,6 +152,9 @@ impl RocmContext {
                 gemm,
                 validation: Mutex::new(Validation::new(status)),
                 fenced: AtomicBool::new(false),
+                tables: Mutex::new(HashMap::new()),
+                promotions: AtomicU64::new(0),
+                promoted_largest: AtomicU64::new(0),
             }),
         })
     }
@@ -172,6 +199,39 @@ impl RocmContext {
 
     pub(crate) fn validation(&self) -> MutexGuard<'_, Validation> {
         lock(&self.inner.validation)
+    }
+
+    /// The device table for `key`, built by `build` on first use. Tables
+    /// are immutable once built.
+    pub(crate) fn table(
+        &self,
+        key: TableKey,
+        build: impl FnOnce() -> Result<saferocm::Array, Error>,
+    ) -> Result<saferocm::Array, Error> {
+        let mut tables = lock(&self.inner.tables);
+        if let Some(table) = tables.get(&key) {
+            return Ok(table.clone());
+        }
+        let table = build()?;
+        tables.insert(key, table.clone());
+        Ok(table)
+    }
+
+    /// Operand promotions of this timeline so far. Parameters of the
+    /// backend's operators are promoted only under explicit F32 projection
+    /// policies with narrower stored weights.
+    pub fn operand_promotions(&self) -> OperandPromotions {
+        OperandPromotions {
+            count: self.inner.promotions.load(Ordering::Relaxed),
+            largest_elements: self.inner.promoted_largest.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn record_promotion(&self, elements: usize) {
+        self.inner.promotions.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .promoted_largest
+            .fetch_max(elements as u64, Ordering::Relaxed);
     }
 
     /// Whether `other` shares this context's timeline.

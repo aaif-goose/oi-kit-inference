@@ -3,7 +3,7 @@
 //! Every operation enqueues on the context's stream and returns. Host reads
 //! (`to_f32_vec`, `to_i32_vec`, `require_finite`) wait for the work they
 //! read, and also report invalid indices that indexed operations of the
-//! context recorded (see [`crate::RocmValidationScope`]).
+//! context recorded since the last submission.
 //!
 //! Dtype rules: floating operands of different dtypes are widened to F32
 //! (F64 if either is F64) for elementwise arithmetic, `clip`, `where`,
@@ -64,16 +64,38 @@ impl RocmTensor {
         &self.array
     }
 
-    fn dtype(&self) -> DType {
+    pub(crate) fn dtype(&self) -> DType {
         self.array.dtype()
     }
 
-    fn rank(&self) -> usize {
+    pub(crate) fn rank(&self) -> usize {
         self.shape.len()
     }
 
     fn axis(&self, index: i32) -> Result<usize, Error> {
         axis(index, self.rank())
+    }
+
+    /// A parameter slot of `shape` before loading: one cached F32 zero
+    /// broadcast to the shape, so constructing operators allocates nothing
+    /// per parameter. Loading replaces the slot.
+    pub(crate) fn placeholder(shape: &[i32], context: &RocmContext) -> Result<Self, Error> {
+        let zero = context.table(crate::device::TableKey::Zero, || {
+            Array::zeros(context.stream(), DType::F32, &[])
+                .map_err(native(context, "allocate placeholder"))
+        })?;
+        Self::from_array(
+            zero.broadcast_to(&dims(shape)?)
+                .map_err(native(context, "placeholder view"))?,
+        )
+    }
+
+    /// This tensor converted to `dtype` (a clone when it already has it).
+    pub(crate) fn cast_dtype(&self, dtype: DType, context: &RocmContext) -> Result<Self, Error> {
+        if self.dtype() == dtype {
+            return Ok(self.clone());
+        }
+        wrap(self.array.cast(context.stream(), dtype), context, "cast")
     }
 
     fn view(&self, result: saferocm::Result<Array>, context: &RocmContext) -> Result<Self, Error> {
@@ -82,7 +104,7 @@ impl RocmTensor {
 }
 
 /// Wraps the result of operation `operation`.
-fn wrap(
+pub(crate) fn wrap(
     result: saferocm::Result<Array>,
     context: &RocmContext,
     operation: &'static str,
@@ -90,14 +112,14 @@ fn wrap(
     RocmTensor::from_array(result.map_err(|error| context.error(error, operation))?)
 }
 
-fn native<'a>(
+pub(crate) fn native<'a>(
     context: &'a RocmContext,
     operation: &'static str,
 ) -> impl Fn(saferocm::Error) -> Error + 'a {
     move |error| context.error(error, operation)
 }
 
-fn size(value: i32) -> Result<usize, Error> {
+pub(crate) fn size(value: i32) -> Result<usize, Error> {
     usize::try_from(value).map_err(|_| invalid(format!("negative size {value}")))
 }
 
@@ -108,7 +130,7 @@ fn positive_size(value: i32) -> Result<usize, Error> {
     size(value)
 }
 
-fn dims(shape: &[i32]) -> Result<Vec<usize>, Error> {
+pub(crate) fn dims(shape: &[i32]) -> Result<Vec<usize>, Error> {
     if shape.len() > saferocm::array::MAX_RANK {
         return Err(invalid(format!(
             "rank {} exceeds the ROCm maximum of {}",
@@ -119,7 +141,7 @@ fn dims(shape: &[i32]) -> Result<Vec<usize>, Error> {
     shape.iter().copied().map(size).collect()
 }
 
-fn axis(index: i32, rank: usize) -> Result<usize, Error> {
+pub(crate) fn axis(index: i32, rank: usize) -> Result<usize, Error> {
     let rank = i32::try_from(rank).map_err(|_| invalid("rank exceeds i32"))?;
     let normalized = if index < 0 { index + rank } else { index };
     if !(0..rank).contains(&normalized) {
@@ -128,7 +150,7 @@ fn axis(index: i32, rank: usize) -> Result<usize, Error> {
     size(normalized)
 }
 
-fn element(dtype: DType) -> TensorElementType {
+pub(crate) fn element(dtype: DType) -> TensorElementType {
     match dtype {
         DType::F32 => TensorElementType::F32,
         DType::F16 => TensorElementType::F16,
@@ -146,7 +168,7 @@ fn element(dtype: DType) -> TensorElementType {
     }
 }
 
-fn float_dtype(element: TensorElementType) -> Result<DType, Error> {
+pub(crate) fn float_dtype(element: TensorElementType) -> Result<DType, Error> {
     match element {
         TensorElementType::F16 => Ok(DType::F16),
         TensorElementType::Bf16 => Ok(DType::BF16),
@@ -158,7 +180,7 @@ fn float_dtype(element: TensorElementType) -> Result<DType, Error> {
     }
 }
 
-fn require_float(tensor: &RocmTensor, operation: &str) -> Result<(), Error> {
+pub(crate) fn require_float(tensor: &RocmTensor, operation: &str) -> Result<(), Error> {
     if tensor.dtype().is_float() {
         Ok(())
     } else {
@@ -171,7 +193,7 @@ fn require_float(tensor: &RocmTensor, operation: &str) -> Result<(), Error> {
 
 /// The dtype both floating operands are widened to, or `None` when they
 /// already agree or are not both floating.
-fn promotion(lhs: DType, rhs: DType) -> Option<DType> {
+pub(crate) fn promotion(lhs: DType, rhs: DType) -> Option<DType> {
     if lhs == rhs || !lhs.is_float() || !rhs.is_float() {
         return None;
     }
@@ -182,7 +204,7 @@ fn promotion(lhs: DType, rhs: DType) -> Option<DType> {
     })
 }
 
-fn floating_operands(
+pub(crate) fn floating_operands(
     lhs: &Array,
     rhs: &Array,
     context: &RocmContext,
@@ -191,17 +213,21 @@ fn floating_operands(
         None => Ok((lhs.clone(), rhs.clone())),
         Some(dtype) => {
             let cast = native(context, "promote floating operands");
-            Ok((
-                lhs.cast(context.stream(), dtype).map_err(&cast)?,
-                rhs.cast(context.stream(), dtype).map_err(&cast)?,
-            ))
+            let promote = |operand: &Array| {
+                if operand.dtype() == dtype {
+                    return Ok(operand.clone());
+                }
+                context.record_promotion(operand.element_count());
+                operand.cast(context.stream(), dtype).map_err(&cast)
+            };
+            Ok((promote(lhs)?, promote(rhs)?))
         }
     }
 }
 
 /// F32 for F16, BF16 and F32, F64 for F64: the dtype F16 and BF16 values
 /// are computed in.
-fn compute_dtype(dtype: DType) -> DType {
+pub(crate) fn compute_dtype(dtype: DType) -> DType {
     if dtype == DType::F64 {
         DType::F64
     } else {
@@ -224,7 +250,7 @@ fn index_operand(indexes: &RocmTensor, context: &RocmContext) -> Result<Array, E
 
 /// A Bool condition: Bool as it is, integers as `x != 0`. Floating
 /// conditions are rejected.
-fn condition(tensor: &RocmTensor, context: &RocmContext) -> Result<Array, Error> {
+pub(crate) fn condition(tensor: &RocmTensor, context: &RocmContext) -> Result<Array, Error> {
     if tensor.dtype() == DType::Bool {
         return Ok(tensor.array.clone());
     }
@@ -1254,17 +1280,15 @@ impl Tensor for RocmTensor {
     }
 
     fn rope(
-        _input: &Self,
-        _dimensions: i32,
-        _traditional: bool,
-        _base: f32,
-        _scale: f32,
-        _offset: i32,
-        _context: &RocmContext,
+        input: &Self,
+        dimensions: i32,
+        traditional: bool,
+        base: f32,
+        scale: f32,
+        offset: i32,
+        context: &RocmContext,
     ) -> Result<Self, Error> {
-        Err(unsupported(
-            "ROCm rotary positional encoding is not implemented",
-        ))
+        crate::rotary::rope(input, dimensions, traditional, base, scale, offset, context)
     }
 
     fn multi_axis_rotary_embeddings(
@@ -1356,16 +1380,26 @@ impl Tensor for RocmTensor {
     }
 
     fn scaled_dot_product_attention(
-        _queries: &Self,
-        _keys: &Self,
-        _values: &Self,
-        _scale: f32,
-        _mask: AttentionMask<'_, Self>,
-        _context: &RocmContext,
+        queries: &Self,
+        keys: &Self,
+        values: &Self,
+        scale: f32,
+        mask: AttentionMask<'_, Self>,
+        context: &RocmContext,
     ) -> Result<Self, Error> {
-        Err(unsupported(
-            "ROCm scaled dot-product attention is not implemented",
-        ))
+        crate::attention::attention(
+            queries,
+            keys,
+            values,
+            scale,
+            crate::attention::ScoreAdjustments {
+                mask,
+                sinks: None,
+                softcap: None,
+            },
+            oi_kit_inference_nn::AttentionArithmetic::Fused,
+            context,
+        )
     }
 }
 

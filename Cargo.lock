@@ -2632,6 +2632,7 @@ dependencies = [
 name = "oi-kit-inference-backend-rocm"
 version = "0.1.0"
 dependencies = [
+ "oi-kit-inference-checkpoint",
  "oi-kit-inference-core",
  "oi-kit-inference-nn",
  "saferocm",

@@ -20,3 +20,4 @@ audio = []
 saferocm.workspace = true
 oi-kit-inference-nn = { workspace = true, features = ["host-fft"] }
 oi-kit-inference-core.workspace = true
+oi-kit-inference-checkpoint.workspace = true
