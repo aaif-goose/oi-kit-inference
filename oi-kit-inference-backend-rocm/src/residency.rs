@@ -58,8 +58,10 @@ use crate::{
     RocmParameterReadError, RocmTensor,
 };
 
+mod binding;
 mod units;
 
+pub use binding::RocmParameterLoan;
 pub use units::{RocmResidentParameters, RocmUnitLease, RocmUnitOperations, RocmUnitScope};
 
 type Error = RocmParameterReadError;
