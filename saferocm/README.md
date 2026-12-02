@@ -314,6 +314,30 @@ view of a larger buffer.
   `[pages, page_size, ..]` pool through `take` on axis 0 and returns the
   first `tokens` rows of the contiguous result.
 
+### Rotary position encoding
+
+`rotary(angles, params)` applies rotary position encoding to a float
+array (F32, F16, BF16, F64) of rank two or more, read through any
+strides, whose second-to-last axis is the sequence and whose last axis
+holds the features, and writes a new contiguous array of the same shape
+and dtype in one launch. Pair `k` is features `(2k, 2k + 1)` (`adjacent`)
+or `(k, k + dims / 2)`; features from `dims` on are copied. Position `p`
+of sequence row `s` is `offset + s` in `float`. `RotaryAngles::Table`
+gives the angle `(p * scale) * table[k]` from an F32 table of inverse
+frequencies; `RotaryAngles::Recurrent { step }` forms `a_0 = p`,
+`a_{k+1} = a_k * step` by repeated `float` multiplication, then
+`a_k * scale`, which reproduces a recurrent host table exactly. Cosine
+and sine are computed in `float` and multiplied by `amplitude`. With
+`c`, `s` those values, the outputs are `x_i c - x_j s` and
+`x_i s + x_j c`, in `float` (`double` for F64) and rounded once
+(`RotaryRounding::Float`); `InputTable` first rounds `c` and `s` to the
+input dtype; `InputProducts` also rounds each product to it before the
+sum. Recurrent angles combine the two products with one fused
+multiply-add, as the host recurrence does. Leading axes that do not merge
+into two strided dimensions are copied to a contiguous array first.
+`RotaryKernel` has one instantiation per dtype, angle source and rounding
+mode: 24 in total.
+
 ### Matrix products and convolutions
 
 `Gemm::array_matmul` and `Gemm::array_matmul_into` (and `Array::matmul`,
