@@ -12,12 +12,13 @@ use crate::kernel::{KernelArgs, KernelCompiler, KernelValue, LaunchConfig};
 use crate::memory::DeviceBuffer;
 use crate::stream::Stream;
 
+use super::layout::{Collapsed, InlineVec};
 use super::reduce_kernels::{
     accumulator_dtype, ArgOp, ReduceKernel, ReduceKind, ReduceOp, ARG_INDEX_DTYPES, STATE_BYTES,
 };
 use super::{
     blocks_per_multiprocessor, check_index_dtype, check_write, eight_wavefronts, expect,
-    spans_overlap, Array,
+    spans_overlap, Array, MAX_RANK,
 };
 
 /// The accumulation order of float reductions.
@@ -117,47 +118,23 @@ struct Geometry<const RD: usize> {
 
 impl<const RD: usize> KernelValue for Geometry<RD> {}
 
-/// Drops size-1 dimensions and merges adjacent dimensions where every
-/// stride set allows it. Returns the dims and, per set, the strides.
-fn collapse(dims: &[usize], strides: &[Vec<i64>]) -> (Vec<usize>, Vec<Vec<i64>>) {
-    let mut out_dims: Vec<usize> = Vec::new();
-    let mut out: Vec<Vec<i64>> = vec![Vec::new(); strides.len()];
-    for (d, &dim) in dims.iter().enumerate() {
-        if dim == 1 {
-            continue;
-        }
-        let mergeable = !out_dims.is_empty()
-            && strides
-                .iter()
-                .enumerate()
-                .all(|(k, s)| out[k].last().copied() == Some(s[d].saturating_mul(dim as i64)));
-        if mergeable {
-            *out_dims.last_mut().expect("non-empty") *= dim;
-            for (k, s) in strides.iter().enumerate() {
-                *out[k].last_mut().expect("same length") = s[d];
-            }
-        } else {
-            out_dims.push(dim);
-            for (k, s) in strides.iter().enumerate() {
-                out[k].push(s[d]);
-            }
-        }
-    }
-    (out_dims, out)
-}
+/// Dimensions or strides over at most [`MAX_RANK`] axes, stored inline.
+type Dims = InlineVec<usize, MAX_RANK>;
+type Strides = InlineVec<i64, MAX_RANK>;
 
 /// The split of an input's axes into kept rows and reduced elements, with
-/// the strides of the input and up to two outputs.
+/// the strides of the input and up to two outputs (kept: input, out0, out1;
+/// reduced: input, element output), each collapsed.
 struct Split {
-    kept: (Vec<usize>, Vec<Vec<i64>>),
-    reduced: (Vec<usize>, Vec<Vec<i64>>),
+    kept: Collapsed,
+    reduced: Collapsed,
     rows: u64,
     n: u64,
 }
 
 impl Split {
     fn reduced_bucket(&self) -> usize {
-        if self.reduced.0.len() <= 1 {
+        if self.reduced.dims.len() <= 1 {
             1
         } else {
             8
@@ -174,7 +151,7 @@ impl Split {
             rin: [0; RD],
             rout: [0; RD],
         };
-        let (dims, strides) = &self.kept;
+        let (dims, strides) = (&self.kept.dims, &self.kept.strides);
         let lead = 8 - dims.len();
         for (d, &dim) in dims.iter().enumerate() {
             g.kdims[lead + d] = dim as i64;
@@ -182,7 +159,7 @@ impl Split {
             g.kout0[lead + d] = strides[1][d];
             g.kout1[lead + d] = strides[2][d];
         }
-        let (dims, strides) = &self.reduced;
+        let (dims, strides) = (&self.reduced.dims, &self.reduced.strides);
         let lead = RD - dims.len();
         for (d, &dim) in dims.iter().enumerate() {
             g.rdims[lead + d] = dim as i64;
@@ -214,7 +191,7 @@ fn reduced_mask(op: &'static str, rank: usize, axes: &[usize]) -> Result<[bool; 
 }
 
 /// The output shape of reducing `shape` over the `mask` axes.
-fn reduced_shape(shape: &[usize], mask: &[bool; 8], keep_dims: bool) -> Vec<usize> {
+fn reduced_shape(shape: &[usize], mask: &[bool; 8], keep_dims: bool) -> Dims {
     shape
         .iter()
         .enumerate()
@@ -234,15 +211,15 @@ fn output_strides(
     shape: &[usize],
     mask: &[bool; 8],
     dst: &Array,
-) -> Result<Vec<i64>> {
+) -> Result<Strides> {
     let rank = shape.len();
     let keep = reduced_shape(shape, mask, true);
     let drop = reduced_shape(shape, mask, false);
-    if dst.rank() == rank && dst.shape() == keep {
+    if dst.rank() == rank && dst.shape() == &*keep {
         Ok((0..rank)
             .map(|d| if mask[d] { 0 } else { dst.strides()[d] })
             .collect())
-    } else if dst.shape() == drop {
+    } else if dst.shape() == &*drop {
         let mut kept = dst.strides().iter();
         Ok((0..rank)
             .map(|d| {
@@ -256,7 +233,7 @@ fn output_strides(
     } else {
         Err(Error::ShapeMismatch {
             op,
-            lhs: keep,
+            lhs: keep.to_vec(),
             rhs: dst.shape().to_vec(),
         })
     }
@@ -270,10 +247,10 @@ fn split(
     element_out: Option<&[i64]>,
 ) -> Split {
     let rank = input.rank();
-    let mut kept_dims = Vec::new();
-    let mut kept_strides = vec![Vec::new(); 3];
-    let mut red_dims = Vec::new();
-    let mut red_strides = vec![Vec::new(); 2];
+    let mut kept_dims = Dims::new();
+    let mut kept_strides = [Strides::new(); 3];
+    let mut red_dims = Dims::new();
+    let mut red_strides = [Strides::new(); 2];
     for d in 0..rank {
         let dim = input.shape()[d];
         if mask[d] {
@@ -290,8 +267,11 @@ fn split(
     let rows = kept_dims.iter().product::<usize>() as u64;
     let n = red_dims.iter().product::<usize>() as u64;
     Split {
-        kept: collapse(&kept_dims, &kept_strides),
-        reduced: collapse(&red_dims, &red_strides),
+        kept: Collapsed::from_strides(
+            &kept_dims,
+            &[&kept_strides[0], &kept_strides[1], &kept_strides[2]],
+        ),
+        reduced: Collapsed::from_strides(&red_dims, &[&red_strides[0], &red_strides[1]]),
         rows,
         n,
     }
@@ -690,10 +670,10 @@ impl Array {
         let mask = reduced_mask(op, self.rank(), axes)?;
         let softmax = matches!(kind, ReduceKind::Softmax | ReduceKind::LogSoftmax);
         let (out0, element_out) = if softmax {
-            let strides: Vec<i64> = (0..self.rank())
+            let strides: Strides = (0..self.rank())
                 .map(|d| if mask[d] { 0 } else { dst.strides()[d] })
                 .collect();
-            let element: Vec<i64> = (0..self.rank())
+            let element: Strides = (0..self.rank())
                 .map(|d| if mask[d] { dst.strides()[d] } else { 0 })
                 .collect();
             (strides, Some(element))
@@ -715,7 +695,7 @@ impl Array {
                 check_disjoint_outputs(op, dst, second)?;
                 output_strides(op, self.shape(), &mask, second)?
             }
-            None => vec![0; self.rank()],
+            None => (0..self.rank()).map(|_| 0).collect(),
         };
         let split = split(self, &mask, &out0, &out1, element_out.as_deref());
         if needs_elements && split.n == 0 {

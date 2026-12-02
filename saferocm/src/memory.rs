@@ -232,6 +232,16 @@ struct Waiting {
 #[must_use]
 struct Released(#[allow(dead_code)] Vec<Box<dyn Any + Send>>);
 
+impl Released {
+    fn absorb(&mut self, other: Released) {
+        if self.0.is_empty() {
+            self.0 = other.0;
+        } else {
+            self.0.extend(other.0);
+        }
+    }
+}
+
 impl AllocatorState {
     pub(crate) fn new(ordinal: i32, policy: AllocatorPolicy) -> Self {
         Self {
@@ -417,8 +427,8 @@ impl AllocatorState {
         Some(ptr)
     }
 
-    fn allocate(&mut self, class: usize, released: &mut Vec<Released>) -> Result<usize> {
-        released.push(self.poll().1);
+    /// Takes `class` bytes from the cache or from HIP, without polling.
+    fn allocate(&mut self, class: usize) -> Result<usize> {
         if let Some(ptr) = self.cached(class) {
             return Ok(ptr);
         }
@@ -628,19 +638,18 @@ impl Device {
     /// every retiring buffer, trimming the cache and retrying once.
     pub fn allocate(&self, len: usize) -> Result<DeviceBuffer> {
         let class = size_class(len)?;
-        let mut released = Vec::new();
         let mut state = self.allocator();
-        released.push(state.poll().1);
+        let mut released = state.poll().1;
         if !state.cache.get(&class).is_some_and(|ptrs| !ptrs.is_empty()) {
             while let Some(oldest) = state.over_retiring_limit() {
                 drop(state);
                 // A failure is quarantined by the poll below.
                 let _ = oldest.wait();
                 state = self.allocator();
-                released.push(state.poll().1);
+                released.absorb(state.poll().1);
             }
         }
-        let mut allocated = state.allocate(class, &mut released);
+        let mut allocated = state.allocate(class);
         if allocated.as_ref().is_err_and(Error::is_out_of_memory) {
             // Wait for the deferred work without the lock, so other threads
             // can keep submitting, dropping and allocating, then return
@@ -652,9 +661,9 @@ impl Device {
                 let _ = completion.wait();
             }
             state = self.allocator();
-            released.push(state.poll().1);
+            released.absorb(state.poll().1);
             let _ = state.trim();
-            allocated = state.allocate(class, &mut released);
+            allocated = state.allocate(class);
         }
         let allocated = allocated.and_then(|ptr| {
             state.stats.active_bytes = add(state.stats.active_bytes, class, "active bytes")?;

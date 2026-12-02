@@ -183,8 +183,10 @@ offset aligned for its type: device pointers with offsets, every scalar
 type including `f16` and `bf16`, arrays, and `#[repr(C)]` structs that
 implement `KernelValue`. The `kernelParams` pointers are built from those
 offsets just before `hipModuleLaunchKernel` and live until it returns.
-Arguments beyond 4096 bytes or with alignment above 16 are rejected. Buffer
-arguments are kept and recorded as used by the launch. `Function::launch`
+Arguments beyond 4096 bytes or with alignment above 16 are rejected. Up to
+512 bytes, 24 arguments and 6 buffers are stored inline, so packing a launch
+allocates nothing. Buffer arguments are kept and recorded as used by the
+launch. `Function::launch`
 is `unsafe` because the argument list cannot be checked against the kernel
 signature. The crate's own kernels in `kernels` have safe launchers.
 

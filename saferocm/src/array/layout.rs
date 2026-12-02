@@ -527,27 +527,95 @@ impl Layout {
     }
 }
 
+/// A vector of at most `N` copyable elements stored inline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InlineVec<T: Copy, const N: usize> {
+    items: [T; N],
+    len: usize,
+}
+
+impl<T: Copy + Default, const N: usize> InlineVec<T, N> {
+    pub fn new() -> Self {
+        Self {
+            items: [T::default(); N],
+            len: 0,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self
+    }
+
+    /// Appends `item`; panics beyond `N` elements.
+    pub fn push(&mut self, item: T) {
+        self.items[self.len] = item;
+        self.len += 1;
+    }
+}
+
+impl<T: Copy + Default, const N: usize> FromIterator<T> for InlineVec<T, N> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut out = Self::new();
+        for item in iter {
+            out.push(item);
+        }
+        out
+    }
+}
+
+impl<T: Copy, const N: usize> std::ops::Deref for InlineVec<T, N> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.items[..self.len]
+    }
+}
+
+impl<T: Copy, const N: usize> std::ops::DerefMut for InlineVec<T, N> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.items[..self.len]
+    }
+}
+
+/// The most operands of one collapsed launch geometry.
+pub(crate) const MAX_OPERANDS: usize = 4;
+
 /// Element geometry shared by the operands of one elementwise launch:
 /// broadcast output shape and per-operand strides, with dimensions of size
 /// 1 dropped and dimensions merged where every operand allows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Collapsed {
-    pub dims: Vec<usize>,
+    pub dims: InlineVec<usize, MAX_RANK>,
     /// `strides[k][d]` for operand `k`.
-    pub strides: Vec<Vec<i64>>,
+    pub strides: InlineVec<InlineVec<i64, MAX_RANK>, MAX_OPERANDS>,
+}
+
+impl Default for InlineVec<i64, MAX_RANK> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Collapsed {
-    /// `layouts` must all have `shape`.
+    /// `layouts` must all have `shape`; at most [`MAX_OPERANDS`] of them.
     pub fn new(shape: &[usize], layouts: &[Layout]) -> Self {
-        let strides: Vec<&[i64]> = layouts.iter().map(Layout::strides).collect();
+        let mut strides: InlineVec<&[i64], MAX_OPERANDS> = InlineVec {
+            items: [&[]; MAX_OPERANDS],
+            len: 0,
+        };
+        for layout in layouts {
+            strides.push(layout.strides());
+        }
         Self::from_strides(shape, &strides)
     }
 
     /// [`Self::new`] for operands given by their strides over `shape`.
     pub fn from_strides(shape: &[usize], operands: &[&[i64]]) -> Self {
-        let mut dims: Vec<usize> = Vec::new();
-        let mut strides: Vec<Vec<i64>> = vec![Vec::new(); operands.len()];
+        let mut dims = InlineVec::<usize, MAX_RANK>::new();
+        let mut strides = InlineVec::<InlineVec<i64, MAX_RANK>, MAX_OPERANDS>::new();
+        for _ in operands {
+            strides.push(InlineVec::new());
+        }
         for (d, &dim) in shape.iter().enumerate() {
             if dim == 1 {
                 continue;

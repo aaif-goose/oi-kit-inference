@@ -127,7 +127,7 @@ pub(crate) struct DeviceInner {
     pub(crate) staging: Mutex<crate::staging::StagingLedger<crate::completion::Completion>>,
     pub(crate) modules: Mutex<HashMap<[u8; 32], Arc<Module>>>,
     /// Loaded functions keyed by source digest and compile-options digest.
-    pub(crate) functions: Mutex<HashMap<FunctionKey, Function>>,
+    pub(crate) functions: Mutex<HashMap<FunctionKey, Function, crate::kernel::FastBuild>>,
     pub(crate) blas: OnceLock<crate::gemm::BlasHandle>,
     pub(crate) events: crate::stream::EventPool,
     failure: Mutex<Option<String>>,
@@ -200,7 +200,7 @@ impl Device {
             allocator: Mutex::new(AllocatorState::new(ordinal, policy)),
             staging: Mutex::new(Default::default()),
             modules: Mutex::new(HashMap::new()),
-            functions: Mutex::new(HashMap::new()),
+            functions: Mutex::new(HashMap::default()),
             blas: OnceLock::new(),
             events: Default::default(),
             failure: Mutex::new(None),
