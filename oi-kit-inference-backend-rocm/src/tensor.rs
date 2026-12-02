@@ -32,10 +32,10 @@ use crate::{
 /// A strided `saferocm` array with its logical shape in the neutral
 /// dimension representation. Clones and views share the device buffer.
 ///
-/// A parameter decoded from GGUF blocks at load, and the parameter slot that
-/// receives it, record the block format, so binding can check that a slot
-/// declared for one encoding receives a weight decoded from it. Results of
-/// operations and views carry no format.
+/// A parameter slot declared over GGUF blocks records the block format, so
+/// binding can check that it receives a weight of that encoding; loading
+/// refuses every block format (see `quantized`), so no such weight is
+/// bound. Results of operations and views carry no format.
 ///
 /// A view of cache storage also holds the cache's claim on the positions it
 /// shows (see `cache`), and so does every view derived from it, so the
@@ -102,7 +102,7 @@ impl RocmTensor {
         self
     }
 
-    /// The GGUF block format this parameter or slot is decoded from.
+    /// The GGUF block format of this parameter or slot.
     pub(crate) fn blocks(&self) -> Option<GgmlType> {
         self.blocks
     }

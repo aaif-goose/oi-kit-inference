@@ -7,13 +7,15 @@
 //! [`RocmNeuralBackend`] implements the neutral neural operator and
 //! submission contracts. Index faults recorded by indexed operations are
 //! attributed through [`RocmValidationScope`]. Checkpoint parameters are
-//! uploaded through the pinned staging pool without waiting; GGUF blocks are
-//! decoded to F32 on the host while loading. Key/value caches
+//! uploaded through the pinned staging pool without waiting; GGUF block
+//! formats are refused while loading. Key/value caches
 //! ([`RocmCacheStorage`]) append into preallocated device capacity in
 //! place and attend over strided views of it. [`RocmCapture`] captures
 //! activations within admitted bounds, reading only selected values back,
-//! and applies activation interventions on the device. Native failures are
-//! reported
+//! and applies activation interventions on the device. Weight residency
+//! ([`RocmWeightResidency`]) keeps parameter units on the device, in
+//! page-locked host memory or on disk as the neutral residency ledger
+//! decides, uploading copies without waiting. Native failures are reported
 //! as the neutral `BackendFailure`, attached as the source of the tensor
 //! contract's errors ([`backend_failure`], [`into_failure`]).
 
@@ -30,6 +32,8 @@ mod intervention;
 mod memory;
 mod operators;
 mod quantized;
+mod residency;
+mod retirement;
 mod rotary;
 mod tensor;
 mod validation;
@@ -48,6 +52,12 @@ pub use error::{backend_failure, into_failure};
 pub use grouped::{RocmGatedProductGroups, RocmLinearGroups, RocmRelu2Groups, RocmSelector};
 pub use intervention::{intervention_mechanisms, RocmInterventionCosts};
 pub use operators::{RocmEmbedding, RocmLinear, RocmNormalization};
+pub use residency::{
+    RocmBindingNames, RocmHostTensor, RocmPendingTransfer, RocmResidentParameters, RocmUnitLease,
+    RocmUnitOperations, RocmUnitScope, RocmWeightCopy, RocmWeightRead, RocmWeightResidency,
+    RocmWeightStorage, RocmWeightTransfer,
+};
+pub use retirement::retained_owners;
 pub use rotary::RocmRotary;
 pub use tensor::RocmTensor;
 pub use validation::RocmValidationScope;

@@ -50,7 +50,6 @@ use crate::{
 
 mod paged;
 mod pooling;
-mod retention;
 
 pub use paged::RocmBlockwiseAttention;
 
@@ -863,7 +862,7 @@ impl<R: 'static> CacheCopyScope<RocmTensor, R> for RocmCopyScope<R> {
         ]);
         completion.wait().map_err(|error| {
             // The resources stay with the failed completion forever.
-            retention::retain(&completion, self.resources.take());
+            crate::retirement::after(completion.clone(), self.resources.take());
             self.context.failure(error, "settle cache copies")
         })
     }
@@ -885,7 +884,7 @@ impl CacheCopySubmission for RocmCacheStorage {
         })
     }
 
-    fn reclaim_copies() {
-        retention::poll();
-    }
+    /// The resources of a failed copy are retired with this thread's other
+    /// owners and never become releasable, so nothing is reclaimed here.
+    fn reclaim_copies() {}
 }

@@ -1,9 +1,12 @@
-//! GGUF block-quantized parameters, decoded on the host at load.
+//! GGUF block-quantized parameters.
 //!
-//! host fallback: block-quantized GGUF weights are decoded to dense F32 by
-//! the shared `BlockDecoder` while they are loaded, and projections then run
-//! the dense path on the decoded weight. Device kernels for packed blocks
-//! replace this per format; formats without one keep it.
+//! Loading refuses every block format with `Unsupported` (see
+//! [`refuse_decoded`]): the backend has no kernels for them, and their
+//! decoded F32 values exceed the encoded bytes that parameter memory and
+//! residency reservations are planned from. Validation refuses each block
+//! source before any of its bytes are read, so the decoding below (the
+//! shared `BlockDecoder` into dense F32 for the dense path) does not run
+//! while loading.
 //!
 //! Decoding is bounded: one tile of rows of at most one staging chunk of
 //! F32 (or one row, if a row is larger) is decoded on the host at a time and
@@ -21,7 +24,8 @@ use crate::{
     RocmContext, RocmTensor,
 };
 
-/// Whether GGUF blocks of `format` stored with `endian` are decoded at load.
+/// Whether the shared `BlockDecoder` decodes GGUF blocks of `format` stored
+/// with `endian`; loading refuses all of them (see [`refuse_decoded`]).
 pub(crate) fn decodes(format: GgmlType, endian: Endian) -> bool {
     cfg!(target_endian = "little")
         && endian == Endian::Little
@@ -29,7 +33,18 @@ pub(crate) fn decodes(format: GgmlType, endian: Endian) -> bool {
         && BlockDecoder::new(format, endian).is_ok()
 }
 
-/// The block format a projection's weight is decoded from, `None` for dense
+/// The rejection of GGUF blocks of `format`, which has no device kernel.
+/// Loading them would decode them to F32, several times the encoded bytes
+/// that loading plans parameter memory and residency budgets from.
+pub(crate) fn refuse_decoded(format: GgmlType) -> Error {
+    unsupported(format!(
+        "the ROCm backend does not load {format:?} GGUF blocks in any loading mode \
+         (resident, host-layerwise or disk-streamed): it has no {format:?} kernel, and \
+         their decoded F32 values exceed the encoded bytes parameter memory is planned from"
+    ))
+}
+
+/// The block format a projection's weight is declared in, `None` for dense
 /// weights, or a typed rejection for encodings this backend does not load.
 pub(crate) fn weight_blocks(
     format: &LinearFormatSpec,
@@ -53,12 +68,29 @@ pub(crate) fn weight_blocks(
     }
 }
 
-/// Decodes `value`'s packed rows on the host into a new dense F32 device
-/// array of its logical shape, tile by tile, and records the block format.
-pub(crate) fn decode_blocks(
-    value: &IQuantTensor,
-    context: &RocmContext,
-) -> Result<RocmTensor, Error> {
+/// Bytes of the dense F32 values decoded from `encoded` bytes of whole
+/// `format` blocks, `None` when they are not whole blocks.
+pub(crate) fn decoded_bytes(format: GgmlType, encoded: u64) -> Option<u64> {
+    let (block, bytes) = format.block_and_bytes().ok()?;
+    if bytes == 0 || !encoded.is_multiple_of(bytes) {
+        return None;
+    }
+    (encoded / bytes)
+        .checked_mul(block)?
+        .checked_mul(std::mem::size_of::<f32>() as u64)
+}
+
+/// Row geometry of packed blocks: the decoder, the logical shape, the row
+/// count, the row width in values and the bytes per packed row.
+struct Geometry {
+    decoder: BlockDecoder,
+    shape: Vec<i32>,
+    rows: usize,
+    columns: usize,
+    row_bytes: usize,
+}
+
+fn geometry(value: &IQuantTensor) -> Result<Geometry, Error> {
     if !decodes(value.ggml_type, value.endian) {
         return Err(unsupported(format!(
             "the ROCm backend does not decode {:?} {:?} GGUF blocks",
@@ -88,13 +120,34 @@ pub(crate) fn decode_blocks(
     if decoder.output_len(row_bytes).map_err(Error::other_source)? != columns {
         return Err(invalid("GGUF block row length differs from the row width"));
     }
-    let dims = crate::tensor::dims(
-        &shape
-            .iter()
-            .map(|&dim| i32::try_from(dim))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| invalid("GGUF tensor shape exceeds i32"))?,
-    )?;
+    let shape = shape
+        .iter()
+        .map(|&dim| i32::try_from(dim))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid("GGUF tensor shape exceeds i32"))?;
+    Ok(Geometry {
+        decoder,
+        shape,
+        rows,
+        columns,
+        row_bytes,
+    })
+}
+
+/// Decodes `value`'s packed rows on the host into a new dense F32 device
+/// array of its logical shape, tile by tile, and records the block format.
+pub(crate) fn decode_blocks(
+    value: &IQuantTensor,
+    context: &RocmContext,
+) -> Result<RocmTensor, Error> {
+    let Geometry {
+        decoder,
+        shape,
+        rows,
+        columns,
+        row_bytes,
+    } = geometry(value)?;
+    let dims = crate::tensor::dims(&shape)?;
     let fail = native(context, "upload decoded GGUF blocks");
     let output = Array::empty(context.device(), DType::F32, &dims).map_err(&fail)?;
     let (chunk_bytes, _) = context.device().staging_limits();
@@ -119,4 +172,26 @@ pub(crate) fn decode_blocks(
             .map_err(&fail)?;
     }
     Ok(RocmTensor::from_array(output)?.with_blocks(value.ggml_type))
+}
+
+/// Decodes `value`'s packed rows into `output`, which must hold exactly its
+/// dense F32 values, and returns their logical shape.
+pub(crate) fn decode_blocks_into(
+    value: &IQuantTensor,
+    output: &mut [f32],
+) -> Result<Vec<i32>, Error> {
+    let Geometry {
+        decoder,
+        shape,
+        rows,
+        columns,
+        ..
+    } = geometry(value)?;
+    if rows.checked_mul(columns) != Some(output.len()) {
+        return Err(invalid("decoded GGUF extent differs from its destination"));
+    }
+    decoder
+        .decode_into(&value.data, output)
+        .map_err(Error::other_source)?;
+    Ok(shape)
 }
