@@ -1,5 +1,11 @@
 //! ROCm runtime smoke test.
 //!
+//! On a device it checks transfers, kernel caches, deferred retirement,
+//! cross-stream waits, the submission timeline under many tiny launches,
+//! retention until an aggregated completion, argument packing with a
+//! by-value struct and f16/bf16 scalars, and GEMM on both paths. `--compile-only` compiles every shipped
+//! kernel and the smoke kernels for the given architectures.
+//!
 //! ```text
 //! cargo run -p saferocm --example rocm_smoke                       # device checks
 //! cargo run -p saferocm --example rocm_smoke -- --compile-only gfx1201 gfx1150
@@ -14,8 +20,9 @@ use std::time::Instant;
 
 use half::{bf16, f16};
 use saferocm::{
-    kernels, sys, CacheOutcome, DType, Device, DeviceBuffer, Gemm, GemmPath, GemmPolicy,
-    KernelCompiler, MatmulSpec, PinnedBuffer, Stream,
+    kernels, sys, CacheOutcome, Completion, DType, Device, DeviceBuffer, Gemm, GemmPath,
+    GemmPolicy, KernelArgs, KernelCompiler, KernelSource, KernelTemplate, KernelValue,
+    LaunchConfig, MatmulSpec, PinnedBuffer, Stream, TemplateArg,
 };
 
 type Failure = Box<dyn std::error::Error>;
@@ -95,7 +102,9 @@ fn compile_only(archs: &[String]) -> Result<ExitCode, Failure> {
         let arch = saferocm::target_arch(arch);
         let first = KernelCompiler::new(dir.clone());
         let second = KernelCompiler::new(dir.clone());
-        for source in kernels::shipped_sources()? {
+        let sources = kernels::shipped_sources()?;
+        let packing = packing_source()?;
+        for source in sources.into_iter().chain([&packing]) {
             let (object, outcome) = first.compile(source, &arch)?;
             let (_, again) = first.compile(source, &arch)?;
             let (_, fresh) = second.compile(source, &arch)?;
@@ -150,7 +159,13 @@ fn check_device(device: &Device) -> Result<(), Failure> {
 
     transfers_and_kernel(device, &stream)?;
     events_and_retirement(device, &stream)?;
+    timeline(device, &stream)?;
+    retention(device, &stream)?;
+    argument_packing(device, &stream)?;
     gemms(device, &stream)?;
+    if let Some(failure) = device.failure() {
+        return Err(format!("device reported a failure: {failure}").into());
+    }
     let stats = device.memory_stats();
     println!("SUMMARY allocator {stats:?}");
     Ok(())
@@ -178,15 +193,20 @@ fn transfers_and_kernel(device: &Device, stream: &Stream) -> Result<(), Failure>
     let (_, first) = kernels::axpy_f32(stream, &cold, 2.0, &dx, &dy, n)?;
     let (_, second) = kernels::axpy_f32(stream, &cold, 2.0, &dx, &dy, n)?;
     let warm = KernelCompiler::new(Some(dir.clone()));
-    let started = Instant::now();
     let (_, third) = kernels::axpy_f32(stream, &warm, 2.0, &dx, &dy, n)?;
+    let started = Instant::now();
+    let (_, disk) = warm.compile(kernels::axpy_source(DType::F32)?, &device.target_arch())?;
     let disk_ms = started.elapsed().as_secs_f64() * 1e3;
     println!(
-        "SUMMARY hiprtc first={} memory={} disk={} (disk load+launch {disk_ms:.1} ms)",
+        "SUMMARY hiprtc first={} second={} new_compiler={} new_compiler_compile={} ({disk_ms:.1} ms)",
         describe(first),
         describe(second),
-        describe(third)
+        describe(third),
+        describe(disk)
     );
+    if second != CacheOutcome::Loaded || disk != CacheOutcome::Disk {
+        return Err("kernel caches were not hit".into());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 
     stream.copy_device_to_host(&dy, 0, &mut pinned, 0, n * 4)?;
@@ -237,9 +257,15 @@ fn events_and_retirement(device: &Device, stream: &Stream) -> Result<(), Failure
     }
     drop((reused, other));
 
-    // Cross-stream ordering: the second stream waits for the first.
+    // Cross-stream ordering: the second stream waits for the first, which
+    // is still busy with large copies when the wait is enqueued.
     let second = Stream::new(device)?;
     let buffer = device.allocate_elements::<f32>(1024)?;
+    let filler = device.allocate_elements::<f32>(n)?;
+    let filler_copy = device.allocate_elements::<f32>(n)?;
+    for _ in 0..10 {
+        stream.copy_device_to_device(&filler, 0, &filler_copy, 0, n * 4)?;
+    }
     stream.memset(&buffer, 0, 4096, 0x3f)?;
     let marker = stream.completion();
     second.wait(&marker)?;
@@ -249,6 +275,170 @@ fn events_and_retirement(device: &Device, stream: &Stream) -> Result<(), Failure
         return Err("hipStreamWaitEvent ordering failed".into());
     }
     println!("SUMMARY cross_stream_wait ok");
+    Ok(())
+}
+
+/// Many tiny submissions: reports host submission overhead and checks that
+/// the number of recorded events stays bounded.
+fn timeline(device: &Device, stream: &Stream) -> Result<(), Failure> {
+    let launches = 20_000usize;
+    let x = device.allocate_elements::<f32>(1)?;
+    let y = device.allocate_elements::<f32>(1)?;
+    stream.memset(&x, 0, 4, 0)?;
+    stream.memset(&y, 0, 4, 0)?;
+    let compiler = KernelCompiler::global();
+    kernels::axpy_f32(stream, &compiler, 1.0, &x, &y, 1)?
+        .0
+        .wait()?;
+    let before = device.event_stats();
+    let started = Instant::now();
+    let mut max_pending = 0;
+    for i in 0..launches {
+        let (completion, _) = kernels::axpy_f32(stream, &compiler, 1.0, &x, &y, 1)?;
+        if i % 64 == 0 {
+            // Observing a completion records an event lazily.
+            completion.is_complete()?;
+            max_pending = max_pending.max(stream.pending_events());
+        }
+        if i % 512 == 0 {
+            // Dropping a used buffer also records an event for retirement.
+            let scratch = device.allocate_elements::<f32>(1)?;
+            stream.memset(&scratch, 0, 4, 0)?;
+        }
+    }
+    let submit_us = started.elapsed().as_secs_f64() * 1e6 / launches as f64;
+    stream.synchronize()?;
+    device.poll_retired();
+    let after = device.event_stats();
+    println!(
+        "SUMMARY timeline launches={launches} submit_us_per_launch={submit_us:.2} \
+         events_created={} events_in_flight_max={max_pending} events_in_flight_after={} pooled_after={}",
+        after.created - before.created,
+        after.created as usize - after.pooled,
+        after.pooled
+    );
+    if max_pending > 32 + 1 || after.created - before.created > 64 {
+        return Err("event count was not bounded".into());
+    }
+    let stats = device.memory_stats();
+    if stats.retiring_bytes != 0 {
+        return Err("buffers stayed retiring after their stream completed".into());
+    }
+    Ok(())
+}
+
+/// Retention until an aggregated completion.
+fn retention(device: &Device, stream: &Stream) -> Result<(), Failure> {
+    let n = 64 << 20;
+    let other = Stream::new(device)?;
+    let a = device.allocate_elements::<f32>(n)?;
+    let b = device.allocate_elements::<f32>(n)?;
+    let c = device.allocate_elements::<f32>(n)?;
+    for _ in 0..5 {
+        stream.copy_device_to_device(&a, 0, &b, 0, n * 4)?;
+        other.copy_device_to_device(&c, 0, &a, 0, n * 4)?;
+    }
+    let joined = Completion::join([&stream.completion(), &other.completion()]);
+    let retained = device.allocate_elements::<f32>(n)?;
+    let class = saferocm::size_class(n * 4)?;
+    device.retain_until(&joined, retained);
+    let while_pending = device.memory_stats();
+    let releasable_early = joined.resources_releasable();
+    joined.wait()?;
+    let releasable_after_wait = joined.resources_releasable();
+    device.poll_retired();
+    let after = device.memory_stats();
+    println!(
+        "SUMMARY retention retained_while_pending={} releasable_early={releasable_early} \
+         releasable_after_wait={releasable_after_wait} retained_after={} quarantined_values={}",
+        while_pending.retained_values, after.retained_values, after.quarantined_values
+    );
+    if !releasable_after_wait
+        || after.retained_values != 0
+        || after.active_bytes + class > while_pending.active_bytes
+    {
+        return Err("retention did not release after the aggregated completion".into());
+    }
+    Ok(())
+}
+
+/// The by-value descriptor of the argument-packing kernel.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Descriptor {
+    n: u32,
+    stride: u32,
+    offset: i64,
+    scale: f32,
+}
+
+impl KernelValue for Descriptor {}
+
+const PACKING_TEMPLATE: &str = r#"
+struct Descriptor { unsigned int n; unsigned int stride; long long offset; float scale; };
+extern "C" __global__ void ENTRY(
+    const float* input, _Float16 half_bias, Descriptor desc, saferocm_bf16 bf16_bias,
+    unsigned char flag, double extra, OUT* output)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < desc.n) {
+        float v = input[desc.offset + (long long)i * desc.stride] * desc.scale
+            + saferocm_f16_to_f32(half_bias) + saferocm_bf16_to_f32(bf16_bias)
+            + (flag ? (float)extra : 0.0f);
+        output[i] = OUT_FROM_F32(v);
+    }
+}
+"#;
+
+fn packing_source() -> Result<KernelSource, Failure> {
+    Ok(
+        KernelTemplate::new("saferocm_smoke_packing", PACKING_TEMPLATE)
+            .instantiate(&[("OUT", TemplateArg::Type(DType::F32))])?,
+    )
+}
+
+/// Arguments of mixed sizes and alignments, including a by-value struct and
+/// f16 and bf16 scalars.
+fn argument_packing(device: &Device, stream: &Stream) -> Result<(), Failure> {
+    let n = 100usize;
+    let descriptor = Descriptor {
+        n: n as u32,
+        stride: 3,
+        offset: 7,
+        scale: 0.5,
+    };
+    let input: Vec<f32> = (0..7 + 3 * n).map(|i| i as f32).collect();
+    let din = device.allocate_elements::<f32>(input.len())?;
+    let dout = device.allocate_elements::<f32>(n)?;
+    stream.upload(&input, &din)?;
+    let (function, _) = device.load_kernel(&packing_source()?, &KernelCompiler::global())?;
+    let (half_bias, bf16_bias, extra) = (f16::from_f32(0.25), bf16::from_f32(2.0), 10.0f64);
+    let mut args = KernelArgs::new();
+    args.buffer(&din)
+        .value(half_bias)
+        .value(descriptor)
+        .value(bf16_bias)
+        .value(1u8)
+        .value(extra)
+        .buffer(&dout);
+    // SAFETY: the arguments match the kernel's parameters in order, size and
+    // layout, and the kernel reads `7 + 3 * n` and writes `n` floats.
+    unsafe { function.launch(stream, LaunchConfig::linear(n, 64)?, &args)? };
+    let mut out = vec![0f32; n];
+    stream.download(&dout, &mut out)?;
+    let bad = (0..n).find(|&i| {
+        let expected = (7 + 3 * i) as f32 * 0.5 + 0.25 + 2.0 + 10.0;
+        (out[i] - expected).abs() > 1e-4
+    });
+    println!(
+        "SUMMARY argument_packing args={} packed_bytes={} ok={}",
+        args.len(),
+        args.packed_bytes(),
+        bad.is_none()
+    );
+    if let Some(i) = bad {
+        return Err(format!("argument packing mismatch at {i}: {}", out[i]).into());
+    }
     Ok(())
 }
 
