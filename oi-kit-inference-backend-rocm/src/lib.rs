@@ -39,6 +39,8 @@ mod quantized;
 mod residency;
 mod retirement;
 mod rotary;
+mod rows;
+mod settlement;
 mod tensor;
 mod transaction;
 mod validation;
@@ -59,12 +61,13 @@ pub use input_transfer::{upload_token_ids, RocmInputInspector, RocmPromptTransfe
 pub use intervention::{intervention_mechanisms, RocmInterventionCosts};
 pub use operators::{RocmEmbedding, RocmLinear, RocmNormalization};
 pub use residency::{
-    RocmBindingNames, RocmHostTensor, RocmPendingTransfer, RocmResidentParameters, RocmUnitLease,
-    RocmUnitOperations, RocmUnitScope, RocmWeightCopy, RocmWeightRead, RocmWeightResidency,
-    RocmWeightStorage, RocmWeightTransfer,
+    RocmBindingNames, RocmHostTensor, RocmParameterLoan, RocmPendingTransfer,
+    RocmResidentParameters, RocmUnitLease, RocmUnitOperations, RocmUnitScope, RocmWeightCopy,
+    RocmWeightRead, RocmWeightResidency, RocmWeightStorage, RocmWeightTransfer,
 };
 pub use retirement::{quarantined_owners, retained_owners};
 pub use rotary::RocmRotary;
+pub use rows::{RocmRowDecoder, RocmRowLookupSupport};
 pub use tensor::RocmTensor;
 pub use transaction::{RocmSessionCompletion, RocmTextScope};
 pub use validation::RocmValidationScope;
