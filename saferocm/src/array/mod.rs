@@ -47,6 +47,7 @@
 //! waiting, except readbacks to the host. Shape, dtype, aliasing and device
 //! checks happen before anything is enqueued.
 
+mod arange;
 mod conv;
 mod indexing;
 mod kernels;
@@ -79,6 +80,7 @@ pub use reduce_kernels::{
 };
 pub use scalar::Scalar;
 
+pub use arange::ArangeKernel;
 pub use conv::{Conv1dParams, Conv2dParams, ConvTranspose1dParams, CONV_WORKSPACE_LIMIT};
 pub(crate) use indexing::poll_status_slabs;
 pub use linalg_kernels::{LinalgKernel, LINALG_DTYPES};
