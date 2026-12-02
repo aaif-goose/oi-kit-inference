@@ -290,6 +290,48 @@ impl RocmContext {
     }
 }
 
+impl oi_kit_inference_core::BackendProvider for RocmContext {
+    type Error = BackendFailure;
+
+    fn descriptor(&self) -> oi_kit_inference_core::BackendDescriptor {
+        oi_kit_inference_core::BackendDescriptor::new("rocm", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// This context's device, with its architecture as the family and its
+    /// total memory.
+    fn devices(
+        &self,
+    ) -> Result<
+        Vec<(
+            oi_kit_inference_core::DeviceDescriptor,
+            oi_kit_inference_core::DeviceCapabilities,
+        )>,
+        BackendFailure,
+    > {
+        let info = self.device().info();
+        Ok(vec![(
+            oi_kit_inference_core::DeviceDescriptor::new(
+                self.placement().device_plan().device(),
+                info.name.clone(),
+                info.gcn_arch_name.clone(),
+                u64::try_from(info.total_memory).ok(),
+            ),
+            oi_kit_inference_core::DeviceCapabilities::new(true, false, false),
+        )])
+    }
+
+    fn session_capability_mismatch(
+        &self,
+        admitted: oi_kit_inference_core::SessionCapabilities,
+        realized: oi_kit_inference_core::SessionCapabilities,
+    ) -> BackendFailure {
+        let mismatch = oi_kit_inference_core::SessionAdmission::new(admitted)
+            .validate(realized)
+            .expect_err("mismatch requires different session reports");
+        BackendFailure::new(BackendFailureKind::InvalidSession, mismatch)
+    }
+}
+
 /// Locks `mutex`, also when another thread panicked while holding it: the
 /// state behind the crate's locks stays consistent between statements, so a
 /// poisoned lock is used as it is.
