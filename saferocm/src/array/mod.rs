@@ -80,6 +80,7 @@ pub use reduce_kernels::{
 pub use scalar::Scalar;
 
 pub use conv::{Conv1dParams, Conv2dParams, ConvTranspose1dParams, CONV_WORKSPACE_LIMIT};
+pub(crate) use indexing::poll_status_slabs;
 pub use linalg_kernels::{LinalgKernel, LINALG_DTYPES};
 
 use layout::Collapsed;

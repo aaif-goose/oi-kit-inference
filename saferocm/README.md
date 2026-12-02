@@ -269,9 +269,23 @@ view of a larger buffer.
   not, the whole index array is checked in a separate launch instead. Callers read it when they next
   synchronize (`IndexStatus::check` fails with `Error::IndexCheck`), so the
   hot path has no host round trip. `IndexStatus::observe` enqueues a copy
-  of the word into a pinned staging chunk and returns a
-  `StatusObservation` that reports the flags once the copy completed
-  (`try_flags` never blocks); `observe_and_reset` also clears the word
+  of the word into a four-byte slot of pinned pages that the status and
+  its clones own (1,024 slots per page, not the staging pool) and returns
+  a `StatusObservation` that reports the flags once the copy completed
+  (`try_flags` never blocks). The slot is released when the flags are
+  first read, or, for an observation dropped unread, once its copy is
+  releasable, so a live observation holds four bytes of pinned memory.
+  When a status, its clones and its observations are all dropped, its
+  pages go to a process-wide pool and serve the next status on that
+  device once their copies are releasable; they are never freed, because
+  `hipHostFree` blocks until the device is idle. `Device::poll_retired`
+  makes the pooled pages of its device forget their finished copies, so
+  that they stop keeping the streams of closed timelines alive. Under
+  cross-stream ordering the copy reads the word and writes its page, so an
+  observation on one stream waits on the device for other streams' pending
+  flag writes, and observations of one status on two streams are ordered
+  after each other's pending copies;
+  `observe_and_reset` also clears the word
   after the copy, so successive observations report the flags of the work
   enqueued between them; `IndexStatus::snapshot` copies the word
   into an array for device-side use, and the word itself is never
