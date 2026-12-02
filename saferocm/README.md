@@ -134,11 +134,13 @@ a device's handle are serialized.
 ## Validation
 
 `examples/rocm_smoke.rs` loads the libraries and reports versions and
-devices. On a GPU it exercises transfers, a hipRTC kernel with cold and
-cached compilation, events, cross-stream waits, deferred retirement and
-GEMM for every dtype on both paths against a host reference. With
-`--compile-only <arch>...` it compiles every shipped kernel without a device.
-It exits with 3 when no device is present.
+devices. On a GPU it exercises transfers, a hipRTC kernel with cold, loaded
+and on-disk cache hits, deferred retirement, cross-stream waits, 20,000
+tiny launches with the per-launch submission time and the number of
+recorded events, retention until an aggregated completion, argument packing with a by-value struct and f16/bf16 scalars, and GEMM for every GEMM dtype on both
+paths against a host reference. With `--compile-only <arch>...` it compiles
+every shipped kernel and the smoke kernels without a device. It exits with
+3 when no device is present.
 `scripts/rocm-gpu-check.sh <rocm-prefix>` builds and runs it against one
 ROCm installation and prints a summary.
 
