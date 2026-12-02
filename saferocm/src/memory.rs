@@ -245,14 +245,13 @@ impl AllocatorState {
         (count, Released(values))
     }
 
-    /// Blocks until every deferred entry's own work completed or failed,
-    /// then polls.
-    fn wait_deferred(&mut self) -> Released {
-        for (completion, _) in self.deferred.pending() {
-            // Failures are quarantined by the poll below.
-            let _ = completion.wait();
-        }
-        self.poll().1
+    /// The completions of every deferred entry, for waiting without the
+    /// allocator lock.
+    fn deferred_completions(&self) -> Vec<Completion> {
+        self.deferred
+            .pending()
+            .map(|(completion, _)| completion.clone())
+            .collect()
     }
 
     /// Frees every cached allocation. Continues past failures and returns
@@ -296,15 +295,7 @@ impl AllocatorState {
             return Ok(ptr);
         }
         self.stats.cache_misses += 1;
-        match self.malloc(class) {
-            Err(error) if error.is_out_of_memory() => {
-                // Return everything that is reclaimable to HIP, then retry.
-                released.push(self.wait_deferred());
-                let _ = self.trim();
-                self.malloc(class)
-            }
-            other => other,
-        }
+        self.malloc(class)
     }
 }
 
@@ -483,7 +474,23 @@ impl Device {
         let class = size_class(len)?;
         let mut released = Vec::new();
         let mut state = self.allocator();
-        let allocated = state.allocate(class, &mut released).and_then(|ptr| {
+        let mut allocated = state.allocate(class, &mut released);
+        if allocated.as_ref().is_err_and(Error::is_out_of_memory) {
+            // Wait for the deferred work without the lock, so other threads
+            // can keep submitting, dropping and allocating, then return
+            // everything reclaimable to HIP and retry once.
+            let pending = state.deferred_completions();
+            drop(state);
+            for completion in pending {
+                // Failures are quarantined by the poll below.
+                let _ = completion.wait();
+            }
+            state = self.allocator();
+            released.push(state.poll().1);
+            let _ = state.trim();
+            allocated = state.allocate(class, &mut released);
+        }
+        let allocated = allocated.and_then(|ptr| {
             state.stats.active_bytes = add(state.stats.active_bytes, class, "active bytes")?;
             Ok(ptr)
         });
@@ -806,19 +813,21 @@ impl Stream {
             .map(|(completion, ())| completion)
     }
 
-    /// Waits for a copy from or to pageable memory. If waiting fails, the
-    /// stream is synchronized as a last resort so the host memory is not
-    /// reused while the copy might still run.
+    /// Waits for a copy from or to pageable memory. If the submission or
+    /// the wait fails, the stream is synchronized as a last resort: a failed
+    /// call may still have enqueued part of the copy, and the host memory
+    /// must not be reused while it might run.
     fn finish_pageable(&self, completion: Result<Completion>) -> Result<()> {
-        let completion = completion?;
-        completion.wait().inspect_err(|_| {
-            if let Ok(hip) = self.device().activate() {
-                // SAFETY: the stream is live.
-                unsafe {
-                    hip.hipStreamSynchronize(self.inner.raw());
+        completion
+            .and_then(|completion| completion.wait())
+            .inspect_err(|_| {
+                if let Ok(hip) = self.device().activate() {
+                    // SAFETY: the stream is live.
+                    unsafe {
+                        hip.hipStreamSynchronize(self.inner.raw());
+                    }
                 }
-            }
-        })
+            })
     }
 
     /// Copies `values` into `dst` from pageable memory and waits for the copy,
@@ -899,13 +908,11 @@ impl Device {
         bytes
     }
 
-    /// The pool's chunk size.
-    fn staging_chunk_bytes(&self) -> usize {
-        self.staging().chunk_bytes()
-    }
-
-    /// Takes a staging chunk for `len` bytes, at most the chunk size,
-    /// waiting for the oldest in-flight chunk while the pool is at its cap.
+    /// Takes a staging chunk for up to `len` bytes, waiting for the oldest
+    /// in-flight chunk while the pool is at its cap. The chunk's class is
+    /// decided under the staging lock from the chunk size current at that
+    /// moment and may be smaller than `len`; callers copy at most
+    /// [`StagingChunk::capacity`] bytes through it.
     fn acquire_staging(&self, len: usize) -> Result<StagingChunk> {
         loop {
             let (class, plan) = {
@@ -962,10 +969,25 @@ struct StagingChunk {
 }
 
 impl StagingChunk {
+    fn capacity(&self) -> usize {
+        self.class
+    }
+
+    /// Checks that `len` bytes fit and returns the chunk's address.
+    fn range(&self, len: usize) -> Result<usize> {
+        if len > self.class {
+            return Err(Error::InvalidArgument(format!(
+                "{len} bytes exceed staging chunk of {} bytes",
+                self.class
+            )));
+        }
+        Ok(self.ptr)
+    }
+
     /// The first `len` bytes for host access, after waiting for every
     /// recorded copy.
     fn host(&mut self, len: usize) -> Result<&mut [u8]> {
-        debug_assert!(len <= self.class);
+        self.range(len)?;
         self.uses.wait()?;
         // SAFETY: the chunk holds `class >= len` bytes from `hipHostMalloc`;
         // it is exclusively held by this transfer, `&mut self` excludes new
@@ -992,7 +1014,8 @@ impl Drop for StagingChunk {
 
 impl Stream {
     /// Copies `bytes` into `dst` at `dst_offset` through the device's
-    /// pinned staging pool, in pieces of at most the pool's chunk size.
+    /// pinned staging pool, in pieces of at most the pool's chunk size at
+    /// the time each piece's chunk is acquired.
     /// Each piece is copied into a staging chunk before the device copy is
     /// enqueued, so `bytes` need not outlive the call; the call blocks only
     /// while the pool is at its cap. Returns the completion of the last
@@ -1006,19 +1029,16 @@ impl Stream {
         self.check_device(dst)?;
         dst.range(dst_offset, bytes.len())?;
         let device = self.device();
-        let chunk_bytes = device.staging_chunk_bytes();
         let mut completion = Completion::ready();
-        for (index, piece) in bytes.chunks(chunk_bytes).enumerate() {
-            let mut chunk = device.acquire_staging(piece.len())?;
-            chunk.host(piece.len())?.copy_from_slice(piece);
-            let d = dst.range(dst_offset + index * chunk_bytes, piece.len())?;
-            completion = self.memcpy(
-                &[&chunk, dst],
-                d,
-                chunk.ptr,
-                piece.len(),
-                sys::hipMemcpyHostToDevice,
-            )?;
+        let mut start = 0;
+        while start < bytes.len() {
+            let mut chunk = device.acquire_staging(bytes.len() - start)?;
+            let n = chunk.capacity().min(bytes.len() - start);
+            chunk.host(n)?.copy_from_slice(&bytes[start..start + n]);
+            let s = chunk.range(n)?;
+            let d = dst.range(dst_offset + start, n)?;
+            completion = self.memcpy(&[&chunk, dst], d, s, n, sys::hipMemcpyHostToDevice)?;
+            start += n;
         }
         Ok(completion)
     }
@@ -1036,7 +1056,6 @@ impl Stream {
         self.check_device(src)?;
         src.range(src_offset, len)?;
         let device = self.device();
-        let chunk_bytes = device.staging_chunk_bytes();
         let mut out = vec![0u8; len];
         let mut pending: std::collections::VecDeque<(StagingChunk, usize, usize)> =
             Default::default();
@@ -1046,10 +1065,11 @@ impl Stream {
         };
         let mut start = 0;
         while start < len {
-            let n = chunk_bytes.min(len - start);
-            let chunk = device.acquire_staging(n)?;
+            let chunk = device.acquire_staging(len - start)?;
+            let n = chunk.capacity().min(len - start);
+            let d = chunk.range(n)?;
             let s = src.range(src_offset + start, n)?;
-            self.memcpy(&[src, &chunk], chunk.ptr, s, n, sys::hipMemcpyDeviceToHost)?;
+            self.memcpy(&[src, &chunk], d, s, n, sys::hipMemcpyDeviceToHost)?;
             pending.push_back((chunk, start, n));
             if pending.len() >= 2 {
                 drain(pending.pop_front().expect("non-empty"), &mut out)?;

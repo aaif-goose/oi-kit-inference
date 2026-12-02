@@ -3,8 +3,9 @@
 //! Host transfers go through reusable pinned chunks. A request of up to
 //! `chunk_bytes` takes a chunk of its size class: the next power of two of
 //! at least [`MIN_STAGING_CLASS`] bytes, at most `chunk_bytes`. Larger
-//! transfers are split into `chunk_bytes` pieces by the caller. A chunk is
-//! *in use* while its holder fills or drains it on the host, *in flight*
+//! transfers are split by the caller into pieces no larger than the class
+//! each acquisition returned, since the limits can change between pieces.
+//! A chunk is *in use* while its holder fills or drains it on the host, *in flight*
 //! from its release until the completion of the copies that used it is
 //! releasable, and *cached* afterwards, ready for reuse. A chunk whose
 //! completion failed is quarantined: never reused nor freed.
@@ -93,11 +94,11 @@ impl<C: Releasable + Clone> StagingLedger<C> {
         self.stats.in_use_bytes + self.stats.in_flight_bytes + self.stats.cached_bytes
     }
 
-    /// The class of a request of `bytes`, which must not exceed the chunk
-    /// size.
+    /// The class of a request of `bytes`, at most the current chunk size.
+    /// The class is the chunk's capacity and may be smaller than `bytes`.
     pub(crate) fn class(&self, bytes: usize) -> usize {
-        debug_assert!(bytes <= self.chunk_bytes);
         bytes
+            .min(self.chunk_bytes)
             .max(MIN_STAGING_CLASS)
             .checked_next_power_of_two()
             .map_or(self.chunk_bytes, |class| class.min(self.chunk_bytes))
