@@ -57,6 +57,7 @@ mod linalg_kernels;
 mod rank;
 mod reduce;
 mod reduce_kernels;
+mod rotary;
 mod scalar;
 
 use crate::completion::Completion;
@@ -78,6 +79,7 @@ pub use reduce::{ReduceOrder, MAX_LANES};
 pub use reduce_kernels::{
     accumulator_dtype, ArgOp, ReduceKernel, ReduceKind, ReduceOp, ARG_INDEX_DTYPES, REDUCED_BUCKETS,
 };
+pub use rotary::{RotaryAngles, RotaryKernel, RotaryParams, RotaryRounding, ROTARY_DTYPES};
 pub use scalar::Scalar;
 
 pub use arange::ArangeKernel;
