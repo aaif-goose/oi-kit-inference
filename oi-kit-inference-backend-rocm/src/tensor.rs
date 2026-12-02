@@ -10,6 +10,7 @@
 //! matrix products, linear projections and convolutions; integers are never
 //! promoted. F16 and BF16 compute in F32 and round once on store.
 
+use oi_kit_inference_checkpoint::GgmlType;
 use oi_kit_inference_nn::{
     multimodal::{MaskedOutputProjectionInput, MultiAxisRotarySpec},
     AttentionMask, Error, Index, LayerNormalizationArithmetic, PadMode, Tensor, TensorElementType,
@@ -30,10 +31,16 @@ use crate::{
 
 /// A strided `saferocm` array with its logical shape in the neutral
 /// dimension representation. Clones and views share the device buffer.
+///
+/// A parameter decoded from GGUF blocks at load, and the parameter slot that
+/// receives it, record the block format, so binding can check that a slot
+/// declared for one encoding receives a weight decoded from it. Results of
+/// operations and views carry no format.
 #[derive(Clone)]
 pub struct RocmTensor {
     array: Array,
     shape: Box<[i32]>,
+    blocks: Option<GgmlType>,
 }
 
 impl std::fmt::Debug for RocmTensor {
@@ -43,6 +50,7 @@ impl std::fmt::Debug for RocmTensor {
             .field("shape", &self.shape)
             .field("strides", &self.array.strides())
             .field("device", &self.array.device().ordinal())
+            .field("blocks", &self.blocks)
             .finish()
     }
 }
@@ -56,7 +64,22 @@ impl RocmTensor {
             .map(|&dim| i32::try_from(dim))
             .collect::<Result<_, _>>()
             .map_err(|_| invalid(format!("array shape {:?} exceeds i32", array.shape())))?;
-        Ok(Self { array, shape })
+        Ok(Self {
+            array,
+            shape,
+            blocks: None,
+        })
+    }
+
+    /// This tensor recorded as decoded from GGUF blocks of `format`.
+    pub(crate) fn with_blocks(mut self, format: GgmlType) -> Self {
+        self.blocks = Some(format);
+        self
+    }
+
+    /// The GGUF block format this parameter or slot is decoded from.
+    pub(crate) fn blocks(&self) -> Option<GgmlType> {
+        self.blocks
     }
 
     /// The native array.

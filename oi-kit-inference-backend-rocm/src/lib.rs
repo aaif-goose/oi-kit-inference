@@ -6,22 +6,27 @@
 //! host reads and [`RocmCompletion`]s are the only points that wait.
 //! [`RocmNeuralBackend`] implements the neutral neural operator and
 //! submission contracts. Index faults recorded by indexed operations are
-//! attributed through [`RocmValidationScope`]. Native failures are reported
+//! attributed through [`RocmValidationScope`]. Checkpoint parameters are
+//! uploaded through the pinned staging pool without waiting; GGUF blocks are
+//! decoded to F32 on the host while loading. Native failures are reported
 //! as the neutral `BackendFailure`, attached as the source of the tensor
 //! contract's errors ([`backend_failure`], [`into_failure`]).
 
 mod attention;
 mod backend;
+mod checkpoint;
 mod completion;
 mod device;
 mod error;
 mod memory;
 mod operators;
+mod quantized;
 mod rotary;
 mod tensor;
 mod validation;
 
 pub use backend::RocmNeuralBackend;
+pub use checkpoint::RocmParameterReadError;
 pub use completion::RocmCompletion;
 pub use device::{OperandPromotions, RocmContext, RocmPlacement};
 pub use error::{backend_failure, into_failure};
