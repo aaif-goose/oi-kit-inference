@@ -5,6 +5,7 @@ members = [
     "safemlx",
     "safemlx-sys",
     "saferocm-sys",
+    "saferocm",
     "oi-kit-inference-backend-mlx-macros",
     "safemlx-internal-macros",
     "safemlx-tests",
