@@ -346,7 +346,7 @@ impl RocmTensor {
     /// then reports index errors recorded on the context's stream before
     /// the read: outside a validation scope those not reported yet (and
     /// clears them), inside one the scope's so far (and keeps them).
-    fn read<T: saferocm::Element>(
+    pub(crate) fn read<T: saferocm::Element>(
         &self,
         array: &Array,
         context: &RocmContext,
