@@ -1,0 +1,22 @@
+[package]
+publish = false
+name = "oi-kit-inference-backend-rocm"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ROCm backend mechanisms for oi-kit-inference, built on saferocm"
+
+[lints]
+workspace = true
+
+[features]
+image = []
+audio = []
+
+[dependencies]
+saferocm.workspace = true
+oi-kit-inference-nn = { workspace = true, features = ["host-fft"] }
+oi-kit-inference-core.workspace = true

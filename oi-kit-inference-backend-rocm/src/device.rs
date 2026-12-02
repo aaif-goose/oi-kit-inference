@@ -1,0 +1,238 @@
+//! ROCm placement and the native execution context.
+
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, MutexGuard,
+};
+
+use oi_kit_inference_core::{
+    AutomaticPlanningError, BackendFailure, BackendFailureKind, DevicePlan,
+};
+use oi_kit_inference_nn::Error;
+use saferocm::array::IndexStatus;
+
+use crate::error::{classify, failure};
+use crate::validation::Validation;
+
+/// An exact ROCm device selection (`rocm` backend, device `gpu:N`) that can
+/// be compared without opening the device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct RocmPlacement {
+    ordinal: usize,
+}
+
+impl RocmPlacement {
+    /// Validates the canonical device identity. Only the `gpu` family exists;
+    /// whether the ordinal names a present device is checked when a context
+    /// is opened.
+    pub fn from_plan(plan: &DevicePlan) -> Result<Self, AutomaticPlanningError> {
+        let (family, index) = oi_kit_inference_core::automatic::parse_indexed_device(plan, "rocm")?;
+        match family {
+            "gpu" if i32::try_from(index).is_ok() => Ok(Self { ordinal: index }),
+            _ => Err(AutomaticPlanningError::Unsupported {
+                reason: format!("ROCm does not support the placement {family}:{index}; use gpu:N"),
+            }),
+        }
+    }
+
+    /// The placement of device `ordinal`.
+    pub const fn gpu(ordinal: usize) -> Self {
+        Self { ordinal }
+    }
+
+    /// The native device ordinal.
+    pub const fn ordinal(self) -> usize {
+        self.ordinal
+    }
+
+    /// The canonical device identity for this placement.
+    pub fn device_plan(self) -> DevicePlan {
+        DevicePlan::new("rocm", format!("gpu:{}", self.ordinal))
+            .expect("a ROCm placement has a canonical identity")
+    }
+}
+
+/// One execution timeline on a ROCm device: the device, a stream every
+/// operation of this context enqueues on, the GEMM engine and the index
+/// status word that indexed operations report invalid indices to (see
+/// [`crate::RocmValidationScope`] for who reports them).
+///
+/// Clones share the timeline. Operations return as soon as their work is
+/// enqueued; only host reads and completions wait.
+///
+/// A failure that may have left the stream in an unknown state fences the
+/// context. Fencing is checked at the observation points (host reads,
+/// submissions, forks and ordering); tensor operations enqueued on a fenced
+/// context fail at the stream or are never observed successfully.
+#[derive(Clone)]
+pub struct RocmContext {
+    inner: Arc<ContextInner>,
+}
+
+struct ContextInner {
+    placement: RocmPlacement,
+    device: saferocm::Device,
+    stream: saferocm::Stream,
+    gemm: saferocm::Gemm,
+    validation: Mutex<Validation>,
+    fenced: AtomicBool,
+}
+
+impl std::fmt::Debug for RocmContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RocmContext")
+            .field("placement", &self.inner.placement)
+            .field("stream", &self.inner.stream)
+            .field("fenced", &self.fenced())
+            .finish()
+    }
+}
+
+impl RocmContext {
+    /// Opens a new execution timeline on the requested device. Missing ROCm
+    /// libraries or devices are reported as `Unsupported`.
+    pub fn open(plan: &DevicePlan) -> Result<Self, BackendFailure> {
+        let placement = RocmPlacement::from_plan(plan)
+            .map_err(|source| BackendFailure::new(BackendFailureKind::InvalidInput, source))?;
+        Self::open_placement(placement)
+    }
+
+    /// [`Self::open`] for an already validated placement.
+    pub fn open_placement(placement: RocmPlacement) -> Result<Self, BackendFailure> {
+        let operation = "open ROCm device";
+        let count = saferocm::device_count().map_err(|error| failure(error, operation))?;
+        if placement.ordinal >= count {
+            return Err(BackendFailure::unsupported(format!(
+                "ROCm device gpu:{} is not present ({count} devices)",
+                placement.ordinal
+            )));
+        }
+        let device =
+            saferocm::Device::new(placement.ordinal).map_err(|error| failure(error, operation))?;
+        Self::on_device(placement, device)
+    }
+
+    fn on_device(
+        placement: RocmPlacement,
+        device: saferocm::Device,
+    ) -> Result<Self, BackendFailure> {
+        let operation = "open ROCm execution stream";
+        let stream = saferocm::Stream::new(&device).map_err(|error| failure(error, operation))?;
+        let status = IndexStatus::new(&stream).map_err(|error| failure(error, operation))?;
+        let gemm = saferocm::Gemm::new(&device);
+        Ok(Self {
+            inner: Arc::new(ContextInner {
+                placement,
+                device,
+                stream,
+                gemm,
+                validation: Mutex::new(Validation::new(status)),
+                fenced: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// New timelines on the same device whose first work runs after
+    /// everything enqueued on this one so far. The device does the
+    /// ordering; nothing waits on the host.
+    pub fn fork(&self, count: usize) -> Result<Vec<Self>, BackendFailure> {
+        self.check_healthy()?;
+        let tail = self.inner.stream.completion();
+        (0..count)
+            .map(|_| {
+                let fork = Self::on_device(self.inner.placement, self.inner.device.clone())?;
+                fork.inner
+                    .stream
+                    .wait(&tail)
+                    .map_err(|error| fork.failure(error, "order forked ROCm stream"))?;
+                Ok(fork)
+            })
+            .collect()
+    }
+
+    /// The realised placement.
+    pub fn placement(&self) -> RocmPlacement {
+        self.inner.placement
+    }
+
+    /// The native device; every context of one ordinal shares its allocator,
+    /// kernel caches and GEMM plans.
+    pub fn device(&self) -> &saferocm::Device {
+        &self.inner.device
+    }
+
+    /// The stream this context enqueues on.
+    pub fn stream(&self) -> &saferocm::Stream {
+        &self.inner.stream
+    }
+
+    pub(crate) fn gemm(&self) -> &saferocm::Gemm {
+        &self.inner.gemm
+    }
+
+    pub(crate) fn validation(&self) -> MutexGuard<'_, Validation> {
+        lock(&self.inner.validation)
+    }
+
+    /// Whether `other` shares this context's timeline.
+    pub fn same_context(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Whether a failure left this context unusable for further submissions.
+    pub fn fenced(&self) -> bool {
+        self.inner.fenced.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn fence(&self) {
+        self.inner.fenced.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn check_healthy(&self) -> Result<(), BackendFailure> {
+        if self.fenced() {
+            return Err(BackendFailure::new(
+                BackendFailureKind::InvalidSession,
+                std::io::Error::other("ROCm context is fenced after an execution failure"),
+            )
+            .with_operation("use ROCm context"));
+        }
+        Ok(())
+    }
+
+    /// The neutral failure for `error`, fencing this context when the
+    /// failure may have left its stream in an unknown state.
+    pub(crate) fn failure(
+        &self,
+        error: saferocm::Error,
+        operation: &'static str,
+    ) -> BackendFailure {
+        if classify(&error).fences {
+            self.fence();
+        }
+        failure(error, operation)
+    }
+
+    /// [`Self::failure`] as a tensor operation error.
+    pub(crate) fn error(&self, error: saferocm::Error, operation: &'static str) -> Error {
+        Error::from(self.failure(error, operation))
+    }
+
+    /// Fails unless `array` lives on this context's device.
+    pub(crate) fn check_device(&self, array: &saferocm::Array) -> Result<(), Error> {
+        if array.device().ordinal() != self.inner.device.ordinal() {
+            return Err(crate::error::invalid(format!(
+                "tensor on ROCm device gpu:{} used with a context on gpu:{}",
+                array.device().ordinal(),
+                self.inner.device.ordinal()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Locks `mutex`, also when another thread panicked while holding it: the
+/// state behind the crate's locks stays consistent between statements, so a
+/// poisoned lock is used as it is.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}

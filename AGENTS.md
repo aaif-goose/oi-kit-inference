@@ -114,6 +114,7 @@ it.
   direction. Backends must not select a model resolver, dispatch on family or
   checkpoint format, or own the artifact-to-session workflow.
   `oi-kit-inference-backend-mlx` implements these mechanisms through `safemlx`.
+  `oi-kit-inference-backend-rocm` implements these mechanisms through `saferocm`.
 - `oi-kit-inference/src/api` exposes the application API. Feature-gated wiring supplies
   a concrete implementation of neutral mechanism contracts to the portable
   driver. Registry-facing binding, discovery, capture orchestration, and
