@@ -279,12 +279,52 @@ processes sharing the disk cache.
 ## GEMM
 
 `Gemm::matmul` computes the row-major batched, strided
-`C = alpha * op(A) * op(B) + beta * C` for F32, F16 and BF16 (`DType::GEMM`) with F32
-accumulation. It uses hipBLASLt by passing the column-major transpose
-problem with swapped operands. The workspace comes from the device allocator.
-When hipBLASLt is unavailable, returns `HIPBLAS_STATUS_NOT_SUPPORTED`, or
-finds no algorithm, `GemmPolicy::Auto` falls back to a tiled hipRTC kernel.
-The returned `GemmPath` records which implementation ran and why.
+`C = alpha * op(A) * op(B) + beta * C` for F32, F16 and BF16 (`DType::GEMM`)
+with F32 accumulation on raw buffers; the array layer's matrix products and
+convolutions (below) use the same engine on strided operands. hipBLASLt is
+column-major, so the row-major `C = A B` runs as `Cᵀ = Bᵀ Aᵀ` with the
+operands swapped: an operand with unit column stride is passed as its
+transpose with operation N, one with unit row stride as itself with
+operation T, and the other stride is the leading dimension (at least the
+stored row count). `C` needs unit column stride. Batches use hipBLASLt's
+strided batch offset, including stride 0 for a broadcast operand. A bias
+(one element per column of `C`) runs as the `HIPBLASLT_EPILOGUE_BIAS`
+epilogue.
+
+Per device, the hipBLASLt plan for a problem (matmul descriptor, three
+matrix layouts and the heuristic's algorithm, or the fact that the
+heuristic found none) is cached by dtype, operations, stored shapes and
+leading dimensions, batch count and strides, and bias, so a
+repeated shape does not query the heuristic again. The cache holds up to
+4096 plans and is cleared when full. The workspace the algorithm asks for
+(at most 32 MiB) comes from the device
+allocator per call, aligned to at least 256 bytes.
+
+`GemmPolicy` selects the implementation: `Auto` (default) uses hipBLASLt and
+falls back to a tiled hipRTC kernel when hipBLASLt is unavailable, the
+operands have no column-major form, or the heuristic or `hipblasLtMatmul`
+returns `HIPBLAS_STATUS_NOT_SUPPORTED` or no algorithm; `HipBlasLtOnly`
+returns those cases as errors; `FallbackOnly` always uses the kernel. The
+kernel accepts arbitrary signed row, column and batch strides for every
+operand, accumulates F32, F16 and BF16 in `float` and F64 in `double`
+(hipBLASLt has no F64 GEMM, so F64 always uses it), folding each
+output's products in ascending `k` with one fused multiply-add each from
+`0` and rounding `alpha * acc`, the `beta` term and the bias as separate
+operations, and covers any batch
+count and row count by splitting launches at the grid limits. The returned
+`GemmPath` records which implementation ran and, for the fallback, why,
+including the hipBLASLt problem description when it had no algorithm.
+
+**Numerics.** Inputs are read in their dtype and accumulated in F32 (F64
+for the kernel's F64); the result `alpha * acc + beta * C + bias` is
+rounded once to the output dtype. Results are not bit-reproducible across
+shapes, batch counts, layouts or library versions: hipBLASLt picks the
+algorithm, and with it the summation order and split-K, per problem, and
+the fallback kernel sums in a different order again. hipBLASLt 1.5
+(ROCm 10.x) offers `HIPBLASLT_MATMUL_DESC_UNIFORM_SUMMATION_ORDER_EXT` to
+fix the summation order across problem sizes, which would make results
+independent of, for example, the number of rows in a batch; it does not
+exist in ROCm 7.14, so it is not used.
 
 ## Thread safety
 
