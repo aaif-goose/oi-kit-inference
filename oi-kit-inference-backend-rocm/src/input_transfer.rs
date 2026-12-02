@@ -177,7 +177,7 @@ impl InputTensorTransfer for RocmPromptTransfer {
 fn copy_on_device(value: &RocmTensor, context: &RocmContext) -> Result<RocmTensor, BackendFailure> {
     let fail = |error| context.failure(error, "copy prepared input");
     let array = value.array();
-    let mut copy = Array::empty(context.device(), array.dtype(), array.shape()).map_err(fail)?;
+    let mut copy = Array::empty_on(context.stream(), array.dtype(), array.shape()).map_err(fail)?;
     array.copy_into(context.stream(), &mut copy).map_err(fail)?;
     RocmTensor::from_array(copy).map_err(into_failure)
 }

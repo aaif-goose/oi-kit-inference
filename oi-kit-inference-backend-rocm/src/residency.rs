@@ -115,7 +115,7 @@ impl RocmHostTensor {
     fn upload(&self, context: &RocmContext) -> Result<RocmTensor, Error> {
         let fail = |error| Error::Binding(context.failure(error, "copy host parameter"));
         let dims = crate::tensor::dims(&self.shape)?;
-        let array = Array::empty(context.device(), self.dtype, &dims).map_err(fail)?;
+        let array = Array::empty_on(context.stream(), self.dtype, &dims).map_err(fail)?;
         context
             .stream()
             .copy_host_to_device(&self.bytes, 0, array.buffer(), 0, self.bytes.len())
@@ -802,7 +802,7 @@ impl RocmWeightRead<'_> {
         let fail = |error| Error::Binding(context.failure(error, "read back host parameter"));
         let array = tensor.array();
         let mut dense =
-            Array::empty(context.device(), array.dtype(), array.shape()).map_err(fail)?;
+            Array::empty_on(context.stream(), array.dtype(), array.shape()).map_err(fail)?;
         array
             .copy_into(context.stream(), &mut dense)
             .map_err(fail)?;

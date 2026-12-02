@@ -359,8 +359,8 @@ impl RocmPagedAttention {
             .max(self.score_columns() * 2)
             .max(initial.min(needed * 2));
         let g = &self.geometry;
-        let scores = Array::empty(
-            self.context.device(),
+        let scores = Array::empty_on(
+            self.context.stream(),
             self.work,
             &[g.batch, g.heads, g.queries, capacity],
         )
@@ -795,8 +795,8 @@ impl RocmBlockwiseAttention {
             .map_err(&fail)?;
         let keys = cast(keys.array(), DType::F32, &context)?;
         let values = cast(values.array(), DType::F32, &context)?;
-        let mut scores = Array::empty(
-            context.device(),
+        let mut scores = Array::empty_on(
+            context.stream(),
             DType::F32,
             &[batch, key_heads, rows, width],
         )

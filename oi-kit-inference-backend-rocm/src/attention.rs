@@ -145,7 +145,7 @@ pub(crate) fn attention_with_visibility(
     let v = values.cast_dtype(work, context)?;
     let key_t = k.array().transpose(2, 3).map_err(&fail)?;
     let score_shape = dims(&[batch, key_heads, group * query_len, key_len]);
-    let mut scores = Array::empty(context.device(), work, &score_shape).map_err(&fail)?;
+    let mut scores = Array::empty_on(context.stream(), work, &score_shape).map_err(&fail)?;
     context
         .gemm()
         .array_matmul_into(stream, q.array(), &key_t, &mut scores, scale, 0.0)
