@@ -1,11 +1,12 @@
 //! Safe runtime layer over AMD ROCm: library loading and version probing,
 //! devices, streams and events, device and pinned memory with deferred
-//! retirement, runtime-compiled kernels, and GEMM.
+//! retirement, runtime-compiled kernels, GEMM, and strided array layouts.
 //!
 //! Every operation enqueues on a [`Stream`] and returns a [`Completion`]
 //! for its position on the stream's timeline. Every object carries its [`Device`] and selects it for the
 //! calling thread before touching native state.
 
+pub mod array;
 mod completion;
 mod device;
 mod dtype;
@@ -18,6 +19,7 @@ mod stream;
 mod sync;
 mod timeline;
 
+pub use array::{Layout, Scalar};
 pub use completion::Completion;
 pub use device::{
     device_count, device_info, versions, Device, DeviceInfo, MemoryInfo, RuntimeVersions,

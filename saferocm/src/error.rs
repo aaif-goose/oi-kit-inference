@@ -40,6 +40,25 @@ pub enum Error {
     ExecutionFailed(String),
     #[error("objects belong to different devices ({0} and {1})")]
     DeviceMismatch(i32, i32),
+    #[error("{op}: shapes {lhs:?} and {rhs:?} are incompatible")]
+    ShapeMismatch {
+        op: &'static str,
+        lhs: Vec<usize>,
+        rhs: Vec<usize>,
+    },
+    #[error("{op}: expected dtype {expected}, found {found}")]
+    DTypeMismatch {
+        op: &'static str,
+        expected: crate::DType,
+        found: crate::DType,
+    },
+    #[error("{op} does not support dtype {dtype}")]
+    UnsupportedDType {
+        op: &'static str,
+        dtype: crate::DType,
+    },
+    #[error("{op}: {reason}")]
+    Layout { op: &'static str, reason: String },
     #[error("kernel cache I/O at {path}: {source}")]
     Io {
         path: String,
