@@ -15,7 +15,10 @@ use crate::stream::Stream;
 use super::reduce_kernels::{
     accumulator_dtype, ArgOp, ReduceKernel, ReduceKind, ReduceOp, ARG_INDEX_DTYPES, STATE_BYTES,
 };
-use super::{check_write, expect, Array};
+use super::{
+    blocks_per_multiprocessor, check_index_dtype, check_write, eight_wavefronts, expect,
+    spans_overlap, Array,
+};
 
 /// The accumulation order of float reductions.
 ///
@@ -56,7 +59,7 @@ struct Plan {
 }
 
 fn block_size(device: &Device) -> u32 {
-    (device.info().warp_size.clamp(1, 64) * 8).next_power_of_two()
+    eight_wavefronts(device).next_power_of_two()
 }
 
 fn plan(device: &Device, rows: u64, n: u64, order: ReduceOrder) -> Result<Plan> {
@@ -75,7 +78,7 @@ fn plan(device: &Device, rows: u64, n: u64, order: ReduceOrder) -> Result<Plan> 
             let group = pow2(n.div_ceil(4)).min(u64::from(base)) as u32;
             let per_block = u64::from(base / group);
             let row_blocks = rows.div_ceil(per_block);
-            let target = u64::from(device.info().multiprocessor_count.max(1)) * 4;
+            let target = u64::from(blocks_per_multiprocessor(device, 4));
             let mut segs = 1;
             if row_blocks < target && n >= 16 * u64::from(group) {
                 segs = target
@@ -294,19 +297,13 @@ fn split(
     }
 }
 
-/// Fails unless `b` lies in another allocation than `a` or their byte
-/// spans are disjoint.
+/// Fails if the two outputs share bytes of one allocation.
 fn check_disjoint_outputs(op: &'static str, a: &Array, b: &Array) -> Result<()> {
-    if !a.buffer.same_allocation(&b.buffer) {
-        return Ok(());
-    }
-    if let (Some((al, ah)), Some((bl, bh))) = (a.byte_span()?, b.byte_span()?) {
-        if al < bh && bl < ah {
-            return Err(Error::Layout {
-                op,
-                reason: "the two outputs overlap in the same buffer".into(),
-            });
-        }
+    if spans_overlap(a, b)? {
+        return Err(Error::Layout {
+            op,
+            reason: "the two outputs overlap in the same buffer".into(),
+        });
     }
     Ok(())
 }
@@ -388,7 +385,7 @@ fn run(
             plan.rows * segs
         };
         let per_block = u64::from(plan.block / group);
-        let limit = u64::from(device.info().multiprocessor_count.max(1)) * 32;
+        let limit = u64::from(blocks_per_multiprocessor(device, 32));
         let blocks = virt.div_ceil(per_block).clamp(1, limit);
         let config = LaunchConfig {
             grid: [blocks as u32, 1, 1],
@@ -503,7 +500,7 @@ impl Array {
         axis: usize,
         dst: &mut Array,
     ) -> Result<Completion> {
-        check_index_dtype(op.name(), dst.dtype)?;
+        check_index_dtype(op.name(), dst.dtype, &ARG_INDEX_DTYPES)?;
         if let Some(&extent) = self.shape().get(axis) {
             let limit = if dst.dtype == DType::I32 {
                 i32::MAX as usize
@@ -738,13 +735,5 @@ impl Array {
             out1: second.as_deref(),
         };
         run(stream, kernel, operands, &split, &plan)
-    }
-}
-
-pub(crate) fn check_index_dtype(op: &'static str, dtype: DType) -> Result<()> {
-    if ARG_INDEX_DTYPES.contains(&dtype) {
-        Ok(())
-    } else {
-        Err(Error::UnsupportedDType { op, dtype })
     }
 }

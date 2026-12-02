@@ -27,9 +27,8 @@ use crate::kernel::{
 use crate::kernels::{instantiated, SourceTable};
 use crate::stream::Stream;
 
-use super::reduce::check_index_dtype;
 use super::reduce_kernels::ARG_INDEX_DTYPES;
-use super::Array;
+use super::{blocks_per_multiprocessor, check_index_dtype, eight_wavefronts, Array};
 
 const RANK_BODY: &str = r#"
 struct saferocm_pair {
@@ -390,7 +389,7 @@ impl Array {
         largest: bool,
         index: DType,
     ) -> Result<(Array, Array)> {
-        check_index_dtype("topk", index)?;
+        check_index_dtype("topk", index, &ARG_INDEX_DTYPES)?;
         self.check_device(stream)?;
         let mut shape = self.shape().to_vec();
         *shape.last_mut().expect("rank checked") = k;
@@ -420,9 +419,8 @@ impl Array {
         let sorted = if mode == TOPK { k } else { n };
         let p = sorted.max(1).next_power_of_two();
         let pair_bytes = mul(p, 16, "rank scratch")?;
-        let info = device.info();
         let blocks = rows
-            .min(info.multiprocessor_count.max(1) as usize * 4)
+            .min(blocks_per_multiprocessor(device, 4) as usize)
             .min(SCRATCH_LIMIT / pair_bytes)
             .max(1);
         let scratch = device.allocate(mul(blocks, pair_bytes, "rank scratch")?)?;
@@ -469,7 +467,7 @@ impl Array {
             .value(mode)
             .value(i32::from(largest))
             .value(geometry);
-        let block = (info.warp_size.clamp(1, 64) * 8)
+        let block = eight_wavefronts(device)
             .next_power_of_two()
             .clamp(256, 1024);
         let config = LaunchConfig {

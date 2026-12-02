@@ -600,17 +600,8 @@ fn check_write(op: &'static str, dst: &Array, inputs: &[&Array]) -> Result<()> {
             ),
         });
     }
-    let Some((dst_low, dst_high)) = dst.byte_span()? else {
-        return Ok(());
-    };
     for input in inputs {
-        if !input.buffer.same_allocation(&dst.buffer) {
-            continue;
-        }
-        let Some((low, high)) = input.byte_span()? else {
-            continue;
-        };
-        if high <= dst_low || dst_high <= low {
+        if !spans_overlap(input, dst)? {
             continue;
         }
         let in_place = input.dtype.size() == dst.dtype.size()
@@ -628,6 +619,33 @@ fn check_write(op: &'static str, dst: &Array, inputs: &[&Array]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The aliasing check for writes whose inputs are read at positions other
+/// than the element written: the destination addresses each element once,
+/// and no input in the same allocation overlaps its byte span.
+pub(super) fn check_disjoint(op: &'static str, dst: &Array, inputs: &[&Array]) -> Result<()> {
+    check_write(op, dst, &[])?;
+    for input in inputs {
+        if spans_overlap(input, dst)? {
+            return Err(Error::Layout {
+                op,
+                reason: "an input overlaps the destination in the same buffer".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether `a` and `b` lie in one allocation with intersecting byte spans.
+pub(super) fn spans_overlap(a: &Array, b: &Array) -> Result<bool> {
+    if !a.buffer.same_allocation(&b.buffer) {
+        return Ok(false);
+    }
+    Ok(match (a.byte_span()?, b.byte_span()?) {
+        (Some((al, ah)), Some((bl, bh))) => al < bh && bl < ah,
+        _ => false,
+    })
 }
 
 /// Launches one elementwise kernel writing `dst` from `inputs` broadcast to
@@ -821,10 +839,31 @@ unsafe fn prepare(
 /// RDNA, 64 on CDNA), and at most 32 blocks per multiprocessor; the
 /// kernels loop over any remaining elements.
 fn launch_config(device: &Device, n: usize) -> Result<LaunchConfig> {
-    let info = device.info();
-    let block = info.warp_size.clamp(1, 64) * 8;
-    let mut config = LaunchConfig::linear(n, block)?;
-    let limit = info.multiprocessor_count.max(1).saturating_mul(32);
+    let mut config = LaunchConfig::linear(n, eight_wavefronts(device))?;
+    let limit = blocks_per_multiprocessor(device, 32);
     config.grid[0] = config.grid[0].min(limit);
     Ok(config)
+}
+
+/// Eight wavefronts of the device's wavefront size, clamped to 1..=64.
+pub(super) fn eight_wavefronts(device: &Device) -> u32 {
+    device.info().warp_size.clamp(1, 64) * 8
+}
+
+/// `per_multiprocessor` blocks on each of the device's multiprocessors.
+pub(super) fn blocks_per_multiprocessor(device: &Device, per_multiprocessor: u32) -> u32 {
+    device
+        .info()
+        .multiprocessor_count
+        .max(1)
+        .saturating_mul(per_multiprocessor)
+}
+
+/// Fails unless `dtype` is one of the `allowed` index dtypes.
+pub(super) fn check_index_dtype(op: &'static str, dtype: DType, allowed: &[DType]) -> Result<()> {
+    if allowed.contains(&dtype) {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedDType { op, dtype })
+    }
 }

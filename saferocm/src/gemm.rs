@@ -19,7 +19,8 @@ use saferocm_sys as sys;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{blas_check, mul, Error, Result};
-use crate::kernels::{launch_gemm_fallback, FallbackGemm};
+use crate::kernel::MAX_GRID_YZ;
+use crate::kernels::{launch_gemm_fallback, FallbackGemm, FALLBACK_GEMM_TILE};
 use crate::memory::{DeviceBuffer, Tracked};
 use crate::stream::Stream;
 use crate::sync::lock;
@@ -453,11 +454,11 @@ enum BlasOutcome {
 
 /// The fallback kernel runs at most this many batches per launch (the
 /// grid's z extent).
-const FALLBACK_BATCH_LIMIT: usize = 65_535;
+const FALLBACK_BATCH_LIMIT: usize = MAX_GRID_YZ as usize;
 
-/// The fallback kernel covers at most this many rows per launch (65,535
-/// tiles of 16 in the grid's y extent).
-const FALLBACK_ROW_LIMIT: usize = 65_535 * 16;
+/// The fallback kernel covers at most this many rows per launch (one tile
+/// per block in the grid's y extent).
+const FALLBACK_ROW_LIMIT: usize = MAX_GRID_YZ as usize * FALLBACK_GEMM_TILE;
 
 /// GEMM on one device.
 ///

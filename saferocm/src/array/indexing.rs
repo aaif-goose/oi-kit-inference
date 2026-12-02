@@ -31,11 +31,11 @@ use crate::kernel::{
 use crate::kernels::{instantiated, SourceTable};
 use crate::stream::Stream;
 
-use super::kernels::{rank_bucket, storage_dtype, ARRAY_PRELUDE, WIDTHS};
-use super::layout::Collapsed;
+use super::kernels::{rank_bucket, storage_dtype, width_dtype, ARRAY_PRELUDE, WIDTHS};
+use super::layout::{to_i64, Collapsed};
 use super::{
-    broadcast_shapes, check_write, launch_config, push_bits, push_geometry, Array, Layout,
-    PreparedLaunch, Scalar, MAX_RANK,
+    broadcast_shapes, check_disjoint, check_index_dtype, launch_config, push_bits, push_geometry,
+    Array, Layout, PreparedLaunch, Scalar, MAX_RANK,
 };
 
 /// The index dtypes gathers and scatters accept.
@@ -341,7 +341,7 @@ impl IndexKernel {
                     text(&GATHER, 3, GATHER_BODY),
                     "saferocm_gather",
                     &[
-                        ("T", ty(storage_dtype_of(width))),
+                        ("T", ty(width_dtype(width))),
                         ("I", ty(index)),
                         ("SKIP", TemplateArg::Int(0)),
                         rank(r),
@@ -355,7 +355,7 @@ impl IndexKernel {
                     text(&GATHER, 3, GATHER_BODY),
                     "saferocm_gather",
                     &[
-                        ("T", ty(storage_dtype_of(width))),
+                        ("T", ty(width_dtype(width))),
                         ("I", ty(DType::I64)),
                         ("SKIP", TemplateArg::Int(1)),
                         rank(r),
@@ -383,7 +383,7 @@ impl IndexKernel {
                     text(&SCATTER, 4, SCATTER_BODY),
                     "saferocm_scatter",
                     &[
-                        ("T", ty(storage_dtype_of(width))),
+                        ("T", ty(width_dtype(width))),
                         ("I", ty(index)),
                         ("MODE", TemplateArg::Int(i64::from(unique))),
                         rank(r),
@@ -422,7 +422,7 @@ impl IndexKernel {
                     text(&PAD, 2, PAD_BODY),
                     "saferocm_pad",
                     &[
-                        ("T", ty(storage_dtype_of(width))),
+                        ("T", ty(width_dtype(width))),
                         ("EDGE", TemplateArg::Int(i64::from(edge))),
                         rank(r),
                     ],
@@ -473,15 +473,6 @@ impl IndexKernel {
             }
         }
         kernels
-    }
-}
-
-fn storage_dtype_of(width: usize) -> DType {
-    match width {
-        1 => DType::U8,
-        2 => DType::U16,
-        4 => DType::U32,
-        _ => DType::U64,
     }
 }
 
@@ -536,14 +527,6 @@ impl IndexStatus {
     }
 }
 
-fn check_index_dtype(op: &'static str, dtype: DType) -> Result<()> {
-    if INDEX_DTYPES.contains(&dtype) {
-        Ok(())
-    } else {
-        Err(Error::UnsupportedDType { op, dtype })
-    }
-}
-
 fn check_axis(op: &'static str, axis: usize, rank: usize) -> Result<()> {
     if axis >= rank {
         return Err(Error::Layout {
@@ -560,34 +543,6 @@ fn shape_mismatch(op: &'static str, lhs: &[usize], rhs: &[usize]) -> Error {
         lhs: lhs.to_vec(),
         rhs: rhs.to_vec(),
     }
-}
-
-fn to_i64(value: usize, what: &'static str) -> Result<i64> {
-    i64::try_from(value).map_err(|_| Error::Overflow(what))
-}
-
-/// The aliasing check for writes whose inputs are read at positions other
-/// than the element written: the destination addresses each element once,
-/// and no input in the same allocation overlaps its byte span.
-fn check_disjoint(op: &'static str, dst: &Array, inputs: &[&Array]) -> Result<()> {
-    check_write(op, dst, &[])?;
-    let Some((low, high)) = dst.byte_span()? else {
-        return Ok(());
-    };
-    for input in inputs {
-        if !input.buffer.same_allocation(&dst.buffer) {
-            continue;
-        }
-        if let Some((a, b)) = input.byte_span()? {
-            if a < high && low < b {
-                return Err(Error::Layout {
-                    op,
-                    reason: "an input overlaps the destination in the same buffer".into(),
-                });
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Shape `pre ++ middle ++ post`, where `pre` and `post` are `shape`
@@ -841,7 +796,7 @@ impl Array {
     ) -> Result<Completion> {
         const OP: &str = "take";
         check_axis(OP, axis, self.rank())?;
-        check_index_dtype(OP, indices.dtype)?;
+        check_index_dtype(OP, indices.dtype, &INDEX_DTYPES)?;
         self.expect_dtype_of(OP, dst.dtype)?;
         let shape = splice(self.shape(), axis, indices.shape());
         if dst.shape() != shape.as_slice() {
@@ -919,7 +874,7 @@ impl Array {
     ) -> Result<Completion> {
         const OP: &str = "take_along_axis";
         let shape = self.along_shape(indices, axis)?;
-        check_index_dtype(OP, indices.dtype)?;
+        check_index_dtype(OP, indices.dtype, &INDEX_DTYPES)?;
         self.expect_dtype_of(OP, dst.dtype)?;
         if dst.shape() != shape.as_slice() {
             return Err(shape_mismatch(OP, &shape, dst.shape()));
@@ -970,7 +925,7 @@ impl Array {
         len: usize,
         status: &IndexStatus,
     ) -> Result<Completion> {
-        check_index_dtype("validate_indices", self.dtype)?;
+        check_index_dtype("validate_indices", self.dtype, &INDEX_DTYPES)?;
         self.check_device(stream)?;
         status.word.check_device(stream)?;
         let n = self.element_count();
@@ -1075,7 +1030,7 @@ impl Array {
         status: Option<&IndexStatus>,
     ) -> Result<Completion> {
         let op = plan.op;
-        check_index_dtype(op, plan.indices.dtype)?;
+        check_index_dtype(op, plan.indices.dtype, &INDEX_DTYPES)?;
         values.expect_dtype_of(op, self.dtype)?;
         if !mode.supports(self.dtype) {
             return Err(Error::UnsupportedDType {
