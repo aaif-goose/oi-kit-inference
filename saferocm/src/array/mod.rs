@@ -759,21 +759,23 @@ fn prepare_write(
     for input in inputs {
         input.check_device(stream)?;
     }
-    let shape = dst.shape().to_vec();
-    let layouts: Vec<Layout> = std::iter::once(Ok(dst.layout))
-        .chain(inputs.iter().map(|input| input.layout.broadcast_to(&shape)))
-        .collect::<Result<_>>()?;
+    let mut layouts = [dst.layout; layout::MAX_OPERANDS];
+    let operand_count = 1 + inputs.len();
+    for (layout, input) in layouts[1..].iter_mut().zip(inputs) {
+        *layout = input.layout.broadcast_to(dst.shape())?;
+    }
+    let layouts = &layouts[..operand_count];
     check_write(op, dst, inputs)?;
     let n = dst.element_count();
     if n == 0 {
         return Ok(None);
     }
-    let collapsed = Collapsed::new(&shape, &layouts);
+    let collapsed = Collapsed::new(dst.shape(), layouts);
     let rank = kernels::rank_bucket(collapsed.is_flat(), collapsed.dims.len());
     let kernel = kernel(rank);
     let mut args = KernelArgs::new();
     let operands = std::iter::once(&*dst).chain(inputs.iter().copied());
-    for (index, (operand, layout)) in operands.zip(&layouts).enumerate() {
+    for (index, (operand, layout)) in operands.zip(layouts).enumerate() {
         let offset = mul(layout.offset(), operand.dtype.size(), "operand offset")?;
         if index == 0 {
             args.buffer_at(&operand.buffer, offset)?;

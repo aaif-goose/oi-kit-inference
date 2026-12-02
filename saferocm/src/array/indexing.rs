@@ -38,7 +38,7 @@ use crate::stream::Stream;
 use crate::sync::lock;
 
 use super::kernels::{rank_bucket, storage_dtype, width_dtype, ARRAY_PRELUDE, WIDTHS};
-use super::layout::{to_i64, Collapsed};
+use super::layout::{to_i64, Collapsed, InlineVec};
 use super::{
     broadcast_shapes, check_disjoint, check_index_dtype, launch_config, push_bits, push_geometry,
     Array, Layout, PreparedLaunch, Scalar, MAX_RANK,
@@ -637,23 +637,37 @@ fn shape_mismatch(op: &'static str, lhs: &[usize], rhs: &[usize]) -> Error {
 
 /// Shape `pre ++ middle ++ post`, where `pre` and `post` are `shape`
 /// around `axis`.
-fn splice(shape: &[usize], axis: usize, middle: &[usize]) -> Vec<usize> {
-    let mut out = shape[..axis].to_vec();
-    out.extend_from_slice(middle);
-    out.extend_from_slice(&shape[axis + 1..]);
-    out
+fn splice(shape: &[usize], axis: usize, middle: &[usize]) -> Spliced<usize> {
+    shape[..axis]
+        .iter()
+        .chain(middle)
+        .chain(&shape[axis + 1..])
+        .copied()
+        .collect()
 }
+
+/// A spliced shape or its strides: up to two ranks, inline. Results above
+/// `MAX_RANK` are rejected later by the layout they are used for.
+type Spliced<T> = InlineVec<T, { 2 * MAX_RANK }>;
 
 /// Strides over `splice(shape, axis, middle)`: `outer` around the axis and
 /// `inner` (or zeros) over the middle dimensions.
-fn splice_strides(outer: &[i64], axis: usize, middle: usize, inner: Option<&[i64]>) -> Vec<i64> {
-    let mut out = outer[..axis].to_vec();
-    match inner {
-        Some(inner) => out.extend_from_slice(inner),
-        None => out.extend(std::iter::repeat_n(0, middle)),
-    }
-    out.extend_from_slice(&outer[axis + 1..]);
-    out
+fn splice_strides(
+    outer: &[i64],
+    axis: usize,
+    middle: usize,
+    inner: Option<&[i64]>,
+) -> Spliced<i64> {
+    let middle: Spliced<i64> = match inner {
+        Some(inner) => inner.iter().copied().collect(),
+        None => (0..middle).map(|_| 0).collect(),
+    };
+    outer[..axis]
+        .iter()
+        .chain(middle.iter())
+        .chain(&outer[axis + 1..])
+        .copied()
+        .collect()
 }
 
 fn push_operand(args: &mut KernelArgs, array: &Array) -> Result<()> {
@@ -804,10 +818,10 @@ fn gather_prepare(
     args.value(to_i64(axis_len, "axis length")?);
     args.value(axis_stride);
     args.value(n as u64);
-    let shape = dst.shape().to_vec();
+    let layout = dst.layout;
     let rank = push_index_geometry(
         &mut args,
-        &shape,
+        layout.shape(),
         &[dst.strides(), src_strides, index_strides],
     );
     let width = dst.dtype.size();
@@ -852,7 +866,7 @@ impl ScatterPlan<'_> {
     /// `strides`, zero along the index dimensions.
     fn project(&self, strides: &[i64]) -> Vec<i64> {
         match self.middle {
-            Some(middle) => splice_strides(strides, self.dst_axis, middle, None),
+            Some(middle) => splice_strides(strides, self.dst_axis, middle, None).to_vec(),
             None => {
                 let mut over = strides.to_vec();
                 over[self.dst_axis] = 0;
@@ -912,9 +926,12 @@ impl Array {
             };
         }
         let src_strides = splice_strides(self.strides(), axis, indices.rank(), None);
-        let mut index_strides = vec![0; axis];
-        index_strides.extend_from_slice(indices.strides());
-        index_strides.resize(shape.len(), 0);
+        let index_strides: Spliced<i64> = (0..axis)
+            .map(|_| 0)
+            .chain(indices.strides().iter().copied())
+            .chain(std::iter::repeat(0))
+            .take(shape.len())
+            .collect();
         gather_launch(
             stream,
             dst,
@@ -1081,7 +1098,7 @@ impl Array {
             op: OP,
             dst_strides: Vec::new(),
             middle: Some(indices.rank()),
-            shape,
+            shape: shape.to_vec(),
             values: values_layout,
             dst_axis: axis,
             indices,

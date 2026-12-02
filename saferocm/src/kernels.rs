@@ -89,27 +89,26 @@ extern "C" __global__ void ENTRY(
 }
 "#;
 
-pub(crate) type SourceTable = Mutex<HashMap<Vec<(String, TemplateArg)>, &'static KernelSource>>;
+pub(crate) type SourceTable = Mutex<
+    HashMap<Box<[(&'static str, TemplateArg)]>, &'static KernelSource, crate::kernel::FastBuild>,
+>;
 
-/// Instantiates `template` once per parameter set for the process.
+/// Instantiates `template` once per parameter set for the process. A
+/// lookup of an instantiated set allocates nothing.
 pub(crate) fn instantiated(
     table: &'static OnceLock<SourceTable>,
     template: &str,
     base: &str,
-    params: &[(&str, TemplateArg)],
+    params: &[(&'static str, TemplateArg)],
 ) -> Result<&'static KernelSource> {
-    let key: Vec<(String, TemplateArg)> = params
-        .iter()
-        .map(|(name, arg)| ((*name).to_owned(), *arg))
-        .collect();
     let mut table = lock(table.get_or_init(Default::default));
-    if let Some(source) = table.get(&key) {
+    if let Some(source) = table.get(params) {
         return Ok(source);
     }
     let source: &'static KernelSource = Box::leak(Box::new(
         KernelTemplate::new(base, template).instantiate(params)?,
     ));
-    table.insert(key, source);
+    table.insert(params.into(), source);
     Ok(source)
 }
 

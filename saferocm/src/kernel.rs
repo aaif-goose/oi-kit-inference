@@ -27,6 +27,52 @@ use crate::stream::Stream;
 use crate::sync::lock;
 use crate::timeline::Access;
 
+/// A hasher for the in-process kernel tables, whose keys are short
+/// parameter lists and SHA-256 digests: a multiply-rotate mix per word
+/// instead of SipHash, which costs more than the rest of a table lookup.
+#[derive(Default)]
+pub(crate) struct FastHasher(u64);
+
+impl FastHasher {
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.mix(u64::from_le_bytes(*word));
+        }
+        let mut tail = [0u8; 8];
+        tail[..rest.len()].copy_from_slice(rest);
+        self.mix(u64::from_le_bytes(tail) ^ ((rest.len() as u64) << 56));
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.mix(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.mix(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.mix(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.mix(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) type FastBuild = std::hash::BuildHasherDefault<FastHasher>;
+
 /// A self-contained HIP kernel source with one `extern "C"` entry point.
 ///
 /// The SHA-256 digest of the entry point and source is computed once at
@@ -449,7 +495,7 @@ impl Drop for Module {
 pub struct Function {
     module: Arc<Module>,
     raw: sys::hipFunction_t,
-    name: String,
+    name: Arc<str>,
 }
 
 // SAFETY: function handles are immutable and owned by their module, which
@@ -520,7 +566,7 @@ impl Device {
         let function = Function {
             module,
             raw,
-            name: source.entry.clone(),
+            name: source.entry.as_str().into(),
         };
         lock(&self.inner.functions).insert(function_key, function.clone());
         Ok((function, outcome))
@@ -566,6 +612,12 @@ struct Chunk([std::mem::MaybeUninit<u8>; 16]);
 
 const CHUNK: usize = std::mem::size_of::<Chunk>();
 
+/// Argument bytes, offsets and buffers kept inline before any heap storage
+/// is used; the crate's own launches stay within these.
+const INLINE_CHUNKS: usize = 32;
+const INLINE_ARGS: usize = 24;
+const INLINE_BUFFERS: usize = 6;
+
 /// Owned, aligned kernel argument storage.
 ///
 /// Each argument is copied into the storage at an offset aligned for its
@@ -576,18 +628,68 @@ const CHUNK: usize = std::mem::size_of::<Chunk>();
 /// [`Self::input_at`] as read, all others as written. The launch is ordered
 /// after other streams' pending writes of the buffers it reads and after
 /// every pending use of the buffers it writes.
-#[derive(Default)]
+///
+/// Up to 512 bytes, 24 arguments and 6 buffers are stored inline, so
+/// packing them allocates nothing.
 pub struct KernelArgs {
-    storage: Vec<Chunk>,
-    len: usize,
-    offsets: Vec<usize>,
-    buffers: Vec<(DeviceBuffer, Access)>,
+    inline: [Chunk; INLINE_CHUNKS],
+    /// All argument bytes once they no longer fit inline.
+    heap: Vec<Chunk>,
+    /// Packed bytes so far.
+    bytes: usize,
+    offsets: [u16; INLINE_ARGS],
+    more_offsets: Vec<u16>,
+    count: usize,
+    buffers: [Option<(DeviceBuffer, Access)>; INLINE_BUFFERS],
+    more_buffers: Vec<(DeviceBuffer, Access)>,
     invalid: Option<String>,
+}
+
+impl Default for KernelArgs {
+    fn default() -> Self {
+        Self {
+            inline: [Chunk([std::mem::MaybeUninit::uninit(); CHUNK]); INLINE_CHUNKS],
+            heap: Vec::new(),
+            bytes: 0,
+            offsets: [0; INLINE_ARGS],
+            more_offsets: Vec::new(),
+            count: 0,
+            buffers: Default::default(),
+            more_buffers: Vec::new(),
+            invalid: None,
+        }
+    }
 }
 
 impl KernelArgs {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn storage(&self) -> &[Chunk] {
+        if self.heap.is_empty() {
+            &self.inline
+        } else {
+            &self.heap
+        }
+    }
+
+    fn offsets(&self) -> impl Iterator<Item = usize> + '_ {
+        self.offsets[..self.count.min(INLINE_ARGS)]
+            .iter()
+            .chain(&self.more_offsets)
+            .map(|&offset| usize::from(offset))
+    }
+
+    fn buffers(&self) -> impl Iterator<Item = &(DeviceBuffer, Access)> {
+        self.buffers.iter().flatten().chain(&self.more_buffers)
+    }
+
+    fn push_buffer(&mut self, buffer: &DeviceBuffer, access: Access) {
+        match self.buffers.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => *slot = Some((buffer.clone(), access)),
+            None => self.more_buffers.push((buffer.clone(), access)),
+        }
     }
 
     /// Appends a value of `T`, copied into the argument storage.
@@ -600,7 +702,7 @@ impl KernelArgs {
             });
             return self;
         }
-        let offset = self.len.next_multiple_of(align);
+        let offset = self.bytes.next_multiple_of(align);
         let end = offset + size;
         if end > MAX_KERNEL_ARGUMENT_BYTES {
             self.invalid.get_or_insert_with(|| {
@@ -608,30 +710,46 @@ impl KernelArgs {
             });
             return self;
         }
-        self.storage.resize(
-            end.div_ceil(CHUNK),
-            Chunk([std::mem::MaybeUninit::uninit(); CHUNK]),
-        );
+        let chunks = end.div_ceil(CHUNK);
+        if chunks > INLINE_CHUNKS && self.heap.is_empty() {
+            self.heap.extend_from_slice(&self.inline);
+        }
+        let storage: &mut [Chunk] = if self.heap.is_empty() {
+            &mut self.inline
+        } else {
+            if self.heap.len() < chunks {
+                self.heap
+                    .resize(chunks, Chunk([std::mem::MaybeUninit::uninit(); CHUNK]));
+            }
+            &mut self.heap
+        };
         // SAFETY: the storage is 16-byte aligned and holds at least `end`
         // bytes, and `offset` is a multiple of `align`, which divides 16.
         // Writing a `T` into uninitialized bytes is valid for any `Copy` type.
         unsafe {
-            self.storage
+            storage
                 .as_mut_ptr()
                 .cast::<u8>()
                 .add(offset)
                 .cast::<T>()
                 .write(value);
         }
-        self.offsets.push(offset);
-        self.len = end;
+        // `offset` is below `MAX_KERNEL_ARGUMENT_BYTES`, which fits `u16`.
+        let offset = offset as u16;
+        if self.count < INLINE_ARGS {
+            self.offsets[self.count] = offset;
+        } else {
+            self.more_offsets.push(offset);
+        }
+        self.count += 1;
+        self.bytes = end;
         self
     }
 
     /// Appends a device pointer to the start of `buffer`, which the kernel
     /// may write.
     pub fn buffer(&mut self, buffer: &DeviceBuffer) -> &mut Self {
-        self.buffers.push((buffer.clone(), Access::Write));
+        self.push_buffer(buffer, Access::Write);
         self.value(buffer.device_ptr() as u64)
     }
 
@@ -639,14 +757,14 @@ impl KernelArgs {
     /// kernel may write.
     pub fn buffer_at(&mut self, buffer: &DeviceBuffer, offset: usize) -> Result<&mut Self> {
         let address = buffer.range(offset, 0)?;
-        self.buffers.push((buffer.clone(), Access::Write));
+        self.push_buffer(buffer, Access::Write);
         Ok(self.value(address as u64))
     }
 
     /// Appends a device pointer to the start of `buffer`, which the kernel
     /// only reads.
     pub fn input(&mut self, buffer: &DeviceBuffer) -> &mut Self {
-        self.buffers.push((buffer.clone(), Access::Read));
+        self.push_buffer(buffer, Access::Read);
         self.value(buffer.device_ptr() as u64)
     }
 
@@ -654,22 +772,22 @@ impl KernelArgs {
     /// kernel only reads.
     pub fn input_at(&mut self, buffer: &DeviceBuffer, offset: usize) -> Result<&mut Self> {
         let address = buffer.range(offset, 0)?;
-        self.buffers.push((buffer.clone(), Access::Read));
+        self.push_buffer(buffer, Access::Read);
         Ok(self.value(address as u64))
     }
 
     /// The number of arguments.
     pub fn len(&self) -> usize {
-        self.offsets.len()
+        self.count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.offsets.is_empty()
+        self.count == 0
     }
 
     /// The packed size in bytes, including alignment padding.
     pub fn packed_bytes(&self) -> usize {
-        self.len
+        self.bytes
     }
 }
 
@@ -727,7 +845,7 @@ impl Function {
                 stream.device().ordinal(),
             ));
         }
-        for (buffer, _) in &args.buffers {
+        for (buffer, _) in args.buffers() {
             stream.device().same_as(buffer.device())?;
         }
         let threads = config
@@ -741,22 +859,44 @@ impl Function {
         if let Some(reason) = &args.invalid {
             return Err(Error::InvalidArgument(reason.clone()));
         }
-        let base = args.storage.as_ptr().cast::<u8>();
-        // SAFETY: every offset lies within the storage, which `args` keeps
-        // alive and unmodified until after the launch call returns.
-        let mut pointers: Vec<*mut c_void> = args
-            .offsets
-            .iter()
-            .map(|&offset| unsafe { base.add(offset) }.cast_mut().cast())
-            .collect();
-        let tracked: Vec<(&dyn Tracked, Access)> = args
-            .buffers
-            .iter()
-            .map(|(buffer, access)| (buffer as &dyn Tracked, *access))
-            .collect();
+        let base = args.storage().as_ptr().cast::<u8>();
+        let mut inline_pointers = [std::ptr::null_mut::<c_void>(); INLINE_ARGS];
+        let mut more_pointers = Vec::new();
+        let pointers: &mut [*mut c_void] = if args.count <= INLINE_ARGS {
+            &mut inline_pointers[..args.count]
+        } else {
+            more_pointers.resize(args.count, std::ptr::null_mut());
+            &mut more_pointers
+        };
+        for (pointer, offset) in pointers.iter_mut().zip(args.offsets()) {
+            // SAFETY: every offset lies within the storage, which `args`
+            // keeps alive and unmodified until after the launch call returns.
+            *pointer = unsafe { base.add(offset) }.cast_mut().cast();
+        }
+        let count = args.buffers().count();
+        let inline_tracked: [(&dyn Tracked, Access); INLINE_BUFFERS];
+        let more_tracked: Vec<(&dyn Tracked, Access)>;
+        let tracked: &[(&dyn Tracked, Access)] = match args.buffers().next() {
+            None => &[],
+            Some((first, access)) if count <= INLINE_BUFFERS => {
+                let mut slots = [(first as &dyn Tracked, *access); INLINE_BUFFERS];
+                for (slot, (buffer, access)) in slots.iter_mut().zip(args.buffers()) {
+                    *slot = (buffer as &dyn Tracked, *access);
+                }
+                inline_tracked = slots;
+                &inline_tracked[..count]
+            }
+            Some(_) => {
+                more_tracked = args
+                    .buffers()
+                    .map(|(buffer, access)| (buffer as &dyn Tracked, *access))
+                    .collect();
+                &more_tracked
+            }
+        };
         stream
             .inner
-            .submit(&tracked, |hip, raw| {
+            .submit(tracked, |hip, raw| {
                 // SAFETY: every pointer refers to an argument in `args`, alive
                 // for this call; HIP copies the argument values during the
                 // launch.
