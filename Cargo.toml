@@ -4,6 +4,7 @@ members = [
     "oi-kit-inference-gguf",
     "safemlx",
     "safemlx-sys",
+    "saferocm-sys",
     "oi-kit-inference-backend-mlx-macros",
     "safemlx-internal-macros",
     "safemlx-tests",
