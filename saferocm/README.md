@@ -190,6 +190,37 @@ view of a larger buffer.
   exactly the element written at each index, are rejected. Cross-stream
   ordering of writes is the caller's, through `Stream::wait`, as for reads.
   The module documentation of `array` states the full contract.
+- **Indexing.** `take` (index select: the axis is replaced by the index
+  array's shape), `take_along_axis`, `index_put` and `scatter_along_axis`
+  (their inverses, writing into an existing array), `masked_scatter`,
+  `concatenate`, `stack`, `pad` and `take_pages`, with `_into` forms for
+  the value forms. Index arrays are I32, I64 or U32, strided like any
+  operand, and valid in `-len..len` (negative counts from the end).
+  Kernels never access memory outside an operand's layout: an invalid
+  index makes a gather write zero bits and a scatter skip the update, and
+  sets `IndexStatus::OUT_OF_RANGE` in an optional `IndexStatus`, a device
+  word that kernels only `or` flags into; a `take` whose result is empty
+  checks its indices in a separate launch instead. Callers read it when they next
+  synchronize (`IndexStatus::check` fails with `Error::IndexCheck`), so the
+  hot path has no host round trip; `validate_indices` checks an index
+  array synchronously. `ScatterMode::Overwrite` leaves one of several
+  values written to one element, unspecified which; `Unique` also sets
+  `DUPLICATE`, counting claims in a U32 scratch array of the
+  destination's shape; `Add` adds atomically for every dtype but Bool
+  (native atomics for 32- and 64-bit types, a compare-and-swap of the
+  aligned 32-bit word for 8- and 16-bit types), exact for integers and
+  order-dependent for floats. `masked_scatter` numbers the true mask
+  positions on the device with a one-block scan into an I64 scratch
+  array, then gathers source rows into them; a count that differs from
+  the source rows sets `MASK_COUNT`. Gathers and scatters read and write
+  no operand that overlaps the destination. `concatenate` copies each
+  non-empty input into its range of the output with `copy_into`, one
+  launch per input, reusing the elementwise collapse and every input's own
+  layout; `stack` concatenates inputs with an inserted axis. `pad` writes
+  each output element once, either the constant or the source element
+  (clamped for `Edge`). `take_pages` gathers whole pages of a
+  `[pages, page_size, ..]` pool through `take` on axis 0 and returns the
+  first `tokens` rows of the contiguous result.
 
 ### Kernel strategy
 
@@ -214,7 +245,11 @@ grid-stride loop with 64-bit indices. Launches go through
 `Function::launch`, so every buffer use is recorded on the stream's
 timeline. `ElementwiseKernel::catalogue` lists every instantiation and
 `ElementwiseKernel::source` gives its source, so `KernelCompiler::compile`
-can build all of them for any target without a device. hipRTC serializes
+can build all of them for any target without a device. The indexing
+family (`IndexKernel::catalogue`, 175 instantiations) has only strided
+rank buckets 4 and 8; gather, overwrite scatter and padding are
+instantiated per storage width and index dtype, atomic-add scatter per
+dtype and index dtype. hipRTC serializes
 compilations within a process, so bulk compilation parallelizes across
 processes sharing the disk cache.
 

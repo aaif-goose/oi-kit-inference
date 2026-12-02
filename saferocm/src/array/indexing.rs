@@ -1,0 +1,1418 @@
+//! Index-driven data movement: gather, scatter, masked scatter,
+//! concatenation, stacking and padding.
+//!
+//! # Index bounds
+//!
+//! Index arrays are I32, I64 or U32. An index `j` into an axis of length
+//! `len` is valid in `-len..len`; a negative index counts from the end
+//! (`j + len`). Kernels never read or write outside an array's layout:
+//!
+//! - a gather writes zero bits for an invalid index, and
+//! - a scatter skips the update of an invalid index,
+//!
+//! and both set [`IndexStatus::OUT_OF_RANGE`] in the optional status
+//! passed to them. The status is a device word that kernels only `or`
+//! flags into, so checking it needs no host round trip on the hot path: the
+//! caller reads it when it next synchronizes ([`IndexStatus::check`]), or
+//! uses [`IndexStatus::array`] in further device work. Without a status
+//! the bad indices still read and write nothing, but go unreported.
+//! [`Array::validate_indices`] checks an index array synchronously.
+
+use std::sync::OnceLock;
+
+use crate::completion::Completion;
+use crate::dtype::DType;
+use crate::error::{mul, Error, Result};
+use crate::kernel::{
+    KernelArgs, KernelCompiler, KernelSource, KernelValue, LaunchConfig, TemplateArg,
+};
+use crate::kernels::{instantiated, SourceTable};
+use crate::stream::Stream;
+
+use super::kernels::{rank_bucket, storage_dtype, ARRAY_PRELUDE, WIDTHS};
+use super::layout::Collapsed;
+use super::{
+    broadcast_shapes, check_write, launch_config, push_bits, push_geometry, Array, Layout, Scalar,
+    MAX_RANK,
+};
+
+/// The index dtypes gathers and scatters accept.
+pub const INDEX_DTYPES: [DType; 3] = [DType::I32, DType::I64, DType::U32];
+
+/// The rank buckets of the indexed kernels (they have no contiguous path).
+pub const INDEX_RANKS: [usize; 2] = [4, 8];
+
+const FLAG: &str = r#"
+#define SAFEROCM_FLAG(bit) \
+    if (status != nullptr) { \
+        __hip_atomic_fetch_or(status, (unsigned int)(bit), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); \
+    }
+"#;
+
+const GATHER_BODY: &str = r#"
+extern "C" __global__ void ENTRY(
+    T* out, const T* src, const I* idx, unsigned int* status,
+    long long axis_len, long long axis_stride, unsigned long long n SAFEROCM_GEOMETRY_PARAM)
+{
+    SAFEROCM_LOOP(n) {
+        long long off[NOP];
+        SAFEROCM_OFFSETS(i, off)
+        long long j = (long long)idx[off[2]];
+#if SKIP
+        if (j < 0) {
+            continue;
+        }
+        if (j >= axis_len) {
+            SAFEROCM_FLAG(1)
+            continue;
+        }
+#else
+        if (j < 0) {
+            j += axis_len;
+        }
+        if (j < 0 || j >= axis_len) {
+            SAFEROCM_FLAG(1)
+            out[off[0]] = (T)0;
+            continue;
+        }
+#endif
+        out[off[0]] = src[off[1] + j * axis_stride];
+    }
+}
+"#;
+
+const VALIDATE_BODY: &str = r#"
+extern "C" __global__ void ENTRY(
+    const I* idx, unsigned int* status, long long axis_len, unsigned long long n SAFEROCM_GEOMETRY_PARAM)
+{
+    SAFEROCM_LOOP(n) {
+        long long off[NOP];
+        SAFEROCM_OFFSETS(i, off)
+        long long j = (long long)idx[off[0]];
+        if (j < 0) {
+            j += axis_len;
+        }
+        if (j < 0 || j >= axis_len) {
+            SAFEROCM_FLAG(1)
+        }
+    }
+}
+"#;
+
+const SCATTER_BODY: &str = r#"
+#if MODE == 2
+#if KIND == 0
+__device__ inline T saferocm_sum(T a, T b) { return T_FROM_F32(T_TO_F32(a) + T_TO_F32(b)); }
+#elif KIND == 1
+__device__ inline T saferocm_sum(T a, T b) { return a + b; }
+#else
+__device__ inline T saferocm_sum(T a, T b) { return (T)((unsigned long long)a + (unsigned long long)b); }
+#endif
+__device__ inline void saferocm_atomic_add(T* p, T v) {
+#if NATIVE
+    __hip_atomic_fetch_add(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    unsigned int* word = (unsigned int*)((unsigned long long)p & ~3ull);
+    const unsigned int shift = (unsigned int)((unsigned long long)p & 3ull) * 8u;
+    const unsigned int mask = ((1u << (8u * (unsigned int)sizeof(T))) - 1u) << shift;
+    unsigned int old = __hip_atomic_load(word, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    for (;;) {
+        const T current = __builtin_bit_cast(T, (W)((old & mask) >> shift));
+        const unsigned int bits = (unsigned int)__builtin_bit_cast(W, saferocm_sum(current, v));
+        const unsigned int update = (old & ~mask) | (bits << shift);
+        if (__hip_atomic_compare_exchange_weak(word, &old, update, __ATOMIC_RELAXED,
+                                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) {
+            break;
+        }
+    }
+#endif
+}
+#endif
+extern "C" __global__ void ENTRY(
+    const T* values, T* dst, const I* idx, unsigned int* claims, unsigned int* status,
+    long long axis_len, long long dst_axis_stride, long long claim_axis_stride,
+    unsigned long long n SAFEROCM_GEOMETRY_PARAM)
+{
+    SAFEROCM_LOOP(n) {
+        long long off[NOP];
+        SAFEROCM_OFFSETS(i, off)
+        long long j = (long long)idx[off[2]];
+        if (j < 0) {
+            j += axis_len;
+        }
+        if (j < 0 || j >= axis_len) {
+            SAFEROCM_FLAG(1)
+            continue;
+        }
+        T* p = dst + off[1] + j * dst_axis_stride;
+        const T v = values[off[0]];
+#if MODE == 0
+        *p = v;
+#elif MODE == 1
+        unsigned int* claim = claims + off[3] + j * claim_axis_stride;
+        if (__hip_atomic_fetch_add(claim, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+            SAFEROCM_FLAG(2)
+        }
+        *p = v;
+#else
+        saferocm_atomic_add(p, v);
+#endif
+    }
+}
+"#;
+
+/// Threads of the single block that numbers the true mask positions.
+const SCAN_BLOCK: u32 = 256;
+
+const SCAN_BODY: &str = r#"
+extern "C" __global__ void ENTRY(
+    const saferocm_bool* mask, long long* pos, unsigned int* status,
+    unsigned long long n, unsigned long long rows)
+{
+    __shared__ unsigned long long sums[BLOCK];
+    const unsigned int t = threadIdx.x;
+    unsigned long long carry = 0ull;
+    for (unsigned long long base = 0ull; base < n; base += BLOCK) {
+        const unsigned long long i = base + t;
+        const unsigned long long v = (i < n && mask[i] != 0) ? 1ull : 0ull;
+        sums[t] = v;
+        __syncthreads();
+        for (unsigned int step = 1u; step < BLOCK; step <<= 1) {
+            const unsigned long long add = t >= step ? sums[t - step] : 0ull;
+            __syncthreads();
+            sums[t] += add;
+            __syncthreads();
+        }
+        if (i < n) {
+            pos[i] = v != 0ull ? (long long)(carry + sums[t] - 1ull) : -1ll;
+        }
+        carry += sums[BLOCK - 1];
+        __syncthreads();
+    }
+    if (t == 0u && carry != rows) {
+        SAFEROCM_FLAG(4)
+    }
+}
+"#;
+
+const PAD_BODY: &str = r#"
+struct saferocm_pad_geometry {
+    long long dims[RANK];
+    long long out_strides[RANK];
+    long long src_strides[RANK];
+    long long before[RANK];
+    long long src_dims[RANK];
+};
+extern "C" __global__ void ENTRY(
+    T* out, const T* src, T value, unsigned long long n, saferocm_pad_geometry g)
+{
+    SAFEROCM_LOOP(n) {
+        unsigned long long rest = i;
+        long long o = 0;
+        long long s = 0;
+        bool inside = true;
+        _Pragma("unroll") for (int d = RANK - 1; d >= 0; --d) {
+            const unsigned long long dim = (unsigned long long)g.dims[d];
+            const long long idx = (long long)(rest % dim);
+            rest /= dim;
+            o += idx * g.out_strides[d];
+            long long k = idx - g.before[d];
+#if EDGE
+            k = k < 0 ? 0 : (k >= g.src_dims[d] ? g.src_dims[d] - 1 : k);
+#else
+            if (k < 0 || k >= g.src_dims[d]) {
+                inside = false;
+            }
+#endif
+            s += k * g.src_strides[d];
+        }
+        out[o] = inside ? src[s] : value;
+    }
+}
+"#;
+
+/// How a scatter combines a value with its destination element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScatterMode {
+    /// Stores the value. When several updates address one element, the
+    /// element ends up holding exactly one of their values (no torn
+    /// writes), but which one is unspecified.
+    Overwrite,
+    /// [`Self::Overwrite`] that also sets [`IndexStatus::DUPLICATE`] when
+    /// several updates address one element. Uses a zeroed U32 scratch array
+    /// of the destination's shape.
+    Unique,
+    /// Atomically adds the value, for every dtype except Bool. Integers
+    /// wrap and are exact in any order. F32 and F64 add in their own
+    /// precision; F16 and BF16 add in `float` and round each partial sum,
+    /// so with several updates per element the float result depends on
+    /// the order in which they arrive, which is not deterministic.
+    Add,
+}
+
+impl ScatterMode {
+    /// Whether the mode is defined for `dtype`.
+    pub fn supports(self, dtype: DType) -> bool {
+        self != Self::Add || dtype != DType::Bool
+    }
+}
+
+/// Values for the positions [`Array::pad`] adds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PadMode {
+    /// The value, cast to the array's dtype.
+    Constant(Scalar),
+    /// The nearest element of the input along each axis.
+    Edge,
+}
+
+/// One kernel instantiation of the indexing family. `rank` is one of
+/// [`INDEX_RANKS`], `width` one of [`WIDTHS`] and `index` one of
+/// [`INDEX_DTYPES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IndexKernel {
+    /// `out = src[.., idx, ..]`, zero for invalid indices.
+    Gather {
+        index: DType,
+        width: usize,
+        rank: usize,
+    },
+    /// Gather with I64 indices where a negative index leaves the output
+    /// element untouched; used by masked scatter.
+    GatherMasked { width: usize, rank: usize },
+    /// Flags invalid indices.
+    Validate { index: DType, rank: usize },
+    /// Overwrite or unique scatter, moving `width`-byte elements.
+    Scatter {
+        index: DType,
+        width: usize,
+        rank: usize,
+        unique: bool,
+    },
+    /// Atomic-add scatter of `dtype`.
+    ScatterAdd {
+        index: DType,
+        dtype: DType,
+        rank: usize,
+    },
+    /// Constant or edge padding.
+    Pad {
+        width: usize,
+        rank: usize,
+        edge: bool,
+    },
+    /// Numbers the true positions of a Bool mask in one block.
+    MaskScan,
+}
+
+fn value_kind(dtype: DType) -> i64 {
+    match dtype {
+        DType::F32 | DType::F16 | DType::BF16 => 0,
+        DType::F64 => 1,
+        _ => 2,
+    }
+}
+
+fn text(slot: &'static OnceLock<String>, operands: usize, body: &str) -> &'static str {
+    slot.get_or_init(|| format!("#define NOP {operands}\n{ARRAY_PRELUDE}{FLAG}{body}"))
+}
+
+impl IndexKernel {
+    /// The kernel source, instantiated once per process.
+    pub fn source(&self) -> Result<&'static KernelSource> {
+        let rank = |rank: usize| ("RANK", TemplateArg::Int(rank as i64));
+        let ty = |dtype: DType| TemplateArg::Type(dtype);
+        static GATHER: OnceLock<String> = OnceLock::new();
+        static VALIDATE: OnceLock<String> = OnceLock::new();
+        static SCATTER: OnceLock<String> = OnceLock::new();
+        static SCAN: OnceLock<String> = OnceLock::new();
+        static PAD: OnceLock<String> = OnceLock::new();
+        match *self {
+            Self::Gather {
+                index,
+                width,
+                rank: r,
+            } => {
+                static TABLE: OnceLock<SourceTable> = OnceLock::new();
+                instantiated(
+                    &TABLE,
+                    text(&GATHER, 3, GATHER_BODY),
+                    "saferocm_gather",
+                    &[
+                        ("T", ty(storage_dtype_of(width))),
+                        ("I", ty(index)),
+                        ("SKIP", TemplateArg::Int(0)),
+                        rank(r),
+                    ],
+                )
+            }
+            Self::GatherMasked { width, rank: r } => {
+                static TABLE: OnceLock<SourceTable> = OnceLock::new();
+                instantiated(
+                    &TABLE,
+                    text(&GATHER, 3, GATHER_BODY),
+                    "saferocm_gather",
+                    &[
+                        ("T", ty(storage_dtype_of(width))),
+                        ("I", ty(DType::I64)),
+                        ("SKIP", TemplateArg::Int(1)),
+                        rank(r),
+                    ],
+                )
+            }
+            Self::Validate { index, rank: r } => {
+                static TABLE: OnceLock<SourceTable> = OnceLock::new();
+                instantiated(
+                    &TABLE,
+                    text(&VALIDATE, 1, VALIDATE_BODY),
+                    "saferocm_validate_indices",
+                    &[("I", ty(index)), rank(r)],
+                )
+            }
+            Self::Scatter {
+                index,
+                width,
+                rank: r,
+                unique,
+            } => {
+                static TABLE: OnceLock<SourceTable> = OnceLock::new();
+                instantiated(
+                    &TABLE,
+                    text(&SCATTER, 4, SCATTER_BODY),
+                    "saferocm_scatter",
+                    &[
+                        ("T", ty(storage_dtype_of(width))),
+                        ("I", ty(index)),
+                        ("MODE", TemplateArg::Int(i64::from(unique))),
+                        rank(r),
+                    ],
+                )
+            }
+            Self::ScatterAdd {
+                index,
+                dtype,
+                rank: r,
+            } => {
+                static TABLE: OnceLock<SourceTable> = OnceLock::new();
+                instantiated(
+                    &TABLE,
+                    text(&SCATTER, 4, SCATTER_BODY),
+                    "saferocm_scatter_add",
+                    &[
+                        ("T", ty(dtype)),
+                        ("W", ty(storage_dtype(dtype))),
+                        ("I", ty(index)),
+                        ("MODE", TemplateArg::Int(2)),
+                        ("KIND", TemplateArg::Int(value_kind(dtype))),
+                        ("NATIVE", TemplateArg::Int(i64::from(dtype.size() >= 4))),
+                        rank(r),
+                    ],
+                )
+            }
+            Self::Pad {
+                width,
+                rank: r,
+                edge,
+            } => {
+                static TABLE: OnceLock<SourceTable> = OnceLock::new();
+                instantiated(
+                    &TABLE,
+                    text(&PAD, 2, PAD_BODY),
+                    "saferocm_pad",
+                    &[
+                        ("T", ty(storage_dtype_of(width))),
+                        ("EDGE", TemplateArg::Int(i64::from(edge))),
+                        rank(r),
+                    ],
+                )
+            }
+            Self::MaskScan => {
+                static TABLE: OnceLock<SourceTable> = OnceLock::new();
+                instantiated(
+                    &TABLE,
+                    text(&SCAN, 1, SCAN_BODY),
+                    "saferocm_mask_scan",
+                    &[("BLOCK", TemplateArg::Int(i64::from(SCAN_BLOCK)))],
+                )
+            }
+        }
+    }
+
+    /// Every instantiation the indexing operators can launch: movement
+    /// kernels per storage width, atomic add per dtype, each in every
+    /// index dtype and rank bucket.
+    pub fn catalogue() -> Vec<IndexKernel> {
+        let mut kernels = vec![Self::MaskScan];
+        for rank in INDEX_RANKS {
+            for width in WIDTHS {
+                kernels.push(Self::GatherMasked { width, rank });
+                for edge in [false, true] {
+                    kernels.push(Self::Pad { width, rank, edge });
+                }
+                for index in INDEX_DTYPES {
+                    kernels.push(Self::Gather { index, width, rank });
+                    for unique in [false, true] {
+                        kernels.push(Self::Scatter {
+                            index,
+                            width,
+                            rank,
+                            unique,
+                        });
+                    }
+                }
+            }
+            for index in INDEX_DTYPES {
+                kernels.push(Self::Validate { index, rank });
+                for dtype in DType::ALL {
+                    if ScatterMode::Add.supports(dtype) {
+                        kernels.push(Self::ScatterAdd { index, dtype, rank });
+                    }
+                }
+            }
+        }
+        kernels
+    }
+}
+
+fn storage_dtype_of(width: usize) -> DType {
+    match width {
+        1 => DType::U8,
+        2 => DType::U16,
+        4 => DType::U32,
+        _ => DType::U64,
+    }
+}
+
+/// A device word of error flags that indexed kernels set and never clear.
+#[derive(Clone, Debug)]
+pub struct IndexStatus {
+    word: Array,
+}
+
+impl IndexStatus {
+    /// An index was outside `-len..len`.
+    pub const OUT_OF_RANGE: u32 = 1;
+    /// A [`ScatterMode::Unique`] scatter addressed an element twice.
+    pub const DUPLICATE: u32 = 2;
+    /// A masked scatter's mask had a different number of true positions
+    /// than the source has rows.
+    pub const MASK_COUNT: u32 = 4;
+
+    /// A cleared status on `stream`'s device.
+    pub fn new(stream: &Stream) -> Result<Self> {
+        Ok(Self {
+            word: Array::zeros(stream, DType::U32, &[1])?,
+        })
+    }
+
+    /// The flags as a U32 array of shape `[1]`, for device-side use.
+    pub fn array(&self) -> &Array {
+        &self.word
+    }
+
+    /// Clears the flags after the work enqueued before on `stream`.
+    pub fn reset(&mut self, stream: &Stream) -> Result<Completion> {
+        self.word.fill(stream, Scalar::U64(0))
+    }
+
+    /// The flags set by work enqueued before on `stream`; waits for it.
+    pub fn read(&self, stream: &Stream) -> Result<u32> {
+        Ok(self.word.to_vec::<u32>(stream)?[0])
+    }
+
+    /// [`Self::read`], failing with [`Error::IndexCheck`] if any flag is set.
+    pub fn check(&self, stream: &Stream) -> Result<()> {
+        match self.read(stream)? {
+            0 => Ok(()),
+            flags => Err(Error::IndexCheck { flags }),
+        }
+    }
+}
+
+fn check_index_dtype(op: &'static str, dtype: DType) -> Result<()> {
+    if INDEX_DTYPES.contains(&dtype) {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedDType { op, dtype })
+    }
+}
+
+fn check_axis(op: &'static str, axis: usize, rank: usize) -> Result<()> {
+    if axis >= rank {
+        return Err(Error::Layout {
+            op,
+            reason: format!("axis {axis} out of range for rank {rank}"),
+        });
+    }
+    Ok(())
+}
+
+fn shape_mismatch(op: &'static str, lhs: &[usize], rhs: &[usize]) -> Error {
+    Error::ShapeMismatch {
+        op,
+        lhs: lhs.to_vec(),
+        rhs: rhs.to_vec(),
+    }
+}
+
+fn to_i64(value: usize, what: &'static str) -> Result<i64> {
+    i64::try_from(value).map_err(|_| Error::Overflow(what))
+}
+
+/// The aliasing check for writes whose inputs are read at positions other
+/// than the element written: the destination addresses each element once,
+/// and no input in the same allocation overlaps its byte span.
+fn check_disjoint(op: &'static str, dst: &Array, inputs: &[&Array]) -> Result<()> {
+    check_write(op, dst, &[])?;
+    let Some((low, high)) = dst.byte_span()? else {
+        return Ok(());
+    };
+    for input in inputs {
+        if !input.buffer.same_allocation(&dst.buffer) {
+            continue;
+        }
+        if let Some((a, b)) = input.byte_span()? {
+            if a < high && low < b {
+                return Err(Error::Layout {
+                    op,
+                    reason: "an input overlaps the destination in the same buffer".into(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shape `pre ++ middle ++ post`, where `pre` and `post` are `shape`
+/// around `axis`.
+fn splice(shape: &[usize], axis: usize, middle: &[usize]) -> Vec<usize> {
+    let mut out = shape[..axis].to_vec();
+    out.extend_from_slice(middle);
+    out.extend_from_slice(&shape[axis + 1..]);
+    out
+}
+
+/// Strides over `splice(shape, axis, middle)`: `outer` around the axis and
+/// `inner` (or zeros) over the middle dimensions.
+fn splice_strides(outer: &[i64], axis: usize, middle: usize, inner: Option<&[i64]>) -> Vec<i64> {
+    let mut out = outer[..axis].to_vec();
+    match inner {
+        Some(inner) => out.extend_from_slice(inner),
+        None => out.extend(std::iter::repeat_n(0, middle)),
+    }
+    out.extend_from_slice(&outer[axis + 1..]);
+    out
+}
+
+fn push_operand(args: &mut KernelArgs, array: &Array) -> Result<()> {
+    let offset = mul(array.layout.offset(), array.dtype.size(), "operand offset")?;
+    args.buffer_at(&array.buffer, offset)?;
+    Ok(())
+}
+
+fn push_status(args: &mut KernelArgs, status: Option<&IndexStatus>) -> Result<()> {
+    match status {
+        Some(status) => push_operand(args, &status.word),
+        None => {
+            args.value(0u64);
+            Ok(())
+        }
+    }
+}
+
+fn check_status(stream: &Stream, status: Option<&IndexStatus>) -> Result<()> {
+    status.map_or(Ok(()), |s| s.word.check_device(stream))
+}
+
+/// Pushes the collapsed geometry of `shape` and `operands` and returns the
+/// rank bucket.
+fn push_index_geometry(args: &mut KernelArgs, shape: &[usize], operands: &[&[i64]]) -> usize {
+    let collapsed = Collapsed::from_strides(shape, operands);
+    let rank = rank_bucket(false, collapsed.dims.len());
+    match (rank, operands.len()) {
+        (4, 1) => push_geometry::<4, 1>(args, &collapsed),
+        (4, 3) => push_geometry::<4, 3>(args, &collapsed),
+        (4, 4) => push_geometry::<4, 4>(args, &collapsed),
+        (8, 1) => push_geometry::<8, 1>(args, &collapsed),
+        (8, 3) => push_geometry::<8, 3>(args, &collapsed),
+        (8, 4) => push_geometry::<8, 4>(args, &collapsed),
+        _ => unreachable!("indexed kernels take 1, 3 or 4 operands in bucket 4 or 8"),
+    }
+    rank
+}
+
+/// Launches `source` over `n` elements with the array layer's launch shape.
+///
+/// # Safety
+/// `args` must match the kernel's parameters, and the kernel must stay
+/// within the buffers for `n` elements.
+unsafe fn launch(
+    stream: &Stream,
+    source: &'static KernelSource,
+    n: usize,
+    args: &KernelArgs,
+) -> Result<Completion> {
+    let device = stream.device();
+    let (function, _) = device.load_kernel(source, &KernelCompiler::global())?;
+    // SAFETY: forwarded from the caller.
+    unsafe { function.launch(stream, launch_config(device, n)?, args) }
+}
+
+/// A gather writing every element of `dst` from `src` at its operand
+/// position plus `index * axis_stride`, the index read from `indices` at
+/// its operand position. `src_strides` and `index_strides` are over
+/// `dst`'s shape; `src` with `src_strides` and the index in `0..axis_len`
+/// along `axis_stride` must address only elements of `src`'s layout.
+#[allow(clippy::too_many_arguments)]
+fn gather_launch(
+    stream: &Stream,
+    dst: &mut Array,
+    src: &Array,
+    src_strides: &[i64],
+    indices: &Array,
+    index_strides: &[i64],
+    axis_len: usize,
+    axis_stride: i64,
+    status: Option<&IndexStatus>,
+    masked: bool,
+) -> Result<Completion> {
+    let n = dst.element_count();
+    if n == 0 {
+        return Ok(Completion::ready());
+    }
+    let mut args = KernelArgs::new();
+    push_operand(&mut args, dst)?;
+    push_operand(&mut args, src)?;
+    push_operand(&mut args, indices)?;
+    push_status(&mut args, status)?;
+    args.value(to_i64(axis_len, "axis length")?);
+    args.value(axis_stride);
+    args.value(n as u64);
+    let shape = dst.shape().to_vec();
+    let rank = push_index_geometry(
+        &mut args,
+        &shape,
+        &[dst.strides(), src_strides, index_strides],
+    );
+    let width = dst.dtype.size();
+    let kernel = if masked {
+        IndexKernel::GatherMasked { width, rank }
+    } else {
+        IndexKernel::Gather {
+            index: indices.dtype,
+            width,
+            rank,
+        }
+    };
+    // SAFETY: the kernel takes (out, src, idx, status-or-null, i64 length,
+    // i64 stride, u64 n, geometry for 3 operands). The output and index
+    // positions lie within their layouts; the source position is a valid
+    // position of `src` outside the axis plus `j * axis_stride` with `j`
+    // checked against `0..axis_len`, so it lies within `src`'s layout.
+    // `check_disjoint` rejected outputs that overlap an input.
+    unsafe { launch(stream, kernel.source()?, n, &args) }
+}
+
+/// What a scatter reads and writes over the update shape `shape`.
+struct ScatterPlan<'a> {
+    op: &'static str,
+    shape: Vec<usize>,
+    values: Layout,
+    /// `dst` strides over `shape`, zero along the index dimensions.
+    dst_strides: Vec<i64>,
+    dst_axis: usize,
+    /// The number of index dimensions replacing `dst_axis` in `shape`
+    /// for an index put, or `None` for a scatter along the axis.
+    middle: Option<usize>,
+    indices: &'a Array,
+    index_strides: Vec<i64>,
+}
+
+impl ScatterPlan<'_> {
+    /// Strides over `shape` for an array of the destination's shape with
+    /// `strides`, zero along the index dimensions.
+    fn project(&self, strides: &[i64]) -> Vec<i64> {
+        match self.middle {
+            Some(middle) => splice_strides(strides, self.dst_axis, middle, None),
+            None => {
+                let mut over = strides.to_vec();
+                over[self.dst_axis] = 0;
+                over
+            }
+        }
+    }
+}
+
+impl Array {
+    /// The elements at `indices` along `axis` (an index select): the
+    /// result has shape `shape[..axis] ++ indices.shape ++ shape[axis + 1..]`.
+    /// See the module documentation for invalid indices and `status`.
+    pub fn take(
+        &self,
+        stream: &Stream,
+        indices: &Array,
+        axis: usize,
+        status: Option<&IndexStatus>,
+    ) -> Result<Array> {
+        check_axis("take", axis, self.rank())?;
+        let shape = splice(self.shape(), axis, indices.shape());
+        let mut out = Array::empty(stream.device(), self.dtype, &shape)?;
+        self.take_into(stream, indices, axis, status, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Self::take`] into `dst`, which must have the result's shape and
+    /// this array's dtype and must not overlap `self` or `indices`.
+    pub fn take_into(
+        &self,
+        stream: &Stream,
+        indices: &Array,
+        axis: usize,
+        status: Option<&IndexStatus>,
+        dst: &mut Array,
+    ) -> Result<Completion> {
+        const OP: &str = "take";
+        check_axis(OP, axis, self.rank())?;
+        check_index_dtype(OP, indices.dtype)?;
+        self.expect_dtype_of(OP, dst.dtype)?;
+        let shape = splice(self.shape(), axis, indices.shape());
+        if dst.shape() != shape.as_slice() {
+            return Err(shape_mismatch(OP, &shape, dst.shape()));
+        }
+        for array in [self, indices, &*dst] {
+            array.check_device(stream)?;
+        }
+        check_status(stream, status)?;
+        check_disjoint(OP, dst, &[self, indices])?;
+        if dst.element_count() == 0 {
+            // No element is gathered, so no index would be checked; check
+            // them on their own so invalid ones are still reported.
+            return match status {
+                Some(status) => indices.validate_launch(stream, self.shape()[axis], status),
+                None => Ok(Completion::ready()),
+            };
+        }
+        let src_strides = splice_strides(self.strides(), axis, indices.rank(), None);
+        let mut index_strides = vec![0; axis];
+        index_strides.extend_from_slice(indices.strides());
+        index_strides.resize(shape.len(), 0);
+        gather_launch(
+            stream,
+            dst,
+            self,
+            &src_strides,
+            indices,
+            &index_strides,
+            self.shape()[axis],
+            self.strides()[axis],
+            status,
+            false,
+        )
+    }
+
+    /// `out[.., i, ..] = self[.., indices[.., i, ..], ..]` along `axis`
+    /// (take along axis). `indices` has this array's rank; along every
+    /// other axis the two broadcast, and the result has `indices`' extent
+    /// along `axis`.
+    pub fn take_along_axis(
+        &self,
+        stream: &Stream,
+        indices: &Array,
+        axis: usize,
+        status: Option<&IndexStatus>,
+    ) -> Result<Array> {
+        let shape = self.along_shape(indices, axis)?;
+        let mut out = Array::empty(stream.device(), self.dtype, &shape)?;
+        self.take_along_axis_into(stream, indices, axis, status, &mut out)?;
+        Ok(out)
+    }
+
+    fn along_shape(&self, indices: &Array, axis: usize) -> Result<Vec<usize>> {
+        const OP: &str = "take_along_axis";
+        check_axis(OP, axis, self.rank())?;
+        if indices.rank() != self.rank() {
+            return Err(shape_mismatch(OP, self.shape(), indices.shape()));
+        }
+        let mut outer = self.shape().to_vec();
+        outer[axis] = 1;
+        let mut shape = broadcast_shapes(OP, &outer, indices.shape())?;
+        shape[axis] = indices.shape()[axis];
+        Ok(shape)
+    }
+
+    /// [`Self::take_along_axis`] into `dst`.
+    pub fn take_along_axis_into(
+        &self,
+        stream: &Stream,
+        indices: &Array,
+        axis: usize,
+        status: Option<&IndexStatus>,
+        dst: &mut Array,
+    ) -> Result<Completion> {
+        const OP: &str = "take_along_axis";
+        let shape = self.along_shape(indices, axis)?;
+        check_index_dtype(OP, indices.dtype)?;
+        self.expect_dtype_of(OP, dst.dtype)?;
+        if dst.shape() != shape.as_slice() {
+            return Err(shape_mismatch(OP, &shape, dst.shape()));
+        }
+        for array in [self, indices, &*dst] {
+            array.check_device(stream)?;
+        }
+        check_status(stream, status)?;
+        check_disjoint(OP, dst, &[self, indices])?;
+        let src_strides: Vec<i64> = (0..self.rank())
+            .map(|d| {
+                if d == axis || self.shape()[d] == 1 {
+                    0
+                } else {
+                    self.strides()[d]
+                }
+            })
+            .collect();
+        let index_layout = indices.layout.broadcast_to(&shape)?;
+        gather_launch(
+            stream,
+            dst,
+            self,
+            &src_strides,
+            indices,
+            index_layout.strides(),
+            self.shape()[axis],
+            self.strides()[axis],
+            status,
+            false,
+        )
+    }
+
+    /// Checks that every element of this index array lies in `-len..len`.
+    /// Enqueues a check on `stream` and waits for it; fails with
+    /// [`Error::IndexCheck`] otherwise.
+    pub fn validate_indices(&self, stream: &Stream, len: usize) -> Result<()> {
+        let status = IndexStatus::new(stream)?;
+        self.validate_launch(stream, len, &status)?;
+        status.check(stream)
+    }
+
+    /// Enqueues a check that sets [`IndexStatus::OUT_OF_RANGE`] in
+    /// `status` if an element of this index array lies outside `-len..len`.
+    fn validate_launch(
+        &self,
+        stream: &Stream,
+        len: usize,
+        status: &IndexStatus,
+    ) -> Result<Completion> {
+        check_index_dtype("validate_indices", self.dtype)?;
+        self.check_device(stream)?;
+        status.word.check_device(stream)?;
+        let n = self.element_count();
+        if n == 0 {
+            return Ok(Completion::ready());
+        }
+        let mut args = KernelArgs::new();
+        push_operand(&mut args, self)?;
+        push_status(&mut args, Some(status))?;
+        args.value(to_i64(len, "axis length")?);
+        args.value(n as u64);
+        let rank = push_index_geometry(&mut args, self.shape(), &[self.strides()]);
+        let kernel = IndexKernel::Validate {
+            index: self.dtype,
+            rank,
+        };
+        // SAFETY: the kernel takes (idx, status, i64 length, u64 n,
+        // geometry for 1 operand) and reads only the index layout's
+        // elements and writes only the status word.
+        unsafe { launch(stream, kernel.source()?, n, &args) }
+    }
+
+    /// Writes `values` into this array at `indices` along `axis` (an index
+    /// put, the inverse of [`Self::take`]): `values` broadcasts to
+    /// `shape[..axis] ++ indices.shape ++ shape[axis + 1..]`, and its
+    /// element at `(pre, i, post)` updates `self[pre, indices[i], post]`.
+    /// Invalid indices skip their updates (see the module documentation).
+    /// `values` must have this array's dtype, and neither it nor `indices`
+    /// may overlap this array.
+    pub fn index_put(
+        &mut self,
+        stream: &Stream,
+        axis: usize,
+        indices: &Array,
+        values: &Array,
+        mode: ScatterMode,
+        status: Option<&IndexStatus>,
+    ) -> Result<Completion> {
+        const OP: &str = "index_put";
+        check_axis(OP, axis, self.rank())?;
+        let shape = splice(self.shape(), axis, indices.shape());
+        let values_layout = values.layout.broadcast_to(&shape)?;
+        let mut index_strides = vec![0; axis];
+        index_strides.extend_from_slice(indices.strides());
+        index_strides.resize(shape.len(), 0);
+        let mut plan = ScatterPlan {
+            op: OP,
+            dst_strides: Vec::new(),
+            middle: Some(indices.rank()),
+            shape,
+            values: values_layout,
+            dst_axis: axis,
+            indices,
+            index_strides,
+        };
+        plan.dst_strides = plan.project(self.strides());
+        self.scatter(stream, plan, values, mode, status)
+    }
+
+    /// Writes `values` along `axis` at `indices` (scatter along axis):
+    /// `values` has this array's shape except along `axis`; `indices`
+    /// broadcasts to `values`' shape, and `values[.., i, ..]` updates
+    /// `self[.., indices[.., i, ..], ..]`. Otherwise as [`Self::index_put`].
+    pub fn scatter_along_axis(
+        &mut self,
+        stream: &Stream,
+        axis: usize,
+        indices: &Array,
+        values: &Array,
+        mode: ScatterMode,
+        status: Option<&IndexStatus>,
+    ) -> Result<Completion> {
+        const OP: &str = "scatter_along_axis";
+        check_axis(OP, axis, self.rank())?;
+        let shape = values.shape().to_vec();
+        let matches = values.rank() == self.rank()
+            && (0..self.rank()).all(|d| d == axis || shape[d] == self.shape()[d]);
+        if !matches {
+            return Err(shape_mismatch(OP, self.shape(), &shape));
+        }
+        let index_layout = indices.layout.broadcast_to(&shape)?;
+        let mut plan = ScatterPlan {
+            op: OP,
+            values: values.layout,
+            dst_strides: Vec::new(),
+            middle: None,
+            shape,
+            dst_axis: axis,
+            indices,
+            index_strides: index_layout.strides().to_vec(),
+        };
+        plan.dst_strides = plan.project(self.strides());
+        self.scatter(stream, plan, values, mode, status)
+    }
+
+    fn scatter(
+        &mut self,
+        stream: &Stream,
+        plan: ScatterPlan<'_>,
+        values: &Array,
+        mode: ScatterMode,
+        status: Option<&IndexStatus>,
+    ) -> Result<Completion> {
+        let op = plan.op;
+        check_index_dtype(op, plan.indices.dtype)?;
+        values.expect_dtype_of(op, self.dtype)?;
+        if !mode.supports(self.dtype) {
+            return Err(Error::UnsupportedDType {
+                op,
+                dtype: self.dtype,
+            });
+        }
+        for array in [&*self, plan.indices, values] {
+            array.check_device(stream)?;
+        }
+        check_status(stream, status)?;
+        check_disjoint(op, self, &[values, plan.indices])?;
+        let n = element_count_of(&plan.shape)?;
+        if n == 0 {
+            return Ok(Completion::ready());
+        }
+        let axis = plan.dst_axis;
+        let claims = match mode {
+            ScatterMode::Unique => Some(Array::zeros(stream, DType::U32, self.shape())?),
+            _ => None,
+        };
+        let (claim_strides, claim_axis_stride) = match &claims {
+            Some(claims) => (plan.project(claims.strides()), claims.strides()[axis]),
+            None => (vec![0; plan.shape.len()], 0),
+        };
+        let mut args = KernelArgs::new();
+        let mut values_view = values.clone();
+        values_view.layout = plan.values;
+        push_operand(&mut args, &values_view)?;
+        push_operand(&mut args, self)?;
+        push_operand(&mut args, plan.indices)?;
+        match &claims {
+            Some(claims) => push_operand(&mut args, claims)?,
+            None => {
+                args.value(0u64);
+            }
+        }
+        push_status(&mut args, status)?;
+        args.value(to_i64(self.shape()[axis], "axis length")?);
+        args.value(self.strides()[axis]);
+        args.value(claim_axis_stride);
+        args.value(n as u64);
+        let rank = push_index_geometry(
+            &mut args,
+            &plan.shape,
+            &[
+                plan.values.strides(),
+                &plan.dst_strides,
+                &plan.index_strides,
+                &claim_strides,
+            ],
+        );
+        let index = plan.indices.dtype;
+        let width = self.dtype.size();
+        let kernel = match mode {
+            ScatterMode::Add => IndexKernel::ScatterAdd {
+                index,
+                dtype: self.dtype,
+                rank,
+            },
+            _ => IndexKernel::Scatter {
+                index,
+                width,
+                rank,
+                unique: mode == ScatterMode::Unique,
+            },
+        };
+        // SAFETY: the kernel takes (values, dst, idx, claims-or-null,
+        // status-or-null, i64 length, i64 dst stride, i64 claim stride, u64
+        // n, geometry for 4 operands). Value and index positions lie within
+        // their (broadcast) layouts. The destination position is a position
+        // of `self` outside the axis plus `j` times the axis stride with `j`
+        // checked against `0..len`, so it lies within `self`'s layout, and
+        // likewise for the claims, which have `self`'s shape; claims are
+        // only touched in unique mode, where they are non-null. Sub-word
+        // atomic adds update the aligned 32-bit word holding the element,
+        // which lies within the allocation (allocations are multiples of
+        // 512 bytes), with a compare-and-swap that preserves the other bytes.
+        // `check_disjoint` rejected inputs overlapping the destination.
+        unsafe { launch(stream, kernel.source()?, n, &args) }
+    }
+
+    /// Writes the rows of `source` into the positions where `mask` is true,
+    /// in row-major order of those positions (masked scatter). `mask` is
+    /// Bool with the leading `mask.rank()` dimensions of this array;
+    /// `source` has shape `[rows] ++ shape[mask.rank()..]` and this array's
+    /// dtype. Positions where `mask` is false keep their values.
+    ///
+    /// The true positions are numbered on the device, so the count is not
+    /// known on the host: when it differs from `rows`,
+    /// [`IndexStatus::MASK_COUNT`] is set, true positions beyond `rows` are
+    /// left unchanged and also set [`IndexStatus::OUT_OF_RANGE`]. Uses an
+    /// I64 scratch array of the mask's shape, numbered by one block.
+    pub fn masked_scatter(
+        &mut self,
+        stream: &Stream,
+        mask: &Array,
+        source: &Array,
+        status: Option<&IndexStatus>,
+    ) -> Result<Completion> {
+        const OP: &str = "masked_scatter";
+        mask.expect_dtype(OP, DType::Bool)?;
+        source.expect_dtype_of(OP, self.dtype)?;
+        let lead = mask.rank();
+        if lead > self.rank() || mask.shape() != &self.shape()[..lead] {
+            return Err(shape_mismatch(OP, self.shape(), mask.shape()));
+        }
+        let rows = source.shape().first().copied().unwrap_or(0);
+        let mut expected = vec![rows];
+        expected.extend_from_slice(&self.shape()[lead..]);
+        if source.shape() != expected.as_slice() {
+            return Err(shape_mismatch(OP, &expected, source.shape()));
+        }
+        for array in [&*self, mask, source] {
+            array.check_device(stream)?;
+        }
+        check_status(stream, status)?;
+        check_disjoint(OP, self, &[mask, source])?;
+        let count = mask.element_count();
+        let mask = mask.contiguous(stream)?;
+        let positions = Array::empty(stream.device(), DType::I64, mask.shape())?;
+        let mut args = KernelArgs::new();
+        push_operand(&mut args, &mask)?;
+        push_operand(&mut args, &positions)?;
+        push_status(&mut args, status)?;
+        args.value(count as u64);
+        args.value(rows as u64);
+        let config = LaunchConfig::linear(SCAN_BLOCK as usize, SCAN_BLOCK)?;
+        let device = stream.device();
+        let (function, _) =
+            device.load_kernel(IndexKernel::MaskScan.source()?, &KernelCompiler::global())?;
+        // SAFETY: the kernel takes (mask, positions, status-or-null, u64 n,
+        // u64 rows), runs as one block of `SCAN_BLOCK` threads, and touches
+        // only the first `n` elements of the contiguous mask and positions,
+        // which both hold `n` elements, and the status word.
+        let scanned = unsafe { function.launch(stream, config, &args)? };
+        if self.element_count() == 0 {
+            return Ok(scanned);
+        }
+        let shape = self.shape().to_vec();
+        let mut source_strides = vec![0; lead];
+        source_strides.extend_from_slice(&source.strides()[1..]);
+        let mut position_strides = positions.strides().to_vec();
+        position_strides.resize(shape.len(), 0);
+        let row_stride = source.strides()[0];
+        gather_launch(
+            stream,
+            self,
+            source,
+            &source_strides,
+            &positions,
+            &position_strides,
+            rows,
+            row_stride,
+            status,
+            true,
+        )
+    }
+
+    /// The inputs joined along `axis`. They must share the dtype, rank and
+    /// every other dimension.
+    pub fn concatenate(stream: &Stream, inputs: &[&Array], axis: usize) -> Result<Array> {
+        let (dtype, shape) = concat_shape(inputs, axis)?;
+        let mut out = Array::empty(stream.device(), dtype, &shape)?;
+        Self::concatenate_into(stream, inputs, axis, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Self::concatenate`] into `dst`, one copy per non-empty input into
+    /// its range of `dst` along `axis`. No input may overlap `dst`.
+    pub fn concatenate_into(
+        stream: &Stream,
+        inputs: &[&Array],
+        axis: usize,
+        dst: &mut Array,
+    ) -> Result<Completion> {
+        const OP: &str = "concatenate";
+        let (dtype, shape) = concat_shape(inputs, axis)?;
+        expect_dtype(OP, dtype, dst.dtype)?;
+        if dst.shape() != shape.as_slice() {
+            return Err(shape_mismatch(OP, &shape, dst.shape()));
+        }
+        dst.check_device(stream)?;
+        for input in inputs {
+            input.check_device(stream)?;
+        }
+        check_disjoint(OP, dst, inputs)?;
+        let mut completion = Completion::ready();
+        let mut start = 0;
+        for input in inputs {
+            let len = input.shape()[axis];
+            if input.element_count() > 0 {
+                let mut part = dst.narrow(axis, start, len)?;
+                completion = input.copy_into(stream, &mut part)?;
+            }
+            start += len;
+        }
+        Ok(completion)
+    }
+
+    /// The inputs, which must share dtype and shape, stacked along a new
+    /// axis `axis` (`0..=rank`).
+    pub fn stack(stream: &Stream, inputs: &[&Array], axis: usize) -> Result<Array> {
+        let expanded = inputs
+            .iter()
+            .map(|input| input.expand_dims(axis))
+            .collect::<Result<Vec<_>>>()?;
+        let refs: Vec<&Array> = expanded.iter().collect();
+        Self::concatenate(stream, &refs, axis)
+    }
+
+    /// This array with `widths[d] = (before, after)` elements added around
+    /// axis `d`, filled according to `mode`. Edge padding of an axis of
+    /// size 0 with a non-zero width is rejected.
+    pub fn pad(&self, stream: &Stream, widths: &[(usize, usize)], mode: PadMode) -> Result<Array> {
+        let shape = self.pad_shape(widths, mode)?;
+        let mut out = Array::empty(stream.device(), self.dtype, &shape)?;
+        self.pad_into(stream, widths, mode, &mut out)?;
+        Ok(out)
+    }
+
+    fn pad_shape(&self, widths: &[(usize, usize)], mode: PadMode) -> Result<Vec<usize>> {
+        const OP: &str = "pad";
+        if widths.len() != self.rank() {
+            return Err(Error::InvalidArgument(format!(
+                "pad: {} widths for rank {}",
+                widths.len(),
+                self.rank()
+            )));
+        }
+        let mut shape = Vec::with_capacity(widths.len());
+        for (&dim, &(before, after)) in self.shape().iter().zip(widths) {
+            if mode == PadMode::Edge && dim == 0 && before + after > 0 {
+                return Err(Error::Layout {
+                    op: OP,
+                    reason: "edge padding of an empty axis".into(),
+                });
+            }
+            let total = dim
+                .checked_add(before)
+                .and_then(|d| d.checked_add(after))
+                .ok_or(Error::Overflow("padded extent"))?;
+            shape.push(total);
+        }
+        element_count_of(&shape)?;
+        Ok(shape)
+    }
+
+    /// [`Self::pad`] into `dst`, which must have the padded shape and this
+    /// array's dtype and must not overlap this array.
+    pub fn pad_into(
+        &self,
+        stream: &Stream,
+        widths: &[(usize, usize)],
+        mode: PadMode,
+        dst: &mut Array,
+    ) -> Result<Completion> {
+        const OP: &str = "pad";
+        let shape = self.pad_shape(widths, mode)?;
+        self.expect_dtype_of(OP, dst.dtype)?;
+        if dst.shape() != shape.as_slice() {
+            return Err(shape_mismatch(OP, &shape, dst.shape()));
+        }
+        self.check_device(stream)?;
+        dst.check_device(stream)?;
+        check_disjoint(OP, dst, &[self])?;
+        let n = dst.element_count();
+        if n == 0 {
+            return Ok(Completion::ready());
+        }
+        let rank = if shape.len() <= 4 { 4 } else { 8 };
+        let width = self.dtype.size();
+        let mut args = KernelArgs::new();
+        push_operand(&mut args, dst)?;
+        push_operand(&mut args, self)?;
+        let bits = match mode {
+            PadMode::Constant(value) => value.to_bits(self.dtype),
+            PadMode::Edge => 0,
+        };
+        push_bits(&mut args, bits, width);
+        args.value(n as u64);
+        let parts = PadParts {
+            dims: &shape,
+            out_strides: dst.strides(),
+            src_strides: self.strides(),
+            before: widths.iter().map(|w| w.0).collect(),
+            src_dims: self.shape(),
+        };
+        if rank == 4 {
+            args.value(PadGeometry::<4>::new(&parts)?);
+        } else {
+            args.value(PadGeometry::<8>::new(&parts)?);
+        }
+        let kernel = IndexKernel::Pad {
+            width,
+            rank,
+            edge: mode == PadMode::Edge,
+        };
+        // SAFETY: the kernel takes (out, src, value, u64 n, pad geometry).
+        // Output positions lie within `dst`'s layout. A source element is
+        // read only for coordinates inside `0..src_dims` (constant mode)
+        // or clamped into it (edge mode, where every padded axis has a
+        // non-empty source), so it lies within the source layout.
+        // `check_disjoint` rejected an overlapping destination.
+        unsafe { launch(stream, kernel.source()?, n, &args) }
+    }
+
+    /// The first `tokens` rows of the pages of this pool listed in `table`
+    /// (a paged gather). The pool has shape `[pages, page_size, rest..]`
+    /// and the result `[tokens, rest..]`, a view of a contiguous array of
+    /// `table.len() * page_size` rows; [`Self::take`] along axis 0 does the
+    /// work, so the bounds policy and `status` are those of `take`.
+    pub fn take_pages(
+        &self,
+        stream: &Stream,
+        table: &Array,
+        tokens: usize,
+        status: Option<&IndexStatus>,
+    ) -> Result<Array> {
+        if self.rank() < 2 || table.rank() != 1 {
+            return Err(shape_mismatch("take_pages", self.shape(), table.shape()));
+        }
+        let pages = self.take(stream, table, 0, status)?;
+        let rows = mul(table.shape()[0], self.shape()[1], "paged rows")?;
+        let mut shape = vec![rows];
+        shape.extend_from_slice(&self.shape()[2..]);
+        pages.reshape(&shape)?.narrow(0, 0, tokens)
+    }
+}
+
+fn element_count_of(shape: &[usize]) -> Result<usize> {
+    if shape.len() > MAX_RANK {
+        return Err(Error::Layout {
+            op: "indexing",
+            reason: format!("rank {} exceeds {MAX_RANK}", shape.len()),
+        });
+    }
+    super::element_count(shape)
+}
+
+fn expect_dtype(op: &'static str, expected: DType, found: DType) -> Result<()> {
+    super::expect(op, expected, found)
+}
+
+fn concat_shape(inputs: &[&Array], axis: usize) -> Result<(DType, Vec<usize>)> {
+    const OP: &str = "concatenate";
+    let first = inputs
+        .first()
+        .ok_or_else(|| Error::InvalidArgument("concatenate of no arrays".into()))?;
+    check_axis(OP, axis, first.rank())?;
+    let mut shape = first.shape().to_vec();
+    shape[axis] = 0;
+    for input in inputs {
+        expect_dtype(OP, first.dtype, input.dtype)?;
+        let same = input.rank() == first.rank()
+            && (0..first.rank()).all(|d| d == axis || input.shape()[d] == first.shape()[d]);
+        if !same {
+            return Err(shape_mismatch(OP, first.shape(), input.shape()));
+        }
+        shape[axis] = shape[axis]
+            .checked_add(input.shape()[axis])
+            .ok_or(Error::Overflow("concatenated extent"))?;
+    }
+    element_count_of(&shape)?;
+    Ok((first.dtype, shape))
+}
+
+struct PadParts<'a> {
+    dims: &'a [usize],
+    out_strides: &'a [i64],
+    src_strides: &'a [i64],
+    before: Vec<usize>,
+    src_dims: &'a [usize],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct PadGeometry<const R: usize> {
+    dims: [i64; R],
+    out_strides: [i64; R],
+    src_strides: [i64; R],
+    before: [i64; R],
+    src_dims: [i64; R],
+}
+
+impl<const R: usize> KernelValue for PadGeometry<R> {}
+
+impl<const R: usize> PadGeometry<R> {
+    /// Unused leading dimensions have size 1 and an empty pad.
+    fn new(parts: &PadParts<'_>) -> Result<Self> {
+        let mut g = Self {
+            dims: [1; R],
+            out_strides: [0; R],
+            src_strides: [0; R],
+            before: [0; R],
+            src_dims: [1; R],
+        };
+        let lead = R - parts.dims.len();
+        for d in 0..parts.dims.len() {
+            g.dims[lead + d] = to_i64(parts.dims[d], "pad extent")?;
+            g.out_strides[lead + d] = parts.out_strides[d];
+            g.src_strides[lead + d] = parts.src_strides[d];
+            g.before[lead + d] = to_i64(parts.before[d], "pad width")?;
+            g.src_dims[lead + d] = to_i64(parts.src_dims[d], "pad extent")?;
+        }
+        Ok(g)
+    }
+}

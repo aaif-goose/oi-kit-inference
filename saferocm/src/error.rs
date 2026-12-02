@@ -59,6 +59,9 @@ pub enum Error {
     },
     #[error("{op}: {reason}")]
     Layout { op: &'static str, reason: String },
+    /// A device index check reported the [`crate::array::IndexStatus`] flags.
+    #[error("index check failed with status flags {flags:#x}")]
+    IndexCheck { flags: u32 },
     #[error("kernel cache I/O at {path}: {source}")]
     Io {
         path: String,
