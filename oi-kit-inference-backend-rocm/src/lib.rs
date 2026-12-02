@@ -8,14 +8,18 @@
 //! submission contracts. Index faults recorded by indexed operations are
 //! attributed through [`RocmValidationScope`]. Checkpoint parameters are
 //! uploaded through the pinned staging pool without waiting; GGUF blocks are
-//! decoded to F32 on the host while loading. [`RocmCapture`] captures
+//! decoded to F32 on the host while loading. Key/value caches
+//! ([`RocmCacheStorage`]) append into preallocated device capacity in
+//! place and attend over strided views of it. [`RocmCapture`] captures
 //! activations within admitted bounds, reading only selected values back,
-//! and applies activation interventions on the device. Native failures are reported
+//! and applies activation interventions on the device. Native failures are
+//! reported
 //! as the neutral `BackendFailure`, attached as the source of the tensor
 //! contract's errors ([`backend_failure`], [`into_failure`]).
 
 mod attention;
 mod backend;
+mod cache;
 mod capture;
 mod checkpoint;
 mod completion;
@@ -32,10 +36,14 @@ mod validation;
 mod values;
 
 pub use backend::RocmNeuralBackend;
+pub use cache::{
+    RocmBlockwiseAttention, RocmCacheBuffer, RocmCacheDevice, RocmCacheEvent, RocmCachePrefix,
+    RocmCacheStorage, RocmCopyScope,
+};
 pub use capture::{capabilities as capture_capabilities, RocmCapture};
 pub use checkpoint::RocmParameterReadError;
 pub use completion::RocmCompletion;
-pub use device::{OperandPromotions, RocmContext, RocmPlacement};
+pub use device::{CachePrefixCopies, OperandPromotions, RocmContext, RocmPlacement};
 pub use error::{backend_failure, into_failure};
 pub use grouped::{RocmGatedProductGroups, RocmLinearGroups, RocmRelu2Groups, RocmSelector};
 pub use intervention::{intervention_mechanisms, RocmInterventionCosts};

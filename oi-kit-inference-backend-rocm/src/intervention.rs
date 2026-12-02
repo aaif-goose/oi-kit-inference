@@ -39,7 +39,7 @@ use crate::{
     into_failure, RocmContext, RocmTensor, RocmTextValues,
 };
 
-fn wrap(array: Array) -> Result<RocmTensor, BackendFailure> {
+pub(crate) fn wrap(array: Array) -> Result<RocmTensor, BackendFailure> {
     RocmTensor::from_array(array).map_err(into_failure)
 }
 
