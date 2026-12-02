@@ -17,8 +17,8 @@ use oi_kit_inference_nn::{
 };
 use saferocm::{
     array::{
-        ArgOp, Conv1dParams, Conv2dParams, ConvTranspose1dParams, ReduceOp, ReduceOrder,
-        ScatterMode,
+        ArgOp, Conv1dParams, Conv2dParams, ConvTranspose1dParams, LayerNormForm, LayerNormParams,
+        LayerNormRounding, ReduceOp, ReduceOrder, ScatterMode,
     },
     Array, BinaryOp, DType, Scalar, UnaryOp,
 };
@@ -1216,12 +1216,8 @@ impl Tensor for RocmTensor {
                 "blocked layer normalization requires a width divisible by 32",
             ));
         }
-        let stream = context.stream();
-        let fail = native(context, "layer_norm");
         let dtype = input.dtype();
         let compute = compute_dtype(dtype);
-        let x = input.array.cast(stream, compute).map_err(&fail)?;
-        let last = input.rank() - 1;
         // The ordered arithmetics use a fixed lane order (four lanes for the
         // cascaded moments, sixteen for the blocked variance), so results do
         // not depend on the device. That order is not the neutral cascade,
@@ -1231,52 +1227,57 @@ impl Tensor for RocmTensor {
             LayerNormalizationArithmetic::CascadedMoments => ReduceOrder::Lanes(4),
             LayerNormalizationArithmetic::BlockedFloat32 => ReduceOrder::Lanes(16),
         };
-        let mut moments_shape = x.shape().to_vec();
-        moments_shape[last] = 1;
-        let mut mean = Array::empty(context.device(), compute, &moments_shape).map_err(&fail)?;
-        let mut variance =
-            Array::empty(context.device(), compute, &moments_shape).map_err(&fail)?;
-        x.moments_into(stream, &[last], order, &mut mean, &mut variance)
-            .map_err(&fail)?;
-        let deviation = variance
-            .binary_scalar(stream, BinaryOp::Add, Scalar::from(epsilon))
-            .and_then(|v| v.unary(stream, UnaryOp::Sqrt))
-            .map_err(&fail)?;
-        let normalized = match arithmetic {
-            // `x * inverse - mean * inverse` for reduced-precision inputs.
-            LayerNormalizationArithmetic::CascadedMoments if dtype != compute => {
-                let inverse = deviation.unary(stream, UnaryOp::Recip).map_err(&fail)?;
-                let shift = mean
-                    .binary(stream, BinaryOp::Mul, &inverse)
-                    .map_err(&fail)?;
-                x.binary(stream, BinaryOp::Mul, &inverse)
-                    .and_then(|scaled| scaled.binary(stream, BinaryOp::Sub, &shift))
-                    .map_err(&fail)?
-            }
-            _ => x
-                .binary(stream, BinaryOp::Sub, &mean)
-                .and_then(|centered| centered.binary(stream, BinaryOp::Div, &deviation))
-                .map_err(&fail)?,
-        };
+        // Cascaded moments of reduced-precision inputs form
+        // `x * inverse - mean * inverse`.
+        let form =
+            if arithmetic == LayerNormalizationArithmetic::CascadedMoments && dtype != compute {
+                LayerNormForm::Scaled
+            } else {
+                LayerNormForm::Centered
+            };
         // Native normalization rounds to the input dtype before the affine
         // transform; the other variants keep it in F32 and round once.
-        let affine_dtype = if arithmetic == LayerNormalizationArithmetic::Native {
-            dtype
+        let (rounding, affine_dtype) = if arithmetic == LayerNormalizationArithmetic::Native {
+            (LayerNormRounding::Input, dtype)
         } else {
-            compute
+            (LayerNormRounding::Float, compute)
         };
-        let mut output = normalized.cast(stream, affine_dtype).map_err(&fail)?;
-        if let Some(weight) = weight {
-            let gain = weight.array.cast(stream, affine_dtype).map_err(&fail)?;
-            output = output.binary(stream, BinaryOp::Mul, &gain).map_err(&fail)?;
-        }
-        if let Some(bias) = bias {
-            let shift = bias.array.cast(stream, affine_dtype).map_err(&fail)?;
-            output = output
-                .binary(stream, BinaryOp::Add, &shift)
-                .map_err(&fail)?;
-        }
-        wrap(output.cast(stream, dtype), context, "layer_norm")
+        // Gain and bias of different dtypes, or F64 ones of a narrower
+        // input, are converted to the dtype the affine transform runs in.
+        let convert = match (weight, bias) {
+            (Some(w), Some(b)) => w.dtype() != b.dtype(),
+            _ => false,
+        } || [weight, bias]
+            .into_iter()
+            .flatten()
+            .any(|affine| affine.dtype() == DType::F64 && dtype != DType::F64);
+        let prepare = |affine: Option<&Self>| -> Result<Option<Self>, Error> {
+            affine
+                .map(|affine| {
+                    if convert {
+                        affine.cast_dtype(affine_dtype, context)
+                    } else {
+                        Ok(affine.clone())
+                    }
+                })
+                .transpose()
+        };
+        let (weight, bias) = (prepare(weight)?, prepare(bias)?);
+        wrap(
+            input.array.layer_norm(
+                context.stream(),
+                weight.as_ref().map(|w| &w.array),
+                bias.as_ref().map(|b| &b.array),
+                &LayerNormParams {
+                    epsilon,
+                    order,
+                    form,
+                    rounding,
+                },
+            ),
+            context,
+            "layer_norm",
+        )
     }
 
     fn gelu(input: &Self, context: &RocmContext) -> Result<Self, Error> {

@@ -21,14 +21,14 @@ use oi_kit_inference_nn::{
     ProjectionInputObserver, Tensor, TensorElementType,
 };
 use saferocm::{
-    array::{ReduceOp, ReduceOrder},
-    BinaryOp, Scalar, UnaryOp,
+    array::{ReduceOrder, RmsNormParams, RmsNormScale},
+    DType,
 };
 
 use crate::{
     error::{invalid, unsupported},
     quantized::weight_blocks,
-    tensor::{compute_dtype, element, native, promotion, require_float, wrap},
+    tensor::{compute_dtype, element, promotion, require_float, wrap},
     RocmContext, RocmTensor,
 };
 
@@ -258,7 +258,8 @@ pub(crate) enum Gain<'a> {
 }
 
 /// RMS normalization over the last axis, optionally in `groups` independent
-/// groups of features, with the F32 mean of squares accumulated in `order`.
+/// groups of features, with the F32 mean of squares accumulated in `order`,
+/// in one launch.
 pub(crate) fn rms(
     input: &RocmTensor,
     gain: Gain<'_>,
@@ -279,55 +280,41 @@ pub(crate) fn rms(
         return Err(invalid("RMS groups must divide the feature axis"));
     }
     let dtype = input.dtype();
-    let compute = compute_dtype(dtype);
-    let stream = context.stream();
-    let fail = native(context, "rms_norm");
-    let wide = input.cast_dtype(compute, context)?;
-    let rank = input.rank();
-    let mut grouped_shape = input.shape().to_vec();
-    grouped_shape[rank - 1] = groups;
-    grouped_shape.push(width / groups);
-    let grouped = if groups == 1 {
-        wide.clone()
-    } else {
-        wide.reshape(&grouped_shape, context)?
+    // An F64 weight of a narrower input is converted first, to the dtype
+    // the scale is applied in.
+    let converted = |weight: &RocmTensor, to: DType| {
+        if weight.dtype() == DType::F64 && dtype != DType::F64 {
+            weight.cast_dtype(to, context)
+        } else {
+            Ok(weight.clone())
+        }
     };
-    let last = grouped.rank() - 1;
-    let normalized = grouped
-        .array()
-        .reduce_ordered(stream, ReduceOp::MeanSquare, &[last], true, order)
-        .and_then(|mean| mean.binary_scalar(stream, BinaryOp::Add, Scalar::from(epsilon)))
-        .and_then(|shifted| shifted.unary(stream, UnaryOp::Rsqrt))
-        .and_then(|inverse| grouped.array().binary(stream, BinaryOp::Mul, &inverse))
-        .and_then(|normalized| normalized.reshape(wide.array().shape()))
-        .map_err(&fail)?;
-    match gain {
-        Gain::Unit => wrap(normalized.cast(stream, dtype), context, "rms_norm"),
-        Gain::Rounded(weight) => {
-            let rounded = normalized.cast(stream, dtype).map_err(&fail)?;
-            let weight = weight.cast_dtype(dtype, context)?;
-            wrap(
-                rounded.binary(stream, BinaryOp::Mul, weight.array()),
-                context,
-                "rms_norm",
-            )
-        }
-        Gain::Float(weight, offset) => {
-            let mut scale = weight.cast_dtype(compute, context)?.array().clone();
-            if offset != 0.0 {
-                scale = scale
-                    .binary_scalar(stream, BinaryOp::Add, Scalar::from(offset))
-                    .map_err(&fail)?;
-            }
-            wrap(
-                normalized
-                    .binary(stream, BinaryOp::Mul, &scale)
-                    .and_then(|scaled| scaled.cast(stream, dtype)),
-                context,
-                "rms_norm",
-            )
-        }
-    }
+    let weight = match gain {
+        Gain::Unit => None,
+        Gain::Rounded(weight) => Some(converted(weight, dtype)?),
+        Gain::Float(weight, _) => Some(converted(weight, compute_dtype(dtype))?),
+    };
+    let scale = match (gain, &weight) {
+        (Gain::Rounded(_), Some(weight)) => RmsNormScale::Rounded(weight.array()),
+        (Gain::Float(_, offset), Some(weight)) => RmsNormScale::Float {
+            weight: weight.array(),
+            offset,
+        },
+        _ => RmsNormScale::Unit,
+    };
+    wrap(
+        input.array().rms_norm(
+            context.stream(),
+            scale,
+            &RmsNormParams {
+                epsilon,
+                groups: groups as usize,
+                order,
+            },
+        ),
+        context,
+        "rms_norm",
+    )
 }
 
 /// RMS normalization of `EightLaneInputPrecision`: the neutral eight-lane
