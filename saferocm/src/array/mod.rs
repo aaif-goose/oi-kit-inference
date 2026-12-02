@@ -111,6 +111,34 @@ impl Array {
         })
     }
 
+    /// An array over `buffer` whose layout starts `byte_offset` bytes into
+    /// it: the layout's element offset counts from there. `byte_offset`
+    /// must be a multiple of the element size, so every element is aligned
+    /// (allocations are aligned to at least 256 bytes). Fails like
+    /// [`Self::from_buffer`] otherwise.
+    pub fn from_buffer_at(
+        buffer: DeviceBuffer,
+        byte_offset: usize,
+        dtype: DType,
+        layout: Layout,
+    ) -> Result<Self> {
+        if !byte_offset.is_multiple_of(dtype.size()) {
+            return Err(Error::Layout {
+                op: "from_buffer_at",
+                reason: format!(
+                    "byte offset {byte_offset} is not aligned to {dtype} elements of {} bytes",
+                    dtype.size()
+                ),
+            });
+        }
+        let base = byte_offset / dtype.size();
+        let offset = base
+            .checked_add(layout.offset())
+            .ok_or(Error::Overflow("array offset"))?;
+        let layout = Layout::new(layout.shape(), layout.strides(), offset)?;
+        Self::from_buffer(buffer, dtype, layout)
+    }
+
     /// A new contiguous array with uninitialized contents.
     pub fn empty(device: &Device, dtype: DType, shape: &[usize]) -> Result<Self> {
         let layout = Layout::contiguous(shape, 0)?;
@@ -271,6 +299,28 @@ impl Array {
     /// A view with shape `shape`; fails when the strides cannot express it.
     pub fn reshape(&self, shape: &[usize]) -> Result<Self> {
         Ok(self.with_layout(self.layout.reshape(shape)?))
+    }
+
+    /// A view of the same bytes as elements of `dtype` (a bitcast). With a
+    /// different element size the innermost dimension is rescaled; this
+    /// needs rank 1 or more, an innermost stride of 1 (or a single
+    /// innermost element), and an offset, innermost extent and outer
+    /// strides whose byte counts are multiples of the new element size.
+    /// Viewing non-Bool elements as Bool is rejected, because Bool bytes
+    /// must be 0 or 1.
+    pub fn reinterpret(&self, dtype: DType) -> Result<Self> {
+        if dtype == DType::Bool && self.dtype != DType::Bool {
+            return Err(Error::UnsupportedDType {
+                op: "reinterpret as Bool",
+                dtype: self.dtype,
+            });
+        }
+        let layout = self.layout.reinterpret(self.dtype.size(), dtype.size())?;
+        Ok(Self {
+            buffer: self.buffer.clone(),
+            dtype,
+            layout,
+        })
     }
 
     /// A view with axis `d` taken from axis `axes[d]`.
