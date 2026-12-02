@@ -19,7 +19,6 @@ use saferocm_sys as sys;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{blas_check, mul, Error, Result};
-use crate::kernel::check_extent;
 use crate::kernels::{launch_gemm_fallback, FallbackGemm};
 use crate::memory::{DeviceBuffer, Tracked};
 use crate::stream::Stream;
@@ -30,85 +29,6 @@ const WORKSPACE_LIMIT: usize = 32 << 20;
 
 /// Plans cached per device before the cache is cleared.
 const PLAN_CACHE_ENTRIES: usize = 4096;
-
-/// A row-major batched matrix product `C = alpha * op(A) * op(B) + beta * C`
-/// with `float` accumulation for the dtypes in [`DType::GEMM`]. `op(A)` is `m x k`, `op(B)` is `k x n` and `C`
-/// is `m x n`, all densely packed within each batch. A transposed operand is
-/// stored as its transpose (`k x m` for A, `n x k` for B). All operands
-/// share `dtype`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MatmulSpec {
-    pub dtype: DType,
-    pub m: usize,
-    pub n: usize,
-    pub k: usize,
-    pub batch: usize,
-    pub transpose_a: bool,
-    pub transpose_b: bool,
-    /// Element distance between batches; `None` means densely packed.
-    pub stride_a: Option<usize>,
-    pub stride_b: Option<usize>,
-    pub stride_c: Option<usize>,
-    pub alpha: f32,
-    pub beta: f32,
-}
-
-impl MatmulSpec {
-    /// `C = A * B` for one batch of untransposed operands.
-    pub fn new(dtype: DType, m: usize, n: usize, k: usize) -> Self {
-        Self {
-            dtype,
-            m,
-            n,
-            k,
-            batch: 1,
-            transpose_a: false,
-            transpose_b: false,
-            stride_a: None,
-            stride_b: None,
-            stride_c: None,
-            alpha: 1.0,
-            beta: 0.0,
-        }
-    }
-
-    fn strides(&self) -> Result<[usize; 3]> {
-        Ok([
-            self.stride_a
-                .map_or_else(|| mul(self.m, self.k, "A batch stride"), Ok)?,
-            self.stride_b
-                .map_or_else(|| mul(self.k, self.n, "B batch stride"), Ok)?,
-            self.stride_c
-                .map_or_else(|| mul(self.m, self.n, "C batch stride"), Ok)?,
-        ])
-    }
-
-    fn validate(&self, a: &DeviceBuffer, b: &DeviceBuffer, c: &DeviceBuffer) -> Result<[usize; 3]> {
-        data_type(self.dtype)?;
-        if self.m == 0 || self.n == 0 || self.k == 0 || self.batch == 0 {
-            return Err(Error::InvalidArgument(
-                "GEMM extents must be positive".into(),
-            ));
-        }
-        let strides = self.strides()?;
-        let last = self.batch - 1;
-        let size = self.dtype.size();
-        for (buffer, stride, rows, cols) in [
-            (a, strides[0], self.m, self.k),
-            (b, strides[1], self.k, self.n),
-            (c, strides[2], self.m, self.n),
-        ] {
-            let offset = mul(last, stride, "batch offset")?;
-            check_extent(
-                buffer.len(),
-                offset,
-                mul(rows, cols, "matrix elements")?,
-                size,
-            )?;
-        }
-        Ok(strides)
-    }
-}
 
 /// Which implementation ran a GEMM.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -563,62 +483,6 @@ impl Gemm {
 
     pub fn device(&self) -> &Device {
         &self.device
-    }
-
-    /// The hipBLASLt library version, if hipBLASLt is usable on this device.
-    pub fn hipblaslt_version(&self) -> Result<i32> {
-        let handle = handle(&self.device).map_err(Error::InvalidArgument)?;
-        let lt = sys::hipblaslt()?;
-        let raw = lock(&handle.raw);
-        let mut version = 0;
-        // SAFETY: live handle and valid out-pointer.
-        blas_check(
-            unsafe { lt.hipblasLtGetVersion(*raw as sys::hipblasLtHandle_t, &mut version) },
-            "hipblasLtGetVersion",
-        )?;
-        Ok(version)
-    }
-
-    /// Submits `C = alpha * op(A) * op(B) + beta * C` on `stream`.
-    pub fn matmul(
-        &self,
-        stream: &Stream,
-        spec: &MatmulSpec,
-        a: &DeviceBuffer,
-        b: &DeviceBuffer,
-        c: &DeviceBuffer,
-    ) -> Result<(Completion, GemmPath)> {
-        for buffer in [a, b, c] {
-            self.device.same_as(buffer.device())?;
-        }
-        self.device.same_as(stream.device())?;
-        let strides = spec.validate(a, b, c)?;
-        let to_i64 =
-            |value: usize| i64::try_from(value).map_err(|_| Error::Overflow("GEMM stride"));
-        let (m, n, k) = (to_i64(spec.m)?, to_i64(spec.n)?, to_i64(spec.k)?);
-        let [a_row, a_col] = if spec.transpose_a { [1, m] } else { [k, 1] };
-        let [b_row, b_col] = if spec.transpose_b { [1, k] } else { [n, 1] };
-        let operand = |buffer, row, col, batch| Operand {
-            buffer,
-            offset: 0,
-            row,
-            col,
-            batch,
-        };
-        let problem = Problem {
-            dtype: spec.dtype,
-            m: spec.m,
-            n: spec.n,
-            k: spec.k,
-            batch: spec.batch,
-            a: operand(a, a_row, a_col, to_i64(strides[0])?),
-            b: operand(b, b_row, b_col, to_i64(strides[1])?),
-            c: operand(c, n, 1, to_i64(strides[2])?),
-            alpha: spec.alpha,
-            beta: spec.beta,
-            bias: None,
-        };
-        self.run(stream, &problem)
     }
 
     /// Runs `problem` under the policy: hipBLASLt for F32, F16 and BF16

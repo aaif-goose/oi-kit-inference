@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::completion::Completion;
 use crate::device::{activate, versions, Device};
 use crate::dtype::{DType, DEVICE_PRELUDE};
-use crate::error::{add, c_string, hip_check, hiprtc_check, Error, Result};
+use crate::error::{c_string, hip_check, hiprtc_check, Error, Result};
 use crate::memory::{DeviceBuffer, Tracked};
 use crate::stream::Stream;
 use crate::sync::lock;
@@ -725,17 +725,4 @@ impl Function {
             })
             .map(|(completion, ())| completion)
     }
-}
-
-/// Checks that `count` elements of `size` bytes, starting `offset` elements
-/// into a buffer, fit in `len` bytes.
-pub(crate) fn check_extent(len: usize, offset: usize, count: usize, size: usize) -> Result<()> {
-    let end = add(offset, count, "element extent")?;
-    let bytes = crate::error::mul(end, size, "element extent bytes")?;
-    if bytes > len {
-        return Err(Error::InvalidArgument(format!(
-            "operand needs {bytes} bytes but the buffer holds {len}"
-        )));
-    }
-    Ok(())
 }

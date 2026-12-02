@@ -1,7 +1,7 @@
 //! Safe runtime layer over AMD ROCm: library loading and version probing,
 //! devices, streams and events, device and pinned memory with deferred
 //! retirement, runtime-compiled kernels, GEMM, and strided arrays with
-//! elementwise operators.
+//! elementwise operators, matrix products and convolutions.
 //!
 //! Every operation enqueues on a [`Stream`] and returns a [`Completion`]
 //! for its position on the stream's timeline. Every object carries its [`Device`] and selects it for the
@@ -28,7 +28,7 @@ pub use device::{
 };
 pub use dtype::{DType, Element, DEVICE_PRELUDE};
 pub use error::{Error, Result};
-pub use gemm::{Gemm, GemmPath, GemmPolicy, MatmulSpec};
+pub use gemm::{Gemm, GemmPath, GemmPolicy};
 pub use kernel::{
     default_cache_dir, target_arch, CacheOutcome, CodeObject, Function, KernelArgs, KernelCompiler,
     KernelSource, KernelTemplate, KernelValue, LaunchConfig, TemplateArg,
