@@ -13,7 +13,9 @@
 //!
 //! Exit status: 0 on success, 1 on failure, 3 when no ROCm device is
 //! present (device mode only). Lines starting with `SUMMARY` are what
-//! `scripts/rocm-gpu-check.sh` collects into its summary.
+//! `scripts/rocm-gpu-check.sh` collects into its summary. Each device check
+//! is preceded by a `STEP` line; the last one names the check in progress
+//! if the process hangs.
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -139,6 +141,12 @@ fn device_checks() -> Result<ExitCode, Failure> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Announces a check before it starts, so the output of a run that a
+/// watchdog had to kill names the check that did not return.
+fn step(device: &Device, name: &str) {
+    println!("STEP device={} check={name}", device.info().ordinal);
+}
+
 fn check_device(device: &Device) -> Result<(), Failure> {
     let info = device.info();
     let memory = device.memory_info()?;
@@ -155,14 +163,21 @@ fn check_device(device: &Device) -> Result<(), Failure> {
         info.warp_size,
         info.multiprocessor_count
     );
+    step(device, "stream");
     let stream = Stream::new(device)?;
     let axpy = axpy_source()?;
 
+    step(device, "transfers_and_kernel");
     transfers_and_kernel(device, &stream, &axpy)?;
+    step(device, "events_and_retirement");
     events_and_retirement(device, &stream)?;
+    step(device, "timeline");
     timeline(device, &stream, &axpy)?;
+    step(device, "retention");
     retention(device, &stream)?;
+    step(device, "argument_packing");
     argument_packing(device, &stream)?;
+    step(device, "gemms");
     gemms(device, &stream)?;
     if let Some(failure) = device.failure() {
         return Err(format!("device reported a failure: {failure}").into());
