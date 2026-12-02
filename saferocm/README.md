@@ -75,6 +75,33 @@ overlaps a pending device write. Dropping it defers the free through the
 deferred queue. `Stream::upload` and `Stream::download` copy from and to
 ordinary slices and wait for completion.
 
+### Pinned staging pool
+
+Uploads and readbacks of host slices go through a per-device pool of
+reusable pinned chunks instead of one `hipHostMalloc` per transfer. A
+transfer is split into pieces of at most the chunk size (4 MiB by
+default). Each piece takes a chunk of its size class (powers of two from
+64 KiB up to the chunk size), so small transfers do not hold whole chunks.
+A chunk is returned to the pool when its transfer drops it, together with
+the completion of the copies that used it, and is reused only once that
+completion is releasable; if it failed, the chunk is quarantined like any
+retained resource. The pool's cap (64 MiB by default) bounds the bytes in
+use, in flight and cached together: a request that does not fit evicts
+cached chunks of other classes, then waits for the oldest in-flight chunk
+and retries, so a multi-gigabyte upload streams through a bounded amount
+of pinned memory. Only when no chunk is in flight, because callers hold
+every chunk on the host, does a request allocate beyond the cap.
+`Stream::upload_staged` copies each piece into its chunk before
+enqueuing it, so it returns without waiting for the device unless the pool
+is full. `Stream::read_staged` keeps two pieces in flight and copies each
+out after its copy completes. `Device::set_staging_limits`,
+`Device::staging_limits` and `Device::trim_staging` configure and release
+the pool; `MemoryStats` reports staging bytes in use and cached,
+allocations, reuses, and waits caused by the cap. In-flight chunks are
+moved to the cache by the next staging request and by
+`Device::poll_retired`; until then each keeps the stream of its copies
+alive, so an owner that closes its streams polls to let them go.
+
 ## Kernels
 
 `KernelCompiler` compiles a `KernelSource` with hipRTC for a target derived
@@ -125,12 +152,11 @@ view of a larger buffer.
 
 - **Construction and transfer.** `empty` allocates; `zeros` enqueues a
   memset; `full` enqueues a fill kernel with the value cast by the rules
-  below. `from_bytes`, `from_slice` and `from_bools` copy the host data into
-  a new pinned buffer and enqueue an asynchronous copy, so the host slice
-  need not outlive the call and nothing waits; the pinned buffer is freed
-  through the deferred queue once the copy completes. Bool bytes must be 0
-  or 1. `to_bytes`, `to_vec` and `to_bools` make the array contiguous if
-  needed, copy through pinned memory and wait.
+  below. `from_bytes`, `from_slice` and `from_bools` upload through the
+  staging pool (`Stream::upload_staged`), so the host slice need not
+  outlive the call. Bool bytes must be 0 or 1. `to_bytes`, `to_vec` and
+  `to_bools` make the array contiguous if needed and read back through the
+  staging pool (`Stream::read_staged`), which waits.
 - **Byte views.** `from_buffer_at` places a layout at a byte offset into a
   buffer that must be a multiple of the element size. `reinterpret(dtype)`
   views the same bytes as another dtype; with a different element size it

@@ -29,6 +29,7 @@ use saferocm_sys as sys;
 use crate::completion::Completion;
 use crate::device::{activate, Device};
 use crate::error::{add, hip_check, mul, Error, Result};
+use crate::staging::{Acquire, StagingLedger};
 use crate::stream::{Stream, StreamInner};
 use crate::sync::lock;
 use crate::timeline::{DeferredQueue, UseSet};
@@ -114,7 +115,8 @@ pub struct MemoryStats {
     /// Device bytes that are never reused or freed because their last use
     /// failed or `hipFree` failed.
     pub quarantined_bytes: usize,
-    /// Pinned host bytes that are never freed because their last use failed.
+    /// Pinned host bytes, including staging chunks, that are never freed
+    /// because their last use failed.
     pub quarantined_host_bytes: usize,
     /// Values retained until a completion that has not become releasable.
     pub retained_values: usize,
@@ -124,6 +126,18 @@ pub struct MemoryStats {
     pub cache_hits: u64,
     /// Allocations that called `hipMalloc`.
     pub cache_misses: u64,
+    /// Pinned staging bytes held by transfers: being filled or drained on
+    /// the host, or used by copies that are not releasable yet.
+    pub staging_in_use_bytes: usize,
+    /// Pinned staging bytes cached for reuse.
+    pub staging_cached_bytes: usize,
+    /// Staging chunks obtained from `hipHostMalloc`.
+    pub staging_allocations: u64,
+    /// Staging requests served from the cache.
+    pub staging_reuses: u64,
+    /// Times a staging request waited for an in-flight chunk because the
+    /// pool was at its cap.
+    pub staging_waits: u64,
 }
 
 enum Retained {
@@ -503,16 +517,27 @@ impl Device {
         );
     }
 
-    /// Current allocator accounting.
+    /// Current allocator and staging pool accounting.
     pub fn memory_stats(&self) -> MemoryStats {
-        self.allocator().stats
+        let mut stats = self.allocator().stats;
+        let staging = self.staging().stats();
+        stats.staging_in_use_bytes = staging.in_use_bytes + staging.in_flight_bytes;
+        stats.staging_cached_bytes = staging.cached_bytes;
+        stats.staging_allocations = staging.allocations;
+        stats.staging_reuses = staging.reuses;
+        stats.staging_waits = staging.waits;
+        stats.quarantined_host_bytes += staging.quarantined_bytes;
+        stats
     }
 
     /// Releases every deferred allocation and value whose completion is
     /// releasable, without blocking, and returns how many were released.
+    /// Staging chunks whose copies are releasable return to the staging
+    /// cache as well, which lets go of the streams those copies ran on.
     pub fn poll_retired(&self) -> usize {
         let (count, released) = self.allocator().poll();
         drop(released);
+        self.staging().poll();
         count
     }
 
@@ -825,5 +850,215 @@ impl Stream {
             sys::hipMemcpyDeviceToHost,
         );
         self.finish_pageable(completion)
+    }
+}
+
+impl Device {
+    fn staging(&self) -> MutexGuard<'_, StagingLedger<Completion>> {
+        lock(&self.inner.staging)
+    }
+
+    fn free_host(&self, chunks: Vec<(usize, usize)>) {
+        if chunks.is_empty() {
+            return;
+        }
+        if let Ok(hip) = self.activate() {
+            for (ptr, _) in chunks {
+                // SAFETY: `ptr` came from `hipHostMalloc` and the ledger hands
+                // out cached chunks only, whose copies have completed.
+                unsafe {
+                    hip.hipHostFree(ptr as *mut _);
+                }
+            }
+        }
+    }
+
+    /// Sets the pinned staging pool's largest chunk and its bound on
+    /// staging bytes, and frees cached chunks that no longer fit. The
+    /// chunk size is at least 64 KiB and the cap at least one chunk. The
+    /// defaults are 4 MiB chunks and a 64 MiB cap.
+    pub fn set_staging_limits(&self, chunk_bytes: usize, cap_bytes: usize) {
+        let evicted = self.staging().set_limits(chunk_bytes, cap_bytes);
+        self.free_host(evicted);
+    }
+
+    /// The staging pool's largest chunk and cap in bytes.
+    pub fn staging_limits(&self) -> (usize, usize) {
+        let staging = self.staging();
+        (staging.chunk_bytes(), staging.cap_bytes())
+    }
+
+    /// Frees every cached staging chunk and returns the bytes released.
+    pub fn trim_staging(&self) -> usize {
+        let mut staging = self.staging();
+        staging.poll();
+        let chunks = staging.trim();
+        drop(staging);
+        let bytes = chunks.iter().map(|(_, class)| class).sum();
+        self.free_host(chunks);
+        bytes
+    }
+
+    /// The pool's chunk size.
+    fn staging_chunk_bytes(&self) -> usize {
+        self.staging().chunk_bytes()
+    }
+
+    /// Takes a staging chunk for `len` bytes, at most the chunk size,
+    /// waiting for the oldest in-flight chunk while the pool is at its cap.
+    fn acquire_staging(&self, len: usize) -> Result<StagingChunk> {
+        loop {
+            let (class, plan) = {
+                let mut staging = self.staging();
+                let class = staging.class(len);
+                (class, staging.acquire(class))
+            };
+            let ptr = match plan {
+                Acquire::Reuse(ptr) => ptr,
+                Acquire::Wait(completion) => {
+                    completion.wait()?;
+                    continue;
+                }
+                Acquire::Allocate { evict } => {
+                    self.free_host(evict);
+                    let allocated = self.activate().and_then(|hip| {
+                        let mut ptr = std::ptr::null_mut();
+                        // SAFETY: valid out-pointer and flags.
+                        hip_check(
+                            unsafe {
+                                hip.hipHostMalloc(&mut ptr, class, sys::hipHostMallocDefault)
+                            },
+                            "hipHostMalloc",
+                        )?;
+                        Ok(ptr as usize)
+                    });
+                    match allocated {
+                        Ok(ptr) => ptr,
+                        Err(error) => {
+                            self.staging().abandon(class);
+                            return Err(error);
+                        }
+                    }
+                }
+            };
+            return Ok(StagingChunk {
+                device: self.clone(),
+                ptr,
+                class,
+                uses: Uses::default(),
+            });
+        }
+    }
+}
+
+/// One pinned chunk of the staging pool, held by a transfer. Device copies
+/// record their use of it; dropping it returns it to the pool, which reuses
+/// it once those copies are releasable.
+struct StagingChunk {
+    device: Device,
+    ptr: usize,
+    class: usize,
+    uses: Uses,
+}
+
+impl StagingChunk {
+    /// The first `len` bytes for host access, after waiting for every
+    /// recorded copy.
+    fn host(&mut self, len: usize) -> Result<&mut [u8]> {
+        debug_assert!(len <= self.class);
+        self.uses.wait()?;
+        // SAFETY: the chunk holds `class >= len` bytes from `hipHostMalloc`;
+        // it is exclusively held by this transfer, `&mut self` excludes new
+        // device copies while the slice lives, and every recorded copy has
+        // completed.
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, len) })
+    }
+}
+
+impl Tracked for StagingChunk {
+    fn uses(&self) -> &Uses {
+        &self.uses
+    }
+}
+
+impl Drop for StagingChunk {
+    fn drop(&mut self) {
+        let completion = self.uses.take();
+        self.device
+            .staging()
+            .release(self.ptr, self.class, completion);
+    }
+}
+
+impl Stream {
+    /// Copies `bytes` into `dst` at `dst_offset` through the device's
+    /// pinned staging pool, in pieces of at most the pool's chunk size.
+    /// Each piece is copied into a staging chunk before the device copy is
+    /// enqueued, so `bytes` need not outlive the call; the call blocks only
+    /// while the pool is at its cap. Returns the completion of the last
+    /// piece, which covers every piece on this stream.
+    pub fn upload_staged(
+        &self,
+        bytes: &[u8],
+        dst: &DeviceBuffer,
+        dst_offset: usize,
+    ) -> Result<Completion> {
+        self.check_device(dst)?;
+        dst.range(dst_offset, bytes.len())?;
+        let device = self.device();
+        let chunk_bytes = device.staging_chunk_bytes();
+        let mut completion = Completion::ready();
+        for (index, piece) in bytes.chunks(chunk_bytes).enumerate() {
+            let mut chunk = device.acquire_staging(piece.len())?;
+            chunk.host(piece.len())?.copy_from_slice(piece);
+            let d = dst.range(dst_offset + index * chunk_bytes, piece.len())?;
+            completion = self.memcpy(
+                &[&chunk, dst],
+                d,
+                chunk.ptr,
+                piece.len(),
+                sys::hipMemcpyHostToDevice,
+            )?;
+        }
+        Ok(completion)
+    }
+
+    /// Reads `len` bytes of `src` from `src_offset` through the staging
+    /// pool and waits for them and everything before them on this stream.
+    /// Two pieces are in flight at a time, so draining one overlaps the
+    /// copy of the next.
+    pub fn read_staged(
+        &self,
+        src: &DeviceBuffer,
+        src_offset: usize,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        self.check_device(src)?;
+        src.range(src_offset, len)?;
+        let device = self.device();
+        let chunk_bytes = device.staging_chunk_bytes();
+        let mut out = vec![0u8; len];
+        let mut pending: std::collections::VecDeque<(StagingChunk, usize, usize)> =
+            Default::default();
+        let drain = |(mut chunk, start, n): (StagingChunk, usize, usize), out: &mut [u8]| {
+            out[start..start + n].copy_from_slice(chunk.host(n)?);
+            Ok::<(), Error>(())
+        };
+        let mut start = 0;
+        while start < len {
+            let n = chunk_bytes.min(len - start);
+            let chunk = device.acquire_staging(n)?;
+            let s = src.range(src_offset + start, n)?;
+            self.memcpy(&[src, &chunk], chunk.ptr, s, n, sys::hipMemcpyDeviceToHost)?;
+            pending.push_back((chunk, start, n));
+            if pending.len() >= 2 {
+                drain(pending.pop_front().expect("non-empty"), &mut out)?;
+            }
+            start += n;
+        }
+        while let Some(piece) = pending.pop_front() {
+            drain(piece, &mut out)?;
+        }
+        Ok(out)
     }
 }

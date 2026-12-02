@@ -124,6 +124,7 @@ pub(crate) type FunctionKey = ([u8; 32], [u8; 32]);
 pub(crate) struct DeviceInner {
     pub(crate) info: DeviceInfo,
     pub(crate) allocator: Mutex<AllocatorState>,
+    pub(crate) staging: Mutex<crate::staging::StagingLedger<crate::completion::Completion>>,
     pub(crate) modules: Mutex<HashMap<[u8; 32], Arc<Module>>>,
     /// Loaded functions keyed by source digest and compile-options digest.
     pub(crate) functions: Mutex<HashMap<FunctionKey, Function>>,
@@ -190,6 +191,7 @@ impl Device {
         Ok(DeviceInner {
             info,
             allocator: Mutex::new(AllocatorState::new(ordinal)),
+            staging: Mutex::new(Default::default()),
             modules: Mutex::new(HashMap::new()),
             functions: Mutex::new(HashMap::new()),
             blas: OnceLock::new(),
