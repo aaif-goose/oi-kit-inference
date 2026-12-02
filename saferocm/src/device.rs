@@ -7,6 +7,7 @@ use saferocm_sys as sys;
 use crate::error::{c_string, hip_check, Result};
 use crate::kernel::Module;
 use crate::memory::AllocatorState;
+use crate::sync::lock;
 
 /// Versions of the loaded ROCm libraries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,8 +126,9 @@ pub(crate) struct DeviceInner {
     pub(crate) blas: OnceLock<std::result::Result<crate::gemm::BlasHandle, String>>,
 }
 
-/// A HIP device. Cloning is cheap; all clones share one allocator, module
-/// table and hipBLASLt handle.
+/// A HIP device. Every `Device` for one ordinal shares one process-wide
+/// state: allocator, module table and hipBLASLt handle. That state lives for
+/// the rest of the process once a device is first opened.
 ///
 /// Every operation that touches native state first selects this device for
 /// the calling thread, so no API depends on the thread's current device.
@@ -149,28 +151,41 @@ impl fmt::Debug for Device {
 
 impl PartialEq for Device {
     fn eq(&self, other: &Self) -> bool {
-        self.ordinal() == other.ordinal()
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 }
 
 impl Eq for Device {}
 
 impl Device {
-    /// Opens device `ordinal` and reads its properties.
+    /// Opens device `ordinal`. The first call for an ordinal reads its
+    /// properties and creates the device's shared state; later calls return
+    /// handles to that same state.
     pub fn new(ordinal: usize) -> Result<Self> {
         let ordinal = i32::try_from(ordinal)
             .map_err(|_| crate::Error::InvalidArgument("device ordinal".into()))?;
+        static REGISTRY: OnceLock<Mutex<HashMap<i32, Arc<DeviceInner>>>> = OnceLock::new();
+        let mut registry = lock(REGISTRY.get_or_init(Default::default));
+        if let Some(inner) = registry.get(&ordinal) {
+            return Ok(Self {
+                inner: Arc::clone(inner),
+            });
+        }
+        let inner = Arc::new(Self::open(ordinal)?);
+        registry.insert(ordinal, Arc::clone(&inner));
+        Ok(Self { inner })
+    }
+
+    fn open(ordinal: i32) -> Result<DeviceInner> {
         let hip = sys::hip()?;
         // SAFETY: plain call with a value argument.
         hip_check(unsafe { hip.hipSetDevice(ordinal) }, "hipSetDevice")?;
         let info = query_info(ordinal)?;
-        Ok(Self {
-            inner: Arc::new(DeviceInner {
-                info,
-                allocator: Mutex::new(AllocatorState::new(ordinal)),
-                modules: Mutex::new(HashMap::new()),
-                blas: OnceLock::new(),
-            }),
+        Ok(DeviceInner {
+            info,
+            allocator: Mutex::new(AllocatorState::new(ordinal)),
+            modules: Mutex::new(HashMap::new()),
+            blas: OnceLock::new(),
         })
     }
 
