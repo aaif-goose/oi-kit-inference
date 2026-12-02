@@ -111,7 +111,9 @@ cache bound alone. On
 cache and retries once; if that fails, the error is returned
 (`Error::is_out_of_memory`) and the allocator stays usable.
 
-`DeviceBuffer` is reference-counted. Each submission that uses a buffer
+`DeviceBuffer` is reference-counted; recorded uses hold no handle, so
+`DeviceBuffer::is_exclusive` tells an owner that no other handle can
+observe an in-place write. Each submission that uses a buffer
 stores its sequence number as that stream's last use, keeping the maximum
 per stream, so concurrent submitters cannot replace a newer use with an
 older one; uses whose stream already completed past them are dropped. When

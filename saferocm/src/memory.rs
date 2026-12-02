@@ -613,6 +613,14 @@ impl DeviceBuffer {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    /// Whether this is the only handle to the allocation. Recorded uses do
+    /// not hold handles, so an exclusive owner can write the allocation
+    /// without any other holder observing the change; pending reads of
+    /// earlier work are still ordered before the write.
+    pub fn is_exclusive(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
+    }
+
     /// Checks that `offset..offset + bytes` lies within the buffer and
     /// returns the device address of `offset`.
     pub(crate) fn range(&self, offset: usize, bytes: usize) -> Result<usize> {
