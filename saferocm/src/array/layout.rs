@@ -397,3 +397,49 @@ impl Layout {
         Ok(layout)
     }
 }
+
+/// Element geometry shared by the operands of one elementwise launch:
+/// broadcast output shape and per-operand strides, with dimensions of size
+/// 1 dropped and dimensions merged where every operand allows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Collapsed {
+    pub dims: Vec<usize>,
+    /// `strides[k][d]` for operand `k`.
+    pub strides: Vec<Vec<i64>>,
+}
+
+impl Collapsed {
+    /// `layouts` must all have `shape`.
+    pub fn new(shape: &[usize], layouts: &[Layout]) -> Self {
+        let mut dims: Vec<usize> = Vec::new();
+        let mut strides: Vec<Vec<i64>> = vec![Vec::new(); layouts.len()];
+        for (d, &dim) in shape.iter().enumerate() {
+            if dim == 1 {
+                continue;
+            }
+            let mergeable = dims.last().is_some_and(|_| {
+                layouts.iter().enumerate().all(|(k, layout)| {
+                    let previous = *strides[k].last().unwrap_or(&0);
+                    previous == layout.strides[d].saturating_mul(dim as i64)
+                })
+            });
+            if mergeable {
+                *dims.last_mut().expect("checked non-empty") *= dim;
+                for (k, layout) in layouts.iter().enumerate() {
+                    *strides[k].last_mut().expect("same length as dims") = layout.strides[d];
+                }
+            } else {
+                dims.push(dim);
+                for (k, layout) in layouts.iter().enumerate() {
+                    strides[k].push(layout.strides[d]);
+                }
+            }
+        }
+        Self { dims, strides }
+    }
+
+    /// Whether every operand reads element `i` at its offset plus `i`.
+    pub fn is_flat(&self) -> bool {
+        self.dims.len() <= 1 && self.strides.iter().all(|s| s.iter().all(|&x| x == 1))
+    }
+}

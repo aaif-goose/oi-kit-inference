@@ -111,6 +111,87 @@ arguments are kept and recorded as used by the launch. `Function::launch`
 is `unsafe` because the argument list cannot be checked against the kernel
 signature. The crate's own kernels in `kernels` have safe launchers.
 
+## Arrays
+
+`array::Array` is a shared `DeviceBuffer`, a `DType` and a `Layout`: shape,
+signed element strides and an element offset, up to rank 8
+(`array::MAX_RANK`). All size and offset arithmetic is checked, and every
+constructor verifies that the elements the layout addresses lie within the
+buffer. Views clone the buffer handle rather than allocate, so the uses any
+view records keep the one allocation alive until that work completes.
+Arrays are immutable values: every operator writes a new contiguous
+output.
+
+- **Construction and transfer.** `empty` allocates; `zeros` enqueues a
+  memset; `full` enqueues a fill kernel with the value cast by the rules
+  below. `from_bytes`, `from_slice` and `from_bools` copy the host data into
+  a new pinned buffer and enqueue an asynchronous copy, so the host slice
+  need not outlive the call and nothing waits; the pinned buffer is freed
+  through the deferred queue once the copy completes. Bool bytes must be 0
+  or 1. `to_bytes`, `to_vec` and `to_bools` make the array contiguous if
+  needed, copy through pinned memory and wait.
+- **Views.** `reshape` (only when the strides can express the new shape,
+  otherwise a `Layout` error so the caller decides to copy), `permute`,
+  `transpose`, `slice` with any positive step, `narrow`, `expand_dims`,
+  `squeeze` and `broadcast_to` (stride 0). `is_contiguous` means row-major
+  without gaps, ignoring size-1 dimensions; `contiguous` copies only when
+  that does not hold.
+- **Operators.** `unary` (`UnaryOp`), `binary` and `binary_scalar`
+  (`BinaryOp`, including comparisons to Bool and logical `And`/`Or`),
+  `where_select` on a Bool condition, and `cast` between any two dtypes.
+  Operands broadcast NumPy-style. Dtypes are never promoted implicitly:
+  binary operands and the two `where` branches must share a dtype, and
+  `UnaryOp::supports`/`BinaryOp::supports` list the dtypes of each
+  operator. Shape, dtype and device errors (`ShapeMismatch`,
+  `DTypeMismatch`, `UnsupportedDType`, `Layout`, `DeviceMismatch`) are
+  raised before anything is enqueued.
+
+### Kernel strategy
+
+Each operator family (unary, binary, `where`, cast, fill) is one template
+instantiated per element type, operator, value class and rank bucket;
+`where`, copies and fill move elements as the unsigned type of the same
+size. Before a launch, the operands are broadcast to the output shape, and
+dimensions of size 1 are dropped and adjacent dimensions merged wherever
+every operand allows. If every operand is then a flat run with stride 1,
+the contiguous path (bucket 0) indexes by the flat position. Otherwise the
+strided path (bucket 4 or 8, the smallest that holds the collapsed rank)
+receives the output shape and every operand's strides by value in a
+`#[repr(C)]` struct, padded with leading size-1 dimensions, and decomposes
+the flat index. Operand pointers carry the element offset. Launches use
+eight wavefronts per block from the device's reported wavefront size (32
+on RDNA, 64 on CDNA), at most 32 blocks per multiprocessor and a
+grid-stride loop with 64-bit indices. Launches go through
+`Function::launch`, so every buffer use is recorded on the stream's
+timeline. `ElementwiseKernel::catalogue` lists every instantiation and
+`ElementwiseKernel::source` gives its source, so `KernelCompiler::compile`
+can build all of them for any target without a device. hipRTC serializes
+compilations within a process, so bulk compilation parallelizes across
+processes sharing the disk cache.
+
+### Numeric rules
+
+- **Floats.** F16, BF16 and F32 operands are widened to `float`, computed
+  in `float` and rounded once to the output dtype (round to nearest, ties
+  to even). F64 computes in `double`. Floating-point contraction is
+  disabled. `max`/`min` return NaN when either operand is NaN; `sign`
+  passes zeros and NaN through. Transcendentals and `sqrt`, `rsqrt`,
+  `recip`, `div` use the device math library and are not guaranteed to be
+  correctly rounded.
+- **Integers.** Arithmetic wraps (two's complement), including `neg` and
+  `abs` of the minimum and `square`. Division truncates toward zero;
+  `x / 0` is 0 and `MIN / -1` is `MIN`.
+- **Comparisons** compare exact values; any comparison with NaN is false
+  except `ne`. Bool compares as 0 and 1.
+- **Casts.** Into a float type: one correctly rounded step (ties to even),
+  including from F64 and from 64-bit integers into F16 and BF16, which go
+  through `float` with round-to-odd so that the second rounding is exact;
+  overflow gives infinity and NaN stays NaN (payload unspecified). Float
+  into integer: truncation toward zero, saturating at the type's bounds,
+  NaN to 0. Integer into integer: wrapping. Into Bool: nonzero (including
+  NaN) is 1. From Bool: 0 or 1. `Scalar::to_bits` applies the same rules
+  on the host.
+
 ## GEMM
 
 `Gemm::matmul` computes the row-major batched, strided

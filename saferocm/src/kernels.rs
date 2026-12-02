@@ -69,10 +69,10 @@ extern "C" __global__ void ENTRY(
 }
 "#;
 
-type SourceTable = Mutex<HashMap<Vec<(String, TemplateArg)>, &'static KernelSource>>;
+pub(crate) type SourceTable = Mutex<HashMap<Vec<(String, TemplateArg)>, &'static KernelSource>>;
 
 /// Instantiates `template` once per parameter set for the process.
-fn instantiated(
+pub(crate) fn instantiated(
     table: &'static OnceLock<SourceTable>,
     template: &str,
     base: &str,
