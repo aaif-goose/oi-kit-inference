@@ -393,6 +393,22 @@ instantiation per input dtype, weight dtype and scaling (17).
 scale mode (30), `LayerNormKernel` per input dtype, affine dtype, form
 and rounding (52).
 
+### Gated product
+
+`gated_product(up, params)` computes `activation(gate) * up` for a gate
+and `up` of one float dtype (F32, F16, BF16, F64), broadcast together and
+read through any strides, as a new contiguous array in one launch over
+the elementwise geometry. The optional gate bound (`min`), up bound
+(`max` with `-bound` then `min` with `bound`, NaN propagating as the
+elementwise operators do) and nonzero up offset apply first; then
+`GateActivation::Silu` (`gate / (1 + exp(-gate))`), `Sigmoid` (`gate *
+sigmoid(gate * multiplier)`, or `(gate * up) * sigmoid(...)` with
+`multiply_first`), `GeluErf` or `GeluTanh` (the unary operators'
+formulas), and the product with `up`. Each step computes in `float`
+(`double` for F64) and rounds to the dtype where the separate operations
+would, bounds and offset included. `GatedKernel` has one instantiation
+per dtype and rank bucket: 12.
+
 ### Matrix products and convolutions
 
 `Gemm::array_matmul` and `Gemm::array_matmul_into` (and `Array::matmul`,
