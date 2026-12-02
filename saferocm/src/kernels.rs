@@ -8,21 +8,11 @@ use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::kernel::{
-    check_extent, CacheOutcome, KernelArgs, KernelCompiler, KernelSource, KernelTemplate,
-    LaunchConfig, TemplateArg,
+    KernelArgs, KernelCompiler, KernelSource, KernelTemplate, LaunchConfig, TemplateArg,
 };
 use crate::memory::DeviceBuffer;
 use crate::stream::Stream;
 use crate::sync::lock;
-
-const AXPY_TEMPLATE: &str = r#"
-extern "C" __global__ void ENTRY(T* y, const T* x, float a, unsigned int n) {
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        y[i] = T_FROM_F32(a * T_TO_F32(x[i]) + T_TO_F32(y[i]));
-    }
-}
-"#;
 
 /// Strided batched GEMM, one 16x16 output tile per block. Operand element
 /// `(i, p)` of batch `z` lives at `z * batch + i * row + p * col`, which
@@ -122,17 +112,6 @@ pub(crate) fn instantiated(
     Ok(source)
 }
 
-/// The `y = a * x + y` kernel for `dtype`.
-pub fn axpy_source(dtype: DType) -> Result<&'static KernelSource> {
-    static TABLE: OnceLock<SourceTable> = OnceLock::new();
-    instantiated(
-        &TABLE,
-        AXPY_TEMPLATE,
-        "saferocm_axpy",
-        &[("T", TemplateArg::Type(dtype))],
-    )
-}
-
 /// The dtypes of the fallback GEMM kernel: [`DType::GEMM`] and F64.
 pub const FALLBACK_GEMM_DTYPES: [DType; 4] = [DType::F32, DType::F16, DType::BF16, DType::F64];
 
@@ -156,36 +135,14 @@ pub fn gemm_fallback_source(dtype: DType) -> Result<&'static KernelSource> {
 }
 
 /// Every kernel source the crate ships, for ahead-of-time compilation
-/// checks: AXPY for F32 and the GEMM fallback for every dtype it supports.
+/// checks: the matrix-product and convolution kernels of
+/// [`crate::array::LinalgKernel::catalogue`].
 pub fn shipped_sources() -> Result<Vec<&'static KernelSource>> {
-    let mut sources = vec![axpy_source(DType::F32)?];
-    for dtype in FALLBACK_GEMM_DTYPES {
-        sources.push(gemm_fallback_source(dtype)?);
+    let mut sources = Vec::new();
+    for kernel in crate::array::LinalgKernel::catalogue() {
+        sources.push(kernel.source()?);
     }
     Ok(sources)
-}
-
-/// Computes `y[i] = a * x[i] + y[i]` for the first `n` `f32` elements.
-pub fn axpy_f32(
-    stream: &Stream,
-    compiler: &KernelCompiler,
-    a: f32,
-    x: &DeviceBuffer,
-    y: &DeviceBuffer,
-    n: usize,
-) -> Result<(Completion, CacheOutcome)> {
-    check_extent(x.len(), 0, n, 4)?;
-    check_extent(y.len(), 0, n, 4)?;
-    let count = u32::try_from(n).map_err(|_| Error::Overflow("axpy element count"))?;
-    let (function, outcome) = stream
-        .device()
-        .load_kernel(axpy_source(DType::F32)?, compiler)?;
-    let mut args = KernelArgs::new();
-    args.buffer(y).buffer(x).value(a).value(count);
-    // SAFETY: the arguments match the kernel signature and both buffers hold
-    // at least `n` floats, the only elements the kernel touches.
-    let completion = unsafe { function.launch(stream, LaunchConfig::linear(n, 256)?, &args)? };
-    Ok((completion, outcome))
 }
 
 /// Operand geometry for [`launch_gemm_fallback`]: each operand is a buffer,

@@ -20,9 +20,9 @@ use std::time::Instant;
 
 use half::{bf16, f16};
 use saferocm::{
-    kernels, sys, CacheOutcome, Completion, DType, Device, DeviceBuffer, Gemm, GemmPath,
+    kernels, sys, Array, CacheOutcome, Completion, DType, Device, DeviceBuffer, Gemm, GemmPath,
     GemmPolicy, KernelArgs, KernelCompiler, KernelSource, KernelTemplate, KernelValue,
-    LaunchConfig, MatmulSpec, PinnedBuffer, Stream, TemplateArg,
+    LaunchConfig, Layout, PinnedBuffer, Stream, TemplateArg,
 };
 
 type Failure = Box<dyn std::error::Error>;
@@ -103,8 +103,8 @@ fn compile_only(archs: &[String]) -> Result<ExitCode, Failure> {
         let first = KernelCompiler::new(dir.clone());
         let second = KernelCompiler::new(dir.clone());
         let sources = kernels::shipped_sources()?;
-        let packing = packing_source()?;
-        for source in sources.into_iter().chain([&packing]) {
+        let (axpy, packing) = (axpy_source()?, packing_source()?);
+        for source in sources.into_iter().chain([&axpy, &packing]) {
             let (object, outcome) = first.compile(source, &arch)?;
             let (_, again) = first.compile(source, &arch)?;
             let (_, fresh) = second.compile(source, &arch)?;
@@ -156,10 +156,11 @@ fn check_device(device: &Device) -> Result<(), Failure> {
         info.multiprocessor_count
     );
     let stream = Stream::new(device)?;
+    let axpy = axpy_source()?;
 
-    transfers_and_kernel(device, &stream)?;
+    transfers_and_kernel(device, &stream, &axpy)?;
     events_and_retirement(device, &stream)?;
-    timeline(device, &stream)?;
+    timeline(device, &stream, &axpy)?;
     retention(device, &stream)?;
     argument_packing(device, &stream)?;
     gemms(device, &stream)?;
@@ -171,7 +172,49 @@ fn check_device(device: &Device) -> Result<(), Failure> {
     Ok(())
 }
 
-fn transfers_and_kernel(device: &Device, stream: &Stream) -> Result<(), Failure> {
+const AXPY_TEMPLATE: &str = r#"
+extern "C" __global__ void ENTRY(T* y, const T* x, float a, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        y[i] = T_FROM_F32(a * T_TO_F32(x[i]) + T_TO_F32(y[i]));
+    }
+}
+"#;
+
+/// The `y = a * x + y` kernel for F32.
+fn axpy_source() -> Result<KernelSource, Failure> {
+    Ok(KernelTemplate::new("saferocm_axpy", AXPY_TEMPLATE)
+        .instantiate(&[("T", TemplateArg::Type(DType::F32))])?)
+}
+
+/// Computes `y[i] = a * x[i] + y[i]` for the first `n` elements with the
+/// AXPY kernel loaded through `compiler`.
+fn axpy_f32(
+    stream: &Stream,
+    compiler: &KernelCompiler,
+    source: &KernelSource,
+    a: f32,
+    x: &DeviceBuffer,
+    y: &DeviceBuffer,
+    n: usize,
+) -> Result<(Completion, CacheOutcome), Failure> {
+    if x.len() < n * 4 || y.len() < n * 4 {
+        return Err("axpy operands are too short".into());
+    }
+    let (function, outcome) = stream.device().load_kernel(source, compiler)?;
+    let mut args = KernelArgs::new();
+    args.buffer(y).buffer(x).value(a).value(u32::try_from(n)?);
+    // SAFETY: the arguments match the kernel's parameters and both buffers
+    // hold at least `n` floats, the only elements the kernel touches.
+    let completion = unsafe { function.launch(stream, LaunchConfig::linear(n, 256)?, &args)? };
+    Ok((completion, outcome))
+}
+
+fn transfers_and_kernel(
+    device: &Device,
+    stream: &Stream,
+    axpy: &KernelSource,
+) -> Result<(), Failure> {
     let n = 1000usize;
     let x: Vec<f32> = (0..n).map(|i| i as f32).collect();
     let mut pinned = PinnedBuffer::new(device, n * 4)?;
@@ -190,12 +233,12 @@ fn transfers_and_kernel(device: &Device, stream: &Stream) -> Result<(), Failure>
     let dir = std::env::temp_dir().join(format!("saferocm-smoke-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cold = KernelCompiler::new(Some(dir.clone()));
-    let (_, first) = kernels::axpy_f32(stream, &cold, 2.0, &dx, &dy, n)?;
-    let (_, second) = kernels::axpy_f32(stream, &cold, 2.0, &dx, &dy, n)?;
+    let (_, first) = axpy_f32(stream, &cold, axpy, 2.0, &dx, &dy, n)?;
+    let (_, second) = axpy_f32(stream, &cold, axpy, 2.0, &dx, &dy, n)?;
     let warm = KernelCompiler::new(Some(dir.clone()));
-    let (_, third) = kernels::axpy_f32(stream, &warm, 2.0, &dx, &dy, n)?;
+    let (_, third) = axpy_f32(stream, &warm, axpy, 2.0, &dx, &dy, n)?;
     let started = Instant::now();
-    let (_, disk) = warm.compile(kernels::axpy_source(DType::F32)?, &device.target_arch())?;
+    let (_, disk) = warm.compile(axpy, &device.target_arch())?;
     let disk_ms = started.elapsed().as_secs_f64() * 1e3;
     println!(
         "SUMMARY hiprtc first={} second={} new_compiler={} new_compiler_compile={} ({disk_ms:.1} ms)",
@@ -280,21 +323,21 @@ fn events_and_retirement(device: &Device, stream: &Stream) -> Result<(), Failure
 
 /// Many tiny submissions: reports host submission overhead and checks that
 /// the number of recorded events stays bounded.
-fn timeline(device: &Device, stream: &Stream) -> Result<(), Failure> {
+fn timeline(device: &Device, stream: &Stream, axpy: &KernelSource) -> Result<(), Failure> {
     let launches = 20_000usize;
     let x = device.allocate_elements::<f32>(1)?;
     let y = device.allocate_elements::<f32>(1)?;
     stream.memset(&x, 0, 4, 0)?;
     stream.memset(&y, 0, 4, 0)?;
     let compiler = KernelCompiler::global();
-    kernels::axpy_f32(stream, &compiler, 1.0, &x, &y, 1)?
+    axpy_f32(stream, &compiler, axpy, 1.0, &x, &y, 1)?
         .0
         .wait()?;
     let before = device.event_stats();
     let started = Instant::now();
     let mut max_pending = 0;
     for i in 0..launches {
-        let (completion, _) = kernels::axpy_f32(stream, &compiler, 1.0, &x, &y, 1)?;
+        let (completion, _) = axpy_f32(stream, &compiler, axpy, 1.0, &x, &y, 1)?;
         if i % 64 == 0 {
             // Observing a completion records an event lazily.
             completion.is_complete()?;
@@ -505,20 +548,36 @@ fn download_as(
     })
 }
 
-fn reference(spec: &MatmulSpec, a: &[f32], b: &[f32], c0: &[f32]) -> Vec<f32> {
-    let (m, n, k) = (spec.m, spec.n, spec.k);
+/// One GEMM case: `C = ALPHA * op(A) * op(B) + BETA * C` with `op(A)`
+/// `m x k`, `op(B)` `k x n` and `batch` batches; a transposed operand is
+/// stored as its transpose.
+#[derive(Clone, Copy)]
+struct Case {
+    m: usize,
+    n: usize,
+    k: usize,
+    batch: usize,
+    transpose_a: bool,
+    transpose_b: bool,
+}
+
+const ALPHA: f32 = 0.75;
+const BETA: f32 = 0.5;
+
+fn reference(case: Case, a: &[f32], b: &[f32], c0: &[f32]) -> Vec<f32> {
+    let Case { m, n, k, .. } = case;
     let mut c = c0.to_vec();
-    for z in 0..spec.batch {
+    for z in 0..case.batch {
         for i in 0..m {
             for j in 0..n {
                 let mut acc = 0.0f64;
                 for p in 0..k {
-                    let av = if spec.transpose_a {
+                    let av = if case.transpose_a {
                         a[z * m * k + p * m + i]
                     } else {
                         a[z * m * k + i * k + p]
                     };
-                    let bv = if spec.transpose_b {
+                    let bv = if case.transpose_b {
                         b[z * k * n + j * k + p]
                     } else {
                         b[z * k * n + p * n + j]
@@ -526,11 +585,31 @@ fn reference(spec: &MatmulSpec, a: &[f32], b: &[f32], c0: &[f32]) -> Vec<f32> {
                     acc += f64::from(av) * f64::from(bv);
                 }
                 let index = z * m * n + i * n + j;
-                c[index] = spec.alpha * acc as f32 + spec.beta * c0[index];
+                c[index] = ALPHA * acc as f32 + BETA * c0[index];
             }
         }
     }
     c
+}
+
+/// A contiguous `[batch, rows, cols]` array over `buffer`, viewed as its
+/// `[batch, cols, rows]` transpose when `transpose` is set.
+fn operand(
+    buffer: &DeviceBuffer,
+    dtype: DType,
+    [batch, rows, cols]: [usize; 3],
+    transpose: bool,
+) -> Result<Array, Failure> {
+    let array = Array::from_buffer(
+        buffer.clone(),
+        dtype,
+        Layout::contiguous(&[batch, rows, cols], 0)?,
+    )?;
+    Ok(if transpose {
+        array.transpose(1, 2)?
+    } else {
+        array
+    })
 }
 
 fn gemms(device: &Device, stream: &Stream) -> Result<(), Failure> {
@@ -545,10 +624,6 @@ fn gemms(device: &Device, stream: &Stream) -> Result<(), Failure> {
     ];
     let mut failures = 0;
     let auto = Gemm::new(device);
-    match auto.hipblaslt_version() {
-        Ok(version) => println!("SUMMARY hipblaslt version={version}"),
-        Err(error) => println!("SUMMARY hipblaslt unavailable error={error}"),
-    }
     let fallback = Gemm::new(device).with_policy(GemmPolicy::FallbackOnly);
     let mut rng = Rng(0x5eed);
     for dtype in DType::GEMM {
@@ -558,12 +633,14 @@ fn gemms(device: &Device, stream: &Stream) -> Result<(), Failure> {
             _ => (1e-1, 2e-2),
         };
         for &(m, n, k, batch, ta, tb) in shapes {
-            let mut spec = MatmulSpec::new(dtype, m, n, k);
-            spec.batch = batch;
-            spec.transpose_a = ta;
-            spec.transpose_b = tb;
-            spec.alpha = 0.75;
-            spec.beta = 0.5;
+            let case = Case {
+                m,
+                n,
+                k,
+                batch,
+                transpose_a: ta,
+                transpose_b: tb,
+            };
             let a: Vec<f32> = (0..batch * m * k).map(|_| rng.next()).collect();
             let b: Vec<f32> = (0..batch * k * n).map(|_| rng.next()).collect();
             let c: Vec<f32> = (0..batch * m * n).map(|_| rng.next()).collect();
@@ -571,12 +648,17 @@ fn gemms(device: &Device, stream: &Stream) -> Result<(), Failure> {
             let db = device.allocate(b.len() * dtype.size())?;
             let a = upload_as(stream, dtype, &a, &da)?;
             let b = upload_as(stream, dtype, &b, &db)?;
+            let a_stored = if ta { [batch, k, m] } else { [batch, m, k] };
+            let b_stored = if tb { [batch, n, k] } else { [batch, k, n] };
+            let lhs = operand(&da, dtype, a_stored, ta)?;
+            let rhs = operand(&db, dtype, b_stored, tb)?;
             for (label, gemm) in [("auto", &auto), ("fallback", &fallback)] {
                 let dc = device.allocate(c.len() * dtype.size())?;
                 let c0 = upload_as(stream, dtype, &c, &dc)?;
-                let expected = reference(&spec, &a, &b, &c0);
+                let expected = reference(case, &a, &b, &c0);
+                let mut out = operand(&dc, dtype, [batch, m, n], false)?;
                 let started = Instant::now();
-                let outcome = gemm.matmul(stream, &spec, &da, &db, &dc);
+                let outcome = gemm.array_matmul_into(stream, &lhs, &rhs, &mut out, ALPHA, BETA);
                 let (path, ok, worst) = match outcome {
                     Ok((event, path)) => {
                         event.wait()?;

@@ -222,6 +222,69 @@ view of a larger buffer.
   `[pages, page_size, ..]` pool through `take` on axis 0 and returns the
   first `tokens` rows of the contiguous result.
 
+### Matrix products and convolutions
+
+`Gemm::array_matmul` and `Gemm::array_matmul_into` (and `Array::matmul`,
+`Array::matmul_into` with the default policy) compute `alpha * A @ B +
+beta * C` for `A` `[..., m, k]` and `B` `[..., k, n]` of rank 2 or more,
+with NumPy-style broadcast batch dimensions, in F32, F16, BF16 (hipBLASLt,
+then the fallback kernel) or F64 (fallback kernel). All operands share one
+dtype. The destination is any non-overlapping strided view whose shape is
+the broadcast batch shape plus `[m, n]`; it must not share bytes with `A`
+or `B`, and with `beta == 0` it is not read. An empty reduction (`k == 0`)
+writes `beta * C`. `Gemm::linear` (`Array::linear`) computes `x @ wᵀ + b`
+for `x` `[..., in]`, `w` `[out, in]` and an optional `b` `[out]`: `x` is
+viewed as `[rows, in]` when its strides allow, otherwise its batch
+dimensions stay batch dimensions with `w` broadcast, `wᵀ` is a view, and
+the bias runs as hipBLASLt's bias epilogue or in the fallback kernel's
+store, so the result is rounded once.
+
+Operands are mapped onto GEMM calls as follows; only the cases marked
+"copy" move data.
+
+| Operand layout (last two dims) | Mapping |
+| --- | --- |
+| `A`/`B` with unit column stride, row stride at least the column count | operation N, leading dimension = row stride |
+| `A`/`B` with unit row stride, column stride at least the row count (a transposed view) | operation T, leading dimension = column stride |
+| `A`/`B` with a single row or column | either form, any stride |
+| `A`/`B` with neither unit stride, a broadcast (stride 0) or negative matrix stride, an overlapping leading dimension, or a negative batch stride | copy: `contiguous()` of the unbroadcast operand |
+| `C` with unit column stride and row stride at least `n` | written directly |
+| `C` with unit row stride (a transposed view), no bias | problem transposed: `Cᵀ = Bᵀ Aᵀ` written directly |
+| any other `C` (or transposed `C` with a bias), including negative strides | copy: computed into a contiguous temporary (initialized from `C` when `beta != 0`) and copied into `C` |
+
+Batch dimensions of `A`, `B` and `C` (after broadcasting `A` and `B` to
+the batch shape) drop size-1 dimensions and merge adjacent dimensions
+whenever all three operands' strides allow. The innermost merged dimension
+is the strided batch of one GEMM call, with batch stride 0 for an operand
+broadcast along it; any outer dimensions are looped with one call each
+(for example `[b, h, m, k] @ [b, 1, k, n]`, where `B` is broadcast over
+`h` but not over `b`). hipBLASLt is asked to run stride-0 batches like
+any other; if it reports no algorithm the fallback kernel runs them. The
+returned `GemmPath` is the fallback if any call fell back.
+
+`Gemm::conv1d`, `Gemm::conv_transpose1d` and `Gemm::conv2d` take
+channels-last inputs (NLC `[batch, length, channels]`, NHWC) with any
+strides, the layout the consumer's `conv1d` uses, and write new contiguous
+outputs in the same convention. Weights are `[out, k, in / groups]` and
+`[out, kh, kw, in / groups]`; transposed weights are `[out / groups, k,
+in]`. Stride, padding, dilation and groups (input and output channels
+divisible by `groups`) are supported in every form, and the transposed
+form takes `output_padding` below the stride or dilation. Convolutions
+with one input channel per group and several groups (depthwise, also with
+a channel multiplier) run a direct kernel that reads input and weight
+through their strides and accumulates in F32 (F64). Pointwise ones (one
+tap, unit stride, no padding, one group) are one GEMM on the input viewed
+as `[positions, channels]`. All others run im2col into a workspace from
+the device allocator (`[positions, groups, taps x channels per group]`,
+at most `CONV_WORKSPACE_LIMIT` = 64 MiB, processing output positions in
+chunks) and one strided batched GEMM over the groups writing the output
+in place. A transposed convolution uses im2col in gather form: each output
+position and tap reads the input position that reaches it, or zero, so
+the result is rounded once like a forward convolution and needs no atomic
+scatter. The weight is reshaped by view; it is copied only when its
+strides cannot express `[groups, out per group, taps x channels]`, which
+for transposed convolutions with more than one group is always.
+
 ### Kernel strategy
 
 Each operator family (unary, binary, cast, copy, `where`, fill) is one
@@ -250,6 +313,10 @@ family (`IndexKernel::catalogue`, 175 instantiations) has only strided
 rank buckets 4 and 8; gather, overwrite scatter and padding are
 instantiated per storage width and index dtype, atomic-add scatter per
 dtype and index dtype. hipRTC serializes
+can build all of them for any target without a device;
+`LinalgKernel::catalogue` does the same for the fallback GEMM, im2col and
+direct convolution kernels (one instantiation per dtype in
+`LINALG_DTYPES`), which `kernels::shipped_sources` includes. hipRTC serializes
 compilations within a process, so bulk compilation parallelizes across
 processes sharing the disk cache.
 
@@ -278,10 +345,9 @@ processes sharing the disk cache.
 
 ## GEMM
 
-`Gemm::matmul` computes the row-major batched, strided
-`C = alpha * op(A) * op(B) + beta * C` for F32, F16 and BF16 (`DType::GEMM`)
-with F32 accumulation on raw buffers; the array layer's matrix products and
-convolutions (below) use the same engine on strided operands. hipBLASLt is
+`Gemm` computes the row-major batched, strided `C = alpha * A B + beta * C`
+for F32, F16 and BF16 (`DType::GEMM`) with F32 accumulation for the array
+layer's matrix products and convolutions (see Arrays). hipBLASLt is
 column-major, so the row-major `C = A B` runs as `Cᵀ = Bᵀ Aᵀ` with the
 operands swapped: an operand with unit column stride is passed as its
 transpose with operation N, one with unit row stride as itself with
@@ -342,10 +408,12 @@ a device's handle are serialized.
 devices. On a GPU it exercises transfers, a hipRTC kernel with cold, loaded
 and on-disk cache hits, deferred retirement, cross-stream waits, 20,000
 tiny launches with the per-launch submission time and the number of
-recorded events, retention until an aggregated completion, argument packing with a by-value struct and f16/bf16 scalars, and GEMM for every GEMM dtype on both
-paths against a host reference. With `--compile-only <arch>...` it compiles
-every shipped kernel and the smoke kernels without a device. It exits with
-3 when no device is present.
+recorded events, retention until an aggregated completion, argument
+packing with a by-value struct and f16/bf16 scalars, and GEMM on arrays
+(plain and transposed views) for every GEMM dtype on both paths against a
+host reference. With `--compile-only <arch>...` it compiles every shipped
+kernel and the smoke kernels without a device. It exits with 3 when no
+device is present.
 `scripts/rocm-gpu-check.sh <rocm-prefix>` builds and runs it against one
 ROCm installation and prints a summary.
 

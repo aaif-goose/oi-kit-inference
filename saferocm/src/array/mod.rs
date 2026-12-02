@@ -46,9 +46,12 @@
 //! waiting, except readbacks to the host. Shape, dtype, aliasing and device
 //! checks happen before anything is enqueued.
 
+mod conv;
 mod indexing;
 mod kernels;
 mod layout;
+mod linalg;
+mod linalg_kernels;
 mod scalar;
 
 use crate::completion::Completion;
@@ -65,6 +68,9 @@ pub use kernels::{
 };
 pub use layout::{broadcast_shapes, element_count, Layout, MAX_RANK};
 pub use scalar::Scalar;
+
+pub use conv::{Conv1dParams, Conv2dParams, ConvTranspose1dParams, CONV_WORKSPACE_LIMIT};
+pub use linalg_kernels::{LinalgKernel, LINALG_DTYPES};
 
 use layout::Collapsed;
 
