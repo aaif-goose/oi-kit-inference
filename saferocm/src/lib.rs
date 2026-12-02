@@ -16,6 +16,7 @@ mod gemm;
 mod kernel;
 pub mod kernels;
 mod memory;
+mod staging;
 mod stream;
 mod sync;
 mod timeline;

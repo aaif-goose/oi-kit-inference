@@ -55,7 +55,7 @@ use crate::device::Device;
 use crate::dtype::{DType, Element};
 use crate::error::{mul, Error, Result};
 use crate::kernel::{KernelArgs, KernelCompiler, KernelValue, LaunchConfig};
-use crate::memory::{as_bytes, as_bytes_mut, DeviceBuffer, PinnedBuffer};
+use crate::memory::{as_bytes, as_bytes_mut, DeviceBuffer};
 use crate::stream::Stream;
 
 pub use kernels::{
@@ -166,9 +166,10 @@ impl Array {
     /// A new array from raw element bytes in row-major order. Bool bytes
     /// must be 0 or 1.
     ///
-    /// The bytes are staged in a pinned buffer and copied asynchronously, so
-    /// `bytes` need not outlive the call and the host does not wait for the
-    /// copy; the pinned buffer is released once the copy completes.
+    /// The bytes are copied into the device's pinned staging pool before
+    /// this returns and uploaded asynchronously, so `bytes` need not
+    /// outlive the call; the host waits only while the pool is at its cap
+    /// (see [`Device::set_staging_limits`]).
     pub fn from_bytes(
         stream: &Stream,
         dtype: DType,
@@ -188,11 +189,7 @@ impl Array {
                 "Bool elements must be 0 or 1".into(),
             ));
         }
-        if len > 0 {
-            let mut staging = PinnedBuffer::new(stream.device(), len)?;
-            staging.as_mut_slice()?.copy_from_slice(bytes);
-            stream.copy_host_to_device(&staging, 0, &array.buffer, 0, len)?;
-        }
+        stream.upload_staged(bytes, &array.buffer, 0)?;
         Ok(array)
     }
 
@@ -207,18 +204,14 @@ impl Array {
         Self::from_bytes(stream, DType::Bool, shape, &bytes)
     }
 
-    /// The elements' bytes in row-major order. Enqueues a copy, then waits
-    /// for it and everything before it on `stream`.
+    /// The elements' bytes in row-major order. Enqueues the copies through
+    /// the pinned staging pool, then waits for them and everything before
+    /// them on `stream`.
     pub fn to_bytes(&self, stream: &Stream) -> Result<Vec<u8>> {
         let source = self.contiguous(stream)?;
         let len = source.byte_len()?;
-        if len == 0 {
-            return Ok(Vec::new());
-        }
         let offset = mul(source.layout.offset(), self.dtype.size(), "array offset")?;
-        let mut staging = PinnedBuffer::new(stream.device(), len)?;
-        stream.copy_device_to_host(&source.buffer, offset, &mut staging, 0, len)?;
-        Ok(staging.as_slice()?.to_vec())
+        stream.read_staged(&source.buffer, offset, len)
     }
 
     /// The elements in row-major order; `T` must match the dtype.
