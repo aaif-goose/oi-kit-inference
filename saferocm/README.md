@@ -119,8 +119,9 @@ signed element strides and an element offset, up to rank 8
 constructor verifies that the elements the layout addresses lie within the
 buffer. Views clone the buffer handle rather than allocate, so the uses any
 view records keep the one allocation alive until that work completes.
-Arrays are immutable values: every operator writes a new contiguous
-output.
+Every operator has a value form that writes a new contiguous output and a
+write form that writes into an existing, possibly strided destination
+view of a larger buffer.
 
 - **Construction and transfer.** `empty` allocates; `zeros` enqueues a
   memset; `full` enqueues a fill kernel with the value cast by the rules
@@ -132,8 +133,8 @@ output.
   needed, copy through pinned memory and wait.
 - **Views.** `reshape` (only when the strides can express the new shape,
   otherwise a `Layout` error so the caller decides to copy), `permute`,
-  `transpose`, `slice` with any positive step, `narrow`, `expand_dims`,
-  `squeeze` and `broadcast_to` (stride 0). `is_contiguous` means row-major
+  `transpose`, `slice` with any positive step, `narrow`, `flip` (negated
+  stride), `expand_dims`, `squeeze` and `broadcast_to` (stride 0). `is_contiguous` means row-major
   without gaps, ignoring size-1 dimensions; `contiguous` copies only when
   that does not hold.
 - **Operators.** `unary` (`UnaryOp`), `binary` and `binary_scalar`
@@ -142,23 +143,37 @@ output.
   Operands broadcast NumPy-style. Dtypes are never promoted implicitly:
   binary operands and the two `where` branches must share a dtype, and
   `UnaryOp::supports`/`BinaryOp::supports` list the dtypes of each
-  operator. Shape, dtype and device errors (`ShapeMismatch`,
-  `DTypeMismatch`, `UnsupportedDType`, `Layout`, `DeviceMismatch`) are
-  raised before anything is enqueued.
+  operator (`check` returns the `UnsupportedDType` error). `binary_scalar`
+  passes the scalar to the binary kernel by value. Shape, dtype and device
+  errors (`ShapeMismatch`, `DTypeMismatch`, `UnsupportedDType`, `Layout`,
+  `DeviceMismatch`) are raised before anything is enqueued.
+- **Writes.** `copy_into`, `cast_into`, `unary_into`, `binary_into`,
+  `binary_scalar_into`, `where_into` and `fill` take the destination as
+  `&mut Array` and broadcast the inputs to its shape. Other views of the
+  same buffer may coexist: a write changes exactly the addressed elements.
+  A destination that addresses an element twice, and an input in the same
+  allocation whose byte span overlaps the destination without reading
+  exactly the element written at each index, are rejected. Cross-stream
+  ordering of writes is the caller's, through `Stream::wait`, as for reads.
+  The module documentation of `array` states the full contract.
 
 ### Kernel strategy
 
-Each operator family (unary, binary, `where`, cast, fill) is one template
-instantiated per element type, operator, value class and rank bucket;
-`where`, copies and fill move elements as the unsigned type of the same
-size. Before a launch, the operands are broadcast to the output shape, and
-dimensions of size 1 are dropped and adjacent dimensions merged wherever
-every operand allows. If every operand is then a flat run with stride 1,
-the contiguous path (bucket 0) indexes by the flat position. Otherwise the
-strided path (bucket 4 or 8, the smallest that holds the collapsed rank)
-receives the output shape and every operand's strides by value in a
-`#[repr(C)]` struct, padded with leading size-1 dimensions, and decomposes
-the flat index. Operand pointers carry the element offset. Launches use
+Each operator family (unary, binary, cast, copy, `where`, fill) is one
+template instantiated per rank bucket and, for unary, binary and cast, per
+element type, operator and value class. Copy, `where` and fill are
+instantiated per storage width (1, 2, 4 or 8 bytes), and casts that keep
+every bit pattern (between integers of one width, Bool into 8-bit
+integers) run as copies. The binary kernel takes its right operand as a
+pointer or, when the pointer is null, by value. The output is operand 0
+and may be strided like any input. Before a launch, the inputs are
+broadcast to the output shape, and dimensions of size 1 are dropped and
+adjacent dimensions merged wherever every operand allows. If every operand
+is then a flat run with stride 1, the contiguous path (bucket 0) indexes by
+the flat position. Otherwise the strided path (bucket 4 or 8, the smallest
+that holds the collapsed rank) receives the shape and every operand's
+signed strides by value in a `#[repr(C)]` struct, padded with leading
+size-1 dimensions, and decomposes the flat index. Operand pointers carry the element offset. Launches use
 eight wavefronts per block from the device's reported wavefront size (32
 on RDNA, 64 on CDNA), at most 32 blocks per multiprocessor and a
 grid-stride loop with 64-bit indices. Launches go through

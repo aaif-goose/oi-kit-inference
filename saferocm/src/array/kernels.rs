@@ -1,19 +1,20 @@
 //! Elementwise kernel templates and the instantiations the array layer
 //! launches.
 //!
-//! Every family is one template, instantiated per element type, operator,
-//! value class and rank bucket. Rank bucket 0 is the contiguous path: every
-//! operand reads element `i` at its offset plus `i`. Buckets 4 and 8 are the
-//! strided path: the output shape and each operand's strides are passed by
-//! value, with unused leading dimensions padded to size 1, and each thread
-//! decomposes its flat output index. Outputs are always freshly allocated
-//! and contiguous, so they are written at `i`.
+//! Every family is one template, instantiated per element type (or, for
+//! the movement families copy, `where` and fill, per storage width),
+//! operator, value class and rank bucket. Operand 0 is the output. Rank
+//! bucket 0 is the contiguous path: every operand, the output included,
+//! addresses element `i` at its offset plus `i`. Buckets 4 and 8 are the
+//! strided path: the shape and every operand's strides, the output's
+//! first, are passed by value with unused leading dimensions padded to size
+//! 1, and each thread decomposes its flat index.
 
 use std::fmt;
 use std::sync::OnceLock;
 
 use crate::dtype::DType;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::kernel::{KernelSource, TemplateArg};
 use crate::kernels::{instantiated, SourceTable};
 
@@ -32,8 +33,8 @@ pub(crate) fn rank_bucket(flat: bool, rank: usize) -> usize {
     }
 }
 
-/// Shared definitions; `NIN` (the number of inputs) and `RANK` are defined
-/// before it.
+/// Shared definitions; `NOP` (the number of operands, the output included)
+/// and `RANK` are defined before it.
 const ARRAY_PRELUDE: &str = r#"
 #pragma clang fp contract(off)
 __device__ inline float saferocm_f64_to_f32_odd(double x) {
@@ -66,21 +67,21 @@ __device__ inline float saferocm_i64_to_f32_odd(long long x) {
 #if RANK > 0
 struct saferocm_geometry {
     long long dims[RANK];
-    long long strides[NIN][RANK];
+    long long strides[NOP][RANK];
 };
 #define SAFEROCM_GEOMETRY_PARAM , saferocm_geometry g
 #define SAFEROCM_OFFSETS(i, off) { \
     unsigned long long rest = (i); \
-    for (int k = 0; k < NIN; ++k) { off[k] = 0; } \
+    for (int k = 0; k < NOP; ++k) { off[k] = 0; } \
     _Pragma("unroll") for (int d = RANK - 1; d >= 0; --d) { \
         const unsigned long long dim = (unsigned long long)g.dims[d]; \
         const long long idx = (long long)(rest % dim); \
         rest /= dim; \
-        for (int k = 0; k < NIN; ++k) { off[k] += idx * g.strides[k][d]; } \
+        for (int k = 0; k < NOP; ++k) { off[k] += idx * g.strides[k][d]; } \
     } }
 #else
 #define SAFEROCM_GEOMETRY_PARAM
-#define SAFEROCM_OFFSETS(i, off) { for (int k = 0; k < NIN; ++k) { off[k] = (long long)(i); } }
+#define SAFEROCM_OFFSETS(i, off) { for (int k = 0; k < NOP; ++k) { off[k] = (long long)(i); } }
 #endif
 #define SAFEROCM_LOOP(n) \
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; \
@@ -167,9 +168,9 @@ __device__ inline A saferocm_apply(A raw) {
 }
 extern "C" __global__ void ENTRY(A* out, const A* a, unsigned long long n SAFEROCM_GEOMETRY_PARAM) {
     SAFEROCM_LOOP(n) {
-        long long off[NIN];
+        long long off[NOP];
         SAFEROCM_OFFSETS(i, off)
-        out[i] = saferocm_apply(a[off[0]]);
+        out[off[0]] = saferocm_apply(a[off[1]]);
     }
 }
 "#;
@@ -248,12 +249,20 @@ __device__ inline R saferocm_apply(A ra, A rb) {
 #endif
 }
 extern "C" __global__ void ENTRY(
-    R* out, const A* a, const A* b, unsigned long long n SAFEROCM_GEOMETRY_PARAM)
+    R* out, const A* a, const A* b, A b_value, unsigned long long n SAFEROCM_GEOMETRY_PARAM)
 {
-    SAFEROCM_LOOP(n) {
-        long long off[NIN];
-        SAFEROCM_OFFSETS(i, off)
-        out[i] = saferocm_apply(a[off[0]], b[off[1]]);
+    if (b == nullptr) {
+        SAFEROCM_LOOP(n) {
+            long long off[NOP];
+            SAFEROCM_OFFSETS(i, off)
+            out[off[0]] = saferocm_apply(a[off[1]], b_value);
+        }
+    } else {
+        SAFEROCM_LOOP(n) {
+            long long off[NOP];
+            SAFEROCM_OFFSETS(i, off)
+            out[off[0]] = saferocm_apply(a[off[1]], b[off[2]]);
+        }
     }
 }
 "#;
@@ -264,9 +273,9 @@ extern "C" __global__ void ENTRY(
     unsigned long long n SAFEROCM_GEOMETRY_PARAM)
 {
     SAFEROCM_LOOP(n) {
-        long long off[NIN];
+        long long off[NOP];
         SAFEROCM_OFFSETS(i, off)
-        out[i] = c[off[0]] != 0 ? a[off[1]] : b[off[2]];
+        out[off[0]] = c[off[1]] != 0 ? a[off[2]] : b[off[3]];
     }
 }
 "#;
@@ -343,17 +352,29 @@ __device__ inline OUT saferocm_apply(A x) {
 }
 extern "C" __global__ void ENTRY(OUT* out, const A* a, unsigned long long n SAFEROCM_GEOMETRY_PARAM) {
     SAFEROCM_LOOP(n) {
-        long long off[NIN];
+        long long off[NOP];
         SAFEROCM_OFFSETS(i, off)
-        out[i] = saferocm_apply(a[off[0]]);
+        out[off[0]] = saferocm_apply(a[off[1]]);
+    }
+}
+"#;
+
+const COPY_BODY: &str = r#"
+extern "C" __global__ void ENTRY(T* out, const T* a, unsigned long long n SAFEROCM_GEOMETRY_PARAM) {
+    SAFEROCM_LOOP(n) {
+        long long off[NOP];
+        SAFEROCM_OFFSETS(i, off)
+        out[off[0]] = a[off[1]];
     }
 }
 "#;
 
 const FILL_BODY: &str = r#"
-extern "C" __global__ void ENTRY(T* out, T value, unsigned long long n) {
+extern "C" __global__ void ENTRY(T* out, T value, unsigned long long n SAFEROCM_GEOMETRY_PARAM) {
     SAFEROCM_LOOP(n) {
-        out[i] = value;
+        long long off[NOP];
+        SAFEROCM_OFFSETS(i, off)
+        out[off[0]] = value;
     }
 }
 "#;
@@ -448,6 +469,11 @@ impl UnaryOp {
             Self::Abs | Self::Sign | Self::Square => dtype != DType::Bool,
             _ => dtype.is_float(),
         }
+    }
+
+    /// [`Self::supports`] as an `UnsupportedDType` error.
+    pub fn check(self, dtype: DType) -> Result<()> {
+        require(self.name(), self.supports(dtype), dtype)
     }
 }
 
@@ -552,6 +578,19 @@ impl BinaryOp {
             _ => dtype != DType::Bool,
         }
     }
+
+    /// [`Self::supports`] as an `UnsupportedDType` error.
+    pub fn check(self, dtype: DType) -> Result<()> {
+        require(self.name(), self.supports(dtype), dtype)
+    }
+}
+
+fn require(op: &'static str, supported: bool, dtype: DType) -> Result<()> {
+    if supported {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedDType { op, dtype })
+    }
 }
 
 impl fmt::Display for BinaryOp {
@@ -577,9 +616,17 @@ fn value_class(dtype: DType) -> i64 {
     }
 }
 
+/// The storage widths in bytes that the movement families are
+/// instantiated for.
+pub const WIDTHS: [usize; 4] = [1, 2, 4, 8];
+
 /// The unsigned dtype of the same size, used to move elements bit-exactly.
 pub fn storage_dtype(dtype: DType) -> DType {
-    match dtype.size() {
+    width_dtype(dtype.size())
+}
+
+fn width_dtype(width: usize) -> DType {
+    match width {
         1 => DType::U8,
         2 => DType::U16,
         4 => DType::U32,
@@ -587,8 +634,18 @@ pub fn storage_dtype(dtype: DType) -> DType {
     }
 }
 
+/// Whether casting `from` to `to` preserves every bit pattern, so that a
+/// copy implements it: equal dtypes, integers of one width (casts between
+/// them wrap), and Bool into 8-bit integers.
+pub fn cast_is_copy(from: DType, to: DType) -> bool {
+    let integer = |d: DType| matches!(value_class(d), SIGNED | UNSIGNED);
+    from == to
+        || (integer(from) && integer(to) && from.size() == to.size())
+        || (from == DType::Bool && matches!(to, DType::U8 | DType::I8))
+}
+
 /// One kernel instantiation of the array layer. `rank` is a rank bucket
-/// from [`RANK_BUCKETS`].
+/// from [`RANK_BUCKETS`]; `width` is a storage width from [`WIDTHS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ElementwiseKernel {
     Unary {
@@ -596,28 +653,44 @@ pub enum ElementwiseKernel {
         dtype: DType,
         rank: usize,
     },
+    /// The right operand is an array, or a value passed by value when its
+    /// pointer is null.
     Binary {
         op: BinaryOp,
         dtype: DType,
         rank: usize,
     },
-    /// `out = cond ? a : b`, for elements moved as `storage`.
-    Where { storage: DType, rank: usize },
-    /// Conversion between any two dtypes; between equal unsigned dtypes it
-    /// is a bit-exact copy.
+    /// `out = cond ? a : b`.
+    Where { width: usize, rank: usize },
+    /// Conversion between two dtypes for which [`cast_is_copy`] is false.
     Cast { from: DType, to: DType, rank: usize },
-    /// Writes one value to every element of a contiguous output.
-    Fill { storage: DType },
+    /// Bit-exact element copy.
+    Copy { width: usize, rank: usize },
+    /// Writes one value, passed by value, to every element.
+    Fill { width: usize, rank: usize },
 }
 
-fn table(slot: &'static OnceLock<String>, inputs: usize, body: &str) -> &'static str {
-    slot.get_or_init(|| format!("#define NIN {inputs}\n{ARRAY_PRELUDE}{body}"))
+impl ElementwiseKernel {
+    /// The number of operands, the output included.
+    pub(crate) fn operands(&self) -> usize {
+        match self {
+            Self::Fill { .. } => 1,
+            Self::Unary { .. } | Self::Cast { .. } | Self::Copy { .. } => 2,
+            Self::Binary { .. } => 3,
+            Self::Where { .. } => 4,
+        }
+    }
+}
+
+fn table(slot: &'static OnceLock<String>, operands: usize, body: &str) -> &'static str {
+    slot.get_or_init(|| format!("#define NOP {operands}\n{ARRAY_PRELUDE}{body}"))
 }
 
 impl ElementwiseKernel {
     /// The kernel source, instantiated once per process.
     pub fn source(&self) -> Result<&'static KernelSource> {
         let rank = |rank: usize| ("RANK", TemplateArg::Int(rank as i64));
+        let n = self.operands();
         match *self {
             Self::Unary { op, dtype, rank: r } => {
                 static BODY: OnceLock<String> = OnceLock::new();
@@ -625,7 +698,7 @@ impl ElementwiseKernel {
                 let body = BODY.get_or_init(|| format!("{COMPUTE}{UNARY_BODY}"));
                 instantiated(
                     &TABLE,
-                    table(&UNARY_TEXT, 1, body),
+                    table(&UNARY_TEXT, n, body),
                     "saferocm_unary",
                     &[
                         ("A", TemplateArg::Type(dtype)),
@@ -641,7 +714,7 @@ impl ElementwiseKernel {
                 let body = BODY.get_or_init(|| format!("{COMPUTE}{BINARY_BODY}"));
                 instantiated(
                     &TABLE,
-                    table(&BINARY_TEXT, 2, body),
+                    table(&BINARY_TEXT, n, body),
                     "saferocm_binary",
                     &[
                         ("A", TemplateArg::Type(dtype)),
@@ -651,20 +724,20 @@ impl ElementwiseKernel {
                     ],
                 )
             }
-            Self::Where { storage, rank: r } => {
+            Self::Where { width, rank: r } => {
                 static TABLE: OnceLock<SourceTable> = OnceLock::new();
                 instantiated(
                     &TABLE,
-                    table(&WHERE_TEXT, 3, WHERE_BODY),
+                    table(&WHERE_TEXT, n, WHERE_BODY),
                     "saferocm_where",
-                    &[("T", TemplateArg::Type(storage)), rank(r)],
+                    &[("T", TemplateArg::Type(width_dtype(width))), rank(r)],
                 )
             }
             Self::Cast { from, to, rank: r } => {
                 static TABLE: OnceLock<SourceTable> = OnceLock::new();
                 instantiated(
                     &TABLE,
-                    table(&CAST_TEXT, 1, CAST_BODY),
+                    table(&CAST_TEXT, n, CAST_BODY),
                     "saferocm_cast",
                     &[
                         ("A", TemplateArg::Type(from)),
@@ -675,24 +748,32 @@ impl ElementwiseKernel {
                     ],
                 )
             }
-            Self::Fill { storage } => {
+            Self::Copy { width, rank: r } => {
                 static TABLE: OnceLock<SourceTable> = OnceLock::new();
                 instantiated(
                     &TABLE,
-                    table(&FILL_TEXT, 1, FILL_BODY),
+                    table(&COPY_TEXT, n, COPY_BODY),
+                    "saferocm_copy",
+                    &[("T", TemplateArg::Type(width_dtype(width))), rank(r)],
+                )
+            }
+            Self::Fill { width, rank: r } => {
+                static TABLE: OnceLock<SourceTable> = OnceLock::new();
+                instantiated(
+                    &TABLE,
+                    table(&FILL_TEXT, n, FILL_BODY),
                     "saferocm_fill",
-                    &[("T", TemplateArg::Type(storage)), rank(0)],
+                    &[("T", TemplateArg::Type(width_dtype(width))), rank(r)],
                 )
             }
         }
     }
 
     /// Every instantiation the array layer can launch, for ahead-of-time
-    /// compilation: each supported operator and dtype in every rank bucket,
-    /// casts between distinct dtypes and the four bit-exact copies, `where`
-    /// and fill for each element size.
+    /// compilation, in every rank bucket: each supported unary and binary
+    /// operator and dtype, casts between dtypes that are not bit-exact
+    /// copies, and copy, `where` and fill for each storage width.
     pub fn catalogue() -> Vec<ElementwiseKernel> {
-        const STORAGE: [DType; 4] = [DType::U8, DType::U16, DType::U32, DType::U64];
         let mut kernels = Vec::new();
         for rank in RANK_BUCKETS {
             for op in UnaryOp::ALL {
@@ -705,19 +786,18 @@ impl ElementwiseKernel {
                     kernels.push(Self::Binary { op, dtype, rank });
                 }
             }
-            for storage in STORAGE {
-                kernels.push(Self::Where { storage, rank });
-            }
             for from in DType::ALL {
                 for to in DType::ALL {
-                    if from != to || STORAGE.contains(&from) {
+                    if !cast_is_copy(from, to) {
                         kernels.push(Self::Cast { from, to, rank });
                     }
                 }
             }
-        }
-        for storage in STORAGE {
-            kernels.push(Self::Fill { storage });
+            for width in WIDTHS {
+                kernels.push(Self::Copy { width, rank });
+                kernels.push(Self::Where { width, rank });
+                kernels.push(Self::Fill { width, rank });
+            }
         }
         kernels
     }
@@ -727,4 +807,5 @@ static UNARY_TEXT: OnceLock<String> = OnceLock::new();
 static BINARY_TEXT: OnceLock<String> = OnceLock::new();
 static WHERE_TEXT: OnceLock<String> = OnceLock::new();
 static CAST_TEXT: OnceLock<String> = OnceLock::new();
+static COPY_TEXT: OnceLock<String> = OnceLock::new();
 static FILL_TEXT: OnceLock<String> = OnceLock::new();
