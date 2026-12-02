@@ -82,6 +82,17 @@ integers. `Stream`, `Event`, `Function` and the loaded module implement
 any host thread, and they are destroyed only on drop. hipBLASLt calls through
 a device's handle are serialized.
 
+## Validation
+
+`examples/rocm_smoke.rs` loads the libraries and reports versions and
+devices. On a GPU it exercises transfers, a hipRTC kernel with cold and
+cached compilation, events, cross-stream waits, deferred retirement and
+GEMM for every dtype on both paths against a host reference. With
+`--compile-only <arch>...` it compiles every shipped kernel without a device.
+It exits with 3 when no device is present.
+`scripts/rocm-gpu-check.sh <rocm-prefix>` builds and runs it against one
+ROCm installation and prints a summary.
+
 ## Unsafe code
 
 This crate opts out of the workspace `unsafe_code = "forbid"` lint to call
