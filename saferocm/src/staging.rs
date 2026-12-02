@@ -11,16 +11,21 @@
 //! completion failed is quarantined: never reused nor freed.
 //!
 //! `cap_bytes` bounds in-use, in-flight and cached bytes together. A
-//! request that does not fit first evicts cached chunks of other classes;
-//! if it still does not fit, the holder waits for the oldest in-flight
-//! chunk and retries, so the pool applies backpressure instead of growing.
-//! Only when nothing is in flight (every chunk is held on the host by
-//! callers) does a request allocate beyond the cap.
+//! request that does not fit takes the smallest cached chunk of a larger
+//! class if there is one; otherwise the holder waits for the oldest
+//! in-flight chunk and retries, so the pool applies backpressure instead of
+//! growing. With nothing in flight it takes the largest cached chunk of a
+//! smaller class, so the caller copies in more pieces. A request never
+//! frees cached chunks, since `hipHostFree` waits for the whole device;
+//! only changing the limits or trimming does. Only when nothing is cached
+//! or in flight (every chunk is held on the host by callers) does a
+//! request allocate beyond the cap.
 //!
 //! This module depends only on `std` and [`crate::timeline`], so the
 //! bookkeeping can be exercised with fake completions.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use crate::timeline::{Releasable, Status};
 
@@ -45,12 +50,13 @@ pub(crate) struct StagingStats {
 
 /// What the holder of a request does next.
 pub(crate) enum Acquire<C> {
-    /// Use this cached chunk.
-    Reuse(usize),
-    /// Free the `(pointer, class)` chunks in `evict`, then allocate a new
-    /// chunk of the class. Its bytes already count as in use; call
-    /// [`StagingLedger::abandon`] if the allocation fails.
-    Allocate { evict: Vec<(usize, usize)> },
+    /// Use this cached chunk of class `class`: the requested class, or
+    /// another one when the pool is at its cap without a cached chunk of
+    /// the requested class.
+    Reuse { ptr: usize, class: usize },
+    /// Allocate a new chunk of the class. Its bytes already count as in
+    /// use; call [`StagingLedger::abandon`] if the allocation fails.
+    Allocate,
     /// Wait for this completion of the oldest in-flight chunk, then retry.
     Wait(C),
 }
@@ -188,25 +194,57 @@ impl<C: Releasable + Clone> StagingLedger<C> {
             self.stats.cached_bytes -= class;
             self.stats.in_use_bytes += class;
             self.stats.reuses += 1;
-            return Acquire::Reuse(ptr);
+            return Acquire::Reuse { ptr, class };
         }
-        let mut evict = Vec::new();
-        self.evict_until(class, Some(class), &mut evict);
         if self.total() + class > self.cap_bytes {
+            // Freeing a cached chunk to make room would call `hipHostFree`,
+            // which waits for all of the device's outstanding work. A cached
+            // larger chunk carries the transfer instead, or the oldest
+            // in-flight chunk is waited for, or a cached smaller chunk
+            // carries the transfer in more pieces.
+            let chunk_bytes = self.chunk_bytes.max(class);
+            if let Some(reuse) = self.take_cached((Excluded(class), Included(chunk_bytes)), false) {
+                return reuse;
+            }
             if let Some((completion, _, _)) = self.in_flight.front() {
-                // Evicted chunks stay cached rather than being freed for a
-                // request that waits anyway.
-                for (ptr, class) in evict {
-                    self.stats.cached_bytes += class;
-                    self.free.entry(class).or_default().push(ptr);
-                }
                 self.stats.waits += 1;
                 return Acquire::Wait(completion.clone());
+            }
+            if let Some(reuse) = self.take_cached((Unbounded, Excluded(class)), true) {
+                return reuse;
             }
         }
         self.stats.in_use_bytes += class;
         self.stats.allocations += 1;
-        Acquire::Allocate { evict }
+        Acquire::Allocate
+    }
+
+    /// Takes a cached chunk of a class in `range`: the smallest one, or the
+    /// largest one if `largest`.
+    fn take_cached(
+        &mut self,
+        range: (Bound<usize>, Bound<usize>),
+        largest: bool,
+    ) -> Option<Acquire<C>> {
+        let mut classes = self
+            .free
+            .range(range)
+            .filter(|(_, ptrs)| !ptrs.is_empty())
+            .map(|(&class, _)| class);
+        let class = if largest {
+            classes.next_back()
+        } else {
+            classes.next()
+        }?;
+        let ptrs = self.free.get_mut(&class).expect("class present");
+        let ptr = ptrs.pop().expect("non-empty");
+        if ptrs.is_empty() {
+            self.free.remove(&class);
+        }
+        self.stats.cached_bytes -= class;
+        self.stats.in_use_bytes += class;
+        self.stats.reuses += 1;
+        Some(Acquire::Reuse { ptr, class })
     }
 
     /// Undoes the accounting of an [`Acquire::Allocate`] whose allocation
