@@ -11,8 +11,9 @@
 //! operands; with a narrower stored weight they widen it per call, which
 //! the context counts as an operand promotion.
 //!
-//! Projections and embeddings declared over GGUF blocks hold the F32 weight
-//! decoded at load (see `quantized`) and run the dense path on it.
+//! Projections and embeddings can be declared over GGUF blocks, which would
+//! hold an F32 weight decoded from them and run the dense path on it, but
+//! loading refuses every block format (see `quantized`).
 
 use oi_kit_inference_nn::{
     operation_geometry::NormalizationGeometry, EmbeddingOperator, EmbeddingSpec, Error,
@@ -38,7 +39,7 @@ fn placeholder(shape: &[i32], context: &RocmContext) -> Result<RocmTensor, Error
 }
 
 /// The slot of a `[rows, columns]` weight stored in `format`: dense, or
-/// decoded from GGUF blocks at load. Other encodings are rejected.
+/// GGUF blocks, which loading refuses. Other encodings are rejected.
 fn matrix_slot(
     format: &oi_kit_inference_nn::LinearFormatSpec,
     rows: i32,
@@ -83,7 +84,7 @@ pub(crate) fn native_projection(
     }
 }
 
-/// Affine projection with dense weights or weights decoded from GGUF blocks.
+/// Affine projection with dense weights (loading refuses GGUF block weights).
 #[derive(Clone, Debug, Parameterized)]
 #[parameterized(tensor = "RocmTensor")]
 pub struct RocmLinear {
@@ -186,8 +187,8 @@ impl LinearOperator<RocmTensor> for RocmLinear {
     }
 }
 
-/// Vocabulary embedding and tied readout with a dense weight or a weight
-/// decoded from GGUF blocks.
+/// Vocabulary embedding and tied readout with a dense weight (loading
+/// refuses GGUF block weights).
 #[derive(Clone, Debug, Parameterized)]
 #[parameterized(tensor = "RocmTensor")]
 pub struct RocmEmbedding {
