@@ -17,8 +17,13 @@
 //! uses a copy of it ([`IndexStatus::snapshot`]) in further device work.
 //! The word itself is never exposed, and an indexed operation rejects any
 //! operand that shares bytes with the status it updates. Without a status
-//! the bad indices still read and write nothing, but go unreported.
-//! [`Array::validate_indices`] checks an index array synchronously.
+//! the bad indices still read and write nothing, but go unreported. When
+//! a gather's result (`take`, `take_along_axis`) or a scatter's update
+//! (`index_put`, `scatter_along_axis`) is empty while the index array is
+//! not, no element would check an index, so with a status the whole index
+//! array is checked in a separate launch instead: the flags never depend on
+//! the other extents. [`Array::validate_indices`] checks an index array
+//! synchronously.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -975,6 +980,13 @@ impl Array {
         }
         check_status(OP, stream, status, &[self, indices, dst])?;
         check_disjoint(OP, dst, &[self, indices])?;
+        if dst.element_count() == 0 {
+            // As for `take`: the indices are checked on their own.
+            return match status {
+                Some(status) => indices.validate_launch(stream, self.shape()[axis], status),
+                None => Ok(Completion::ready()),
+            };
+        }
         let src_strides: Vec<i64> = (0..self.rank())
             .map(|d| {
                 if d == axis || self.shape()[d] == 1 {
@@ -1003,6 +1015,8 @@ impl Array {
     /// Enqueues a check on `stream` and waits for it; fails with
     /// [`Error::IndexCheck`] otherwise.
     pub fn validate_indices(&self, stream: &Stream, len: usize) -> Result<()> {
+        check_index_dtype("validate_indices", self.dtype, &INDEX_DTYPES)?;
+        self.check_device(stream)?;
         let status = IndexStatus::new(stream)?;
         self.validate_launch(stream, len, &status)?;
         status.check(stream)
@@ -1035,7 +1049,8 @@ impl Array {
         };
         // SAFETY: the kernel takes (idx, status, i64 length, u64 n,
         // geometry for 1 operand) and reads only the index layout's
-        // elements and writes only the status word.
+        // elements and writes only the status word, which the callers'
+        // `check_status` keeps from overlapping the index array.
         unsafe { launch(stream, kernel.source()?, n, &args) }
     }
 
@@ -1135,10 +1150,17 @@ impl Array {
         check_status(op, stream, status, &[self, values, plan.indices])?;
         check_disjoint(op, self, &[values, plan.indices])?;
         let n = element_count_of(&plan.shape)?;
-        if n == 0 {
-            return Ok(Completion::ready());
-        }
         let axis = plan.dst_axis;
+        if n == 0 {
+            // No update runs, so no index would be checked; check them on
+            // their own so invalid ones are still reported.
+            return match status {
+                Some(status) => plan
+                    .indices
+                    .validate_launch(stream, self.shape()[axis], status),
+                None => Ok(Completion::ready()),
+            };
+        }
         let claims = match mode {
             ScatterMode::Unique => Some(Array::zeros(stream, DType::U32, self.shape())?),
             _ => None,
