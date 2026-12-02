@@ -2629,6 +2629,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oi-kit-inference-backend-rocm"
+version = "0.1.0"
+dependencies = [
+ "oi-kit-inference-core",
+ "oi-kit-inference-nn",
+ "saferocm",
+]
+
+[[package]]
 name = "oi-kit-inference-checkpoint"
 version = "0.2.0"
 dependencies = [
