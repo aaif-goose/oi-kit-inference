@@ -35,7 +35,7 @@ pub(crate) fn rank_bucket(flat: bool, rank: usize) -> usize {
 
 /// Shared definitions; `NOP` (the number of operands, the output included)
 /// and `RANK` are defined before it.
-const ARRAY_PRELUDE: &str = r#"
+pub(super) const ARRAY_PRELUDE: &str = r#"
 #pragma clang fp contract(off)
 __device__ inline float saferocm_f64_to_f32_odd(double x) {
     float f = (float)x;

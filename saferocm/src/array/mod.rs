@@ -46,6 +46,7 @@
 //! waiting, except readbacks to the host. Shape, dtype, aliasing and device
 //! checks happen before anything is enqueued.
 
+mod indexing;
 mod kernels;
 mod layout;
 mod scalar;
@@ -58,6 +59,7 @@ use crate::kernel::{KernelArgs, KernelCompiler, KernelValue, LaunchConfig};
 use crate::memory::{as_bytes, as_bytes_mut, DeviceBuffer};
 use crate::stream::Stream;
 
+pub use indexing::{IndexKernel, IndexStatus, PadMode, ScatterMode, INDEX_DTYPES, INDEX_RANKS};
 pub use kernels::{
     cast_is_copy, storage_dtype, BinaryOp, ElementwiseKernel, UnaryOp, RANK_BUCKETS, WIDTHS,
 };
