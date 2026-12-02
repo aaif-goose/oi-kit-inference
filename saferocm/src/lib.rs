@@ -1,0 +1,29 @@
+//! Safe runtime layer over AMD ROCm: library loading and version probing,
+//! devices, streams and events, device and pinned memory with deferred
+//! retirement, runtime-compiled kernels, and GEMM.
+//!
+//! Every operation enqueues on a [`Stream`] and returns an [`Event`] marking
+//! its completion. Every object carries its [`Device`] and selects it for the
+//! calling thread before touching native state.
+
+mod device;
+mod error;
+mod gemm;
+mod kernel;
+pub mod kernels;
+mod memory;
+mod stream;
+mod sync;
+
+pub use device::{
+    device_count, device_info, versions, Device, DeviceInfo, MemoryInfo, RuntimeVersions,
+};
+pub use error::{Error, Result};
+pub use gemm::{Gemm, GemmPath, GemmPolicy, MatmulSpec, DEFAULT_WORKSPACE_LIMIT};
+pub use kernel::{
+    default_cache_dir, target_arch, CacheOutcome, CodeObject, DType, Function, KernelArgs,
+    KernelCompiler, KernelScalar, KernelSource, LaunchConfig,
+};
+pub use memory::{size_class, DeviceBuffer, MemoryStats, PinnedBuffer, Pod};
+pub use saferocm_sys as sys;
+pub use stream::{Event, Stream};

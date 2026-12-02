@@ -1,0 +1,23 @@
+[package]
+publish = false
+name = "saferocm"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Safe runtime for AMD ROCm: devices, streams, events, buffers, hipRTC kernels and GEMM"
+repository.workspace = true
+keywords = ["rocm", "hip", "amd", "gpu"]
+categories.workspace = true
+license.workspace = true
+readme = "README.md"
+
+[dependencies]
+saferocm-sys = { path = "../saferocm-sys" }
+half.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+# The safe wrapper around the runtime-loaded ROCm libraries requires the
+# crate-local unsafe-code exception.
+[lints]

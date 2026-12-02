@@ -29,8 +29,10 @@ portable driver calls the runtime and family code, and that code calls native
 mechanisms through neutral contracts. Native code does not invoke portable
 session constructors, model execution drivers, or scheduling policy, including
 through callbacks that transfer control of those workflows into a backend.
-Native runtime crates such as `safemlx` are backend-specific dependencies
-and never dependencies of the portable strata. Validation tooling such as `oi-kit-inference-evaluation` may depend on
+Native runtime crates such as `safemlx` and `saferocm` are backend-specific
+dependencies and never dependencies of the portable strata. `saferocm` owns
+native ROCm runtime mechanisms (devices, streams, events, device memory,
+hipRTC kernels and GEMM) and knows nothing about models. Validation tooling such as `oi-kit-inference-evaluation` may depend on
 portable families, but production facade and backend code must not depend on
 it.
 
@@ -241,8 +243,9 @@ Prefer semantic enforcement that survives refactors:
 - Cargo manifests and feature-gated builds for crate and optional-dependency
   boundaries;
 - the workspace `unsafe_code = "forbid"` lint, inherited by every package except
-  the `safemlx` native wrapper, the raw `safemlx-sys` bindings, the
-  `oi-kit-inference-ios` C-ABI example, and the Candle backend, which denies
+  the `safemlx` native wrapper, the raw `safemlx-sys` bindings, the `saferocm`
+  native ROCm runtime wrapper, the raw runtime-loaded `saferocm-sys` bindings,
+  the `oi-kit-inference-ios` C-ABI example, and the Candle backend, which denies
   unsafe code except at the checked CUDA routing-kernel launch;
 - compiler type checking and visibility for ownership boundaries;
 - backend-neutral conformance tests for public behavior; and
