@@ -531,6 +531,14 @@ impl Stream {
         self.completion().is_complete()
     }
 
+    /// Submissions (kernel launches, copies and fills) enqueued on this
+    /// stream so far, including failed ones; waits on other streams are not
+    /// counted. The difference across a piece of host code counts the device
+    /// operations it enqueued.
+    pub fn submissions(&self) -> u64 {
+        self.inner.tail()
+    }
+
     /// Recorded events this stream currently has in flight.
     pub fn pending_events(&self) -> usize {
         self.inner.pending_events()

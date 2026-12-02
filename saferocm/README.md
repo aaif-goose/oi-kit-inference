@@ -12,7 +12,9 @@ an error.
   Each submission takes the stream's next sequence number under the
   stream's submission lock together with the enqueue, so sequence order is
   execution order. A completion is a set of `(stream, sequence number)`
-  points, at most one per stream.
+  points, at most one per stream. `Stream::submissions` reports
+  the newest sequence number, i.e. the launches, copies and fills enqueued
+  so far, so callers can count the device operations of a code path.
   `Completion::wait` blocks in the runtime until the work completes;
   `Completion::wait_timeout` polls until a deadline instead, so it returns
   also for work that never completes.
