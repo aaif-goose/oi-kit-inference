@@ -343,7 +343,7 @@ processes sharing the disk cache.
   NaN) is 1. From Bool: 0 or 1. `Scalar::to_bits` applies the same rules
   on the host.
 
-### Reductions and softmax
+### Reductions, softmax and ranking
 
 - **Reductions.** `reduce` (and `reduce_ordered`, `reduce_into`) applies a
   `ReduceOp` over a set of axes: `Sum` and `Prod` for numeric dtypes,
@@ -402,6 +402,25 @@ processes sharing the disk cache.
   each row's partials. Softmax adds a final launch writing the elements
   from each row's state. Instantiations are keyed by kind, input dtype,
   output dtype and reduced bucket (1 or 8): 256 in total.
+- **Ranking.** Along the last axis, `topk(k, largest, index)` returns the
+  `k` first-ranked values and their indices, `sort(descending, index)`
+  the sorted row and its permutation, and `sorted_unique` the distinct
+  elements of the whole array in ascending order with their count (a
+  one-element I64 array on the device; the values array has one element
+  per input element and only the first `count` are defined). Ties rank by
+  ascending index, NaN ranks above `+inf` (all NaN equal) and `-0`
+  equals `+0`, so every result is exact. Elements are ranked by an
+  order-preserving unsigned key of their bits. One block handles a row
+  at a time: top-k finds the k-th key by an MSB-first radix select with
+  8-bit digits (one read of the row per digit), compacts the keys above
+  it and the lowest-index keys equal to it in index order with
+  block-wide prefix sums, and sorts those pairs with a bitonic network in
+  global scratch memory; a sort runs the network over the whole row.
+  With `p` the power of two at or above the sorted count, a row costs
+  `O(n * bits / 8)` reads plus `O(p log^2 p)` compare-exchanges and
+  `16 p` bytes of scratch per resident block (at most 256 MiB per
+  launch). `RankKernel` has one instantiation per dtype and index dtype:
+  26 in total.
 
 ## GEMM
 
