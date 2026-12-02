@@ -18,9 +18,14 @@ life of the process:
 
 The loader tries `$ROCM_PATH/lib`, `$ROCM_PATH/lib64`, `$HIP_PATH/lib` and
 `$HIP_PATH/lib64`, then the bare soname through the default dynamic-loader
-search. Every allowlisted symbol is resolved when the library opens. A missing
-library is `LoadError::NotFound` with each attempted path and loader message;
-a missing symbol is `LoadError::MissingSymbol`. Libraries load independently.
+search. hipRTC and hipBLASLt are first looked up in the directory the HIP
+runtime was loaded from, so libraries of different ROCm installations are
+not mixed when HIP's installation provides them. Every allowlisted symbol is
+resolved when the library opens; a candidate that lacks one is skipped and the
+search continues. A missing library is `LoadError::NotFound` with each
+attempted path and loader message; when every candidate that opened lacked a
+symbol, the first is reported as `LoadError::MissingSymbol`. Libraries load
+independently.
 
 ## Supported releases
 
