@@ -22,7 +22,8 @@ an error.
 
 ## Memory and deferred retirement
 
-Each device has one allocator over plain `hipMalloc`/`hipFree`. Requests are
+Each device ordinal has one process-wide state, so every `Device` handle for
+it shares one allocator over plain `hipMalloc`/`hipFree`. Requests are
 rounded to size classes (powers of two up to 1 MiB, then multiples of 2 MiB),
 and released allocations are kept in a per-class cache. `MemoryStats` reports
 active, retiring, cached and reserved bytes. `Device::trim_cache` returns
