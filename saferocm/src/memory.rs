@@ -32,7 +32,7 @@ use crate::error::{add, hip_check, mul, Error, Result};
 use crate::staging::{Acquire, StagingLedger};
 use crate::stream::{Stream, StreamInner};
 use crate::sync::lock;
-use crate::timeline::{Access, DeferredQueue, UseSet};
+use crate::timeline::{Access, DeferredQueue, SmallList, UseSet};
 
 /// Plain-old-data element types that may be copied to and from device
 /// memory byte-for-byte.
@@ -190,7 +190,41 @@ pub(crate) struct AllocatorState {
     /// Pointers whose `hipFree` failed; their bytes count as quarantined.
     lost: Vec<usize>,
     policy: AllocatorPolicy,
+    /// The streams deferred entries wait on: the highest sequence number
+    /// waited for and the stream's (completed, failed-from) marks when the
+    /// queue was last judged. Rebuilt whenever a poll releases an entry, so
+    /// it keeps no stream alive after the last entry waiting on it is gone.
+    waiting: SmallList<Waiting>,
+    /// Deferred entries below this position were judged pending against the
+    /// marks in `waiting`.
+    judged: usize,
+    polls: u64,
     stats: MemoryStats,
+}
+
+/// Polls between two polls that judge every deferred entry.
+const FULL_POLL_INTERVAL: u64 = 256;
+
+/// Notes in `waiting` the streams `completion` waits on.
+fn wait_on(waiting: &mut SmallList<Waiting>, completion: &Completion) {
+    completion.visit_points(&mut |stream, seq| match waiting
+        .as_mut_slice()
+        .iter_mut()
+        .find(|entry| entry.stream.id() == stream.id())
+    {
+        Some(entry) => entry.seq = entry.seq.max(seq),
+        None => waiting.push(Waiting {
+            stream: Arc::clone(stream),
+            seq,
+            marks: stream.marks(),
+        }),
+    });
+}
+
+struct Waiting {
+    stream: Arc<StreamInner>,
+    seq: u64,
+    marks: (u64, u64),
 }
 
 /// Values released by a poll. They are dropped by the caller after the
@@ -206,6 +240,9 @@ impl AllocatorState {
             deferred: DeferredQueue::default(),
             lost: Vec::new(),
             policy,
+            waiting: SmallList::Empty,
+            judged: 0,
+            polls: 0,
             stats: MemoryStats::default(),
         }
     }
@@ -242,21 +279,57 @@ impl AllocatorState {
         }
     }
 
+    fn push_deferred(&mut self, completion: Completion, payload: Retained) {
+        wait_on(&mut self.waiting, &completion);
+        self.deferred.push(completion, payload);
+    }
+
     /// Releases every deferred entry whose completion is releasable and
     /// quarantines those whose completion failed.
+    ///
+    /// Each stream the queue waits on is advanced once (with at most one
+    /// event in flight, see `StreamInner::refresh`), and entries are judged
+    /// from the watermarks alone: all of them when a watermark or failure
+    /// point moved, otherwise only those added since the last poll. A poll
+    /// thus costs one event query per waiting stream, not per entry.
     fn poll(&mut self) -> (usize, Released) {
+        // Every so often all entries are judged, even when no noted
+        // watermark or failure point moved.
+        self.polls = self.polls.wrapping_add(1);
+        let mut moved = self.polls.is_multiple_of(FULL_POLL_INTERVAL);
+        for entry in self.waiting.as_mut_slice() {
+            entry.stream.refresh(entry.seq);
+            let marks = entry.stream.marks();
+            if marks != entry.marks {
+                entry.marks = marks;
+                moved = true;
+            }
+        }
+        let from = if moved { 0 } else { self.judged };
         let stats = &mut self.stats;
-        let released = self.deferred.poll(|payload, _| match payload {
-            Retained::Device { class, .. } => {
-                stats.retiring_bytes -= class;
-                stats.quarantined_bytes += class;
+        let released =
+            self.deferred.poll(
+                from,
+                Completion::known_release_status,
+                |payload, _| match payload {
+                    Retained::Device { class, .. } => {
+                        stats.retiring_bytes -= class;
+                        stats.quarantined_bytes += class;
+                    }
+                    Retained::Host { len, .. } => stats.quarantined_host_bytes += len,
+                    Retained::Value(_) => {
+                        stats.retained_values -= 1;
+                        stats.quarantined_values += 1;
+                    }
+                },
+            );
+        if moved || !released.is_empty() {
+            self.waiting = SmallList::Empty;
+            for (completion, _) in self.deferred.pending() {
+                wait_on(&mut self.waiting, completion);
             }
-            Retained::Host { len, .. } => stats.quarantined_host_bytes += len,
-            Retained::Value(_) => {
-                stats.retained_values -= 1;
-                stats.quarantined_values += 1;
-            }
-        });
+        }
+        self.judged = self.deferred.len();
         let count = released.len();
         let mut values = Vec::new();
         for payload in released {
@@ -394,14 +467,12 @@ impl Uses {
         }
     }
 
-    /// Removes every use and returns their completion, with events recorded.
+    /// Removes every use and returns their completion. No event is
+    /// recorded: the device's deferred queue advances the streams itself.
     pub(crate) fn take(&self) -> Completion {
         let mut state = self.lock();
         drop(state.writes.take());
-        let completion = Completion::from_points(state.all.take());
-        drop(state);
-        completion.ensure_recorded();
-        completion
+        Completion::from_points(state.all.take())
     }
 
     /// The completion of every recorded use, with events recorded.
@@ -541,7 +612,7 @@ impl Device {
     ) {
         let mut state = self.allocator();
         account(&mut state.stats);
-        state.deferred.push(completion, payload);
+        state.push_deferred(completion, payload);
         let (_, released) = state.poll();
         drop(state);
         drop(released);
@@ -1174,6 +1245,7 @@ impl Tracked for StagingChunk {
 impl Drop for StagingChunk {
     fn drop(&mut self) {
         let completion = self.uses.take();
+        completion.ensure_recorded();
         self.device
             .staging()
             .release(self.ptr, self.class, completion);

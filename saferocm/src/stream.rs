@@ -129,6 +129,8 @@ pub(crate) struct StreamInner {
     tail: Mutex<u64>,
     timeline: Mutex<Watermark<PooledEvent>>,
     completed: AtomicU64,
+    /// The first failed sequence number, `u64::MAX` while none failed.
+    failed_from: AtomicU64,
     /// `(producer stream id, sequence number)` points of other streams that
     /// later work on this stream is already ordered after.
     ordered: Mutex<SmallList<(u64, u64)>>,
@@ -272,8 +274,15 @@ impl StreamInner {
             Err(error) => {
                 let reason = error.to_string();
                 timeline.fail(seq, reason.clone());
+                self.publish_failure(&timeline);
                 self.device.mark_failed(reason);
             }
+        }
+    }
+
+    fn publish_failure(&self, timeline: &Watermark<PooledEvent>) {
+        if let Some((from, _)) = timeline.failure() {
+            self.failed_from.fetch_min(*from, Ordering::AcqRel);
         }
     }
 
@@ -283,11 +292,49 @@ impl StreamInner {
         let (released, failed) = timeline.advance();
         self.completed
             .store(timeline.completed(), Ordering::Release);
+        self.publish_failure(&timeline);
         drop(timeline);
         drop(released);
         if let Some(reason) = failed {
             self.device.mark_failed(reason);
         }
+    }
+
+    /// The status of submission `seq` from the completed watermark and the
+    /// failure point, without recording or querying events.
+    pub(crate) fn known_status(&self, seq: u64) -> Status {
+        if seq >= self.failed_from.load(Ordering::Acquire) {
+            return lock(&self.timeline).status(seq);
+        }
+        if seq <= self.completed.load(Ordering::Acquire) {
+            Status::Complete
+        } else {
+            Status::Pending
+        }
+    }
+
+    /// The completed watermark and the first failed sequence number
+    /// (`u64::MAX` if none), without polling.
+    pub(crate) fn marks(&self) -> (u64, u64) {
+        (
+            self.completed.load(Ordering::Acquire),
+            self.failed_from.load(Ordering::Acquire),
+        )
+    }
+
+    /// Advances the watermark towards `seq` with at most one event in
+    /// flight: an event is recorded only when none is pending, so polling
+    /// many retiring resources costs one query per stream rather than one
+    /// recorded event per resource. Resources beyond the pending event are
+    /// covered by the next refresh after it completes.
+    pub(crate) fn refresh(&self, seq: u64) {
+        if seq <= self.completed.load(Ordering::Acquire) {
+            return;
+        }
+        if lock(&self.timeline).pending_markers() == 0 {
+            self.ensure_recorded(seq);
+        }
+        self.poll();
     }
 
     /// The status of submission `seq`, recording an event for it if needed.
@@ -320,7 +367,10 @@ impl StreamInner {
             let code = unsafe { hip.hipEventSynchronize(event.raw()) };
             if let Err(error) = hip_check(code, "hipEventSynchronize") {
                 let reason = error.to_string();
-                lock(&self.timeline).fail(seq, reason.clone());
+                let mut timeline = lock(&self.timeline);
+                timeline.fail(seq, reason.clone());
+                self.publish_failure(&timeline);
+                drop(timeline);
                 self.device.mark_failed(reason);
             }
         }
@@ -431,6 +481,7 @@ impl Stream {
                 tail: Mutex::new(0),
                 timeline: Mutex::new(Watermark::default()),
                 completed: AtomicU64::new(0),
+                failed_from: AtomicU64::new(u64::MAX),
                 ordered: Mutex::new(SmallList::Empty),
             }),
         })

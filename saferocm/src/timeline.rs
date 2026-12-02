@@ -395,14 +395,23 @@ impl<C: Releasable, P> DeferredQueue<C, P> {
             .map(|(completion, _, _)| completion)
     }
 
-    /// Hands back every payload whose completion is releasable and moves
-    /// failed ones to quarantine. `quarantine` is called for each newly
-    /// quarantined payload.
-    pub(crate) fn poll(&mut self, mut quarantine: impl FnMut(&P, &str)) -> Vec<P> {
+    /// Hands back every payload whose completion is releasable, judged by
+    /// `status`, and moves failed ones to quarantine. `quarantine` is called
+    /// for each newly quarantined payload.
+    ///
+    /// Only entries from position `from` on are judged; entries are pushed
+    /// at the end and a poll moves only judged entries, so positions below
+    /// the length after a poll hold entries that poll found pending.
+    pub(crate) fn poll(
+        &mut self,
+        from: usize,
+        status: impl Fn(&C) -> Status,
+        mut quarantine: impl FnMut(&P, &str),
+    ) -> Vec<P> {
         let mut released = Vec::new();
-        let mut index = 0;
+        let mut index = from;
         while index < self.pending.len() {
-            match self.pending[index].0.release_status() {
+            match status(&self.pending[index].0) {
                 Status::Pending => index += 1,
                 Status::Complete => released.push(self.pending.swap_remove(index).1),
                 Status::Failed(reason) => {
@@ -413,6 +422,10 @@ impl<C: Releasable, P> DeferredQueue<C, P> {
             }
         }
         released
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.pending.len()
     }
 
     pub(crate) fn pending(&self) -> impl Iterator<Item = (&C, &P)> {

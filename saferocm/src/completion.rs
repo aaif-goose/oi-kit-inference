@@ -95,6 +95,25 @@ impl Completion {
         }
     }
 
+    /// Calls `found` with every point of this completion.
+    pub(crate) fn visit_points(&self, found: &mut impl FnMut(&Arc<StreamInner>, u64)) {
+        for (stream, seq) in self.inner.points.as_slice() {
+            found(stream, *seq);
+        }
+    }
+
+    /// Whether the work is known to be releasable, from the streams'
+    /// watermarks only: never records or queries events.
+    pub(crate) fn known_release_status(&self) -> Status {
+        self.inner
+            .points
+            .as_slice()
+            .iter()
+            .fold(Status::Complete, |status, (stream, seq)| {
+                status.and(stream.known_status(*seq))
+            })
+    }
+
     pub(crate) fn status(&self) -> Status {
         self.inner
             .points
