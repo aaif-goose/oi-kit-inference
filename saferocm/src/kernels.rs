@@ -54,16 +54,16 @@ extern "C" __global__ void ENTRY(
     __shared__ ACC b_tile[TILE][TILE + 1];
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
-    const int row = blockIdx.y * TILE + ty;
-    const int col = blockIdx.x * TILE + tx;
+    const long long row = (long long)blockIdx.y * TILE + ty;
+    const long long col = (long long)blockIdx.x * TILE + tx;
     const long long z = blockIdx.z;
     const T* ab = a + z * a_batch;
     const T* bb = b + z * b_batch;
     T* cb = c + z * c_batch;
     ACC acc = 0;
-    for (int t = 0; t < k; t += TILE) {
-        const int ak = t + tx;
-        const int bk = t + ty;
+    for (long long t = 0; t < k; t += TILE) {
+        const long long ak = t + tx;
+        const long long bk = t + ty;
         a_tile[ty][tx] = (row < m && ak < k)
             ? LOAD(ab[(long long)row * a_row + (long long)ak * a_col]) : (ACC)0;
         b_tile[ty][tx] = (bk < k && col < n)

@@ -250,7 +250,7 @@ Operands are mapped onto GEMM calls as follows; only the cases marked
 | --- | --- |
 | `A`/`B` with unit column stride, row stride at least the column count | operation N, leading dimension = row stride |
 | `A`/`B` with unit row stride, column stride at least the row count (a transposed view) | operation T, leading dimension = column stride |
-| `A`/`B` with a single row or column | either form, any stride |
+| `A`/`B` with a single row or column | either form, any positive stride |
 | `A`/`B` with neither unit stride, a broadcast (stride 0) or negative matrix stride, an overlapping leading dimension, or a negative batch stride | copy: `contiguous()` of the unbroadcast operand |
 | `C` with unit column stride and row stride at least `n` | written directly |
 | `C` with unit row stride (a transposed view), no bias | problem transposed: `Cᵀ = Bᵀ Aᵀ` written directly |
@@ -423,8 +423,10 @@ processes sharing the disk cache.
   With `p` the power of two at or above the sorted count, a row costs
   `O(n * bits / 8)` reads plus `O(p log^2 p)` compare-exchanges and
   `16 p` bytes of scratch per resident block (at most 256 MiB per
-  launch). `RankKernel` has one instantiation per dtype and index dtype:
-  26 in total.
+  launch, so a row sorts at most 2^24 = 16,777,216 elements; `topk`
+  with a larger `k`, `sort` of a longer row and `sorted_unique` of more
+  elements fail with `InvalidArgument`). `RankKernel` has one
+  instantiation per dtype and index dtype: 26 in total.
 
 ## GEMM
 
@@ -443,16 +445,22 @@ epilogue.
 Per device, the hipBLASLt plan for a problem (matmul descriptor, three
 matrix layouts and the heuristic's algorithm, or the fact that the
 heuristic found none) is cached by dtype, operations, stored shapes and
-leading dimensions, batch count and strides, and bias, so a
-repeated shape does not query the heuristic again. The cache holds up to
-4096 plans and is cleared when full. The workspace the algorithm asks for
+leading dimensions, batch count and strides, bias and
+whether each operand's pointers (first matrix and batch stride) are 16-byte
+aligned, so a repeated shape does not query the heuristic again and a plan
+chosen for aligned operands is never reused for misaligned ones. Views at
+arbitrary element offsets reach hipBLASLt with misaligned pointers; whether
+every algorithm the heuristic returns for them computes correctly is a GPU
+validation item. The cache holds up to 4096 plans and is cleared when
+full. The workspace the algorithm asks for
 (at most 32 MiB) comes from the device
 allocator per call, aligned to at least 256 bytes.
 
 `GemmPolicy` selects the implementation: `Auto` (default) uses hipBLASLt and
 falls back to a tiled hipRTC kernel when hipBLASLt is unavailable, the
 operands have no column-major form, or the heuristic or `hipblasLtMatmul`
-returns `HIPBLAS_STATUS_NOT_SUPPORTED` or no algorithm; `HipBlasLtOnly`
+returns `HIPBLAS_STATUS_NOT_SUPPORTED` or no algorithm, or a merged batch
+count exceeds hipBLASLt's `i32` batch; `HipBlasLtOnly`
 returns those cases as errors; `FallbackOnly` always uses the kernel. The
 kernel accepts arbitrary signed row, column and batch strides for every
 operand, accumulates F32, F16 and BF16 in `float` and F64 in `double`

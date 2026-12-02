@@ -302,6 +302,25 @@ struct Rows {
 
 impl KernelValue for Rows {}
 
+/// Rejects a row whose bitonic scratch (16 bytes per element of the sorted
+/// count rounded up to a power of two) exceeds [`SCRATCH_LIMIT`], so at
+/// most 2^24 elements are sorted per row.
+fn check_row_scratch(op: &'static str, sorted: usize) -> Result<()> {
+    let p = sorted
+        .max(1)
+        .checked_next_power_of_two()
+        .ok_or(Error::Overflow("rank scratch"))?;
+    if mul(p, 16, "rank scratch")? > SCRATCH_LIMIT {
+        return Err(Error::InvalidArgument(format!(
+            "{op}: sorting {sorted} elements per row needs more than the {} MiB scratch \
+             limit; at most {} elements are supported",
+            SCRATCH_LIMIT >> 20,
+            SCRATCH_LIMIT / 16
+        )));
+    }
+    Ok(())
+}
+
 impl Array {
     /// The `k` largest (or, unless `largest`, smallest) elements along the
     /// last axis, ordered from the first-ranked, and their indices as
@@ -321,6 +340,7 @@ impl Array {
                 "topk of {k} from an axis of {n}"
             )));
         }
+        check_row_scratch("topk", k)?;
         self.ranking(stream, TOPK, k, largest, index)
     }
 
@@ -329,6 +349,7 @@ impl Array {
     /// that sort them.
     pub fn sort(&self, stream: &Stream, descending: bool, index: DType) -> Result<(Array, Array)> {
         let n = self.last_extent("sort")?;
+        check_row_scratch("sort", n)?;
         self.ranking(stream, SORT, n, descending, index)
     }
 
@@ -340,6 +361,7 @@ impl Array {
     /// elements the one first in row-major order is kept.
     pub fn sorted_unique(&self, stream: &Stream) -> Result<(Array, Array)> {
         let n = self.element_count();
+        check_row_scratch("sorted_unique", n)?;
         let flat = self.contiguous(stream)?.reshape(&[n])?;
         let mut count = Array::zeros(stream, DType::I64, &[1])?;
         let values = Array::empty(stream.device(), self.dtype, &[n])?;
@@ -401,7 +423,7 @@ impl Array {
         let info = device.info();
         let blocks = rows
             .min(info.multiprocessor_count.max(1) as usize * 4)
-            .min((SCRATCH_LIMIT / pair_bytes).max(1))
+            .min(SCRATCH_LIMIT / pair_bytes)
             .max(1);
         let scratch = device.allocate(mul(blocks, pair_bytes, "rank scratch")?)?;
         let mut geometry = Rows {
