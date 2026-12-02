@@ -289,6 +289,15 @@ enum Lane {
     Transfer(u8),
     /// Copies requested without an execution context (`fork_tensor`).
     Copy,
+    /// Host reads requested without an execution context.
+    Inspect,
+}
+
+/// The process-wide context that reads values of device `ordinal` when a
+/// contract supplies no execution context. `saferocm` orders its reads after
+/// the values' pending writes on other streams.
+pub(crate) fn inspection_context(ordinal: usize) -> Result<RocmContext, BackendFailure> {
+    lane_context(ordinal, Lane::Inspect)
 }
 
 /// One process-wide context per device and lane, so cache transfers

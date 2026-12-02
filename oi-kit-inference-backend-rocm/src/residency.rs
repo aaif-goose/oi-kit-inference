@@ -151,7 +151,7 @@ impl RocmWeightCopy {
     /// Payload bytes of the distinct device allocations or page-locked
     /// host buffers this copy holds: the bytes loading planned and the
     /// residency ledger counts. The device allocator rounds each
-    /// allocation up to its size class.
+    /// allocation up to its size class; [`device_bytes`] counts that.
     pub fn physical_bytes(&self) -> u64 {
         match self {
             Self::Device(values) => payload_bytes(values.values()),
@@ -179,6 +179,15 @@ fn payload_bytes<'a>(values: impl IntoIterator<Item = &'a RocmTensor>) -> u64 {
     distinct_buffers(values)
         .into_iter()
         .map(|buffer| buffer.len() as u64)
+        .sum()
+}
+
+/// Size classes of the distinct allocations behind `values`: the device
+/// memory they take from the allocator.
+pub(crate) fn device_bytes<'a>(values: impl IntoIterator<Item = &'a RocmTensor>) -> u64 {
+    distinct_buffers(values)
+        .into_iter()
+        .map(|buffer| saferocm::size_class(buffer.len()).unwrap_or(buffer.len()) as u64)
         .sum()
 }
 
