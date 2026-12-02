@@ -28,7 +28,7 @@ pub use device::{
 };
 pub use dtype::{DType, Element, DEVICE_PRELUDE};
 pub use error::{Error, Result};
-pub use gemm::{Gemm, GemmPath, GemmPolicy, MatmulSpec, DEFAULT_WORKSPACE_LIMIT};
+pub use gemm::{Gemm, GemmPath, GemmPolicy, MatmulSpec};
 pub use kernel::{
     default_cache_dir, target_arch, CacheOutcome, CodeObject, Function, KernelArgs, KernelCompiler,
     KernelSource, KernelTemplate, KernelValue, LaunchConfig, TemplateArg,
