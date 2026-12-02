@@ -170,9 +170,9 @@ view of a larger buffer.
 - **Views.** `reshape` (only when the strides can express the new shape,
   otherwise a `Layout` error so the caller decides to copy), `permute`,
   `transpose`, `slice` with any positive step, `narrow`, `flip` (negated
-  stride), `expand_dims`, `squeeze` and `broadcast_to` (stride 0). `is_contiguous` means row-major
-  without gaps, ignoring size-1 dimensions; `contiguous` copies only when
-  that does not hold.
+  stride), `expand_dims`, `squeeze` and `broadcast_to` (stride 0).
+  `is_contiguous` means row-major without gaps, ignoring size-1
+  dimensions; `contiguous` copies only when that does not hold.
 - **Operators.** `unary` (`UnaryOp`), `binary` and `binary_scalar`
   (`BinaryOp`, including comparisons to Bool and logical `And`/`Or`),
   `where_select` on a Bool condition, and `cast` between any two dtypes.
@@ -234,10 +234,10 @@ beta * C` for `A` `[..., m, k]` and `B` `[..., k, n]` of rank 2 or more,
 with NumPy-style broadcast batch dimensions, in F32, F16, BF16 (hipBLASLt,
 then the fallback kernel) or F64 (fallback kernel). All operands share one
 dtype. The destination is any non-overlapping strided view whose shape is
-the broadcast batch shape plus `[m, n]`; it must not share bytes with `A`
-or `B`, and with `beta == 0` it is not read. An empty reduction (`k == 0`)
-writes `beta * C`. `Gemm::linear` (`Array::linear`) computes `x @ wᵀ + b`
-for `x` `[..., in]`, `w` `[out, in]` and an optional `b` `[out]`: `x` is
+the broadcast batch shape plus `[m, n]`; it must not share bytes with `A`,
+`B` or a bias, and with `beta == 0` it is not read. An empty reduction
+(`k == 0`) writes `beta * C`. `Gemm::linear` (`Array::linear`) computes
+`x @ wᵀ + b` for `x` `[..., in]`, `w` `[out, in]` and an optional `b` `[out]`: `x` is
 viewed as `[rows, in]` when its strides allow, otherwise its batch
 dimensions stay batch dimensions with `w` broadcast, `wᵀ` is a view, and
 the bias runs as hipBLASLt's bias epilogue or in the fallback kernel's
@@ -305,24 +305,24 @@ is then a flat run with stride 1, the contiguous path (bucket 0) indexes by
 the flat position. Otherwise the strided path (bucket 4 or 8, the smallest
 that holds the collapsed rank) receives the shape and every operand's
 signed strides by value in a `#[repr(C)]` struct, padded with leading
-size-1 dimensions, and decomposes the flat index. Operand pointers carry the element offset. Launches use
-eight wavefronts per block from the device's reported wavefront size (32
-on RDNA, 64 on CDNA), at most 32 blocks per multiprocessor and a
-grid-stride loop with 64-bit indices. Launches go through
-`Function::launch`, so every buffer use is recorded on the stream's
-timeline. `ElementwiseKernel::catalogue` lists every instantiation and
+size-1 dimensions, and decomposes the flat index. Operand pointers carry
+the element offset. Launches use eight wavefronts per block from the
+device's reported wavefront size (32 on RDNA, 64 on CDNA), at most 32
+blocks per multiprocessor and a grid-stride loop with 64-bit indices.
+Launches go through `Function::launch`, so every buffer use is recorded
+on the stream's timeline.
+
+`ElementwiseKernel::catalogue` lists every instantiation and
 `ElementwiseKernel::source` gives its source, so `KernelCompiler::compile`
 can build all of them for any target without a device. The indexing
 family (`IndexKernel::catalogue`, 175 instantiations) has only strided
 rank buckets 4 and 8; gather, overwrite scatter and padding are
 instantiated per storage width and index dtype, atomic-add scatter per
-dtype and index dtype. hipRTC serializes
-can build all of them for any target without a device;
-`LinalgKernel::catalogue` does the same for the fallback GEMM, im2col and
-direct convolution kernels (one instantiation per dtype in
-`LINALG_DTYPES`), which `kernels::shipped_sources` includes. hipRTC serializes
-compilations within a process, so bulk compilation parallelizes across
-processes sharing the disk cache.
+dtype and index dtype. `LinalgKernel::catalogue` does the same for the
+fallback GEMM, im2col and direct convolution kernels (one instantiation
+per dtype in `LINALG_DTYPES`), which `kernels::shipped_sources` includes.
+hipRTC serializes compilations within a process, so bulk compilation
+parallelizes across processes sharing the disk cache.
 
 ### Numeric rules
 
@@ -490,8 +490,7 @@ exist in ROCm 7.14, so it is not used.
 addresses are stored as integers. Streams, events, `Function` and the loaded
 module implement `Send` and `Sync` explicitly: HIP allows these opaque
 handles to be used from any host thread, and they are destroyed only on
-drop. hipBLASLt calls through
-a device's handle are serialized.
+drop. hipBLASLt calls through a device's handle are serialized.
 
 ## Validation
 

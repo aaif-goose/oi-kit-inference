@@ -53,7 +53,11 @@ pub fn element_count(shape: &[usize]) -> Result<usize> {
 
 /// The shape both operands broadcast to: dimensions are aligned at the
 /// end, and each pair must be equal or contain a 1.
-pub fn broadcast_shapes(op: &'static str, lhs: &[usize], rhs: &[usize]) -> Result<Vec<usize>> {
+pub(crate) fn broadcast_shapes(
+    op: &'static str,
+    lhs: &[usize],
+    rhs: &[usize],
+) -> Result<Vec<usize>> {
     let rank = lhs.len().max(rhs.len());
     let mut shape = vec![0; rank];
     for (d, out) in shape.iter_mut().enumerate() {
@@ -226,7 +230,7 @@ impl Layout {
     /// Whether `self` and `other` address the same position for every
     /// index: equal shapes and offsets, and equal strides wherever the
     /// dimension has more than one element.
-    pub fn same_positions(&self, other: &Layout) -> bool {
+    pub(crate) fn same_positions(&self, other: &Layout) -> bool {
         self.shape() == other.shape()
             && (self.element_count() == 0
                 || (self.offset == other.offset

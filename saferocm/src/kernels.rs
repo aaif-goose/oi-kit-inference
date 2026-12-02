@@ -114,14 +114,15 @@ pub(crate) fn instantiated(
 }
 
 /// The dtypes of the fallback GEMM kernel: [`DType::GEMM`] and F64.
-pub const FALLBACK_GEMM_DTYPES: [DType; 4] = [DType::F32, DType::F16, DType::BF16, DType::F64];
+pub(crate) const FALLBACK_GEMM_DTYPES: [DType; 4] =
+    [DType::F32, DType::F16, DType::BF16, DType::F64];
 
 /// The edge of the square output tile each fallback GEMM block computes
 /// (`TILE` in the kernel source).
 pub(crate) const FALLBACK_GEMM_TILE: usize = 16;
 
 /// The fallback GEMM kernel instantiated for `dtype`.
-pub fn gemm_fallback_source(dtype: DType) -> Result<&'static KernelSource> {
+pub(crate) fn gemm_fallback_source(dtype: DType) -> Result<&'static KernelSource> {
     if !FALLBACK_GEMM_DTYPES.contains(&dtype) {
         return Err(Error::InvalidArgument(format!(
             "GEMM does not support {dtype}"
