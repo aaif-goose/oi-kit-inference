@@ -126,6 +126,11 @@ struct PlanKey {
     batch: usize,
     strides: [i64; 3],
     bias: bool,
+    /// Whether the pointers of A', B', C/D and the bias are 16-byte
+    /// aligned. hipBLASLt selects algorithms without seeing the pointers,
+    /// so a plan chosen for aligned operands is never reused for
+    /// misaligned ones.
+    aligned: [bool; 4],
 }
 
 impl std::fmt::Display for PlanKey {
@@ -134,7 +139,8 @@ impl std::fmt::Display for PlanKey {
         let [a, b, d] = self.shapes;
         write!(
             f,
-            "{} D={}x{} ld{} = {}(A' {}x{} ld{}) {}(B' {}x{} ld{}) batch {} strides {:?}{}",
+            "{} D={}x{} ld{} = {}(A' {}x{} ld{}) {}(B' {}x{} ld{}) batch {} strides {:?}{} \
+             16-byte aligned {:?}",
             self.dtype,
             d[0],
             d[1],
@@ -150,6 +156,7 @@ impl std::fmt::Display for PlanKey {
             self.batch,
             self.strides,
             if self.bias { " bias" } else { "" },
+            self.aligned,
         )
     }
 }
@@ -563,6 +570,22 @@ impl Gemm {
         };
         let a_shape = if tb { [k, n, ldb] } else { [n, k, ldb] };
         let b_shape = if ta { [m, k, lda] } else { [k, m, lda] };
+        if i32::try_from(problem.batch).is_err() {
+            return Err(format!(
+                "batch count {} exceeds hipBLASLt's i32 batch",
+                problem.batch
+            ));
+        }
+        let size = problem.dtype.size();
+        let aligned = |buffer: &DeviceBuffer, offset: usize| {
+            (buffer.device_ptr() as u128 + offset as u128 * size as u128).is_multiple_of(16)
+        };
+        // Every batch's matrix: the first and each batch stride.
+        let operand_aligned = |operand: &Operand<'_>| {
+            aligned(operand.buffer, operand.offset)
+                && (problem.batch <= 1
+                    || (operand.batch.unsigned_abs() as u128 * size as u128).is_multiple_of(16))
+        };
         Ok(PlanKey {
             dtype: problem.dtype,
             transpose: [tb, ta],
@@ -570,6 +593,14 @@ impl Gemm {
             batch: problem.batch,
             strides: [b.batch, a.batch, c.batch],
             bias: problem.bias.is_some(),
+            aligned: [
+                operand_aligned(b),
+                operand_aligned(a),
+                operand_aligned(c),
+                problem
+                    .bias
+                    .is_none_or(|(buffer, offset)| aligned(buffer, offset)),
+            ],
         })
     }
 

@@ -19,7 +19,7 @@
 //! skips it), so its result is also rounded once.
 
 use crate::dtype::DType;
-use crate::error::{mul, Error, Result};
+use crate::error::{add, mul, Error, Result};
 use crate::gemm::Gemm;
 use crate::kernel::{KernelArgs, KernelCompiler};
 use crate::stream::Stream;
@@ -234,8 +234,12 @@ impl Gemm {
         }
         let mut out = [0usize; 2];
         for (d, (&extent, &k)) in [h, w].iter().zip(&[kh, kw]).enumerate() {
-            let padded = extent + 2 * params.padding[d];
-            let span = params.dilation[d] * (k - 1) + 1;
+            let padded = add(
+                extent,
+                mul(2, params.padding[d], "conv padding")?,
+                "conv padded extent",
+            )?;
+            let span = add(mul(params.dilation[d], k - 1, "conv span")?, 1, "conv span")?;
             if padded < span {
                 return Err(invalid(
                     op,
@@ -288,7 +292,8 @@ impl Gemm {
             result = result.reshape(&[n, h, w, o])?;
             return Ok(result);
         }
-        let weight = view_or_copy(weight, stream, &[groups, o / groups, kh * kw * cg])?;
+        let patch = mul(mul(kh, kw, "conv patch")?, cg, "conv patch")?;
+        let weight = view_or_copy(weight, stream, &[groups, o / groups, patch])?;
         self.im2col_gemm(
             stream,
             &Conv {
@@ -340,16 +345,21 @@ impl Gemm {
                 "output padding must be below stride or dilation",
             ));
         }
-        let full = (length.max(1) as i128 - 1) * params.stride as i128
-            + params.dilation as i128 * (k as i128 - 1)
-            + params.output_padding as i128
-            + 1
-            - 2 * params.padding as i128;
+        let full = (|| {
+            (length.max(1) as i128 - 1)
+                .checked_mul(params.stride as i128)?
+                .checked_add((params.dilation as i128).checked_mul(k as i128 - 1)?)?
+                .checked_add(params.output_padding as i128 + 1)?
+                .checked_sub(2 * params.padding as i128)
+        })()
+        .ok_or(Error::Overflow("output length"))?;
         if length == 0 || full <= 0 {
             return Err(invalid(op, format!("output length {full} is not positive")));
         }
         let out_length = usize::try_from(full).map_err(|_| Error::Overflow("output length"))?;
         let cg = c / groups;
+        let patch = mul(k, cg, "conv patch")?;
+        let outputs = mul(og, groups, "conv outputs")?;
         let input4 = input.expand_dims(1)?;
         let mut geometry = conv_geometry(
             &input4,
@@ -365,14 +375,14 @@ impl Gemm {
             .reshape(&[og, k, groups, cg])
             .and_then(|w| w.permute(&[2, 0, 1, 3]));
         let weight = match per_group {
-            Ok(view) => view_or_copy(&view, stream, &[groups, og, k * cg])?,
+            Ok(view) => view_or_copy(&view, stream, &[groups, og, patch])?,
             Err(_) => view_or_copy(
                 &weight
                     .contiguous(stream)?
                     .reshape(&[og, k, groups, cg])?
                     .permute(&[2, 0, 1, 3])?,
                 stream,
-                &[groups, og, k * cg],
+                &[groups, og, patch],
             )?,
         };
         let out = self.im2col_gemm(
@@ -382,7 +392,7 @@ impl Gemm {
                 input: input4,
                 weight,
                 geometry,
-                outputs: og * groups,
+                outputs,
             },
         )?;
         out.squeeze(1)
