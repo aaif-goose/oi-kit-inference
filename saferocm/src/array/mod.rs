@@ -1,4 +1,5 @@
-//! Strided device arrays and their elementwise operators.
+//! Strided device arrays, their elementwise operators, reductions and
+//! softmax.
 //!
 //! An [`Array`] is a [`DeviceBuffer`] with a dtype and a [`Layout`]. Views
 //! share the buffer, so every use recorded by any view keeps the one
@@ -52,6 +53,8 @@ mod kernels;
 mod layout;
 mod linalg;
 mod linalg_kernels;
+mod reduce;
+mod reduce_kernels;
 mod scalar;
 
 use crate::completion::Completion;
@@ -67,6 +70,10 @@ pub use kernels::{
     cast_is_copy, storage_dtype, BinaryOp, ElementwiseKernel, UnaryOp, RANK_BUCKETS, WIDTHS,
 };
 pub use layout::{broadcast_shapes, element_count, Layout, MAX_RANK};
+pub use reduce::{ReduceOrder, MAX_LANES};
+pub use reduce_kernels::{
+    accumulator_dtype, ArgOp, ReduceKernel, ReduceKind, ReduceOp, ARG_INDEX_DTYPES, REDUCED_BUCKETS,
+};
 pub use scalar::Scalar;
 
 pub use conv::{Conv1dParams, Conv2dParams, ConvTranspose1dParams, CONV_WORKSPACE_LIMIT};

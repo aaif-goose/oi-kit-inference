@@ -343,6 +343,66 @@ processes sharing the disk cache.
   NaN) is 1. From Bool: 0 or 1. `Scalar::to_bits` applies the same rules
   on the host.
 
+### Reductions and softmax
+
+- **Reductions.** `reduce` (and `reduce_ordered`, `reduce_into`) applies a
+  `ReduceOp` over a set of axes: `Sum` and `Prod` for numeric dtypes,
+  `Max` and `Min` for every dtype, `Mean` and `MeanSquare` for floats,
+  `Any` and `All` for Bool. The output drops the reduced axes or, with
+  `keep_dims`, keeps them with size 1; a write form's destination may
+  have either shape. `arg_reduce` (`ArgMax`, `ArgMin`) returns I32 or I64
+  indices along one axis. `moments` returns the mean and population
+  variance, `max_sum_exp` the row maximum and the sum of `exp(x - max)`
+  (the state of an online softmax), and `softmax`, `log_softmax` and
+  `softmax_into` normalize along one axis. A reduction destination must
+  not overlap the input; softmax may write in place.
+- **Accumulation.** F16, BF16 and F32 accumulate in `float` and F64 in
+  `double`, with one rounding into the output dtype. `MeanSquare`,
+  moments and `max_sum_exp` output the accumulator dtype
+  (`accumulator_dtype`: F32, or F64 for F64). Integer sums and products
+  accumulate in 64 bits and wrap, which equals wrapping in the input
+  dtype, so they are exact.
+- **Empty axes.** Sum gives `-0` for floats and 0 for integers, product
+  1, `Any` false, `All` true, `Mean`, `MeanSquare` and moments NaN.
+  `max_sum_exp` gives the maximum's identity `-inf` and, since that is
+  not finite, a NaN sum. `Max`, `Min` and arg reductions of an empty axis
+  fail with `InvalidArgument` before anything is enqueued. Softmax of an
+  empty axis writes nothing.
+- **NaN, zeros and ties.** As for the elementwise `max`/`min`, NaN
+  propagates: `Max`/`Min` return NaN when a row has one, and
+  `ArgMax`/`ArgMin` return the index of its first NaN. `Max` prefers
+  `+0` over `-0` and `Min` the reverse, so both are exact and
+  order-independent; the maximum of `max_sum_exp` follows the same
+  rules. Otherwise arg reductions return the first occurrence of the
+  extreme value. `max_sum_exp` reports a NaN sum, and softmax a
+  NaN row, when the row maximum is not finite (a NaN or `+inf` element,
+  or only `-inf`); `-inf` elements of other rows give 0 (`-inf` for
+  log-softmax). Moments of rows with non-finite elements are
+  unspecified.
+- **Order.** Integer, Bool, `Max`/`Min` and arg results do not depend on
+  the order. Float sums, products, means, moments and softmax
+  normalizers follow `ReduceOrder`. `Auto` picks the lanes per row from
+  the row length and the device, and splits long rows over several
+  blocks when there are too few rows to occupy the device; it is
+  deterministic for one device, shape and dtype. `Lanes(l)` is the same
+  on every device: element `j` of a row goes to lane `j % l`, each lane
+  accumulates its elements in ascending `j` from the identity (`-0` for
+  sums), and the lanes merge pairwise, lane `i` taking lane `i + s` for
+  `s = l / 2, ..., 1`; `Lanes(1)` is a sequential fold. `ReduceOrder` is
+  non-exhaustive so that further documented orders can be added.
+- **Kernel.** One template (`ReduceKernel`) separates kept axes, whose
+  index is decomposed once per row over up to eight dimensions, from the
+  reduced elements, which are addressed through one merged reduced
+  dimension (`j * stride`, so a contiguous innermost axis reads
+  coalesced) or, when the reduced axes do not merge, decomposed over up
+  to eight dimensions. A group of a power-of-two number of threads
+  reduces one row and merges its lanes in shared memory with block
+  barriers, so nothing depends on the wavefront size. Long rows run in
+  two launches: contiguous segments into partial states, then a merge of
+  each row's partials. Softmax adds a final launch writing the elements
+  from each row's state. Instantiations are keyed by kind, input dtype,
+  output dtype and reduced bucket (1 or 8): 256 in total.
+
 ## GEMM
 
 `Gemm` computes the row-major batched, strided `C = alpha * A B + beta * C`
