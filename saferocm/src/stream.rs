@@ -67,9 +67,13 @@ pub struct EventStats {
     pub created: u64,
     /// Events idle in the pool.
     pub pooled: usize,
-    /// Times the host blocked on submitted work of this device: a wait on a
-    /// completion point not yet known to be complete (including readbacks
-    /// and staging waits), or a device synchronization.
+    /// Times the host blocked, or may have blocked, on submitted work of
+    /// this device: a wait on a completion point not yet known to be
+    /// complete (including readbacks, staging waits and the allocator's
+    /// backpressure), a device synchronization, the synchronization after a
+    /// failed pageable copy, and every `hipFree` of device memory and
+    /// `hipHostFree` of pinned host memory, which wait for the device's
+    /// outstanding work.
     pub host_waits: u64,
 }
 
@@ -109,10 +113,13 @@ impl Device {
     /// Counts of this device's pooled completion events. Events in flight
     /// are `created - pooled`.
     pub fn event_stats(&self) -> EventStats {
+        // Not nested in the event pool's lock: allocations take that lock
+        // while holding the allocator's.
+        let frees = self.allocator().frees;
         EventStats {
             created: self.inner.events.created.load(Ordering::Relaxed),
             pooled: lock(&self.inner.events.free).len(),
-            host_waits: self.inner.events.host_waits.load(Ordering::Relaxed),
+            host_waits: self.inner.events.host_waits.load(Ordering::Relaxed) + frees,
         }
     }
 
@@ -378,8 +385,10 @@ impl StreamInner {
 
     /// Blocks until submission `seq` completes or `deadline` passes, by
     /// polling, so the deadline holds also for work that never completes.
-    /// Returns whether it completed.
+    /// Returns whether it completed; a wait that had to sleep counts as one
+    /// host wait.
     pub(crate) fn wait_until(&self, seq: u64, deadline: Instant) -> Result<bool> {
+        let mut counted = false;
         loop {
             match self.status(seq) {
                 Status::Complete => return Ok(true),
@@ -388,6 +397,10 @@ impl StreamInner {
             }
             if Instant::now() >= deadline {
                 return Ok(false);
+            }
+            if !counted {
+                self.device.count_host_wait();
+                counted = true;
             }
             std::thread::sleep(WAIT_POLL_INTERVAL);
         }

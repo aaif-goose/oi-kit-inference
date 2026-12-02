@@ -26,8 +26,16 @@ an error.
   number of events stays bounded without blocking. `Device::event_stats`
   reports the events created and pooled and counts host waits: every time
   the host blocks on a completion point not yet known to be complete
-  (waits, readbacks, staging waits) or synchronizes the device, so callers
-  can check that a sequence of submissions never waited.
+  (waits, readbacks, staging waits, the allocator's backpressure) or
+  synchronizes the device or a stream (also the fallback synchronization
+  after a failed pageable copy), and every `hipFree` of device memory and
+  `hipHostFree` of pinned memory, which on ROCm 10.2 and 7.14 block while
+  other streams of the device run (measured at about 10 ms behind a busy
+  stream; `hipHostFree` waits until the device is idle), so callers can
+  check that a sequence of submissions never waited. Device frees happen
+  only when a released buffer exceeds the cache limit, on `trim_cache` and
+  on the out-of-memory retry; pinned frees when a dropped `PinnedBuffer`
+  is released and when the staging pool evicts or trims chunks.
 - **Retention and failure.** `Device::retain_until(completion, value)` keeps
   any value until the completion is releasable: its work completed without
   failure. A failed event or recording fails its stream from that sequence

@@ -199,6 +199,10 @@ pub(crate) struct AllocatorState {
     /// marks in `waiting`.
     judged: usize,
     polls: u64,
+    /// Calls of `hipFree` and of `hipHostFree` for retained pinned memory,
+    /// each a potential host wait: HIP waits for the device's outstanding
+    /// work before freeing.
+    pub(crate) frees: u64,
     stats: MemoryStats,
 }
 
@@ -253,6 +257,7 @@ impl AllocatorState {
             waiting: SmallList::Empty,
             judged: 0,
             polls: 0,
+            frees: 0,
             stats: MemoryStats::default(),
         }
     }
@@ -260,6 +265,7 @@ impl AllocatorState {
     /// Returns `class` bytes at `ptr` to HIP. On failure the pointer is
     /// kept and its bytes are reported as quarantined.
     fn free(&mut self, ptr: usize, class: usize) -> Result<()> {
+        self.frees += 1;
         let result = activate(self.ordinal).and_then(|hip| {
             // SAFETY: `ptr` came from `hipMalloc` on this device and no queued
             // work uses it any more.
@@ -349,6 +355,7 @@ impl AllocatorState {
                     self.release_to_cache(ptr, class);
                 }
                 Retained::Host { ptr, .. } => {
+                    self.frees += 1;
                     if let Ok(hip) = activate(self.ordinal) {
                         // SAFETY: `ptr` came from `hipHostMalloc` and the work
                         // that used it is complete.
@@ -607,7 +614,7 @@ impl Tracked for DeviceBuffer {
 }
 
 impl Device {
-    fn allocator(&self) -> MutexGuard<'_, AllocatorState> {
+    pub(crate) fn allocator(&self) -> MutexGuard<'_, AllocatorState> {
         lock(&self.inner.allocator)
     }
 
@@ -1067,6 +1074,7 @@ impl Stream {
         completion
             .and_then(|completion| completion.wait())
             .inspect_err(|_| {
+                self.device().count_host_wait();
                 if let Ok(hip) = self.device().activate() {
                     // SAFETY: the stream is live.
                     unsafe {
@@ -1121,6 +1129,7 @@ impl Device {
         }
         if let Ok(hip) = self.activate() {
             for (ptr, _) in chunks {
+                self.count_host_wait();
                 // SAFETY: `ptr` came from `hipHostMalloc` and the ledger hands
                 // out cached chunks only, whose copies have completed.
                 unsafe {
