@@ -224,6 +224,61 @@ impl Layout {
                         .all(|(&dim, (a, b))| dim <= 1 || a == b)))
     }
 
+    /// The same bytes viewed as elements of `to` bytes instead of `from`
+    /// bytes. Sizes that differ require a rank of at least 1, a unit
+    /// innermost stride (or a single innermost element), and that the
+    /// offset, the innermost extent and every other stride, in bytes, are
+    /// multiples of the new element size. The innermost dimension is
+    /// rescaled. An empty layout only needs the innermost extent to divide.
+    pub fn reinterpret(&self, from: usize, to: usize) -> Result<Self> {
+        if from == to {
+            return Ok(*self);
+        }
+        let fail = |reason: String| layout_error("reinterpret", reason);
+        if self.rank == 0 {
+            return Err(fail(format!(
+                "a rank-0 element of {from} bytes cannot be viewed as {to}-byte elements"
+            )));
+        }
+        let last = self.rank - 1;
+        let scale = |elements: i128, what: &str| -> Result<i128> {
+            let bytes = elements * from as i128;
+            if bytes % to as i128 != 0 {
+                return Err(fail(format!(
+                    "{what} of {bytes} bytes is not a multiple of {to}"
+                )));
+            }
+            Ok(bytes / to as i128)
+        };
+        if self.element_count() == 0 {
+            let mut shape = self.shape().to_vec();
+            shape[last] = usize::try_from(scale(self.dims[last] as i128, "innermost extent")?)
+                .map_err(|_| Error::Overflow("reinterpret extent"))?;
+            return Self::contiguous(&shape, 0);
+        }
+        if self.dims[last] > 1 && self.strides[last] != 1 {
+            return Err(fail(format!(
+                "innermost stride {} is not 1",
+                self.strides[last]
+            )));
+        }
+        let mut layout = *self;
+        layout.offset = usize::try_from(scale(self.offset as i128, "offset")?)
+            .map_err(|_| Error::Overflow("reinterpret offset"))?;
+        layout.dims[last] = usize::try_from(scale(self.dims[last] as i128, "innermost extent")?)
+            .map_err(|_| Error::Overflow("reinterpret extent"))?;
+        layout.strides[last] = 1;
+        for d in 0..last {
+            if self.dims[d] > 1 {
+                layout.strides[d] = i64::try_from(scale(i128::from(self.strides[d]), "stride")?)
+                    .map_err(|_| Error::Overflow("reinterpret stride"))?;
+            }
+        }
+        element_count(layout.shape())?;
+        layout.span()?;
+        Ok(layout)
+    }
+
     /// The same elements with shape `shape`, without moving data. Fails when
     /// the strides cannot express the new shape; the caller then makes the
     /// array contiguous first.

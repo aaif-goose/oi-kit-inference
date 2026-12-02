@@ -131,6 +131,14 @@ view of a larger buffer.
   through the deferred queue once the copy completes. Bool bytes must be 0
   or 1. `to_bytes`, `to_vec` and `to_bools` make the array contiguous if
   needed, copy through pinned memory and wait.
+- **Byte views.** `from_buffer_at` places a layout at a byte offset into a
+  buffer that must be a multiple of the element size. `reinterpret(dtype)`
+  views the same bytes as another dtype; with a different element size it
+  rescales the innermost dimension and requires rank 1 or more, a unit
+  innermost stride (or one innermost element), and byte offset, innermost
+  extent and outer strides divisible by the new size. Packed quantized
+  data (GGUF blocks as U8, MXFP4 words as U32) use these views. Viewing
+  other dtypes as Bool is rejected.
 - **Views.** `reshape` (only when the strides can express the new shape,
   otherwise a `Layout` error so the caller decides to copy), `permute`,
   `transpose`, `slice` with any positive step, `narrow`, `flip` (negated
