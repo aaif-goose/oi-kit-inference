@@ -330,13 +330,50 @@ pub(crate) fn rms(
     }
 }
 
+/// RMS normalization of `EightLaneInputPrecision`: the neutral eight-lane
+/// cascade of squares, the normalized value rounded to the input dtype and
+/// multiplied by the weight in that dtype. Its validated construction has
+/// no groups and no offset.
+fn eight_lane_rms(
+    input: &RocmTensor,
+    weight: Option<&RocmTensor>,
+    epsilon: f32,
+    context: &RocmContext,
+) -> Result<RocmTensor, Error> {
+    let width = NormalizationGeometry::new(input.shape(), epsilon)?.width();
+    require_float(input, "RMS normalization")?;
+    let weight = weight
+        .map(|weight| {
+            if weight.shape() != [width] || !weight.dtype().is_float() {
+                return Err(invalid("RMS scale width differs from input"));
+            }
+            // An F64 weight of a narrower input is converted to the input
+            // dtype, which the weight is applied in.
+            if weight.dtype() == saferocm::DType::F64 && input.dtype() != saferocm::DType::F64 {
+                weight.cast_dtype(input.dtype(), context)
+            } else {
+                Ok(weight.clone())
+            }
+        })
+        .transpose()?;
+    wrap(
+        input.array().rms_norm_cascaded(
+            context.stream(),
+            weight.as_ref().map(RocmTensor::array),
+            epsilon,
+        ),
+        context,
+        "rms_norm_cascaded",
+    )
+}
+
 /// RMS normalization with a learned, learned-offset, or unit scale.
 ///
 /// The F32 mean of squares runs on the device. `EightLaneInputPrecision`
-/// uses eight lanes in the fixed order of `ReduceOrder::Lanes`,
-/// deterministic on every device but not the neutral cascade, so it agrees
-/// with it within the accumulating tolerance. The channel-major and
-/// cascaded reductions are refused at construction.
+/// sums the squares in the neutral eight-lane cascade
+/// (`saferocm`'s `Array::rms_norm_cascaded`), so its results equal the
+/// neutral reference bit for bit. The channel-major and cascaded
+/// reductions are refused at construction.
 #[derive(Clone, Debug, Parameterized)]
 #[parameterized(tensor = "RocmTensor")]
 pub struct RocmNormalization {
@@ -396,23 +433,29 @@ impl NormalizationOperator<RocmTensor> for RocmNormalization {
         if geometry.width() != self.width {
             return Err(invalid("input width differs from RMS normalization width"));
         }
-        let (order, round_before_gain) = match self.reduction {
-            NormalizationReduction::EightLaneInputPrecision => {
-                (ReduceOrder::Lanes(8), self.offset.is_none())
-            }
-            // `new` refuses the channel-major and cascaded reductions.
-            NormalizationReduction::Native
-            | NormalizationReduction::ChannelMajor { .. }
-            | NormalizationReduction::Cascaded => (
-                ReduceOrder::Auto,
-                self.offset.is_none() && self.groups.is_none(),
-            ),
-        };
+        if self.reduction == NormalizationReduction::EightLaneInputPrecision {
+            return eight_lane_rms(
+                input,
+                self.weight.as_ref().map(Parameter::as_ref),
+                self.epsilon,
+                context,
+            );
+        }
+        // `new` refuses the channel-major and cascaded reductions.
         let gain = match &self.weight {
             None => Gain::Unit,
-            Some(weight) if round_before_gain => Gain::Rounded(weight.as_ref()),
+            Some(weight) if self.offset.is_none() && self.groups.is_none() => {
+                Gain::Rounded(weight.as_ref())
+            }
             Some(weight) => Gain::Float(weight.as_ref(), self.offset.unwrap_or(0.0)),
         };
-        rms(input, gain, self.groups, self.epsilon, order, context)
+        rms(
+            input,
+            gain,
+            self.groups,
+            self.epsilon,
+            ReduceOrder::Auto,
+            context,
+        )
     }
 }

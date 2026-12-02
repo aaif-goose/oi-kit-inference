@@ -29,10 +29,16 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum ReduceOrder {
-    /// The launch chooses the lanes per row from the row length and the
-    /// device, and splits long rows over several blocks (two passes) when
-    /// there are too few rows to occupy the device. Deterministic for one
-    /// device, shape and dtype, but not across devices.
+    /// An order fixed by the row length `n` alone, the same on every
+    /// device: rows of at most [`AUTO_ROW`] elements reduce as `Lanes(l)`
+    /// with `l = min(2^ceil(log2(ceil(n / 4))), AUTO_LANES)`; longer rows
+    /// are cut into segments of `s = max(AUTO_SEGMENT, 2^ceil(log2(ceil(n /
+    /// AUTO_SEGMENTS))))` elements (the last one shorter), each reduced as
+    /// `Lanes(AUTO_LANES)` counted from the segment's first element, and
+    /// the segment results reduce as `Lanes(m)` in segment order with `m =
+    /// min(2^ceil(log2(ceil(segments / 4))), AUTO_LANES)`. The device
+    /// decides only whether a row's segments run in parallel blocks or one
+    /// after another in one group.
     #[default]
     Auto,
     /// A fixed order on every device: element `j` of a row goes to lane
@@ -46,6 +52,23 @@ pub enum ReduceOrder {
 
 /// The largest supported [`ReduceOrder::Lanes`] count.
 pub const MAX_LANES: u32 = 1024;
+
+/// The most lanes of a [`ReduceOrder::Auto`] row or segment: a block of
+/// eight 32-wide wavefronts, the smallest such block of any HIP device.
+pub const AUTO_LANES: u32 = 256;
+
+/// The longest [`ReduceOrder::Auto`] row reduced without segments: sixteen
+/// elements per lane of [`AUTO_LANES`].
+pub const AUTO_ROW: u64 = 4096;
+
+/// The shortest segment of a long [`ReduceOrder::Auto`] row: four elements
+/// per lane of [`AUTO_LANES`].
+pub const AUTO_SEGMENT: u64 = 1024;
+
+/// Segments a long [`ReduceOrder::Auto`] row is cut into at most: enough
+/// blocks for one row to spread over a device; longer rows take longer
+/// segments.
+pub const AUTO_SEGMENTS: u64 = 128;
 
 /// Launch geometry of one reduction: rows of kept positions, `n` reduced
 /// elements per row, and the lanes, segments and block size per stage.
@@ -63,36 +86,43 @@ fn block_size(device: &Device) -> u32 {
     eight_wavefronts(device).next_power_of_two()
 }
 
-fn plan(device: &Device, rows: u64, n: u64, order: ReduceOrder) -> Result<Plan> {
+/// The lanes of an [`ReduceOrder::Auto`] fold of `n` elements.
+fn auto_lanes(n: u64) -> u32 {
+    n.div_ceil(4)
+        .max(1)
+        .next_power_of_two()
+        .min(u64::from(AUTO_LANES)) as u32
+}
+
+/// The lanes per row and the block size of a one-pass reduction of rows of
+/// `n` elements in `order`: the given lanes, or for `Auto` the lanes of a
+/// row of at most [`AUTO_ROW`] elements.
+pub(super) fn single_pass_lanes(device: &Device, n: u64, order: ReduceOrder) -> Result<(u32, u32)> {
     let base = block_size(device);
-    let pow2 = |x: u64| x.max(1).next_power_of_two();
-    let (block, group, segs) = match order {
+    let lanes = match order {
         ReduceOrder::Lanes(lanes) => {
             if !lanes.is_power_of_two() || lanes > MAX_LANES {
                 return Err(Error::InvalidArgument(format!(
                     "reduction lanes {lanes} must be a power of two up to {MAX_LANES}"
                 )));
             }
-            (base.max(lanes), lanes, 1)
+            lanes
         }
-        ReduceOrder::Auto => {
-            let group = pow2(n.div_ceil(4)).min(u64::from(base)) as u32;
-            let per_block = u64::from(base / group);
-            let row_blocks = rows.div_ceil(per_block);
-            let target = u64::from(blocks_per_multiprocessor(device, 4));
-            let mut segs = 1;
-            if row_blocks < target && n >= 16 * u64::from(group) {
-                segs = target
-                    .div_ceil(row_blocks.max(1))
-                    .min(n.div_ceil(4 * u64::from(group)))
-                    .min(4096);
-            }
-            (base, group, segs.max(1))
-        }
+        ReduceOrder::Auto => auto_lanes(n),
     };
-    let seg_len = n.div_ceil(segs).max(1);
+    Ok((lanes, base.max(lanes)))
+}
+
+fn plan(device: &Device, rows: u64, n: u64, order: ReduceOrder) -> Result<Plan> {
+    let (group, block) = single_pass_lanes(device, n, order)?;
+    let seg_len = match order {
+        ReduceOrder::Auto if n > AUTO_ROW => {
+            AUTO_SEGMENT.max(n.div_ceil(AUTO_SEGMENTS).next_power_of_two())
+        }
+        _ => n.max(1),
+    };
     let segs = if n == 0 { 1 } else { n.div_ceil(seg_len) };
-    let merge_group = pow2(segs.div_ceil(4)).min(u64::from(block)) as u32;
+    let merge_group = auto_lanes(segs);
     Ok(Plan {
         rows,
         n,
