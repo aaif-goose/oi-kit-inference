@@ -15,8 +15,10 @@
 //! and applies activation interventions on the device. Weight residency
 //! ([`RocmWeightResidency`]) keeps parameter units on the device, in
 //! page-locked host memory or on disk as the neutral residency ledger
-//! decides, uploading copies without waiting. Native failures are reported
-//! as the neutral `BackendFailure`, attached as the source of the tensor
+//! decides, uploading copies without waiting. Text invocations
+//! ([`RocmTextScope`]) own the index faults of their work and release their
+//! resources after it completed. Native failures are reported as the
+//! neutral `BackendFailure`, attached as the source of the tensor
 //! contract's errors ([`backend_failure`], [`into_failure`]).
 
 mod attention;
@@ -36,6 +38,7 @@ mod residency;
 mod retirement;
 mod rotary;
 mod tensor;
+mod transaction;
 mod validation;
 mod values;
 
@@ -60,5 +63,6 @@ pub use residency::{
 pub use retirement::{quarantined_owners, retained_owners};
 pub use rotary::RocmRotary;
 pub use tensor::RocmTensor;
+pub use transaction::{RocmSessionCompletion, RocmTextScope};
 pub use validation::RocmValidationScope;
 pub use values::RocmTextValues;
