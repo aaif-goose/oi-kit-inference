@@ -204,9 +204,11 @@ view of a larger buffer.
   word that kernels only `or` flags into; a `take` whose result is empty
   checks its indices in a separate launch instead. Callers read it when they next
   synchronize (`IndexStatus::check` fails with `Error::IndexCheck`), so the
-  hot path has no host round trip; `validate_indices` checks an index
-  array synchronously. `ScatterMode::Overwrite` leaves one of several
-  values written to one element, unspecified which; `Unique` also sets
+  hot path has no host round trip; `IndexStatus::snapshot` copies the word
+  into an array for device-side use, and the word itself is never
+  exposed; `validate_indices` checks an index array synchronously.
+  `ScatterMode::Overwrite` leaves one of several values written to one
+  element, unspecified which; `Unique` also sets
   `DUPLICATE`, counting claims in a U32 scratch array of the
   destination's shape; `Add` adds atomically for every dtype but Bool
   (native atomics for 32- and 64-bit types, a compare-and-swap of the

@@ -14,7 +14,9 @@
 //! passed to them. The status is a device word that kernels only `or`
 //! flags into, so checking it needs no host round trip on the hot path: the
 //! caller reads it when it next synchronizes ([`IndexStatus::check`]), or
-//! uses [`IndexStatus::array`] in further device work. Without a status
+//! uses a copy of it ([`IndexStatus::snapshot`]) in further device work.
+//! The word itself is never exposed, and an indexed operation rejects any
+//! operand that shares bytes with the status it updates. Without a status
 //! the bad indices still read and write nothing, but go unreported.
 //! [`Array::validate_indices`] checks an index array synchronously.
 
@@ -32,8 +34,8 @@ use crate::stream::Stream;
 use super::kernels::{rank_bucket, storage_dtype, ARRAY_PRELUDE, WIDTHS};
 use super::layout::Collapsed;
 use super::{
-    broadcast_shapes, check_write, launch_config, push_bits, push_geometry, Array, Layout, Scalar,
-    MAX_RANK,
+    broadcast_shapes, check_write, launch_config, push_bits, push_geometry, Array, Layout,
+    PreparedLaunch, Scalar, MAX_RANK,
 };
 
 /// The index dtypes gathers and scatters accept.
@@ -505,9 +507,14 @@ impl IndexStatus {
         })
     }
 
-    /// The flags as a U32 array of shape `[1]`, for device-side use.
-    pub fn array(&self) -> &Array {
-        &self.word
+    /// A U32 array of shape `[1]` holding the flags set by work enqueued
+    /// before on `stream`, for device-side use. It is a copy, so later
+    /// flags do not change it and it can be any operand of an indexed
+    /// operation that updates this status.
+    pub fn snapshot(&self, stream: &Stream) -> Result<Array> {
+        let mut out = Array::empty(stream.device(), DType::U32, &[1])?;
+        self.word.copy_into(stream, &mut out)?;
+        Ok(out)
     }
 
     /// Clears the flags after the work enqueued before on `stream`.
@@ -620,8 +627,36 @@ fn push_status(args: &mut KernelArgs, status: Option<&IndexStatus>) -> Result<()
     }
 }
 
-fn check_status(stream: &Stream, status: Option<&IndexStatus>) -> Result<()> {
-    status.map_or(Ok(()), |s| s.word.check_device(stream))
+/// Checks the status word's device and that no operand of the kernel that
+/// sets its flags shares bytes with it: the kernel updates the word
+/// atomically while reading or writing the operands.
+fn check_status(
+    op: &'static str,
+    stream: &Stream,
+    status: Option<&IndexStatus>,
+    operands: &[&Array],
+) -> Result<()> {
+    let Some(status) = status else {
+        return Ok(());
+    };
+    status.word.check_device(stream)?;
+    let Some((low, high)) = status.word.byte_span()? else {
+        return Ok(());
+    };
+    for operand in operands {
+        if !operand.buffer.same_allocation(&status.word.buffer) {
+            continue;
+        }
+        if let Some((a, b)) = operand.byte_span()? {
+            if a < high && low < b {
+                return Err(Error::Layout {
+                    op,
+                    reason: "an operand overlaps the index status word".into(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pushes the collapsed geometry of `shape` and `operands` and returns the
@@ -676,9 +711,39 @@ fn gather_launch(
     status: Option<&IndexStatus>,
     masked: bool,
 ) -> Result<Completion> {
+    let prepared = gather_prepare(
+        stream,
+        dst,
+        src,
+        src_strides,
+        indices,
+        index_strides,
+        axis_len,
+        axis_stride,
+        status,
+        masked,
+    )?;
+    prepared.map_or(Ok(Completion::ready()), |prepared| prepared.run(stream))
+}
+
+/// [`gather_launch`], prepared without enqueuing; `None` when `dst` is
+/// empty.
+#[allow(clippy::too_many_arguments)]
+fn gather_prepare(
+    stream: &Stream,
+    dst: &mut Array,
+    src: &Array,
+    src_strides: &[i64],
+    indices: &Array,
+    index_strides: &[i64],
+    axis_len: usize,
+    axis_stride: i64,
+    status: Option<&IndexStatus>,
+    masked: bool,
+) -> Result<Option<PreparedLaunch>> {
     let n = dst.element_count();
     if n == 0 {
-        return Ok(Completion::ready());
+        return Ok(None);
     }
     let mut args = KernelArgs::new();
     push_operand(&mut args, dst)?;
@@ -710,7 +775,10 @@ fn gather_launch(
     // position of `src` outside the axis plus `j * axis_stride` with `j`
     // checked against `0..axis_len`, so it lies within `src`'s layout.
     // `check_disjoint` rejected outputs that overlap an input.
-    unsafe { launch(stream, kernel.source()?, n, &args) }
+    let device = stream.device();
+    let (function, _) = device.load_kernel(kernel.source()?, &KernelCompiler::global())?;
+    let config = launch_config(device, n)?;
+    Ok(Some(unsafe { PreparedLaunch::new(function, config, args) }))
 }
 
 /// What a scatter reads and writes over the update shape `shape`.
@@ -782,7 +850,7 @@ impl Array {
         for array in [self, indices, &*dst] {
             array.check_device(stream)?;
         }
-        check_status(stream, status)?;
+        check_status(OP, stream, status, &[self, indices, dst])?;
         check_disjoint(OP, dst, &[self, indices])?;
         if dst.element_count() == 0 {
             // No element is gathered, so no index would be checked; check
@@ -859,7 +927,7 @@ impl Array {
         for array in [self, indices, &*dst] {
             array.check_device(stream)?;
         }
-        check_status(stream, status)?;
+        check_status(OP, stream, status, &[self, indices, dst])?;
         check_disjoint(OP, dst, &[self, indices])?;
         let src_strides: Vec<i64> = (0..self.rank())
             .map(|d| {
@@ -1018,7 +1086,7 @@ impl Array {
         for array in [&*self, plan.indices, values] {
             array.check_device(stream)?;
         }
-        check_status(stream, status)?;
+        check_status(op, stream, status, &[self, values, plan.indices])?;
         check_disjoint(op, self, &[values, plan.indices])?;
         let n = element_count_of(&plan.shape)?;
         if n == 0 {
@@ -1124,10 +1192,17 @@ impl Array {
         for array in [&*self, mask, source] {
             array.check_device(stream)?;
         }
-        check_status(stream, status)?;
+        check_status(OP, stream, status, &[self, mask, source])?;
         check_disjoint(OP, self, &[mask, source])?;
+        // Every launch is prepared before the first is enqueued.
         let count = mask.element_count();
-        let mask = mask.contiguous(stream)?;
+        let (mask, mask_copy) = if mask.is_contiguous() {
+            (mask.clone(), None)
+        } else {
+            let mut copy = Array::empty(stream.device(), mask.dtype, mask.shape())?;
+            let prepared = mask.prepare_copy(stream, &mut copy)?;
+            (copy, prepared)
+        };
         let positions = Array::empty(stream.device(), DType::I64, mask.shape())?;
         let mut args = KernelArgs::new();
         push_operand(&mut args, &mask)?;
@@ -1143,17 +1218,14 @@ impl Array {
         // u64 rows), runs as one block of `SCAN_BLOCK` threads, and touches
         // only the first `n` elements of the contiguous mask and positions,
         // which both hold `n` elements, and the status word.
-        let scanned = unsafe { function.launch(stream, config, &args)? };
-        if self.element_count() == 0 {
-            return Ok(scanned);
-        }
+        let scan = unsafe { PreparedLaunch::new(function, config, args) };
         let shape = self.shape().to_vec();
         let mut source_strides = vec![0; lead];
         source_strides.extend_from_slice(&source.strides()[1..]);
         let mut position_strides = positions.strides().to_vec();
         position_strides.resize(shape.len(), 0);
         let row_stride = source.strides()[0];
-        gather_launch(
+        let gather = gather_prepare(
             stream,
             self,
             source,
@@ -1164,7 +1236,12 @@ impl Array {
             row_stride,
             status,
             true,
-        )
+        )?;
+        if let Some(copy) = mask_copy {
+            copy.run(stream)?;
+        }
+        let scanned = scan.run(stream)?;
+        gather.map_or(Ok(scanned), |gather| gather.run(stream))
     }
 
     /// The inputs joined along `axis`. They must share the dtype, rank and
@@ -1195,15 +1272,20 @@ impl Array {
             input.check_device(stream)?;
         }
         check_disjoint(OP, dst, inputs)?;
-        let mut completion = Completion::ready();
+        // Every copy is prepared before the first is enqueued.
+        let mut copies = Vec::with_capacity(inputs.len());
         let mut start = 0;
         for input in inputs {
             let len = input.shape()[axis];
             if input.element_count() > 0 {
                 let mut part = dst.narrow(axis, start, len)?;
-                completion = input.copy_into(stream, &mut part)?;
+                copies.extend(input.prepare_copy(stream, &mut part)?);
             }
             start += len;
+        }
+        let mut completion = Completion::ready();
+        for copy in &copies {
+            completion = copy.run(stream)?;
         }
         Ok(completion)
     }
@@ -1282,7 +1364,13 @@ impl Array {
         let width = self.dtype.size();
         let mut args = KernelArgs::new();
         push_operand(&mut args, dst)?;
-        push_operand(&mut args, self)?;
+        if self.element_count() == 0 {
+            // Never read: every output element is the constant (edge mode
+            // rejected padding an empty axis).
+            args.value(0u64);
+        } else {
+            push_operand(&mut args, self)?;
+        }
         let bits = match mode {
             PadMode::Constant(value) => value.to_bits(self.dtype),
             PadMode::Edge => 0,
@@ -1330,8 +1418,13 @@ impl Array {
         if self.rank() < 2 || table.rank() != 1 {
             return Err(shape_mismatch("take_pages", self.shape(), table.shape()));
         }
-        let pages = self.take(stream, table, 0, status)?;
         let rows = mul(table.shape()[0], self.shape()[1], "paged rows")?;
+        if tokens > rows {
+            return Err(Error::InvalidArgument(format!(
+                "take_pages: {tokens} tokens exceed the {rows} rows of the listed pages"
+            )));
+        }
+        let pages = self.take(stream, table, 0, status)?;
         let mut shape = vec![rows];
         shape.extend_from_slice(&self.shape()[2..]);
         pages.reshape(&shape)?.narrow(0, 0, tokens)
