@@ -102,8 +102,10 @@ cache never wait. So reserved memory stays within the live bytes plus the
 retiring limit plus the cache limit, however deep the queue.
 `Device::set_allocator_policy` replaces the policy (for example with
 `AllocatorPolicy::UNBOUNDED`, or one derived from a smaller memory size),
-`Device::allocator_policy` reports it, and `Device::set_cache_limit` and
-`Device::cache_limit` change and report the cache bound alone. On
+`Device::allocator_policy` reports it, `Device::allocator_policy_is_default`
+whether it is still the policy derived from the device's memory, and
+`Device::set_cache_limit` and `Device::cache_limit` change and report the
+cache bound alone. On
 `hipErrorOutOfMemory` the allocator waits for all retiring memory, trims the
 cache and retries once; if that fails, the error is returned
 (`Error::is_out_of_memory`) and the allocator stays usable.

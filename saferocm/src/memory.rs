@@ -190,6 +190,9 @@ pub(crate) struct AllocatorState {
     /// Pointers whose `hipFree` failed; their bytes count as quarantined.
     lost: Vec<usize>,
     policy: AllocatorPolicy,
+    /// Whether `Device::set_allocator_policy` (or `set_cache_limit`) replaced
+    /// the policy derived from the device's memory.
+    policy_set: bool,
     /// The streams deferred entries wait on: the highest sequence number
     /// waited for and the stream's (completed, failed-from) marks when the
     /// queue was last judged. Rebuilt whenever a poll releases an entry, so
@@ -254,6 +257,7 @@ impl AllocatorState {
             deferred: DeferredQueue::default(),
             lost: Vec::new(),
             policy,
+            policy_set: false,
             waiting: SmallList::Empty,
             judged: 0,
             polls: 0,
@@ -785,12 +789,21 @@ impl Device {
         self.allocator().policy
     }
 
+    /// Whether the allocator still runs the policy derived from the
+    /// device's memory, i.e. nothing in this process has called
+    /// [`Self::set_allocator_policy`] or [`Self::set_cache_limit`] on this
+    /// device ordinal, even with an unchanged value.
+    pub fn allocator_policy_is_default(&self) -> bool {
+        !self.allocator().policy_set
+    }
+
     /// Replaces the allocator's bounds, for example with
     /// [`AllocatorPolicy::UNBOUNDED`] or a policy derived from a smaller
     /// memory size. A cache above the new limit is trimmed.
     pub fn set_allocator_policy(&self, policy: AllocatorPolicy) -> Result<()> {
         let mut state = self.allocator();
         state.policy = policy;
+        state.policy_set = true;
         if policy
             .cache_limit
             .is_some_and(|limit| state.stats.cached_bytes > limit)
