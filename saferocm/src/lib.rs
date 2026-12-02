@@ -13,6 +13,7 @@ mod device;
 mod dtype;
 mod error;
 mod gemm;
+mod gemv;
 mod kernel;
 pub mod kernels;
 mod memory;

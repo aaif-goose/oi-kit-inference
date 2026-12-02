@@ -426,7 +426,11 @@ dimensions stay batch dimensions with `w` broadcast, `wᵀ` is a view, and
 the bias runs as hipBLASLt's bias epilogue or in the fallback kernel's
 store, so the result is rounded once.
 
-Operands are mapped onto GEMM calls as follows; only the cases marked
+Products with one row on the left or one column on the right (`m == 1`
+or `n == 1`) run the matrix-vector kernel under the default policy (see
+GEMM), which reads every operand, the destination and the bias through
+their own strides, including negative ones, and copies nothing. Other
+products are mapped onto GEMM calls as follows; only the cases marked
 "copy" move data.
 
 | Operand layout (last two dims) | Mapping |
@@ -503,7 +507,8 @@ rank buckets 4 and 8; gather, overwrite scatter and padding are
 instantiated per storage width and index dtype, atomic-add scatter per
 dtype and index dtype. `LinalgKernel::catalogue` does the same for the
 fallback GEMM, im2col and direct convolution kernels (one instantiation
-per dtype in `LINALG_DTYPES`), which `kernels::shipped_sources` includes.
+per dtype in `LINALG_DTYPES`, and the matrix-vector kernel per dtype with
+16-byte or element loads), which `kernels::shipped_sources` includes.
 hipRTC serializes compilations within a process, so bulk compilation
 parallelizes across processes sharing the disk cache.
 
@@ -645,12 +650,16 @@ full. The workspace the algorithm asks for
 (at most 32 MiB) comes from the device
 allocator per call, aligned to at least 256 bytes.
 
-`GemmPolicy` selects the implementation: `Auto` (default) uses hipBLASLt and
+`GemmPolicy` selects the implementation: `Auto` (default) runs products
+with `m == 1` or `n == 1` in the matrix-vector kernel (below) and all
+others as `General` does. `General` uses hipBLASLt and
 falls back to a tiled hipRTC kernel when hipBLASLt is unavailable, the
 operands have no column-major form, or the heuristic or `hipblasLtMatmul`
 returns `HIPBLAS_STATUS_NOT_SUPPORTED` or no algorithm, or a merged batch
 count exceeds hipBLASLt's `i32` batch; `HipBlasLtOnly`
-returns those cases as errors; `FallbackOnly` always uses the kernel. The
+returns those cases as errors; `FallbackOnly` always uses the tiled kernel;
+`MatrixVectorOnly` uses the matrix-vector kernel and rejects other products
+with `InvalidArgument`. The
 kernel accepts arbitrary signed row, column and batch strides for every
 operand, accumulates F32, F16 and BF16 in `float` and F64 in `double`
 (hipBLASLt has no F64 GEMM, so F64 always uses it), folding each
@@ -659,18 +668,78 @@ output's products in ascending `k` with one fused multiply-add each from
 operations, and covers any batch
 count and row count by splitting launches at the grid limits. The returned
 `GemmPath` records which implementation ran and, for the fallback, why,
-including the hipBLASLt problem description when it had no algorithm.
+including the hipBLASLt problem description when it had no algorithm; for
+the matrix-vector kernel, the lanes per output.
+
+**Matrix-vector kernel.** The selection is by shape class alone: a
+product with a single row on the left (decode projections `[1, in] x [out,
+in]ᵀ`, attention scores of one query) or a single column on the right is
+memory-bound, every weight element is read once and used once, so a
+general GEMM algorithm and its plan lookup gain nothing over one dot
+product per output. One launch covers all batches; a problem with `n ==
+1` runs transposed (`yᵀ = Bᵀ Aᵀ`). Each output `j` is the dot product of
+`x` (`A`'s row, or `B`'s column) with row `j` of `W` (`B`'s column `j`,
+or `A`'s row `j`), F32, F16, BF16 or F64, with optional bias, `alpha` and
+`beta`.
+
+- *Order and precision.* The `k` products are split into chunks of 16
+  bytes (4 F32, 8 F16 or BF16, 2 F64 elements). Lane `l` of the output's
+  `L` lanes takes chunks `c` with `c % L == l` in ascending order and
+  folds each product into its accumulator with one fused multiply-add,
+  `acc = fma(x[p], W[j][p], acc)` for ascending `p`, starting from `-0`;
+  inputs are widened exactly to `float` (`double` for F64). The lanes
+  merge pairwise, lane `i` adding lane `i + s` for `s = L / 2, ..., 1`.
+  Then `v = alpha * acc`, `v = v + beta * c` when `beta != 0` and `v = v +
+  bias` with a bias, each rounded in `float` (`double`), and `v` is rounded
+  once to the output dtype. This satisfies the GEMM rule above (inputs in
+  their dtype, F32 or F64 accumulation, one rounding of `alpha * acc +
+  beta * C + bias`). It is not bit-identical to the tiled kernel, which
+  folds each output's products in ascending `k` in one accumulator, nor
+  to hipBLASLt, whose order depends on the
+  algorithm it picks; all three are in the accumulating class. Given `L`
+  (reported in `GemmPath::MatrixVector`), the result is reproducible on
+  the host bit for bit.
+- *Decomposition.* `L` is a function of the dtype, `k` and the outputs
+  `r` of one logical row (`r = n` when `m == 1`, `r = 1` when `n == 1`)
+  alone: with `C` the number of chunks of a row rounded up to a power of
+  two, `L = min(C, 256, max(32, floor_pow2(8192 / r)))`. A row of at least
+  256 outputs takes at most 32 lanes per output (one 32-wide wavefront,
+  the smallest of any HIP device); a row with fewer outputs doubles `L`
+  each time its outputs halve, up to 256 (eight such wavefronts). Neither
+  the device nor the number of rows or batch items in the launch enters,
+  so a row has the same bits alone, inside a batched launch, as one of
+  many rows onto a one-column weight, and on every device. A block has
+  eight wavefronts of the device's reported wavefront size (rounded up to
+  a power of two, at least 256 threads), and the device decides the block
+  count; neither changes `L`. When the weight's `k` stride
+  is 1, the lanes of an output are consecutive threads of one wavefront,
+  read consecutive 16-byte chunks of the row (one 16-byte load each when
+  the weight and `x` have unit `k` stride and 16-byte aligned chunks;
+  element loads otherwise) and merge by shuffles, so wavefronts proceed
+  independently; when the weight's output stride is 1 and its `k` stride
+  is not, neighbouring threads take neighbouring outputs and the lanes
+  merge in shared memory. Each lane loads up to four chunks (two with
+  element loads) of each operand before folding them in, so several loads
+  are in flight per lane without relying on occupancy.
 
 **Numerics.** Inputs are read in their dtype and accumulated in F32 (F64
-for the kernel's F64); the result `alpha * acc + beta * C + bias` is
-rounded once to the output dtype. Results are not bit-reproducible across
-shapes, batch counts, layouts or library versions: hipBLASLt picks the
-algorithm, and with it the summation order and split-K, per problem, and
-the fallback kernel sums in a different order again. hipBLASLt 1.5
+for the kernels' F64); the result `alpha * acc + beta * C + bias` is
+rounded once to the output dtype. The three implementations sum in
+different orders, so a product's bits depend on which one runs. The
+matrix-vector kernel's and the tiled kernel's orders are functions of the
+dtype and shape alone (the matrix-vector kernel's of the dtype, `k` and
+the outputs of one row, not of the device, the launch or the layout).
+hipBLASLt's results are not bit-reproducible across device
+architectures, library versions, problem shapes (including the number of
+rows and the batch count) or operand layouts: it picks the algorithm, and
+with it the summation order and split-K, per device and problem, and
+does not document the order. Under `GemmPolicy::Auto` every product with
+more than one row and more than one column runs there when hipBLASLt is
+available and has an algorithm for it. hipBLASLt 1.5
 (ROCm 10.x) offers `HIPBLASLT_MATMUL_DESC_UNIFORM_SUMMATION_ORDER_EXT` to
 fix the summation order across problem sizes, which would make results
-independent of, for example, the number of rows in a batch; it does not
-exist in ROCm 7.14, so it is not used.
+independent of, for example, the number of rows in a batch, though not
+of the device; it does not exist in ROCm 7.14, so it is not used.
 
 ## Thread safety
 
@@ -689,10 +758,11 @@ and on-disk cache hits, deferred retirement, cross-stream waits, 20,000
 tiny launches with the per-launch submission time and the number of
 recorded events, retention until an aggregated completion, argument
 packing with a by-value struct and f16/bf16 scalars, and GEMM on arrays
-(plain and transposed views) for every GEMM dtype on both paths against a
-host reference. With `--compile-only <arch>...` it compiles every shipped
-kernel and the smoke kernels without a device. It exits with 3 when no
-device is present.
+(plain and transposed views) for every GEMM dtype under `Auto`
+(hipBLASLt, and the matrix-vector kernel for the single-row shapes) and
+the fallback kernel against a host reference. With
+`--compile-only <arch>...` it compiles every shipped kernel and the smoke
+kernels without a device. It exits with 3 when no device is present.
 `scripts/rocm-gpu-check.sh <rocm-prefix>` builds and runs it against one
 ROCm installation and prints a summary with the kernel version and device
 count. Each step is killed after `SAFEROCM_STEP_TIMEOUT` whole seconds

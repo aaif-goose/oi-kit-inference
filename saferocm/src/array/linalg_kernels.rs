@@ -1,5 +1,5 @@
 //! Kernels behind the array layer's matrix products and convolutions:
-//! the fallback GEMM, im2col for convolutions over NHWC inputs (including
+//! the fallback GEMM, the matrix-vector kernel, im2col for convolutions over NHWC inputs (including
 //! the gather form of transposed convolutions), and a direct kernel for
 //! convolutions with one input channel per group.
 
@@ -164,6 +164,9 @@ extern "C" __global__ void ENTRY(T* out, const T* in, const T* w, saferocm_conv 
 pub enum LinalgKernel {
     /// The strided batched fallback GEMM.
     Gemm { dtype: DType },
+    /// The matrix-vector kernel for products with `m == 1` or `n == 1`,
+    /// with 16-byte loads (`vector`) or element loads through any strides.
+    MatrixVector { dtype: DType, vector: bool },
     /// im2col over NHWC input for convolutions and transposed
     /// convolutions.
     Im2col { dtype: DType },
@@ -188,6 +191,7 @@ impl LinalgKernel {
         };
         match *self {
             Self::Gemm { dtype } => gemm_fallback_source(dtype),
+            Self::MatrixVector { dtype, vector } => crate::gemv::gemv_source(dtype, vector),
             Self::Im2col { dtype } => {
                 static TABLE: OnceLock<SourceTable> = OnceLock::new();
                 instantiated(&TABLE, &text[0], "saferocm_im2col", &params(dtype))
@@ -207,6 +211,14 @@ impl LinalgKernel {
             .flat_map(|dtype| {
                 [
                     Self::Gemm { dtype },
+                    Self::MatrixVector {
+                        dtype,
+                        vector: false,
+                    },
+                    Self::MatrixVector {
+                        dtype,
+                        vector: true,
+                    },
                     Self::Im2col { dtype },
                     Self::Direct { dtype },
                 ]
