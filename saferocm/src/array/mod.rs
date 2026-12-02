@@ -54,6 +54,7 @@ mod kernels;
 mod layout;
 mod linalg;
 mod linalg_kernels;
+mod norm;
 mod rank;
 mod reduce;
 mod reduce_kernels;
@@ -75,7 +76,7 @@ pub use kernels::{cast_is_copy, BinaryOp, ElementwiseKernel, UnaryOp, RANK_BUCKE
 use layout::broadcast_shapes;
 pub use layout::{element_count, Layout, MAX_RANK};
 pub use rank::RankKernel;
-pub use reduce::{ReduceOrder, MAX_LANES};
+pub use reduce::{ReduceOrder, AUTO_LANES, AUTO_ROW, AUTO_SEGMENT, AUTO_SEGMENTS, MAX_LANES};
 pub use reduce_kernels::{
     accumulator_dtype, ArgOp, ReduceKernel, ReduceKind, ReduceOp, ARG_INDEX_DTYPES, REDUCED_BUCKETS,
 };
@@ -86,6 +87,10 @@ pub use arange::ArangeKernel;
 pub use conv::{Conv1dParams, Conv2dParams, ConvTranspose1dParams, CONV_WORKSPACE_LIMIT};
 pub(crate) use indexing::poll_status_slabs;
 pub use linalg_kernels::{LinalgKernel, LINALG_DTYPES};
+pub use norm::{
+    norm_affine_dtypes, LayerNormForm, LayerNormKernel, LayerNormParams, LayerNormRounding,
+    RmsNormKernel, RmsNormParams, RmsNormScale, RmsScaleMode, NORM_DTYPES,
+};
 
 use layout::Collapsed;
 

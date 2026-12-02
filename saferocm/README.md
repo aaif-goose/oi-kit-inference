@@ -342,6 +342,44 @@ into two strided dimensions are copied to a contiguous array first.
 `RotaryKernel` has one instantiation per dtype, angle source and rounding
 mode: 24 in total.
 
+### Normalization
+
+`rms_norm(scale, params)` and `layer_norm(weight, bias, params)`
+normalize a float array (F32, F16, BF16, F64) of rank one or more over
+its last axis, read through any strides, and write a new contiguous
+array of the same shape and dtype in one launch. A group of `lanes`
+threads handles one row (for `rms_norm`, one of `params.groups` equal
+groups of the row's features): each lane accumulates its elements in
+`float` (`double` for F64) as the reduction kernel does, loading several
+of its elements before folding them in, the lanes merge pairwise in
+shared memory, and then all threads of the block write the outputs of
+the block's rows.
+`ReduceOrder::Lanes(l)` uses `l` lanes; `Auto` uses the lanes of an
+unsegmented `Auto` reduction of that row length (`ceil(n / 4)` rounded up
+to a power of two, at most 256), on every device. So the mean of
+squares, mean and variance equal those of `reduce_ordered` (`MeanSquare`)
+and `moments_into` in the same order, except for rows of more than 4,096
+elements, which an `Auto` reduction cuts into segments. `rms_norm` forms `v = x * (1 / sqrt(mean + epsilon))` and
+`RmsNormScale` gives the output: `Unit` rounds `v` once; `Rounded` rounds
+`v`, multiplies by the weight converted to the input dtype and rounds
+again; `Float` multiplies by the weight in the compute type (plus a
+nonzero `offset`, rounded to it) and rounds once. `layer_norm` forms
+`(x - mean) / d` (`LayerNormForm::Centered`) or `x * r - mean * r` with
+`r = 1 / d` (`Scaled`), `d = sqrt(variance + epsilon)`; with
+`LayerNormRounding::Input` it rounds that value, then applies the weight
+and the bias converted to the input dtype with a rounding after each,
+and with `Float` applies them in the compute type and rounds once.
+Weights and biases have shape `[features]`, any stride, one dtype (F32,
+F16 or BF16, or also F64 for an F64 input). Every step follows the
+elementwise rules, so each result equals the corresponding sequence of
+separate operations bit for bit wherever the reductions agree, for finite
+values (NaN results stay NaN): every
+conversion to F16 rounds the `float` result (an empty assembly statement
+keeps the compiler from converting an unrounded product directly).
+`RmsNormKernel` has one instantiation per input dtype, weight dtype and
+scale mode (30), `LayerNormKernel` per input dtype, affine dtype, form
+and rounding (52).
+
 ### Matrix products and convolutions
 
 `Gemm::array_matmul` and `Gemm::array_matmul_into` (and `Array::matmul`,
@@ -501,15 +539,21 @@ parallelizes across processes sharing the disk cache.
   unspecified.
 - **Order.** Integer, Bool, `Max`/`Min` and arg results do not depend on
   the order. Float sums, products, means, moments and softmax
-  normalizers follow `ReduceOrder`. `Auto` picks the lanes per row from
-  the row length and the device, and splits long rows over several
-  blocks when there are too few rows to occupy the device; it is
-  deterministic for one device, shape and dtype. `Lanes(l)` is the same
-  on every device: element `j` of a row goes to lane `j % l`, each lane
-  accumulates its elements in ascending `j` from the identity (`-0` for
-  sums), and the lanes merge pairwise, lane `i` taking lane `i + s` for
-  `s = l / 2, ..., 1`; `Lanes(1)` is a sequential fold. `ReduceOrder` is
-  non-exhaustive so that further documented orders can be added.
+  normalizers follow `ReduceOrder`, and every order is the same on every
+  device and for any number of rows. `Lanes(l)`: element `j` of a row
+  goes to lane `j % l`, each lane accumulates its elements in ascending
+  `j` from the identity (`-0` for sums), and the lanes merge pairwise,
+  lane `i` taking lane `i + s` for `s = l / 2, ..., 1`; `Lanes(1)` is a
+  sequential fold. `Auto` depends on the row length `n` alone: up to
+  `AUTO_ROW` (4,096) elements it is `Lanes(l)` with `l = ceil(n / 4)`
+  rounded up to a power of two, at most `AUTO_LANES` (256); longer rows
+  are cut into segments of `max(AUTO_SEGMENT, ceil(n / AUTO_SEGMENTS)
+  rounded up to a power of two)` elements (1,024 and 128: at most 128
+  segments), each reduced as `Lanes(256)` from its first element, and the
+  segment results reduce as `Lanes(m)` in segment order, `m =
+  ceil(segments / 4)` rounded up to a power of two, at most 256. The
+  device decides only the blocks. `ReduceOrder` is non-exhaustive so that
+  further documented orders can be added.
 - **Kernel.** One template (`ReduceKernel`) separates kept axes, whose
   index is decomposed once per row over up to eight dimensions, from the
   reduced elements, which are addressed through one merged reduced
@@ -517,7 +561,7 @@ parallelizes across processes sharing the disk cache.
   coalesced) or, when the reduced axes do not merge, decomposed over up
   to eight dimensions. A group of a power-of-two number of threads
   reduces one row and merges its lanes in shared memory with block
-  barriers, so nothing depends on the wavefront size. Long rows run in
+  barriers, so nothing depends on the wavefront size. Segmented rows run in
   two launches: contiguous segments into partial states, then a merge of
   each row's partials. Softmax adds a final launch writing the elements
   from each row's state. Instantiations are keyed by kind, input dtype,
