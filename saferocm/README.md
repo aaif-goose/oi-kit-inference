@@ -232,8 +232,10 @@ view of a larger buffer.
   Kernels never access memory outside an operand's layout: an invalid
   index makes a gather write zero bits and a scatter skip the update, and
   sets `IndexStatus::OUT_OF_RANGE` in an optional `IndexStatus`, a device
-  word that kernels only `or` flags into; a `take` whose result is empty
-  checks its indices in a separate launch instead. Callers read it when they next
+  word that kernels only `or` flags into; when a status is given and a
+  gather's result (`take`, `take_along_axis`) or a scatter's update
+  (`index_put`, `scatter_along_axis`) is empty while the index array is
+  not, the whole index array is checked in a separate launch instead. Callers read it when they next
   synchronize (`IndexStatus::check` fails with `Error::IndexCheck`), so the
   hot path has no host round trip. `IndexStatus::observe` enqueues a copy
   of the word into a pinned staging chunk and returns a
