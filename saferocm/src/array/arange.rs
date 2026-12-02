@@ -86,7 +86,7 @@ impl Array {
         len: usize,
     ) -> Result<Self> {
         check_dtype(dtype)?;
-        let out = Self::empty(stream.device(), dtype, &[len])?;
+        let out = Self::empty_on(stream, dtype, &[len])?;
         if len == 0 {
             return Ok(out);
         }

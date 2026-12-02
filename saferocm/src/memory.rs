@@ -12,7 +12,9 @@
 //! to [`Device::retain_until`]. It becomes reusable once that completion is
 //! releasable. The queue is polled without blocking on each allocation,
 //! retention and buffer drop, and by [`Device::poll_retired`]; no host
-//! callbacks are involved.
+//! callbacks are involved. An allocation for work on a stream
+//! ([`Stream::allocate`]) may instead take a retiring buffer whose pending
+//! uses are all on that stream, carrying those uses over.
 //!
 //! When a completion fails, its allocation or value is quarantined: the
 //! memory is never reused or freed, and the bytes are reported in
@@ -20,7 +22,7 @@
 //! separately reports the failure through [`Device::failure`].
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -126,6 +128,9 @@ pub struct MemoryStats {
     pub cache_hits: u64,
     /// Allocations that called `hipMalloc`.
     pub cache_misses: u64,
+    /// Allocations for work on a stream served by a dropped buffer whose
+    /// pending uses were all on that stream (see [`Stream::allocate`]).
+    pub stream_reuses: u64,
     /// Pinned staging bytes held by transfers: being filled or drained on
     /// the host, or used by copies that are not releasable yet.
     pub staging_in_use_bytes: usize,
@@ -178,8 +183,17 @@ impl AllocatorPolicy {
 }
 
 enum Retained {
-    Device { ptr: usize, class: usize },
-    Host { ptr: usize, len: usize },
+    /// `stream` is the id of the only stream with pending uses, if there is
+    /// exactly one.
+    Device {
+        ptr: usize,
+        class: usize,
+        stream: Option<u64>,
+    },
+    Host {
+        ptr: usize,
+        len: usize,
+    },
     Value(#[allow(dead_code)] Box<dyn Any + Send>),
 }
 
@@ -189,6 +203,9 @@ pub(crate) struct AllocatorState {
     deferred: DeferredQueue<Completion, Retained>,
     /// Pointers whose `hipFree` failed; their bytes count as quarantined.
     lost: Vec<usize>,
+    /// Retiring device buffers in `deferred` per `(stream id, class)` whose
+    /// pending uses are all on that stream.
+    stream_retiring: HashMap<(u64, usize), usize>,
     policy: AllocatorPolicy,
     /// Whether `Device::set_allocator_policy` (or `set_cache_limit`) replaced
     /// the policy derived from the device's memory.
@@ -211,6 +228,15 @@ pub(crate) struct AllocatorState {
 
 /// Polls between two polls that judge every deferred entry.
 const FULL_POLL_INTERVAL: u64 = 256;
+
+fn forget_stream_retiring(counts: &mut HashMap<(u64, usize), usize>, key: (u64, usize)) {
+    if let Some(count) = counts.get_mut(&key) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&key);
+        }
+    }
+}
 
 /// Notes in `waiting` the streams `completion` waits on.
 fn wait_on(waiting: &mut SmallList<Waiting>, completion: &Completion) {
@@ -256,6 +282,7 @@ impl AllocatorState {
             cache: BTreeMap::new(),
             deferred: DeferredQueue::default(),
             lost: Vec::new(),
+            stream_retiring: HashMap::new(),
             policy,
             policy_set: false,
             waiting: SmallList::Empty,
@@ -300,8 +327,43 @@ impl AllocatorState {
     }
 
     fn push_deferred(&mut self, completion: Completion, payload: Retained) {
+        if let Retained::Device {
+            class,
+            stream: Some(stream),
+            ..
+        } = payload
+        {
+            *self.stream_retiring.entry((stream, class)).or_insert(0) += 1;
+        }
         wait_on(&mut self.waiting, &completion);
         self.deferred.push(completion, payload);
+    }
+
+    /// Takes a retiring buffer of `class` whose pending uses are all on
+    /// `stream`, for work on that stream, with the completion of those uses.
+    fn take_stream_retiring(&mut self, stream: u64, class: usize) -> Option<(usize, Completion)> {
+        let key = (stream, class);
+        if self
+            .stream_retiring
+            .get(&key)
+            .is_none_or(|&count| count == 0)
+        {
+            return None;
+        }
+        let (completion, payload, index) = self.deferred.take_last(|completion, payload| {
+            matches!(payload, Retained::Device { class: c, stream: Some(s), .. } if *c == class && *s == stream)
+                && !matches!(completion.known_release_status(), Status::Failed(_))
+        })?;
+        let Retained::Device { ptr, .. } = payload else {
+            unreachable!("matched a device entry");
+        };
+        forget_stream_retiring(&mut self.stream_retiring, key);
+        if index < self.judged {
+            self.judged -= 1;
+        }
+        self.stats.retiring_bytes -= class;
+        self.stats.stream_reuses += 1;
+        Some((ptr, completion))
     }
 
     /// Releases every deferred entry whose completion is releasable and
@@ -327,12 +389,16 @@ impl AllocatorState {
         }
         let from = if moved { 0 } else { self.judged };
         let stats = &mut self.stats;
+        let stream_retiring = &mut self.stream_retiring;
         let released =
             self.deferred.poll(
                 from,
                 Completion::known_release_status,
                 |payload, _| match payload {
-                    Retained::Device { class, .. } => {
+                    Retained::Device { class, stream, .. } => {
+                        if let Some(stream) = stream {
+                            forget_stream_retiring(stream_retiring, (*stream, *class));
+                        }
                         stats.retiring_bytes -= class;
                         stats.quarantined_bytes += class;
                     }
@@ -354,7 +420,10 @@ impl AllocatorState {
         let mut values = Vec::new();
         for payload in released {
             match payload {
-                Retained::Device { ptr, class } => {
+                Retained::Device { ptr, class, stream } => {
+                    if let Some(stream) = stream {
+                        forget_stream_retiring(&mut self.stream_retiring, (stream, class));
+                    }
                     self.stats.retiring_bytes -= class;
                     self.release_to_cache(ptr, class);
                 }
@@ -548,11 +617,16 @@ impl Drop for BufferInner {
     fn drop(&mut self) {
         let completion = self.uses.take();
         let class = self.class;
+        let stream = match completion.points() {
+            [(stream, _)] => Some(stream.id()),
+            _ => None,
+        };
         self.device.defer(
             completion,
             Retained::Device {
                 ptr: self.ptr,
                 class,
+                stream,
             },
             |stats| {
                 stats.active_bytes -= class;
@@ -672,10 +746,30 @@ impl Device {
     /// error for which [`Error::is_out_of_memory`] holds, after waiting for
     /// every retiring buffer, trimming the cache and retrying once.
     pub fn allocate(&self, len: usize) -> Result<DeviceBuffer> {
+        self.allocate_for(len, None)
+    }
+
+    /// Allocates `len` bytes, for work on `stream` when one is given: a
+    /// request the cache cannot serve then takes a retiring buffer of its
+    /// size class whose pending uses are all on `stream`, carrying those
+    /// uses over (see [`Stream::allocate`]).
+    pub(crate) fn allocate_for(
+        &self,
+        len: usize,
+        stream: Option<&Arc<StreamInner>>,
+    ) -> Result<DeviceBuffer> {
         let class = size_class(len)?;
         let mut state = self.allocator();
         let mut released = state.poll().1;
+        let mut carried = None;
         if !state.cache.get(&class).is_some_and(|ptrs| !ptrs.is_empty()) {
+            carried = stream.and_then(|stream| {
+                state
+                    .take_stream_retiring(stream.id(), class)
+                    .map(|(ptr, completion)| (ptr, completion, Arc::clone(stream)))
+            });
+        }
+        if carried.is_none() && !state.cache.get(&class).is_some_and(|ptrs| !ptrs.is_empty()) {
             while let Some(oldest) = state.over_retiring_limit() {
                 drop(state);
                 // A failure is quarantined by the poll below.
@@ -684,7 +778,10 @@ impl Device {
                 released.absorb(state.poll().1);
             }
         }
-        let mut allocated = state.allocate(class);
+        let mut allocated = match &carried {
+            Some((ptr, _, _)) => Ok(*ptr),
+            None => state.allocate(class),
+        };
         if allocated.as_ref().is_err_and(Error::is_out_of_memory) {
             // Wait for the deferred work without the lock, so other threads
             // can keep submitting, dropping and allocating, then return
@@ -706,13 +803,22 @@ impl Device {
         });
         drop(state);
         drop(released);
+        let uses = Uses::default();
+        if let Some((_, completion, stream)) = &carried {
+            // Later work on `stream` runs after these uses by stream order;
+            // work on other streams is ordered after them like after any
+            // write of the buffer.
+            for (_, seq) in completion.points() {
+                uses.record(stream, *seq, Access::Write);
+            }
+        }
         Ok(DeviceBuffer {
             inner: Arc::new(BufferInner {
                 device: self.clone(),
                 ptr: allocated?,
                 len,
                 class,
-                uses: Uses::default(),
+                uses,
             }),
         })
     }
@@ -995,6 +1101,19 @@ impl Drop for PinnedBuffer {
 }
 
 impl Stream {
+    /// Allocates `len` bytes of device memory for work on this stream, as
+    /// [`Device::allocate`] does, except that a request the cache cannot
+    /// serve first takes a dropped buffer of its size class whose pending
+    /// uses are all on this stream, before those uses completed. Later work
+    /// on this stream runs after them in stream order, so the buffer can be
+    /// written at once; the new buffer carries them as its first recorded
+    /// uses, so work on another stream is ordered after them on the device
+    /// as after any earlier write. Such allocations are counted in
+    /// [`MemoryStats::stream_reuses`] and never wait.
+    pub fn allocate(&self, len: usize) -> Result<DeviceBuffer> {
+        self.device().allocate_for(len, Some(&self.inner))
+    }
+
     fn check_device(&self, buffer: &DeviceBuffer) -> Result<()> {
         self.device().same_as(buffer.device())
     }

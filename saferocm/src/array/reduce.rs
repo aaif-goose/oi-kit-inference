@@ -362,12 +362,12 @@ fn run(
     let softmax = matches!(kernel.kind, ReduceKind::Softmax | ReduceKind::LogSoftmax);
     let part = if plan.segs > 1 {
         let states = mul(plan.rows as usize, plan.segs as usize, "partial states")?;
-        Some(device.allocate(mul(states, STATE_BYTES, "partial bytes")?)?)
+        Some(stream.allocate(mul(states, STATE_BYTES, "partial bytes")?)?)
     } else {
         None
     };
     let fin = if softmax {
-        Some(device.allocate(mul(plan.rows as usize, STATE_BYTES, "row states")?)?)
+        Some(stream.allocate(mul(plan.rows as usize, STATE_BYTES, "row states")?)?)
     } else {
         None
     };
@@ -453,7 +453,7 @@ impl Array {
         let mask = reduced_mask(op.name(), self.rank(), axes)?;
         self.check_reduce(op)?;
         let shape = reduced_shape(self.shape(), &mask, keep_dims);
-        let mut out = Array::empty(stream.device(), op.output(self.dtype), &shape)?;
+        let mut out = Array::empty_on(stream, op.output(self.dtype), &shape)?;
         self.reduce_into(stream, op, axes, order, &mut out)?;
         Ok(out)
     }
@@ -500,7 +500,7 @@ impl Array {
     ) -> Result<Array> {
         let mask = reduced_mask(op.name(), self.rank(), &[axis])?;
         let shape = reduced_shape(self.shape(), &mask, keep_dims);
-        let mut out = Array::empty(stream.device(), index, &shape)?;
+        let mut out = Array::empty_on(stream, index, &shape)?;
         self.arg_reduce_into(stream, op, axis, &mut out)?;
         Ok(out)
     }
@@ -550,8 +550,8 @@ impl Array {
         let mask = reduced_mask("moments", self.rank(), axes)?;
         let shape = reduced_shape(self.shape(), &mask, keep_dims);
         let acc = accumulator_dtype(self.dtype);
-        let mut mean = Array::empty(stream.device(), acc, &shape)?;
-        let mut variance = Array::empty(stream.device(), acc, &shape)?;
+        let mut mean = Array::empty_on(stream, acc, &shape)?;
+        let mut variance = Array::empty_on(stream, acc, &shape)?;
         self.moments_into(stream, axes, ReduceOrder::Auto, &mut mean, &mut variance)?;
         Ok((mean, variance))
     }
@@ -595,8 +595,8 @@ impl Array {
         let mask = reduced_mask("max_sum_exp", self.rank(), &[axis])?;
         let shape = reduced_shape(self.shape(), &mask, keep_dims);
         let acc = accumulator_dtype(self.dtype);
-        let mut max = Array::empty(stream.device(), acc, &shape)?;
-        let mut sum = Array::empty(stream.device(), acc, &shape)?;
+        let mut max = Array::empty_on(stream, acc, &shape)?;
+        let mut sum = Array::empty_on(stream, acc, &shape)?;
         self.max_sum_exp_into(stream, axis, ReduceOrder::Auto, &mut max, &mut sum)?;
         Ok((max, sum))
     }
@@ -629,7 +629,7 @@ impl Array {
     /// computed from [`Self::max_sum_exp`]'s row state and rounded once to
     /// this dtype. Rows whose maximum is not finite are NaN.
     pub fn softmax(&self, stream: &Stream, axis: usize) -> Result<Array> {
-        let mut out = Array::empty(stream.device(), self.dtype, self.shape())?;
+        let mut out = Array::empty_on(stream, self.dtype, self.shape())?;
         self.softmax_into(stream, axis, false, ReduceOrder::Auto, &mut out)?;
         Ok(out)
     }
@@ -637,7 +637,7 @@ impl Array {
     /// `(x - max) - log(sum(exp(x - max)))` along `axis`, like
     /// [`Self::softmax`].
     pub fn log_softmax(&self, stream: &Stream, axis: usize) -> Result<Array> {
-        let mut out = Array::empty(stream.device(), self.dtype, self.shape())?;
+        let mut out = Array::empty_on(stream, self.dtype, self.shape())?;
         self.softmax_into(stream, axis, true, ReduceOrder::Auto, &mut out)?;
         Ok(out)
     }

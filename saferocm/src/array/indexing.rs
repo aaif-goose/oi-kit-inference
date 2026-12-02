@@ -620,7 +620,7 @@ impl IndexStatus {
     /// flags do not change it and it can be any operand of an indexed
     /// operation that updates this status.
     pub fn snapshot(&self, stream: &Stream) -> Result<Array> {
-        let mut out = Array::empty(stream.device(), DType::U32, &[1])?;
+        let mut out = Array::empty_on(stream, DType::U32, &[1])?;
         self.word.copy_into(stream, &mut out)?;
         Ok(out)
     }
@@ -1051,7 +1051,7 @@ impl Array {
     ) -> Result<Array> {
         check_axis("take", axis, self.rank())?;
         let shape = splice(self.shape(), axis, indices.shape());
-        let mut out = Array::empty(stream.device(), self.dtype, &shape)?;
+        let mut out = Array::empty_on(stream, self.dtype, &shape)?;
         self.take_into(stream, indices, axis, status, &mut out)?;
         Ok(out)
     }
@@ -1120,7 +1120,7 @@ impl Array {
         status: Option<&IndexStatus>,
     ) -> Result<Array> {
         let shape = self.along_shape(indices, axis)?;
-        let mut out = Array::empty(stream.device(), self.dtype, &shape)?;
+        let mut out = Array::empty_on(stream, self.dtype, &shape)?;
         self.take_along_axis_into(stream, indices, axis, status, &mut out)?;
         Ok(out)
     }
@@ -1446,11 +1446,11 @@ impl Array {
         let (mask, mask_copy) = if mask.is_contiguous() {
             (mask.clone(), None)
         } else {
-            let mut copy = Array::empty(stream.device(), mask.dtype, mask.shape())?;
+            let mut copy = Array::empty_on(stream, mask.dtype, mask.shape())?;
             let prepared = mask.prepare_copy(stream, &mut copy)?;
             (copy, prepared)
         };
-        let positions = Array::empty(stream.device(), DType::I64, mask.shape())?;
+        let positions = Array::empty_on(stream, DType::I64, mask.shape())?;
         let mut args = KernelArgs::new();
         push_input(&mut args, &mask)?;
         push_operand(&mut args, &positions)?;
@@ -1495,7 +1495,7 @@ impl Array {
     /// every other dimension.
     pub fn concatenate(stream: &Stream, inputs: &[&Array], axis: usize) -> Result<Array> {
         let (dtype, shape) = concat_shape(inputs, axis)?;
-        let mut out = Array::empty(stream.device(), dtype, &shape)?;
+        let mut out = Array::empty_on(stream, dtype, &shape)?;
         Self::concatenate_into(stream, inputs, axis, &mut out)?;
         Ok(out)
     }
@@ -1553,7 +1553,7 @@ impl Array {
     /// size 0 with a non-zero width is rejected.
     pub fn pad(&self, stream: &Stream, widths: &[(usize, usize)], mode: PadMode) -> Result<Array> {
         let shape = self.pad_shape(widths, mode)?;
-        let mut out = Array::empty(stream.device(), self.dtype, &shape)?;
+        let mut out = Array::empty_on(stream, self.dtype, &shape)?;
         self.pad_into(stream, widths, mode, &mut out)?;
         Ok(out)
     }

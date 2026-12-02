@@ -363,7 +363,7 @@ impl Array {
         check_row_scratch("sorted_unique", n)?;
         let flat = self.contiguous(stream)?.reshape(&[n])?;
         let mut count = Array::zeros(stream, DType::I64, &[1])?;
-        let values = Array::empty(stream.device(), self.dtype, &[n])?;
+        let values = Array::empty_on(stream, self.dtype, &[n])?;
         if n > 0 {
             flat.launch_ranking(stream, UNIQUE, n, false, &values, &mut count)?;
         }
@@ -393,8 +393,8 @@ impl Array {
         self.check_device(stream)?;
         let mut shape = self.shape().to_vec();
         *shape.last_mut().expect("rank checked") = k;
-        let values = Array::empty(stream.device(), self.dtype, &shape)?;
-        let mut indices = Array::empty(stream.device(), index, &shape)?;
+        let values = Array::empty_on(stream, self.dtype, &shape)?;
+        let mut indices = Array::empty_on(stream, index, &shape)?;
         if values.element_count() > 0 {
             self.launch_ranking(stream, mode, k, largest, &values, &mut indices)?;
         }
@@ -423,7 +423,7 @@ impl Array {
             .min(blocks_per_multiprocessor(device, 4) as usize)
             .min(SCRATCH_LIMIT / pair_bytes)
             .max(1);
-        let scratch = device.allocate(mul(blocks, pair_bytes, "rank scratch")?)?;
+        let scratch = stream.allocate(mul(blocks, pair_bytes, "rank scratch")?)?;
         let mut geometry = Rows {
             dims: [1; 8],
             strides: [0; 8],

@@ -533,7 +533,7 @@ impl Launch<'_> {
         let n = width / self.groups;
         let device = stream.device();
         let (lanes, block) = single_pass_lanes(device, n as u64, self.order)?;
-        let out = Array::empty(device, input.dtype, input.shape())?;
+        let out = Array::empty_on(stream, input.dtype, input.shape())?;
         if out.element_count() == 0 {
             return Ok(out);
         }

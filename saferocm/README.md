@@ -125,6 +125,21 @@ reported in `MemoryStats` and never block further allocation. The queue is
 polled without blocking on every allocation, retention and drop, and by
 `Device::poll_retired`. No host callbacks are used.
 
+`Stream::allocate` (and `Array::empty_on`, through which every value-form
+operator allocates its output and scratch on the stream it is given)
+allocates for work on one stream. When the cache has no buffer of the
+size class, it takes a retiring buffer of that class whose pending uses
+are all on the same stream, without waiting for them: later work on that
+stream runs after them in stream order, so the buffer can be written at
+once. The new buffer carries those uses as its first recorded writes, so
+work on another stream that uses it is ordered after them on the device
+like after any earlier write (see "Execution model"). A host that enqueues
+ahead of the device thus reuses the temporaries it drops instead of
+calling `hipMalloc` for each; the reuse moves bytes from retiring to
+active, so it never adds memory, and `MemoryStats::stream_reuses` counts
+it. `Device::allocate` has no stream and serves only from the cache or
+`hipMalloc`.
+
 `MemoryStats` maps to the neutral `NativeMemoryFacts` as follows:
 `active_allocation_bytes` is `active_bytes + retiring_bytes +
 quarantined_bytes`, `allocator_cache_bytes` is `cached_bytes`, and

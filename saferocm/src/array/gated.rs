@@ -282,7 +282,7 @@ impl Array {
             GateActivation::GeluTanh => 4,
         };
         let shape = broadcast_shapes("gated_product", self.shape(), up.shape())?;
-        let out = Self::empty(stream.device(), self.dtype, &shape)?;
+        let out = Self::empty_on(stream, self.dtype, &shape)?;
         let n = out.element_count();
         if n == 0 {
             return Ok(out);
