@@ -75,10 +75,28 @@ it shares one allocator over plain `hipMalloc`/`hipFree`. Requests are
 rounded to size classes (powers of two up to 1 MiB, then multiples of 2 MiB),
 and released allocations are kept in a per-class cache. `MemoryStats` reports
 active, retiring, cached and reserved bytes. `Device::trim_cache` returns
-cached memory to HIP, and `Device::set_cache_limit` bounds the cache
-(`Device::cache_limit` reports the bound). On
-`hipErrorOutOfMemory` the allocator waits for retiring memory, trims the
-cache and retries once.
+cached memory to HIP.
+
+`AllocatorPolicy` bounds the allocator. A device starts with
+`AllocatorPolicy::for_device_memory(total, free)`, from its total memory and
+the memory free when the process first opens it: with `basis` the smaller
+of the two, at most `basis / 4` bytes stay in the cache (an allocation
+released beyond that is freed), and at most `basis / 32` bytes (at least
+2 MiB) of dropped buffers may wait for their last use ("retiring") before
+an allocation that the cache cannot serve waits on the host for the oldest
+of them, until the retiring bytes are within the limit again. That wait is
+the allocator's only host wait besides the out-of-memory path, is counted
+in `EventStats::host_waits`, and happens only when the host enqueues large
+temporaries faster than the device retires them; allocations served by the
+cache never wait. So reserved memory stays within the live bytes plus the
+retiring limit plus the cache limit, however deep the queue.
+`Device::set_allocator_policy` replaces the policy (for example with
+`AllocatorPolicy::UNBOUNDED`, or one derived from a smaller memory size),
+`Device::allocator_policy` reports it, and `Device::set_cache_limit` and
+`Device::cache_limit` change and report the cache bound alone. On
+`hipErrorOutOfMemory` the allocator waits for all retiring memory, trims the
+cache and retries once; if that fails, the error is returned
+(`Error::is_out_of_memory`) and the allocator stays usable.
 
 `DeviceBuffer` is reference-counted. Each submission that uses a buffer
 stores its sequence number as that stream's last use, keeping the maximum

@@ -6,7 +6,7 @@ use saferocm_sys as sys;
 
 use crate::error::{c_string, hip_check, Result};
 use crate::kernel::{Function, Module};
-use crate::memory::AllocatorState;
+use crate::memory::{AllocatorPolicy, AllocatorState};
 use crate::sync::lock;
 
 /// Versions of the loaded ROCm libraries.
@@ -188,9 +188,16 @@ impl Device {
         // SAFETY: plain call with a value argument.
         hip_check(unsafe { hip.hipSetDevice(ordinal) }, "hipSetDevice")?;
         let info = query_info(ordinal)?;
+        let (mut free, mut total) = (0usize, 0usize);
+        // SAFETY: valid out-pointers; the device was selected above.
+        hip_check(
+            unsafe { hip.hipMemGetInfo(&mut free, &mut total) },
+            "hipMemGetInfo",
+        )?;
+        let policy = AllocatorPolicy::for_device_memory(info.total_memory.min(total), free);
         Ok(DeviceInner {
             info,
-            allocator: Mutex::new(AllocatorState::new(ordinal)),
+            allocator: Mutex::new(AllocatorState::new(ordinal, policy)),
             staging: Mutex::new(Default::default()),
             modules: Mutex::new(HashMap::new()),
             functions: Mutex::new(HashMap::new()),

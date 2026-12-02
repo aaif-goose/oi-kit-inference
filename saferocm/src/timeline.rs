@@ -364,8 +364,10 @@ pub(crate) trait Releasable {
 /// Values held until a completion is releasable. Values whose completion
 /// failed are quarantined: kept forever and never handed back.
 pub(crate) struct DeferredQueue<C, P> {
-    pending: Vec<(C, P)>,
+    /// Entries with their insertion number, in no particular order.
+    pending: Vec<(C, P, u64)>,
     quarantined: Vec<(P, String)>,
+    pushed: u64,
 }
 
 impl<C, P> Default for DeferredQueue<C, P> {
@@ -373,13 +375,24 @@ impl<C, P> Default for DeferredQueue<C, P> {
         Self {
             pending: Vec::new(),
             quarantined: Vec::new(),
+            pushed: 0,
         }
     }
 }
 
 impl<C: Releasable, P> DeferredQueue<C, P> {
     pub(crate) fn push(&mut self, completion: C, payload: P) {
-        self.pending.push((completion, payload));
+        self.pushed += 1;
+        self.pending.push((completion, payload, self.pushed));
+    }
+
+    /// The completion of the oldest pending entry whose payload matches.
+    pub(crate) fn oldest(&self, matches: impl Fn(&P) -> bool) -> Option<&C> {
+        self.pending
+            .iter()
+            .filter(|(_, payload, _)| matches(payload))
+            .min_by_key(|(_, _, order)| *order)
+            .map(|(completion, _, _)| completion)
     }
 
     /// Hands back every payload whose completion is releasable and moves
@@ -393,7 +406,7 @@ impl<C: Releasable, P> DeferredQueue<C, P> {
                 Status::Pending => index += 1,
                 Status::Complete => released.push(self.pending.swap_remove(index).1),
                 Status::Failed(reason) => {
-                    let (_, payload) = self.pending.swap_remove(index);
+                    let (_, payload, _) = self.pending.swap_remove(index);
                     quarantine(&payload, &reason);
                     self.quarantined.push((payload, reason));
                 }
@@ -402,7 +415,9 @@ impl<C: Releasable, P> DeferredQueue<C, P> {
         released
     }
 
-    pub(crate) fn pending(&self) -> impl Iterator<Item = &(C, P)> {
-        self.pending.iter()
+    pub(crate) fn pending(&self) -> impl Iterator<Item = (&C, &P)> {
+        self.pending
+            .iter()
+            .map(|(completion, payload, _)| (completion, payload))
     }
 }
