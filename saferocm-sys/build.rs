@@ -118,6 +118,7 @@ mod generate {
         "hipblasLtMatmulPreferenceAttributes_t",
         "hipblasLtMatmulAlgo_t",
         "hipblasLtMatmulHeuristicResult_t",
+        "hipblasLtEpilogue_t",
     ];
 
     fn base(include: &Path) -> bindgen::Builder {
