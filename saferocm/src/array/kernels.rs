@@ -618,10 +618,10 @@ fn value_class(dtype: DType) -> i64 {
 
 /// The storage widths in bytes that the movement families are
 /// instantiated for.
-pub const WIDTHS: [usize; 4] = [1, 2, 4, 8];
+pub(crate) const WIDTHS: [usize; 4] = [1, 2, 4, 8];
 
 /// The unsigned dtype of the same size, used to move elements bit-exactly.
-pub fn storage_dtype(dtype: DType) -> DType {
+pub(crate) fn storage_dtype(dtype: DType) -> DType {
     width_dtype(dtype.size())
 }
 

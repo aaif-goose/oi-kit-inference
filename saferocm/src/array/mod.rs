@@ -67,10 +67,9 @@ use crate::memory::{as_bytes, as_bytes_mut, DeviceBuffer};
 use crate::stream::Stream;
 
 pub use indexing::{IndexKernel, IndexStatus, PadMode, ScatterMode, INDEX_DTYPES, INDEX_RANKS};
-pub use kernels::{
-    cast_is_copy, storage_dtype, BinaryOp, ElementwiseKernel, UnaryOp, RANK_BUCKETS, WIDTHS,
-};
-pub use layout::{broadcast_shapes, element_count, Layout, MAX_RANK};
+pub use kernels::{cast_is_copy, BinaryOp, ElementwiseKernel, UnaryOp, RANK_BUCKETS};
+use layout::broadcast_shapes;
+pub use layout::{element_count, Layout, MAX_RANK};
 pub use rank::RankKernel;
 pub use reduce::{ReduceOrder, MAX_LANES};
 pub use reduce_kernels::{

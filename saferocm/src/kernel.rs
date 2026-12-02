@@ -420,7 +420,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// A code object loaded on one device.
-pub struct Module {
+pub(crate) struct Module {
     ordinal: i32,
     raw: sys::hipModule_t,
 }

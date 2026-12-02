@@ -241,10 +241,6 @@ impl<K: Timeline> UseSet<K> {
                 .any(|(other, seq)| other.id() == stream.id() && *seq >= *used)
         });
     }
-
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
 }
 
 /// Something whose releasability can be observed.

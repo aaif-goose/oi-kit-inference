@@ -333,10 +333,6 @@ impl Uses {
         self.lock().forget(&snapshot);
         Ok(())
     }
-
-    pub(crate) fn streams(&self) -> usize {
-        self.lock().len()
-    }
 }
 
 /// Something stream work can read or write; its use is recorded so that it
@@ -420,11 +416,6 @@ impl DeviceBuffer {
     /// Whether `self` and `other` are handles to the same allocation.
     pub fn same_allocation(&self, other: &DeviceBuffer) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    /// The number of streams with a recorded use that is not known complete.
-    pub fn tracked_streams(&self) -> usize {
-        self.inner.uses.streams()
     }
 
     /// Checks that `offset..offset + bytes` lies within the buffer and
