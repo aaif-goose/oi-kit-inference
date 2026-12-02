@@ -1009,6 +1009,60 @@ impl Drop for StagingChunk {
     }
 }
 
+/// A readback of a few bytes through one staging chunk that is enqueued
+/// but not waited for.
+pub(crate) struct PendingRead {
+    chunk: StagingChunk,
+    len: usize,
+    completion: Completion,
+}
+
+impl PendingRead {
+    pub(crate) fn completion(&self) -> &Completion {
+        &self.completion
+    }
+
+    /// The bytes once the copy has completed, or `None` while it is
+    /// pending. Never blocks.
+    pub(crate) fn try_bytes(&mut self) -> Result<Option<&[u8]>> {
+        if !self.completion.is_complete()? {
+            return Ok(None);
+        }
+        // The copy is complete and the watermark has passed it, so taking
+        // the host view does not block.
+        Ok(Some(self.chunk.host(self.len)?))
+    }
+
+    /// The bytes, after waiting for the copy.
+    pub(crate) fn wait_bytes(&mut self) -> Result<&[u8]> {
+        self.completion.wait()?;
+        Ok(self.chunk.host(self.len)?)
+    }
+}
+
+impl Stream {
+    /// Enqueues a copy of `len` bytes of `src` from `src_offset` into one
+    /// staging chunk and returns without waiting for it. `len` must fit
+    /// the smallest staging class (64 KiB).
+    pub(crate) fn read_staged_pending(
+        &self,
+        src: &DeviceBuffer,
+        src_offset: usize,
+        len: usize,
+    ) -> Result<PendingRead> {
+        self.check_device(src)?;
+        let s = src.range(src_offset, len)?;
+        let chunk = self.device().acquire_staging(len)?;
+        let d = chunk.range(len)?;
+        let completion = self.memcpy(&[src, &chunk], d, s, len, sys::hipMemcpyDeviceToHost)?;
+        Ok(PendingRead {
+            chunk,
+            len,
+            completion,
+        })
+    }
+}
+
 impl Stream {
     /// Copies `bytes` into `dst` at `dst_offset` through the device's
     /// pinned staging pool, in pieces of at most the pool's chunk size at

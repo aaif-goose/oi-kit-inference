@@ -209,7 +209,12 @@ view of a larger buffer.
   word that kernels only `or` flags into; a `take` whose result is empty
   checks its indices in a separate launch instead. Callers read it when they next
   synchronize (`IndexStatus::check` fails with `Error::IndexCheck`), so the
-  hot path has no host round trip; `IndexStatus::snapshot` copies the word
+  hot path has no host round trip. `IndexStatus::observe` enqueues a copy
+  of the word into a pinned staging chunk and returns a
+  `StatusObservation` that reports the flags once the copy completed
+  (`try_flags` never blocks); `observe_and_reset` also clears the word
+  after the copy, so successive observations report the flags of the work
+  enqueued between them; `IndexStatus::snapshot` copies the word
   into an array for device-side use, and the word itself is never
   exposed; `validate_indices` checks an index array synchronously.
   `ScatterMode::Overwrite` leaves one of several values written to one
