@@ -505,7 +505,11 @@ host reference. With `--compile-only <arch>...` it compiles every shipped
 kernel and the smoke kernels without a device. It exits with 3 when no
 device is present.
 `scripts/rocm-gpu-check.sh <rocm-prefix>` builds and runs it against one
-ROCm installation and prints a summary.
+ROCm installation and prints a summary with the kernel version and device
+count. Each step is killed after `SAFEROCM_STEP_TIMEOUT` whole seconds
+(default 600) and then reported as a failure naming the step and the
+device check in progress. A failed compile pass fails the run (exit 1)
+also on a host without a device.
 
 ## Unsafe code
 
