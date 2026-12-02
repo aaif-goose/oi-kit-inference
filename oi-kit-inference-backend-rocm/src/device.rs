@@ -81,6 +81,18 @@ struct ContextInner {
     tables: Mutex<HashMap<TableKey, saferocm::Array>>,
     promotions: AtomicU64,
     promoted_largest: AtomicU64,
+    prefix_copies: AtomicU64,
+    prefix_copied_bytes: AtomicU64,
+}
+
+/// Visible key/value cache prefixes copied into fresh capacity because an
+/// append could not write in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CachePrefixCopies {
+    /// Copies so far.
+    pub count: u64,
+    /// Bytes copied so far.
+    pub bytes: u64,
 }
 
 /// Identity of a cached device table.
@@ -155,6 +167,8 @@ impl RocmContext {
                 tables: Mutex::new(HashMap::new()),
                 promotions: AtomicU64::new(0),
                 promoted_largest: AtomicU64::new(0),
+                prefix_copies: AtomicU64::new(0),
+                prefix_copied_bytes: AtomicU64::new(0),
             }),
         })
     }
@@ -232,6 +246,23 @@ impl RocmContext {
         self.inner
             .promoted_largest
             .fetch_max(elements as u64, Ordering::Relaxed);
+    }
+
+    /// Visible key/value cache prefixes this timeline copied into fresh
+    /// capacity so far, because an append found its backing shared or full.
+    /// Appends that write in place copy nothing.
+    pub fn cache_prefix_copies(&self) -> CachePrefixCopies {
+        CachePrefixCopies {
+            count: self.inner.prefix_copies.load(Ordering::Relaxed),
+            bytes: self.inner.prefix_copied_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn record_prefix_copy(&self, bytes: usize) {
+        self.inner.prefix_copies.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .prefix_copied_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     /// Whether `other` shares this context's timeline.

@@ -36,11 +36,17 @@ use crate::{
 /// receives it, record the block format, so binding can check that a slot
 /// declared for one encoding receives a weight decoded from it. Results of
 /// operations and views carry no format.
+///
+/// A view of cache storage also holds the cache's claim on the positions it
+/// shows (see `cache`), and so does every view derived from it, so the
+/// cache never rewrites positions a live view can observe. Results of
+/// operations are new buffers and hold nothing.
 #[derive(Clone)]
 pub struct RocmTensor {
     array: Array,
     shape: Box<[i32]>,
     blocks: Option<GgmlType>,
+    owner: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for RocmTensor {
@@ -68,6 +74,25 @@ impl RocmTensor {
             array,
             shape,
             blocks: None,
+            owner: None,
+        })
+    }
+
+    /// This tensor keeping `owner` alive for as long as it or any view
+    /// derived from it lives.
+    pub(crate) fn with_owner(
+        mut self,
+        owner: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    /// A view of this tensor's buffer, keeping its owner.
+    fn derived(&self, array: Array) -> Result<Self, Error> {
+        Ok(Self {
+            owner: self.owner.clone(),
+            ..Self::from_array(array)?
         })
     }
 
@@ -122,7 +147,7 @@ impl RocmTensor {
     }
 
     fn view(&self, result: saferocm::Result<Array>, context: &RocmContext) -> Result<Self, Error> {
-        Self::from_array(result.map_err(|error| context.error(error, "tensor view"))?)
+        self.derived(result.map_err(|error| context.error(error, "tensor view"))?)
     }
 }
 
@@ -600,13 +625,13 @@ impl Tensor for RocmTensor {
             )));
         }
         match self.array.reshape(&target) {
-            Ok(view) => Self::from_array(view),
+            Ok(view) => self.derived(view),
             Err(saferocm::Error::Layout { .. }) => {
                 let copy = self
                     .array
                     .contiguous(context.stream())
                     .map_err(native(context, "reshape"))?;
-                self.view(copy.reshape(&target), context)
+                Self::from_array(copy.reshape(&target).map_err(native(context, "reshape"))?)
             }
             Err(error) => Err(context.error(error, "reshape")),
         }
@@ -663,7 +688,7 @@ impl Tensor for RocmTensor {
         for dim in axes.into_iter().rev() {
             array = array.squeeze(dim).map_err(native(context, "squeeze"))?;
         }
-        Self::from_array(array)
+        self.derived(array)
     }
 
     fn index(&self, indexes: &[Index], context: &RocmContext) -> Result<Self, Error> {
@@ -696,7 +721,7 @@ impl Tensor for RocmTensor {
             };
             array = view.map_err(native(context, "index"))?;
         }
-        Self::from_array(array)
+        self.derived(array)
     }
 
     fn compact(&self, context: &RocmContext) -> Result<Self, Error> {
