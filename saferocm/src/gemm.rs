@@ -38,18 +38,48 @@ pub enum GemmPath {
     HipBlasLt,
     /// The fallback kernel, with the reason hipBLASLt was not used.
     Fallback(String),
+    /// The matrix-vector kernel, with the lanes that accumulated each
+    /// output (see [`GemmPolicy::Auto`] and the crate README).
+    MatrixVector {
+        lanes: u32,
+    },
 }
 
 /// Which implementations [`Gemm`] may use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GemmPolicy {
-    /// hipBLASLt, falling back to the kernel when it has no algorithm.
+    /// The matrix-vector kernel for products with one row on the left or
+    /// one column on the right (`m == 1` or `n == 1`); otherwise as
+    /// [`GemmPolicy::General`].
     #[default]
     Auto,
+    /// hipBLASLt, falling back to the tiled kernel when it has no
+    /// algorithm; never the matrix-vector kernel.
+    General,
     /// Only hipBLASLt; its failures are returned.
     HipBlasLtOnly,
-    /// Only the fallback kernel.
+    /// Only the tiled fallback kernel.
     FallbackOnly,
+    /// Only the matrix-vector kernel; other products fail with
+    /// `InvalidArgument`.
+    MatrixVectorOnly,
+}
+
+impl GemmPolicy {
+    /// Whether a product of `m x k` by `k x n` runs the matrix-vector
+    /// kernel under this policy; an error when the policy allows only that
+    /// kernel and the product is outside its class.
+    pub(crate) fn matrix_vector(self, m: usize, n: usize) -> Result<bool> {
+        let class = crate::gemv::in_class(m, n);
+        match self {
+            Self::Auto => Ok(class),
+            Self::MatrixVectorOnly if class => Ok(true),
+            Self::MatrixVectorOnly => Err(Error::InvalidArgument(format!(
+                "the matrix-vector kernel needs m == 1 or n == 1, got m = {m}, n = {n}"
+            ))),
+            Self::General | Self::HipBlasLtOnly | Self::FallbackOnly => Ok(false),
+        }
+    }
 }
 
 /// One operand of a [`Problem`]: element `(i, j)` of batch `z` lies at
@@ -69,10 +99,11 @@ pub(crate) struct Operand<'a> {
 /// Callers guarantee that every addressed element lies in its buffer, that
 /// `m`, `n`, `k` and `batch` are positive, that `C` addresses each element
 /// once and overlaps neither `A`, `B` nor the bias, and that the batch
-/// strides are non-negative. hipBLASLt runs the problem only when `A` and
-/// `B` each have a [`stored`] form and `C` has unit column stride and a row
-/// stride of at least `n`; the fallback kernel accepts any strides. `bias`
-/// holds `n` contiguous elements added to every row.
+/// strides are non-negative unless the problem runs the matrix-vector
+/// kernel. hipBLASLt runs the problem only when `A` and `B` each have a
+/// [`stored`] form and `C` has unit column stride and a row stride of at
+/// least `n`; the fallback and matrix-vector kernels accept any strides.
+/// `bias` holds `n` contiguous elements added to every row.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Problem<'a> {
     pub dtype: DType,
@@ -494,14 +525,19 @@ impl Gemm {
         &self.device
     }
 
-    /// Runs `problem` under the policy: hipBLASLt for F32, F16 and BF16
-    /// (with `Auto`, the fallback kernel when hipBLASLt has no algorithm),
-    /// the fallback kernel for F64.
+    /// Runs `problem` under the policy: the matrix-vector kernel for its
+    /// class (`Auto`, `MatrixVectorOnly`), otherwise hipBLASLt for F32, F16
+    /// and BF16 (with `Auto` and `General`, the fallback kernel when
+    /// hipBLASLt has no algorithm) and the fallback kernel for F64.
     pub(crate) fn run(
         &self,
         stream: &Stream,
         problem: &Problem<'_>,
     ) -> Result<(Completion, GemmPath)> {
+        if self.policy.matrix_vector(problem.m, problem.n)? {
+            let (completion, lanes) = crate::gemv::launch(&self.device, stream, problem)?;
+            return Ok((completion, GemmPath::MatrixVector { lanes }));
+        }
         let reason = match (self.policy, problem.dtype) {
             (GemmPolicy::FallbackOnly, _) => "fallback requested".to_owned(),
             (policy, DType::F64) => {
@@ -513,7 +549,11 @@ impl Gemm {
             }
             (policy, _) => match self.hipblaslt(stream, problem)? {
                 BlasOutcome::Ran(completion) => return Ok((completion, GemmPath::HipBlasLt)),
-                BlasOutcome::Unsupported(reason) if policy == GemmPolicy::Auto => reason,
+                BlasOutcome::Unsupported(reason)
+                    if matches!(policy, GemmPolicy::Auto | GemmPolicy::General) =>
+                {
+                    reason
+                }
                 BlasOutcome::Unsupported(reason) => {
                     return Err(Error::InvalidArgument(format!("hipBLASLt: {reason}")))
                 }

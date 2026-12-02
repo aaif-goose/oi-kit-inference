@@ -176,6 +176,20 @@ impl Gemm {
             return self.empty_reduction(stream, c, beta, bias);
         }
 
+        if self.policy().matrix_vector(m, n)? {
+            // The matrix-vector kernel reads every operand through its own
+            // strides and writes `c` in place.
+            let view = |array: &Array, rows: usize, cols: usize| -> Result<Array> {
+                Ok(array.with_layout(
+                    array
+                        .layout
+                        .broadcast_to(&operand_shape(&shape, rows, cols))?,
+                ))
+            };
+            let (a, b) = (view(a, m, k)?, view(b, k, n)?);
+            let c_view = c.clone();
+            return self.launch(stream, &a, &b, &c_view, alpha, beta, bias);
+        }
         let canonical = |array: &Array, rows: usize, cols: usize| -> Result<Array> {
             let layout = array
                 .layout
@@ -234,8 +248,9 @@ impl Gemm {
     }
 
     /// Issues the GEMM calls for operands already broadcast to the product
-    /// shape, `a` and `b` with a column-major form and non-negative batch
-    /// strides, and `c` with unit column stride.
+    /// shape: for the matrix-vector kernel with any strides, otherwise `a`
+    /// and `b` with a column-major form and non-negative batch strides, and
+    /// `c` with unit column stride.
     #[allow(clippy::too_many_arguments)]
     fn launch(
         &self,
@@ -266,7 +281,7 @@ impl Gemm {
         let outer = &dims[..dims.len().saturating_sub(1)];
         let count: usize = outer.iter().product();
         let mut completion = Completion::ready();
-        let mut result = GemmPath::HipBlasLt;
+        let mut result: Option<GemmPath> = None;
         let mut index = vec![0usize; outer.len()];
         for _ in 0..count {
             let offset = |operand: usize| -> usize {
@@ -293,8 +308,8 @@ impl Gemm {
             };
             let (done, path) = self.run(stream, &problem)?;
             completion = done;
-            if path != GemmPath::HipBlasLt && result == GemmPath::HipBlasLt {
-                result = path;
+            if result.is_none() || result == Some(GemmPath::HipBlasLt) {
+                result = Some(path);
             }
             for d in (0..index.len()).rev() {
                 index[d] += 1;
@@ -304,7 +319,7 @@ impl Gemm {
                 index[d] = 0;
             }
         }
-        Ok((completion, result))
+        Ok((completion, result.unwrap_or(GemmPath::HipBlasLt)))
     }
 }
 

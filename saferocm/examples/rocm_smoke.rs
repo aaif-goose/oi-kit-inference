@@ -690,6 +690,7 @@ fn gemms(device: &Device, stream: &Stream) -> Result<(), Failure> {
                         let path = match path {
                             GemmPath::HipBlasLt => "hipblaslt".to_owned(),
                             GemmPath::Fallback(reason) => format!("fallback({reason})"),
+                            GemmPath::MatrixVector { lanes } => format!("matrix_vector({lanes})"),
                         };
                         (path, ok, worst)
                     }
