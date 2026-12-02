@@ -520,27 +520,33 @@ pub(crate) struct Collapsed {
 impl Collapsed {
     /// `layouts` must all have `shape`.
     pub fn new(shape: &[usize], layouts: &[Layout]) -> Self {
+        let strides: Vec<&[i64]> = layouts.iter().map(Layout::strides).collect();
+        Self::from_strides(shape, &strides)
+    }
+
+    /// [`Self::new`] for operands given by their strides over `shape`.
+    pub fn from_strides(shape: &[usize], operands: &[&[i64]]) -> Self {
         let mut dims: Vec<usize> = Vec::new();
-        let mut strides: Vec<Vec<i64>> = vec![Vec::new(); layouts.len()];
+        let mut strides: Vec<Vec<i64>> = vec![Vec::new(); operands.len()];
         for (d, &dim) in shape.iter().enumerate() {
             if dim == 1 {
                 continue;
             }
             let mergeable = dims.last().is_some_and(|_| {
-                layouts.iter().enumerate().all(|(k, layout)| {
+                operands.iter().enumerate().all(|(k, operand)| {
                     let previous = *strides[k].last().unwrap_or(&0);
-                    previous == layout.strides[d].saturating_mul(dim as i64)
+                    previous == operand[d].saturating_mul(dim as i64)
                 })
             });
             if mergeable {
                 *dims.last_mut().expect("checked non-empty") *= dim;
-                for (k, layout) in layouts.iter().enumerate() {
-                    *strides[k].last_mut().expect("same length as dims") = layout.strides[d];
+                for (k, operand) in operands.iter().enumerate() {
+                    *strides[k].last_mut().expect("same length as dims") = operand[d];
                 }
             } else {
                 dims.push(dim);
-                for (k, layout) in layouts.iter().enumerate() {
-                    strides[k].push(layout.strides[d]);
+                for (k, operand) in operands.iter().enumerate() {
+                    strides[k].push(operand[d]);
                 }
             }
         }
