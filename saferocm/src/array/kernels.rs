@@ -359,6 +359,25 @@ extern "C" __global__ void ENTRY(OUT* out, const A* a, unsigned long long n SAFE
 }
 "#;
 
+const IS_FINITE_BODY: &str = r#"
+__device__ inline saferocm_bool saferocm_apply(A raw) {
+#if KIND == 0
+    return __builtin_isfinite(A_TO_F32(raw)) ? 1 : 0;
+#else
+    return __builtin_isfinite(raw) ? 1 : 0;
+#endif
+}
+extern "C" __global__ void ENTRY(
+    saferocm_bool* out, const A* a, unsigned long long n SAFEROCM_GEOMETRY_PARAM)
+{
+    SAFEROCM_LOOP(n) {
+        long long off[NOP];
+        SAFEROCM_OFFSETS(i, off)
+        out[off[0]] = saferocm_apply(a[off[1]]);
+    }
+}
+"#;
+
 const COPY_BODY: &str = r#"
 extern "C" __global__ void ENTRY(T* out, const T* a, unsigned long long n SAFEROCM_GEOMETRY_PARAM) {
     SAFEROCM_LOOP(n) {
@@ -664,6 +683,8 @@ pub enum ElementwiseKernel {
     Where { width: usize, rank: usize },
     /// Conversion between two dtypes for which [`cast_is_copy`] is false.
     Cast { from: DType, to: DType, rank: usize },
+    /// Whether a float element is finite, as Bool.
+    IsFinite { dtype: DType, rank: usize },
     /// Bit-exact element copy.
     Copy { width: usize, rank: usize },
     /// Writes one value, passed by value, to every element.
@@ -675,7 +696,7 @@ impl ElementwiseKernel {
     pub(crate) fn operands(&self) -> usize {
         match self {
             Self::Fill { .. } => 1,
-            Self::Unary { .. } | Self::Cast { .. } | Self::Copy { .. } => 2,
+            Self::Unary { .. } | Self::Cast { .. } | Self::Copy { .. } | Self::IsFinite { .. } => 2,
             Self::Binary { .. } => 3,
             Self::Where { .. } => 4,
         }
@@ -748,6 +769,19 @@ impl ElementwiseKernel {
                     ],
                 )
             }
+            Self::IsFinite { dtype, rank: r } => {
+                static TABLE: OnceLock<SourceTable> = OnceLock::new();
+                instantiated(
+                    &TABLE,
+                    table(&IS_FINITE_TEXT, n, IS_FINITE_BODY),
+                    "saferocm_is_finite",
+                    &[
+                        ("A", TemplateArg::Type(dtype)),
+                        ("KIND", TemplateArg::Int(value_class(dtype))),
+                        rank(r),
+                    ],
+                )
+            }
             Self::Copy { width, rank: r } => {
                 static TABLE: OnceLock<SourceTable> = OnceLock::new();
                 instantiated(
@@ -772,7 +806,8 @@ impl ElementwiseKernel {
     /// Every instantiation the array layer can launch, for ahead-of-time
     /// compilation, in every rank bucket: each supported unary and binary
     /// operator and dtype, casts between dtypes that are not bit-exact
-    /// copies, and copy, `where` and fill for each storage width.
+    /// copies, the finiteness test per float dtype, and copy, `where` and
+    /// fill for each storage width.
     pub fn catalogue() -> Vec<ElementwiseKernel> {
         let mut kernels = Vec::new();
         for rank in RANK_BUCKETS {
@@ -793,6 +828,9 @@ impl ElementwiseKernel {
                     }
                 }
             }
+            for dtype in DType::ALL.into_iter().filter(|d| d.is_float()) {
+                kernels.push(Self::IsFinite { dtype, rank });
+            }
             for width in WIDTHS {
                 kernels.push(Self::Copy { width, rank });
                 kernels.push(Self::Where { width, rank });
@@ -807,5 +845,6 @@ static UNARY_TEXT: OnceLock<String> = OnceLock::new();
 static BINARY_TEXT: OnceLock<String> = OnceLock::new();
 static WHERE_TEXT: OnceLock<String> = OnceLock::new();
 static CAST_TEXT: OnceLock<String> = OnceLock::new();
+static IS_FINITE_TEXT: OnceLock<String> = OnceLock::new();
 static COPY_TEXT: OnceLock<String> = OnceLock::new();
 static FILL_TEXT: OnceLock<String> = OnceLock::new();

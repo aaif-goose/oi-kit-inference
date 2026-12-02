@@ -180,7 +180,8 @@ view of a larger buffer.
   dimensions; `contiguous` copies only when that does not hold.
 - **Operators.** `unary` (`UnaryOp`), `binary` and `binary_scalar`
   (`BinaryOp`, including comparisons to Bool and logical `And`/`Or`),
-  `where_select` on a Bool condition, and `cast` between any two dtypes.
+  `where_select` on a Bool condition, `cast` between any two dtypes, and
+  `is_finite`, which tests float elements and returns Bool.
   Operands broadcast NumPy-style. Dtypes are never promoted implicitly:
   binary operands and the two `where` branches must share a dtype, and
   `UnaryOp::supports`/`BinaryOp::supports` list the dtypes of each
@@ -301,9 +302,9 @@ for transposed convolutions with more than one group is always.
 
 ### Kernel strategy
 
-Each operator family (unary, binary, cast, copy, `where`, fill) is one
-template instantiated per rank bucket and, for unary, binary and cast, per
-element type, operator and value class. Copy, `where` and fill are
+Each operator family (unary, binary, cast, finiteness test, copy, `where`,
+fill) is one template instantiated per rank bucket and, for unary, binary,
+cast and the finiteness test, per element type, operator and value class. Copy, `where` and fill are
 instantiated per storage width (1, 2, 4 or 8 bytes), and casts that keep
 every bit pattern (between integers of one width, Bool into 8-bit
 integers) run as copies. The binary kernel takes its right operand as a

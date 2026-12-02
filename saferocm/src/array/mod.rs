@@ -403,6 +403,37 @@ impl Array {
         Ok(out)
     }
 
+    /// Whether each element of a float array is finite (neither infinite
+    /// nor NaN), as a Bool array.
+    pub fn is_finite(&self, stream: &Stream) -> Result<Self> {
+        self.check_is_finite()?;
+        let mut out = Self::empty(stream.device(), DType::Bool, self.shape())?;
+        self.is_finite_into(stream, &mut out)?;
+        Ok(out)
+    }
+
+    /// Writes [`Self::is_finite`], broadcast to `dst`'s shape, into the
+    /// Bool array `dst`.
+    pub fn is_finite_into(&self, stream: &Stream, dst: &mut Array) -> Result<Completion> {
+        self.check_is_finite()?;
+        expect("is_finite", DType::Bool, dst.dtype)?;
+        let dtype = self.dtype;
+        write(stream, "is_finite", dst, &[self], None, |rank| {
+            ElementwiseKernel::IsFinite { dtype, rank }
+        })
+    }
+
+    fn check_is_finite(&self) -> Result<()> {
+        if self.dtype.is_float() {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedDType {
+                op: "is_finite",
+                dtype: self.dtype,
+            })
+        }
+    }
+
     /// `op` applied to broadcast pairs of elements. Both operands must have
     /// the same dtype.
     pub fn binary(&self, stream: &Stream, op: BinaryOp, rhs: &Array) -> Result<Self> {
