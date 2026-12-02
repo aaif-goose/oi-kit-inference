@@ -2634,8 +2634,10 @@ version = "0.1.0"
 dependencies = [
  "oi-kit-inference-checkpoint",
  "oi-kit-inference-core",
+ "oi-kit-inference-gguf",
  "oi-kit-inference-nn",
  "saferocm",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

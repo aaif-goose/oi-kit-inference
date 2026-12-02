@@ -10,6 +10,9 @@
 //! policies (`Compute`, `RowMajorAffine`, `ChannelMajorAffine`) require F32
 //! operands; with a narrower stored weight they widen it per call, which
 //! the context counts as an operand promotion.
+//!
+//! Projections and embeddings declared over GGUF blocks hold the F32 weight
+//! decoded at load (see `quantized`) and run the dense path on it.
 
 use oi_kit_inference_nn::{
     operation_geometry::NormalizationGeometry, EmbeddingOperator, EmbeddingSpec, Error,
@@ -24,6 +27,7 @@ use saferocm::{
 
 use crate::{
     error::{invalid, unsupported},
+    quantized::weight_blocks,
     tensor::{compute_dtype, element, native, promotion, require_float, wrap},
     RocmContext, RocmTensor,
 };
@@ -33,16 +37,23 @@ fn placeholder(shape: &[i32], context: &RocmContext) -> Result<RocmTensor, Error
     RocmTensor::placeholder(shape, context)
 }
 
-/// Rejects every physical encoding other than dense floating storage.
-fn require_dense(format: &oi_kit_inference_nn::LinearFormatSpec) -> Result<(), Error> {
-    format.validate()?;
-    if format.encoding() != oi_kit_inference_checkpoint::LinearFormat::Dense {
-        return Err(unsupported(format!(
-            "the ROCm backend does not execute {:?} projections",
-            format.encoding()
-        )));
+/// The slot of a `[rows, columns]` weight stored in `format`: dense, or
+/// decoded from GGUF blocks at load. Other encodings are rejected.
+fn matrix_slot(
+    format: &oi_kit_inference_nn::LinearFormatSpec,
+    rows: i32,
+    columns: i32,
+    context: &RocmContext,
+) -> Result<RocmTensor, Error> {
+    let blocks = weight_blocks(format, columns)?;
+    if rows <= 0 || columns <= 0 {
+        return Err(invalid("invalid native matrix geometry"));
     }
-    Ok(())
+    let slot = placeholder(&[rows, columns], context)?;
+    Ok(match blocks {
+        Some(format) => slot.with_blocks(format),
+        None => slot,
+    })
 }
 
 /// `input @ weightᵀ + bias` under native arithmetic, converting only the
@@ -72,7 +83,7 @@ pub(crate) fn native_projection(
     }
 }
 
-/// Affine projection with dense weights.
+/// Affine projection with dense weights or weights decoded from GGUF blocks.
 #[derive(Clone, Debug, Parameterized)]
 #[parameterized(tensor = "RocmTensor")]
 pub struct RocmLinear {
@@ -84,10 +95,7 @@ pub struct RocmLinear {
 
 impl RocmLinear {
     pub(crate) fn new(spec: LinearSpec, context: &RocmContext) -> Result<Self, Error> {
-        require_dense(&spec.format)?;
-        if spec.input <= 0 || spec.output <= 0 {
-            return Err(invalid("invalid native matrix geometry"));
-        }
+        let weight = matrix_slot(&spec.format, spec.output, spec.input, context)?;
         let arithmetic = spec.format.arithmetic();
         if arithmetic.q8_reduction().is_some() {
             return Err(unsupported(
@@ -110,10 +118,7 @@ impl RocmLinear {
             })
             .transpose()?;
         Ok(Self {
-            weight: Parameter::new(
-                spec.weight,
-                placeholder(&[spec.output, spec.input], context)?,
-            ),
+            weight: Parameter::new(spec.weight, weight),
             bias,
             arithmetic,
         })
@@ -181,7 +186,8 @@ impl LinearOperator<RocmTensor> for RocmLinear {
     }
 }
 
-/// Vocabulary embedding and tied readout with a dense weight.
+/// Vocabulary embedding and tied readout with a dense weight or a weight
+/// decoded from GGUF blocks.
 #[derive(Clone, Debug, Parameterized)]
 #[parameterized(tensor = "RocmTensor")]
 pub struct RocmEmbedding {
@@ -196,14 +202,10 @@ impl RocmEmbedding {
         ) {
             return Err(invalid("embedding requires native projection arithmetic"));
         }
-        require_dense(&spec.format)?;
-        if spec.vocabulary <= 0 || spec.dimensions <= 0 {
-            return Err(invalid("invalid native matrix geometry"));
-        }
         Ok(Self {
             weight: Parameter::new(
                 spec.weight,
-                placeholder(&[spec.vocabulary, spec.dimensions], context)?,
+                matrix_slot(&spec.format, spec.vocabulary, spec.dimensions, context)?,
             ),
         })
     }
