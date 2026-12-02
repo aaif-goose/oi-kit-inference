@@ -54,12 +54,17 @@ impl RocmInputInspector {
     }
 }
 
+/// The neutral identity of a prepared tensor. Enqueues nothing.
+pub(crate) fn identity(tensor: &RocmTensor) -> Result<InputTensorIdentity, PreparedInputError> {
+    InputTensorIdentity::new(
+        crate::capture::portable_dtype(tensor.dtype()),
+        tensor.shape().iter().map(|&dim| dim as usize).collect(),
+    )
+}
+
 impl PreparedInputInspector<RocmTensor> for RocmInputInspector {
     fn identity(&self, tensor: &RocmTensor) -> Result<InputTensorIdentity, PreparedInputError> {
-        InputTensorIdentity::new(
-            crate::capture::portable_dtype(tensor.dtype()),
-            tensor.shape().iter().map(|&dim| dim as usize).collect(),
-        )
+        identity(tensor)
     }
 
     /// Reads integer values (waits: host values are returned).
@@ -203,4 +208,19 @@ fn reinterpret_bytes(array: &Array, context: &RocmContext) -> Result<Array, Back
         .reshape(&[array.element_count()])
         .and_then(|flat| flat.reinterpret(DType::U8))
         .map_err(|error| context.failure(error, "view prepared input bytes"))
+}
+
+/// An independent copy of `value` on `context`: enqueued on one device,
+/// read through the host between devices.
+pub(crate) fn copy_tensor(
+    value: &RocmTensor,
+    context: &RocmContext,
+) -> Result<RocmTensor, BackendFailure> {
+    context.check_healthy()?;
+    let ordinal = value.array().device().ordinal() as usize;
+    if ordinal == context.placement().ordinal() {
+        return copy_on_device(value, context);
+    }
+    let source = crate::cache::inspection_context(ordinal)?;
+    copy_through_host(value, &source, context)
 }

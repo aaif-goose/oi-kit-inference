@@ -113,7 +113,8 @@ impl RocmContext {
     ) -> Result<RocmCompletion, BackendFailure> {
         self.check_healthy()?;
         let roots: Vec<&RocmTensor> = roots.into_iter().collect();
-        for root in &roots {
+        // An empty root has no uses to order, so its device does not matter.
+        for root in roots.iter().filter(|root| root.array().element_count() > 0) {
             self.check_device(root.array())
                 .map_err(crate::error::into_failure)?;
         }

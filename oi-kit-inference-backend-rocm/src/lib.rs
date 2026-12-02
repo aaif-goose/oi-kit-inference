@@ -18,7 +18,10 @@
 //! decides, uploading copies without waiting. Text invocations
 //! ([`RocmTextScope`]) own the index faults of their work and release their
 //! resources after it completed; token ids are uploaded without waiting
-//! ([`upload_token_ids`]). Native failures are reported as the neutral
+//! ([`upload_token_ids`]). A [`RocmContext`] is also the text session's
+//! native backend: tokens are sampled on the host from the one score row
+//! read back per token, which is the only wait of a generated token.
+//! Native failures are reported as the neutral
 //! `BackendFailure`, attached as the source of the tensor contract's errors
 //! ([`backend_failure`], [`into_failure`]).
 
@@ -35,13 +38,18 @@ mod input_transfer;
 mod intervention;
 mod memory;
 mod operators;
+mod prediction;
+mod prediction_binding;
 mod quantized;
 mod residency;
 mod retirement;
 mod rotary;
 mod rows;
+mod sampling;
 mod settlement;
 mod tensor;
+mod text;
+mod text_native;
 mod transaction;
 mod validation;
 mod values;
@@ -60,6 +68,11 @@ pub use grouped::{RocmGatedProductGroups, RocmLinearGroups, RocmRelu2Groups, Roc
 pub use input_transfer::{upload_token_ids, RocmInputInspector, RocmPromptTransfer};
 pub use intervention::{intervention_mechanisms, RocmInterventionCosts};
 pub use operators::{RocmEmbedding, RocmLinear, RocmNormalization};
+pub use prediction::{
+    RocmAssistantOperators, RocmModuleScope, RocmPredictionMaterializer, RocmPredictionOperators,
+    RocmPredictionSource,
+};
+pub use prediction_binding::RocmIndexedMovement;
 pub use residency::{
     RocmBindingNames, RocmHostTensor, RocmParameterLoan, RocmPendingTransfer,
     RocmResidentParameters, RocmUnitLease, RocmUnitOperations, RocmUnitScope, RocmWeightCopy,
@@ -69,6 +82,8 @@ pub use retirement::{quarantined_owners, retained_owners};
 pub use rotary::RocmRotary;
 pub use rows::{RocmRowDecoder, RocmRowLookupSupport};
 pub use tensor::RocmTensor;
+pub use text::{RocmPreparation, RocmToken};
+pub use text_native::{RocmObserver, RocmValueInspector};
 pub use transaction::{RocmSessionCompletion, RocmTextScope};
 pub use validation::RocmValidationScope;
 pub use values::RocmTextValues;

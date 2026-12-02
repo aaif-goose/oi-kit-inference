@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Keeps a submission lease unresolved until it is dropped.
-struct LeaseGuard(#[allow(dead_code)] SubmissionLease);
+pub(crate) struct LeaseGuard(#[allow(dead_code)] pub(crate) SubmissionLease);
 
 /// The completion of one text invocation, reporting the neutral failure.
 #[derive(Debug)]
