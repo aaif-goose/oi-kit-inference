@@ -652,6 +652,9 @@ impl KernelArgs {
     }
 }
 
+/// The largest grid extent in the y and z dimensions.
+pub(crate) const MAX_GRID_YZ: u32 = 65_535;
+
 /// Grid and block dimensions of a launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaunchConfig {

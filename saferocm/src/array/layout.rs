@@ -38,7 +38,7 @@ fn layout_error(op: &'static str, reason: impl Into<String>) -> Error {
     }
 }
 
-fn to_i64(value: usize, what: &'static str) -> Result<i64> {
+pub(super) fn to_i64(value: usize, what: &'static str) -> Result<i64> {
     i64::try_from(value).map_err(|_| Error::Overflow(what))
 }
 

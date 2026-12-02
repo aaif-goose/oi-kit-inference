@@ -9,6 +9,7 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::kernel::{
     KernelArgs, KernelCompiler, KernelSource, KernelTemplate, LaunchConfig, TemplateArg,
+    MAX_GRID_YZ,
 };
 use crate::memory::DeviceBuffer;
 use crate::stream::Stream;
@@ -115,6 +116,10 @@ pub(crate) fn instantiated(
 /// The dtypes of the fallback GEMM kernel: [`DType::GEMM`] and F64.
 pub const FALLBACK_GEMM_DTYPES: [DType; 4] = [DType::F32, DType::F16, DType::BF16, DType::F64];
 
+/// The edge of the square output tile each fallback GEMM block computes
+/// (`TILE` in the kernel source).
+pub(crate) const FALLBACK_GEMM_TILE: usize = 16;
+
 /// The fallback GEMM kernel instantiated for `dtype`.
 pub fn gemm_fallback_source(dtype: DType) -> Result<&'static KernelSource> {
     if !FALLBACK_GEMM_DTYPES.contains(&dtype) {
@@ -170,21 +175,22 @@ pub(crate) fn launch_gemm_fallback(
     gemm: FallbackGemm<'_>,
 ) -> Result<Completion> {
     let int = |value: usize, what| i32::try_from(value).map_err(|_| Error::Overflow(what));
-    let tiles =
-        |extent: usize, what| u32::try_from(extent.div_ceil(16)).map_err(|_| Error::Overflow(what));
+    let tiles = |extent: usize, what| {
+        u32::try_from(extent.div_ceil(FALLBACK_GEMM_TILE)).map_err(|_| Error::Overflow(what))
+    };
     let config = LaunchConfig {
         grid: [
             tiles(gemm.n, "gemm grid x")?.max(1),
             tiles(gemm.m, "gemm grid y")?.max(1),
             u32::try_from(gemm.batch)
                 .ok()
-                .filter(|&z| z <= 65_535)
+                .filter(|&z| z <= MAX_GRID_YZ)
                 .ok_or(Error::Overflow("gemm batch grid"))?,
         ],
-        block: [16, 16, 1],
+        block: [FALLBACK_GEMM_TILE as u32, FALLBACK_GEMM_TILE as u32, 1],
         shared_memory_bytes: 0,
     };
-    if config.grid[1] > 65_535 {
+    if config.grid[1] > MAX_GRID_YZ {
         return Err(Error::Overflow("gemm grid y"));
     }
     let (function, _) =

@@ -15,7 +15,9 @@ use crate::error::{Error, Result};
 use crate::gemm::{stored, Gemm, GemmPath, Operand, Problem};
 use crate::stream::Stream;
 
-use super::{broadcast_shapes, element_count, Array, BinaryOp, Layout, Scalar, LINALG_DTYPES};
+use super::{
+    broadcast_shapes, check_disjoint, element_count, Array, BinaryOp, Layout, Scalar, LINALG_DTYPES,
+};
 
 impl Array {
     /// The batched matrix product of this `[..., m, k]` array with `rhs`
@@ -160,7 +162,11 @@ impl Gemm {
                 rhs: shape,
             });
         }
-        check_output(c, &[a, b].into_iter().chain(bias).collect::<Vec<_>>())?;
+        check_disjoint(
+            "matmul",
+            c,
+            &[a, b].into_iter().chain(bias).collect::<Vec<_>>(),
+        )?;
         let rank = shape.len();
         let (m, n, k) = (shape[rank - 2], shape[rank - 1], a.shape()[a.rank() - 1]);
         if c.element_count() == 0 {
@@ -405,35 +411,4 @@ fn merge_batch(shape: &[usize], layouts: &[Layout; 3]) -> (Vec<usize>, [Vec<i64>
         }
     }
     (dims, strides)
-}
-
-/// The output addresses each element once and shares no bytes with an
-/// input in the same allocation.
-fn check_output(c: &Array, inputs: &[&Array]) -> Result<()> {
-    if !c.layout.is_non_overlapping() {
-        return Err(Error::Layout {
-            op: "matmul",
-            reason: format!(
-                "destination {:?} addresses some element more than once",
-                c.layout
-            ),
-        });
-    }
-    let Some((low, high)) = c.byte_span()? else {
-        return Ok(());
-    };
-    for input in inputs {
-        if !input.buffer.same_allocation(&c.buffer) {
-            continue;
-        }
-        if let Some((l, h)) = input.byte_span()? {
-            if l < high && low < h {
-                return Err(Error::Layout {
-                    op: "matmul",
-                    reason: "an input overlaps the destination".into(),
-                });
-            }
-        }
-    }
-    Ok(())
 }

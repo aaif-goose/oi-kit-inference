@@ -625,7 +625,7 @@ pub fn storage_dtype(dtype: DType) -> DType {
     width_dtype(dtype.size())
 }
 
-fn width_dtype(width: usize) -> DType {
+pub(crate) fn width_dtype(width: usize) -> DType {
     match width {
         1 => DType::U8,
         2 => DType::U16,

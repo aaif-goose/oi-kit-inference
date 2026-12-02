@@ -101,7 +101,7 @@ fn invalid(op: &'static str, reason: impl Into<String>) -> Error {
 }
 
 fn to_i64(value: usize) -> Result<i64> {
-    i64::try_from(value).map_err(|_| Error::Overflow("convolution geometry"))
+    super::layout::to_i64(value, "convolution geometry")
 }
 
 /// A reshaped view, or a reshaped contiguous copy when the strides cannot
