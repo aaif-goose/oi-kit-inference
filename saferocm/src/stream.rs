@@ -75,6 +75,10 @@ pub struct EventStats {
     /// `hipHostFree` of pinned host memory, which wait for the device's
     /// outstanding work.
     pub host_waits: u64,
+    /// Device-side waits (`hipStreamWaitEvent`) that cross-stream ordering
+    /// inserted because a submission conflicted with pending work of
+    /// another stream on a shared buffer. Never a host wait.
+    pub stream_orderings: u64,
 }
 
 #[derive(Default)]
@@ -82,6 +86,7 @@ pub(crate) struct EventPool {
     free: Mutex<Vec<usize>>,
     created: AtomicU64,
     host_waits: AtomicU64,
+    stream_orderings: AtomicU64,
 }
 
 impl Device {
@@ -120,6 +125,7 @@ impl Device {
             created: self.inner.events.created.load(Ordering::Relaxed),
             pooled: lock(&self.inner.events.free).len(),
             host_waits: self.inner.events.host_waits.load(Ordering::Relaxed) + frees,
+            stream_orderings: self.inner.events.stream_orderings.load(Ordering::Relaxed),
         }
     }
 
@@ -230,7 +236,13 @@ impl StreamInner {
             if known {
                 continue;
             }
-            self.order_after(&producer, seq)?;
+            if self.order_after(&producer, seq)? {
+                self.device
+                    .inner
+                    .events
+                    .stream_orderings
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             let mut ordered = lock(&self.ordered);
             match ordered
                 .as_mut_slice()
@@ -408,18 +420,19 @@ impl StreamInner {
     }
 
     /// Orders later work on `self` after submission `seq` of `producer`.
-    pub(crate) fn order_after(&self, producer: &StreamInner, seq: u64) -> Result<()> {
+    /// Returns whether a device-side wait was enqueued.
+    pub(crate) fn order_after(&self, producer: &StreamInner, seq: u64) -> Result<bool> {
         if producer.id == self.id {
-            return Ok(());
+            return Ok(false);
         }
         match producer.status(seq) {
-            Status::Complete => return Ok(()),
+            Status::Complete => return Ok(false),
             Status::Failed(reason) => return Err(Error::ExecutionFailed(reason)),
             Status::Pending => {}
         }
         let Some(event) = lock(&producer.timeline).covering(seq) else {
             // Completed between the status check and the lookup.
-            return Ok(());
+            return Ok(false);
         };
         let hip = self.device.activate()?;
         // SAFETY: both handles are live; holding `event` keeps the producer
@@ -427,7 +440,8 @@ impl StreamInner {
         hip_check(
             unsafe { hip.hipStreamWaitEvent(self.raw, event.raw(), 0) },
             "hipStreamWaitEvent",
-        )
+        )?;
+        Ok(true)
     }
 
     pub(crate) fn pending_events(&self) -> usize {

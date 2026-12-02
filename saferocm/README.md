@@ -61,7 +61,8 @@ an error.
   one extra lock of the buffer's use record per operand and no event.
   Ordering is established against submissions that returned before this
   one started; two threads that submit conflicting work at the same time
-  get one of the two orders. Buffers are device-local (every operation
+  get one of the two orders. `EventStats::stream_orderings` counts the
+  device-side waits this inserted. Buffers are device-local (every operation
   rejects operands of another device), so conflicts on device memory are
   always on one device. A pinned host buffer can be used from several
   devices: a use that conflicts with pending work of a stream on another
