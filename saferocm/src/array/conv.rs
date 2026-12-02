@@ -286,7 +286,7 @@ impl Gemm {
             let rows = element_count(&[n, h, w])?;
             let lhs = view_or_copy(input, stream, &[rows, c])?;
             let rhs = view_or_copy(weight, stream, &[o, c])?.transpose(0, 1)?;
-            let mut result = Array::empty(stream.device(), dtype, &[n, h, w, o])?;
+            let mut result = Array::empty_on(stream, dtype, &[n, h, w, o])?;
             let mut target = result.reshape(&[rows, o])?;
             self.array_matmul_into(stream, &lhs, &rhs, &mut target, 1.0, 0.0)?;
             result = result.reshape(&[n, h, w, o])?;
@@ -399,7 +399,7 @@ impl Gemm {
     }
 
     fn direct(&self, stream: &Stream, conv: &Conv) -> Result<Array> {
-        let out = Array::empty(stream.device(), conv.dtype, &conv.out_shape())?;
+        let out = Array::empty_on(stream, conv.dtype, &conv.out_shape())?;
         let total = out.element_count();
         if total == 0 {
             return Ok(out);
@@ -433,7 +433,7 @@ impl Gemm {
 
     fn im2col_gemm(&self, stream: &Stream, conv: &Conv) -> Result<Array> {
         let shape = conv.out_shape();
-        let out = Array::empty(stream.device(), conv.dtype, &shape)?;
+        let out = Array::empty_on(stream, conv.dtype, &shape)?;
         let rows = element_count(&shape[..3])?;
         if out.element_count() == 0 {
             return Ok(out);
@@ -448,7 +448,7 @@ impl Gemm {
         }
         let row_bytes = mul(per_row, conv.dtype.size(), "im2col row bytes")?;
         let chunk = (CONV_WORKSPACE_LIMIT / row_bytes).clamp(1, rows);
-        let col = Array::empty(stream.device(), conv.dtype, &[chunk, groups, per_group])?;
+        let col = Array::empty_on(stream, conv.dtype, &[chunk, groups, per_group])?;
         let rhs = conv.weight.transpose(1, 2)?;
         let target = out.reshape(&[rows, groups, shape[3] / groups])?;
         let size = conv.dtype.size();

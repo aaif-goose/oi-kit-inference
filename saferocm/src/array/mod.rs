@@ -177,9 +177,18 @@ impl Array {
         Self::from_buffer(device.allocate(bytes)?, dtype, layout)
     }
 
+    /// A new uninitialized contiguous array for work on `stream`, allocated
+    /// with [`Stream::allocate`]. Every value-form operator allocates its
+    /// output and scratch this way on the stream it is given.
+    pub fn empty_on(stream: &Stream, dtype: DType, shape: &[usize]) -> Result<Self> {
+        let layout = Layout::contiguous(shape, 0)?;
+        let bytes = mul(layout.element_count(), dtype.size(), "array bytes")?;
+        Self::from_buffer(stream.allocate(bytes)?, dtype, layout)
+    }
+
     /// A new array of zeros.
     pub fn zeros(stream: &Stream, dtype: DType, shape: &[usize]) -> Result<Self> {
-        let array = Self::empty(stream.device(), dtype, shape)?;
+        let array = Self::empty_on(stream, dtype, shape)?;
         let bytes = array.byte_len()?;
         if bytes > 0 {
             stream.memset(&array.buffer, 0, bytes, 0)?;
@@ -189,7 +198,7 @@ impl Array {
 
     /// A new array with every element `value` cast to `dtype`.
     pub fn full(stream: &Stream, dtype: DType, shape: &[usize], value: Scalar) -> Result<Self> {
-        let mut array = Self::empty(stream.device(), dtype, shape)?;
+        let mut array = Self::empty_on(stream, dtype, shape)?;
         array.fill(stream, value)?;
         Ok(array)
     }
@@ -207,7 +216,7 @@ impl Array {
         shape: &[usize],
         bytes: &[u8],
     ) -> Result<Self> {
-        let array = Self::empty(stream.device(), dtype, shape)?;
+        let array = Self::empty_on(stream, dtype, shape)?;
         let len = array.byte_len()?;
         if bytes.len() != len {
             return Err(Error::InvalidArgument(format!(
@@ -393,7 +402,7 @@ impl Array {
         if self.is_contiguous() {
             return Ok(self.clone());
         }
-        let mut out = Self::empty(stream.device(), self.dtype, self.shape())?;
+        let mut out = Self::empty_on(stream, self.dtype, self.shape())?;
         self.copy_into(stream, &mut out)?;
         Ok(out)
     }
@@ -404,7 +413,7 @@ impl Array {
         if dtype == self.dtype {
             return Ok(self.clone());
         }
-        let mut out = Self::empty(stream.device(), dtype, self.shape())?;
+        let mut out = Self::empty_on(stream, dtype, self.shape())?;
         self.cast_into(stream, &mut out)?;
         Ok(out)
     }
@@ -412,7 +421,7 @@ impl Array {
     /// `op` applied to every element.
     pub fn unary(&self, stream: &Stream, op: UnaryOp) -> Result<Self> {
         op.check(self.dtype)?;
-        let mut out = Self::empty(stream.device(), self.dtype, self.shape())?;
+        let mut out = Self::empty_on(stream, self.dtype, self.shape())?;
         self.unary_into(stream, op, &mut out)?;
         Ok(out)
     }
@@ -421,7 +430,7 @@ impl Array {
     /// nor NaN), as a Bool array.
     pub fn is_finite(&self, stream: &Stream) -> Result<Self> {
         self.check_is_finite()?;
-        let mut out = Self::empty(stream.device(), DType::Bool, self.shape())?;
+        let mut out = Self::empty_on(stream, DType::Bool, self.shape())?;
         self.is_finite_into(stream, &mut out)?;
         Ok(out)
     }
@@ -453,7 +462,7 @@ impl Array {
     pub fn binary(&self, stream: &Stream, op: BinaryOp, rhs: &Array) -> Result<Self> {
         self.check_binary(op, rhs)?;
         let shape = broadcast_shapes(op.name(), self.shape(), rhs.shape())?;
-        let mut out = Self::empty(stream.device(), op.output(self.dtype), &shape)?;
+        let mut out = Self::empty_on(stream, op.output(self.dtype), &shape)?;
         self.binary_into(stream, op, rhs, &mut out)?;
         Ok(out)
     }
@@ -462,7 +471,7 @@ impl Array {
     /// The value is passed to the kernel by value.
     pub fn binary_scalar(&self, stream: &Stream, op: BinaryOp, value: Scalar) -> Result<Self> {
         op.check(self.dtype)?;
-        let mut out = Self::empty(stream.device(), op.output(self.dtype), self.shape())?;
+        let mut out = Self::empty_on(stream, op.output(self.dtype), self.shape())?;
         self.binary_scalar_into(stream, op, value, &mut out)?;
         Ok(out)
     }
@@ -474,7 +483,7 @@ impl Array {
         self.check_where(on_true, on_false)?;
         let shape = broadcast_shapes("where", self.shape(), on_true.shape())?;
         let shape = broadcast_shapes("where", &shape, on_false.shape())?;
-        let mut out = Self::empty(stream.device(), on_true.dtype, &shape)?;
+        let mut out = Self::empty_on(stream, on_true.dtype, &shape)?;
         self.where_into(stream, on_true, on_false, &mut out)?;
         Ok(out)
     }

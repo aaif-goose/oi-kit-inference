@@ -688,7 +688,7 @@ impl Gemm {
         }
         let workspace_size = plan.heuristic.workspaceSize;
         let workspace = if workspace_size > 0 {
-            Some(self.device.allocate(workspace_size)?)
+            Some(stream.allocate(workspace_size)?)
         } else {
             None
         };

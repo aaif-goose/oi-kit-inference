@@ -424,6 +424,19 @@ impl<C: Releasable, P> DeferredQueue<C, P> {
         released
     }
 
+    /// Removes the last pending entry in storage order for which `matches`
+    /// holds and returns it with its former position. Recently pushed
+    /// entries sit near the end, so the search usually stops early. Entries
+    /// after that position move down by one; their relative order is kept.
+    pub(crate) fn take_last(&mut self, matches: impl Fn(&C, &P) -> bool) -> Option<(C, P, usize)> {
+        let index = self
+            .pending
+            .iter()
+            .rposition(|(completion, payload, _)| matches(completion, payload))?;
+        let (completion, payload, _) = self.pending.remove(index);
+        Some((completion, payload, index))
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.pending.len()
     }

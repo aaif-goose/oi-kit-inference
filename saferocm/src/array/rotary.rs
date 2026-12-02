@@ -339,7 +339,7 @@ impl Array {
             None => self.contiguous(stream)?,
         };
         let outer = outer_dims(&source).expect("contiguous leading dimensions merge");
-        let out = Self::empty(stream.device(), self.dtype, self.shape())?;
+        let out = Self::empty_on(stream, self.dtype, self.shape())?;
         let n = out.element_count();
         if n == 0 {
             return Ok(out);

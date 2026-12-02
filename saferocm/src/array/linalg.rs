@@ -59,7 +59,7 @@ impl Gemm {
     /// the dtypes in [`LINALG_DTYPES`].
     pub fn array_matmul(&self, stream: &Stream, a: &Array, b: &Array) -> Result<(Array, GemmPath)> {
         let shape = product_shape(a, b)?;
-        let mut out = Array::empty(stream.device(), a.dtype, &shape)?;
+        let mut out = Array::empty_on(stream, a.dtype, &shape)?;
         let (_, path) = self.array_matmul_into(stream, a, b, &mut out, 1.0, 0.0)?;
         Ok((out, path))
     }
@@ -124,7 +124,7 @@ impl Gemm {
             Err(_) => input.clone(),
         };
         let rhs = weight.transpose(0, 1)?;
-        let out = Array::empty(stream.device(), input.dtype, &shape)?;
+        let out = Array::empty_on(stream, input.dtype, &shape)?;
         let mut target = out.reshape(&product_shape(&lhs, &rhs)?)?;
         let (_, path) = self.product(stream, &lhs, &rhs, &mut target, 1.0, 0.0, bias.as_ref())?;
         Ok((out, path))
@@ -218,7 +218,7 @@ impl Gemm {
                 return self.launch(stream, &bt, &at, &c.with_layout(ct), alpha, beta, None);
             }
         }
-        let mut temp = Array::empty(stream.device(), dtype, c.shape())?;
+        let mut temp = Array::empty_on(stream, dtype, c.shape())?;
         if beta != 0.0 {
             c.copy_into(stream, &mut temp)?;
         }
