@@ -79,27 +79,42 @@ ordinary slices and wait for completion.
 
 `KernelCompiler` compiles a `KernelSource` with hipRTC for a target derived
 from the device's `gcnArchName` (`target_arch` keeps the processor and any
-`sramecc`/`xnack` setting). Code objects are cached in memory and on disk,
-keyed by source, entry point, options, target, HIP runtime version and hipRTC
+`sramecc`/`xnack` setting). A source's SHA-256 digest is computed once when
+it is built. Code objects are cached in memory and on disk, keyed by that
+digest, the compile options, target, HIP runtime version and hipRTC
 version. The disk cache defaults to `$SAFEROCM_KERNEL_CACHE_DIR`, then
 `$XDG_CACHE_HOME/saferocm/kernels`, then `~/.cache/saferocm/kernels`.
+`Device::load_kernel` additionally caches the loaded `Function` per device
+by source digest and options, so repeated launches neither hash the source
+nor call `hipModuleGetFunction`.
 
-hipRTC offers neither the C++ standard library nor HIP's `hip_fp16.h` and
-`hip_bf16.h`, so kernel sources are self-contained. `KernelSource::instantiate`
-with `DType::template_prelude` instantiates a template per dtype: F16 uses
-the compiler's `_Float16` and BF16 is converted from raw bits with
-round-to-nearest-even.
+`DType` covers F32, F16, BF16, F64, I8, I16, I32, I64, U8, U16, U32, U64 and
+Bool, with size, alignment, the device storage type and, through `Element`,
+the host type. hipRTC offers neither the C++ standard library nor HIP's
+`hip_fp16.h` and `hip_bf16.h`, so every templated kernel starts with
+`DEVICE_PRELUDE`: F16 uses the compiler's `_Float16`, BF16 is
+`saferocm_bf16` raw bits with round-to-nearest-even conversion from
+`float`, Bool is one byte, and every dtype has `saferocm_<name>_to_f32` and
+`saferocm_<name>_from_f32`. `KernelTemplate::instantiate` takes several
+named parameters: a type parameter `P` defines `typedef ... P` with
+`P_TO_F32`/`P_FROM_F32`, an integer parameter defines `P` as a constant,
+and every value becomes part of the entry point name and the source, and
+thus of every cache key.
 
-`KernelArgs` packs each argument into its own 8-byte slot for
-`kernelParams`. It keeps buffer arguments alive and records their use by the
-launch. `Function::launch` is `unsafe` because the argument list cannot be
-checked against the kernel signature. The crate's own kernels in
-`kernels` have safe launchers.
+`KernelArgs` copies each argument into owned, 16-byte-aligned storage at an
+offset aligned for its type: device pointers with offsets, every scalar
+type including `f16` and `bf16`, arrays, and `#[repr(C)]` structs that
+implement `KernelValue`. The `kernelParams` pointers are built from those
+offsets just before `hipModuleLaunchKernel` and live until it returns.
+Arguments beyond 4096 bytes or with alignment above 16 are rejected. Buffer
+arguments are kept and recorded as used by the launch. `Function::launch`
+is `unsafe` because the argument list cannot be checked against the kernel
+signature. The crate's own kernels in `kernels` have safe launchers.
 
 ## GEMM
 
 `Gemm::matmul` computes the row-major batched, strided
-`C = alpha * op(A) * op(B) + beta * C` for F32, F16 and BF16 with F32
+`C = alpha * op(A) * op(B) + beta * C` for F32, F16 and BF16 (`DType::GEMM`) with F32
 accumulation. It uses hipBLASLt by passing the column-major transpose
 problem with swapped operands. The workspace comes from the device allocator.
 When hipBLASLt is unavailable, returns `HIPBLAS_STATUS_NOT_SUPPORTED`, or

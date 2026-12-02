@@ -74,6 +74,7 @@ fn report_versions() -> Result<(), Failure> {
 
 fn describe(outcome: CacheOutcome) -> String {
     match outcome {
+        CacheOutcome::Loaded => "loaded-function".into(),
         CacheOutcome::Memory => "memory-cache".into(),
         CacheOutcome::Disk => "disk-cache".into(),
         CacheOutcome::Compiled(duration) => {
@@ -94,10 +95,10 @@ fn compile_only(archs: &[String]) -> Result<ExitCode, Failure> {
         let arch = saferocm::target_arch(arch);
         let first = KernelCompiler::new(dir.clone());
         let second = KernelCompiler::new(dir.clone());
-        for source in kernels::shipped_sources() {
-            let (object, outcome) = first.compile(&source, &arch)?;
-            let (_, again) = first.compile(&source, &arch)?;
-            let (_, fresh) = second.compile(&source, &arch)?;
+        for source in kernels::shipped_sources()? {
+            let (object, outcome) = first.compile(source, &arch)?;
+            let (_, again) = first.compile(source, &arch)?;
+            let (_, fresh) = second.compile(source, &arch)?;
             println!(
                 "SUMMARY compile arch={arch} kernel={} bytes={} first={} same_process={} new_compiler={}",
                 source.entry(),
@@ -284,6 +285,7 @@ fn upload_as(
             stream.upload(&v, buffer)?;
             v.iter().map(|x| x.to_f32()).collect()
         }
+        other => return Err(format!("no host conversion for {other}").into()),
     })
 }
 
@@ -309,6 +311,7 @@ fn download_as(
             stream.download(buffer, &mut v)?;
             v.iter().map(|x| x.to_f32()).collect()
         }
+        other => return Err(format!("no host conversion for {other}").into()),
     })
 }
 
@@ -358,11 +361,11 @@ fn gemms(device: &Device, stream: &Stream) -> Result<(), Failure> {
     }
     let fallback = Gemm::new(device).with_policy(GemmPolicy::FallbackOnly);
     let mut rng = Rng(0x5eed);
-    for dtype in DType::ALL {
+    for dtype in DType::GEMM {
         let (atol, rtol) = match dtype {
             DType::F32 => (1e-4, 1e-4),
             DType::F16 => (2e-2, 1e-2),
-            DType::BF16 => (1e-1, 2e-2),
+            _ => (1e-1, 2e-2),
         };
         for &(m, n, k, batch, ta, tb) in shapes {
             let mut spec = MatmulSpec::new(dtype, m, n, k);

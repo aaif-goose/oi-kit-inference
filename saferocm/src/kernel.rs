@@ -20,100 +20,34 @@ use sha2::{Digest, Sha256};
 
 use crate::completion::Completion;
 use crate::device::{activate, versions, Device};
+use crate::dtype::{DType, DEVICE_PRELUDE};
 use crate::error::{add, c_string, hip_check, hiprtc_check, Error, Result};
 use crate::memory::{DeviceBuffer, Tracked};
 use crate::stream::Stream;
 use crate::sync::lock;
 
-/// bfloat16 as raw bits with round-to-nearest-even conversion. hipRTC
-/// provides no `hip_bf16.h`, so the conversion is spelled out.
-const BF16_PRELUDE: &str = r#"#define T unsigned short
-__device__ inline float saferocm_bf16_to_f32(unsigned short x) {
-    return __builtin_bit_cast(float, (unsigned int)x << 16);
-}
-__device__ inline unsigned short saferocm_f32_to_bf16(float f) {
-    unsigned int bits = __builtin_bit_cast(unsigned int, f);
-    if ((bits & 0x7fffffffu) > 0x7f800000u) {
-        return (unsigned short)((bits >> 16) | 0x40u);
-    }
-    bits += 0x7fffu + ((bits >> 16) & 1u);
-    return (unsigned short)(bits >> 16);
-}
-#define TO_F32(x) saferocm_bf16_to_f32(x)
-#define FROM_F32(x) saferocm_f32_to_bf16(x)
-"#;
-
-/// Element types the crate's templated kernels are instantiated for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DType {
-    F32,
-    F16,
-    BF16,
-}
-
-impl DType {
-    pub const ALL: [DType; 3] = [DType::F32, DType::F16, DType::BF16];
-
-    pub const fn size(self) -> usize {
-        match self {
-            Self::F32 => 4,
-            Self::F16 | Self::BF16 => 2,
-        }
-    }
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::F32 => "f32",
-            Self::F16 => "f16",
-            Self::BF16 => "bf16",
-        }
-    }
-
-    /// `#define` prelude that instantiates a kernel template for this dtype:
-    /// `T` is the storage type, `TO_F32(x)` and `FROM_F32(x)` convert to and
-    /// from the `float` accumulation type.
-    pub fn template_prelude(self) -> &'static str {
-        match self {
-            Self::F32 => "#define T float\n#define TO_F32(x) (x)\n#define FROM_F32(x) (x)\n",
-            Self::F16 => {
-                "#define T _Float16\n#define TO_F32(x) ((float)(x))\n\
-                 #define FROM_F32(x) ((_Float16)(x))\n"
-            }
-            Self::BF16 => BF16_PRELUDE,
-        }
-    }
-}
-
-impl fmt::Display for DType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
 /// A self-contained HIP kernel source with one `extern "C"` entry point.
+///
+/// The SHA-256 digest of the entry point and source is computed once at
+/// construction and identifies the source in every cache.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelSource {
     entry: String,
     source: String,
+    digest: [u8; 32],
 }
 
 impl KernelSource {
     pub fn new(entry: impl Into<String>, source: impl Into<String>) -> Self {
+        let entry = entry.into();
+        let source = source.into();
+        let mut hasher = Sha256::new();
+        hash_field(&mut hasher, entry.as_bytes());
+        hash_field(&mut hasher, source.as_bytes());
         Self {
-            entry: entry.into(),
-            source: source.into(),
-        }
-    }
-
-    /// Instantiates a template by prepending `prelude` (typically
-    /// `#define`s such as [`DType::template_prelude`]) and renaming the entry
-    /// point to `<entry>_<suffix>`. The template must spell its entry point
-    /// as `ENTRY`.
-    pub fn instantiate(entry: &str, suffix: &str, prelude: &str, template: &str) -> Self {
-        let name = format!("{entry}_{suffix}");
-        Self {
-            source: format!("#define ENTRY {name}\n{prelude}{template}"),
-            entry: name,
+            entry,
+            source,
+            digest: hasher.finalize().into(),
         }
     }
 
@@ -123,6 +57,95 @@ impl KernelSource {
 
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+fn hash_field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// The value of one named template parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TemplateArg {
+    /// An element type. For a parameter `P`, the source gets
+    /// `typedef <storage type> P;` and the macros `P_TO_F32(x)` and
+    /// `P_FROM_F32(x)` from [`DEVICE_PRELUDE`].
+    Type(DType),
+    /// An integer constant, defined as `#define P (value)`.
+    Int(i64),
+}
+
+/// A kernel template whose source refers to its entry point as `ENTRY` and
+/// to named type and constant parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KernelTemplate {
+    base: String,
+    body: String,
+}
+
+impl KernelTemplate {
+    pub fn new(base: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            base: base.into(),
+            body: body.into(),
+        }
+    }
+
+    /// Instantiates the template: [`DEVICE_PRELUDE`], then `ENTRY` and each
+    /// parameter's definitions, then the body. The entry point is the base
+    /// name followed by every parameter value, e.g. `cast_f16_bf16_256`.
+    /// Parameter names must be distinct upper-case identifiers other than
+    /// `ENTRY`. Every parameter is part of the source and thus of every cache
+    /// key.
+    pub fn instantiate(&self, params: &[(&str, TemplateArg)]) -> Result<KernelSource> {
+        let mut entry = self.base.clone();
+        let mut definitions = String::new();
+        for (index, (name, arg)) in params.iter().enumerate() {
+            let valid = name
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_uppercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                && *name != "ENTRY";
+            if !valid || params[..index].iter().any(|(other, _)| other == name) {
+                return Err(Error::InvalidArgument(format!(
+                    "invalid or repeated template parameter `{name}`"
+                )));
+            }
+            match arg {
+                TemplateArg::Type(dtype) => {
+                    entry.push('_');
+                    entry.push_str(dtype.name());
+                    definitions.push_str(&format!(
+                        "typedef {ty} {name};\n\
+                         #define {name}_TO_F32(x) saferocm_{dt}_to_f32(x)\n\
+                         #define {name}_FROM_F32(x) saferocm_{dt}_from_f32(x)\n",
+                        ty = dtype.device_type(),
+                        dt = dtype.name(),
+                    ));
+                }
+                TemplateArg::Int(value) => {
+                    entry.push('_');
+                    if *value < 0 {
+                        entry.push('m');
+                    }
+                    entry.push_str(&value.unsigned_abs().to_string());
+                    definitions.push_str(&format!("#define {name} ({value}LL)\n"));
+                }
+            }
+        }
+        let source = format!(
+            "{DEVICE_PRELUDE}#define ENTRY {entry}\n{definitions}{body}",
+            body = self.body
+        );
+        Ok(KernelSource::new(entry, source))
     }
 }
 
@@ -143,6 +166,8 @@ pub fn target_arch(gcn_arch_name: &str) -> String {
 /// Where a code object came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheOutcome {
+    /// The device already had the loaded function.
+    Loaded,
     Memory,
     Disk,
     Compiled(Duration),
@@ -161,6 +186,7 @@ pub struct CodeObject {
 pub struct KernelCompiler {
     dir: Option<PathBuf>,
     options: Vec<String>,
+    options_digest: [u8; 32],
     memory: Mutex<HashMap<[u8; 32], Arc<[u8]>>>,
 }
 
@@ -189,9 +215,15 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 impl KernelCompiler {
     /// A compiler with an on-disk cache in `dir`, or memory-only for `None`.
     pub fn new(dir: Option<PathBuf>) -> Self {
+        let options: Vec<String> = vec!["-O3".into(), "-std=c++17".into()];
+        let mut hasher = Sha256::new();
+        for option in &options {
+            hash_field(&mut hasher, option.as_bytes());
+        }
         Self {
             dir,
-            options: vec!["-O3".into(), "-std=c++17".into()],
+            options,
+            options_digest: hasher.finalize().into(),
             memory: Mutex::new(HashMap::new()),
         }
     }
@@ -209,21 +241,14 @@ impl KernelCompiler {
     fn key(&self, source: &KernelSource, arch: &str) -> Result<[u8; 32]> {
         let versions = versions()?;
         let mut hasher = Sha256::new();
-        let mut field = |bytes: &[u8]| {
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(bytes);
-        };
-        field(b"saferocm-code-object-v1");
-        field(source.entry.as_bytes());
-        field(source.source.as_bytes());
-        for option in &self.options {
-            field(option.as_bytes());
-        }
-        field(arch.as_bytes());
-        field(&versions.runtime.to_le_bytes());
+        hash_field(&mut hasher, b"saferocm-code-object-v2");
+        hash_field(&mut hasher, &source.digest);
+        hash_field(&mut hasher, &self.options_digest);
+        hash_field(&mut hasher, arch.as_bytes());
+        hash_field(&mut hasher, &versions.runtime.to_le_bytes());
         let (major, minor) = versions.hiprtc.unwrap_or((-1, -1));
-        field(&major.to_le_bytes());
-        field(&minor.to_le_bytes());
+        hash_field(&mut hasher, &major.to_le_bytes());
+        hash_field(&mut hasher, &minor.to_le_bytes());
         Ok(hasher.finalize().into())
     }
 
@@ -419,12 +444,19 @@ impl Device {
     }
 
     /// Compiles (or fetches from cache) and loads `source` on this device.
-    /// Loaded modules are kept per device for reuse.
+    /// Loaded functions are cached per device by source digest and compile
+    /// options, so a repeated call neither hashes the source nor calls into
+    /// HIP.
     pub fn load_kernel(
         &self,
         source: &KernelSource,
         compiler: &KernelCompiler,
     ) -> Result<(Function, CacheOutcome)> {
+        let function_key = (source.digest, compiler.options_digest);
+        let cached = lock(&self.inner.functions).get(&function_key).cloned();
+        if let Some(function) = cached {
+            return Ok((function, CacheOutcome::Loaded));
+        }
         let (object, outcome) = compiler.compile(source, &self.target_arch())?;
         let mut modules = lock(&self.inner.modules);
         let module = match modules.get(&object.key) {
@@ -456,52 +488,69 @@ impl Device {
             unsafe { hip.hipModuleGetFunction(&mut raw, module.raw, name.as_ptr()) },
             "hipModuleGetFunction",
         )?;
-        Ok((
-            Function {
-                module,
-                raw,
-                name: source.entry.clone(),
-            },
-            outcome,
-        ))
+        let function = Function {
+            module,
+            raw,
+            name: source.entry.clone(),
+        };
+        lock(&self.inner.functions).insert(function_key, function.clone());
+        Ok((function, outcome))
     }
 }
 
-mod sealed {
-    pub trait Sealed {}
-}
+/// Upper bound on the packed size of one launch's arguments.
+pub const MAX_KERNEL_ARGUMENT_BYTES: usize = 4096;
 
-/// Scalar kernel argument types.
-pub trait KernelScalar: sealed::Sealed + Copy {
-    #[doc(hidden)]
-    fn pack(self) -> u64;
-}
-
-macro_rules! scalar {
-    ($($ty:ty),*) => { $(
-        impl sealed::Sealed for $ty {}
-        impl KernelScalar for $ty {
-            fn pack(self) -> u64 {
-                let mut slot = [0u8; 8];
-                let bytes = self.to_ne_bytes();
-                slot[..bytes.len()].copy_from_slice(&bytes);
-                u64::from_ne_bytes(slot)
-            }
-        }
-    )* };
-}
-scalar!(i32, u32, i64, u64, f32);
-
-/// Packed kernel arguments.
+/// Types that can be passed to a kernel by value.
 ///
-/// Each argument occupies one 8-byte-aligned slot holding its value in its
-/// leading bytes, which is what `kernelParams` expects for pointers and
-/// scalars of up to 8 bytes. Buffers passed as arguments are kept and marked
-/// as used by the launch.
+/// The value is copied byte-for-byte into the argument storage, so the type
+/// must have the same size, alignment and field layout as the kernel
+/// parameter: primitives, [`half::f16`], [`half::bf16`] (passed as
+/// `saferocm_bf16` bits), arrays of these, and `#[repr(C)]` structs of
+/// these. Implementing this trait is safe: the layout match is part of
+/// [`Function::launch`]'s safety contract. Alignment above 16 bytes is
+/// rejected at launch.
+pub trait KernelValue: Copy + Send + Sync + 'static {}
+
+macro_rules! kernel_value {
+    ($($ty:ty),*) => { $( impl KernelValue for $ty {} )* };
+}
+kernel_value!(
+    i8,
+    i16,
+    i32,
+    i64,
+    u8,
+    u16,
+    u32,
+    u64,
+    f32,
+    f64,
+    half::f16,
+    half::bf16
+);
+impl<T: KernelValue, const N: usize> KernelValue for [T; N] {}
+
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Chunk([std::mem::MaybeUninit<u8>; 16]);
+
+const CHUNK: usize = std::mem::size_of::<Chunk>();
+
+/// Owned, aligned kernel argument storage.
+///
+/// Each argument is copied into the storage at an offset aligned for its
+/// type. Pointers to the arguments, as `kernelParams` expects them, are
+/// built from the offsets just before the launch and live until
+/// `hipModuleLaunchKernel` returns. Buffers passed as arguments are kept and
+/// recorded as used by the launch.
 #[derive(Default)]
 pub struct KernelArgs {
-    slots: Vec<u64>,
+    storage: Vec<Chunk>,
+    len: usize,
+    offsets: Vec<usize>,
     buffers: Vec<DeviceBuffer>,
+    invalid: Option<String>,
 }
 
 impl KernelArgs {
@@ -509,33 +558,69 @@ impl KernelArgs {
         Self::default()
     }
 
+    /// Appends a value of `T`, copied into the argument storage.
+    pub fn value<T: KernelValue>(&mut self, value: T) -> &mut Self {
+        let size = std::mem::size_of::<T>();
+        let align = std::mem::align_of::<T>();
+        if align > CHUNK {
+            self.invalid.get_or_insert_with(|| {
+                format!("kernel argument alignment {align} exceeds {CHUNK}")
+            });
+            return self;
+        }
+        let offset = self.len.next_multiple_of(align);
+        let end = offset + size;
+        if end > MAX_KERNEL_ARGUMENT_BYTES {
+            self.invalid.get_or_insert_with(|| {
+                format!("kernel arguments exceed {MAX_KERNEL_ARGUMENT_BYTES} bytes")
+            });
+            return self;
+        }
+        self.storage.resize(
+            end.div_ceil(CHUNK),
+            Chunk([std::mem::MaybeUninit::uninit(); CHUNK]),
+        );
+        // SAFETY: the storage is 16-byte aligned and holds at least `end`
+        // bytes, and `offset` is a multiple of `align`, which divides 16.
+        // Writing a `T` into uninitialized bytes is valid for any `Copy` type.
+        unsafe {
+            self.storage
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(offset)
+                .cast::<T>()
+                .write(value);
+        }
+        self.offsets.push(offset);
+        self.len = end;
+        self
+    }
+
     /// Appends a device pointer to the start of `buffer`.
     pub fn buffer(&mut self, buffer: &DeviceBuffer) -> &mut Self {
-        self.slots.push(buffer.device_ptr() as u64);
         self.buffers.push(buffer.clone());
-        self
+        self.value(buffer.device_ptr() as u64)
     }
 
     /// Appends a device pointer to byte `offset` of `buffer`.
     pub fn buffer_at(&mut self, buffer: &DeviceBuffer, offset: usize) -> Result<&mut Self> {
         let address = buffer.range(offset, 0)?;
-        self.slots.push(address as u64);
         self.buffers.push(buffer.clone());
-        Ok(self)
+        Ok(self.value(address as u64))
     }
 
-    /// Appends a scalar.
-    pub fn scalar<T: KernelScalar>(&mut self, value: T) -> &mut Self {
-        self.slots.push(value.pack());
-        self
-    }
-
+    /// The number of arguments.
     pub fn len(&self) -> usize {
-        self.slots.len()
+        self.offsets.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.offsets.is_empty()
+    }
+
+    /// The packed size in bytes, including alignment padding.
+    pub fn packed_bytes(&self) -> usize {
+        self.len
     }
 }
 
@@ -600,17 +685,24 @@ impl Function {
         if threads == 0 || config.grid.contains(&0) {
             return Err(Error::InvalidArgument("empty launch dimensions".into()));
         }
+        if let Some(reason) = &args.invalid {
+            return Err(Error::InvalidArgument(reason.clone()));
+        }
+        let base = args.storage.as_ptr().cast::<u8>();
+        // SAFETY: every offset lies within the storage, which `args` keeps
+        // alive and unmodified until after the launch call returns.
         let mut pointers: Vec<*mut c_void> = args
-            .slots
+            .offsets
             .iter()
-            .map(|slot| slot as *const u64 as *mut c_void)
+            .map(|&offset| unsafe { base.add(offset) }.cast_mut().cast())
             .collect();
         let tracked: Vec<&dyn Tracked> = args.buffers.iter().map(|b| b as &dyn Tracked).collect();
         stream
             .inner
             .submit(&tracked, |hip, raw| {
-                // SAFETY: every pointer refers to a slot in `args`, alive for
-                // this call; HIP copies the argument values during the launch.
+                // SAFETY: every pointer refers to an argument in `args`, alive
+                // for this call; HIP copies the argument values during the
+                // launch.
                 // The argument contract is the caller's obligation.
                 hip_check(
                     unsafe {

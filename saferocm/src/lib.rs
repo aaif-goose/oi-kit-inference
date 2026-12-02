@@ -8,6 +8,7 @@
 
 mod completion;
 mod device;
+mod dtype;
 mod error;
 mod gemm;
 mod kernel;
@@ -21,11 +22,13 @@ pub use completion::Completion;
 pub use device::{
     device_count, device_info, versions, Device, DeviceInfo, MemoryInfo, RuntimeVersions,
 };
+pub use dtype::{DType, Element, DEVICE_PRELUDE};
 pub use error::{Error, Result};
 pub use gemm::{Gemm, GemmPath, GemmPolicy, MatmulSpec, DEFAULT_WORKSPACE_LIMIT};
 pub use kernel::{
-    default_cache_dir, target_arch, CacheOutcome, CodeObject, DType, Function, KernelArgs,
-    KernelCompiler, KernelScalar, KernelSource, LaunchConfig,
+    default_cache_dir, target_arch, CacheOutcome, CodeObject, Function, KernelArgs, KernelCompiler,
+    KernelSource, KernelTemplate, KernelValue, LaunchConfig, TemplateArg,
+    MAX_KERNEL_ARGUMENT_BYTES,
 };
 pub use memory::{size_class, DeviceBuffer, MemoryStats, PinnedBuffer, Pod};
 pub use saferocm_sys as sys;
