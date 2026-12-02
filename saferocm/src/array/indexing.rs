@@ -20,7 +20,7 @@
 //! the bad indices still read and write nothing, but go unreported.
 //! [`Array::validate_indices`] checks an index array synchronously.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use crate::completion::Completion;
 use crate::dtype::DType;
@@ -30,6 +30,7 @@ use crate::kernel::{
 };
 use crate::kernels::{instantiated, SourceTable};
 use crate::stream::Stream;
+use crate::sync::lock;
 
 use super::kernels::{rank_bucket, storage_dtype, width_dtype, ARRAY_PRELUDE, WIDTHS};
 use super::layout::{to_i64, Collapsed};
@@ -520,10 +521,94 @@ impl IndexStatus {
 
     /// [`Self::read`], failing with [`Error::IndexCheck`] if any flag is set.
     pub fn check(&self, stream: &Stream) -> Result<()> {
-        match self.read(stream)? {
-            0 => Ok(()),
-            flags => Err(Error::IndexCheck { flags }),
+        flags_result(self.read(stream)?)
+    }
+
+    /// Enqueues a copy of the flags set by work enqueued before on
+    /// `stream` into pinned host memory and returns without waiting. The
+    /// observation reports them once its copy has completed.
+    pub fn observe(&self, stream: &Stream) -> Result<StatusObservation> {
+        self.word.check_device(stream)?;
+        let offset = mul(
+            self.word.layout.offset(),
+            DType::U32.size(),
+            "status offset",
+        )?;
+        let read = stream.read_staged_pending(&self.word.buffer, offset, DType::U32.size())?;
+        Ok(StatusObservation {
+            read: Mutex::new(read),
+            flags: OnceLock::new(),
+        })
+    }
+
+    /// [`Self::observe`], then clears the flags after the copy on
+    /// `stream`, so the next observation reports only flags set by work
+    /// enqueued after this call. Neither step waits.
+    pub fn observe_and_reset(&mut self, stream: &Stream) -> Result<StatusObservation> {
+        let observation = self.observe(stream)?;
+        self.reset(stream)?;
+        Ok(observation)
+    }
+}
+
+fn flags_result(flags: u32) -> Result<()> {
+    match flags {
+        0 => Ok(()),
+        flags => Err(Error::IndexCheck { flags }),
+    }
+}
+
+/// A pending host copy of an [`IndexStatus`] word, from
+/// [`IndexStatus::observe`]. Dropping it before the copy completes is
+/// safe: the pinned memory is reused only once the copy is releasable.
+pub struct StatusObservation {
+    read: Mutex<crate::memory::PendingRead>,
+    flags: OnceLock<u32>,
+}
+
+impl std::fmt::Debug for StatusObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusObservation")
+            .field("flags", &self.flags.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl StatusObservation {
+    /// The completion of the copy.
+    pub fn completion(&self) -> Completion {
+        lock(&self.read).completion().clone()
+    }
+
+    /// The observed flags once the copy has completed, or `None` while it
+    /// is pending. Never blocks.
+    pub fn try_flags(&self) -> Result<Option<u32>> {
+        if let Some(flags) = self.flags.get() {
+            return Ok(Some(*flags));
         }
+        let mut read = lock(&self.read);
+        let Some(bytes) = read.try_bytes()? else {
+            return Ok(None);
+        };
+        let flags = u32::from_ne_bytes(bytes.try_into().expect("four status bytes"));
+        Ok(Some(*self.flags.get_or_init(|| flags)))
+    }
+
+    /// The observed flags, after waiting for the copy.
+    pub fn flags(&self) -> Result<u32> {
+        if let Some(flags) = self.flags.get() {
+            return Ok(*flags);
+        }
+        let mut read = lock(&self.read);
+        let bytes = read.wait_bytes()?;
+        let flags = u32::from_ne_bytes(bytes.try_into().expect("four status bytes"));
+        Ok(*self.flags.get_or_init(|| flags))
+    }
+
+    /// [`Self::flags`], failing with [`Error::IndexCheck`] when a flag is
+    /// set.
+    pub fn check(&self) -> Result<()> {
+        flags_result(self.flags()?)
     }
 }
 

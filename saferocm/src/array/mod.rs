@@ -66,7 +66,9 @@ use crate::kernel::{KernelArgs, KernelCompiler, KernelValue, LaunchConfig};
 use crate::memory::{as_bytes, as_bytes_mut, DeviceBuffer};
 use crate::stream::Stream;
 
-pub use indexing::{IndexKernel, IndexStatus, PadMode, ScatterMode, INDEX_DTYPES, INDEX_RANKS};
+pub use indexing::{
+    IndexKernel, IndexStatus, PadMode, ScatterMode, StatusObservation, INDEX_DTYPES, INDEX_RANKS,
+};
 pub use kernels::{cast_is_copy, BinaryOp, ElementwiseKernel, UnaryOp, RANK_BUCKETS};
 use layout::broadcast_shapes;
 pub use layout::{element_count, Layout, MAX_RANK};
