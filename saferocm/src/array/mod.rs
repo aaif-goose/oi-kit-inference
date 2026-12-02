@@ -49,6 +49,7 @@
 
 mod arange;
 mod conv;
+mod gated;
 mod indexing;
 mod kernels;
 mod layout;
@@ -87,6 +88,7 @@ pub use scalar::Scalar;
 
 pub use arange::ArangeKernel;
 pub use conv::{Conv1dParams, Conv2dParams, ConvTranspose1dParams, CONV_WORKSPACE_LIMIT};
+pub use gated::{GateActivation, GatedKernel, GatedParams, GATED_DTYPES};
 pub(crate) use indexing::poll_status_slabs;
 pub use linalg_kernels::{LinalgKernel, LINALG_DTYPES};
 pub use norm::{
