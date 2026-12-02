@@ -10,7 +10,7 @@ use oi_kit_inference_nn::{
     RowParallelProjection, Tensor,
 };
 use saferocm::{
-    array::{ReduceOp, ReduceOrder},
+    array::{GateActivation, GatedParams, ReduceOp, ReduceOrder},
     BinaryOp, DType, Scalar, UnaryOp,
 };
 
@@ -155,6 +155,51 @@ fn gated_product(
     }
     require_float(gate, "gated product")?;
     require_float(up, "gated product")?;
+    if gate.dtype() != up.dtype() {
+        return promoted_gated_product(gate, up, policy, context);
+    }
+    let activation = match policy.activation() {
+        GatedProductActivation::Silu
+            if policy.sigmoid_multiplier() == 1. && !policy.multiply_before_sigmoid() =>
+        {
+            GateActivation::Silu
+        }
+        GatedProductActivation::Silu => GateActivation::Sigmoid {
+            multiplier: policy.sigmoid_multiplier(),
+            multiply_first: policy.multiply_before_sigmoid(),
+        },
+        GatedProductActivation::Gelu => GateActivation::GeluErf,
+        GatedProductActivation::GeluApproximate => GateActivation::GeluTanh,
+        _ => {
+            return Err(crate::error::unsupported(
+                "the ROCm backend does not implement this gated-product activation",
+            ))
+        }
+    };
+    wrap(
+        gate.array().gated_product(
+            context.stream(),
+            up.array(),
+            &GatedParams {
+                activation,
+                gate_upper_bound: policy.gate_upper_bound(),
+                up_absolute_bound: policy.up_absolute_bound(),
+                up_offset: policy.up_offset(),
+            },
+        ),
+        context,
+        "gated_product",
+    )
+}
+
+/// The gated product of a gate and `up` of different float dtypes: each
+/// step in its operand's dtype, the final product in the promoted one.
+fn promoted_gated_product(
+    gate: &RocmTensor,
+    up: &RocmTensor,
+    policy: GatedProductPolicy,
+    context: &RocmContext,
+) -> Result<RocmTensor, Error> {
     let stream = context.stream();
     let fail = native(context, "gated_product");
     let mut gate = gate.array().clone();
