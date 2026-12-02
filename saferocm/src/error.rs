@@ -36,6 +36,8 @@ pub enum Error {
     Overflow(&'static str),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("submitted work failed: {0}")]
+    ExecutionFailed(String),
     #[error("objects belong to different devices ({0} and {1})")]
     DeviceMismatch(i32, i32),
     #[error("kernel cache I/O at {path}: {source}")]

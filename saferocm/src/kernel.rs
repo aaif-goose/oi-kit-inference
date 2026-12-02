@@ -18,10 +18,11 @@ use std::time::{Duration, Instant};
 use saferocm_sys as sys;
 use sha2::{Digest, Sha256};
 
+use crate::completion::Completion;
 use crate::device::{activate, versions, Device};
 use crate::error::{add, c_string, hip_check, hiprtc_check, Error, Result};
 use crate::memory::{DeviceBuffer, Tracked};
-use crate::stream::{Event, Stream};
+use crate::stream::Stream;
 use crate::sync::lock;
 
 /// bfloat16 as raw bits with round-to-nearest-even conversion. hipRTC
@@ -581,7 +582,7 @@ impl Function {
         stream: &Stream,
         config: LaunchConfig,
         args: &KernelArgs,
-    ) -> Result<Arc<Event>> {
+    ) -> Result<Completion> {
         if stream.device().ordinal() != self.module.ordinal {
             return Err(Error::DeviceMismatch(
                 self.module.ordinal,
@@ -604,30 +605,33 @@ impl Function {
             .iter()
             .map(|slot| slot as *const u64 as *mut c_void)
             .collect();
-        let hip = stream.device().activate()?;
-        // SAFETY: every pointer refers to a slot in `args`, alive for this
-        // call; HIP copies the argument values during the launch. The
-        // argument contract is the caller's obligation.
-        hip_check(
-            unsafe {
-                hip.hipModuleLaunchKernel(
-                    self.raw,
-                    config.grid[0],
-                    config.grid[1],
-                    config.grid[2],
-                    config.block[0],
-                    config.block[1],
-                    config.block[2],
-                    config.shared_memory_bytes,
-                    stream.raw(),
-                    pointers.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                )
-            },
-            "hipModuleLaunchKernel",
-        )?;
         let tracked: Vec<&dyn Tracked> = args.buffers.iter().map(|b| b as &dyn Tracked).collect();
-        stream.mark_used(&tracked)
+        stream
+            .inner
+            .submit(&tracked, |hip, raw| {
+                // SAFETY: every pointer refers to a slot in `args`, alive for
+                // this call; HIP copies the argument values during the launch.
+                // The argument contract is the caller's obligation.
+                hip_check(
+                    unsafe {
+                        hip.hipModuleLaunchKernel(
+                            self.raw,
+                            config.grid[0],
+                            config.grid[1],
+                            config.grid[2],
+                            config.block[0],
+                            config.block[1],
+                            config.block[2],
+                            config.shared_memory_bytes,
+                            raw,
+                            pointers.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                        )
+                    },
+                    "hipModuleLaunchKernel",
+                )
+            })
+            .map(|(completion, ())| completion)
     }
 }
 

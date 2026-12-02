@@ -1,32 +1,334 @@
+//! Streams, their submission timelines and pooled completion events.
+
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use saferocm_sys as sys;
 
+use crate::completion::Completion;
 use crate::device::{activate, Device};
 use crate::error::{hip_check, Error, Result};
+use crate::memory::Tracked;
+use crate::sync::lock;
+use crate::timeline::{Marker, RecordPlan, Status, Watermark};
+
+/// Recorded events a stream keeps in flight before it re-records its newest
+/// unshared event instead of taking another one from the pool.
+pub(crate) const MAX_PENDING_EVENTS: usize = 32;
+
+/// The polling interval of a bounded wait.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(100);
+
+/// A HIP event from the device's pool. Dropping it returns it to the pool.
+pub(crate) struct PooledEvent {
+    device: Device,
+    raw: usize,
+}
+
+impl PooledEvent {
+    fn raw(&self) -> sys::hipEvent_t {
+        self.raw as sys::hipEvent_t
+    }
+}
+
+impl Marker for PooledEvent {
+    fn query(&self) -> Status {
+        let code = match activate(self.device.ordinal()) {
+            // SAFETY: the event is live while this value exists.
+            Ok(hip) => unsafe { hip.hipEventQuery(self.raw()) },
+            Err(error) => return Status::Failed(error.to_string()),
+        };
+        if code == sys::hipErrorNotReady {
+            Status::Pending
+        } else {
+            match hip_check(code, "hipEventQuery") {
+                Ok(()) => Status::Complete,
+                Err(error) => Status::Failed(error.to_string()),
+            }
+        }
+    }
+}
+
+impl Drop for PooledEvent {
+    fn drop(&mut self) {
+        self.device.return_event(self.raw);
+    }
+}
+
+/// Counts of one device's pooled completion events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventStats {
+    /// Events created with `hipEventCreateWithFlags` so far.
+    pub created: u64,
+    /// Events idle in the pool.
+    pub pooled: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct EventPool {
+    free: Mutex<Vec<usize>>,
+    created: AtomicU64,
+}
+
+impl Device {
+    fn take_event(&self) -> Result<PooledEvent> {
+        if let Some(raw) = lock(&self.inner.events.free).pop() {
+            return Ok(PooledEvent {
+                device: self.clone(),
+                raw,
+            });
+        }
+        let hip = self.activate()?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: valid out-pointer and flags.
+        hip_check(
+            unsafe { hip.hipEventCreateWithFlags(&mut raw, sys::hipEventDisableTiming) },
+            "hipEventCreateWithFlags",
+        )?;
+        self.inner.events.created.fetch_add(1, Ordering::Relaxed);
+        Ok(PooledEvent {
+            device: self.clone(),
+            raw: raw as usize,
+        })
+    }
+
+    fn return_event(&self, raw: usize) {
+        lock(&self.inner.events.free).push(raw);
+    }
+
+    /// Counts of this device's pooled completion events. Events in flight
+    /// are `created - pooled`.
+    pub fn event_stats(&self) -> EventStats {
+        EventStats {
+            created: self.inner.events.created.load(Ordering::Relaxed),
+            pooled: lock(&self.inner.events.free).len(),
+        }
+    }
+}
+
+pub(crate) struct StreamInner {
+    device: Device,
+    raw: sys::hipStream_t,
+    id: u64,
+    /// The newest assigned sequence number; held across each enqueue.
+    tail: Mutex<u64>,
+    timeline: Mutex<Watermark<PooledEvent>>,
+    completed: AtomicU64,
+}
+
+// SAFETY: the stream handle is an opaque runtime object that HIP allows to be
+// used from any host thread; the host-side state is behind mutexes.
+unsafe impl Send for StreamInner {}
+// SAFETY: as above; HIP entry points taking the handle are thread-safe.
+unsafe impl Sync for StreamInner {}
+
+static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(0);
+
+impl crate::timeline::Timeline for Arc<StreamInner> {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn completed(&self) -> u64 {
+        self.completed.load(Ordering::Acquire)
+    }
+}
+
+impl StreamInner {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn raw(&self) -> sys::hipStream_t {
+        self.raw
+    }
+
+    /// Enqueues work through `enqueue` under the submission lock and assigns
+    /// it the next sequence number, recording it as the last use of every
+    /// resource. The number is consumed and the uses are recorded even when
+    /// `enqueue` fails, because a failing call may have enqueued part of its
+    /// work.
+    pub(crate) fn submit<T>(
+        self: &Arc<Self>,
+        resources: &[&dyn Tracked],
+        enqueue: impl FnOnce(&sys::Hip, sys::hipStream_t) -> Result<T>,
+    ) -> Result<(Completion, T)> {
+        if let Some((_, reason)) = lock(&self.timeline).failure() {
+            return Err(Error::ExecutionFailed(reason.clone()));
+        }
+        let hip = self.device.activate()?;
+        let mut tail = lock(&self.tail);
+        let result = enqueue(hip, self.raw);
+        *tail += 1;
+        let seq = *tail;
+        for resource in resources {
+            resource.uses().record(self, seq);
+        }
+        drop(tail);
+        result.map(|value| (Completion::point(Arc::clone(self), seq), value))
+    }
+
+    /// The newest assigned sequence number.
+    pub(crate) fn tail(&self) -> u64 {
+        *lock(&self.tail)
+    }
+
+    /// Makes sure a recorded event covers `seq`. A failure to record fails
+    /// the stream from `seq` on, so dependents are quarantined rather than
+    /// released early.
+    pub(crate) fn ensure_recorded(&self, seq: u64) {
+        if seq <= self.completed.load(Ordering::Acquire) {
+            return;
+        }
+        let tail = lock(&self.tail);
+        let mut timeline = lock(&self.timeline);
+        let event = match timeline.plan(seq, MAX_PENDING_EVENTS) {
+            RecordPlan::Covered => return,
+            RecordPlan::Reuse(event) => Ok(event),
+            RecordPlan::Fresh => self.device.take_event().map(Arc::new),
+        };
+        let recorded = event.and_then(|event| {
+            let hip = self.device.activate()?;
+            // SAFETY: both handles are live and belong to this device.
+            hip_check(
+                unsafe { hip.hipEventRecord(event.raw(), self.raw) },
+                "hipEventRecord",
+            )?;
+            Ok(event)
+        });
+        match recorded {
+            Ok(event) => timeline.recorded_at(*tail, event),
+            Err(error) => {
+                let reason = error.to_string();
+                timeline.fail(seq, reason.clone());
+                self.device.mark_failed(reason);
+            }
+        }
+    }
+
+    /// Advances the completed watermark over completed events.
+    pub(crate) fn poll(&self) {
+        let mut timeline = lock(&self.timeline);
+        let (released, failed) = timeline.advance();
+        self.completed
+            .store(timeline.completed(), Ordering::Release);
+        drop(timeline);
+        drop(released);
+        if let Some(reason) = failed {
+            self.device.mark_failed(reason);
+        }
+    }
+
+    /// The status of submission `seq`, recording an event for it if needed.
+    pub(crate) fn status(&self, seq: u64) -> Status {
+        if seq <= self.completed.load(Ordering::Acquire) {
+            return Status::Complete;
+        }
+        self.ensure_recorded(seq);
+        self.poll();
+        lock(&self.timeline).status(seq)
+    }
+
+    /// Blocks until submission `seq` completes.
+    pub(crate) fn wait(&self, seq: u64) -> Result<()> {
+        loop {
+            match self.status(seq) {
+                Status::Complete => return Ok(()),
+                Status::Failed(reason) => return Err(Error::ExecutionFailed(reason)),
+                Status::Pending => {}
+            }
+            let Some(event) = lock(&self.timeline).covering(seq) else {
+                continue;
+            };
+            let hip = self.device.activate()?;
+            // SAFETY: the event is live while `event` is held; holding it also
+            // keeps the stream from re-recording it.
+            let code = unsafe { hip.hipEventSynchronize(event.raw()) };
+            if let Err(error) = hip_check(code, "hipEventSynchronize") {
+                let reason = error.to_string();
+                lock(&self.timeline).fail(seq, reason.clone());
+                self.device.mark_failed(reason);
+            }
+        }
+    }
+
+    /// Blocks until submission `seq` completes or `deadline` passes, by
+    /// polling, so the deadline holds also for work that never completes.
+    /// Returns whether it completed.
+    pub(crate) fn wait_until(&self, seq: u64, deadline: Instant) -> Result<bool> {
+        loop {
+            match self.status(seq) {
+                Status::Complete => return Ok(true),
+                Status::Failed(reason) => return Err(Error::ExecutionFailed(reason)),
+                Status::Pending => {}
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(WAIT_POLL_INTERVAL);
+        }
+    }
+
+    /// Orders later work on `self` after submission `seq` of `producer`.
+    pub(crate) fn order_after(&self, producer: &StreamInner, seq: u64) -> Result<()> {
+        if producer.id == self.id {
+            return Ok(());
+        }
+        match producer.status(seq) {
+            Status::Complete => return Ok(()),
+            Status::Failed(reason) => return Err(Error::ExecutionFailed(reason)),
+            Status::Pending => {}
+        }
+        let Some(event) = lock(&producer.timeline).covering(seq) else {
+            // Completed between the status check and the lookup.
+            return Ok(());
+        };
+        let hip = self.device.activate()?;
+        // SAFETY: both handles are live; holding `event` keeps the producer
+        // from re-recording it before the wait captures its state.
+        hip_check(
+            unsafe { hip.hipStreamWaitEvent(self.raw, event.raw(), 0) },
+            "hipStreamWaitEvent",
+        )
+    }
+
+    pub(crate) fn pending_events(&self) -> usize {
+        lock(&self.timeline).pending_markers()
+    }
+}
+
+impl Drop for StreamInner {
+    fn drop(&mut self) {
+        // Every completion and retained use holds this stream, so nothing
+        // depends on its events any more; they return to the pool.
+        drop(lock(&self.timeline).drain());
+        if let Ok(hip) = self.device.activate() {
+            // SAFETY: `raw` is live and destroyed once. HIP lets pending work
+            // finish before releasing the stream's resources.
+            unsafe {
+                hip.hipStreamDestroy(self.raw);
+            }
+        }
+    }
+}
 
 /// A non-blocking HIP stream on one device.
 ///
 /// Work submitted to a stream runs in submission order and asynchronously to
-/// the host. Streams do not synchronize with the legacy null stream.
+/// the host. Each submission gets the next sequence number of the stream's
+/// timeline and returns a [`Completion`] for it. Streams do not synchronize
+/// with the legacy null stream.
 ///
-/// `Stream` is `Send` and `Sync`: the HIP runtime serializes submissions to
-/// one stream internally, and the handle is only destroyed on drop.
+/// Clones share the stream. The native stream lives until the last clone,
+/// completion and recorded buffer use referring to it are gone.
+///
+/// `Stream` is `Send` and `Sync`: submissions are serialized by the
+/// stream's submission lock.
+#[derive(Clone)]
 pub struct Stream {
-    device: Device,
-    raw: sys::hipStream_t,
-    id: u64,
+    pub(crate) inner: Arc<StreamInner>,
 }
-
-static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(0);
-
-// SAFETY: see the type documentation; the handle is an opaque runtime object
-// that HIP allows to be used from any host thread.
-unsafe impl Send for Stream {}
-// SAFETY: as above; all methods take `&self` and only pass the handle to
-// thread-safe HIP entry points.
-unsafe impl Sync for Stream {}
 
 impl Stream {
     /// Creates a stream with `hipStreamNonBlocking`.
@@ -39,182 +341,49 @@ impl Stream {
             "hipStreamCreateWithFlags",
         )?;
         Ok(Self {
-            device: device.clone(),
-            raw,
-            id: NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed),
+            inner: Arc::new(StreamInner {
+                device: device.clone(),
+                raw,
+                id: NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed),
+                tail: Mutex::new(0),
+                timeline: Mutex::new(Watermark::default()),
+                completed: AtomicU64::new(0),
+            }),
         })
     }
 
     pub fn device(&self) -> &Device {
-        &self.device
+        &self.inner.device
     }
 
-    pub(crate) fn raw(&self) -> sys::hipStream_t {
-        self.raw
+    /// A completion for all work submitted so far.
+    pub fn completion(&self) -> Completion {
+        Completion::point(Arc::clone(&self.inner), self.inner.tail())
     }
 
-    /// An identity for this stream, unique for the life of the process.
-    pub(crate) fn id(&self) -> u64 {
-        self.id
+    /// Makes later work on this stream wait on the device for every
+    /// submission `completion` covers, without blocking the host. The
+    /// submissions may belong to other streams of this or, through peer
+    /// access, other devices.
+    pub fn wait(&self, completion: &Completion) -> Result<()> {
+        for (producer, seq) in completion.points() {
+            self.inner.order_after(producer, *seq)?;
+        }
+        Ok(())
     }
 
     /// Blocks until all work submitted so far completes.
     pub fn synchronize(&self) -> Result<()> {
-        let hip = self.device.activate()?;
-        // SAFETY: `raw` is a live stream.
-        hip_check(
-            unsafe { hip.hipStreamSynchronize(self.raw) },
-            "hipStreamSynchronize",
-        )
+        self.completion().wait()
     }
 
     /// Whether all submitted work has completed, without blocking.
     pub fn is_idle(&self) -> Result<bool> {
-        let hip = self.device.activate()?;
-        // SAFETY: `raw` is a live stream.
-        ready(unsafe { hip.hipStreamQuery(self.raw) }, "hipStreamQuery")
+        self.completion().is_complete()
     }
 
-    /// Records a new event after all work submitted so far.
-    pub fn record(&self) -> Result<Arc<Event>> {
-        let event = Event::new(&self.device, false)?;
-        event.record(self)?;
-        Ok(Arc::new(event))
-    }
-
-    /// Makes later work on this stream wait for `event` on the device,
-    /// without blocking the host. The event may belong to another stream of
-    /// the same device or, through peer access, another device.
-    pub fn wait(&self, event: &Event) -> Result<()> {
-        let hip = self.device.activate()?;
-        // SAFETY: both handles are live.
-        hip_check(
-            unsafe { hip.hipStreamWaitEvent(self.raw, event.raw, 0) },
-            "hipStreamWaitEvent",
-        )
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        if let Ok(hip) = self.device.activate() {
-            // SAFETY: `raw` is live and dropped exactly once. HIP lets pending
-            // work finish before releasing the stream's resources.
-            unsafe {
-                hip.hipStreamDestroy(self.raw);
-            }
-        }
-    }
-}
-
-/// A HIP event, used as the completion marker for submitted work.
-///
-/// Events hold only their device ordinal, not a [`Device`], so that the
-/// allocator's retirement queue can own events without a reference cycle.
-///
-/// `Event` is `Send` and `Sync` for the same reason as [`Stream`].
-pub struct Event {
-    ordinal: i32,
-    raw: sys::hipEvent_t,
-    timing: bool,
-}
-
-// SAFETY: the event handle is an opaque runtime object usable from any host
-// thread.
-unsafe impl Send for Event {}
-// SAFETY: as above; query, synchronize and record are thread-safe in HIP.
-unsafe impl Sync for Event {}
-
-impl Event {
-    /// Creates an event. Without `timing` it uses `hipEventDisableTiming`,
-    /// which makes recording and querying cheaper.
-    pub fn new(device: &Device, timing: bool) -> Result<Self> {
-        let hip = device.activate()?;
-        let flags = if timing {
-            sys::hipEventDefault
-        } else {
-            sys::hipEventDisableTiming
-        };
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: valid out-pointer and flags.
-        hip_check(
-            unsafe { hip.hipEventCreateWithFlags(&mut raw, flags) },
-            "hipEventCreateWithFlags",
-        )?;
-        Ok(Self {
-            ordinal: device.ordinal(),
-            raw,
-            timing,
-        })
-    }
-
-    /// Records the event after all work submitted to `stream` so far.
-    pub fn record(&self, stream: &Stream) -> Result<()> {
-        if stream.device().ordinal() != self.ordinal {
-            return Err(Error::DeviceMismatch(
-                self.ordinal,
-                stream.device().ordinal(),
-            ));
-        }
-        let hip = activate(self.ordinal)?;
-        // SAFETY: both handles are live and on the same device.
-        hip_check(
-            unsafe { hip.hipEventRecord(self.raw, stream.raw()) },
-            "hipEventRecord",
-        )
-    }
-
-    /// Whether the recorded work has completed, without blocking. An event
-    /// that was never recorded counts as complete.
-    pub fn is_complete(&self) -> Result<bool> {
-        let hip = activate(self.ordinal)?;
-        // SAFETY: `raw` is live.
-        ready(unsafe { hip.hipEventQuery(self.raw) }, "hipEventQuery")
-    }
-
-    /// Blocks until the recorded work completes.
-    pub fn synchronize(&self) -> Result<()> {
-        let hip = activate(self.ordinal)?;
-        // SAFETY: `raw` is live.
-        hip_check(
-            unsafe { hip.hipEventSynchronize(self.raw) },
-            "hipEventSynchronize",
-        )
-    }
-
-    /// Milliseconds between two completed timing events.
-    pub fn elapsed_ms(&self, end: &Event) -> Result<f32> {
-        if !self.timing || !end.timing {
-            return Err(Error::InvalidArgument(
-                "elapsed time needs events created with timing".into(),
-            ));
-        }
-        let hip = activate(self.ordinal)?;
-        let mut ms = 0.0f32;
-        // SAFETY: valid out-pointer and live events.
-        hip_check(
-            unsafe { hip.hipEventElapsedTime(&mut ms, self.raw, end.raw) },
-            "hipEventElapsedTime",
-        )?;
-        Ok(ms)
-    }
-}
-
-impl Drop for Event {
-    fn drop(&mut self) {
-        if let Ok(hip) = activate(self.ordinal) {
-            // SAFETY: `raw` is live and dropped exactly once.
-            unsafe {
-                hip.hipEventDestroy(self.raw);
-            }
-        }
-    }
-}
-
-fn ready(code: sys::hipError_t, call: &'static str) -> Result<bool> {
-    if code == sys::hipErrorNotReady {
-        Ok(false)
-    } else {
-        hip_check(code, call).map(|()| true)
+    /// Recorded events this stream currently has in flight.
+    pub fn pending_events(&self) -> usize {
+        self.inner.pending_events()
     }
 }

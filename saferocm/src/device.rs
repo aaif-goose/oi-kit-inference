@@ -124,6 +124,8 @@ pub(crate) struct DeviceInner {
     pub(crate) allocator: Mutex<AllocatorState>,
     pub(crate) modules: Mutex<HashMap<[u8; 32], Arc<Module>>>,
     pub(crate) blas: OnceLock<std::result::Result<crate::gemm::BlasHandle, String>>,
+    pub(crate) events: crate::stream::EventPool,
+    failure: Mutex<Option<String>>,
 }
 
 /// A HIP device. Every `Device` for one ordinal shares one process-wide
@@ -186,6 +188,8 @@ impl Device {
             allocator: Mutex::new(AllocatorState::new(ordinal)),
             modules: Mutex::new(HashMap::new()),
             blas: OnceLock::new(),
+            events: Default::default(),
+            failure: Mutex::new(None),
         })
     }
 
@@ -227,6 +231,20 @@ impl Device {
             unsafe { hip.hipDeviceSynchronize() },
             "hipDeviceSynchronize",
         )
+    }
+
+    /// The first execution failure observed on this device, if any.
+    ///
+    /// The state is sticky. Work whose completion failed keeps its memory
+    /// and retained values quarantined, while allocation and submission to
+    /// other streams continue; whether the device is still usable after a
+    /// failure is the caller's decision.
+    pub fn failure(&self) -> Option<String> {
+        lock(&self.inner.failure).clone()
+    }
+
+    pub(crate) fn mark_failed(&self, reason: String) {
+        lock(&self.inner.failure).get_or_insert(reason);
     }
 
     pub(crate) fn same_as(&self, other: &Device) -> Result<()> {
