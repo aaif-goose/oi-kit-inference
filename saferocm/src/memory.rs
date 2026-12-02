@@ -1242,7 +1242,8 @@ impl Device {
     /// Takes a staging chunk for up to `len` bytes, waiting for the oldest
     /// in-flight chunk while the pool is at its cap. The chunk's class is
     /// decided under the staging lock from the chunk size current at that
-    /// moment and may be smaller than `len`; callers copy at most
+    /// moment and may be smaller than `len`; at the pool's cap a cached
+    /// chunk of another class may serve the request. Callers copy at most
     /// [`StagingChunk::capacity`] bytes through it.
     fn acquire_staging(&self, len: usize) -> Result<StagingChunk> {
         loop {
@@ -1251,14 +1252,13 @@ impl Device {
                 let class = staging.class(len);
                 (class, staging.acquire(class))
             };
-            let ptr = match plan {
-                Acquire::Reuse(ptr) => ptr,
+            let (ptr, class) = match plan {
+                Acquire::Reuse { ptr, class } => (ptr, class),
                 Acquire::Wait(completion) => {
                     completion.wait()?;
                     continue;
                 }
-                Acquire::Allocate { evict } => {
-                    self.free_host(evict);
+                Acquire::Allocate => {
                     let allocated = self.activate().and_then(|hip| {
                         let mut ptr = std::ptr::null_mut();
                         // SAFETY: valid out-pointer and flags.
@@ -1271,7 +1271,7 @@ impl Device {
                         Ok(ptr as usize)
                     });
                     match allocated {
-                        Ok(ptr) => ptr,
+                        Ok(ptr) => (ptr, class),
                         Err(error) => {
                             self.staging().abandon(class);
                             return Err(error);
