@@ -1,0 +1,399 @@
+//! Strided layouts: shape, strides and element offset, and the view
+//! transformations over them.
+
+use std::fmt;
+
+use crate::error::{Error, Result};
+
+/// The largest supported rank.
+pub const MAX_RANK: usize = 8;
+
+/// The position of an array's elements in its buffer: element `index` lives
+/// at `offset + sum(index[d] * strides[d])`, all in elements.
+///
+/// Strides are signed so that layouts with descending addresses can be
+/// expressed; every view produced by this crate has non-negative strides.
+/// A stride of 0 repeats an element (broadcasting).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Layout {
+    rank: usize,
+    dims: [usize; MAX_RANK],
+    strides: [i64; MAX_RANK],
+    offset: usize,
+}
+
+impl fmt::Debug for Layout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Layout")
+            .field("shape", &self.shape())
+            .field("strides", &self.strides())
+            .field("offset", &self.offset)
+            .finish()
+    }
+}
+
+fn layout_error(op: &'static str, reason: impl Into<String>) -> Error {
+    Error::Layout {
+        op,
+        reason: reason.into(),
+    }
+}
+
+fn to_i64(value: usize, what: &'static str) -> Result<i64> {
+    i64::try_from(value).map_err(|_| Error::Overflow(what))
+}
+
+/// The number of elements of `shape`, with overflow checking.
+pub fn element_count(shape: &[usize]) -> Result<usize> {
+    shape.iter().try_fold(1usize, |total, &dim| {
+        total
+            .checked_mul(dim)
+            .ok_or(Error::Overflow("element count"))
+    })
+}
+
+/// The shape both operands broadcast to: dimensions are aligned at the
+/// end, and each pair must be equal or contain a 1.
+pub fn broadcast_shapes(op: &'static str, lhs: &[usize], rhs: &[usize]) -> Result<Vec<usize>> {
+    let rank = lhs.len().max(rhs.len());
+    let mut shape = vec![0; rank];
+    for (d, out) in shape.iter_mut().enumerate() {
+        let pick = |s: &[usize]| {
+            let lead = rank - s.len();
+            if d < lead {
+                1
+            } else {
+                s[d - lead]
+            }
+        };
+        let (a, b) = (pick(lhs), pick(rhs));
+        *out = match (a, b) {
+            (a, b) if a == b => a,
+            (1, b) => b,
+            (a, 1) => a,
+            _ => {
+                return Err(Error::ShapeMismatch {
+                    op,
+                    lhs: lhs.to_vec(),
+                    rhs: rhs.to_vec(),
+                })
+            }
+        };
+    }
+    Ok(shape)
+}
+
+impl Layout {
+    /// A row-major contiguous layout of `shape` at element `offset`.
+    pub fn contiguous(shape: &[usize], offset: usize) -> Result<Self> {
+        if shape.len() > MAX_RANK {
+            return Err(layout_error(
+                "layout",
+                format!("rank {} exceeds {MAX_RANK}", shape.len()),
+            ));
+        }
+        element_count(shape)?;
+        let mut layout = Self {
+            rank: shape.len(),
+            dims: [1; MAX_RANK],
+            strides: [0; MAX_RANK],
+            offset,
+        };
+        let mut stride = 1usize;
+        for d in (0..shape.len()).rev() {
+            layout.dims[d] = shape[d];
+            layout.strides[d] = to_i64(stride, "stride")?;
+            stride = stride.saturating_mul(shape[d].max(1));
+        }
+        Ok(layout)
+    }
+
+    /// A layout from explicit parts. Fails if the rank exceeds
+    /// [`MAX_RANK`], the parts differ in length, or the element count
+    /// overflows.
+    pub fn new(shape: &[usize], strides: &[i64], offset: usize) -> Result<Self> {
+        if shape.len() != strides.len() {
+            return Err(layout_error("layout", "shape and strides differ in length"));
+        }
+        let mut layout = Self::contiguous(shape, offset)?;
+        layout.strides[..strides.len()].copy_from_slice(strides);
+        layout.span()?;
+        Ok(layout)
+    }
+
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.dims[..self.rank]
+    }
+
+    pub fn strides(&self) -> &[i64] {
+        &self.strides[..self.rank]
+    }
+
+    /// The element offset of index zero.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn element_count(&self) -> usize {
+        // Checked at construction; views never grow the count beyond what
+        // a checked constructor or broadcast accepted.
+        self.shape().iter().product()
+    }
+
+    /// The lowest and one-past-highest element positions addressed, or
+    /// `None` for an empty layout.
+    pub fn span(&self) -> Result<Option<(usize, usize)>> {
+        if self.shape().contains(&0) {
+            return Ok(None);
+        }
+        let mut low = i128::try_from(self.offset).map_err(|_| Error::Overflow("offset"))?;
+        let mut high = low;
+        for (&dim, &stride) in self.shape().iter().zip(self.strides()) {
+            let reach = i128::from(stride) * (dim as i128 - 1);
+            if reach < 0 {
+                low += reach;
+            } else {
+                high += reach;
+            }
+        }
+        let low = usize::try_from(low)
+            .map_err(|_| layout_error("layout", "layout addresses before its buffer"))?;
+        let high = usize::try_from(high + 1).map_err(|_| Error::Overflow("layout extent"))?;
+        Ok(Some((low, high)))
+    }
+
+    /// Whether the elements are stored row-major without gaps. Dimensions
+    /// of size 1 are ignored, and an empty layout is contiguous.
+    pub fn is_contiguous(&self) -> bool {
+        if self.shape().contains(&0) {
+            return true;
+        }
+        let mut expected = 1i64;
+        for d in (0..self.rank).rev() {
+            if self.dims[d] == 1 {
+                continue;
+            }
+            if self.strides[d] != expected {
+                return false;
+            }
+            expected = expected.saturating_mul(self.dims[d] as i64);
+        }
+        true
+    }
+
+    /// The same elements with shape `shape`, without moving data. Fails when
+    /// the strides cannot express the new shape; the caller then makes the
+    /// array contiguous first.
+    pub fn reshape(&self, shape: &[usize]) -> Result<Self> {
+        let count = element_count(shape)?;
+        if count != self.element_count() {
+            return Err(Error::ShapeMismatch {
+                op: "reshape",
+                lhs: self.shape().to_vec(),
+                rhs: shape.to_vec(),
+            });
+        }
+        if shape.len() > MAX_RANK {
+            return Err(layout_error(
+                "reshape",
+                format!("rank {} exceeds {MAX_RANK}", shape.len()),
+            ));
+        }
+        if count == 0 || self.is_contiguous() {
+            return Self::contiguous(shape, self.offset);
+        }
+        // Splits and merges dimensions within chunks of the old layout that
+        // are themselves contiguous.
+        let old_shape = self.shape();
+        let old_strides = self.strides();
+        let mut new_strides = [0i64; MAX_RANK];
+        let mut view_d = shape.len() as isize - 1;
+        let mut chunk_base = old_strides[old_strides.len() - 1];
+        let mut tensor_count: i64 = 1;
+        let mut view_count: i64 = 1;
+        for tensor_d in (0..old_shape.len()).rev() {
+            tensor_count *= old_shape[tensor_d] as i64;
+            let chunk_ends = tensor_d == 0
+                || (old_shape[tensor_d - 1] != 1
+                    && old_strides[tensor_d - 1] != tensor_count * chunk_base);
+            if chunk_ends {
+                while view_d >= 0 && (view_count < tensor_count || shape[view_d as usize] == 1) {
+                    new_strides[view_d as usize] = view_count * chunk_base;
+                    view_count *= shape[view_d as usize] as i64;
+                    view_d -= 1;
+                }
+                if view_count != tensor_count {
+                    return Err(layout_error(
+                        "reshape",
+                        format!(
+                            "shape {:?} with strides {:?} cannot be viewed as {shape:?}",
+                            self.shape(),
+                            self.strides()
+                        ),
+                    ));
+                }
+                if tensor_d > 0 {
+                    chunk_base = old_strides[tensor_d - 1];
+                    tensor_count = 1;
+                    view_count = 1;
+                }
+            }
+        }
+        if view_d != -1 {
+            return Err(layout_error(
+                "reshape",
+                format!("cannot view {:?} as {shape:?}", self.shape()),
+            ));
+        }
+        Self::new(shape, &new_strides[..shape.len()], self.offset)
+    }
+
+    /// Reorders the axes: axis `d` of the result is axis `axes[d]` of `self`.
+    pub fn permute(&self, axes: &[usize]) -> Result<Self> {
+        if axes.len() != self.rank {
+            return Err(layout_error(
+                "permute",
+                format!("{} axes for rank {}", axes.len(), self.rank),
+            ));
+        }
+        let mut seen = [false; MAX_RANK];
+        let mut layout = *self;
+        for (d, &axis) in axes.iter().enumerate() {
+            if axis >= self.rank || seen[axis] {
+                return Err(layout_error(
+                    "permute",
+                    format!("{axes:?} is not a permutation of 0..{}", self.rank),
+                ));
+            }
+            seen[axis] = true;
+            layout.dims[d] = self.dims[axis];
+            layout.strides[d] = self.strides[axis];
+        }
+        Ok(layout)
+    }
+
+    fn check_axis(&self, op: &'static str, axis: usize) -> Result<()> {
+        if axis >= self.rank {
+            return Err(layout_error(
+                op,
+                format!("axis {axis} out of range for rank {}", self.rank),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Exchanges axes `a` and `b`.
+    pub fn swap_axes(&self, a: usize, b: usize) -> Result<Self> {
+        self.check_axis("swap_axes", a)?;
+        self.check_axis("swap_axes", b)?;
+        let mut layout = *self;
+        layout.dims.swap(a, b);
+        layout.strides.swap(a, b);
+        Ok(layout)
+    }
+
+    /// Elements `start, start + step, ...` below `end` along `axis`.
+    pub fn slice(&self, axis: usize, start: usize, end: usize, step: usize) -> Result<Self> {
+        self.check_axis("slice", axis)?;
+        if step == 0 || start > end || end > self.dims[axis] {
+            return Err(layout_error(
+                "slice",
+                format!(
+                    "{start}..{end} step {step} is invalid for axis {axis} of size {}",
+                    self.dims[axis]
+                ),
+            ));
+        }
+        let mut layout = *self;
+        let len = (end - start).div_ceil(step);
+        layout.dims[axis] = len;
+        // An empty layout addresses nothing and keeps its offset, which
+        // stays within the buffer.
+        if layout.element_count() > 0 {
+            let shift = i128::from(self.strides[axis]) * start as i128;
+            layout.offset = usize::try_from(self.offset as i128 + shift)
+                .map_err(|_| Error::Overflow("slice offset"))?;
+            layout.strides[axis] = self.strides[axis]
+                .checked_mul(to_i64(step, "slice step")?)
+                .ok_or(Error::Overflow("slice stride"))?;
+        }
+        Ok(layout)
+    }
+
+    /// `len` elements from `start` along `axis`.
+    pub fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self> {
+        let end = start
+            .checked_add(len)
+            .ok_or(Error::Overflow("narrow end"))?;
+        self.slice(axis, start, end, 1)
+    }
+
+    /// Inserts a dimension of size 1 before `axis` (`axis == rank` appends).
+    pub fn expand_dims(&self, axis: usize) -> Result<Self> {
+        if axis > self.rank || self.rank == MAX_RANK {
+            return Err(layout_error(
+                "expand_dims",
+                format!("cannot insert axis {axis} into rank {}", self.rank),
+            ));
+        }
+        let mut layout = *self;
+        for d in (axis..self.rank).rev() {
+            layout.dims[d + 1] = self.dims[d];
+            layout.strides[d + 1] = self.strides[d];
+        }
+        layout.dims[axis] = 1;
+        layout.strides[axis] = 0;
+        layout.rank += 1;
+        Ok(layout)
+    }
+
+    /// Removes `axis`, which must have size 1.
+    pub fn squeeze(&self, axis: usize) -> Result<Self> {
+        self.check_axis("squeeze", axis)?;
+        if self.dims[axis] != 1 {
+            return Err(layout_error(
+                "squeeze",
+                format!("axis {axis} has size {}", self.dims[axis]),
+            ));
+        }
+        let mut layout = *self;
+        for d in axis..self.rank - 1 {
+            layout.dims[d] = self.dims[d + 1];
+            layout.strides[d] = self.strides[d + 1];
+        }
+        layout.rank -= 1;
+        layout.dims[layout.rank] = 1;
+        layout.strides[layout.rank] = 0;
+        Ok(layout)
+    }
+
+    /// Repeats size-1 and missing leading dimensions to `shape` with stride 0.
+    pub fn broadcast_to(&self, shape: &[usize]) -> Result<Self> {
+        let mismatch = || Error::ShapeMismatch {
+            op: "broadcast_to",
+            lhs: self.shape().to_vec(),
+            rhs: shape.to_vec(),
+        };
+        if shape.len() < self.rank {
+            return Err(mismatch());
+        }
+        let mut layout = Self::contiguous(shape, self.offset)?;
+        let lead = shape.len() - self.rank;
+        for d in 0..shape.len() {
+            layout.strides[d] = if d < lead {
+                0
+            } else if self.dims[d - lead] == shape[d] {
+                self.strides[d - lead]
+            } else if self.dims[d - lead] == 1 {
+                0
+            } else {
+                return Err(mismatch());
+            };
+        }
+        Ok(layout)
+    }
+}
