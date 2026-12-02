@@ -360,7 +360,7 @@ impl RocmTensor {
     fn copy(&self, context: &RocmContext) -> Result<Array, Error> {
         let copy = native(context, "copy tensor");
         let mut out =
-            Array::empty(context.device(), self.dtype(), self.array.shape()).map_err(&copy)?;
+            Array::empty_on(context.stream(), self.dtype(), self.array.shape()).map_err(&copy)?;
         self.array
             .copy_into(context.stream(), &mut out)
             .map_err(&copy)?;

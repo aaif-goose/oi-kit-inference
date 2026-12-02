@@ -149,7 +149,7 @@ pub(crate) fn decode_blocks(
     } = geometry(value)?;
     let dims = crate::tensor::dims(&shape)?;
     let fail = native(context, "upload decoded GGUF blocks");
-    let output = Array::empty(context.device(), DType::F32, &dims).map_err(&fail)?;
+    let output = Array::empty_on(context.stream(), DType::F32, &dims).map_err(&fail)?;
     let (chunk_bytes, _) = context.device().staging_limits();
     let row_f32_bytes = columns * std::mem::size_of::<f32>();
     let tile_rows = (chunk_bytes / row_f32_bytes).clamp(1, rows);

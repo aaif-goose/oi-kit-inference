@@ -141,8 +141,8 @@ impl RocmCapture<'_> {
     /// A fresh contiguous copy of `value`.
     fn copy(&self, value: &RocmTensor) -> Result<Array, BackendFailure> {
         let fail = native_failure(self.context, "copy activation");
-        let mut out = Array::empty(
-            self.context.device(),
+        let mut out = Array::empty_on(
+            self.context.stream(),
             value.array().dtype(),
             value.array().shape(),
         )

@@ -248,7 +248,7 @@ fn independent_copy(
 ) -> Result<RocmTensor, BackendFailure> {
     context.check_healthy()?;
     let array = source.array();
-    let mut copy = Array::empty(context.device(), array.dtype(), array.shape())
+    let mut copy = Array::empty_on(context.stream(), array.dtype(), array.shape())
         .map_err(native(context, "copy cache tensor"))?;
     array
         .copy_into(context.stream(), &mut copy)
@@ -625,7 +625,7 @@ impl RocmCacheStorage {
     ) -> Result<Arc<Backing>, BackendFailure> {
         let mut shape = initial.shape().to_vec();
         shape[2] = usize::try_from(capacity).map_err(|_| invalid("negative cache capacity"))?;
-        let array = Array::empty(queue.device(), initial.dtype(), &shape)
+        let array = Array::empty_on(queue.stream(), initial.dtype(), &shape)
             .map_err(native(queue, "allocate cache capacity"))?;
         if initial.shape()[2] > 0 {
             let mut destination = array
