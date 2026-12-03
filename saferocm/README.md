@@ -947,6 +947,8 @@ or `A`'s row `j`), F32, F16, BF16 or F64, with optional bias, `alpha` and
   and an up projection of equal geometry, rounds both, and stores their
   gated product (`gated_product`'s rule). The epilogues give the
   separate operations' bits for finite values; NaN results stay NaN.
+  Decode layers use it to cut their launches; prefill-sized inputs use
+  `linear`.
 
 **Row-tiled kernel.** Under `MatrixVectorOrder` a product with one row on
 the left runs the matrix-vector kernel and every other product runs the
