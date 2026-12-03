@@ -185,6 +185,7 @@ impl Device {
 
     fn open(ordinal: i32) -> Result<DeviceInner> {
         let hip = sys::hip()?;
+        crate::teardown::register();
         // SAFETY: plain call with a value argument.
         hip_check(unsafe { hip.hipSetDevice(ordinal) }, "hipSetDevice")?;
         let info = query_info(ordinal)?;

@@ -38,6 +38,11 @@ impl PooledEvent {
 
 impl Marker for PooledEvent {
     fn query(&self) -> Status {
+        // Once the process exits the runtime is being destroyed; the work
+        // stays pending for the rest of the process.
+        let Some(_open) = crate::teardown::open() else {
+            return Status::Pending;
+        };
         let code = match activate(self.device.ordinal()) {
             // SAFETY: the event is live while this value exists.
             Ok(hip) => unsafe { hip.hipEventQuery(self.raw()) },
@@ -273,6 +278,9 @@ impl StreamInner {
         if seq <= self.completed.load(Ordering::Acquire) {
             return;
         }
+        let Some(_open) = crate::teardown::open() else {
+            return;
+        };
         let tail = lock(&self.tail);
         let mut timeline = lock(&self.timeline);
         let event = match timeline.plan(seq, MAX_PENDING_EVENTS) {
@@ -381,6 +389,9 @@ impl StreamInner {
             let Some(event) = lock(&self.timeline).covering(seq) else {
                 continue;
             };
+            let Some(_open) = crate::teardown::open() else {
+                return Err(Error::ExecutionFailed("the process is exiting".into()));
+            };
             let hip = self.device.activate()?;
             // SAFETY: the event is live while `event` is held; holding it also
             // keeps the stream from re-recording it.
@@ -407,6 +418,9 @@ impl StreamInner {
                 Status::Complete => return Ok(true),
                 Status::Failed(reason) => return Err(Error::ExecutionFailed(reason)),
                 Status::Pending => {}
+            }
+            if crate::teardown::open().is_none() {
+                return Err(Error::ExecutionFailed("the process is exiting".into()));
             }
             if Instant::now() >= deadline {
                 return Ok(false);
@@ -451,6 +465,9 @@ impl StreamInner {
 
 impl Drop for StreamInner {
     fn drop(&mut self) {
+        let Some(_open) = crate::teardown::open() else {
+            return;
+        };
         // Every completion and retained use holds this stream, so nothing
         // depends on its events any more; they return to the pool.
         drop(lock(&self.timeline).drain());

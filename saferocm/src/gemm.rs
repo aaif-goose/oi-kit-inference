@@ -222,6 +222,9 @@ pub(crate) struct BlasHandle {
 
 impl Drop for BlasHandle {
     fn drop(&mut self) {
+        let Some(_open) = crate::teardown::open() else {
+            return;
+        };
         self.plans
             .get_mut()
             .unwrap_or_else(|p| p.into_inner())
@@ -276,6 +279,9 @@ macro_rules! guard {
         struct $name($raw);
         impl Drop for $name {
             fn drop(&mut self) {
+                let Some(_open) = crate::teardown::open() else {
+                    return;
+                };
                 if let Ok(lt) = sys::hipblaslt() {
                     // SAFETY: created by the matching create call, destroyed once.
                     unsafe {
