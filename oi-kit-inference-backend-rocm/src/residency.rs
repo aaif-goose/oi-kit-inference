@@ -22,13 +22,13 @@
 //! here waits.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Condvar, Mutex,
     },
 };
 
@@ -55,8 +55,8 @@ use oi_kit_inference_nn::{ParameterStorageLayout, Tensor};
 use saferocm::{Array, DType, PinnedBuffer};
 
 use crate::{
-    checkpoint::host_import, retirement, RocmCompletion, RocmContext, RocmNeuralBackend,
-    RocmParameterReadError, RocmTensor,
+    checkpoint::host_import, device::lock, retirement, RocmCompletion, RocmContext,
+    RocmNeuralBackend, RocmParameterReadError, RocmTensor,
 };
 
 mod binding;
@@ -580,9 +580,84 @@ impl Drop for RocmWeightTransfer {
             .map_or_else(saferocm::Completion::ready, |pending| {
                 pending.native.clone()
             });
-        // Released at a reclamation, never here: the release takes the
-        // residency lock.
-        retirement::defer(native, (leases, pending));
+        retire_leases(native.clone(), leases);
+        if let Some(pending) = pending {
+            // Released at a reclamation, never here: the release takes the
+            // residency lock.
+            retirement::defer(native, pending);
+        }
+    }
+}
+
+type RetiredLeases = (saferocm::Completion, Vec<ResidencyLease<RocmWeightCopy>>);
+
+/// Leases of dropped transfers, of every thread. Releasing a lease unpins
+/// its copy under the residency lock, so they are released only by
+/// [`reclaim_leases`], at points that hold no residency lock; their copies'
+/// device memory stays allocated until then.
+static RETIRED_LEASES: Mutex<Vec<RetiredLeases>> = Mutex::new(Vec::new());
+
+fn retire_leases(completion: saferocm::Completion, leases: Vec<ResidencyLease<RocmWeightCopy>>) {
+    if leases.is_empty() {
+        return;
+    }
+    lock(&RETIRED_LEASES).push((completion, leases));
+}
+
+/// Leases taken out of [`RETIRED_LEASES`] by some thread and not yet
+/// released. Counted while the list lock is held, so a reclaimer that finds
+/// the list empty also sees the releases still in progress.
+static RELEASING_LEASES: Mutex<usize> = Mutex::new(0);
+static LEASES_RELEASED: Condvar = Condvar::new();
+
+thread_local! {
+    static RELEASING_HERE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Releases the retired leases, of any thread, whose consumers completed,
+/// and returns only after releases another thread took out of the list
+/// have unpinned their copies, so that the caller's own retired leases are
+/// released when it returns. Call only where no residency lock is held.
+/// Never waits for device work; it may wait for another thread's unpinning
+/// (host bookkeeping under the residency lock).
+pub(crate) fn reclaim_leases() {
+    let released: Vec<RetiredLeases> = {
+        let mut retired = lock(&RETIRED_LEASES);
+        let (released, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut *retired)
+            .into_iter()
+            .partition(|(completion, _)| completion.resources_releasable());
+        *retired = pending;
+        if !released.is_empty() {
+            *lock(&RELEASING_LEASES) += 1;
+        }
+        released
+    };
+    if !released.is_empty() {
+        let outer = RELEASING_HERE.with(|here| here.replace(true));
+        drop(released);
+        RELEASING_HERE.with(|here| here.set(outer));
+        *lock(&RELEASING_LEASES) -= 1;
+        LEASES_RELEASED.notify_all();
+    }
+    // A release in progress on this thread re-enters through lease drops;
+    // waiting there would wait for itself.
+    if RELEASING_HERE.with(Cell::get) {
+        return;
+    }
+    let mut releasing = lock(&RELEASING_LEASES);
+    while *releasing != 0 {
+        releasing = LEASES_RELEASED
+            .wait(releasing)
+            .unwrap_or_else(|poison| poison.into_inner());
+    }
+}
+
+impl Drop for RocmWeightStorage {
+    /// The storage is dropped with its residency owner, outside the owner's
+    /// lock, after which its leases release without unpinning; releasing
+    /// them here returns the copies' device memory with the model.
+    fn drop(&mut self) {
+        reclaim_leases();
     }
 }
 

@@ -124,6 +124,15 @@ struct ContextInner {
     leases: Mutex<Vec<(saferocm::Completion, SubmissionLease)>>,
 }
 
+impl Drop for ContextInner {
+    /// A model's last context handle goes after its residency owner and its
+    /// units, so the leases its units retired are released here, with the
+    /// model, rather than at a later reclamation.
+    fn drop(&mut self) {
+        crate::residency::reclaim_leases();
+    }
+}
+
 /// Whole packed GGUF parameters decoded to dense F32 on demand.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PackedDecodes {

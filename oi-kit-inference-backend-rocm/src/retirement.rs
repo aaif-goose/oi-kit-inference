@@ -116,6 +116,12 @@ pub(crate) fn retire(pending: Box<dyn Pending>) {
 /// Releases every owner of this thread that may be released, including
 /// owners retired by releasing others. Never waits.
 pub(crate) fn reclaim() {
+    reclaim_owners();
+    // Owners released above may have retired residency leases.
+    crate::residency::reclaim_leases();
+}
+
+fn reclaim_owners() {
     loop {
         // Releasing an owner may retire further owners, so the list is
         // taken out while it is polled.
