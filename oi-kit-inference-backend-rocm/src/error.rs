@@ -88,3 +88,42 @@ pub fn into_failure(error: Error) -> BackendFailure {
         None => BackendFailure::classified(error),
     }
 }
+
+/// The ROCm runtime libraries could not be loaded.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "ROCm runtime unavailable ({rocm_path}): {source}; the HIP runtime ({hip}) is searched in \
+     $ROCM_PATH/lib, $ROCM_PATH/lib64, $HIP_PATH/lib, $HIP_PATH/lib64 and then the dynamic \
+     loader path (LD_LIBRARY_PATH, ld.so cache); set ROCM_PATH to a ROCm installation, for \
+     example /opt/rocm"
+)]
+pub(crate) struct RuntimeUnavailable {
+    rocm_path: String,
+    hip: &'static str,
+    #[source]
+    source: saferocm::Error,
+}
+
+/// [`failure`], with the library search explained when the ROCm runtime
+/// itself could not be loaded.
+pub(crate) fn runtime_failure(error: saferocm::Error, operation: &'static str) -> BackendFailure {
+    if !matches!(error, saferocm::Error::Load(_)) {
+        return failure(error, operation);
+    }
+    let rocm_path = std::env::var_os("ROCM_PATH")
+        .filter(|path| !path.is_empty())
+        .map_or_else(
+            || "ROCM_PATH is unset".to_owned(),
+            |path| format!("ROCM_PATH={}", path.to_string_lossy()),
+        );
+    BackendFailure::new(
+        BackendFailureKind::Unsupported,
+        RuntimeUnavailable {
+            rocm_path,
+            hip: saferocm::sys::NativeLibrary::Hip.soname(),
+            source: error,
+        },
+    )
+    .with_operation(operation)
+    .with_model_state_preserved(true)
+}

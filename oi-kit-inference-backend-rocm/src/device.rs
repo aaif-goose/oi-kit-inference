@@ -12,7 +12,7 @@ use oi_kit_inference_core::{
 use oi_kit_inference_nn::Error;
 use saferocm::array::IndexStatus;
 
-use crate::error::{classify, failure};
+use crate::error::{classify, failure, runtime_failure};
 use crate::validation::Validation;
 
 /// An exact ROCm device selection (`rocm` backend, device `gpu:N`) that can
@@ -44,6 +44,33 @@ impl RocmPlacement {
     /// The native device ordinal.
     pub const fn ordinal(self) -> usize {
         self.ordinal
+    }
+
+    /// The shared native device of this placement, after checking that the
+    /// ROCm runtime loads and the ordinal names a present device. Opens no
+    /// stream.
+    pub(crate) fn native_device(
+        self,
+        operation: &'static str,
+    ) -> Result<saferocm::Device, BackendFailure> {
+        let count = saferocm::device_count().map_err(|error| runtime_failure(error, operation))?;
+        if self.ordinal >= count {
+            let present = match count {
+                0 => "no ROCm device is present".to_owned(),
+                1 => "the only ROCm device is gpu:0".to_owned(),
+                count => format!("ROCm devices are gpu:0 to gpu:{}", count - 1),
+            };
+            return Err(BackendFailure::new(
+                BackendFailureKind::Unsupported,
+                std::io::Error::other(format!(
+                    "ROCm device gpu:{} is not present; {present}",
+                    self.ordinal
+                )),
+            )
+            .with_operation(operation)
+            .with_model_state_preserved(true));
+        }
+        saferocm::Device::new(self.ordinal).map_err(|error| runtime_failure(error, operation))
     }
 
     /// The canonical device identity for this placement.
@@ -136,15 +163,7 @@ impl RocmContext {
     /// [`Self::open`] for an already validated placement.
     pub fn open_placement(placement: RocmPlacement) -> Result<Self, BackendFailure> {
         let operation = "open ROCm device";
-        let count = saferocm::device_count().map_err(|error| failure(error, operation))?;
-        if placement.ordinal >= count {
-            return Err(BackendFailure::unsupported(format!(
-                "ROCm device gpu:{} is not present ({count} devices)",
-                placement.ordinal
-            )));
-        }
-        let device =
-            saferocm::Device::new(placement.ordinal).map_err(|error| failure(error, operation))?;
+        let device = placement.native_device(operation)?;
         Self::on_device(placement, device)
     }
 
