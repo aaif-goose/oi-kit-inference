@@ -1586,6 +1586,24 @@ pub const hipMemcpyDeviceToDevice: hipMemcpyKind = 3;
 pub const hipMemcpyDefault: hipMemcpyKind = 4;
 pub const hipMemcpyDeviceToDeviceNoCU: hipMemcpyKind = 1024;
 pub type hipMemcpyKind = ::std::os::raw::c_uint;
+pub const HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: hipFunction_attribute = 0;
+pub const HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: hipFunction_attribute = 1;
+pub const HIP_FUNC_ATTRIBUTE_CONST_SIZE_BYTES: hipFunction_attribute = 2;
+pub const HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: hipFunction_attribute = 3;
+pub const HIP_FUNC_ATTRIBUTE_NUM_REGS: hipFunction_attribute = 4;
+pub const HIP_FUNC_ATTRIBUTE_PTX_VERSION: hipFunction_attribute = 5;
+pub const HIP_FUNC_ATTRIBUTE_BINARY_VERSION: hipFunction_attribute = 6;
+pub const HIP_FUNC_ATTRIBUTE_CACHE_MODE_CA: hipFunction_attribute = 7;
+pub const HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: hipFunction_attribute = 8;
+pub const HIP_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: hipFunction_attribute = 9;
+pub const HIP_FUNC_ATTRIBUTE_CLUSTER_DIM_MUST_BE_SET: hipFunction_attribute = 10;
+pub const HIP_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH: hipFunction_attribute = 11;
+pub const HIP_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT: hipFunction_attribute = 12;
+pub const HIP_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH: hipFunction_attribute = 13;
+pub const HIP_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED: hipFunction_attribute = 14;
+pub const HIP_FUNC_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE: hipFunction_attribute = 15;
+pub const HIP_FUNC_ATTRIBUTE_MAX: hipFunction_attribute = 16;
+pub type hipFunction_attribute = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug)]
 pub struct ihipStream_t {

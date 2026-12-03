@@ -27,7 +27,11 @@ pub(crate) fn classify(error: &saferocm::Error) -> Classification {
         | E::Overflow(_)
         | E::DeviceMismatch(..)
         | E::IndexCheck { .. } => (BackendFailureKind::InvalidInput, false),
-        E::UnsupportedDType { .. } | E::Load(_) => (BackendFailureKind::Unsupported, false),
+        E::UnsupportedDType { .. }
+        | E::Load(_)
+        | E::LaunchLimit { .. }
+        | E::UnsupportedWavefront(_)
+        | E::WavefrontMismatch { .. } => (BackendFailureKind::Unsupported, false),
         E::Io { .. } => (BackendFailureKind::Io, false),
         // Kernel compilation happens before anything is enqueued.
         E::Compile { .. } | E::HipRtc { .. } => (BackendFailureKind::Other, false),

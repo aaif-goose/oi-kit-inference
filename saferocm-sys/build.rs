@@ -45,6 +45,7 @@ mod generate {
         "hipModuleLoadData",
         "hipModuleUnload",
         "hipModuleGetFunction",
+        "hipFuncGetAttribute",
         "hipModuleLaunchKernel",
     ];
 
@@ -102,6 +103,7 @@ mod generate {
         "hipEvent_t",
         "hipModule_t",
         "hipFunction_t",
+        "hipFunction_attribute",
         "hipMemcpyKind",
         "hiprtcResult",
         "hiprtcProgram",

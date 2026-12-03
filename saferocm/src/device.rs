@@ -86,6 +86,7 @@ fn query_info(ordinal: i32) -> Result<DeviceInfo> {
         )?;
         Ok(value)
     };
+    let limit = |which| attribute(which).map(|value| u32::try_from(value).unwrap_or(0));
     Ok(DeviceInfo {
         ordinal,
         // SAFETY: both arrays are NUL-terminated by HIP.
@@ -96,6 +97,20 @@ fn query_info(ordinal: i32) -> Result<DeviceInfo> {
         warp_size: u32::try_from(attribute(sys::hipDeviceAttributeWarpSize)?).unwrap_or(0),
         multiprocessor_count: u32::try_from(attribute(sys::hipDeviceAttributeMultiprocessorCount)?)
             .unwrap_or(0),
+        limits: LaunchLimits {
+            max_threads_per_block: limit(sys::hipDeviceAttributeMaxThreadsPerBlock)?,
+            max_block: [
+                limit(sys::hipDeviceAttributeMaxBlockDimX)?,
+                limit(sys::hipDeviceAttributeMaxBlockDimY)?,
+                limit(sys::hipDeviceAttributeMaxBlockDimZ)?,
+            ],
+            max_grid: [
+                limit(sys::hipDeviceAttributeMaxGridDimX)?,
+                limit(sys::hipDeviceAttributeMaxGridDimY)?,
+                limit(sys::hipDeviceAttributeMaxGridDimZ)?,
+            ],
+            max_shared_memory_per_block: limit(sys::hipDeviceAttributeMaxSharedMemoryPerBlock)?,
+        },
     })
 }
 
@@ -108,8 +123,23 @@ pub struct DeviceInfo {
     pub gcn_arch_name: String,
     pub total_memory: usize,
     pub integrated: bool,
+    /// The wavefront size: 32 or 64 (checked when the
+    /// device is opened), equal to the kernels' `warpSize` (checked before
+    /// the first kernel is loaded).
     pub warp_size: u32,
     pub multiprocessor_count: u32,
+    /// Launch limits every kernel launch is checked against.
+    pub limits: LaunchLimits,
+}
+
+/// A device's queried launch limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchLimits {
+    pub max_threads_per_block: u32,
+    pub max_block: [u32; 3],
+    pub max_grid: [u32; 3],
+    /// Shared memory per block, in bytes.
+    pub max_shared_memory_per_block: u32,
 }
 
 /// Free and total device memory as reported by `hipMemGetInfo`.
@@ -128,6 +158,8 @@ pub(crate) struct DeviceInner {
     pub(crate) modules: Mutex<HashMap<[u8; 32], Arc<Module>>>,
     /// Loaded functions keyed by source digest and compile-options digest.
     pub(crate) functions: Mutex<HashMap<FunctionKey, Function, crate::kernel::FastBuild>>,
+    /// The kernels' `warpSize`, once a probe has read it.
+    pub(crate) wavefront: OnceLock<u32>,
     pub(crate) events: crate::stream::EventPool,
     failure: Mutex<Option<String>>,
 }
@@ -188,6 +220,11 @@ impl Device {
         // SAFETY: plain call with a value argument.
         hip_check(unsafe { hip.hipSetDevice(ordinal) }, "hipSetDevice")?;
         let info = query_info(ordinal)?;
+        // Lane groups are laid out as powers of two within one wavefront,
+        // and kernels shuffle within fixed groups of 32 lanes.
+        if !matches!(info.warp_size, 32 | 64) {
+            return Err(crate::Error::UnsupportedWavefront(info.warp_size));
+        }
         let (mut free, mut total) = (0usize, 0usize);
         // SAFETY: valid out-pointers; the device was selected above.
         hip_check(
@@ -201,6 +238,7 @@ impl Device {
             staging: Mutex::new(Default::default()),
             modules: Mutex::new(HashMap::new()),
             functions: Mutex::new(HashMap::default()),
+            wavefront: OnceLock::new(),
             events: Default::default(),
             failure: Mutex::new(None),
         })

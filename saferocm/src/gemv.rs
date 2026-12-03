@@ -379,7 +379,7 @@ pub(crate) fn launch(
     let w_vector = w_k == 1 && aligned(w, &[(outputs_per_batch, w_out), (problem.batch, w.batch)])?;
     let x_vector = x_stride == 1 && aligned(x, &[(problem.batch, x.batch)])?;
     let columns = w_out.unsigned_abs() == 1 && w_k.unsigned_abs() != 1;
-    let wave_merge = !columns && lanes <= device.info().warp_size;
+    let wave_merge = !columns && lanes <= device.info().warp_size.clamp(1, 64).next_power_of_two();
     let geometry = Geometry {
         outputs: to_i64(outputs)?,
         n: to_i64(outputs_per_batch)?,
