@@ -105,7 +105,10 @@ host-layerwise or disk-streamed, with prompt caching, chunked prefill and
 controlled sessions. GGUF blocks of Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q2_K to
 Q6_K stay packed on the device (the stored copy holds the encoded bytes;
 see Limitations for transient decodes) and run through packed products whose values equal the decoded-F32 product up
-to summation order. Tokens are sampled on the host from one score row read per token.
+to summation order. Checkpoint recipes that only move whole blocks of one
+packed format (the value-head regrouping of Qwen3.5 GGUF files) keep the
+result packed; other recipes over blocks are unsupported. Tokens are
+sampled on the host from one score row read per token.
 A projection that requests GGML block dots (`LinearArithmetic::GgmlBlockDot`,
 which Llama Q4_K_M files set) runs the same packed product on unquantized
 F32 activations; one that requests `Q8Blocks` reductions is refused with a

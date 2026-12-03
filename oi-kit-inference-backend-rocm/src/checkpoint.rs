@@ -10,10 +10,19 @@
 //! SafeTensors and dense GGUF tensors keep their stored dtype. Block-quantized
 //! GGUF tensors are kept packed in the formats this backend has device
 //! kernels for, and refused as `Unsupported` in the others while their
-//! sources are validated (see `quantized`); recipes over such blocks are
-//! rejected, because their operations address packed bytes. Recipes over
-//! dense sources run on the device, except the scaled FP8 decode, F32
-//! scaling and negative logarithm, whose validation needs host values.
+//! sources are validated (see `quantized`). Recipes over dense sources run
+//! on the device, except the scaled FP8 decode, F32 scaling and negative
+//! logarithm, whose validation needs host values.
+//!
+//! Recipes over packed blocks run on the device over the encoded rows
+//! (`[rows, row bytes]` of U8) when they only move whole blocks: selections,
+//! reshapes, transposes that keep the innermost axis, concatenation and
+//! stacking, over sources of one format kept packed. Their result is a
+//! packed matrix of that format, so memory equals its encoded size. Any
+//! other recipe over packed blocks (a cast, a byte view, arithmetic, a move
+//! that splits a block, or mixed formats) is refused as unsupported, and
+//! blocks of a format without a device kernel are refused as sources are.
+//! Sources a prepared checkpoint decoded to F32 are dense.
 
 use oi_kit_inference_checkpoint::{
     lowering::WeightLoweringDescriptor,
@@ -248,6 +257,159 @@ pub(crate) fn host_import(
     }
 }
 
+/// The block format of source `key` when the catalog hands it out as GGUF
+/// blocks (`[rows, row bytes]` of U8), not decoded by a prepared checkpoint.
+/// A source this backend does not load is refused as `validate_source`
+/// refuses it.
+fn packed_source(
+    key: &str,
+    catalog: &(impl RecipeCatalog + ?Sized),
+    encoding: &impl Fn(&str) -> Result<SourceTensorEncoding, StoreError>,
+) -> Result<Option<GgmlType>, Error> {
+    let encoding = encoding(key).map_err(Error::from)?;
+    validate_source(encoding.clone())?;
+    match encoding {
+        SourceTensorEncoding::Gguf { ggml_type, endian }
+            if is_gguf_blocks(&SourceTensorEncoding::Gguf { ggml_type, endian })
+                && catalog
+                    .tensor_metadata(key)
+                    .map_err(Error::from)?
+                    .stored_dtype
+                    == StoredDtype::U8 =>
+        {
+            Ok(Some(ggml_type))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The block format of `recipe`'s output when it reads packed GGUF blocks:
+/// a source of blocks, or a recipe over blocks of one format kept packed on
+/// the device that moves whole blocks only. `None` for recipes over dense
+/// sources; any other recipe over packed blocks is unsupported.
+fn recipe_blocks(
+    recipe: &DerivedWeightRecipe,
+    catalog: &(impl RecipeCatalog + ?Sized),
+    encoding: &impl Fn(&str) -> Result<SourceTensorEncoding, StoreError>,
+) -> Result<Option<GgmlType>, Error> {
+    let mut formats = Vec::new();
+    let mut dense = false;
+    for key in recipe.source_keys() {
+        match packed_source(key, catalog, encoding)? {
+            Some(format) => formats.push(format),
+            None => dense = true,
+        }
+    }
+    let Some(&format) = formats.first() else {
+        return Ok(None);
+    };
+    if let DerivedWeightRecipe::Source { .. } = recipe {
+        return Ok(Some(format));
+    }
+    if dense || formats.iter().any(|&other| other != format) {
+        return Err(unsupported(
+            "the ROCm backend combines GGUF blocks only with blocks of the same format",
+        ));
+    }
+    let block_bytes = crate::quantized::device_format(format)
+        .map(|device| device.block_bytes())
+        .ok_or_else(|| crate::quantized::refuse_decoded(format))?;
+    whole_blocks(recipe, catalog, block_bytes)?;
+    let shape = recipe
+        .infer(catalog)
+        .map_err(Error::invalid_input_source)?
+        .shape()
+        .to_vec();
+    if crate::quantized::packed_columns(format, *shape.last().unwrap_or(&0)).is_none()
+        || shape.len() != 2
+    {
+        return Err(unsupported(format!(
+            "a recipe over {format:?} blocks must yield a matrix of whole blocks, not {shape:?} bytes"
+        )));
+    }
+    Ok(Some(format))
+}
+
+/// Checks that every innermost row of `recipe`'s output (encoded bytes) is a
+/// sequence of whole source blocks of `block_bytes` starting at multiples of
+/// `block_bytes`. Holding for every operand, it holds after selections whose
+/// innermost bounds are block-aligned, reshapes to an innermost extent of
+/// whole blocks (row-major order keeps blocks at flat multiples of the block
+/// size), transposes that keep the innermost axis, concatenation, and
+/// stacking along an outer axis.
+fn whole_blocks(
+    recipe: &DerivedWeightRecipe,
+    catalog: &(impl RecipeCatalog + ?Sized),
+    block_bytes: usize,
+) -> Result<(), Error> {
+    let aligned = |value: usize| value.is_multiple_of(block_bytes);
+    let rank = |node: &DerivedWeightRecipe| {
+        node.infer(catalog)
+            .map(|metadata| metadata.shape().len())
+            .map_err(Error::invalid_input_source)
+    };
+    let selection = |selection: &TensorSelection, rank: usize| match selection {
+        TensorSelection::Full => true,
+        TensorSelection::Range { axis, start, end } => {
+            *axis + 1 < rank || (aligned(*start) && aligned(*end))
+        }
+        TensorSelection::Indices { axis, indices } => {
+            *axis + 1 < rank
+                || (aligned(indices.len())
+                    && indices.chunks(block_bytes).all(|run| {
+                        aligned(run[0])
+                            && run
+                                .iter()
+                                .enumerate()
+                                .all(|(offset, &index)| index == run[0] + offset)
+                    }))
+        }
+        TensorSelection::Contiguous {
+            offset_elements,
+            shape,
+        } => aligned(*offset_elements) && shape.last().is_some_and(|&last| aligned(last)),
+    };
+    let moves_whole_blocks = match recipe {
+        DerivedWeightRecipe::Source {
+            selection: chosen,
+            key,
+        } => {
+            let rank = catalog
+                .tensor_metadata(key)
+                .map_err(Error::from)?
+                .logical_shape
+                .len();
+            selection(chosen, rank)
+        }
+        DerivedWeightRecipe::Select {
+            input,
+            selection: chosen,
+        } => selection(chosen, rank(input)?),
+        DerivedWeightRecipe::Reshape { shape, .. } => {
+            shape.last().is_some_and(|&last| last > 0 && aligned(last))
+        }
+        DerivedWeightRecipe::Transpose { axes, .. } => {
+            axes.last().is_some_and(|&last| last + 1 == axes.len())
+        }
+        DerivedWeightRecipe::Concatenate { .. } => true,
+        DerivedWeightRecipe::Stack { axis, inputs } => inputs
+            .first()
+            .map(rank)
+            .transpose()?
+            .is_some_and(|rank| *axis < rank),
+        _ => false,
+    };
+    if !moves_whole_blocks {
+        return Err(unsupported(
+            "the ROCm backend rearranges GGUF blocks only by whole blocks",
+        ));
+    }
+    recipe
+        .operands()
+        .into_iter()
+        .try_for_each(|operand| whole_blocks(operand, catalog, block_bytes))
+}
+
 /// Whether a source of `encoding` is GGUF blocks.
 fn is_gguf_blocks(encoding: &SourceTensorEncoding) -> bool {
     matches!(
@@ -284,16 +446,8 @@ fn preflight_catalog(
     recipe: &DerivedWeightRecipe,
     catalog: &(impl RecipeCatalog + ?Sized),
     encoding: &impl Fn(&str) -> Result<SourceTensorEncoding, StoreError>,
-) -> Result<(), Error> {
-    if !matches!(recipe, DerivedWeightRecipe::Source { .. }) {
-        for key in recipe.source_keys() {
-            if is_gguf_blocks(&encoding(key).map_err(Error::from)?) {
-                return Err(unsupported(
-                    "the ROCm backend loads GGUF blocks only as whole recipe sources",
-                ));
-            }
-        }
-    }
+) -> Result<Option<GgmlType>, Error> {
+    let blocks = recipe_blocks(recipe, catalog, encoding)?;
     recipe_execution::preflight(
         recipe,
         catalog,
@@ -353,12 +507,17 @@ fn preflight_catalog(
         },
         &Error::invalid_input_source,
         &|_, validate| validate(),
-    )
+    )?;
+    Ok(blocks)
 }
 
+/// Uploads one acquired GGUF selection: dense values, blocks as a packed
+/// parameter, or with `encoded`, blocks as their plain encoded rows for a
+/// recipe to rearrange.
 fn materialize_gguf(
     lease: &oi_kit_inference_checkpoint::gguf_store::GgufLease,
     context: &RocmContext,
+    encoded: bool,
 ) -> Result<RocmTensor, Error> {
     use oi_kit_inference_gguf::{ConvertedTensor, DenseDtype};
     if !lease.selection_is_materialized() {
@@ -407,6 +566,9 @@ fn materialize_gguf(
                     "GGUF blocks differ from their admitted packed shape",
                 ));
             }
+            if encoded {
+                return upload(&value.data, &RecipeDtype::U8, &packed, context);
+            }
             load_blocks(&value, context)
         }
         _ => Err(unsupported(
@@ -419,7 +581,7 @@ fn materialize_gguf(
 fn import(lease: CheckpointLease, context: &RocmContext) -> Result<RocmTensor, Error> {
     context.check_healthy().map_err(Error::from)?;
     if let CheckpointLease::Gguf(lease) = lease {
-        return materialize_gguf(&lease, context);
+        return materialize_gguf(&lease, context, false);
     }
     let bytes = lease
         .encoded_bytes()
@@ -574,6 +736,42 @@ impl RecipeExecution for RocmContext {
     }
 }
 
+/// Execution of a recipe over packed blocks (admitted by `recipe_blocks`):
+/// sources are imported as their encoded rows, and the operations move
+/// those bytes.
+struct EncodedBlocks<'a>(&'a RocmContext);
+
+impl RecipeExecution for EncodedBlocks<'_> {
+    type Value = RocmTensor;
+    type Retained = std::convert::Infallible;
+    type Error = Error;
+
+    fn import(
+        &self,
+        lease: CheckpointLease,
+        _: &mut Vec<Self::Retained>,
+    ) -> Result<RocmTensor, Error> {
+        self.0.check_healthy().map_err(Error::from)?;
+        let CheckpointLease::Gguf(lease) = lease else {
+            return Err(invalid("a recipe over GGUF blocks read another source"));
+        };
+        materialize_gguf(&lease, self.0, true)
+    }
+
+    fn apply(
+        &self,
+        recipe: &DerivedWeightRecipe,
+        operands: Vec<RocmTensor>,
+        retained: &mut Vec<Self::Retained>,
+    ) -> Result<RocmTensor, Error> {
+        self.0.apply(recipe, operands, retained)
+    }
+
+    fn store_error(&self, error: StoreError) -> Error {
+        Error::from(error)
+    }
+}
+
 impl CheckpointParameterBackend for RocmNeuralBackend {
     type Parameter = RocmTensor;
     type MaterializedWeight = RocmTensor;
@@ -590,19 +788,37 @@ impl CheckpointParameterBackend for RocmNeuralBackend {
                 .source_provenance(key)
                 .map(|source| source.source_encoding)
         })
+        .map(drop)
     }
 
     fn materialize(lease: CheckpointLease, context: &RocmContext) -> Result<RocmTensor, Error> {
         import(lease, context)
     }
 
+    /// A recipe over packed blocks yields a new packed parameter owning
+    /// exactly its encoded rows.
     fn materialize_recipe(
         recipe: &DerivedWeightRecipe,
         source: &dyn CheckpointSource,
         context: &RocmContext,
     ) -> Result<RocmTensor, Error> {
-        Self::preflight_recipe(recipe, source)?;
-        recipe_execution::execute(recipe, source, context, &mut Vec::new())
+        let blocks = preflight_catalog(recipe, source, &|key| {
+            source
+                .source_provenance(key)
+                .map(|source| source.source_encoding)
+        })?;
+        match blocks {
+            Some(format) if !matches!(recipe, DerivedWeightRecipe::Source { .. }) => {
+                let rows = recipe_execution::execute(
+                    recipe,
+                    source,
+                    &EncodedBlocks(context),
+                    &mut Vec::new(),
+                )?;
+                Ok(rows.compact(context)?.with_blocks(format))
+            }
+            _ => recipe_execution::execute(recipe, source, context, &mut Vec::new()),
+        }
     }
 
     fn materialized_weight(materialization: &RocmTensor) -> &RocmTensor {
@@ -718,9 +934,11 @@ impl ExactParameterMaterializer<Self> for RocmNeuralBackend {
 impl RocmNeuralBackend {
     /// Whether a checkpoint source of the descriptor's encoding is loaded
     /// into its executable format directly: dense SafeTensors, recipe and
-    /// GGUF scalars into dense weights, and little-endian GGUF blocks of a
+    /// GGUF scalars into dense weights, little-endian GGUF blocks of a
     /// format with a device kernel into projections of the same block
-    /// format, which keep them packed. Blocks of the other formats are not
+    /// format, which keep them packed, and recipe outputs of packed rows
+    /// into projections of such a format (materialization admits only
+    /// recipes that move whole blocks). Blocks of the other formats are not
     /// supported directly (see `quantized`).
     pub fn supports_direct_lowering(descriptor: &WeightLoweringDescriptor) -> bool {
         let supported = match (descriptor.source(), descriptor.executable()) {
@@ -758,6 +976,20 @@ impl RocmNeuralBackend {
                     && *endian == Endian::Little
                     && descriptor.logical_shape().len() == 2
                     && descriptor.physical_shape() == descriptor.logical_shape()
+            }
+            (
+                SourceTensorEncoding::RecipeOutput(StoredDtype::U8),
+                LinearFormat::GgufIQuant {
+                    ggml_type,
+                    endian: Endian::Little,
+                },
+            ) => {
+                crate::quantized::device_format(ggml_type).is_some()
+                    && matches!(descriptor.logical_shape(), &[_, width]
+                        if crate::quantized::packed_columns(
+                            ggml_type,
+                            descriptor.physical_shape().get(1).copied().unwrap_or(0),
+                        ) == Some(width))
             }
             _ => false,
         };
