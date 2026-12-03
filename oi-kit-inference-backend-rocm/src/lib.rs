@@ -21,6 +21,9 @@
 //! ([`upload_token_ids`]). A [`RocmContext`] is also the text session's
 //! native backend: tokens are sampled on the host from the one score row
 //! read back per token, which is the only wait of a generated token.
+//! [`RocmBackendFactory`] supplies the device, mechanism facts and native
+//! resources to the facade's planned loading; external drafting, media
+//! inputs and distributed placement are rejected as unsupported there.
 //! Native failures are reported as the neutral
 //! `BackendFailure`, attached as the source of the tensor contract's errors
 //! ([`backend_failure`], [`into_failure`]).
@@ -31,8 +34,10 @@ mod cache;
 mod capture;
 mod checkpoint;
 mod completion;
+mod component;
 mod device;
 mod error;
+mod factory;
 mod grouped;
 mod input_transfer;
 mod intervention;
@@ -62,8 +67,10 @@ pub use cache::{
 pub use capture::{capabilities as capture_capabilities, RocmCapture};
 pub use checkpoint::RocmParameterReadError;
 pub use completion::RocmCompletion;
+pub use component::RocmCommunicationMetadata;
 pub use device::{CachePrefixCopies, OperandPromotions, RocmContext, RocmPlacement};
 pub use error::{backend_failure, into_failure};
+pub use factory::{RocmBackendFactory, RocmDraftBinding};
 pub use grouped::{RocmGatedProductGroups, RocmLinearGroups, RocmRelu2Groups, RocmSelector};
 pub use input_transfer::{upload_token_ids, RocmInputInspector, RocmPromptTransfer};
 pub use intervention::{intervention_mechanisms, RocmInterventionCosts};
