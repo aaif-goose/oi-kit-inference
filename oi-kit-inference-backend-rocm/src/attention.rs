@@ -9,6 +9,16 @@
 //! dtype conversion add their own. Masks are skipped for single-row causal
 //! attention, whose row sees every key.
 //!
+//! One query position per sequence (decode) of F32, F16 or BF16 runs as
+//! one launch of `saferocm`'s decode attention instead, reading the keys
+//! and values through their strides, with the same rounding points as the
+//! composed path in the work dtype (see `Array::decode_attention`): the
+//! scores, softcap, mask and probabilities are rounded where the composed
+//! path rounds them, and only the summation orders differ, so the results
+//! are in the same accumulating class. A sliding window becomes the first
+//! visible key; masks of other dtypes and sinks of other dtypes or shapes
+//! take the composed path.
+//!
 //! Arithmetic: `Float32` widens queries, keys and values to F32 and rounds
 //! only the result. `Fused` and `InputScores` keep the input dtype: for F16
 //! and BF16 the products accumulate in F32 and round scores and
@@ -19,7 +29,7 @@ use oi_kit_inference_nn::{
     operation_geometry::CausalMaskGeometry, AttentionArithmetic, AttentionMask, Error, Index,
     Tensor,
 };
-use saferocm::{Array, BinaryOp, DType, Scalar};
+use saferocm::{array::DecodeAttentionParams, Array, BinaryOp, DType, Scalar};
 
 use crate::{
     error::invalid,
@@ -86,16 +96,53 @@ fn hide(scores: &Array, visible: &Array, context: &RocmContext) -> Result<Array,
         .map_err(&fail)
 }
 
+/// The decode attention kernel's mask and sinks for this call, if it is in
+/// the kernel's class: one query row, F32, F16 or BF16, a Bool, U8 or
+/// F32/F16/BF16 mask and F32/F16/BF16 sinks matching the heads.
+#[allow(clippy::type_complexity)]
+fn decode_class<'a>(
+    query_len: i32,
+    heads: i32,
+    dtype: DType,
+    adjustments: &ScoreAdjustments<'a>,
+) -> Option<(Option<&'a Array>, Option<&'a Array>)> {
+    let float = |dtype: DType| matches!(dtype, DType::F32 | DType::F16 | DType::BF16);
+    if query_len != 1 || !float(dtype) {
+        return None;
+    }
+    let mask = match adjustments.mask {
+        AttentionMask::None | AttentionMask::Causal => None,
+        AttentionMask::Tensor(mask) => {
+            let dtype = mask.dtype();
+            if !(float(dtype) || matches!(dtype, DType::Bool | DType::U8)) {
+                return None;
+            }
+            Some(mask.array())
+        }
+    };
+    let sinks = match adjustments.sinks {
+        None => None,
+        Some(sinks) => {
+            if !float(sinks.dtype()) || sinks.shape() != [heads] {
+                return None;
+            }
+            Some(sinks.array())
+        }
+    };
+    Some((mask, sinks))
+}
+
 /// Attention over `[b, h, s, d]` queries, returning `[b, h, s, dv]` in the
-/// query dtype. `visibility` is an extra Bool mask applied after `mask`.
+/// query dtype. A `window` hides keys more than `window - 1` positions
+/// before each query row's own position (`key_len - query_len + i`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn attention_with_visibility(
+pub(crate) fn attention_with_window(
     queries: &RocmTensor,
     keys: &RocmTensor,
     values: &RocmTensor,
     scale: f32,
     adjustments: ScoreAdjustments<'_>,
-    visibility: Option<&Array>,
+    window: Option<i32>,
     arithmetic: AttentionArithmetic,
     context: &RocmContext,
 ) -> Result<RocmTensor, Error> {
@@ -134,6 +181,35 @@ pub(crate) fn attention_with_visibility(
     };
     let stream = context.stream();
     let fail = native(context, "attention");
+    if let Some((mask, sinks)) = decode_class(query_len, heads, dtype, &adjustments) {
+        let first_visible = window.map_or(0, |window| (key_len - window).max(0) as usize);
+        let output = queries
+            .array()
+            .decode_attention(
+                stream,
+                keys.array(),
+                values.array(),
+                &DecodeAttentionParams {
+                    scale,
+                    softcap: adjustments.softcap,
+                    mask,
+                    first_visible,
+                    sinks,
+                    work,
+                },
+            )
+            .map_err(&fail)?;
+        return RocmTensor::from_array(output);
+    }
+    let visibility = window
+        .map(|window| {
+            causal_visibility(
+                CausalMaskGeometry::new(query_len, key_len - query_len, Some(window - 1))?,
+                Some(window - 1),
+                context,
+            )
+        })
+        .transpose()?;
     let group = heads / key_heads;
     let dims = |values: &[i32]| -> Vec<usize> { values.iter().map(|&v| v as usize).collect() };
     // The query rows of one key/value head form one matrix, so each
@@ -189,7 +265,7 @@ pub(crate) fn attention_with_visibility(
             }
         }
     }
-    if let Some(visible) = visibility {
+    if let Some(visible) = &visibility {
         scores = hide(&scores, visible, context)?;
     }
     let probabilities = match adjustments.sinks {
@@ -239,7 +315,7 @@ pub(crate) fn attention(
     arithmetic: AttentionArithmetic,
     context: &RocmContext,
 ) -> Result<RocmTensor, Error> {
-    attention_with_visibility(
+    attention_with_window(
         queries,
         keys,
         values,
@@ -279,12 +355,7 @@ pub(crate) fn sliding_window(
     if window <= 0 || key_len < query_len || geometry.keys() < key_len {
         return Err(invalid("invalid sliding attention geometry"));
     }
-    let visible = causal_visibility(
-        CausalMaskGeometry::new(query_len, key_len - query_len, Some(window - 1))?,
-        Some(window - 1),
-        context,
-    )?;
-    let output = attention_with_visibility(
+    let output = attention_with_window(
         &queries,
         &keys,
         &values,
@@ -294,7 +365,7 @@ pub(crate) fn sliding_window(
             sinks,
             softcap,
         },
-        Some(&visible),
+        Some(window),
         arithmetic,
         context,
     )?;
