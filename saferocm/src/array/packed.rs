@@ -94,10 +94,16 @@ pub enum BlockFormat {
     /// 256 values in sixteen groups with signed 8-bit scales, 6-bit codes;
     /// `(d * sc) * (code - 32)`.
     Q6K,
+    /// 256 values in sixteen groups with 4-bit scales and minimums, 2-bit
+    /// codes; `(d * sc) * code - dmin * m`.
+    Q2K,
+    /// 256 values in sixteen groups with signed 6-bit scales, 3-bit codes
+    /// (two low bits and a high-bit mask); `(d * sc) * code`.
+    Q3K,
 }
 
 impl BlockFormat {
-    pub const ALL: [BlockFormat; 8] = [
+    pub const ALL: [BlockFormat; 10] = [
         Self::Q4_0,
         Self::Q4_1,
         Self::Q5_0,
@@ -106,12 +112,14 @@ impl BlockFormat {
         Self::Q4K,
         Self::Q5K,
         Self::Q6K,
+        Self::Q2K,
+        Self::Q3K,
     ];
 
     /// Values per block.
     pub const fn block_values(self) -> usize {
         match self {
-            Self::Q4K | Self::Q5K | Self::Q6K => 256,
+            Self::Q4K | Self::Q5K | Self::Q6K | Self::Q2K | Self::Q3K => 256,
             _ => 32,
         }
     }
@@ -127,13 +135,15 @@ impl BlockFormat {
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
+            Self::Q2K => 84,
+            Self::Q3K => 110,
         }
     }
 
     /// Units (see the module documentation) per block.
     const fn units_per_block(self) -> usize {
         match self {
-            Self::Q4K | Self::Q5K | Self::Q6K => 4,
+            Self::Q4K | Self::Q5K | Self::Q6K | Self::Q2K | Self::Q3K => 4,
             _ => 1,
         }
     }
@@ -149,6 +159,8 @@ impl BlockFormat {
             Self::Q4K => 5,
             Self::Q5K => 6,
             Self::Q6K => 7,
+            Self::Q2K => 8,
+            Self::Q3K => 9,
         }
     }
 
@@ -249,8 +261,12 @@ __device__ inline void saferocm_load(const saferocm_u8* __restrict__ p, unsigned
 #define BB 144
 #elif FMT == 6
 #define BB 176
-#else
+#elif FMT == 7
 #define BB 210
+#elif FMT == 8
+#define BB 84
+#else
+#define BB 110
 #endif
 
 #if FMT == 5 || FMT == 6
@@ -332,6 +348,49 @@ __device__ inline void saferocm_unit(const saferocm_u8* __restrict__ b, int p, f
 #endif
         w[i] = s0 * (float)lo - n0;
         w[i + 32] = s1 * (float)hi - n1;
+    }
+#elif FMT == 8 || FMT == 9
+    /* Unit p holds groups 4p..4p+3 of sixteen values; group 4p + j reads
+       the sixteen code bytes at (p / 2) * 32 + (j % 2) * 16, shifted by
+       4 * (p % 2) + 2 * (j / 2). */
+#if FMT == 8
+    const float d = saferocm_half(saferocm_ld16(b + 80));
+    const float dm = saferocm_half(saferocm_ld16(b + 82));
+    unsigned int sc[1];
+    saferocm_load<4, 0>(b + 4 * p, sc);
+    unsigned int q[8];
+    saferocm_load<32, 0>(b + 16 + (p >> 1) * 32, q);
+#else
+    const float d = saferocm_half(saferocm_ld16(b + 108));
+    unsigned int t[3];
+    saferocm_load<12, 0>(b + 96, t);
+    unsigned int hm[8];
+    saferocm_load<32, 0>(b, hm);
+    unsigned int q[8];
+    saferocm_load<32, 0>(b + 32 + (p >> 1) * 32, q);
+#endif
+    _Pragma("unroll") for (int j = 0; j < 4; ++j) {
+        const int g = 4 * p + j;
+        const int shift = 4 * (p & 1) + 2 * (j >> 1);
+#if FMT == 8
+        const unsigned int packed = SAFEROCM_BYTE(sc, j);
+        const float scaled = d * (float)(packed & 15u);
+        const float minimum = dm * (float)(packed >> 4);
+#else
+        const unsigned int low = (SAFEROCM_BYTE(t, g % 8) >> (4 * (g / 8))) & 15u;
+        const int scale = (int)(low | (((SAFEROCM_BYTE(t, 8 + g % 4) >> (2 * (g / 4))) & 3u) << 4)) - 32;
+        const float scaled = d * (float)scale;
+        const float minimum = 0.0f;
+#endif
+        _Pragma("unroll") for (int i = 0; i < 16; ++i) {
+            int code = (int)((SAFEROCM_BYTE(q, (j & 1) * 16 + i) >> shift) & 3u);
+#if FMT == 9
+            if (((SAFEROCM_BYTE(hm, (j & 1) * 16 + i) >> (g >> 1)) & 1u) == 0u) {
+                code -= 4;
+            }
+#endif
+            w[j * 16 + i] = scaled * (float)code - minimum;
+        }
     }
 #else
     const int section = p >> 1;

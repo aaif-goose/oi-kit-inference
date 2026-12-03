@@ -489,7 +489,7 @@ axis is accepted only with sinks (the output is then `-0.0`).
 
 `Gemm::packed_linear` multiplies F32 activations by a matrix stored as
 packed GGML blocks (a U8 `[rows, row bytes]` array of Q4_0, Q4_1, Q5_0,
-Q5_1, Q8_0, Q4_K, Q5_K or Q6_K blocks); `dequantize_blocks`
+Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K or Q6_K blocks); `dequantize_blocks`
 decodes such rows to F32. Every weight decodes to exactly the F32 value of
 the reference decoder (binary16 scales widened exactly, each product and
 difference of the format rounded to F32 in the reference order, no
