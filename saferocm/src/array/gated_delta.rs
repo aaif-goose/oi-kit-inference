@@ -47,12 +47,20 @@
 //! propagates; `x = -inf` gives `g = +0`, so a finite state entry becomes
 //! `+-0` and an infinite one NaN; `x = +inf` gives `g = +inf`.
 //!
+//! A wavefront scans up to four consecutive columns of one head side by
+//! side, sharing their query, key, decay and beta loads and interleaving
+//! their independent operations; each column's operations and their order
+//! are those above, so the number of columns affects only the scheduling.
 //! Registers hold each lane's state entries for the whole launch, with its
 //! query and key elements and the next position's inputs, which are loaded
 //! while the current position is computed. Every load is of an element
 //! inside the given shapes. The state is read once (or taken as zeros) and
-//! a new contiguous state array is written; the input state is never
-//! modified. The kernel uses no shared memory.
+//! a new state array is written; the input state is never modified. The
+//! new state is stored key-minor: element `[b, h, i, j]` at `((b * heads +
+//! h) * value_dim + j) * key_dim + i`, and returned as the `[batch, heads,
+//! key_dim, value_dim]` view of that storage, so that a column's entries
+//! are contiguous and a wavefront reads and writes them in whole lines
+//! when the next call takes that state. The kernel uses no shared memory.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -78,9 +86,9 @@ pub const GATED_DELTA_MAX_HELD: usize = 32;
 /// Wavefront sizes the kernel catalogue covers.
 const CATALOGUE_LANES: [u32; 2] = [32, 64];
 
-/// Columns (wavefronts) per block when the threads-per-block limit allows.
-/// It changes only the scheduling, never a value.
-const COLUMNS_PER_BLOCK: u32 = 4;
+/// Wavefronts per block when the threads-per-block limit allows. It
+/// changes only the scheduling, never a value.
+const WAVEFRONTS_PER_BLOCK: u32 = 4;
 
 const GATED_DELTA_BODY: &str = r#"
 #pragma clang fp contract(off)
@@ -136,11 +144,14 @@ __device__ inline float saferocm_gdn_exp(float x) {
     const int n1 = ni / 2;
     return (p * saferocm_gdn_pow2(n1)) * saferocm_gdn_pow2(ni - n1);
 }
-__device__ inline float saferocm_gdn_merge(float acc) {
+/* Merges each column's lane partials; the columns' rounds are interleaved
+   but each column's additions are those of the rule. */
+__device__ inline void saferocm_gdn_merge(float (&acc)[WIDE]) {
     _Pragma("unroll") for (int off = LANES / 2; off > 0; off >>= 1) {
-        acc = acc + __shfl_xor(acc, off, LANES);
+        _Pragma("unroll") for (int c = 0; c < WIDE; ++c) {
+            acc[c] = acc[c] + __shfl_xor(acc[c], off, LANES);
+        }
     }
-    return acc;
 }
 /* The output value as a rounded `float`, so the conversion to a 16-bit
    type rounds the stored `float` once. */
@@ -153,16 +164,18 @@ __device__ inline float saferocm_gdn_float(float v) {
 #else
 #define DECAYS 1
 #endif
+/* One position's inputs of a wavefront: the head's query, key and decay
+   elements of the lane, beta, and the value of each of its columns. */
 struct saferocm_gdn_token {
     float k[HELD];
     float q[HELD];
     float x[DECAYS];
-    float v;
+    float v[WIDE];
     float beta;
 };
 __device__ inline void saferocm_gdn_fetch(
     saferocm_gdn_token& in, const saferocm_gdn& g, long long b, long long t, long long h,
-    long long j, int lane, const void* query, const void* key, const void* value,
+    long long j0, int lane, const void* query, const void* key, const void* value,
     const void* log_decay, const void* beta)
 {
     const long long qb = b * g.q[0] + t * g.q[1] + h * g.q[2];
@@ -188,8 +201,10 @@ __device__ inline void saferocm_gdn_fetch(
 #else
     in.x[0] = saferocm_gdn_load(log_decay, db, g.d_type);
 #endif
-    in.v = saferocm_gdn_load(
-        value, b * g.v[0] + t * g.v[1] + h * g.v[2] + j * g.v[3], g.v_type);
+    const long long vb = b * g.v[0] + t * g.v[1] + h * g.v[2];
+    _Pragma("unroll") for (int c = 0; c < WIDE; ++c) {
+        in.v[c] = saferocm_gdn_load(value, vb + (j0 + c) * g.v[3], g.v_type);
+    }
     in.beta = saferocm_gdn_load(beta, b * g.b[0] + t * g.b[1] + h * g.b[2], g.b_type);
 }
 extern "C" __global__ void ENTRY(
@@ -197,87 +212,106 @@ extern "C" __global__ void ENTRY(
     const void* log_decay, const void* beta, const float* state, saferocm_gdn g)
 {
     const int lane = threadIdx.x % LANES;
-    const long long column =
-        (long long)blockIdx.x * (blockDim.x / LANES) + threadIdx.x / LANES;
-    if (column >= g.batch * g.heads * g.values) {
+    /* A wavefront owns WIDE consecutive columns of one head; WIDE divides
+       the value width. */
+    const long long wave = (long long)blockIdx.x * (blockDim.x / LANES) + threadIdx.x / LANES;
+    const long long per_head = g.values / WIDE;
+    if (wave >= g.batch * g.heads * per_head) {
         return;
     }
-    const long long j = column % g.values;
-    const long long h = (column / g.values) % g.heads;
-    const long long b = column / g.values / g.heads;
-    float s[HELD];
-    _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
-        const long long i = lane + (long long)r * LANES;
-        s[r] = 0.0f;
-        if (g.has_state && i < g.keys) {
-            s[r] = state[b * g.s[0] + h * g.s[1] + i * g.s[2] + j * g.s[3]];
+    const long long j0 = (wave % per_head) * WIDE;
+    const long long h = (wave / per_head) % g.heads;
+    const long long b = wave / per_head / g.heads;
+    float s[WIDE][HELD];
+    _Pragma("unroll") for (int c = 0; c < WIDE; ++c) {
+        _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+            const long long i = lane + (long long)r * LANES;
+            s[c][r] = 0.0f;
+            if (g.has_state && i < g.keys) {
+                s[c][r] = state[b * g.s[0] + h * g.s[1] + i * g.s[2] + (j0 + c) * g.s[3]];
+            }
         }
     }
     saferocm_gdn_token cur;
     saferocm_gdn_token next;
     if (g.sequence > 0) {
-        saferocm_gdn_fetch(cur, g, b, 0, h, j, lane, query, key, value, log_decay, beta);
+        saferocm_gdn_fetch(cur, g, b, 0, h, j0, lane, query, key, value, log_decay, beta);
     }
     for (long long t = 0; t < g.sequence; ++t) {
         if (t + 1 < g.sequence) {
-            saferocm_gdn_fetch(next, g, b, t + 1, h, j, lane, query, key, value, log_decay, beta);
+            saferocm_gdn_fetch(next, g, b, t + 1, h, j0, lane, query, key, value, log_decay, beta);
         }
 #if !VECTOR
         const float decay = saferocm_gdn_exp(cur.x[0]);
 #endif
-        float acc = 0.0f;
-        _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
-            if (lane + (long long)r * LANES < g.keys) {
+        float acc[WIDE];
+        _Pragma("unroll") for (int c = 0; c < WIDE; ++c) {
+            acc[c] = 0.0f;
+            _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+                if (lane + (long long)r * LANES < g.keys) {
 #if VECTOR
-                s[r] = s[r] * saferocm_gdn_exp(cur.x[r]);
+                    s[c][r] = s[c][r] * saferocm_gdn_exp(cur.x[r]);
 #else
-                s[r] = s[r] * decay;
+                    s[c][r] = s[c][r] * decay;
 #endif
-                acc = acc + s[r] * cur.k[r];
+                    acc[c] = acc[c] + s[c][r] * cur.k[r];
+                }
             }
         }
-        const float m = saferocm_gdn_merge(acc);
-        const float d = (cur.v - m) * cur.beta;
-        acc = 0.0f;
-        _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
-            if (lane + (long long)r * LANES < g.keys) {
-                s[r] = s[r] + cur.k[r] * d;
-                acc = acc + s[r] * cur.q[r];
+        saferocm_gdn_merge(acc);
+        _Pragma("unroll") for (int c = 0; c < WIDE; ++c) {
+            const float d = (cur.v[c] - acc[c]) * cur.beta;
+            acc[c] = 0.0f;
+            _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+                if (lane + (long long)r * LANES < g.keys) {
+                    s[c][r] = s[c][r] + cur.k[r] * d;
+                    acc[c] = acc[c] + s[c][r] * cur.q[r];
+                }
             }
         }
-        const float o = saferocm_gdn_merge(acc);
+        saferocm_gdn_merge(acc);
         if (lane == 0) {
-            const long long at = ((b * g.sequence + t) * g.heads + h) * g.values + j;
-            if (g.q_type == 0) {
-                ((float*)out)[at] = o;
-            } else if (g.q_type == 1) {
-                ((_Float16*)out)[at] = (_Float16)saferocm_gdn_float(o);
-            } else {
-                ((saferocm_bf16*)out)[at] = saferocm_bf16_from_f32(o);
+            const long long at = ((b * g.sequence + t) * g.heads + h) * g.values + j0;
+            _Pragma("unroll") for (int c = 0; c < WIDE; ++c) {
+                const float o = acc[c];
+                if (g.q_type == 0) {
+                    ((float*)out)[at + c] = o;
+                } else if (g.q_type == 1) {
+                    ((_Float16*)out)[at + c] = (_Float16)saferocm_gdn_float(o);
+                } else {
+                    ((saferocm_bf16*)out)[at + c] = saferocm_bf16_from_f32(o);
+                }
             }
         }
         if (t + 1 < g.sequence) {
             cur = next;
         }
     }
-    _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
-        const long long i = lane + (long long)r * LANES;
-        if (i < g.keys) {
-            out_state[((b * g.heads + h) * g.keys + i) * g.values + j] = s[r];
+    _Pragma("unroll") for (int c = 0; c < WIDE; ++c) {
+        _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+            const long long i = lane + (long long)r * LANES;
+            if (i < g.keys) {
+                out_state[((b * g.heads + h) * g.values + j0 + c) * g.keys + i] = s[c][r];
+            }
         }
     }
 }
 "#;
 
 /// One instantiation of the scan kernel: the wavefront size it runs on, the
-/// state entries each lane holds (a power of two) and whether the decay is
-/// one value per head or one per key.
+/// state entries each lane holds per column (a power of two), whether the
+/// decay is one value per head or one per key, and the columns of one head
+/// a wavefront scans side by side (1, 2 or 4; scheduling only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GatedDeltaKernel {
     pub lanes: u32,
     pub held: u32,
     pub vector_decay: bool,
+    pub columns: u32,
 }
+
+/// State entries one lane may hold across the columns it scans.
+const HELD_ACROSS_COLUMNS: u32 = 16;
 
 impl GatedDeltaKernel {
     /// The kernel for `keys` key elements on a device of wavefront size
@@ -296,7 +330,23 @@ impl GatedDeltaKernel {
             lanes,
             held: held as u32,
             vector_decay,
+            columns: 1,
         })
+    }
+
+    /// This kernel scanning the most columns of a head per wavefront that
+    /// divide `values` and keep a lane's state entries within
+    /// [`HELD_ACROSS_COLUMNS`]. It changes only the scheduling, never a
+    /// value.
+    pub fn with_columns_for(self, values: usize) -> Self {
+        let mut columns = 4;
+        while columns > 1
+            && (!values.is_multiple_of(columns as usize)
+                || self.held * columns > HELD_ACROSS_COLUMNS)
+        {
+            columns /= 2;
+        }
+        Self { columns, ..self }
     }
 
     /// The kernel source, instantiated once per process.
@@ -310,6 +360,7 @@ impl GatedDeltaKernel {
                 ("LANES", TemplateArg::Int(i64::from(self.lanes))),
                 ("HELD", TemplateArg::Int(i64::from(self.held))),
                 ("VECTOR", TemplateArg::Int(i64::from(self.vector_decay))),
+                ("WIDE", TemplateArg::Int(i64::from(self.columns))),
             ],
         )
     }
@@ -322,11 +373,16 @@ impl GatedDeltaKernel {
             let mut held = 1;
             while held <= GATED_DELTA_MAX_HELD as u32 {
                 for vector_decay in [false, true] {
-                    kernels.push(Self {
-                        lanes,
-                        held,
-                        vector_decay,
-                    });
+                    let mut columns = 1;
+                    while columns <= 4 && (columns == 1 || held * columns <= HELD_ACROSS_COLUMNS) {
+                        kernels.push(Self {
+                            lanes,
+                            held,
+                            vector_decay,
+                            columns,
+                        });
+                        columns *= 2;
+                    }
                 }
                 held *= 2;
             }
@@ -425,8 +481,9 @@ fn max_threads_per_block(ordinal: i32) -> Result<u32> {
 
 impl Array {
     /// The gated-delta recurrent scan over a sequence, in one launch: the
-    /// new state (a fresh contiguous F32 `[batch, heads, key_dim,
-    /// value_dim]` array) and the per-position output (a fresh contiguous
+    /// new state (a fresh F32 `[batch, heads, key_dim, value_dim]` array,
+    /// the view of key-minor storage described in the module
+    /// documentation) and the per-position output (a fresh contiguous
     /// `[batch, sequence, heads, value_dim]` array of the query's dtype).
     ///
     /// Query, key, value, decay and beta are each F32, F16 or BF16 and are
@@ -516,8 +573,9 @@ impl Array {
         }
         let device = stream.device();
         let lanes = device.info().warp_size;
-        let kernel = GatedDeltaKernel::for_shape(lanes, keys, vector_decay)?;
-        let new_state = Self::empty_on(stream, DType::F32, &state_shape)?;
+        let kernel =
+            GatedDeltaKernel::for_shape(lanes, keys, vector_decay)?.with_columns_for(values);
+        let new_state = Self::empty_on(stream, DType::F32, &[batch, heads, values, keys])?;
         let output = Self::empty_on(stream, query.dtype(), &[batch, sequence, heads, values])?;
         let columns = batch
             .checked_mul(heads)
@@ -525,18 +583,19 @@ impl Array {
             .filter(|&n| i64::try_from(n).is_ok())
             .ok_or(Error::Overflow("gated_delta_scan columns"))?;
         if columns == 0 {
-            return Ok((new_state, output));
+            return Ok((new_state.transpose(2, 3)?, output));
         }
         let max_threads = max_threads_per_block(device.ordinal())?;
-        let per_block = COLUMNS_PER_BLOCK
+        let wavefronts = columns / kernel.columns as usize;
+        let per_block = WAVEFRONTS_PER_BLOCK
             .min(max_threads / lanes)
-            .min(u32::try_from(columns).unwrap_or(u32::MAX));
+            .min(u32::try_from(wavefronts).unwrap_or(u32::MAX));
         if per_block == 0 {
             return Err(invalid(format!(
                 "a wavefront of {lanes} exceeds {max_threads} threads per block"
             )));
         }
-        let blocks = u32::try_from(columns.div_ceil(per_block as usize))
+        let blocks = u32::try_from(wavefronts.div_ceil(per_block as usize))
             .map_err(|_| Error::Overflow("gated_delta_scan grid"))?;
         let strides4 = |array: &Array| -> [i64; 4] {
             let s = array.strides();
@@ -595,14 +654,18 @@ impl Array {
             shared_memory_bytes: 0,
         };
         // SAFETY: the kernel takes (out_state, out, query, key, value,
-        // log_decay, beta, state, geometry). Wavefront `c < batch * heads *
-        // value_dim` of the grid owns column `c` and writes only its
-        // elements of the two fresh contiguous outputs, of the shapes the
-        // geometry gives; the other wavefronts return at once. Inputs are
+        // log_decay, beta, state, geometry). Wavefront `w` of the grid owns
+        // the columns `w * wide + c < batch * heads * value_dim` (`c <
+        // wide`, its columns per wavefront) and writes only their
+        // elements of the two fresh outputs (the state `[batch, heads,
+        // value_dim, key_dim]` and the output, both contiguous), of the
+        // shapes the geometry gives; a wavefront past the last column
+        // returns at once, and one with columns past the last reads its
+        // first column for them and stores nothing for them. Inputs are
         // read only at indices inside their checked shapes through their
         // own strides, which an `Array` invariant keeps inside their
         // buffers; the state is read only when present. No shared memory.
         unsafe { function.launch(stream, config, &args)? };
-        Ok((new_state, output))
+        Ok((new_state.transpose(2, 3)?, output))
     }
 }

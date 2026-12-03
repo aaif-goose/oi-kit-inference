@@ -637,9 +637,12 @@ value_dim]`, beta `[batch, sequence, heads]`, log-decay `[batch, sequence,
 heads]` or one per key (`[batch, sequence, heads, key_dim]`), each F32,
 F16 or BF16 and read through any strides (broadcast heads included), and
 an optional F32 state `[batch, heads, key_dim, value_dim]` (zeros when
-absent). It returns a new contiguous F32 state and a new contiguous
-`[batch, sequence, heads, value_dim]` output of the query's dtype; the
-input state is never modified. Decode is a sequence of one position; zero
+absent). It returns a new F32 state and a new contiguous `[batch,
+sequence, heads, value_dim]` output of the query's dtype; the input state
+is never modified. The state is stored key-minor (`[batch, heads,
+value_dim, key_dim]` in memory) and returned as the `[batch, heads,
+key_dim, value_dim]` view of it, so a wavefront reads and writes its
+column's entries in whole lines when the next call continues from it. Decode is a sequence of one position; zero
 positions copy the state.
 
 - *Numeric rule.* Per batch row, head and value column `j`, with `s[i] =
@@ -662,14 +665,17 @@ positions copy the state.
   off)` for `off = L/2, ..., 1`, which leaves the same value in every lane.
   The result depends only on `L` and the shapes, so decode step by step,
   chunked prefill and one call over the sequence agree bit for bit.
-- *Launch.* Blocks of up to four columns (bounded by the device's
-  threads-per-block limit; this affects only scheduling), no shared
-  memory, the next position's inputs loaded while the current one is
-  computed. A lane holds up to `GATED_DELTA_MAX_HELD` (32) state entries,
+- *Launch.* A wavefront scans 4, 2 or 1 consecutive columns of one head
+  side by side (`GatedDeltaKernel::with_columns_for`: the most that
+  divide `value_dim` with at most 16 state entries per lane across them),
+  sharing the head's query, key, decay and beta; blocks of up to four
+  wavefronts (bounded by the device's threads-per-block limit); both
+  choices affect only scheduling. No shared memory; the next position's
+  inputs are loaded while the current one is computed. A lane holds up to `GATED_DELTA_MAX_HELD` (32) state entries,
   rounded up to a power of two, so `key_dim` may be at most 32 times the
   wavefront size. `GatedDeltaKernel` has one instantiation per wavefront
-  size (32, 64), entries per lane (1 to 32) and decay form: 24, part of
-  `kernels::shipped_sources`.
+  size (32, 64), entries per lane (1 to 32), decay form and admitted
+  column count: 52, part of `kernels::shipped_sources`.
 
 ### Packed quantisation blocks
 

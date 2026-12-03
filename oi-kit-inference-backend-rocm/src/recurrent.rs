@@ -10,9 +10,10 @@
 //! heads share one query/key head) are expanded to the value heads before
 //! the launch, as the backend's head expansion composes it; equal head
 //! counts are read as given. The kernel
-//! writes a new F32 state and a new output of the query's dtype; the
-//! incoming state is only read, so a state handle retained by a snapshot or
-//! transaction stays valid and unchanged. The call enqueues and returns
+//! writes a new F32 state (a strided view of key-minor storage, which the
+//! next call reads in whole lines) and a new output of the query's dtype;
+//! the incoming state is only read, so a state handle retained by a
+//! snapshot or transaction stays valid and unchanged. The call enqueues and returns
 //! without waiting, and it records no index status.
 //!
 //! A geometry with a zero dimension is rejected as invalid input, as the
