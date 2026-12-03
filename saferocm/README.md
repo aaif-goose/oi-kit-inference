@@ -981,12 +981,14 @@ module implement `Send` and `Sync` explicitly: HIP allows these opaque
 handles to be used from any host thread, and they are destroyed only on
 drop. Each stream creates its own hipBLASLt handle on its first product,
 because hipBLASLt does not allow a handle to be used on several streams at
-once; calls through a stream's handle are serialized. A handle holds
-device memory outside the allocator and its statistics (hipBLASLt
-allocates `HIPBLASLT_HANDLE_BYTES`, 33 MiB, when creating it; more as it
-plans products) until its stream is dropped and the stream's retiring
-work is released (a stream that failed keeps it for the rest of the
-process, since its work may never drain).
+once, and hipBLASLt 1.5 (ROCm 10.2) gives a handle Stream-K flag regions
+for at most 64 distinct streams, after which every Stream-K product on a
+further stream fails with `HIPBLAS_STATUS_INTERNAL_ERROR`; calls through a
+stream's handle are serialized. A handle holds device memory outside the
+allocator and its statistics (hipBLASLt allocates `HIPBLASLT_HANDLE_BYTES`,
+33 MiB, when creating it; more as it plans products) until its stream is
+dropped and the stream's retiring work is released (a stream that failed
+keeps it for the rest of the process, since its work may never drain).
 Dropping a stream whose products are still running synchronizes it before
 the handle is destroyed, a counted host wait in whichever thread drops the
 last reference; an idle stream is not waited for.
