@@ -2537,6 +2537,23 @@ pub trait RotaryOperator<T: Tensor>: Clone + Debug + Parameterized<T> {
         }
         T::concatenate(&pieces, -1, context)
     }
+
+    /// Rotates queries and keys over their complete final axes at the same
+    /// positions: `(forward_subspace(queries, Full), forward_subspace(keys,
+    /// Full))`. A backend may rotate both in one operation; each output
+    /// keeps the arithmetic and rounding of its own rotation.
+    fn forward_pair(
+        &mut self,
+        queries: &T,
+        keys: &T,
+        position: RotaryPosition<'_, T>,
+        context: &T::Context,
+    ) -> Result<(T, T), Error> {
+        Ok((
+            self.forward_subspace(queries, RotarySubspace::Full, position, context)?,
+            self.forward_subspace(keys, RotarySubspace::Full, position, context)?,
+        ))
+    }
 }
 
 /// Final-axis feature range selected for rotary position encoding.
