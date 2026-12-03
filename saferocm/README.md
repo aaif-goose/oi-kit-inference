@@ -427,6 +427,54 @@ formulas), and the product with `up`. Each step computes in `float`
 would, bounds and offset included. `GatedKernel` has one instantiation
 per dtype and rank bucket: 12.
 
+### Decode attention
+
+`decode_attention(keys, values, params)` computes scaled dot-product
+attention for one query position per sequence in one launch: queries
+`[batch, heads, 1, width]`, keys `[batch, kv_heads, keys, width]` and
+values `[batch, kv_heads, keys, value_width]` of one dtype (F32, F16 or
+BF16), read through any strides (so key/value cache views are used in
+place), with query head `h` reading key/value head `h / (heads /
+kv_heads)`. `DecodeAttentionParams` gives the scale, an optional softcap,
+an optional mask broadcastable to `[batch, heads, 1, keys]` (Bool or U8
+visibility, or an F32, F16 or BF16 additive mask), a first visible key
+(earlier keys are hidden, as a sliding window does), optional sinks (one
+F32, F16 or BF16 logit per head that joins the softmax and is dropped) and
+the work dtype: the input dtype or F32. The output is a new contiguous
+`[batch, heads, 1, value_width]` array of the input dtype. An empty key
+axis is accepted only with sinks (the output is then `-0.0`).
+
+- *Numeric rule.* With `r` rounding to the work dtype (kept as `float`):
+  score `s = r(scale * acc)` with `acc` the dot product accumulated in
+  `float` by fused multiply-adds; softcap `r(tanh(s * (1 / cap)) * cap)`;
+  a hidden key gives `-inf`, an additive mask `r(s + r(mask))`; with `m`
+  the maximum over the scores and the rounded sink and `z` the sum of
+  `exp(x - m)` over the same logits, the probability of key `j` is
+  `r(exp(s_j - m) / z)`, NaN for every key when `m` is not finite (a row
+  whose every logit is `-inf`, or a NaN or `+inf` logit, as for
+  `softmax`); the output is the `float` sum of probability times value,
+  `r` once more and then rounded to the input dtype. These are the
+  rounding points of the score product, softcap, mask, softmax and value
+  product run as separate operations in the work dtype, so the result is
+  in the accumulating class of those operations; it is not bit-identical
+  to them, because the summation orders below differ from hipBLASLt's and
+  from the reduction kernel's online max/sum.
+- *Order.* One block per query row (`batch * heads` rows, at most 32
+  blocks per multiprocessor, looping over further rows) of eight
+  wavefronts of the reported wavefront size. A score's `L` lanes (one per
+  16-byte chunk of a key row, rounded up to a power of two, at most the
+  wavefront size) fold
+  features `i % L == l` in ascending order from `-0` and merge pairwise by
+  shuffles; the block's threads fold the logits `j % threads == p` for the
+  maximum (exact) and the sum (from `0`, ascending) and merge pairwise in
+  shared memory; for the value product, lane `c % wave` of wavefront `w`
+  folds keys `j % waves == w` in ascending order from `-0` and the
+  wavefronts merge pairwise. The scores and probabilities of a row live
+  in an F32 scratch array of `rows * keys` elements allocated on the
+  stream.
+- `AttentionKernel` has one instantiation per input dtype and work dtype
+  (the input dtype, and F32 for F16 and BF16): 5.
+
 ### Matrix products and convolutions
 
 `Gemm::array_matmul` and `Gemm::array_matmul_into` (and `Array::matmul`,
