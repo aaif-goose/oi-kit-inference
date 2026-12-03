@@ -933,7 +933,11 @@ of the device; it does not exist in ROCm 7.14, so it is not used.
 addresses are stored as integers. Streams, events, `Function` and the loaded
 module implement `Send` and `Sync` explicitly: HIP allows these opaque
 handles to be used from any host thread, and they are destroyed only on
-drop. hipBLASLt calls through a device's handle are serialized.
+drop. hipBLASLt calls through a device's handle are serialized, and each
+product records a write of the handle, so products on different streams of
+one device run one after another on the device: hipBLASLt does not allow a
+handle to be used on several streams at once, and a separate handle per
+stream would hold about 30 MB of device memory each.
 
 ## Validation
 
