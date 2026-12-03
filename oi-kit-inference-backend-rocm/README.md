@@ -85,9 +85,9 @@ tensor, pipeline or expert parallel placement.
 ## Reproducibility
 
 The crate's own kernels (matrix-vector products, reductions,
-normalization, packed products and the tiled GEMM fallback) sum in
-orders fixed by shapes, dtypes and formats, so with one SDK a row's
-result does not depend on the device or on how many rows
+normalization, decode attention, packed products and the tiled GEMM
+fallback) sum in orders fixed by shapes, dtypes and formats, so with one
+SDK a row's result does not depend on the device or on how many rows
 share a launch. The limits:
 
 - Products with more than one row and more than one column run in
