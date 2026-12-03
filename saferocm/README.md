@@ -777,8 +777,10 @@ parallelizes across processes sharing the disk cache.
   dimension (`j * stride`, so a contiguous innermost axis reads
   coalesced) or, when the reduced axes do not merge, decomposed over up
   to eight dimensions. A group of a power-of-two number of threads
-  reduces one row and merges its lanes in shared memory with block
-  barriers, so nothing depends on the wavefront size. Segmented rows run in
+  reduces one row and merges its lanes pairwise, in shared memory with
+  block barriers across wavefronts and by shuffles within one; the
+  pairing is the same either way, so results do not depend on the
+  wavefront size. Segmented rows run in
   two launches: contiguous segments into partial states, then a merge of
   each row's partials. Softmax adds a final launch writing the elements
   from each row's state. Instantiations are keyed by kind, input dtype,

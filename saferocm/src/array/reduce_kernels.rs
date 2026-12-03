@@ -7,8 +7,9 @@
 //! up to eight reduced dimensions. A group of `group` threads (a power of
 //! two, independent of the wavefront size) reduces one row: lane `l`
 //! accumulates the elements `j = l, l + group, ...` of its range in
-//! ascending order, then the lanes merge pairwise in shared memory, lane
-//! `i` taking lane `i + s` for `s = group / 2, ..., 1`.
+//! ascending order, then the lanes merge pairwise (in shared memory across
+//! wavefronts, by shuffles within one), lane `i` taking lane `i + s` for
+//! `s = group / 2, ..., 1`.
 //!
 //! The launch stage is a runtime argument: 0 reduces whole rows into the
 //! outputs, 1 reduces contiguous segments of rows into partial states, 2
@@ -310,6 +311,20 @@ __device__ inline void saferocm_finish(
 #endif
 }
 
+/* `a / b` with `*rem = a % b` for nonnegative operands, in 32-bit
+   arithmetic when both fit: 64-bit division is a long instruction
+   sequence. */
+__device__ inline long long saferocm_divmod(long long a, long long b, long long* rem) {
+    if (((unsigned long long)a | (unsigned long long)b) <= 0xffffffffull) {
+        const unsigned int q = (unsigned int)a / (unsigned int)b;
+        *rem = (long long)((unsigned int)a - q * (unsigned int)b);
+        return q;
+    }
+    const long long q = a / b;
+    *rem = a - q * b;
+    return q;
+}
+
 __device__ inline long long saferocm_reduced_offset(
     const saferocm_reduce_geometry& g, const long long* strides, long long j)
 {
@@ -320,9 +335,11 @@ __device__ inline long long saferocm_reduced_offset(
     long long off = 0;
     long long rest = j;
     _Pragma("unroll") for (int d = RD - 1; d >= 0; --d) {
-        const long long idx = rest % g.rdims[d];
-        rest /= g.rdims[d];
-        off += idx * strides[d];
+        if (g.rdims[d] != 1) {
+            long long idx;
+            rest = saferocm_divmod(rest, g.rdims[d], &idx);
+            off += idx * strides[d];
+        }
     }
     return off;
 #endif
@@ -345,8 +362,11 @@ extern "C" __global__ void ENTRY(
         long long row = 0;
         long long seg = 0;
         if (active) {
-            row = stage == 2 ? v : v / segs;
-            seg = stage == 2 ? 0 : v % segs;
+            if (stage == 2) {
+                row = v;
+            } else {
+                row = saferocm_divmod(v, segs, &seg);
+            }
         }
         long long io = 0;
         long long o0 = 0;
@@ -354,11 +374,13 @@ extern "C" __global__ void ENTRY(
         {
             long long rest = row;
             _Pragma("unroll") for (int d = 7; d >= 0; --d) {
-                const long long idx = rest % g.kdims[d];
-                rest /= g.kdims[d];
-                io += idx * g.kin[d];
-                o0 += idx * g.kout0[d];
-                o1 += idx * g.kout1[d];
+                if (g.kdims[d] != 1) {
+                    long long idx;
+                    rest = saferocm_divmod(rest, g.kdims[d], &idx);
+                    io += idx * g.kin[d];
+                    o0 += idx * g.kout0[d];
+                    o1 += idx * g.kout1[d];
+                }
             }
         }
         const long long lo = seg * seg_len;
@@ -395,19 +417,37 @@ extern "C" __global__ void ENTRY(
                 }
             }
         }
-        saferocm_lanes[tid] = s;
-        __syncthreads();
-        for (int off = group >> 1; off > 0; off >>= 1) {
-            if (lane < off) {
-                saferocm_lanes[tid] = saferocm_merge(saferocm_lanes[tid], saferocm_lanes[tid + off]);
-            }
+        /* Rounds whose partner lies in another wavefront merge through
+           shared memory, the rest through shuffles; either way lane `i`
+           takes lane `i + off`. */
+        int off = group >> 1;
+        if (off >= warpSize) {
+            saferocm_lanes[tid] = s;
             __syncthreads();
+            for (; off >= warpSize; off >>= 1) {
+                if (lane < off) {
+                    saferocm_lanes[tid] =
+                        saferocm_merge(saferocm_lanes[tid], saferocm_lanes[tid + off]);
+                }
+                __syncthreads();
+            }
+            s = saferocm_lanes[tid];
+        }
+        const int width = group < warpSize ? group : warpSize;
+        for (; off > 0; off >>= 1) {
+            St other;
+            other.a = __shfl_down(s.a, off, width);
+            other.b = __shfl_down(s.b, off, width);
+            other.i = __shfl_down(s.i, off, width);
+            if (lane < off) {
+                s = saferocm_merge(s, other);
+            }
         }
         if (active && lane == 0) {
             if (stage == 1) {
-                part[v] = saferocm_lanes[tid];
+                part[v] = s;
             } else {
-                saferocm_finish(saferocm_lanes[tid], out0, out1, fin, row, o0, o1, n);
+                saferocm_finish(s, out0, out1, fin, row, o0, o1, n);
             }
         }
         __syncthreads();
