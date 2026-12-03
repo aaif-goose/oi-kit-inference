@@ -616,7 +616,12 @@ of at most `DEQUANTIZED_TILE_BYTES` into a transient F32 workspace and
 run the dense GEMM on each, in the dense product's order. The boundary
 is a function of the row count alone, and the two sides sum in different
 orders: a row's bits are the same for any count of 1 to 8 rows, but not
-between a launch of 8 rows and one of 9.
+between a launch of 8 rows and one of 9. `Gemm::packed_linear_rows` runs one F32
+input row through up to three matrices of one format in one launch,
+each with the direct kernel's fold, with the residual and gated
+epilogues of `linear_rows`; values are bit-identical to `packed_linear`
+followed by the separate operation for finite values; NaN results stay
+NaN.
 
 ### Matrix products and convolutions
 

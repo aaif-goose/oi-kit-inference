@@ -486,6 +486,114 @@ extern "C" __global__ void ENTRY(
 }
 "#;
 
+const PACKED_GROUPED: &str = r#"
+/* One input row through up to three packed matrices of one format in one
+   launch. Each group keeps the direct kernel's fold for one row; the
+   epilogue (`mode`) is 0 (store), 1 (`residual + value`) or 2 (the gated
+   value of this row's gate value and a second, up, matrix `w1` of the
+   same geometry). Values are F32, so the gated rounding points are the
+   identity. */
+typedef float C;
+#define ROUND(v) (v)
+#define F(name) name##f
+GATED_VALUE_TEXT
+struct saferocm_packed {
+    long long rows;
+    long long n;
+    long long units;
+    long long w_row;
+    long long x_row;
+    long long y_row;
+    int lanes;
+};
+struct saferocm_packed_set {
+    saferocm_packed g[3];
+    saferocm_gated gated;
+    int count;
+    int mode;
+    int block_end[3];
+};
+__device__ inline float saferocm_packed_dot(
+    const saferocm_u8* __restrict__ wr, const float* __restrict__ x, long long units, int lane,
+    int lanes)
+{
+    float acc = -0.0f;
+    for (long long u = lane; u < units; u += lanes) {
+        const long long block = u / UPB;
+        const int p = (int)(u - block * UPB);
+        float wv[UV];
+        saferocm_unit(wr + block * BB, p, wv);
+        const float* xr = x + block * BV;
+        _Pragma("unroll") for (int v = 0; v < UV; v += 4) {
+#if VEC
+            const float4 xv = *(const float4*)(xr + POS(p, v));
+            acc = fmaf(xv.x, wv[v], acc);
+            acc = fmaf(xv.y, wv[v + 1], acc);
+            acc = fmaf(xv.z, wv[v + 2], acc);
+            acc = fmaf(xv.w, wv[v + 3], acc);
+#else
+            _Pragma("unroll") for (int i = 0; i < 4; ++i) {
+                acc = fmaf(xr[POS(p, v + i)], wv[v + i], acc);
+            }
+#endif
+        }
+    }
+    return acc;
+}
+extern "C" __global__ void ENTRY(
+    const float* __restrict__ x, float* y0, const saferocm_u8* w0, const float* b0, float* y1,
+    const saferocm_u8* w1, const float* b1, float* y2, const saferocm_u8* w2, const float* b2,
+    const float* residual, saferocm_packed_set s)
+{
+    int grp = 0;
+    if (s.count > 1 && (int)blockIdx.x >= s.block_end[0]) {
+        grp = 1;
+    }
+    if (s.count > 2 && (int)blockIdx.x >= s.block_end[1]) {
+        grp = 2;
+    }
+    const saferocm_packed g = grp == 0 ? s.g[0] : (grp == 1 ? s.g[1] : s.g[2]);
+    float* y = grp == 0 ? y0 : (grp == 1 ? y1 : y2);
+    const saferocm_u8* w = grp == 0 ? w0 : (grp == 1 ? w1 : w2);
+    const float* bias = grp == 0 ? b0 : (grp == 1 ? b1 : b2);
+    const int first = grp == 0 ? 0 : s.block_end[grp - 1];
+    const long long block = (long long)blockIdx.x - first;
+    const long long blocks = (long long)s.block_end[grp] - first;
+    const int lanes = g.lanes;
+    const int lane = threadIdx.x % lanes;
+    const long long slots = blocks * (blockDim.x / lanes);
+    for (long long j = (block * blockDim.x + threadIdx.x) / lanes; j < g.rows; j += slots) {
+        float acc = saferocm_packed_dot(w + j * g.w_row, x, g.units, lane, lanes);
+        float up = 0.0f;
+        if (s.mode == 2) {
+            up = saferocm_packed_dot(w1 + j * g.w_row, x, g.units, lane, lanes);
+        }
+        for (int off = lanes >> 1; off > 0; off >>= 1) {
+            acc = acc + __shfl_down(acc, off, lanes);
+            if (s.mode == 2) {
+                up = up + __shfl_down(up, off, lanes);
+            }
+        }
+        if (lane == 0) {
+            float v = acc;
+            if (bias != nullptr) {
+                v = v + bias[j];
+            }
+            if (s.mode == 1) {
+                v = residual[j] + v;
+            } else if (s.mode == 2) {
+                float u = up;
+                if (b1 != nullptr) {
+                    u = u + b1[j];
+                }
+                v = saferocm_gated_value(v, u, s.gated);
+            }
+            y[j] = v;
+        }
+    }
+}
+"#;
+
 const PACKED_DEQUANTIZE: &str = r#"
 struct saferocm_dequantize {
     long long rows;
@@ -527,6 +635,9 @@ pub enum PackedKernel {
     },
     /// Decoding blocks to F32.
     Dequantize { format: BlockFormat },
+    /// The direct product of one input row through up to three matrices
+    /// of one format in one launch ([`Gemm::packed_linear_rows`]).
+    Grouped { format: BlockFormat, vector: bool },
 }
 
 /// Input row counts the direct kernel is instantiated for.
@@ -539,7 +650,26 @@ impl PackedKernel {
         static DEQUANTIZE_TEXT: OnceLock<String> = OnceLock::new();
         static DIRECT: OnceLock<SourceTable> = OnceLock::new();
         static DEQUANTIZE: OnceLock<SourceTable> = OnceLock::new();
+        static GROUPED_TEXT: OnceLock<String> = OnceLock::new();
+        static GROUPED: OnceLock<SourceTable> = OnceLock::new();
         match *self {
+            Self::Grouped { format, vector } => {
+                let text = GROUPED_TEXT.get_or_init(|| {
+                    format!(
+                        "{PACKED_COMMON}{}",
+                        PACKED_GROUPED.replace("GATED_VALUE_TEXT", super::GATED_VALUE)
+                    )
+                });
+                instantiated(
+                    &GROUPED,
+                    text,
+                    "saferocm_packed_grouped",
+                    &[
+                        ("FMT", TemplateArg::Int(format.code())),
+                        ("VEC", TemplateArg::Int(i64::from(vector))),
+                    ],
+                )
+            }
             Self::Direct {
                 format,
                 rows,
@@ -592,6 +722,9 @@ impl PackedKernel {
                 }
             }
             kernels.push(Self::Dequantize { format });
+            for vector in [false, true] {
+                kernels.push(Self::Grouped { format, vector });
+            }
         }
         kernels
     }
@@ -976,5 +1109,220 @@ impl Gemm {
         // when `vector` established their alignment.
         unsafe { function.launch(stream, config, &args)? };
         Ok(PackedPath::Direct { lanes })
+    }
+}
+
+/// One matrix of [`Gemm::packed_linear_rows`]: a packed matrix (U8 `[out,
+/// row_bytes]`) and an optional F32 `[out]` bias.
+#[derive(Clone, Copy, Debug)]
+pub struct PackedRowProjection<'a> {
+    pub blocks: &'a Array,
+    pub bias: Option<&'a Array>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct PackedSet {
+    geometry: [DirectGeometry; 3],
+    gated: super::GatedValues,
+    count: i32,
+    mode: i32,
+    block_end: [i32; 3],
+}
+
+impl KernelValue for PackedSet {}
+
+impl Gemm {
+    /// [`Gemm::packed_linear`] of one F32 input row (every dimension but
+    /// the last has extent 1) through up to three packed matrices of one
+    /// `format` in one launch, followed by the epilogue (see
+    /// [`super::RowEpilogue`]: a residual added to the F32 projection, or
+    /// the gated product of a gate and an up matrix of equal shape). Each
+    /// projection keeps the direct kernel's fold for one row, so every
+    /// value is bit-identical to `packed_linear` of the same operands and
+    /// the separate epilogue operation for finite values; NaN results stay
+    /// NaN.
+    pub fn packed_linear_rows(
+        &self,
+        stream: &Stream,
+        input: &Array,
+        format: BlockFormat,
+        projections: &[PackedRowProjection<'_>],
+        epilogue: super::RowEpilogue<'_>,
+    ) -> Result<Vec<Array>> {
+        const OP: &str = "packed_linear_rows";
+        let invalid = |reason: &str| Error::InvalidArgument(format!("{OP}: {reason}"));
+        if input.dtype != DType::F32 {
+            return Err(Error::DTypeMismatch {
+                op: OP,
+                expected: DType::F32,
+                found: input.dtype,
+            });
+        }
+        let rank = input.rank();
+        if rank == 0 || input.shape()[..rank - 1].iter().any(|&extent| extent != 1) {
+            return Err(invalid("the input must be one row"));
+        }
+        let columns = input.shape()[rank - 1];
+        let expected = match epilogue {
+            super::RowEpilogue::Plain => 1..=3,
+            super::RowEpilogue::Residual(_) => 1..=1,
+            super::RowEpilogue::Gated(_) => 2..=2,
+        };
+        if !expected.contains(&projections.len()) {
+            return Err(invalid("wrong number of projections for the epilogue"));
+        }
+        input.check_device(stream)?;
+        self.device().same_as(stream.device())?;
+        let mut packed = Vec::with_capacity(projections.len());
+        for projection in projections {
+            let geometry = packed_geometry(OP, projection.blocks, format, columns)?;
+            projection.blocks.check_device(stream)?;
+            if geometry.rows == 0 || geometry.offset % 2 != 0 || geometry.row_stride % 2 != 0 {
+                return Err(invalid(
+                    "packed rows must be nonempty and start at even byte offsets",
+                ));
+            }
+            if let Some(bias) = projection.bias {
+                if bias.dtype != DType::F32 || bias.shape() != [geometry.rows] {
+                    return Err(Error::ShapeMismatch {
+                        op: "packed_linear_rows bias",
+                        lhs: bias.shape().to_vec(),
+                        rhs: vec![geometry.rows],
+                    });
+                }
+                bias.check_device(stream)?;
+            }
+            packed.push(geometry);
+        }
+        let output_shape = |rows: usize| {
+            let mut shape = input.shape().to_vec();
+            *shape.last_mut().expect("rank checked") = rows;
+            shape
+        };
+        let mut set = PackedSet::default();
+        match epilogue {
+            super::RowEpilogue::Plain => {}
+            super::RowEpilogue::Residual(residual) => {
+                if residual.dtype != DType::F32
+                    || residual.shape() != output_shape(packed[0].rows).as_slice()
+                {
+                    return Err(invalid("the residual must be F32 of the output's shape"));
+                }
+                residual.check_device(stream)?;
+                set.mode = 1;
+            }
+            super::RowEpilogue::Gated(params) => {
+                if packed[0].rows != packed[1].rows
+                    || packed[0].row_stride != packed[1].row_stride
+                    || projections[0].bias.is_some() != projections[1].bias.is_some()
+                {
+                    return Err(invalid("gate and up matrices differ in geometry"));
+                }
+                set.gated = super::gated_values(&params)?;
+                set.mode = 2;
+            }
+        }
+        let x = input.contiguous(stream)?;
+        let biases = projections
+            .iter()
+            .map(|projection| {
+                projection
+                    .bias
+                    .map(|bias| bias.contiguous(stream))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let residual = match epilogue {
+            super::RowEpilogue::Residual(residual) => Some(residual.contiguous(stream)?),
+            _ => None,
+        };
+        let outputs = if set.mode == 2 { 1 } else { projections.len() };
+        let mut out = Vec::with_capacity(outputs);
+        for geometry in &packed[..outputs] {
+            out.push(Array::empty_on(
+                stream,
+                DType::F32,
+                &output_shape(geometry.rows),
+            )?);
+        }
+        let device = stream.device();
+        let lanes = direct_lanes(packed[0].units);
+        let block = eight_wavefronts(device);
+        let per_block = (block / lanes).max(1) as u64;
+        let x_offset = mul(x.layout.offset(), 4, "packed input offset")?;
+        let mut vector = (x.buffer.device_ptr() + x_offset).is_multiple_of(16);
+        let to_i64 = |value: usize| i64::try_from(value).map_err(|_| Error::Overflow(OP));
+        let mut blocks = 0u32;
+        let launched = if set.mode == 2 { 1 } else { projections.len() };
+        for (index, (geometry, projection)) in packed.iter().zip(projections).enumerate() {
+            vector &= !format.wide_loads()
+                || ((projection.blocks.buffer.device_ptr() + geometry.offset).is_multiple_of(16)
+                    && (geometry.rows <= 1 || geometry.row_stride.is_multiple_of(16)));
+            set.geometry[index] = DirectGeometry {
+                rows: to_i64(geometry.rows)?,
+                n: 1,
+                units: to_i64(geometry.units)?,
+                w_row: to_i64(geometry.row_stride)?,
+                x_row: 0,
+                y_row: to_i64(geometry.rows)?,
+                lanes: lanes as i32,
+            };
+            if index < launched {
+                blocks += (geometry.rows as u64)
+                    .div_ceil(per_block)
+                    .clamp(1, u64::from(blocks_per_multiprocessor(device, 32)))
+                    as u32;
+                set.block_end[index] = blocks as i32;
+            }
+        }
+        set.count = launched as i32;
+        let kernel = PackedKernel::Grouped { format, vector };
+        let (function, _) = device.load_kernel(kernel.source()?, &KernelCompiler::global())?;
+        let mut args = KernelArgs::new();
+        args.input_at(&x.buffer, x_offset)?;
+        for index in 0..3 {
+            match (projections.get(index), packed.get(index), biases.get(index)) {
+                (Some(projection), Some(geometry), Some(bias)) => {
+                    match out.get(index) {
+                        Some(output) => args.buffer_at(&output.buffer, 0)?,
+                        None => args.value(0u64),
+                    };
+                    args.input_at(&projection.blocks.buffer, geometry.offset)?;
+                    match bias {
+                        Some(bias) => args
+                            .input_at(&bias.buffer, mul(bias.layout.offset(), 4, "bias offset")?)?,
+                        None => args.value(0u64),
+                    };
+                }
+                _ => {
+                    args.value(0u64).value(0u64).value(0u64);
+                }
+            }
+        }
+        match &residual {
+            Some(residual) => args.input_at(
+                &residual.buffer,
+                mul(residual.layout.offset(), 4, "residual offset")?,
+            )?,
+            None => args.value(0u64),
+        };
+        args.value(set);
+        let config = LaunchConfig {
+            grid: [blocks, 1, 1],
+            block: [block, 1, 1],
+            shared_memory_bytes: 0,
+        };
+        // SAFETY: the kernel takes (x, then output, matrix and bias of each
+        // group, residual, set). Each group addresses what the direct
+        // kernel addresses for one row of its matrix (see `packed_direct`),
+        // reading the one contiguous input row; outputs are fresh
+        // contiguous F32 arrays of the group's rows. In gated mode the up
+        // matrix and bias are read with the gate's geometry, checked equal
+        // above; the residual holds the output's elements contiguously.
+        // Two-byte loads are aligned (even offsets and strides, checked);
+        // 16-byte loads only when `vector` established their alignment.
+        unsafe { function.launch(stream, config, &args)? };
+        Ok(out)
     }
 }
