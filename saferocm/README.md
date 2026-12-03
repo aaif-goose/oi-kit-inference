@@ -450,9 +450,9 @@ has at most 16 elements per lane, otherwise by all threads of the block
 over the block's rows.
 `ReduceOrder::Lanes(l)` uses `l` lanes; `Auto` uses the lanes of an
 unsegmented `Auto` reduction of that row length (`ceil(n / 4)` rounded up
-to a power of two, at most 256), on every device. So the mean of
-squares, mean and variance equal those of `reduce_ordered` (`MeanSquare`)
-and `moments_into` in the same order, except for rows of more than 4,096
+to a power of two, at most 256). So the mean of squares, mean and
+variance equal those of `reduce_ordered` (`MeanSquare`) and
+`moments_into` in the same order, except for rows of more than 4,096
 elements, which an `Auto` reduction cuts into segments. `rms_norm` forms `v = x * (1 / sqrt(mean + epsilon))` and
 `RmsNormScale` gives the output: `Unit` rounds `v` once; `Rounded` rounds
 `v`, multiplies by the weight converted to the input dtype and rounds
@@ -537,7 +537,7 @@ axis is accepted only with sinks (the output is then `-0.0`).
   from the reduction kernel's online max/sum.
 - *Order.* The summation tree of a query row depends only on the number
   of keys, the key and value widths and the input dtype, never on the
-  device (wavefront size, multiprocessor count) or on the number of rows.
+  device (wavefront size, multiprocessor count) or on the launch form.
   Keys are cut into chunks of 128 keys (for more than 4,096 keys, `128 *
   ceil(keys / 4096)` keys, at most 512); the last chunk also holds the
   sink. A score's `L` lanes (one per 16-byte chunk of a key row, rounded
@@ -550,18 +550,30 @@ axis is accepted only with sinks (the output is then `-0.0`).
   value row rounded up to a power of two, at most 256), ascending from
   `-0`, merged pairwise. Chunk normalizers and chunk value products are
   then added in ascending chunk order.
-- *Launches.* Blocks have 256 threads on every device. A row of one chunk
-  runs in one launch, one block per query row (at most 32 blocks per
-  multiprocessor, looping over further rows), with its scores in shared
-  memory. A row of more chunks runs in four launches over (row, chunk)
-  blocks: scores and chunk maxima, chunk normalizers under the row
-  maximum, probabilities and chunk value products, and the sum of the
-  chunk products; its scores live in an F32 scratch array of `rows *
-  keys` elements, with chunk statistics and products, allocated on the
-  stream. The device decides only the number of blocks.
+- *Forms.* `decode_attention_in` takes an `AttentionForm` (or selects one)
+  and reports the form that ran; every form gives the same bits. `Rows`:
+  one launch, one block of 256 threads per query row (at most 32 blocks
+  per multiprocessor, looping over further rows), scores in shared memory
+  up to 4,096 keys where they fit. `Split`: three launches that read each key/value head
+  once for all of its query heads (up to eight per block): scores and tile
+  maxima per (key/value head, tile of keys), each row's maximum and
+  normalizer, then probabilities and chunk value products per (key/value
+  head, chunk); the last block of a key/value head (an atomic counter)
+  adds the chunk products. `select_form` runs `Rows` while a row's keys
+  and values take at most `ROWS_FORM_BYTES` (256 KiB), otherwise `Split`;
+  this crossover only decides speed. The split form keeps the queries of
+  a pass and a tile of scores in shared memory, so for wide heads it can
+  need more than the device's queried limit per block; the selection then
+  runs `Rows` (which takes any width), and a forced `Split` fails with
+  `LaunchLimit`. This is a feasibility choice and changes no bits. Scratch (`rows * keys` scores, chunk
+  statistics, `rows * chunks * value_width` chunk products, counters) is
+  allocated on the stream when a form needs it. Keys and values are read
+  16 bytes at a time when both have unit feature strides, 16-byte aligned
+  rows and widths of whole 16-byte chunks, otherwise element by element in
+  the same order.
 - `AttentionKernel` has one instantiation per input dtype, work dtype (the
-  input dtype, and F32 for F16 and BF16) and phase (the one-launch form
-  and the four launches): 25.
+  input dtype, and F32 for F16 and BF16), phase (rows form, three split
+  launches) and load width: 40.
 
 ### Prompt attention
 
@@ -714,6 +726,33 @@ blocks per multiprocessor and a grid-stride loop with 64-bit indices.
 Launches go through `Function::launch`, so every buffer use is recorded
 on the stream's timeline.
 
+Summation orders of the crate's kernels (decode attention,
+`ReduceOrder::Auto` and `Lanes` reductions, normalization, the direct
+packed product, the matrix-vector kernel and the tiled GEMM kernel) are
+fixed by shapes, dtypes, formats and the documented constants above,
+not by the device: its multiprocessor count and wavefront size decide
+only how many blocks and launches run a fixed order (attention form,
+parallel or one-pass segments, grids) and never the order itself. On a
+device with wave-64 wavefronts decode attention runs blocks of 256
+threads (four wavefronts), while reductions, normalization, packed and
+matrix-vector launches run blocks of eight of the device's wavefronts
+(512 threads); every lane group is at most 32 threads wide or merges
+through shared memory in the same pairs, so the lane counts and the bits
+are those of a wave-32 device. A device with more or fewer
+multiprocessors runs the same chunks, segments, units and lanes with
+another grid. Choices that only affect speed (the attention form's
+`ROWS_FORM_BYTES`, the one-pass segment threshold of four groups per
+multiprocessor, batch and unroll factors) may be retuned per device
+without changing any result; `DIRECT_ROWS` is not one of them, since it
+is the boundary of two row classes. Not covered: products that run in
+hipBLASLt (its order is opaque and changes with the device architecture,
+the library version and the problem shape, including the number of
+rows; see the GEMM numerics), the row classes (one-row products against
+products of more rows, one-query attention against the composed
+attention, packed inputs of up to `DIRECT_ROWS` rows against more: the
+same row sums differently on the two sides of a boundary), and `exp`,
+`tanh`, `log` and `erf`, which come from the SDK's device math library.
+
 `ElementwiseKernel::catalogue` lists every instantiation and
 `ElementwiseKernel::source` gives its source, so `KernelCompiler::compile`
 can build all of them for any target without a device. The indexing
@@ -802,8 +841,11 @@ parallelizes across processes sharing the disk cache.
   segments), each reduced as `Lanes(256)` from its first element, and the
   segment results reduce as `Lanes(m)` in segment order, `m =
   ceil(segments / 4)` rounded up to a power of two, at most 256. The
-  device decides only the blocks. `ReduceOrder` is non-exhaustive so that
-  further documented orders can be added.
+  device decides only whether a row's segments run in parallel blocks
+  (two launches, when the rows alone give fewer than four groups per
+  multiprocessor) or one after another in one group (one launch, the
+  same order). `ReduceOrder` is non-exhaustive so that further documented
+  orders can be added.
 - **Kernel.** One template (`ReduceKernel`) separates kept axes, whose
   index is decomposed once per row over up to eight dimensions, from the
   reduced elements, which are addressed through one merged reduced
@@ -813,10 +855,10 @@ parallelizes across processes sharing the disk cache.
   reduces one row and merges its lanes pairwise, in shared memory with
   block barriers across wavefronts and by shuffles within one; the
   pairing is the same either way, so results do not depend on the
-  wavefront size. Segmented rows run in
-  two launches: contiguous segments into partial states, then a merge of
-  each row's partials. Softmax adds a final launch writing the elements
-  from each row's state. Instantiations are keyed by kind, input dtype,
+  wavefront size. Segmented rows run in two launches (segments into
+  partial states, then a merge of each row's partials) or in one launch
+  that does both for a row in one group. Softmax adds a final launch
+  writing the elements from each row's state. Instantiations are keyed by kind, input dtype,
   output dtype and reduced bucket (1 or 8): 256 in total.
 - **Ranking.** Along the last axis, `topk(k, largest, index)` returns the
   `k` first-ranked values and their indices, `sort(descending, index)`
