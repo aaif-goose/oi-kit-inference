@@ -6732,10 +6732,13 @@ where
             return norm.forward(hidden, context);
         };
         let index = self.schedule.operation(address.index())?.layer();
-        let path = format!("{}.layers.{}", self.args.parameter_root(), index);
         let cache = state
             .layer(self.geometry.state_index(index)?)
             .map_err(Error::backend)?;
+        if hidden.dim(1) == 1 && observer.is_noop() {
+            return body.forward(None, forward.attention_input(hidden, cache), context);
+        }
+        let path = format!("{}.layers.{}", self.args.parameter_root(), index);
         let mut observer = oi_kit_inference_runtime::BorrowedActivationObserver(observer);
         body.forward_observed(
             None,
