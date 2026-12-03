@@ -23,13 +23,16 @@ use oi_kit_inference_nn::{
     ProjectionInputObserver, Tensor, TensorElementType,
 };
 use saferocm::{
-    array::{ReduceOrder, RmsNormParams, RmsNormScale, RowEpilogue, RowProjection},
+    array::{
+        BlockFormat, PackedRowProjection, ReduceOrder, RmsNormParams, RmsNormScale, RowEpilogue,
+        RowProjection,
+    },
     DType,
 };
 
 use crate::{
     error::{invalid, unsupported},
-    quantized::{dequantized, packed_projection, packed_rows, weight_blocks},
+    quantized::{dequantized, packed_format, packed_projection, packed_rows, weight_blocks},
     tensor::{compute_dtype, element, native, promotion, require_float, wrap},
     RocmContext, RocmTensor,
 };
@@ -220,7 +223,8 @@ impl LinearOperator<RocmTensor> for RocmLinear {
 /// arithmetic) the native projection is exactly `Gemm::linear` on the
 /// stored operands, whose values `linear_rows` reproduces bit for bit, so
 /// each result equals the separate projection (and its epilogue) for
-/// finite values; NaN results stay NaN.
+/// finite values; NaN results stay NaN. Packed weights take
+/// [`packed_rows_projected`] instead.
 pub(crate) fn projected_rows(
     projections: &[&RocmLinear],
     input: &RocmTensor,
@@ -243,7 +247,7 @@ pub(crate) fn projected_rows(
                 .is_none_or(|bias| bias.as_ref().dtype() == dtype)
     };
     if !projections.iter().all(in_class) {
-        return Ok(None);
+        return packed_rows_projected(projections, input, epilogue, context);
     }
     let rows: Vec<RowProjection<'_>> = projections
         .iter()
@@ -260,6 +264,66 @@ pub(crate) fn projected_rows(
         .map(|output| wrap(Ok(output), context, "linear_rows"))
         .collect::<Result<Vec<_>, _>>()
         .map(Some)
+}
+
+/// [`projected_rows`] for packed weights through
+/// [`saferocm::Gemm::packed_linear_rows`]: an F32 input row, packed
+/// weights under native arithmetic and F32 biases, the product's values
+/// being exactly those of [`packed_projection`]. Plain projections of
+/// several formats run one launch per format; an epilogue needs one
+/// format. `None` outside that class.
+fn packed_rows_projected(
+    projections: &[&RocmLinear],
+    input: &RocmTensor,
+    epilogue: RowEpilogue<'_>,
+    context: &RocmContext,
+) -> Result<Option<Vec<RocmTensor>>, Error> {
+    let in_class = |projection: &&RocmLinear| {
+        projection.compute_element().is_none()
+            && projection.weight.as_ref().is_packed()
+            && projection
+                .bias
+                .as_ref()
+                .is_none_or(|bias| bias.as_ref().dtype() == DType::F32)
+    };
+    if input.dtype() != DType::F32 || !projections.iter().all(in_class) {
+        return Ok(None);
+    }
+    let formats = projections
+        .iter()
+        .map(|projection| packed_format(projection.weight.as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut groups: Vec<(BlockFormat, Vec<usize>)> = Vec::new();
+    for (index, &format) in formats.iter().enumerate() {
+        match groups.iter_mut().find(|(group, _)| *group == format) {
+            Some((_, members)) => members.push(index),
+            None => groups.push((format, vec![index])),
+        }
+    }
+    if groups.len() > 1 && !matches!(epilogue, RowEpilogue::Plain) {
+        return Ok(None);
+    }
+    let mut outputs: Vec<Option<RocmTensor>> = vec![None; projections.len()];
+    for (format, members) in groups {
+        let matrices: Vec<PackedRowProjection<'_>> = members
+            .iter()
+            .map(|&index| PackedRowProjection {
+                blocks: projections[index].weight.as_ref().array(),
+                bias: projections[index]
+                    .bias
+                    .as_ref()
+                    .map(|bias| bias.as_ref().array()),
+            })
+            .collect();
+        let results = context
+            .gemm()
+            .packed_linear_rows(context.stream(), input.array(), format, &matrices, epilogue)
+            .map_err(native(context, "packed_linear_rows"))?;
+        for (&index, result) in members.iter().zip(results) {
+            outputs[index] = Some(wrap(Ok(result), context, "packed_linear_rows")?);
+        }
+    }
+    Ok(Some(outputs.into_iter().flatten().collect()))
 }
 
 /// Vocabulary embedding and tied readout with a dense weight or a weight
