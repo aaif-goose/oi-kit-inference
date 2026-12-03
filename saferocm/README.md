@@ -280,7 +280,12 @@ view of a larger buffer.
   allocation whose byte span overlaps the destination without reading
   exactly the element written at each index, are rejected. Cross-stream
   ordering of reads and writes is automatic (see "Execution model"). The module documentation of `array` states the full
-  contract.
+  contract. `copy_pairs` performs up to four such copies (equal shapes,
+  one element size, destinations not sharing bytes and following
+  `copy_into`'s rules against every source) in one launch of
+  `CopyPairsKernel` (one instantiation per element width: 4), with each
+  pair's dimensions merged to at most four; a pair that keeps more copies
+  pair by pair.
 - **Indexing.** `take` (index select: the axis is replaced by the index
   array's shape), `take_along_axis`, `index_put` and `scatter_along_axis`
   (their inverses, writing into an existing array), `masked_scatter`,

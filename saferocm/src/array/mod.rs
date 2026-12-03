@@ -50,6 +50,7 @@
 mod arange;
 mod attention;
 mod conv;
+mod copy_pairs;
 mod gated;
 mod indexing;
 mod kernels;
@@ -90,6 +91,7 @@ pub use scalar::Scalar;
 pub use arange::ArangeKernel;
 pub use attention::{AttentionKernel, DecodeAttentionParams, ATTENTION_DTYPES};
 pub use conv::{Conv1dParams, Conv2dParams, ConvTranspose1dParams, CONV_WORKSPACE_LIMIT};
+pub use copy_pairs::{CopyPairsKernel, MAX_COPY_PAIRS};
 pub use gated::{GateActivation, GatedKernel, GatedParams, GATED_DTYPES};
 pub(crate) use indexing::poll_status_slabs;
 pub use linalg_kernels::{LinalgKernel, LINALG_DTYPES};
@@ -647,7 +649,7 @@ fn zeroed<T: Element>() -> T {
 /// destination addresses every element at most once, and an input in the
 /// same allocation either does not overlap the destination's byte span or
 /// reads, for every index, exactly the element written at that index.
-fn check_write(op: &'static str, dst: &Array, inputs: &[&Array]) -> Result<()> {
+pub(super) fn check_write(op: &'static str, dst: &Array, inputs: &[&Array]) -> Result<()> {
     if !dst.layout.is_non_overlapping() {
         return Err(Error::Layout {
             op,
@@ -901,7 +903,7 @@ unsafe fn prepare(
 /// Eight wavefronts per block, using the device's wavefront size (32 on
 /// RDNA, 64 on CDNA), and at most 32 blocks per multiprocessor; the
 /// kernels loop over any remaining elements.
-fn launch_config(device: &Device, n: usize) -> Result<LaunchConfig> {
+pub(super) fn launch_config(device: &Device, n: usize) -> Result<LaunchConfig> {
     let mut config = LaunchConfig::linear(n, eight_wavefronts(device))?;
     let limit = blocks_per_multiprocessor(device, 32);
     config.grid[0] = config.grid[0].min(limit);
