@@ -61,7 +61,7 @@ pub struct GatedKernel {
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
-struct GatedValues {
+pub(crate) struct GatedValues {
     gate_bound: f32,
     up_bound: f32,
     up_offset: f32,
@@ -98,6 +98,17 @@ typedef float C;
 #define ROUND(v) A_TO_F32(STORE(v))
 #define F(name) name##f
 #endif
+#define GATED_STORAGE A
+"#;
+
+/// `saferocm_gated` and `saferocm_gated_value`, the gated value of rounded
+/// operands, for kernels that define `C`, `ROUND` and `F` first, and
+/// `GATED_STORAGE`, the element type values are rounded to (`C` when it is
+/// not defined).
+pub(crate) const GATED_VALUE: &str = r#"
+#ifndef GATED_STORAGE
+#define GATED_STORAGE C
+#endif
 /* The product `a * b` of the GELU activations rounded to the storage type
    as the separate elementwise operator's store rounds it. An F16 product
    is converted without being held as a rounded `float` first, and the
@@ -130,6 +141,38 @@ __device__ inline C saferocm_gated_max(C a, C b) {
 __device__ inline C saferocm_gated_min(C a, C b) {
     return (a != a || b != b) ? a + b : (a < b ? a : b);
 }
+/* The gated value of a gate and `up` already rounded to the dtype, before
+   its final rounding. */
+__device__ inline C saferocm_gated_value(C g, C u, const saferocm_gated& p) {
+    if (p.flags & 1) {
+        g = ROUND(saferocm_gated_min(g, ROUND((C)p.gate_bound)));
+    }
+    if (p.flags & 2) {
+        u = ROUND(saferocm_gated_max(u, ROUND(-(C)p.up_bound)));
+        u = ROUND(saferocm_gated_min(u, ROUND((C)p.up_bound)));
+    }
+    if (p.flags & 4) {
+        u = ROUND(u + ROUND((C)p.up_offset));
+    }
+    if (p.activation == 1 || p.activation == 2) {
+        const C scaled = ROUND(g * ROUND((C)p.multiplier));
+        const C sigmoid = ROUND((C)1 / ((C)1 + F(exp)(-scaled)));
+        return p.activation == 2 ? ROUND(g * u) * sigmoid : ROUND(g * sigmoid) * u;
+    }
+    if (p.activation == 3) {
+        const C erf_term = (C)1 + F(erf)(g * (C)0.70710678118654752440);
+        return saferocm_gated_product<GATED_STORAGE>::round((C)0.5 * g, erf_term) * u;
+    }
+    if (p.activation == 4) {
+        const C tanh_term =
+            (C)1 + F(tanh)((C)0.79788456080286535588 * (g + (C)0.044715 * g * g * g));
+        return saferocm_gated_product<GATED_STORAGE>::round((C)0.5 * g, tanh_term) * u;
+    }
+    return ROUND(g / ((C)1 + F(exp)(-g))) * u;
+}
+"#;
+
+const GATED_KERNEL: &str = r#"
 extern "C" __global__ void ENTRY(
     A* out, const A* gate, const A* up, saferocm_gated p,
     unsigned long long n SAFEROCM_GEOMETRY_PARAM)
@@ -137,34 +180,7 @@ extern "C" __global__ void ENTRY(
     SAFEROCM_LOOP(n) {
         long long off[NOP];
         SAFEROCM_OFFSETS(i, off)
-        C g = LOAD(gate[off[1]]);
-        C u = LOAD(up[off[2]]);
-        if (p.flags & 1) {
-            g = ROUND(saferocm_gated_min(g, ROUND((C)p.gate_bound)));
-        }
-        if (p.flags & 2) {
-            u = ROUND(saferocm_gated_max(u, ROUND(-(C)p.up_bound)));
-            u = ROUND(saferocm_gated_min(u, ROUND((C)p.up_bound)));
-        }
-        if (p.flags & 4) {
-            u = ROUND(u + ROUND((C)p.up_offset));
-        }
-        C y;
-        if (p.activation == 1 || p.activation == 2) {
-            const C scaled = ROUND(g * ROUND((C)p.multiplier));
-            const C sigmoid = ROUND((C)1 / ((C)1 + F(exp)(-scaled)));
-            y = p.activation == 2 ? ROUND(g * u) * sigmoid : ROUND(g * sigmoid) * u;
-        } else if (p.activation == 3) {
-            const C erf_term = (C)1 + F(erf)(g * (C)0.70710678118654752440);
-            y = saferocm_gated_product<A>::round((C)0.5 * g, erf_term) * u;
-        } else if (p.activation == 4) {
-            const C tanh_term =
-                (C)1 + F(tanh)((C)0.79788456080286535588 * (g + (C)0.044715 * g * g * g));
-            y = saferocm_gated_product<A>::round((C)0.5 * g, tanh_term) * u;
-        } else {
-            y = ROUND(g / ((C)1 + F(exp)(-g))) * u;
-        }
-        out[off[0]] = STORE(y);
+        out[off[0]] = STORE(saferocm_gated_value(LOAD(gate[off[1]]), LOAD(up[off[2]]), p));
     }
 }
 "#;
@@ -175,7 +191,9 @@ impl GatedKernel {
         check_dtype(self.dtype)?;
         static TEXT: OnceLock<String> = OnceLock::new();
         static TABLE: OnceLock<SourceTable> = OnceLock::new();
-        let text = TEXT.get_or_init(|| format!("#define NOP 3\n{ARRAY_PRELUDE}{GATED_BODY}"));
+        let text = TEXT.get_or_init(|| {
+            format!("#define NOP 3\n{ARRAY_PRELUDE}{GATED_BODY}{GATED_VALUE}{GATED_KERNEL}")
+        });
         instantiated(
             &TABLE,
             text,
@@ -225,6 +243,40 @@ fn finite(value: f32) -> Result<f32> {
     }
 }
 
+/// The kernel values of `params`.
+pub(crate) fn gated_values(params: &GatedParams) -> Result<GatedValues> {
+    let mut values = GatedValues::default();
+    if let Some(bound) = params.gate_upper_bound {
+        values.gate_bound = finite(bound)?;
+        values.flags |= GATE_BOUND;
+    }
+    if let Some(bound) = params.up_absolute_bound {
+        values.up_bound = finite(bound)?;
+        values.flags |= UP_BOUND;
+    }
+    if finite(params.up_offset)? != 0.0 {
+        values.up_offset = params.up_offset;
+        values.flags |= UP_OFFSET;
+    }
+    values.activation = match params.activation {
+        GateActivation::Silu => 0,
+        GateActivation::Sigmoid {
+            multiplier,
+            multiply_first,
+        } => {
+            values.multiplier = finite(multiplier)?;
+            if multiply_first {
+                2
+            } else {
+                1
+            }
+        }
+        GateActivation::GeluErf => 3,
+        GateActivation::GeluTanh => 4,
+    };
+    Ok(values)
+}
+
 impl Array {
     /// The gated product of this gate and `up` (one float dtype: F32, F16,
     /// BF16 or F64; shapes broadcast together, any strides) as a new
@@ -252,35 +304,7 @@ impl Array {
         }
         self.check_device(stream)?;
         up.check_device(stream)?;
-        let mut values = GatedValues::default();
-        if let Some(bound) = params.gate_upper_bound {
-            values.gate_bound = finite(bound)?;
-            values.flags |= GATE_BOUND;
-        }
-        if let Some(bound) = params.up_absolute_bound {
-            values.up_bound = finite(bound)?;
-            values.flags |= UP_BOUND;
-        }
-        if finite(params.up_offset)? != 0.0 {
-            values.up_offset = params.up_offset;
-            values.flags |= UP_OFFSET;
-        }
-        values.activation = match params.activation {
-            GateActivation::Silu => 0,
-            GateActivation::Sigmoid {
-                multiplier,
-                multiply_first,
-            } => {
-                values.multiplier = finite(multiplier)?;
-                if multiply_first {
-                    2
-                } else {
-                    1
-                }
-            }
-            GateActivation::GeluErf => 3,
-            GateActivation::GeluTanh => 4,
-        };
+        let values = gated_values(params)?;
         let shape = broadcast_shapes("gated_product", self.shape(), up.shape())?;
         let out = Self::empty_on(stream, self.dtype, &shape)?;
         let n = out.element_count();

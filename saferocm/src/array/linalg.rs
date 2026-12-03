@@ -13,10 +13,12 @@ use crate::completion::Completion;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::gemm::{stored, Gemm, GemmPath, Operand, Problem};
+use crate::gemv::GroupEpilogue;
 use crate::stream::Stream;
 
 use super::{
-    broadcast_shapes, check_disjoint, element_count, Array, BinaryOp, Layout, Scalar, LINALG_DTYPES,
+    broadcast_shapes, check_disjoint, element_count, gated_values, Array, BinaryOp, GatedParams,
+    Layout, Scalar, LINALG_DTYPES,
 };
 
 impl Array {
@@ -426,4 +428,185 @@ fn merge_batch(shape: &[usize], layouts: &[Layout; 3]) -> (Vec<usize>, [Vec<i64>
         }
     }
     (dims, strides)
+}
+
+/// One projection of [`Gemm::linear_rows`]: an `[out, in]` weight and an
+/// optional `[out]` bias of the input's dtype.
+#[derive(Clone, Copy, Debug)]
+pub struct RowProjection<'a> {
+    pub weight: &'a Array,
+    pub bias: Option<&'a Array>,
+}
+
+/// What [`Gemm::linear_rows`] stores.
+#[derive(Clone, Copy, Debug)]
+pub enum RowEpilogue<'a> {
+    /// Each projection's `input @ weightᵀ + bias`, one array per
+    /// projection (at most [`MAX_ROW_PROJECTIONS`]).
+    Plain,
+    /// `residual + (input @ weightᵀ + bias)` for one projection, the
+    /// projection rounded to the dtype before the addition and the sum
+    /// rounded once: the values of a separate projection followed by an
+    /// elementwise addition. `residual` has the output's shape and dtype.
+    Residual(&'a Array),
+    /// The gated product (see [`Array::gated_product`]) of a gate and an up
+    /// projection with equal geometry, each rounded to the dtype first: the
+    /// values of two separate projections followed by the gated product.
+    Gated(GatedParams),
+}
+
+/// The most projections [`Gemm::linear_rows`] runs in one launch.
+pub const MAX_ROW_PROJECTIONS: usize = crate::gemv::MAX_GROUPS;
+
+impl Gemm {
+    /// Whether [`Gemm::linear_rows`] takes `input` (one row: every
+    /// dimension but the last has extent 1) under this policy.
+    pub fn takes_row(&self, input: &Array) -> bool {
+        let rank = input.rank();
+        rank > 0
+            && input.shape()[..rank - 1].iter().all(|&extent| extent == 1)
+            && input.shape()[rank - 1] > 0
+            && crate::kernels::FALLBACK_GEMM_DTYPES.contains(&input.dtype)
+            && self.policy().matrix_vector(1, 2).unwrap_or(false)
+    }
+
+    /// Affine projections `input @ weightᵀ + bias` of one input row (see
+    /// [`Gemm::takes_row`]) in one matrix-vector launch, each output `[...,
+    /// out]` as a new contiguous array, followed by the epilogue. Every
+    /// projection keeps the decomposition and fold of its own matrix-vector
+    /// launch ([`Gemm::linear`] of the same operands), so each projected
+    /// value is bit-identical to that call's.
+    pub fn linear_rows(
+        &self,
+        stream: &Stream,
+        input: &Array,
+        projections: &[RowProjection<'_>],
+        epilogue: RowEpilogue<'_>,
+    ) -> Result<Vec<Array>> {
+        let invalid = |reason: &str| Error::InvalidArgument(format!("linear_rows: {reason}"));
+        if !self.takes_row(input) {
+            return Err(invalid("the input is not one row of a matrix-vector dtype"));
+        }
+        let expected = match epilogue {
+            RowEpilogue::Plain => 1..=MAX_ROW_PROJECTIONS,
+            RowEpilogue::Residual(_) => 1..=1,
+            RowEpilogue::Gated(_) => 2..=2,
+        };
+        if !expected.contains(&projections.len()) {
+            return Err(invalid("wrong number of projections for the epilogue"));
+        }
+        let dtype = input.dtype;
+        let inner = input.shape()[input.rank() - 1];
+        input.check_device(stream)?;
+        self.device().same_as(stream.device())?;
+        let lhs = input.reshape(&[1, inner])?;
+        for projection in projections {
+            let weight = projection.weight;
+            if weight.rank() != 2 || weight.shape()[1] != inner || weight.shape()[0] == 0 {
+                return Err(Error::ShapeMismatch {
+                    op: "linear_rows",
+                    lhs: input.shape().to_vec(),
+                    rhs: weight.shape().to_vec(),
+                });
+            }
+            expect_dtype("linear_rows", dtype, weight.dtype)?;
+            weight.check_device(stream)?;
+            if let Some(bias) = projection.bias {
+                if bias.shape() != [weight.shape()[0]] {
+                    return Err(Error::ShapeMismatch {
+                        op: "linear_rows bias",
+                        lhs: bias.shape().to_vec(),
+                        rhs: vec![weight.shape()[0]],
+                    });
+                }
+                expect_dtype("linear_rows bias", dtype, bias.dtype)?;
+                bias.check_device(stream)?;
+            }
+        }
+        let output_shape = |weight: &Array| {
+            let mut shape = input.shape().to_vec();
+            *shape.last_mut().expect("rank checked") = weight.shape()[0];
+            shape
+        };
+        if let RowEpilogue::Gated(params) = epilogue {
+            if projections[0].weight.shape() != projections[1].weight.shape()
+                || projections[0].bias.is_some() != projections[1].bias.is_some()
+            {
+                return Err(invalid("gate and up projections differ in geometry"));
+            }
+            gated_values(&params)?;
+        }
+        if let RowEpilogue::Residual(residual) = epilogue {
+            let shape = output_shape(projections[0].weight);
+            if residual.shape() != shape.as_slice() {
+                return Err(Error::ShapeMismatch {
+                    op: "linear_rows residual",
+                    lhs: residual.shape().to_vec(),
+                    rhs: shape,
+                });
+            }
+            expect_dtype("linear_rows residual", dtype, residual.dtype)?;
+            residual.check_device(stream)?;
+        }
+        let mut weights = Vec::with_capacity(projections.len());
+        let mut biases = Vec::with_capacity(projections.len());
+        let mut outputs = Vec::with_capacity(projections.len());
+        for projection in projections {
+            weights.push(projection.weight.transpose(0, 1)?);
+            biases.push(
+                projection
+                    .bias
+                    .map(|bias| bias.contiguous(stream))
+                    .transpose()?,
+            );
+            outputs.push(Array::empty_on(
+                stream,
+                dtype,
+                &output_shape(projection.weight),
+            )?);
+        }
+        let residual = match epilogue {
+            RowEpilogue::Residual(residual) => Some(residual.contiguous(stream)?),
+            _ => None,
+        };
+        if let RowEpilogue::Gated(_) = epilogue {
+            outputs.truncate(1);
+        }
+        let targets = outputs
+            .iter()
+            .map(|output| output.reshape(&[1, output.shape()[output.rank() - 1]]))
+            .collect::<Result<Vec<_>>>()?;
+        let problems = weights
+            .iter()
+            .zip(&biases)
+            .enumerate()
+            .map(|(index, (rhs, bias))| {
+                let target = &targets[index.min(targets.len() - 1)];
+                Problem {
+                    dtype,
+                    m: 1,
+                    n: rhs.shape()[1],
+                    k: inner,
+                    batch: 1,
+                    a: operand(&lhs, lhs.layout.offset(), 0),
+                    b: operand(rhs, rhs.layout.offset(), 0),
+                    c: operand(target, target.layout.offset(), 0),
+                    alpha: 1.0,
+                    beta: 0.0,
+                    bias: bias
+                        .as_ref()
+                        .map(|bias| (&bias.buffer, bias.layout.offset())),
+                }
+            })
+            .collect::<Vec<_>>();
+        let group_epilogue = match (epilogue, &residual) {
+            (RowEpilogue::Residual(_), Some(residual)) => {
+                GroupEpilogue::Residual(&residual.buffer, residual.layout.offset())
+            }
+            (RowEpilogue::Gated(params), _) => GroupEpilogue::Gated(gated_values(&params)?),
+            _ => GroupEpilogue::Plain,
+        };
+        crate::gemv::launch_grouped(self.device(), stream, &problems, group_epilogue)?;
+        Ok(outputs)
+    }
 }

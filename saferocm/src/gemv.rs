@@ -41,6 +41,7 @@
 
 use std::sync::OnceLock;
 
+use crate::array::{GatedValues, GATED_VALUE};
 use crate::completion::Completion;
 use crate::device::Device;
 use crate::dtype::DType;
@@ -50,12 +51,13 @@ use crate::kernel::{
     KernelArgs, KernelCompiler, KernelSource, KernelValue, LaunchConfig, TemplateArg,
 };
 use crate::kernels::{instantiated, merge_steps, SourceTable, FALLBACK_GEMM_DTYPES, MERGE_LANES};
+use crate::memory::DeviceBuffer;
 use crate::stream::Stream;
 
 /// Bytes of one chunk: one 16-byte load.
 const CHUNK_BYTES: usize = 16;
 
-const GEMV_TEMPLATE: &str = r#"
+const GEMV_HEAD: &str = r#"
 #pragma clang fp contract(off)
 #if F64
 typedef double ACC;
@@ -82,6 +84,12 @@ __device__ inline float saferocm_float(float v) {
 #define UNROLL 8
 #else
 #define UNROLL 2
+#endif
+/* The same for two weight rows sharing the input chunks. */
+#if VEC
+#define UNROLL2 4
+#else
+#define UNROLL2 2
 #endif
 typedef unsigned int saferocm_u4 __attribute__((ext_vector_type(4)));
 /* One chunk as stored: CHUNK elements, 16 bytes. */
@@ -164,6 +172,60 @@ __device__ inline ACC saferocm_dot(
     }
     return acc;
 }
+/* saferocm_dot of two weight rows `wr` and `ur` against one input, with
+   the loads of both in flight together; each result is folded exactly as
+   saferocm_dot folds it. */
+__device__ inline void saferocm_dot2(
+    const T* wr, const T* ur, const T* xr, const saferocm_gemv& g, int lane, long long chunks,
+    ACC* acc_out, ACC* up_out)
+{
+    ACC acc = -(ACC)0;
+    ACC up = -(ACC)0;
+    const long long complete = g.k / CHUNK;
+    const long long step = g.lanes;
+    for (long long c = lane; c < complete; c += UNROLL2 * step) {
+        saferocm_raw wv[UNROLL2];
+        saferocm_raw uv[UNROLL2];
+        saferocm_raw xv[UNROLL2];
+        _Pragma("unroll") for (int u = 0; u < UNROLL2; ++u) {
+            const long long p = (c + u * step) * CHUNK;
+            if (c + u * step < complete) {
+                wv[u] = SAFEROCM_CHUNK(wr + p * g.w_col, g.w_col);
+                uv[u] = SAFEROCM_CHUNK(ur + p * g.w_col, g.w_col);
+                xv[u] = SAFEROCM_CHUNK(xr + p * g.x_stride, g.x_stride);
+            }
+        }
+        _Pragma("unroll") for (int u = 0; u < UNROLL2; ++u) {
+            if (c + u * step < complete) {
+                _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
+                    acc = FMA(LOAD(xv[u].t[i]), LOAD(wv[u].t[i]), acc);
+                }
+                _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
+                    up = FMA(LOAD(xv[u].t[i]), LOAD(uv[u].t[i]), up);
+                }
+            }
+        }
+    }
+    if (complete < chunks && lane == complete % step) {
+        const long long p = complete * CHUNK;
+        const int count = (int)(g.k - p);
+        const saferocm_raw wv = saferocm_scalar_load(wr + p * g.w_col, g.w_col, count);
+        const saferocm_raw uv = saferocm_scalar_load(ur + p * g.w_col, g.w_col, count);
+        const saferocm_raw xv = saferocm_scalar_load(xr + p * g.x_stride, g.x_stride, count);
+        _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
+            if (i < count) {
+                acc = FMA(LOAD(xv.t[i]), LOAD(wv.t[i]), acc);
+            }
+        }
+        _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
+            if (i < count) {
+                up = FMA(LOAD(xv.t[i]), LOAD(uv.t[i]), up);
+            }
+        }
+    }
+    *acc_out = acc;
+    *up_out = up;
+}
 __device__ inline void saferocm_store(
     T* y, const T* bias, const saferocm_gemv& g, long long z, long long j, ACC acc)
 {
@@ -177,7 +239,9 @@ __device__ inline void saferocm_store(
     }
     *out = STORE(v);
 }
-extern "C" __global__ void ENTRY(
+"#;
+
+const GEMV_ENTRY: &str = r#"extern "C" __global__ void ENTRY(
     T* y, const T* x, const T* w, const T* bias, saferocm_gemv g)
 {
     const int tid = threadIdx.x;
@@ -483,6 +547,144 @@ extern "C" __global__ void ENTRY(
 }
 "#;
 
+const GROUPED_ENTRY: &str = r#"
+/* Projections of one shared input row in one launch: up to three groups,
+   each with the geometry, lanes and fold of its own matrix-vector launch,
+   and an epilogue (`mode`): 0 stores each group's value; 1 stores
+   `residual + value`, the value rounded first; 2 computes a second dot
+   product per output from `w1` (the up projection, same geometry) and
+   stores the gated value of the two rounded results. */
+typedef ACC C;
+#define ROUND(v) LOAD(STORE(v))
+#define GATED_STORAGE T
+#if F64
+#define F(name) name
+#else
+#define F(name) name##f
+#endif
+GATED_VALUE_TEXT
+#define SAFEROCM_GROUPS 3
+struct saferocm_group_set {
+    saferocm_gemv g[SAFEROCM_GROUPS];
+    saferocm_gated gated;
+    int count;
+    int mode;
+    int block_end[SAFEROCM_GROUPS];
+};
+__device__ inline void saferocm_finish(
+    T* y, const T* bias, const T* up_bias, const T* residual, const saferocm_group_set& s,
+    const saferocm_gemv& g, long long z, long long j, ACC acc, ACC up)
+{
+    const long long at = z * g.y_batch + j * g.y_stride;
+    ACC v = (ACC)g.alpha * acc;
+    if (bias != nullptr) {
+        v = v + LOAD(bias[j * g.bias_stride]);
+    }
+    if (s.mode == 1) {
+        v = LOAD(residual[at]) + ROUND(v);
+    } else if (s.mode == 2) {
+        ACC u = (ACC)g.alpha * up;
+        if (up_bias != nullptr) {
+            u = u + LOAD(up_bias[j * g.bias_stride]);
+        }
+        v = saferocm_gated_value(ROUND(v), ROUND(u), s.gated);
+    }
+    y[at] = STORE(v);
+}
+extern "C" __global__ void ENTRY(
+    const T* x, T* y0, const T* w0, const T* b0, T* y1, const T* w1, const T* b1,
+    T* y2, const T* w2, const T* b2, const T* residual, saferocm_group_set s)
+{
+    int grp = 0;
+    if (s.count > 1 && (int)blockIdx.x >= s.block_end[0]) {
+        grp = 1;
+    }
+    if (s.count > 2 && (int)blockIdx.x >= s.block_end[1]) {
+        grp = 2;
+    }
+    const saferocm_gemv g = grp == 0 ? s.g[0] : (grp == 1 ? s.g[1] : s.g[2]);
+    T* y = grp == 0 ? y0 : (grp == 1 ? y1 : y2);
+    const T* w = grp == 0 ? w0 : (grp == 1 ? w1 : w2);
+    const T* bias = grp == 0 ? b0 : (grp == 1 ? b1 : b2);
+    const bool gated = s.mode == 2;
+    const int first = grp == 0 ? 0 : s.block_end[grp - 1];
+    const long long block = (long long)blockIdx.x - first;
+    const long long blocks = (long long)s.block_end[grp] - first;
+    const int tid = threadIdx.x;
+    const int lanes = g.lanes;
+    const long long chunks = (g.k + CHUNK - 1) / CHUNK;
+    if (g.wave_merge) {
+        const int lane = tid % lanes;
+        const long long slots = blocks * blockDim.x / lanes;
+        for (long long o = (block * blockDim.x + tid) / lanes; o < g.outputs; o += slots) {
+            const long long z = g.outputs == g.n ? 0 : o / g.n;
+            const long long j = o - z * g.n;
+            ACC acc;
+            ACC up = 0;
+            if (gated) {
+                saferocm_dot2(w + z * g.w_batch + j * g.w_row, w1 + z * g.w_batch + j * g.w_row,
+                              x + z * g.x_batch, g, lane, chunks, &acc, &up);
+            } else {
+                acc = saferocm_dot(w + z * g.w_batch + j * g.w_row, x + z * g.x_batch, g, lane, chunks);
+            }
+            for (int off = lanes >> 1; off > 0; off >>= 1) {
+                acc = acc + __shfl_down(acc, off, lanes);
+                if (gated) {
+                    up = up + __shfl_down(up, off, lanes);
+                }
+            }
+            if (lane == 0) {
+                saferocm_finish(y, bias, b1, residual, s, g, z, j, acc, up);
+            }
+        }
+        return;
+    }
+    extern __shared__ ACC saferocm_lanes[];
+    const int per_block = blockDim.x / lanes;
+    const int lane = g.columns ? tid / per_block : tid % lanes;
+    const int local = g.columns ? tid % per_block : tid / lanes;
+    for (long long first_output = block * per_block; first_output < g.outputs;
+         first_output += blocks * per_block) {
+        const long long o = first_output + local;
+        const bool active = o < g.outputs;
+        long long z = 0;
+        long long j = 0;
+        ACC acc = -(ACC)0;
+        ACC up = -(ACC)0;
+        if (active) {
+            z = g.outputs == g.n ? 0 : o / g.n;
+            j = o - z * g.n;
+            if (gated) {
+                saferocm_dot2(w + z * g.w_batch + j * g.w_row, w1 + z * g.w_batch + j * g.w_row,
+                              x + z * g.x_batch, g, lane, chunks, &acc, &up);
+            } else {
+                acc = saferocm_dot(w + z * g.w_batch + j * g.w_row, x + z * g.x_batch, g, lane, chunks);
+            }
+        }
+        ACC* state = saferocm_lanes + lane * per_block + local;
+        ACC* up_state = state + blockDim.x;
+        *state = acc;
+        if (gated) {
+            *up_state = up;
+        }
+        __syncthreads();
+        for (int off = lanes >> 1; off > 0; off >>= 1) {
+            if (lane < off) {
+                *state = *state + state[off * per_block];
+                if (gated) {
+                    *up_state = *up_state + up_state[off * per_block];
+                }
+            }
+            __syncthreads();
+        }
+        if (active && lane == 0) {
+            saferocm_finish(y, bias, b1, residual, s, g, z, j, *state, gated ? *up_state : up);
+        }
+        __syncthreads();
+    }
+}
+"#;
+
 /// Rows of one tile of the row-tiled kernel.
 pub(crate) const TILE_ROWS: usize = 8;
 
@@ -530,10 +732,11 @@ pub(crate) fn gemv_source(dtype: DType, vector: bool) -> Result<&'static KernelS
             "the matrix-vector kernel does not support {dtype}"
         )));
     }
+    static TEXT: OnceLock<String> = OnceLock::new();
     static TABLE: OnceLock<SourceTable> = OnceLock::new();
     instantiated(
         &TABLE,
-        GEMV_TEMPLATE,
+        TEXT.get_or_init(|| format!("{GEMV_HEAD}{GEMV_ENTRY}")),
         "saferocm_gemv",
         &[
             ("T", TemplateArg::Type(dtype)),
@@ -632,14 +835,15 @@ fn mapping<'a>(problem: &'a Problem<'a>) -> Mapping<'a> {
     }
 }
 
-/// Runs `problem` (`m == 1` or `n == 1`, see [`Problem`]'s invariants; any
-/// signed strides) as one launch and returns its completion and the lanes
-/// per output.
-pub(crate) fn launch(
-    device: &Device,
-    stream: &Stream,
-    problem: &Problem<'_>,
-) -> Result<(Completion, u32)> {
+/// The launch of one matrix-vector problem: its geometry, whether its
+/// operands allow 16-byte loads, and its block count.
+struct Plan {
+    geometry: Geometry,
+    vector: bool,
+    blocks: u32,
+}
+
+fn plan(device: &Device, problem: &Problem<'_>) -> Result<Plan> {
     let dtype = problem.dtype;
     let size = dtype.size();
     let map = mapping(problem);
@@ -651,11 +855,8 @@ pub(crate) fn launch(
     let block = block_threads(device);
     let (x, x_stride) = map.x;
     let (w, w_k, w_out) = map.w;
-    let address = |operand: &Operand<'_>| -> Result<usize> {
-        mul(operand.offset, size, "matrix-vector operand offset")
-    };
     let aligned = |operand: &Operand<'_>, extents: &[(usize, i64)]| -> Result<bool> {
-        let start = operand.buffer.device_ptr() + address(operand)?;
+        let start = operand.buffer.device_ptr() + address(operand, size)?;
         Ok(start.is_multiple_of(CHUNK_BYTES)
             && extents.iter().all(|&(extent, stride)| {
                 extent <= 1 || (stride.unsigned_abs() as usize * size).is_multiple_of(CHUNK_BYTES)
@@ -683,26 +884,56 @@ pub(crate) fn launch(
         columns: i32::from(columns),
         wave_merge: i32::from(wave_merge),
     };
-    let (function, _) = device.load_kernel(
-        gemv_source(dtype, w_vector && x_vector)?,
-        &KernelCompiler::global(),
-    )?;
+    let per_block = u64::from(block / lanes);
+    let blocks = (outputs as u64)
+        .div_ceil(per_block)
+        .clamp(1, u64::from(device.info().multiprocessor_count.max(1)) * 32);
+    Ok(Plan {
+        geometry,
+        vector: w_vector && x_vector,
+        blocks: blocks as u32,
+    })
+}
+
+fn address(operand: &Operand<'_>, size: usize) -> Result<usize> {
+    mul(operand.offset, size, "matrix-vector operand offset")
+}
+
+/// Runs `problem` (`m == 1` or `n == 1`, see [`Problem`]'s invariants; any
+/// signed strides) as one launch and returns its completion and the lanes
+/// per output.
+pub(crate) fn launch(
+    device: &Device,
+    stream: &Stream,
+    problem: &Problem<'_>,
+) -> Result<(Completion, u32)> {
+    let dtype = problem.dtype;
+    let size = dtype.size();
+    let map = mapping(problem);
+    let (x, _) = map.x;
+    let (w, _, _) = map.w;
+    let Plan {
+        geometry,
+        vector,
+        blocks,
+    } = plan(device, problem)?;
+    let lanes = geometry.lanes as u32;
+    let wave_merge = geometry.wave_merge != 0;
+    let block = block_threads(device);
+    let (function, _) =
+        device.load_kernel(gemv_source(dtype, vector)?, &KernelCompiler::global())?;
     let mut args = KernelArgs::new();
-    args.buffer_at(problem.c.buffer, address(&problem.c)?)?
-        .input_at(x.buffer, address(x)?)?
-        .input_at(w.buffer, address(w)?)?;
+    args.buffer_at(problem.c.buffer, address(&problem.c, size)?)?
+        .input_at(x.buffer, address(x, size)?)?
+        .input_at(w.buffer, address(w, size)?)?;
     match problem.bias {
         Some((buffer, offset)) => args.input_at(buffer, mul(offset, size, "bias offset")?)?,
         None => args.value(0u64),
     };
     args.value(geometry);
-    let per_block = u64::from(block / lanes);
-    let blocks = (outputs as u64)
-        .div_ceil(per_block)
-        .clamp(1, u64::from(device.info().multiprocessor_count.max(1)) * 32);
     let accumulator = if dtype == DType::F64 { 8 } else { 4 };
     let config = LaunchConfig {
-        grid: [blocks as u32, 1, 1],
+        grid: [blocks, 1, 1],
         block: [block, 1, 1],
         shared_memory_bytes: if wave_merge { 0 } else { block * accumulator },
     };
@@ -854,4 +1085,199 @@ pub(crate) fn launch_rows(
     // The shared memory holds one accumulator per thread.
     let completion = unsafe { function.launch(stream, config, &args)? };
     Ok((completion, lanes))
+}
+
+/// The most problems [`launch_grouped`] runs in one launch.
+pub(crate) const MAX_GROUPS: usize = 3;
+
+/// The epilogue of [`launch_grouped`].
+#[derive(Clone, Copy)]
+pub(crate) enum GroupEpilogue<'a> {
+    /// Each problem's value is stored as [`launch`] stores it.
+    Plain,
+    /// The one problem stores `residual + value` with the value rounded to
+    /// the dtype first; the residual (buffer, element offset) has the
+    /// output's layout.
+    Residual(&'a DeviceBuffer, usize),
+    /// The first problem is the gate, the second the up projection of the
+    /// same geometry; the gate problem's output receives the gated value
+    /// of the two rounded results. The second problem's output is unused.
+    Gated(GatedValues),
+}
+
+/// The matrix-vector grouped kernel for `dtype` with or without 16-byte
+/// loads.
+pub(crate) fn grouped_source(dtype: DType, vector: bool) -> Result<&'static KernelSource> {
+    if !FALLBACK_GEMM_DTYPES.contains(&dtype) {
+        return Err(Error::InvalidArgument(format!(
+            "the matrix-vector kernel does not support {dtype}"
+        )));
+    }
+    static TEXT: OnceLock<String> = OnceLock::new();
+    static TABLE: OnceLock<SourceTable> = OnceLock::new();
+    instantiated(
+        &TABLE,
+        TEXT.get_or_init(|| {
+            format!(
+                "{GEMV_HEAD}{}",
+                GROUPED_ENTRY.replace("GATED_VALUE_TEXT", GATED_VALUE)
+            )
+        }),
+        "saferocm_gemv_grouped",
+        &[
+            ("T", TemplateArg::Type(dtype)),
+            ("F64", TemplateArg::Int(i64::from(dtype == DType::F64))),
+            ("VEC", TemplateArg::Int(i64::from(vector))),
+        ],
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct GroupSet {
+    geometry: [Geometry; MAX_GROUPS],
+    gated: GatedValues,
+    count: i32,
+    mode: i32,
+    block_end: [i32; MAX_GROUPS],
+}
+
+impl KernelValue for GroupSet {}
+
+/// Runs up to [`MAX_GROUPS`] problems with `m == 1` that share their `x`
+/// operand (the same buffer, offset and stride) as one launch. Each output
+/// receives the value [`launch`] would compute for its problem: every
+/// problem keeps its own lanes and fold. See [`GroupEpilogue`] for what is
+/// stored.
+pub(crate) fn launch_grouped(
+    device: &Device,
+    stream: &Stream,
+    problems: &[Problem<'_>],
+    epilogue: GroupEpilogue<'_>,
+) -> Result<Completion> {
+    let invalid = |reason: &str| {
+        Err(Error::InvalidArgument(format!(
+            "grouped matrix-vector: {reason}"
+        )))
+    };
+    let Some(first) = problems.first() else {
+        return invalid("no problems");
+    };
+    if problems.len() > MAX_GROUPS {
+        return invalid("too many problems");
+    }
+    let dtype = first.dtype;
+    let size = dtype.size();
+    let shares_input = |problem: &Problem<'_>| {
+        problem.m == 1
+            && problem.batch == 1
+            && problem.dtype == dtype
+            && problem.k == first.k
+            && std::ptr::eq(problem.a.buffer, first.a.buffer)
+            && problem.a.offset == first.a.offset
+            && problem.a.col == first.a.col
+    };
+    if !problems.iter().all(shares_input) {
+        return invalid("problems must be single rows of one shared input");
+    }
+    let mut set = GroupSet::default();
+    let mut vector = true;
+    let mut blocks = 0u32;
+    let mut shared = false;
+    for (index, problem) in problems.iter().enumerate() {
+        let plan = plan(device, problem)?;
+        vector &= plan.vector;
+        shared |= plan.geometry.wave_merge == 0;
+        blocks = blocks
+            .checked_add(plan.blocks)
+            .filter(|&total| total <= i32::MAX as u32)
+            .ok_or(Error::Overflow("grouped matrix-vector blocks"))?;
+        set.geometry[index] = plan.geometry;
+        set.block_end[index] = blocks as i32;
+    }
+    set.count = problems.len() as i32;
+    let mut residual = None;
+    match epilogue {
+        GroupEpilogue::Plain => {}
+        GroupEpilogue::Residual(buffer, offset) => {
+            if problems.len() != 1 {
+                return invalid("a residual epilogue takes one problem");
+            }
+            set.mode = 1;
+            residual = Some((buffer, offset));
+        }
+        GroupEpilogue::Gated(values) => {
+            let (gate, up) = match problems {
+                [gate, up] => (gate, up),
+                _ => return invalid("a gated epilogue takes a gate and an up problem"),
+            };
+            let (g, u) = (set.geometry[0], set.geometry[1]);
+            if gate.n != up.n
+                || (g.w_row, g.w_col, g.bias_stride) != (u.w_row, u.w_col, u.bias_stride)
+                || gate.bias.is_some() != up.bias.is_some()
+            {
+                return invalid("gate and up projections differ in geometry");
+            }
+            set.mode = 2;
+            set.gated = values;
+            // The up problem runs inside the gate problem's blocks.
+            set.count = 1;
+            blocks = set.block_end[0] as u32;
+        }
+    }
+    let block = block_threads(device);
+    let (function, _) =
+        device.load_kernel(grouped_source(dtype, vector)?, &KernelCompiler::global())?;
+    let mut args = KernelArgs::new();
+    args.input_at(first.a.buffer, address(&first.a, size)?)?;
+    for index in 0..MAX_GROUPS {
+        match problems.get(index) {
+            Some(problem) => {
+                let map = mapping(problem);
+                let (w, _, _) = map.w;
+                if matches!(epilogue, GroupEpilogue::Gated(_)) && index == 1 {
+                    args.value(0u64);
+                } else {
+                    args.buffer_at(problem.c.buffer, address(&problem.c, size)?)?;
+                }
+                args.input_at(w.buffer, address(w, size)?)?;
+                match problem.bias {
+                    Some((buffer, offset)) => {
+                        args.input_at(buffer, mul(offset, size, "bias offset")?)?
+                    }
+                    None => args.value(0u64),
+                };
+            }
+            None => {
+                args.value(0u64).value(0u64).value(0u64);
+            }
+        }
+    }
+    match residual {
+        Some((buffer, offset)) => args.input_at(buffer, mul(offset, size, "residual offset")?)?,
+        None => args.value(0u64),
+    };
+    args.value(set);
+    let accumulator = if dtype == DType::F64 { 8 } else { 4 };
+    let copies = if set.mode == 2 { 2 } else { 1 };
+    let config = LaunchConfig {
+        grid: [blocks, 1, 1],
+        block: [block, 1, 1],
+        shared_memory_bytes: if shared {
+            block * accumulator * copies
+        } else {
+            0
+        },
+    };
+    // SAFETY: the kernel takes (x, then output, weight and bias of each
+    // group, residual, set). Each group addresses what its problem's
+    // matrix-vector launch addresses (see `launch`), all reading the one
+    // shared `x`; outputs are distinct fresh arrays that overlap no input.
+    // In gated mode the up weight and bias are read with the gate's
+    // geometry, which the check above found equal to their own. The
+    // residual is read at the output's addresses, within its buffer by the
+    // caller's contract. Shared memory holds one (gated: two) accumulators
+    // per thread.
+    let completion = unsafe { function.launch(stream, config, &args)? };
+    Ok(completion)
 }
