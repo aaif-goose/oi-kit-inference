@@ -220,9 +220,11 @@ impl StreamInner {
     ///
     /// Before that, the stream is ordered on the device after the conflicting
     /// work of other streams on the same resources: for a read, their pending
-    /// writes; for a write, every pending use. Conflicting work of a stream on
-    /// another device fails with [`Error::DeviceMismatch`] before anything is
-    /// enqueued.
+    /// writes; for a write, every pending use. Only uses recorded before the
+    /// check are seen, so a conflicting submission another thread makes at
+    /// the same time is not ordered with this one. Conflicting work of a
+    /// stream on another device fails with [`Error::DeviceMismatch`] before
+    /// anything is enqueued.
     pub(crate) fn submit<T>(
         self: &Arc<Self>,
         resources: &[(&dyn Tracked, Access)],

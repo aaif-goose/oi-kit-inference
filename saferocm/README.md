@@ -65,8 +65,13 @@ an error.
   pending write waits once. On a single stream the check finds nothing:
   one extra lock of the buffer's use record per operand and no event.
   Ordering is established against submissions that returned before this
-  one started; two threads that submit conflicting work at the same time
-  get one of the two orders. `EventStats::stream_orderings` counts the
+  one started. Conflicting submissions made at the same time from two
+  threads on two streams are not ordered with each other: their device
+  work may overlap, so a read can see a mix of old and new elements and
+  two writes can interleave. Callers that share a buffer across threads
+  hand it off: the producer's submission returns before the consumer's
+  starts (a lock, a channel, or waiting for its completion), as for any
+  data shared between threads. `EventStats::stream_orderings` counts the
   device-side waits this inserted. Buffers are device-local (every operation
   rejects operands of another device), so conflicts on device memory are
   always on one device. A pinned host buffer can be used from several
