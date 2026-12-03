@@ -607,6 +607,50 @@ value_width]` array of the input dtype.
 - `PromptAttentionKernel` has one instantiation per input dtype, work
   dtype, load width (16-byte or element) and value staging: 20.
 
+### Gated-delta scan
+
+`Array::gated_delta_scan(stream, &GatedDeltaScan { query, key, value,
+log_decay, beta, state })` runs the gated-delta recurrence of the Qwen3.5
+family's linear-attention layers over a sequence in one launch: query and
+key `[batch, sequence, heads, key_dim]`, value `[batch, sequence, heads,
+value_dim]`, beta `[batch, sequence, heads]`, log-decay `[batch, sequence,
+heads]` or one per key (`[batch, sequence, heads, key_dim]`), each F32,
+F16 or BF16 and read through any strides (broadcast heads included), and
+an optional F32 state `[batch, heads, key_dim, value_dim]` (zeros when
+absent). It returns a new contiguous F32 state and a new contiguous
+`[batch, sequence, heads, value_dim]` output of the query's dtype; the
+input state is never modified. Decode is a sequence of one position; zero
+positions copy the state.
+
+- *Numeric rule.* Per batch row, head and value column `j`, with `s[i] =
+  S[i][j]`, each position in order: `g = exp(x)`; `s[i] = s[i] * g`; `m =
+  dot(s, k)`; `d = (v - m) * beta`; `s[i] = s[i] + k[i] * d`; `o =
+  dot(s, q)`, rounded once to the output dtype. Each step is one
+  single-precision operation rounded to nearest even on inputs widened
+  exactly; nothing is fused into a multiply-add and subnormals are kept.
+  `exp` is the crate's own form built from such operations (Cody-Waite
+  reduction with `n = rint(x * log2 e)`, a degree-6 polynomial, an exact
+  two-step scaling by `2^n`; the module documentation lists every
+  constant and step), within 2.5 units of `2^-24` relative of the exact
+  value, so the rule is reproducible bit for bit on the host. Non-finite
+  values propagate through the operations as IEEE arithmetic says (`x =
+  -inf` gives `g = 0`, `+inf` gives `g = +inf`).
+- *Order.* `L` is the wavefront size the device reports. A column belongs
+  to one wavefront: lane `l` holds the state entries `i = l, l + L, ...`
+  in registers for the whole sequence, folds them in ascending order from
+  `+0` for both dot products, and the lanes merge by `acc + shuffle_xor(acc,
+  off)` for `off = L/2, ..., 1`, which leaves the same value in every lane.
+  The result depends only on `L` and the shapes, so decode step by step,
+  chunked prefill and one call over the sequence agree bit for bit.
+- *Launch.* Blocks of up to four columns (bounded by the device's
+  threads-per-block limit; this affects only scheduling), no shared
+  memory, the next position's inputs loaded while the current one is
+  computed. A lane holds up to `GATED_DELTA_MAX_HELD` (32) state entries,
+  rounded up to a power of two, so `key_dim` may be at most 32 times the
+  wavefront size. `GatedDeltaKernel` has one instantiation per wavefront
+  size (32, 64), entries per lane (1 to 32) and decay form: 24, part of
+  `kernels::shipped_sources`.
+
 ### Packed quantisation blocks
 
 `Gemm::packed_linear` multiplies F32 activations by a matrix stored as

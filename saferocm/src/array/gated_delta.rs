@@ -1,0 +1,608 @@
+//! The gated-delta recurrent scan (one-step decode and prefill) in one
+//! launch.
+//!
+//! For each batch row `b`, head `h` and value column `j` the scan runs, for
+//! positions `t = 0, 1, ...` in order, over the state column `s[i] =
+//! S[b, h, i, j]` (`i < key_dim`) with `k = key[b, t, h]`, `q = query[b,
+//! t, h]`, `v = value[b, t, h, j]`, `beta = beta[b, t, h]` and the decay
+//! `x = log_decay[b, t, h]` (or `log_decay[b, t, h, i]` per key):
+//!
+//! 1. `g = exp(x)` by the exponential below (once per position for a scalar
+//!    decay, once per key for a vector decay);
+//! 2. `s[i] = s[i] * g` for every key;
+//! 3. `m = dot(s, k)`;
+//! 4. `d = (v - m) * beta`, the difference rounded, then the product;
+//! 5. `s[i] = s[i] + k[i] * d` for every key, the product rounded, then the
+//!    sum;
+//! 6. `o = dot(s, q)`, rounded once to the output dtype and stored as
+//!    `output[b, t, h, j]`.
+//!
+//! The final `s` is stored, unrounded, as the new state. Every operation is
+//! one IEEE single-precision operation rounded to nearest, ties to even, on
+//! inputs widened exactly to `float`; nothing is contracted into a fused
+//! multiply-add and subnormal values are kept.
+//!
+//! *Dot products.* With `L` the wavefront size the device reports, a column
+//! is owned by the `L` lanes of one wavefront: lane `l` holds the keys `i =
+//! l, l + L, l + 2L, ...`. Each lane folds its keys in ascending order into
+//! an accumulator that starts at `+0` (`acc = acc + s[i] * k[i]`, the
+//! product rounded, then the sum); then for `off = L / 2, L / 4, ..., 1`
+//! every lane `l` replaces its partial by the sum of its own and lane `l ^
+//! off`'s. Addition is commutative, so every lane ends with the same value
+//! and the result is fixed by `L` and the shapes alone.
+//!
+//! *Exponential.* `exp(x)` is computed from rounded single-precision
+//! operations only, so the host can reproduce it: NaN returns itself; `x` is
+//! clamped to `[-104, 89]`; `n = rint(x * 1.44269504)` (ties to even); `r =
+//! (x - n * 0.693359375) - n * -2.12194440e-4`; with `z = r * r` and `P` the
+//! polynomial `((((1.9875691500e-4 * r + 1.3981999507e-3) * r +
+//! 8.3334519073e-3) * r + 4.1665795894e-2) * r + 1.6666665459e-1) * r +
+//! 5.0000001201e-1` evaluated in that order, `p = (P * z + r) + 1`; then
+//! with `n1 = n / 2` (truncated) and `n2 = n - n1`, the result is `(p *
+//! 2^n1) * 2^n2`, where the powers of two are exact, the first product is
+//! exact and the second rounds once (to a subnormal or zero when the result
+//! is that small, to infinity above the largest float).
+//!
+//! *Non-finite values* follow from the operations: NaN anywhere in a column
+//! propagates; `x = -inf` gives `g = +0`, so a finite state entry becomes
+//! `+-0` and an infinite one NaN; `x = +inf` gives `g = +inf`.
+//!
+//! Registers hold each lane's state entries for the whole launch, with its
+//! query and key elements and the next position's inputs, which are loaded
+//! while the current position is computed. Every load is of an element
+//! inside the given shapes. The state is read once (or taken as zeros) and
+//! a new contiguous state array is written; the input state is never
+//! modified. The kernel uses no shared memory.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use crate::dtype::DType;
+use crate::error::{hip_check, mul, Error, Result};
+use crate::kernel::{
+    KernelArgs, KernelCompiler, KernelSource, KernelValue, LaunchConfig, TemplateArg,
+};
+use crate::kernels::{instantiated, SourceTable};
+use crate::stream::Stream;
+
+use super::Array;
+
+/// The dtypes of the query, key, value, decay and beta inputs; each input
+/// may have its own. The state is F32.
+pub const GATED_DELTA_DTYPES: [DType; 3] = [DType::F32, DType::F16, DType::BF16];
+
+/// The most state entries one lane holds: the key width may be at most this
+/// many times the wavefront size.
+pub const GATED_DELTA_MAX_HELD: usize = 32;
+
+/// Wavefront sizes the kernel catalogue covers.
+const CATALOGUE_LANES: [u32; 2] = [32, 64];
+
+/// Columns (wavefronts) per block when the threads-per-block limit allows.
+/// It changes only the scheduling, never a value.
+const COLUMNS_PER_BLOCK: u32 = 4;
+
+const GATED_DELTA_BODY: &str = r#"
+#pragma clang fp contract(off)
+struct saferocm_gdn {
+    long long batch;
+    long long sequence;
+    long long heads;
+    long long keys;
+    long long values;
+    long long q[4];
+    long long k[4];
+    long long v[4];
+    long long d[4];
+    long long b[3];
+    long long s[4];
+    int q_type;
+    int k_type;
+    int v_type;
+    int d_type;
+    int b_type;
+    int has_state;
+};
+/* Element `index` of an F32 (0), F16 (1) or BF16 (2) array, widened. */
+__device__ inline float saferocm_gdn_load(const void* p, long long index, int type) {
+    if (type == 0) {
+        return ((const float*)p)[index];
+    }
+    if (type == 1) {
+        return (float)((const _Float16*)p)[index];
+    }
+    return saferocm_bf16_to_f32(((const saferocm_bf16*)p)[index]);
+}
+__device__ inline float saferocm_gdn_pow2(int e) {
+    return __builtin_bit_cast(float, (unsigned int)(e + 127) << 23);
+}
+__device__ inline float saferocm_gdn_exp(float x) {
+    if (x != x) {
+        return x;
+    }
+    x = x > 89.0f ? 89.0f : x;
+    x = x < -104.0f ? -104.0f : x;
+    const float n = __builtin_rintf(x * 1.44269504f);
+    const float r = (x - n * 0.693359375f) - n * -2.12194440e-4f;
+    float p = 1.9875691500e-4f;
+    p = p * r + 1.3981999507e-3f;
+    p = p * r + 8.3334519073e-3f;
+    p = p * r + 4.1665795894e-2f;
+    p = p * r + 1.6666665459e-1f;
+    p = p * r + 5.0000001201e-1f;
+    const float z = r * r;
+    p = (p * z + r) + 1.0f;
+    const int ni = (int)n;
+    const int n1 = ni / 2;
+    return (p * saferocm_gdn_pow2(n1)) * saferocm_gdn_pow2(ni - n1);
+}
+__device__ inline float saferocm_gdn_merge(float acc) {
+    _Pragma("unroll") for (int off = LANES / 2; off > 0; off >>= 1) {
+        acc = acc + __shfl_xor(acc, off, LANES);
+    }
+    return acc;
+}
+/* The output value as a rounded `float`, so the conversion to a 16-bit
+   type rounds the stored `float` once. */
+__device__ inline float saferocm_gdn_float(float v) {
+    __asm__ volatile("" : "+v"(v));
+    return v;
+}
+#if VECTOR
+#define DECAYS HELD
+#else
+#define DECAYS 1
+#endif
+struct saferocm_gdn_token {
+    float k[HELD];
+    float q[HELD];
+    float x[DECAYS];
+    float v;
+    float beta;
+};
+__device__ inline void saferocm_gdn_fetch(
+    saferocm_gdn_token& in, const saferocm_gdn& g, long long b, long long t, long long h,
+    long long j, int lane, const void* query, const void* key, const void* value,
+    const void* log_decay, const void* beta)
+{
+    const long long qb = b * g.q[0] + t * g.q[1] + h * g.q[2];
+    const long long kb = b * g.k[0] + t * g.k[1] + h * g.k[2];
+    const long long db = b * g.d[0] + t * g.d[1] + h * g.d[2];
+    _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+        const long long i = lane + (long long)r * LANES;
+        in.k[r] = 0.0f;
+        in.q[r] = 0.0f;
+        if (i < g.keys) {
+            in.k[r] = saferocm_gdn_load(key, kb + i * g.k[3], g.k_type);
+            in.q[r] = saferocm_gdn_load(query, qb + i * g.q[3], g.q_type);
+        }
+    }
+#if VECTOR
+    _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+        const long long i = lane + (long long)r * LANES;
+        in.x[r] = 0.0f;
+        if (i < g.keys) {
+            in.x[r] = saferocm_gdn_load(log_decay, db + i * g.d[3], g.d_type);
+        }
+    }
+#else
+    in.x[0] = saferocm_gdn_load(log_decay, db, g.d_type);
+#endif
+    in.v = saferocm_gdn_load(
+        value, b * g.v[0] + t * g.v[1] + h * g.v[2] + j * g.v[3], g.v_type);
+    in.beta = saferocm_gdn_load(beta, b * g.b[0] + t * g.b[1] + h * g.b[2], g.b_type);
+}
+extern "C" __global__ void ENTRY(
+    float* out_state, void* out, const void* query, const void* key, const void* value,
+    const void* log_decay, const void* beta, const float* state, saferocm_gdn g)
+{
+    const int lane = threadIdx.x % LANES;
+    const long long column =
+        (long long)blockIdx.x * (blockDim.x / LANES) + threadIdx.x / LANES;
+    if (column >= g.batch * g.heads * g.values) {
+        return;
+    }
+    const long long j = column % g.values;
+    const long long h = (column / g.values) % g.heads;
+    const long long b = column / g.values / g.heads;
+    float s[HELD];
+    _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+        const long long i = lane + (long long)r * LANES;
+        s[r] = 0.0f;
+        if (g.has_state && i < g.keys) {
+            s[r] = state[b * g.s[0] + h * g.s[1] + i * g.s[2] + j * g.s[3]];
+        }
+    }
+    saferocm_gdn_token cur;
+    saferocm_gdn_token next;
+    if (g.sequence > 0) {
+        saferocm_gdn_fetch(cur, g, b, 0, h, j, lane, query, key, value, log_decay, beta);
+    }
+    for (long long t = 0; t < g.sequence; ++t) {
+        if (t + 1 < g.sequence) {
+            saferocm_gdn_fetch(next, g, b, t + 1, h, j, lane, query, key, value, log_decay, beta);
+        }
+#if !VECTOR
+        const float decay = saferocm_gdn_exp(cur.x[0]);
+#endif
+        float acc = 0.0f;
+        _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+            if (lane + (long long)r * LANES < g.keys) {
+#if VECTOR
+                s[r] = s[r] * saferocm_gdn_exp(cur.x[r]);
+#else
+                s[r] = s[r] * decay;
+#endif
+                acc = acc + s[r] * cur.k[r];
+            }
+        }
+        const float m = saferocm_gdn_merge(acc);
+        const float d = (cur.v - m) * cur.beta;
+        acc = 0.0f;
+        _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+            if (lane + (long long)r * LANES < g.keys) {
+                s[r] = s[r] + cur.k[r] * d;
+                acc = acc + s[r] * cur.q[r];
+            }
+        }
+        const float o = saferocm_gdn_merge(acc);
+        if (lane == 0) {
+            const long long at = ((b * g.sequence + t) * g.heads + h) * g.values + j;
+            if (g.q_type == 0) {
+                ((float*)out)[at] = o;
+            } else if (g.q_type == 1) {
+                ((_Float16*)out)[at] = (_Float16)saferocm_gdn_float(o);
+            } else {
+                ((saferocm_bf16*)out)[at] = saferocm_bf16_from_f32(o);
+            }
+        }
+        if (t + 1 < g.sequence) {
+            cur = next;
+        }
+    }
+    _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+        const long long i = lane + (long long)r * LANES;
+        if (i < g.keys) {
+            out_state[((b * g.heads + h) * g.keys + i) * g.values + j] = s[r];
+        }
+    }
+}
+"#;
+
+/// One instantiation of the scan kernel: the wavefront size it runs on, the
+/// state entries each lane holds (a power of two) and whether the decay is
+/// one value per head or one per key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GatedDeltaKernel {
+    pub lanes: u32,
+    pub held: u32,
+    pub vector_decay: bool,
+}
+
+impl GatedDeltaKernel {
+    /// The kernel for `keys` key elements on a device of wavefront size
+    /// `lanes`.
+    pub fn for_shape(lanes: u32, keys: usize, vector_decay: bool) -> Result<Self> {
+        if !lanes.is_power_of_two() || lanes > 64 {
+            return Err(invalid(format!("unsupported wavefront size {lanes}")));
+        }
+        let held = keys.div_ceil(lanes as usize).max(1).next_power_of_two();
+        if held > GATED_DELTA_MAX_HELD {
+            return Err(invalid(format!(
+                "{keys} key elements exceed {GATED_DELTA_MAX_HELD} per lane at {lanes} lanes"
+            )));
+        }
+        Ok(Self {
+            lanes,
+            held: held as u32,
+            vector_decay,
+        })
+    }
+
+    /// The kernel source, instantiated once per process.
+    pub fn source(&self) -> Result<&'static KernelSource> {
+        static TABLE: OnceLock<SourceTable> = OnceLock::new();
+        instantiated(
+            &TABLE,
+            GATED_DELTA_BODY,
+            "saferocm_gated_delta",
+            &[
+                ("LANES", TemplateArg::Int(i64::from(self.lanes))),
+                ("HELD", TemplateArg::Int(i64::from(self.held))),
+                ("VECTOR", TemplateArg::Int(i64::from(self.vector_decay))),
+            ],
+        )
+    }
+
+    /// Every instantiation for wavefronts of 32 and 64 lanes, for
+    /// ahead-of-time compilation.
+    pub fn catalogue() -> Vec<GatedDeltaKernel> {
+        let mut kernels = Vec::new();
+        for lanes in CATALOGUE_LANES {
+            let mut held = 1;
+            while held <= GATED_DELTA_MAX_HELD as u32 {
+                for vector_decay in [false, true] {
+                    kernels.push(Self {
+                        lanes,
+                        held,
+                        vector_decay,
+                    });
+                }
+                held *= 2;
+            }
+        }
+        kernels
+    }
+}
+
+/// The inputs of [`Array::gated_delta_scan`].
+#[derive(Clone, Copy, Debug)]
+pub struct GatedDeltaScan<'a> {
+    /// `[batch, sequence, heads, key_dim]`.
+    pub query: &'a Array,
+    /// `[batch, sequence, heads, key_dim]`.
+    pub key: &'a Array,
+    /// `[batch, sequence, heads, value_dim]`.
+    pub value: &'a Array,
+    /// `[batch, sequence, heads]`, or `[batch, sequence, heads, key_dim]`
+    /// for one decay per key.
+    pub log_decay: &'a Array,
+    /// `[batch, sequence, heads]`.
+    pub beta: &'a Array,
+    /// F32 `[batch, heads, key_dim, value_dim]`; zeros when absent.
+    pub state: Option<&'a Array>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct ScanGeometry {
+    batch: i64,
+    sequence: i64,
+    heads: i64,
+    keys: i64,
+    values: i64,
+    q: [i64; 4],
+    k: [i64; 4],
+    v: [i64; 4],
+    d: [i64; 4],
+    b: [i64; 3],
+    s: [i64; 4],
+    q_type: i32,
+    k_type: i32,
+    v_type: i32,
+    d_type: i32,
+    b_type: i32,
+    has_state: i32,
+}
+
+impl KernelValue for ScanGeometry {}
+
+fn invalid(reason: String) -> Error {
+    Error::InvalidArgument(format!("gated_delta_scan: {reason}"))
+}
+
+fn type_code(dtype: DType) -> Result<i32> {
+    match dtype {
+        DType::F32 => Ok(0),
+        DType::F16 => Ok(1),
+        DType::BF16 => Ok(2),
+        dtype => Err(Error::UnsupportedDType {
+            op: "gated_delta_scan",
+            dtype,
+        }),
+    }
+}
+
+/// The device's threads-per-block limit, queried from the runtime once per
+/// device.
+fn max_threads_per_block(ordinal: i32) -> Result<u32> {
+    static LIMITS: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
+    let mut limits = LIMITS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(&known) = limits.get(&ordinal) {
+        return Ok(known);
+    }
+    let hip = crate::sys::hip()?;
+    let mut value = 0;
+    // SAFETY: valid out-pointer and attribute; the ordinal is that of an
+    // opened device.
+    hip_check(
+        unsafe {
+            hip.hipDeviceGetAttribute(
+                &mut value,
+                crate::sys::hipDeviceAttributeMaxThreadsPerBlock,
+                ordinal,
+            )
+        },
+        "hipDeviceGetAttribute",
+    )?;
+    let known = u32::try_from(value).unwrap_or(0);
+    limits.insert(ordinal, known);
+    Ok(known)
+}
+
+impl Array {
+    /// The gated-delta recurrent scan over a sequence, in one launch: the
+    /// new state (a fresh contiguous F32 `[batch, heads, key_dim,
+    /// value_dim]` array) and the per-position output (a fresh contiguous
+    /// `[batch, sequence, heads, value_dim]` array of the query's dtype).
+    ///
+    /// Query, key, value, decay and beta are each F32, F16 or BF16 and are
+    /// read through any strides (broadcast heads included); the optional
+    /// state is F32 with any strides and is not modified. Decode is a
+    /// sequence of one position; a sequence of zero positions returns a
+    /// copy of the state (zeros when absent) and an empty output. The
+    /// arithmetic is the rule of this module's documentation with `L` the
+    /// device's wavefront size, so a scan split into consecutive calls,
+    /// each continuing from the previous state, gives the same state and
+    /// outputs bit for bit as one call over the whole sequence. Key widths
+    /// above [`GATED_DELTA_MAX_HELD`] times the wavefront size are
+    /// rejected.
+    pub fn gated_delta_scan(stream: &Stream, scan: &GatedDeltaScan<'_>) -> Result<(Array, Array)> {
+        let GatedDeltaScan {
+            query,
+            key,
+            value,
+            log_decay,
+            beta,
+            state,
+        } = *scan;
+        let [batch, sequence, heads, keys] = *query.shape() else {
+            return Err(invalid(format!(
+                "query must have four axes, got {:?}",
+                query.shape()
+            )));
+        };
+        let values = match *value.shape() {
+            [b, s, h, v] if [b, s, h] == [batch, sequence, heads] => v,
+            _ => {
+                return Err(invalid(format!(
+                    "value shape {:?} does not match query {:?}",
+                    value.shape(),
+                    query.shape()
+                )))
+            }
+        };
+        if key.shape() != query.shape() {
+            return Err(invalid(format!(
+                "key shape {:?} differs from query {:?}",
+                key.shape(),
+                query.shape()
+            )));
+        }
+        let groups = [batch, sequence, heads];
+        if beta.shape() != groups {
+            return Err(invalid(format!(
+                "beta shape {:?}, expected {groups:?}",
+                beta.shape()
+            )));
+        }
+        let vector_decay = log_decay.shape() == query.shape();
+        if !vector_decay && log_decay.shape() != groups {
+            return Err(invalid(format!(
+                "decay shape {:?}, expected {groups:?} or {:?}",
+                log_decay.shape(),
+                query.shape()
+            )));
+        }
+        let state_shape = [batch, heads, keys, values];
+        if let Some(state) = state {
+            if state.dtype() != DType::F32 {
+                return Err(Error::DTypeMismatch {
+                    op: "gated_delta_scan",
+                    expected: DType::F32,
+                    found: state.dtype(),
+                });
+            }
+            if state.shape() != state_shape {
+                return Err(invalid(format!(
+                    "state shape {:?}, expected {state_shape:?}",
+                    state.shape()
+                )));
+            }
+            state.check_device(stream)?;
+        }
+        let codes = [
+            type_code(query.dtype())?,
+            type_code(key.dtype())?,
+            type_code(value.dtype())?,
+            type_code(log_decay.dtype())?,
+            type_code(beta.dtype())?,
+        ];
+        for input in [query, key, value, log_decay, beta] {
+            input.check_device(stream)?;
+        }
+        let device = stream.device();
+        let lanes = device.info().warp_size;
+        let kernel = GatedDeltaKernel::for_shape(lanes, keys, vector_decay)?;
+        let new_state = Self::empty_on(stream, DType::F32, &state_shape)?;
+        let output = Self::empty_on(stream, query.dtype(), &[batch, sequence, heads, values])?;
+        let columns = batch
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(values))
+            .filter(|&n| i64::try_from(n).is_ok())
+            .ok_or(Error::Overflow("gated_delta_scan columns"))?;
+        if columns == 0 {
+            return Ok((new_state, output));
+        }
+        let max_threads = max_threads_per_block(device.ordinal())?;
+        let per_block = COLUMNS_PER_BLOCK
+            .min(max_threads / lanes)
+            .min(u32::try_from(columns).unwrap_or(u32::MAX));
+        if per_block == 0 {
+            return Err(invalid(format!(
+                "a wavefront of {lanes} exceeds {max_threads} threads per block"
+            )));
+        }
+        let blocks = u32::try_from(columns.div_ceil(per_block as usize))
+            .map_err(|_| Error::Overflow("gated_delta_scan grid"))?;
+        let strides4 = |array: &Array| -> [i64; 4] {
+            let s = array.strides();
+            [s[0], s[1], s[2], s[3]]
+        };
+        let decay_strides = if vector_decay {
+            strides4(log_decay)
+        } else {
+            let s = log_decay.strides();
+            [s[0], s[1], s[2], 0]
+        };
+        let geometry = ScanGeometry {
+            batch: batch as i64,
+            sequence: sequence as i64,
+            heads: heads as i64,
+            keys: keys as i64,
+            values: values as i64,
+            q: strides4(query),
+            k: strides4(key),
+            v: strides4(value),
+            d: decay_strides,
+            b: {
+                let s = beta.strides();
+                [s[0], s[1], s[2]]
+            },
+            s: state.map_or([0; 4], strides4),
+            q_type: codes[0],
+            k_type: codes[1],
+            v_type: codes[2],
+            d_type: codes[3],
+            b_type: codes[4],
+            has_state: i32::from(state.is_some()),
+        };
+        let (function, _) = device.load_kernel(kernel.source()?, &KernelCompiler::global())?;
+        let offset = |array: &Array| {
+            mul(
+                array.layout.offset(),
+                array.dtype.size(),
+                "gated_delta_scan offset",
+            )
+        };
+        let mut args = KernelArgs::new();
+        args.buffer_at(&new_state.buffer, 0)?
+            .buffer_at(&output.buffer, 0)?;
+        for input in [query, key, value, log_decay, beta] {
+            args.input_at(&input.buffer, offset(input)?)?;
+        }
+        match state {
+            Some(state) => args.input_at(&state.buffer, offset(state)?)?,
+            None => args.value(0u64),
+        };
+        args.value(geometry);
+        let config = LaunchConfig {
+            grid: [blocks, 1, 1],
+            block: [per_block * lanes, 1, 1],
+            shared_memory_bytes: 0,
+        };
+        // SAFETY: the kernel takes (out_state, out, query, key, value,
+        // log_decay, beta, state, geometry). Wavefront `c < batch * heads *
+        // value_dim` of the grid owns column `c` and writes only its
+        // elements of the two fresh contiguous outputs, of the shapes the
+        // geometry gives; the other wavefronts return at once. Inputs are
+        // read only at indices inside their checked shapes through their
+        // own strides, which an `Array` invariant keeps inside their
+        // buffers; the state is read only when present. No shared memory.
+        unsafe { function.launch(stream, config, &args)? };
+        Ok((new_state, output))
+    }
+}
