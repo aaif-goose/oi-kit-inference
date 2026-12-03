@@ -136,13 +136,13 @@ impl<'a> HostScoreRow<'a> {
                 continue;
             }
             if !score.is_finite() {
-                return Err(invalid("non-finite score in the admitted vocabulary"));
+                return Err(GreedyOutcome::NonFinite.failure());
             }
             if best.is_none_or(|(_, maximum)| score > maximum) {
                 best = Some((index as u32, score));
             }
         }
-        best.ok_or_else(|| invalid("no finite score in the admitted vocabulary"))
+        best.ok_or_else(|| GreedyOutcome::Empty.failure())
     }
 
     pub(super) fn top_k_threshold(
@@ -339,6 +339,39 @@ pub(super) fn exclude_below(scores: &mut [f32], threshold: f32) {
     for score in scores {
         if *score < threshold {
             *score = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// Greedy selection over the admitted scores of one row, wherever it was
+/// evaluated. The rule is that of every host sampling step: negative
+/// infinity excludes a token, NaN or positive infinity among the admitted
+/// scores is an error, and otherwise the first of the largest admitted
+/// scores wins (`-0` equals `+0`). Scores a filter does not admit take no
+/// part, whatever their values, NaN and infinities included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GreedyOutcome {
+    /// The selected token.
+    Token(u32),
+    /// An admitted score is NaN or positive infinity.
+    NonFinite,
+    /// Every admitted score is negative infinity.
+    Empty,
+}
+
+impl GreedyOutcome {
+    /// The token, or the failure host sampling reports for the same row.
+    pub fn token(self) -> Result<u32, BackendFailure> {
+        match self {
+            Self::Token(token) => Ok(token),
+            other => Err(other.failure()),
+        }
+    }
+
+    fn failure(self) -> BackendFailure {
+        match self {
+            Self::NonFinite => invalid("non-finite score in the admitted vocabulary"),
+            _ => invalid("no finite score in the admitted vocabulary"),
         }
     }
 }

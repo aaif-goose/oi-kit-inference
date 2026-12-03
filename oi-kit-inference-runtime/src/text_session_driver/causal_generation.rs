@@ -48,6 +48,29 @@ pub struct HostCausalSamplingState<B: LocalCausalBackend> {
 }
 
 impl<B: LocalCausalBackend> CausalRequest<B> {
+    /// When the next token is the first largest score among the first
+    /// `admitted` scores of the raw row, `Some(admitted)`, so that the
+    /// backend may select it where the scores live: temperature zero,
+    /// standard sampling whose penalties and truncation cannot change that
+    /// choice, a filter that admits exactly a nonempty prefix of the
+    /// vocabulary (or everything), and nothing that reads the scores
+    /// (capture, refinement, shared drafting).
+    fn plain_greedy(&self, filter: &oi_kit_inference_core::TokenFilter) -> Option<usize> {
+        #[cfg(feature = "tensor-capture")]
+        if self.capture.is_some() {
+            return None;
+        }
+        let sampling = &self.sampling;
+        let plain = sampling.temperature == 0.0
+            && sampling.refinement.is_none()
+            && sampling.shared.is_none()
+            && matches!(&sampling.sampler, TextSampler::Standard(sampler) if sampler.keeps_first_maximum());
+        if !plain {
+            return None;
+        }
+        crate::generation::admitted_prefix(filter)
+    }
+
     fn require_committed(&self) -> Result<(), TextOperationError<BackendFailure>> {
         if self.pending.is_some() {
             return Err(TextOperationError::Backend(invalid_sample_state(
@@ -229,18 +252,25 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
         let mut random = state.sampling.random.clone();
         let mut selected = None;
         let mut received = None;
+        let greedy = state.plain_greedy(filter);
         let submission = super::causal::sample_or_receive_causal::<B, B>(
             &self.resources().model,
             backend,
             submission,
-            |scores, _| {
-                let sample = HostSample::select(
-                    &state.sampling.sampler,
-                    HostScores::from_row(scores)?,
-                    filter,
-                    state.sampling.temperature,
-                    random.as_mut(),
-                )?;
+            greedy,
+            |source, _| {
+                let sample = match source {
+                    super::causal::SampleSource::Row(scores) => HostSample::select(
+                        &state.sampling.sampler,
+                        HostScores::from_row(scores)?,
+                        filter,
+                        state.sampling.temperature,
+                        random.as_mut(),
+                    )?,
+                    super::causal::SampleSource::Greedy(outcome) => {
+                        HostSample::greedy(outcome.token()?)
+                    }
+                };
                 let token = sample.token;
                 selected = Some(sample);
                 Ok(token)

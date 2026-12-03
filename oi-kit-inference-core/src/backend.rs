@@ -3284,6 +3284,15 @@ impl oi_kit_inference_nn::ClassifiedError for UndeliveredSamplingFailure {
     }
 }
 
+/// A score row of a submitted text output, along its position axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScorePosition {
+    /// The last position, the row an ordinary sample reads.
+    Last,
+    /// The position at this index.
+    At(usize),
+}
+
 /// Numerical and completion mechanisms for sampling an admitted text submission.
 pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
     /// Native cancellation behavior for an outstanding text submission.
@@ -3311,6 +3320,26 @@ pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
         output: &Self::Output,
         context: &<Self::TextValues as NativeTextValues>::Context,
     ) -> Result<Option<Self::ScoreRow>, B::Error>;
+
+    /// Greedy selection of the submitted output's score rows at `positions`,
+    /// one outcome per position, by the rule of
+    /// [`crate::sampling::host::GreedyOutcome`], made where the scores live.
+    /// Only the first `admitted` scores of a row (all of them when the row
+    /// is shorter) take part; the others are excluded as a token filter
+    /// excludes them, so a NaN or infinity among them is not an error. The
+    /// runtime calls it only for plain greedy requests (temperature zero,
+    /// no penalties, no filter other than such a prefix, no observer that
+    /// needs the scores) instead of reading a score row.
+    /// `None` declines, and the caller reads the row and selects on the host
+    /// as for any other request; that is the default.
+    fn greedy_tokens(
+        _output: &Self::Output,
+        _positions: &[ScorePosition],
+        _admitted: usize,
+        _context: &<Self::TextValues as NativeTextValues>::Context,
+    ) -> Result<Option<Vec<crate::sampling::host::GreedyOutcome>>, B::Error> {
+        Ok(None)
+    }
 
     /// Observes the realized collective coordinates without submitting work.
     fn sampling_group_coordinates(
