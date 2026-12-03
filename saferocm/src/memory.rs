@@ -229,6 +229,9 @@ pub(crate) struct AllocatorState {
 /// Polls between two polls that judge every deferred entry.
 const FULL_POLL_INTERVAL: u64 = 256;
 
+/// Marks no stream reports, so that the next poll judges every entry.
+const UNJUDGED_MARKS: (u64, u64) = (u64::MAX, 0);
+
 fn forget_stream_retiring(counts: &mut HashMap<(u64, usize), usize>, key: (u64, usize)) {
     if let Some(count) = counts.get_mut(&key) {
         *count -= 1;
@@ -414,9 +417,20 @@ impl AllocatorState {
                 },
             );
         if moved || !released.is_empty() {
-            self.waiting = SmallList::Empty;
+            // Entries were judged against the marks read before judging. A
+            // watermark another thread advanced since then must still count
+            // as moved at the next poll, so the rebuilt list keeps those
+            // marks instead of reading the current ones.
+            let judged_against = std::mem::take(&mut self.waiting);
             for (completion, _) in self.deferred.pending() {
                 wait_on(&mut self.waiting, completion);
+            }
+            for entry in self.waiting.as_mut_slice() {
+                entry.marks = judged_against
+                    .as_slice()
+                    .iter()
+                    .find(|old| old.stream.id() == entry.stream.id())
+                    .map_or(UNJUDGED_MARKS, |old| old.marks);
             }
         }
         self.judged = self.deferred.len();
