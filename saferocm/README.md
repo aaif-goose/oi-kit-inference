@@ -858,7 +858,7 @@ or `A`'s row `j`), F32, F16, BF16 or F64, with optional bias, `alpha` and
   element loads otherwise) and merge by shuffles, so wavefronts proceed
   independently; when the weight's output stride is 1 and its `k` stride
   is not, neighbouring threads take neighbouring outputs and the lanes
-  merge in shared memory. Each lane loads up to four chunks (two with
+  merge in shared memory. Each lane loads up to eight chunks (two with
   element loads) of each operand before folding them in, so several loads
   are in flight per lane without relying on occupancy.
 
