@@ -21,7 +21,7 @@ use crate::dtype::DType;
 use crate::error::{blas_check, mul, Error, Result};
 use crate::kernel::MAX_GRID_YZ;
 use crate::kernels::{launch_gemm_fallback, FallbackGemm, FALLBACK_GEMM_TILE};
-use crate::memory::{DeviceBuffer, Tracked};
+use crate::memory::{DeviceBuffer, Tracked, Uses};
 use crate::stream::Stream;
 use crate::sync::lock;
 use crate::timeline::Access;
@@ -213,11 +213,21 @@ unsafe impl Sync for Plan {}
 type PlanEntry = std::result::Result<Arc<Plan>, String>;
 
 /// A hipBLASLt handle for one device with its plan cache. Calls through it
-/// are serialized.
+/// are serialized on the host, and every product records a write of the
+/// handle, so products on different streams run one after another on the
+/// device: both SDKs' headers state that a handle is not safe for
+/// concurrent use across streams, and the handle owns device memory.
 pub(crate) struct BlasHandle {
     ordinal: i32,
     raw: Mutex<usize>,
     plans: Mutex<HashMap<PlanKey, PlanEntry>>,
+    uses: Uses,
+}
+
+impl Tracked for BlasHandle {
+    fn uses(&self) -> &Uses {
+        &self.uses
+    }
 }
 
 impl Drop for BlasHandle {
@@ -257,6 +267,7 @@ fn handle(device: &Device) -> std::result::Result<&BlasHandle, String> {
             ordinal: device.ordinal(),
             raw: Mutex::new(raw as usize),
             plans: Mutex::new(HashMap::new()),
+            uses: Uses::default(),
         })
     };
     let created = create().map_err(|error| error.to_string())?;
@@ -702,6 +713,7 @@ impl Gemm {
             (problem.a.buffer, Access::Read),
             (problem.b.buffer, Access::Read),
             (problem.c.buffer, Access::Write),
+            (handle, Access::Write),
         ];
         if let Some((bias, _)) = problem.bias {
             tracked.push((bias, Access::Read));
