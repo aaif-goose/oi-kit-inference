@@ -296,6 +296,10 @@ impl AllocatorState {
     /// Returns `class` bytes at `ptr` to HIP. On failure the pointer is
     /// kept and its bytes are reported as quarantined.
     fn free(&mut self, ptr: usize, class: usize) -> Result<()> {
+        let Some(_open) = crate::teardown::open() else {
+            // The process is exiting: the operating system reclaims it.
+            return Ok(());
+        };
         self.frees += 1;
         let result = activate(self.ordinal).and_then(|hip| {
             // SAFETY: `ptr` came from `hipMalloc` on this device and no queued
@@ -428,6 +432,9 @@ impl AllocatorState {
                     self.release_to_cache(ptr, class);
                 }
                 Retained::Host { ptr, .. } => {
+                    let Some(_open) = crate::teardown::open() else {
+                        continue;
+                    };
                     self.frees += 1;
                     if let Ok(hip) = activate(self.ordinal) {
                         // SAFETY: `ptr` came from `hipHostMalloc` and the work
@@ -488,6 +495,9 @@ impl AllocatorState {
     }
 
     fn malloc(&mut self, class: usize) -> Result<usize> {
+        let Some(_open) = crate::teardown::open() else {
+            return Err(Error::ExecutionFailed("the process is exiting".into()));
+        };
         let hip = activate(self.ordinal)?;
         let mut ptr = std::ptr::null_mut();
         // SAFETY: valid out-pointer.
@@ -729,6 +739,9 @@ impl Device {
         payload: Retained,
         account: impl FnOnce(&mut MemoryStats),
     ) {
+        let Some(_open) = crate::teardown::open() else {
+            return;
+        };
         let mut state = self.allocator();
         account(&mut state.stats);
         state.push_deferred(completion, payload);
@@ -1328,6 +1341,9 @@ impl Device {
         if chunks.is_empty() {
             return;
         }
+        let Some(_open) = crate::teardown::open() else {
+            return;
+        };
         if let Ok(hip) = self.activate() {
             for (ptr, _) in chunks {
                 self.count_host_wait();
@@ -1386,17 +1402,22 @@ impl Device {
                     continue;
                 }
                 Acquire::Allocate => {
-                    let allocated = self.activate().and_then(|hip| {
-                        let mut ptr = std::ptr::null_mut();
-                        // SAFETY: valid out-pointer and flags.
-                        hip_check(
-                            unsafe {
-                                hip.hipHostMalloc(&mut ptr, class, sys::hipHostMallocDefault)
-                            },
-                            "hipHostMalloc",
-                        )?;
-                        Ok(ptr as usize)
-                    });
+                    let open = crate::teardown::open();
+                    let allocated = match &open {
+                        None => Err(Error::ExecutionFailed("the process is exiting".into())),
+                        Some(_) => self.activate().and_then(|hip| {
+                            let mut ptr = std::ptr::null_mut();
+                            // SAFETY: valid out-pointer and flags.
+                            hip_check(
+                                unsafe {
+                                    hip.hipHostMalloc(&mut ptr, class, sys::hipHostMallocDefault)
+                                },
+                                "hipHostMalloc",
+                            )?;
+                            Ok(ptr as usize)
+                        }),
+                    };
+                    drop(open);
                     match allocated {
                         Ok(ptr) => (ptr, class),
                         Err(error) => {
@@ -1463,6 +1484,9 @@ impl Tracked for StagingChunk {
 
 impl Drop for StagingChunk {
     fn drop(&mut self) {
+        let Some(_open) = crate::teardown::open() else {
+            return;
+        };
         let completion = self.uses.take();
         completion.ensure_recorded();
         self.device

@@ -389,6 +389,9 @@ impl KernelCompiler {
         struct Program(sys::hiprtcProgram);
         impl Drop for Program {
             fn drop(&mut self) {
+                let Some(_open) = crate::teardown::open() else {
+                    return;
+                };
                 if let Ok(rtc) = sys::hiprtc() {
                     // SAFETY: the program was created and is destroyed once.
                     unsafe {
@@ -480,6 +483,9 @@ unsafe impl Sync for Module {}
 
 impl Drop for Module {
     fn drop(&mut self) {
+        let Some(_open) = crate::teardown::open() else {
+            return;
+        };
         if let Ok(hip) = activate(self.ordinal) {
             // SAFETY: the module is live and unloaded once; every `Function`
             // holds an `Arc<Module>`, so none outlives it.

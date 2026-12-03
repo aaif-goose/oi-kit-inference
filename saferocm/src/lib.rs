@@ -20,6 +20,7 @@ mod memory;
 mod staging;
 mod stream;
 mod sync;
+mod teardown;
 mod timeline;
 
 pub use array::{Array, BinaryOp, Layout, Scalar, UnaryOp};
