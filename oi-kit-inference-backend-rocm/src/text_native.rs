@@ -448,9 +448,7 @@ impl TextSessionNative<RocmContext> for RocmContext {
             })
             .collect();
         let tail = backend.stream().completion();
-        backend
-            .device()
-            .retain_until(&tail, crate::transaction::LeaseGuard(lease));
+        backend.retain_lease(&tail, lease);
         crate::retirement::after(tail, (root, tensors));
         result
     }

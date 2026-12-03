@@ -7,7 +7,7 @@ use std::sync::{
 };
 
 use oi_kit_inference_core::{
-    AutomaticPlanningError, BackendFailure, BackendFailureKind, DevicePlan,
+    AutomaticPlanningError, BackendFailure, BackendFailureKind, DevicePlan, SubmissionLease,
 };
 use oi_kit_inference_nn::Error;
 use saferocm::array::IndexStatus;
@@ -119,6 +119,9 @@ struct ContextInner {
     packed_decoded_largest: AtomicU64,
     prefix_copies: AtomicU64,
     prefix_copied_bytes: AtomicU64,
+    /// Submission leases of this context's sessions, each released once its
+    /// completion is releasable (see [`RocmContext::retain_lease`]).
+    leases: Mutex<Vec<(saferocm::Completion, SubmissionLease)>>,
 }
 
 /// Whole packed GGUF parameters decoded to dense F32 on demand.
@@ -208,6 +211,7 @@ impl RocmContext {
                 packed_decoded_largest: AtomicU64::new(0),
                 prefix_copies: AtomicU64::new(0),
                 prefix_copied_bytes: AtomicU64::new(0),
+                leases: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -228,6 +232,38 @@ impl RocmContext {
                 Ok(fork)
             })
             .collect()
+    }
+
+    /// Keeps `lease` unresolved until `completion` is releasable; a failed
+    /// completion keeps it for the life of the context.
+    ///
+    /// The lease is released by [`Self::release_leases`] on the thread that
+    /// next refreshes the session, not by device-wide polls of other
+    /// threads: a release taken over by another thread would resolve the
+    /// lease only after that thread dropped it, so the session could find
+    /// itself busy after its completion was observed.
+    pub(crate) fn retain_lease(&self, completion: &saferocm::Completion, lease: SubmissionLease) {
+        if completion.resources_releasable() {
+            return;
+        }
+        lock(&self.inner.leases).push((completion.clone(), lease));
+    }
+
+    /// Resolves the retained leases whose completion is releasable. Never
+    /// waits.
+    pub(crate) fn release_leases(&self) {
+        let released: Vec<_> = {
+            let mut leases = lock(&self.inner.leases);
+            if leases.is_empty() {
+                return;
+            }
+            let (released, pending) = std::mem::take(&mut *leases)
+                .into_iter()
+                .partition(|(completion, _)| completion.resources_releasable());
+            *leases = pending;
+            released
+        };
+        drop(released);
     }
 
     /// The realised placement.

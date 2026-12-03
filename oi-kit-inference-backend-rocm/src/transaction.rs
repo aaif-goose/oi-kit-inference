@@ -8,10 +8,10 @@
 //! how a rolled-back step never fails a later submission.
 //!
 //! The resource root and the submission lease are released only after the
-//! invocation's work completed: the lease through the device's deferred
-//! queue (it is `Send`, and resolving it only stores an atomic), the root
-//! through this thread's retirement list (it is not `Send`). A failed
-//! completion keeps both, so the session stays busy and fenced.
+//! invocation's work completed: the lease by the context's next session
+//! refresh (see [`RocmContext::retain_lease`]), the root through this
+//! thread's retirement list (it is not `Send`). A failed completion keeps
+//! both, so the session stays busy and fenced.
 //!
 //! Host waits, each where the contract establishes completion:
 //! `validate_tokens` (settles token validation), `settle` (a synchronous
@@ -30,9 +30,6 @@ use oi_kit_inference_core::{
 use crate::{
     into_failure, retirement, RocmCompletion, RocmContext, RocmTensor, RocmValidationScope,
 };
-
-/// Keeps a submission lease unresolved until it is dropped.
-pub(crate) struct LeaseGuard(#[allow(dead_code)] pub(crate) SubmissionLease);
 
 /// The completion of one text invocation, reporting the neutral failure.
 #[derive(Debug)]
@@ -124,9 +121,7 @@ impl RocmTextScope {
     /// Releases the lease and the root once `completion` is releasable.
     fn retain(mut self, root: Rc<dyn Any>, completion: &saferocm::Completion) {
         if let Some(lease) = self.lease.take() {
-            self.context
-                .device()
-                .retain_until(completion, LeaseGuard(lease));
+            self.context.retain_lease(completion, lease);
         }
         retirement::after(completion.clone(), root);
     }
@@ -139,8 +134,7 @@ impl Drop for RocmTextScope {
         drop(self.validation.take());
         if let Some(lease) = self.lease.take() {
             self.context
-                .device()
-                .retain_until(&self.context.stream().completion(), LeaseGuard(lease));
+                .retain_lease(&self.context.stream().completion(), lease);
         }
     }
 }
@@ -221,6 +215,7 @@ impl SessionRetirement for RocmContext {
     fn refresh_native_session(&self) -> Result<(), BackendFailure> {
         retirement::reclaim();
         self.device().poll_retired();
+        self.release_leases();
         self.check_healthy()
     }
 
