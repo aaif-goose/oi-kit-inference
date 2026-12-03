@@ -157,7 +157,8 @@ cached memory to HIP.
 `AllocatorPolicy::for_device_memory(total, free)`, from its total memory and
 the memory free when the process first opens it: with `basis` the smaller
 of the two, at most `basis / 4` bytes stay in the cache (an allocation
-released beyond that is freed), and at most `basis / 32` bytes (at least
+released beyond that first frees the least recently cached allocations of
+any size class; one larger than the limit is freed itself), and at most `basis / 32` bytes (at least
 2 MiB) of dropped buffers may wait for their last use ("retiring") before
 an allocation that the cache cannot serve waits on the host for the oldest
 of them, until the retiring bytes are within the limit again. That wait is

@@ -22,7 +22,7 @@
 //! separately reports the failure through [`Device::failure`].
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -148,7 +148,9 @@ pub struct MemoryStats {
 /// Bounds of one device's allocator.
 ///
 /// `cache_limit` bounds the bytes kept in the size-class cache: an
-/// allocation released beyond it is freed instead of cached.
+/// allocation released beyond it frees the least recently cached
+/// allocations of any class until it fits (one larger than the limit is
+/// freed instead of cached).
 /// `retiring_limit` bounds the bytes of dropped buffers whose last use has
 /// not completed yet: an allocation that misses the cache while more than
 /// this many bytes are retiring first waits on the host for the oldest
@@ -199,7 +201,11 @@ enum Retained {
 
 pub(crate) struct AllocatorState {
     ordinal: i32,
-    cache: BTreeMap<usize, Vec<usize>>,
+    /// Cached pointers per size class with the release count at which each
+    /// was cached, oldest first.
+    cache: BTreeMap<usize, VecDeque<(usize, u64)>>,
+    /// Releases into the cache so far.
+    releases: u64,
     deferred: DeferredQueue<Completion, Retained>,
     /// Pointers whose `hipFree` failed; their bytes count as quarantined.
     lost: Vec<usize>,
@@ -283,6 +289,7 @@ impl AllocatorState {
         Self {
             ordinal,
             cache: BTreeMap::new(),
+            releases: 0,
             deferred: DeferredQueue::default(),
             lost: Vec::new(),
             stream_retiring: HashMap::new(),
@@ -319,18 +326,49 @@ impl AllocatorState {
         result
     }
 
+    /// Caches `class` bytes at `ptr`. Beyond the cache limit the least
+    /// recently cached allocations of any class are freed first, so the
+    /// cache follows the current working set (after a long prompt, the
+    /// decode tokens' buffers displace the prompt's large temporaries); an
+    /// allocation larger than the limit itself is freed.
     fn release_to_cache(&mut self, ptr: usize, class: usize) {
-        let over_limit = self
-            .policy
-            .cache_limit
-            .is_some_and(|limit| self.stats.cached_bytes.saturating_add(class) > limit);
-        if over_limit {
-            // A failure is accounted as quarantined by `free`.
-            let _ = self.free(ptr, class);
-        } else {
-            self.cache.entry(class).or_default().push(ptr);
-            self.stats.cached_bytes += class;
+        if let Some(limit) = self.policy.cache_limit {
+            if class > limit {
+                // A failure is accounted as quarantined by `free`.
+                let _ = self.free(ptr, class);
+                return;
+            }
+            while self.stats.cached_bytes + class > limit {
+                let Some(oldest) = self.evict_oldest() else {
+                    break;
+                };
+                let _ = self.free(oldest.0, oldest.1);
+            }
         }
+        self.releases += 1;
+        self.cache
+            .entry(class)
+            .or_default()
+            .push_back((ptr, self.releases));
+        self.stats.cached_bytes += class;
+    }
+
+    /// Removes the least recently cached allocation from the cache and
+    /// returns its pointer and class.
+    fn evict_oldest(&mut self) -> Option<(usize, usize)> {
+        let class = self
+            .cache
+            .iter()
+            .filter_map(|(&class, ptrs)| ptrs.front().map(|&(_, released)| (released, class)))
+            .min()?
+            .1;
+        let ptrs = self.cache.get_mut(&class)?;
+        let (ptr, _) = ptrs.pop_front()?;
+        if ptrs.is_empty() {
+            self.cache.remove(&class);
+        }
+        self.stats.cached_bytes -= class;
+        Some((ptr, class))
     }
 
     fn push_deferred(&mut self, completion: Completion, payload: Retained) {
@@ -495,7 +533,7 @@ impl AllocatorState {
         let mut first_error = None;
         let cache = std::mem::take(&mut self.cache);
         for (class, ptrs) in cache {
-            for ptr in ptrs {
+            for (ptr, _) in ptrs {
                 self.stats.cached_bytes -= class;
                 match self.free(ptr, class) {
                     Ok(()) => freed += class,
@@ -525,7 +563,7 @@ impl AllocatorState {
     }
 
     fn cached(&mut self, class: usize) -> Option<usize> {
-        let ptr = self.cache.get_mut(&class).and_then(Vec::pop)?;
+        let (ptr, _) = self.cache.get_mut(&class).and_then(VecDeque::pop_back)?;
         self.stats.cached_bytes -= class;
         self.stats.cache_hits += 1;
         Some(ptr)
@@ -1084,8 +1122,9 @@ impl Device {
         self.allocator().policy.cache_limit
     }
 
-    /// Limits the bytes kept in the cache. Allocations released beyond the
-    /// limit are freed instead of cached. `None` removes the limit.
+    /// Limits the bytes kept in the cache. An allocation released beyond
+    /// the limit frees the least recently cached allocations first (see
+    /// [`AllocatorPolicy`]). `None` removes the limit.
     pub fn set_cache_limit(&self, limit: Option<usize>) -> Result<()> {
         let policy = AllocatorPolicy {
             cache_limit: limit,
