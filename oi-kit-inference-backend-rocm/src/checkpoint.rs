@@ -36,7 +36,7 @@ use saferocm::{Array, BinaryOp, DType, Scalar};
 
 use crate::{
     error::{invalid, unsupported},
-    quantized::{decodes, known_blocks, load_blocks, refuse_blocks},
+    quantized::{decodes, load_blocks, refuse_blocks},
     tensor::{dims, native, wrap},
     RocmContext, RocmNeuralBackend, RocmTensor,
 };
@@ -718,10 +718,10 @@ impl ExactParameterMaterializer<Self> for RocmNeuralBackend {
 impl RocmNeuralBackend {
     /// Whether a checkpoint source of the descriptor's encoding is loaded
     /// into its executable format directly: dense SafeTensors, recipe and
-    /// GGUF scalars into dense weights, and little-endian GGUF blocks with a
-    /// shared host decoder into projections of the same block format. Blocks
-    /// with a device kernel are kept packed; the others are admitted here
-    /// and refused as `Unsupported` while loading (see `quantized`).
+    /// GGUF scalars into dense weights, and little-endian GGUF blocks of a
+    /// format with a device kernel into projections of the same block
+    /// format, which keep them packed. Blocks of the other formats are not
+    /// supported directly (see `quantized`).
     pub fn supports_direct_lowering(descriptor: &WeightLoweringDescriptor) -> bool {
         let supported = match (descriptor.source(), descriptor.executable()) {
             (
@@ -752,7 +752,7 @@ impl RocmNeuralBackend {
                     endian: executable_endian,
                 },
             ) => {
-                known_blocks(*ggml_type, *endian)
+                decodes(*ggml_type, *endian)
                     && *ggml_type == executable
                     && *endian == executable_endian
                     && *endian == Endian::Little
