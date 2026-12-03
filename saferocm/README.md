@@ -416,8 +416,11 @@ threads handles one row (for `rms_norm`, one of `params.groups` equal
 groups of the row's features): each lane accumulates its elements in
 `float` (`double` for F64) as the reduction kernel does, loading several
 of its elements before folding them in, the lanes merge pairwise (in
-shared memory across wavefronts, by shuffles within one), and then all
-threads of the block write the outputs of the block's rows.
+shared memory across wavefronts, by shuffles within one), and then the
+outputs are written: by the lanes holding the elements, in registers
+from one round of loads together with the weight and bias, when a row
+has at most 16 elements per lane, otherwise by all threads of the block
+over the block's rows.
 `ReduceOrder::Lanes(l)` uses `l` lanes; `Auto` uses the lanes of an
 unsegmented `Auto` reduction of that row length (`ceil(n / 4)` rounded up
 to a power of two, at most 256), on every device. So the mean of

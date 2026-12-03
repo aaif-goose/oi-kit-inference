@@ -3,8 +3,10 @@
 //! One group of `lanes` threads normalizes one row (or one group of a
 //! row's features): lane `l` accumulates the elements `j = l, l + lanes,
 //! ...` in ascending order, the lanes merge pairwise in shared memory, lane
-//! `i` taking lane `i + s` for `s = lanes / 2, ..., 1`; then every thread of
-//! the block writes the outputs of the block's rows. The accumulation and
+//! `i` taking lane `i + s` for `s = lanes / 2, ..., 1`; then the outputs
+//! are written, by the lanes that loaded the elements when a row has at most
+//! 16 per lane (they keep them in registers), otherwise by every thread of
+//! the block over the block's rows. The accumulation and
 //! merge are those of the reduction kernel for `MeanSquare` and `moments`,
 //! so a row reduced in the same lanes gives the same mean of squares, mean
 //! and variance.
@@ -268,10 +270,58 @@ struct saferocm_row {
     C a;
     C b;
 };
+/* The output element of input `x` at feature `f` of a row: `w` and `b`
+   are the weight and bias elements at `f` as loaded (zero when absent). */
+__device__ inline T saferocm_norm_output(
+    C x, const saferocm_row& r, C w, C b, bool has_w, bool has_b, const saferocm_norm& g)
+{
+#if LAYER
+    const C mean = r.a;
+    const C deviation = r.b;
+#if FORM == 1
+    const C inverse = (C)1 / deviation;
+    C y = x * inverse - mean * inverse;
+#else
+    C y = (x - mean) / deviation;
+#endif
+#if ROUNDING == 0
+    y = ROUND(y);
+    if (has_w) {
+        y = ROUND(y * ROUND(w));
+    }
+    if (has_b) {
+        y = ROUND(y + ROUND(b));
+    }
+#else
+    if (has_w) {
+        y = y * w;
+    }
+    if (has_b) {
+        y = y + b;
+    }
+#endif
+#else
+    C y = x * r.a;
+#if SCALE == 1
+    y = ROUND(y) * ROUND(w);
+#elif SCALE == 2
+    C scale = w;
+    if (g.offset != 0.0f) {
+        scale = scale + (C)g.offset;
+    }
+    y = y * scale;
+#endif
+#endif
+    return STORE(y);
+}
 /* Elements each lane loads before folding them in, in order, into its
    accumulator, so that several loads are in flight even when a row has
    few lanes. */
 #define SAFEROCM_BATCH 8
+/* Rows of at most this many elements per lane keep them, with their
+   weight and bias elements, in registers from one round of loads until
+   the lane writes their outputs. */
+#define SAFEROCM_HELD 16
 extern "C" __global__ void ENTRY(
     T* out, const T* in, const W* weight, const W* bias, saferocm_norm g)
 {
@@ -281,6 +331,9 @@ extern "C" __global__ void ENTRY(
     const int lanes = g.lanes;
     const int lane = tid % lanes;
     const long long per_block = blockDim.x / lanes;
+    const bool held = g.n <= (long long)SAFEROCM_HELD * lanes;
+    const bool has_w = weight != nullptr;
+    const bool has_b = bias != nullptr;
     for (long long first = (long long)blockIdx.x * per_block; first < g.rows;
          first += (long long)gridDim.x * per_block) {
         const long long v = first + tid / lanes;
@@ -299,9 +352,38 @@ extern "C" __global__ void ENTRY(
                 }
             }
         }
+        const T* row = in + base + f0 * g.feature_stride;
         St s = saferocm_identity();
-        if (active) {
-            const T* row = in + base + f0 * g.feature_stride;
+        C xs[SAFEROCM_HELD];
+        C ws[SAFEROCM_HELD];
+        C bs[SAFEROCM_HELD];
+        if (held) {
+            _Pragma("unroll") for (int k = 0; k < SAFEROCM_HELD; ++k) {
+                const long long j = lane + (long long)k * lanes;
+                xs[k] = (C)0;
+                ws[k] = (C)0;
+                bs[k] = (C)0;
+                if (active && j < g.n) {
+                    const long long f = f0 + j;
+                    xs[k] = LOAD(row[j * g.feature_stride]);
+#if LAYER || SCALE != 0
+                    if (has_w) {
+                        ws[k] = LOADW(weight[f * g.weight_stride]);
+                    }
+#endif
+#if LAYER
+                    if (has_b) {
+                        bs[k] = LOADW(bias[f * g.bias_stride]);
+                    }
+#endif
+                }
+            }
+            _Pragma("unroll") for (int k = 0; k < SAFEROCM_HELD; ++k) {
+                if (active && lane + (long long)k * lanes < g.n) {
+                    s = saferocm_element(s, xs[k]);
+                }
+            }
+        } else if (active) {
             const long long step = (long long)lanes * g.feature_stride;
             long long j = lane;
             for (; j + (SAFEROCM_BATCH - 1) * lanes < g.n; j += SAFEROCM_BATCH * lanes) {
@@ -355,53 +437,42 @@ extern "C" __global__ void ENTRY(
             rows[tid / lanes] = r;
         }
         __syncthreads();
-        // Every thread of the block writes the block's rows.
-        const long long count =
-            (g.rows - first < per_block ? g.rows - first : per_block) * g.n;
-        for (long long k = tid; k < count; k += blockDim.x) {
-            long long j;
-            const long long i = saferocm_div(k, g.n, &j);
-            const saferocm_row r = rows[i];
-            const long long f = r.f0 + j;
-            const C x = LOAD(in[r.base + f * g.feature_stride]);
+        if (held) {
+            // Each lane writes the outputs of the elements it holds.
+            if (active) {
+                const saferocm_row r = rows[tid / lanes];
+                _Pragma("unroll") for (int k = 0; k < SAFEROCM_HELD; ++k) {
+                    const long long j = lane + (long long)k * lanes;
+                    if (j < g.n) {
+                        out[v * g.n + j] =
+                            saferocm_norm_output(xs[k], r, ws[k], bs[k], has_w, has_b, g);
+                    }
+                }
+            }
+        } else {
+            // Every thread of the block writes the block's rows.
+            const long long count =
+                (g.rows - first < per_block ? g.rows - first : per_block) * g.n;
+            for (long long k = tid; k < count; k += blockDim.x) {
+                long long j;
+                const long long i = saferocm_div(k, g.n, &j);
+                const saferocm_row r = rows[i];
+                const long long f = r.f0 + j;
+                const C x = LOAD(in[r.base + f * g.feature_stride]);
+                C w = (C)0;
+                C b = (C)0;
+#if LAYER || SCALE != 0
+                if (has_w) {
+                    w = LOADW(weight[f * g.weight_stride]);
+                }
+#endif
 #if LAYER
-            const C mean = r.a;
-            const C deviation = r.b;
-#if FORM == 1
-            const C inverse = (C)1 / deviation;
-            C y = x * inverse - mean * inverse;
-#else
-            C y = (x - mean) / deviation;
+                if (has_b) {
+                    b = LOADW(bias[f * g.bias_stride]);
+                }
 #endif
-#if ROUNDING == 0
-            y = ROUND(y);
-            if (weight != nullptr) {
-                y = ROUND(y * ROUND(LOADW(weight[f * g.weight_stride])));
+                out[(first + i) * g.n + j] = saferocm_norm_output(x, r, w, b, has_w, has_b, g);
             }
-            if (bias != nullptr) {
-                y = ROUND(y + ROUND(LOADW(bias[f * g.bias_stride])));
-            }
-#else
-            if (weight != nullptr) {
-                y = y * LOADW(weight[f * g.weight_stride]);
-            }
-            if (bias != nullptr) {
-                y = y + LOADW(bias[f * g.bias_stride]);
-            }
-#endif
-#else
-            C y = x * r.a;
-#if SCALE == 1
-            y = ROUND(y) * ROUND(LOADW(weight[f * g.weight_stride]));
-#elif SCALE == 2
-            C scale = LOADW(weight[f * g.weight_stride]);
-            if (g.offset != 0.0f) {
-                scale = scale + (C)g.offset;
-            }
-            y = y * scale;
-#endif
-#endif
-            out[(first + i) * g.n + j] = STORE(y);
         }
         __syncthreads();
     }
