@@ -2111,6 +2111,13 @@ impl<B: NeuralBackend> Attention<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<(B::Tensor, B::Tensor), Error> {
         let (queries, keys) = match &mut self.rotary {
+            Some(rotary)
+                if full_rotary(&queries, self.rotary_pair_dimensions)
+                    && full_rotary(&keys, self.rotary_pair_dimensions) =>
+            {
+                let position = rotary_position.unwrap_or(RotaryPosition::Offset(offset));
+                rotary.forward_pair(&queries, &keys, position, context)?
+            }
             Some(rotary) => {
                 let position = rotary_position.unwrap_or(RotaryPosition::Offset(offset));
                 (
@@ -2469,6 +2476,14 @@ impl<B: NeuralBackend> Attention<B> {
         )?;
         B::row_parallel_linear(&mut self.output, &attended, parallel, context)
     }
+}
+
+/// Whether [`paired_rotary`] rotates the complete final axis of `input`.
+fn full_rotary<T: Tensor>(input: &T, dimensions: i32) -> bool {
+    input
+        .shape()
+        .last()
+        .is_some_and(|&head| dimensions == 0 || dimensions == head)
 }
 
 fn paired_rotary<T: Tensor, R: RotaryOperator<T>>(
