@@ -52,6 +52,7 @@ mod attention;
 mod conv;
 mod copy_pairs;
 mod gated;
+mod greedy;
 mod indexing;
 mod kernels;
 mod layout;
@@ -99,6 +100,7 @@ pub use conv::{Conv1dParams, Conv2dParams, ConvTranspose1dParams, CONV_WORKSPACE
 pub use copy_pairs::{CopyPairsKernel, MAX_COPY_PAIRS};
 pub(crate) use gated::{gated_values, GatedValues, GATED_VALUE};
 pub use gated::{GateActivation, GatedKernel, GatedParams, GATED_DTYPES};
+pub use greedy::{GreedyKernel, GREEDY_DTYPES, GREEDY_EMPTY, GREEDY_MAX_ROW, GREEDY_NON_FINITE};
 pub(crate) use indexing::poll_status_slabs;
 pub use linalg::{RowEpilogue, RowProjection, MAX_ROW_PROJECTIONS};
 pub use linalg_kernels::{LinalgKernel, LINALG_DTYPES};
