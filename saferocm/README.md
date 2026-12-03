@@ -15,13 +15,18 @@ an error.
   points, at most one per stream. `Stream::submissions` reports
   the newest sequence number, i.e. the launches, copies and fills enqueued
   so far, so callers can count the device operations of a code path.
-  `Completion::wait` blocks in the runtime until the work completes;
+  `Completion::wait` polls the stream's events until the work completes,
+  and fails the stream with `Error::WaitTimedOut` once it has seen no
+  event of that stream complete for 300 seconds (see "Concurrent
+  processes");
   `Completion::wait_timeout` polls until a deadline instead, so it returns
   also for work that never completes.
-- **Lazily recorded, pooled events.** Submitting records no event. An event
-  from the device's pool is recorded at the stream's tail only when a
-  completion is observed, waited for, ordered after with `Stream::wait`, or
-  used for retention, and one event covers every earlier sequence number.
+- **Lazily recorded, pooled events.** Submitting records no completion
+  event. An event from the device's pool is recorded at the stream's tail
+  only when a completion is observed, waited for, ordered after with
+  `Stream::wait`, or used for retention, and one event covers every earlier
+  sequence number. Every 64th submission also records a progress event,
+  which only bounded waits observe (see "Concurrent processes").
   Each stream advances a completed watermark by polling its recorded events
   in order and returns completed ones to the pool. With 32 events in flight
   a stream re-records its newest event when nothing else holds it, so the
@@ -78,6 +83,42 @@ an error.
   it. `Device::info()` reports the name, `gcnArchName`, total memory,
   the integrated flag, warp size and multiprocessor count;
   `Device::memory_info()` wraps `hipMemGetInfo`.
+
+### Concurrent processes
+
+On Radeon AI PRO R9700 cards (gfx1201) under Linux 7.3 with ROCm 7.14.0
+and 10.2.0, the only configuration observed, a card stalled for every
+process on it once more than 8 SDMA copy queues, summed over all
+processes, were open on it: kernels and copies stopped making progress
+while every HIP call still returned success and events stayed not
+ready, until enough of the processes holding the queues exited. A
+process takes one or two (one with its first host-device copy of 64 KiB
+or more). Setting `HSA_ENABLE_SDMA=0` in every process on the card
+avoided the stall (copies then run as kernels, at no measured cost in
+throughput or latency); it does not protect a process while others on
+the card use SDMA queues. This library does not set it.
+
+A host wait through `Completion::wait` (and everything that waits through
+it: readbacks, `Stream::synchronize`, the allocator's backpressure) that
+sees no event of its stream complete for 300 seconds fails that stream
+from the waited submission on with `Error::WaitTimedOut`, as a failed
+event does, and marks the device failed; other streams of the device keep
+working, and the memory the failed work used is quarantined. The bound is
+per wait and restarts whenever the stream's completed watermark moves or
+one of its progress events completes. A stream records a progress event
+after every 64th submission, so while the device works through a queue the
+bound applies to the device time of at most 64 consecutive submissions,
+not to the whole queue: a single operation, or 64 in a row, running longer
+than the bound is taken for a stall. A stream keeps at most 32 progress
+events in flight, so while the host is more than about 2,000 submissions
+ahead of the device, the submissions beyond them form one stretch that the
+bound covers as a whole. `SAFEROCM_WAIT_TIMEOUT_SECS` sets the bound in
+seconds, read once per process; `0` removes it, and a value that is not a
+whole number leaves the default. `Device::synchronize` and the waits
+inside HIP calls (frees, pageable copies) are not bounded; frees of cached
+memory run under the device's allocator lock, so one that blocks on a
+stalled card blocks every allocation and buffer drop of that device in the
+process.
 
 ## Memory and deferred retirement
 

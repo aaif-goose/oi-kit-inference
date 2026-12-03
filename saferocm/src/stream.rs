@@ -1,7 +1,8 @@
 //! Streams, their submission timelines and pooled completion events.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use saferocm_sys as sys;
@@ -17,8 +18,33 @@ use crate::timeline::{Access, Marker, RecordPlan, SmallList, Status, Watermark};
 /// unshared event instead of taking another one from the pool.
 pub(crate) const MAX_PENDING_EVENTS: usize = 32;
 
+/// Every this many submissions a stream records a progress event, which
+/// only bounded waits observe, so that a wait sees the device work through
+/// a long queue.
+const PROGRESS_INTERVAL: u64 = 64;
+
+/// Progress events a stream keeps in flight; beyond them it records none.
+const MAX_PROGRESS_EVENTS: usize = 32;
+
 /// The polling interval of a bounded wait.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(100);
+
+/// The default bound of one host wait without progress, in seconds.
+const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 300;
+
+/// How long a host wait may see no event of its stream complete before it
+/// fails the stream: `$SAFEROCM_WAIT_TIMEOUT_SECS` seconds if set to an
+/// integer (`0` for no bound), otherwise 300 seconds. Read once.
+fn wait_bound() -> Option<Duration> {
+    static BOUND: OnceLock<Option<Duration>> = OnceLock::new();
+    *BOUND.get_or_init(|| {
+        let secs = std::env::var("SAFEROCM_WAIT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
+        (secs > 0).then(|| Duration::from_secs(secs))
+    })
+}
 
 /// Producer points a stream remembers having been ordered after, so that
 /// repeated reads of another stream's pending write wait for it once.
@@ -152,6 +178,10 @@ pub(crate) struct StreamInner {
     /// `(producer stream id, sequence number)` points of other streams that
     /// later work on this stream is already ordered after.
     ordered: Mutex<SmallList<(u64, u64)>>,
+    /// Progress events, oldest first: recorded after every
+    /// `PROGRESS_INTERVAL`th submission and observed only by bounded waits,
+    /// so the timeline and everything judged from it are unaffected.
+    progress: Mutex<VecDeque<PooledEvent>>,
 }
 
 // SAFETY: the stream handle is an opaque runtime object that HIP allows to be
@@ -210,6 +240,9 @@ impl StreamInner {
         for (resource, access) in resources {
             resource.uses().record(self, seq, *access);
         }
+        if seq.is_multiple_of(PROGRESS_INTERVAL) {
+            self.record_progress();
+        }
         drop(tail);
         result.map(|value| (Completion::point(Arc::clone(self), seq), value))
     }
@@ -264,6 +297,36 @@ impl StreamInner {
             }
         }
         Ok(())
+    }
+
+    /// Records a progress event at the tail after dropping the completed ones;
+    /// with `MAX_PROGRESS_EVENTS` in flight it records none. Called with the
+    /// submission lock held. A failure to record leaves the progress events as
+    /// they are: the stream's own events report failed work.
+    fn record_progress(&self) {
+        let Some(_open) = crate::teardown::open() else {
+            return;
+        };
+        let mut progress = lock(&self.progress);
+        drain_completed(&mut progress);
+        if progress.len() >= MAX_PROGRESS_EVENTS {
+            return;
+        }
+        let Ok(event) = self.device.take_event() else {
+            return;
+        };
+        let Ok(hip) = self.device.activate() else {
+            return;
+        };
+        // SAFETY: both handles are live and belong to this device.
+        if unsafe { hip.hipEventRecord(event.raw(), self.raw) } == sys::hipSuccess {
+            progress.push_back(event);
+        }
+    }
+
+    /// Whether a progress event completed since the last call.
+    fn progressed(&self) -> bool {
+        drain_completed(&mut lock(&self.progress))
     }
 
     /// The newest assigned sequence number.
@@ -375,35 +438,48 @@ impl StreamInner {
         lock(&self.timeline).status(seq)
     }
 
-    /// Blocks until submission `seq` completes.
+    /// Blocks until submission `seq` completes, polling the stream's events.
+    /// A wait that sees neither the completed watermark move nor a progress
+    /// event complete for the wait bound ([`wait_bound`]) fails the stream
+    /// from `seq` on with [`Error::WaitTimedOut`]: a stalled card keeps
+    /// reporting its events as not ready and every HIP call as successful, so
+    /// nothing else ends it. With a progress event every
+    /// [`PROGRESS_INTERVAL`] submissions, the bound is on the device time of
+    /// at most that many consecutive submissions, not on the whole queue.
     pub(crate) fn wait(&self, seq: u64) -> Result<()> {
         if seq > self.completed.load(Ordering::Acquire) {
             self.device.count_host_wait();
         }
+        let bound = wait_bound();
+        let mut progress = (self.completed.load(Ordering::Acquire), Instant::now());
         loop {
             match self.status(seq) {
                 Status::Complete => return Ok(()),
                 Status::Failed(reason) => return Err(Error::ExecutionFailed(reason)),
                 Status::Pending => {}
             }
-            let Some(event) = lock(&self.timeline).covering(seq) else {
-                continue;
-            };
-            let Some(_open) = crate::teardown::open() else {
+            if crate::teardown::open().is_none() {
                 return Err(Error::ExecutionFailed("the process is exiting".into()));
-            };
-            let hip = self.device.activate()?;
-            // SAFETY: the event is live while `event` is held; holding it also
-            // keeps the stream from re-recording it.
-            let code = unsafe { hip.hipEventSynchronize(event.raw()) };
-            if let Err(error) = hip_check(code, "hipEventSynchronize") {
-                let reason = error.to_string();
-                let mut timeline = lock(&self.timeline);
-                timeline.fail(seq, reason.clone());
-                self.publish_failure(&timeline);
-                drop(timeline);
-                self.device.mark_failed(reason);
             }
+            let completed = self.completed.load(Ordering::Acquire);
+            if self.progressed() || completed != progress.0 {
+                progress = (completed, Instant::now());
+            } else if let Some(bound) = bound {
+                let waited = progress.1.elapsed();
+                if waited >= bound {
+                    let error = Error::WaitTimedOut {
+                        waited_secs: waited.as_secs(),
+                    };
+                    let reason = error.to_string();
+                    let mut timeline = lock(&self.timeline);
+                    timeline.fail(seq, reason.clone());
+                    self.publish_failure(&timeline);
+                    drop(timeline);
+                    self.device.mark_failed(reason);
+                    return Err(error);
+                }
+            }
+            std::hint::spin_loop();
         }
     }
 
@@ -461,6 +537,20 @@ impl StreamInner {
     pub(crate) fn pending_events(&self) -> usize {
         lock(&self.timeline).pending_markers()
     }
+}
+
+/// Drops the completed events at the front of `progress`; returns whether
+/// any completed.
+fn drain_completed(progress: &mut VecDeque<PooledEvent>) -> bool {
+    let mut completed = false;
+    while progress
+        .front()
+        .is_some_and(|event| event.query() == Status::Complete)
+    {
+        progress.pop_front();
+        completed = true;
+    }
+    completed
 }
 
 impl Drop for StreamInner {
@@ -528,6 +618,7 @@ impl Stream {
                 completed: AtomicU64::new(0),
                 failed_from: AtomicU64::new(u64::MAX),
                 ordered: Mutex::new(SmallList::Empty),
+                progress: Mutex::new(VecDeque::new()),
             }),
         })
     }

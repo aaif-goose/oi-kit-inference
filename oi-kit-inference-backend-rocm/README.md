@@ -126,3 +126,15 @@ operations on a packed parameter, and capture or intervention reading a
 packed parameter. Generation does not take the second kind; projections,
 tied readouts and embedding lookups stay packed or decode gathered rows
 only.
+
+On Radeon AI PRO R9700 cards under Linux 7.3 with both SDKs, a card
+stalled for every process on it once the processes on it held more than
+8 SDMA copy queues (see `saferocm`'s README, "Concurrent processes");
+`HSA_ENABLE_SDMA=0` in every process on the card avoided it, and neither
+crate sets it. A host wait that sees no event of its stream complete for
+300 seconds (`SAFEROCM_WAIT_TIMEOUT_SECS`) fails the context's stream:
+the operation fails with kind `InvalidSession` and the context is fenced,
+as after any other failed device work. The stream records a progress
+event after every 64th submission, so the bound applies to the device
+time of at most 64 consecutive launches, not to a whole forward; a
+single launch running longer than the bound is taken for a stall.

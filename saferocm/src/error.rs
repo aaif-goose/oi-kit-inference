@@ -38,6 +38,15 @@ pub enum Error {
     InvalidArgument(String),
     #[error("submitted work failed: {0}")]
     ExecutionFailed(String),
+    /// A host wait saw no event of its stream complete within the wait bound.
+    #[error(
+        "no work on the stream completed in {waited_secs} s of waiting: the card may be \
+         stalled, as observed on Radeon AI PRO R9700 cards while processes held more \
+         than 8 SDMA copy queues on one (HSA_ENABLE_SDMA=0 in every process on the card \
+         avoided that), or one operation ran longer than the bound; \
+         SAFEROCM_WAIT_TIMEOUT_SECS sets the bound in seconds, 0 removes it"
+    )]
+    WaitTimedOut { waited_secs: u64 },
     #[error("objects belong to different devices ({0} and {1})")]
     DeviceMismatch(i32, i32),
     #[error("{op}: shapes {lhs:?} and {rhs:?} are incompatible")]
