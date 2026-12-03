@@ -3044,6 +3044,19 @@ impl<B: NeuralBackend, F> TransformerBlock<B, F> {
     }
 }
 
+/// Which operations of one layer invocation may run fused through the
+/// backend's entry points, decided once per invocation: an entry point may
+/// only replace a composition whose intermediates nothing can observe or
+/// change (no observer, and no adapter, partition or extra norm between
+/// the operations).
+#[derive(Clone, Copy, Debug)]
+struct LayerFusion {
+    /// The attention output projection and its residual sum.
+    attention_residual: bool,
+    /// The ordinary feed-forward block and its residual sum.
+    feed_forward_residual: bool,
+}
+
 impl<B, F> TransformerBlockBody<B, F>
 where
     B: NeuralBackend,
@@ -3082,6 +3095,15 @@ where
             &mut ComponentInstrumentation<'_, B::Tensor>,
         ) -> Result<B::Tensor, Error>,
     {
+        let fusion = LayerFusion {
+            attention_residual: !instrumentation.enabled()
+                && output_adapter.is_none()
+                && parallel.is_none()
+                && self.attention_output_norm.is_none(),
+            feed_forward_residual: ordinary_feed_forward
+                && !instrumentation.enabled()
+                && self.feed_forward_output_norm.is_none(),
+        };
         let normalized = self.input_norm.forward(input.hidden, context)?;
         let normalized = instrumentation.apply("attention.input", normalized)?;
         let value = values(&mut self.mlp, &normalized, state, context, instrumentation)?;
@@ -3104,13 +3126,7 @@ where
             context,
         )?;
         let attended = instrumentation.apply("attention.channels", attended)?;
-        // Without observers, adapters or an output norm, no intermediate
-        // between the output projection and the residual sum is visible.
-        let hidden = if !instrumentation.enabled()
-            && output_adapter.is_none()
-            && parallel.is_none()
-            && self.attention_output_norm.is_none()
-        {
+        let hidden = if fusion.attention_residual {
             B::project_residual(
                 &mut self.self_attention.output,
                 &attended,
@@ -3153,10 +3169,7 @@ where
         let hidden = instrumentation.apply("attention.residual", hidden)?;
         let normalized = self.post_attention_norm.forward(&hidden, context)?;
         let normalized = instrumentation.apply("feed_forward.input", normalized)?;
-        let hidden = if ordinary_feed_forward
-            && !instrumentation.enabled()
-            && self.feed_forward_output_norm.is_none()
-        {
+        let hidden = if fusion.feed_forward_residual {
             self.mlp
                 .forward_feed_forward_residual(&normalized, &hidden, context)?
         } else {
