@@ -93,9 +93,13 @@ impl Error {
         self.hip_code() == Some(sys::hipErrorNoDevice as i32)
     }
 
-    /// Whether this error is a device out-of-memory condition.
+    /// Whether this error is a device out-of-memory condition (HIP's, or a
+    /// hipBLASLt allocation failure).
     pub fn is_out_of_memory(&self) -> bool {
-        self.hip_code() == Some(sys::hipErrorOutOfMemory as i32)
+        match self {
+            Self::HipBlasLt { status, .. } => *status == sys::HIPBLAS_STATUS_ALLOC_FAILED as i32,
+            _ => self.hip_code() == Some(sys::hipErrorOutOfMemory as i32),
+        }
     }
 }
 

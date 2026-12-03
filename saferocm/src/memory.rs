@@ -852,6 +852,41 @@ impl Device {
         })
     }
 
+    /// Checks that the device reports at least `bytes` free for an
+    /// allocation made outside the allocator (by a library), after the same
+    /// waiting for retiring memory and trimming of the cache as an
+    /// allocation that ran out of memory. Otherwise an out-of-memory error
+    /// naming `call`.
+    pub(crate) fn ensure_free(&self, bytes: usize, call: &'static str) -> Result<()> {
+        if self.memory_info()?.free >= bytes {
+            return Ok(());
+        }
+        let pending = self.allocator().deferred_completions();
+        for completion in pending {
+            // Failures are quarantined by the poll below.
+            let _ = completion.wait();
+        }
+        let mut state = self.allocator();
+        let released = state.poll().1;
+        let _ = state.trim();
+        let held = state.stats.reserved_bytes;
+        drop(state);
+        drop(released);
+        if self.memory_info()?.free >= bytes {
+            return Ok(());
+        }
+        Err(self.describe_out_of_memory(
+            Error::Hip {
+                call,
+                code: sys::hipErrorOutOfMemory as i32,
+                name: "hipErrorOutOfMemory".into(),
+                message: String::new(),
+            },
+            bytes,
+            held,
+        ))
+    }
+
     /// `error` with the sizes involved when it reports exhausted device
     /// memory: the request, the device's free and total memory and what
     /// this process holds on it.

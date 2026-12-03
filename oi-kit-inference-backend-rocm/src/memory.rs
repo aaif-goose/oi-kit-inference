@@ -6,6 +6,10 @@
 //! retiring and quarantined bytes, the cache is the cached bytes, device
 //! allocations are the bytes reserved from HIP, and pinned host memory is
 //! the staging pool (in use and cached) plus quarantined pinned bytes.
+//! Device memory hipBLASLt allocates itself is in none of them: every
+//! stream that runs a hipBLASLt product holds a handle of at least
+//! `saferocm::HIPBLASLT_HANDLE_BYTES` (33 MiB) until the stream is dropped
+//! and its work retired.
 //!
 //! The cache is bounded: a device starts with `saferocm`'s default policy
 //! (a quarter of the smaller of its total memory and the memory free when

@@ -144,3 +144,16 @@ as after any other failed device work. The stream records a progress
 event after every 64th submission, so the bound applies to the device
 time of at most 64 consecutive launches, not to a whole forward; a
 single launch running longer than the bound is taken for a stall.
+
+hipBLASLt ends the process (it calls `exit(1)`) when one of its device
+allocations fails while it creates a handle. Each context creates one
+before its first matrix product with more than one row and more than one
+column, normally its first prompt chunk. Before that, `saferocm` checks
+that the device reports at least 33 MiB free
+(`saferocm::HIPBLASLT_HANDLE_BYTES`), after waiting for retiring memory
+and trimming its cache, and otherwise fails the product with an
+out-of-memory error. Allocations of this process through `saferocm`'s
+allocator wait from that check until the handle exists, but the check and
+the creation are not atomic: another process on the card, or memory this
+process takes outside the allocator, can still take the memory in
+between, and the process then ends.

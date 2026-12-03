@@ -21,7 +21,7 @@ use crate::dtype::DType;
 use crate::error::{blas_check, mul, Error, Result};
 use crate::kernel::MAX_GRID_YZ;
 use crate::kernels::{launch_gemm_fallback, FallbackGemm, FALLBACK_GEMM_TILE};
-use crate::memory::{DeviceBuffer, Tracked, Uses};
+use crate::memory::{DeviceBuffer, Tracked};
 use crate::stream::Stream;
 use crate::sync::lock;
 use crate::timeline::Access;
@@ -29,7 +29,7 @@ use crate::timeline::Access;
 /// Workspace limit offered to the hipBLASLt heuristic.
 const WORKSPACE_LIMIT: usize = 32 << 20;
 
-/// Plans cached per device before the cache is cleared.
+/// Plans cached per stream before the cache is cleared.
 const PLAN_CACHE_ENTRIES: usize = 4096;
 
 /// Which implementation ran a GEMM.
@@ -203,7 +203,7 @@ struct Plan {
 }
 
 // SAFETY: the descriptors are opaque hipBLASLt objects usable from any
-// thread; they are only read or modified while the device's handle lock is
+// thread; they are only read or modified while the owning handle's lock is
 // held.
 unsafe impl Send for Plan {}
 // SAFETY: as above.
@@ -212,21 +212,72 @@ unsafe impl Sync for Plan {}
 /// A cached plan, or the reason hipBLASLt cannot run the problem.
 type PlanEntry = std::result::Result<Arc<Plan>, String>;
 
-/// A hipBLASLt handle for one device with its plan cache. Calls through it
-/// are serialized on the host, and every product records a write of the
-/// handle, so products on different streams run one after another on the
-/// device: both SDKs' headers state that a handle is not safe for
-/// concurrent use across streams, and the handle owns device memory.
+/// A hipBLASLt handle for one stream with its plan cache. Both SDKs'
+/// headers state that a handle is not safe for concurrent use across
+/// streams and ask for one handle per stream, so each stream creates its own
+/// on first use; calls through it are serialized on the host. The handle
+/// holds device memory of its own (at least [`HIPBLASLT_HANDLE_BYTES`]), outside the
+/// device allocator, until the stream is dropped and its work retired.
 pub(crate) struct BlasHandle {
     ordinal: i32,
     raw: Mutex<usize>,
     plans: Mutex<HashMap<PlanKey, PlanEntry>>,
-    uses: Uses,
 }
 
-impl Tracked for BlasHandle {
-    fn uses(&self) -> &Uses {
-        &self.uses
+/// The device memory hipBLASLt 1.4 and 1.5 allocate when creating a
+/// handle (25 MiB and 8 MiB). They terminate the process when either
+/// allocation fails instead of returning a status, so this much must be
+/// free before a handle is created.
+pub const HIPBLASLT_HANDLE_BYTES: usize = (25 + 8) << 20;
+
+#[cfg(feature = "fault-injection")]
+static FAILING_CREATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Makes the next `count` hipBLASLt handle creations fail as if hipBLASLt
+/// reported `HIPBLAS_STATUS_ALLOC_FAILED`. For tests.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub fn fail_next_handle_creations(count: usize) {
+    FAILING_CREATIONS.store(count, std::sync::atomic::Ordering::SeqCst);
+}
+
+impl BlasHandle {
+    /// Creates a handle on `device` with the loaded hipBLASLt library.
+    pub(crate) fn create(device: &Device, lt: &sys::LoadedLibrary<sys::HipBlasLt>) -> Result<Self> {
+        #[cfg(feature = "fault-injection")]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let mut left = FAILING_CREATIONS.load(SeqCst);
+            while left > 0 {
+                match FAILING_CREATIONS.compare_exchange(left, left - 1, SeqCst, SeqCst) {
+                    Ok(_) => {
+                        return Err(Error::HipBlasLt {
+                            call: "hipblasLtCreate",
+                            status: sys::HIPBLAS_STATUS_ALLOC_FAILED as i32,
+                        })
+                    }
+                    Err(now) => left = now,
+                }
+            }
+        }
+        // The allocator stays locked from the last check until the handle
+        // exists, so no allocation of this process takes the checked memory.
+        let _allocations = loop {
+            device.ensure_free(HIPBLASLT_HANDLE_BYTES, "hipblasLtCreate")?;
+            let allocations = device.allocator();
+            if device.memory_info()?.free >= HIPBLASLT_HANDLE_BYTES {
+                break allocations;
+            }
+        };
+        device.activate()?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: valid out-pointer with the device selected.
+        blas_check(unsafe { lt.hipblasLtCreate(&mut raw) }, "hipblasLtCreate")?;
+        Ok(Self {
+            ordinal: device.ordinal(),
+            raw: Mutex::new(raw as usize),
+            plans: Mutex::new(HashMap::new()),
+        })
     }
 }
 
@@ -250,28 +301,24 @@ impl Drop for BlasHandle {
     }
 }
 
-/// The device's hipBLASLt handle. Only a successfully created handle is
-/// kept, so a failed creation is retried on the next use. A handle created
-/// by a thread that loses the race to store it is destroyed again.
-fn handle(device: &Device) -> std::result::Result<&BlasHandle, String> {
-    if let Some(handle) = device.inner.blas.get() {
-        return Ok(handle);
+/// The stream's hipBLASLt handle, or why hipBLASLt is unavailable to the
+/// process (the library did not load), which is the same for every stream.
+/// A failed creation is an error, not a reason to run another kernel: the
+/// stream's products would then differ in their bits from other streams'.
+/// Only a successfully created handle is kept, so a failed creation is
+/// retried on the next use. A handle created by a thread that loses the
+/// race to store it is destroyed again.
+fn handle(stream: &Stream) -> Result<std::result::Result<&BlasHandle, String>> {
+    let slot = stream.inner.blas();
+    if let Some(handle) = slot.get() {
+        return Ok(Ok(handle));
     }
-    let create = || -> Result<BlasHandle> {
-        let lt = sys::hipblaslt()?;
-        device.activate()?;
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: valid out-pointer with the device selected.
-        blas_check(unsafe { lt.hipblasLtCreate(&mut raw) }, "hipblasLtCreate")?;
-        Ok(BlasHandle {
-            ordinal: device.ordinal(),
-            raw: Mutex::new(raw as usize),
-            plans: Mutex::new(HashMap::new()),
-            uses: Uses::default(),
-        })
+    let lt = match sys::hipblaslt() {
+        Ok(lt) => lt,
+        Err(error) => return Ok(Err(error.to_string())),
     };
-    let created = create().map_err(|error| error.to_string())?;
-    Ok(device.inner.blas.get_or_init(|| created))
+    let created = BlasHandle::create(stream.device(), lt)?;
+    Ok(Ok(slot.get_or_init(|| created)))
 }
 
 fn data_type(dtype: DType) -> Result<sys::hipDataType> {
@@ -664,7 +711,7 @@ impl Gemm {
     }
 
     fn hipblaslt(&self, stream: &Stream, problem: &Problem<'_>) -> Result<BlasOutcome> {
-        let handle = match handle(&self.device) {
+        let handle = match handle(stream)? {
             Ok(handle) => handle,
             Err(reason) => return Ok(BlasOutcome::Unsupported(reason)),
         };
@@ -713,7 +760,6 @@ impl Gemm {
             (problem.a.buffer, Access::Read),
             (problem.b.buffer, Access::Read),
             (problem.c.buffer, Access::Write),
-            (handle, Access::Write),
         ];
         if let Some((bias, _)) = problem.bias {
             tracked.push((bias, Access::Read));
