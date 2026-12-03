@@ -32,6 +32,16 @@ pub enum Error {
     },
     #[error("{call} failed: {}", BlasStatus(*status))]
     HipBlasLt { call: &'static str, status: i32 },
+    #[error("{what} of {requested} exceeds the device's limit of {limit}")]
+    LaunchLimit {
+        what: &'static str,
+        requested: u64,
+        limit: u64,
+    },
+    #[error("the device reports a wavefront of {0} lanes, not 32 or 64")]
+    UnsupportedWavefront(u32),
+    #[error("kernels run {kernel}-lane wavefronts, but the device reports {reported}")]
+    WavefrontMismatch { reported: u32, kernel: u32 },
     #[error("size or offset overflow while computing {0}")]
     Overflow(&'static str),
     #[error("invalid argument: {0}")]

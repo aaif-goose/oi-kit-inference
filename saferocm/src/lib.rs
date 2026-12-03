@@ -26,7 +26,8 @@ mod timeline;
 pub use array::{Array, BinaryOp, Layout, Scalar, UnaryOp};
 pub use completion::Completion;
 pub use device::{
-    device_count, device_info, versions, Device, DeviceInfo, MemoryInfo, RuntimeVersions,
+    device_count, device_info, versions, Device, DeviceInfo, LaunchLimits, MemoryInfo,
+    RuntimeVersions,
 };
 pub use dtype::{DType, Element, DEVICE_PRELUDE};
 pub use error::{Error, Result};

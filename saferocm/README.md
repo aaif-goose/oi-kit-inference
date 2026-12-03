@@ -80,6 +80,20 @@ an error.
   caller waits for the producer's completion on the host first (a
   host-mediated hand-off). `Stream::wait` remains available for ordering
   that is not expressed through a buffer.
+- **Launch limits.** Opening a device queries its threads per block, block
+  and grid extents and shared memory per block (`DeviceInfo::limits`), and
+  every launch is checked against them before it is enqueued
+  (`Error::LaunchLimit`); the shared memory checked is the launch's dynamic
+  request plus the kernel's static shared memory, queried when the kernel
+  loads. A device whose wavefront size is
+  not 32 or 64 lanes is refused (`UnsupportedWavefront`).
+  Lane groups are laid out on the host from the reported wavefront size, so
+  before the first kernel is loaded on a device a one-thread probe reads the
+  kernels' `warpSize`; if the two differ, every kernel load fails with
+  `WavefrontMismatch`. The probe's wait for its own stream and its free
+  count as two host waits of that first load. A probe that cannot run (out
+  of memory, a compile or cache failure) fails only that load, with its
+  own error, and runs again at the next load.
 - **Explicit devices.** Every object carries its `Device`, and every entry
   point selects that device for the calling thread before calling HIP, so no
   API depends on the thread's current device.

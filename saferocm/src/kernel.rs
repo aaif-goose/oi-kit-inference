@@ -19,7 +19,7 @@ use saferocm_sys as sys;
 use sha2::{Digest, Sha256};
 
 use crate::completion::Completion;
-use crate::device::{activate, versions, Device};
+use crate::device::{activate, versions, Device, FunctionKey};
 use crate::dtype::{DType, DEVICE_PRELUDE};
 use crate::error::{c_string, hip_check, hiprtc_check, Error, Result};
 use crate::memory::{DeviceBuffer, Tracked};
@@ -502,6 +502,7 @@ pub struct Function {
     module: Arc<Module>,
     raw: sys::hipFunction_t,
     name: Arc<str>,
+    static_shared_bytes: u32,
 }
 
 // SAFETY: function handles are immutable and owned by their module, which
@@ -528,6 +529,14 @@ impl Device {
     /// Loaded functions are cached per device by source digest and compile
     /// options, so a repeated call neither hashes the source nor calls into
     /// HIP.
+    ///
+    /// Before the first kernel is loaded on a device, a probe kernel reads
+    /// the kernels' `warpSize` once; a value other than the device's
+    /// reported wavefront size fails every load with
+    /// [`Error::WavefrontMismatch`], because lane groups laid out from the
+    /// reported size would pair the wrong lanes in kernel shuffles. A probe
+    /// that cannot run fails this load with its own error and runs again
+    /// at the next load.
     pub fn load_kernel(
         &self,
         source: &KernelSource,
@@ -538,6 +547,86 @@ impl Device {
         if let Some(function) = cached {
             return Ok((function, CacheOutcome::Loaded));
         }
+        let kernel = match self.inner.wavefront.get() {
+            Some(&kernel) => kernel,
+            None => {
+                let probed = self.probe_wavefront(compiler)?;
+                *self.inner.wavefront.get_or_init(|| probed)
+            }
+        };
+        let reported = self.info().warp_size;
+        if kernel != reported {
+            return Err(Error::WavefrontMismatch { reported, kernel });
+        }
+        self.load_unprobed(source, compiler, function_key)
+    }
+
+    /// The `warpSize` kernels see on this device, from a one-thread probe
+    /// on a private stream.
+    fn probe_wavefront(&self, compiler: &KernelCompiler) -> Result<u32> {
+        let source = KernelSource::new(
+            "saferocm_wavefront_probe",
+            "extern \"C\" __global__ void saferocm_wavefront_probe(int* out) { out[0] = warpSize; }",
+        );
+        let key = (source.digest, compiler.options_digest);
+        let (function, _) = self.load_unprobed(&source, compiler, key)?;
+        // Raw memory keeps the probe out of the allocator's statistics; its
+        // wait and its free are counted as host waits.
+        let stream = Stream::new(self)?;
+        let hip = self.activate()?;
+        let mut out = std::ptr::null_mut();
+        // SAFETY: valid out-pointer.
+        hip_check(unsafe { hip.hipMalloc(&mut out, 4) }, "hipMalloc")?;
+        let mut args = KernelArgs::new();
+        args.value(out as u64);
+        // On the heap, so that a copy still pending after a failed wait
+        // lands in memory that is leaked rather than reused.
+        let mut value = Box::new(0i32);
+        // SAFETY: the probe takes one `int*` and writes its first element,
+        // which `out` holds; the copy and the wait complete before `value`
+        // is read and before `out` is freed.
+        let result = unsafe { function.launch(&stream, LaunchConfig::linear(1, 1)?, &args) }
+            .and_then(|_| {
+                let hip = self.activate()?;
+                hip_check(
+                    unsafe {
+                        hip.hipMemcpyAsync(
+                            (&mut *value as *mut i32).cast(),
+                            out,
+                            4,
+                            sys::hipMemcpyDeviceToHost,
+                            stream.inner.raw(),
+                        )
+                    },
+                    "hipMemcpyAsync",
+                )?;
+                self.count_host_wait();
+                hip_check(
+                    unsafe { hip.hipStreamSynchronize(stream.inner.raw()) },
+                    "hipStreamSynchronize",
+                )
+            });
+        if let Ok(hip) = self.activate() {
+            self.count_host_wait();
+            // SAFETY: allocated above; the stream that used it is drained or
+            // failed, and `hipFree` waits for the device.
+            unsafe {
+                hip.hipFree(out);
+            }
+        }
+        if let Err(error) = result {
+            Box::leak(value);
+            return Err(error);
+        }
+        Ok(u32::try_from(*value).unwrap_or(0))
+    }
+
+    fn load_unprobed(
+        &self,
+        source: &KernelSource,
+        compiler: &KernelCompiler,
+        function_key: FunctionKey,
+    ) -> Result<(Function, CacheOutcome)> {
         let (object, outcome) = compiler.compile(source, &self.target_arch())?;
         let mut modules = lock(&self.inner.modules);
         let module = match modules.get(&object.key) {
@@ -569,10 +658,23 @@ impl Device {
             unsafe { hip.hipModuleGetFunction(&mut raw, module.raw, name.as_ptr()) },
             "hipModuleGetFunction",
         )?;
+        let mut static_shared = 0;
+        // SAFETY: valid out-pointer and a function of a live module.
+        hip_check(
+            unsafe {
+                hip.hipFuncGetAttribute(
+                    &mut static_shared,
+                    sys::HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+                    raw,
+                )
+            },
+            "hipFuncGetAttribute",
+        )?;
         let function = Function {
             module,
             raw,
             name: source.entry.as_str().into(),
+            static_shared_bytes: u32::try_from(static_shared).unwrap_or(u32::MAX),
         };
         lock(&self.inner.functions).insert(function_key, function.clone());
         Ok((function, outcome))
@@ -831,6 +933,12 @@ impl Function {
         &self.name
     }
 
+    /// The shared memory per block the kernel declares statically; a
+    /// launch's dynamic shared memory comes on top of it.
+    pub fn static_shared_memory_bytes(&self) -> u32 {
+        self.static_shared_bytes
+    }
+
     /// Launches the kernel on `stream` and records the use of every buffer
     /// argument, after ordering the stream behind conflicting work of other
     /// streams on those buffers (see [`KernelArgs`]).
@@ -861,6 +969,36 @@ impl Function {
             .ok_or(Error::Overflow("threads per block"))?;
         if threads == 0 || config.grid.contains(&0) {
             return Err(Error::InvalidArgument("empty launch dimensions".into()));
+        }
+        let limits = &stream.device().info().limits;
+        let exceeds = |what, requested: u32, limit: u32| {
+            (requested > limit).then_some(Error::LaunchLimit {
+                what,
+                requested: requested.into(),
+                limit: limit.into(),
+            })
+        };
+        let checks = [
+            ("block x", config.block[0], limits.max_block[0]),
+            ("block y", config.block[1], limits.max_block[1]),
+            ("block z", config.block[2], limits.max_block[2]),
+            ("threads per block", threads, limits.max_threads_per_block),
+            ("grid x", config.grid[0], limits.max_grid[0]),
+            ("grid y", config.grid[1], limits.max_grid[1]),
+            ("grid z", config.grid[2], limits.max_grid[2]),
+            (
+                "shared memory bytes",
+                config
+                    .shared_memory_bytes
+                    .saturating_add(self.static_shared_bytes),
+                limits.max_shared_memory_per_block,
+            ),
+        ];
+        if let Some(error) = checks
+            .into_iter()
+            .find_map(|(what, requested, limit)| exceeds(what, requested, limit))
+        {
+            return Err(error);
         }
         if let Some(reason) = &args.invalid {
             return Err(Error::InvalidArgument(reason.clone()));

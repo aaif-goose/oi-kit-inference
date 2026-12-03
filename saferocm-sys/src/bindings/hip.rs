@@ -97,6 +97,11 @@ pub struct Hip {
         module: hipModule_t,
         kname: *const ::std::os::raw::c_char,
     ) -> hipError_t,
+    pub hipFuncGetAttribute: unsafe extern "C" fn(
+        value: *mut ::std::os::raw::c_int,
+        attrib: hipFunction_attribute,
+        hfunc: hipFunction_t,
+    ) -> hipError_t,
     pub hipModuleLoadData: unsafe extern "C" fn(
         module: *mut hipModule_t,
         image: *const ::std::os::raw::c_void,
@@ -181,6 +186,9 @@ impl Hip {
         let hipModuleGetFunction = __library
             .get(b"hipModuleGetFunction\0")
             .map(|sym| *sym)?;
+        let hipFuncGetAttribute = __library
+            .get(b"hipFuncGetAttribute\0")
+            .map(|sym| *sym)?;
         let hipModuleLoadData = __library.get(b"hipModuleLoadData\0").map(|sym| *sym)?;
         let hipModuleLaunchKernel = __library
             .get(b"hipModuleLaunchKernel\0")
@@ -217,6 +225,7 @@ impl Hip {
             hipMemGetInfo,
             hipModuleUnload,
             hipModuleGetFunction,
+            hipFuncGetAttribute,
             hipModuleLoadData,
             hipModuleLaunchKernel,
         })
@@ -390,6 +399,14 @@ impl Hip {
         kname: *const ::std::os::raw::c_char,
     ) -> hipError_t {
         (self.hipModuleGetFunction)(function, module, kname)
+    }
+    pub unsafe fn hipFuncGetAttribute(
+        &self,
+        value: *mut ::std::os::raw::c_int,
+        attrib: hipFunction_attribute,
+        hfunc: hipFunction_t,
+    ) -> hipError_t {
+        (self.hipFuncGetAttribute)(value, attrib, hfunc)
     }
     pub unsafe fn hipModuleLoadData(
         &self,

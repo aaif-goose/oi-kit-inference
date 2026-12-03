@@ -918,9 +918,10 @@ pub(super) fn launch_config(device: &Device, n: usize) -> Result<LaunchConfig> {
     Ok(config)
 }
 
-/// Eight wavefronts of the device's wavefront size, clamped to 1..=64.
+/// Eight wavefronts of the device's wavefront size, clamped to 1..=64 and
+/// rounded to a power of two.
 pub(super) fn eight_wavefronts(device: &Device) -> u32 {
-    device.info().warp_size.clamp(1, 64) * 8
+    device.info().warp_size.clamp(1, 64).next_power_of_two() * 8
 }
 
 /// `per_multiprocessor` blocks on each of the device's multiprocessors.
