@@ -360,7 +360,11 @@ fn run(
 ) -> Result<Completion> {
     let device = stream.device();
     let softmax = matches!(kernel.kind, ReduceKind::Softmax | ReduceKind::LogSoftmax);
-    let part = if plan.segs > 1 {
+    // Segmented rows run their two stages in one pass when the rows alone
+    // give every multiprocessor several groups; the order is the same.
+    let row_groups = plan.rows / u64::from(plan.block / plan.group);
+    let one_pass = row_groups >= u64::from(blocks_per_multiprocessor(device, 4));
+    let part = if plan.segs > 1 && !one_pass {
         let states = mul(plan.rows as usize, plan.segs as usize, "partial states")?;
         Some(stream.allocate(mul(states, STATE_BYTES, "partial bytes")?)?)
     } else {
@@ -388,12 +392,13 @@ fn run(
             .value(segs as i64)
             .value(seg_len as i64)
             .value(stage)
-            .value(group as i32);
+            .value(group as i32)
+            .value(plan.merge_group as i32);
         match split.reduced_bucket() {
             1 => args.value(split.geometry::<1>()),
             _ => args.value(split.geometry::<8>()),
         };
-        let virt = if stage == 2 {
+        let virt = if stage == 2 || stage == 4 {
             plan.rows
         } else {
             plan.rows * segs
@@ -410,12 +415,15 @@ fn run(
         // input element a row addresses lies within the input (an `Array`
         // invariant over the same shape and strides), every output position
         // within its output, and the partial and row-state buffers hold
-        // `rows * segs` and `rows` states. Outputs were checked not to
+        // `rows * segs` and `rows` states (stage 4 uses no partial states).
+        // The merge group is at most the block size. Outputs were checked not to
         // overlap the input other than in place for softmax, where each
         // element is read and written by the same thread.
         unsafe { function.launch(stream, config, &args) }
     };
-    let mut last = if plan.segs > 1 {
+    let mut last = if plan.segs > 1 && one_pass {
+        launch(4, plan.group, plan.segs, plan.seg_len)?
+    } else if plan.segs > 1 {
         launch(1, plan.group, plan.segs, plan.seg_len)?;
         launch(2, plan.merge_group, plan.segs, plan.seg_len)?
     } else {
