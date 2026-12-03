@@ -3,7 +3,8 @@
 //! A resident prefix owns one capacity buffer per cached tensor (per layer,
 //! keys and values separately): `[batch, heads, capacity, width]`, of which
 //! the first `length` positions are visible. Appends within capacity write
-//! the new positions in place with one copy each; attention reads strided
+//! the new positions in place, the keys and values of one append in one
+//! launch (`Array::copy_pairs`); attention reads strided
 //! views of the buffer. Growth allocates the capacity the cache asks for,
 //! copies the visible prefix on the device and writes the update; the old
 //! buffer is released once its pending reads complete.
@@ -643,33 +644,30 @@ impl RocmCacheStorage {
         }))
     }
 
-    fn write_update(
+    fn suffix(
         backing: &Backing,
         start: i32,
-        update: &RocmTensor,
+        count: i32,
         queue: &RocmContext,
-    ) -> Result<(), BackendFailure> {
-        let count = update.shape()[2] as usize;
-        let mut destination = backing
+    ) -> Result<Array, BackendFailure> {
+        backing
             .array
-            .narrow(2, start as usize, count)
-            .map_err(native(queue, "cache suffix view"))?;
-        update
-            .array()
-            .copy_into(queue.stream(), &mut destination)
-            .map_err(native(queue, "append cache tokens"))?;
-        Ok(())
+            .narrow(2, start as usize, count as usize)
+            .map_err(native(queue, "cache suffix view"))
     }
 
+    /// The prefix after appending `update` and, unless it is empty, the
+    /// suffix view the update must be copied into: in place, or in fresh
+    /// capacity holding a copy of the visible prefix.
     fn append_one(
         prefix: &RocmCachePrefix,
         update: &RocmTensor,
         capacity: i32,
         queue: &RocmContext,
-    ) -> Result<RocmCachePrefix, BackendFailure> {
+    ) -> Result<(RocmCachePrefix, Option<Array>), BackendFailure> {
         let count = Self::validate_prefix_update(prefix, update)?;
         if count == 0 {
-            return Ok(prefix.clone());
+            return Ok((prefix.clone(), None));
         }
         let end = prefix
             .length
@@ -683,8 +681,8 @@ impl RocmCacheStorage {
         if let Some(appended) = in_place {
             // On failure the new claim is dropped with `appended`, so the
             // suffix becomes writable again.
-            Self::write_update(&prefix.backing, prefix.length, update, queue)?;
-            return Ok(appended);
+            let suffix = Self::suffix(&prefix.backing, prefix.length, count, queue)?;
+            return Ok((appended, Some(suffix)));
         }
         if capacity < end {
             return Err(invalid("cache append capacity below required extent"));
@@ -702,8 +700,8 @@ impl RocmCacheStorage {
             let mut claims = backing.lock_claims();
             backing.claim(&mut claims, end)
         };
-        Self::write_update(&backing, prefix.length, update, queue)?;
-        Ok(appended)
+        let suffix = Self::suffix(&backing, prefix.length, count, queue)?;
+        Ok((appended, Some(suffix)))
     }
 }
 
@@ -780,8 +778,22 @@ impl ResidentKeyValueStorage for RocmCacheStorage {
             Self::validate_prefix_update(prefix, update)?;
         }
         let mut results = Vec::with_capacity(N);
+        let mut writes = Vec::with_capacity(N);
         for (prefix, update) in appends {
-            results.push(Self::append_one(prefix, update, capacity, queue)?);
+            let (appended, suffix) = Self::append_one(prefix, update, capacity, queue)?;
+            results.push(appended);
+            if let Some(suffix) = suffix {
+                writes.push((update.array(), suffix));
+            }
+        }
+        // Keys and values are written in one launch.
+        for chunk in writes.chunks_mut(saferocm::array::MAX_COPY_PAIRS) {
+            let mut pairs: Vec<(&Array, &mut Array)> = chunk
+                .iter_mut()
+                .map(|(update, suffix)| (*update, suffix))
+                .collect();
+            Array::copy_pairs(queue.stream(), &mut pairs)
+                .map_err(native(queue, "append cache tokens"))?;
         }
         results
             .try_into()
