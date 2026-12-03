@@ -270,6 +270,30 @@ struct Columns {
     column: usize,
 }
 
+/// A page's positions, keys and values.
+type Page = (Range<i64>, RocmTensor, RocmTensor);
+
+/// The single-decode-query path: pages are copied into one position-major
+/// key and one value buffer of the whole context as they arrive, two pages
+/// per launch, and attended in one launch in `finish`.
+struct Gathered {
+    /// The queries as given.
+    queries: RocmTensor,
+    /// `[1, context, key_heads, width]` keys and values, allocated at the
+    /// first page.
+    buffers: Option<(Array, Array)>,
+    /// Pages not copied yet, at most half of `MAX_COPY_PAIRS`.
+    pending: Vec<Page>,
+    /// Positions of every page taken, in order.
+    ranges: Vec<Range<i64>>,
+}
+
+impl Gathered {
+    fn end(&self) -> i64 {
+        self.ranges.last().map_or(0, |range| range.end)
+    }
+}
+
 struct RocmPagedAttention {
     context: RocmContext,
     geometry: Geometry,
@@ -294,6 +318,11 @@ struct RocmPagedAttention {
     two_sweeps: bool,
     /// Value pages of a single sweep, in scan order.
     kept: Vec<(Range<i64>, RocmTensor)>,
+    /// For one decode query at the end of the context, the gathered
+    /// context (see [`Gathered`]); `None` once a page does not continue it.
+    gathered: Option<Gathered>,
+    /// Index of the current sweep.
+    pass: usize,
 }
 
 impl RocmPagedAttention {
@@ -319,6 +348,23 @@ impl RocmPagedAttention {
         let two_sweeps =
             oi_kit_inference_nn::paged_attention::requires_value_pass(operands.arithmetic)
                 || (dtype == DType::BF16 && operands.arithmetic != AttentionArithmetic::Float32);
+        let gathered = (geometry.queries == 1
+            && geometry.batch == 1
+            && scan.context_end > 0
+            && scan.query_start == scan.context_end - 1
+            && matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+            && operands.mask.is_none()
+            && scan.transient_context_start.is_none()
+            && (scan.window.is_none() || scan.prefix <= 0)
+            && operands.sinks.is_none_or(|sinks| {
+                matches!(sinks.dtype(), DType::F32 | DType::F16 | DType::BF16)
+            }))
+        .then(|| Gathered {
+            queries: operands.queries.clone(),
+            buffers: None,
+            pending: Vec::new(),
+            ranges: Vec::new(),
+        });
         Ok(Self {
             context: context.clone(),
             geometry,
@@ -341,6 +387,8 @@ impl RocmPagedAttention {
             values: None,
             two_sweeps,
             kept: Vec::new(),
+            gathered,
+            pass: 0,
         })
     }
 
@@ -594,8 +642,162 @@ impl RocmPagedAttention {
             .iter()
             .map(|(_, values)| payload_bytes(values))
             .sum();
-        bytes(&self.scores) + bytes(&self.probabilities) + bytes(&self.values) + kept
+        let gathered: u64 = self.gathered.as_ref().map_or(0, |gathered| {
+            let buffers = gathered.buffers.as_ref().map_or(0, |(keys, values)| {
+                ((keys.element_count() + values.element_count()) * keys.dtype().size()) as u64
+            });
+            let pending: u64 = gathered
+                .pending
+                .iter()
+                .map(|(_, keys, values)| payload_bytes(keys) + payload_bytes(values))
+                .sum();
+            buffers + pending
+        });
+        bytes(&self.scores) + bytes(&self.probabilities) + bytes(&self.values) + kept + gathered
     }
+
+    /// Takes one page into the gathered context: `false` when it does not
+    /// continue it (another dtype or width, or not the next positions).
+    fn gather(
+        &mut self,
+        positions: &Range<i64>,
+        keys: &RocmTensor,
+        values: &RocmTensor,
+    ) -> Result<bool, BackendFailure> {
+        let context = self.context.clone();
+        let fail = native(&context, "paged decode attention");
+        let (key_heads, width) = (self.geometry.key_heads, self.geometry.width);
+        let length = self.scan.context_end as usize;
+        let Some(gathered) = &mut self.gathered else {
+            return Ok(false);
+        };
+        let dtype = gathered.queries.array().dtype();
+        let value_width = values.shape()[3] as usize;
+        if positions.start != gathered.end()
+            || positions.end > self.scan.context_end
+            || keys.array().dtype() != dtype
+            || values.array().dtype() != dtype
+            || gathered
+                .buffers
+                .as_ref()
+                .is_some_and(|(_, buffer)| buffer.shape()[3] != value_width)
+        {
+            return Ok(false);
+        }
+        if gathered.buffers.is_none() {
+            // Position-major buffers, so each page's destination is one
+            // contiguous span; attention reads them through transposed views.
+            let buffer = |width: usize| {
+                Array::empty_on(context.stream(), dtype, &[1, length, key_heads, width])
+                    .map_err(&fail)
+            };
+            gathered.buffers = Some((buffer(width)?, buffer(value_width)?));
+        }
+        gathered.ranges.push(positions.clone());
+        gathered
+            .pending
+            .push((positions.clone(), keys.clone(), values.clone()));
+        if gathered.pending.len() * 2 >= saferocm::array::MAX_COPY_PAIRS {
+            Self::flush(gathered, &context)?;
+        }
+        Ok(true)
+    }
+
+    /// Copies the pending pages into the gathered buffers in one launch.
+    fn flush(gathered: &mut Gathered, context: &RocmContext) -> Result<(), BackendFailure> {
+        let fail = native(context, "paged decode attention");
+        let pages = std::mem::take(&mut gathered.pending);
+        let Some((keys, values)) = &gathered.buffers else {
+            return Ok(());
+        };
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let mut destinations = Vec::with_capacity(pages.len() * 2);
+        for (positions, _, _) in &pages {
+            destinations.push(position_view(keys, positions).map_err(&fail)?);
+            destinations.push(position_view(values, positions).map_err(&fail)?);
+        }
+        let mut pairs: Vec<(&Array, &mut Array)> = pages
+            .iter()
+            .flat_map(|(_, keys, values)| [keys.array(), values.array()])
+            .zip(destinations.iter_mut())
+            .collect();
+        Array::copy_pairs(context.stream(), &mut pairs).map_err(&fail)?;
+        Ok(())
+    }
+
+    /// Leaves the gathered path: scores every gathered page from views of
+    /// the gathered buffers and returns those pages, with value views.
+    fn degrade(&mut self) -> Result<Vec<Page>, BackendFailure> {
+        let Some(mut gathered) = self.gathered.take() else {
+            return Ok(Vec::new());
+        };
+        let context = self.context.clone();
+        Self::flush(&mut gathered, &context)?;
+        let fail = native(&context, "paged decode attention");
+        let mut pages = Vec::with_capacity(gathered.ranges.len());
+        if let Some((keys, values)) = &gathered.buffers {
+            for range in &gathered.ranges {
+                let view =
+                    |buffer: &Array| position_view(buffer, range).map_err(&fail).and_then(tensor);
+                pages.push((range.clone(), view(keys)?, view(values)?));
+            }
+        }
+        for (positions, keys, _) in &pages {
+            self.page_scores(positions, positions.clone(), keys)?;
+        }
+        Ok(pages)
+    }
+
+    /// Attention of the decode query over the gathered context in one
+    /// launch of the decode attention kernel, exactly as resident attention
+    /// attends the same keys, once the pages covered the whole context.
+    fn gathered_decode(&self, gathered: Gathered) -> Result<RocmTensor, BackendFailure> {
+        let context = &self.context;
+        let stream = context.stream();
+        let fail = native(context, "paged decode attention");
+        let (keys, values) = gathered
+            .buffers
+            .ok_or_else(|| invalid("paged decode attention without pages"))?;
+        let keys = keys.transpose(1, 2).map_err(&fail)?;
+        let values = values.transpose(1, 2).map_err(&fail)?;
+        let end = self.scan.context_end;
+        let first_visible = self
+            .scan
+            .window
+            .map_or(0, |window| (end - i64::from(window)).max(0) as usize);
+        let output = gathered
+            .queries
+            .array()
+            .decode_attention(
+                stream,
+                &keys,
+                &values,
+                &saferocm::array::DecodeAttentionParams {
+                    scale: self.scale,
+                    softcap: self.softcap,
+                    mask: None,
+                    first_visible,
+                    sinks: self.sinks.as_ref().map(RocmTensor::array),
+                    work: self.work,
+                },
+            )
+            .map_err(&fail)?;
+        tensor(output)
+    }
+}
+
+/// The span of `positions` in a position-major gathered buffer, as a
+/// `[1, key_heads, len, width]` view like a page.
+fn position_view(buffer: &Array, positions: &Range<i64>) -> saferocm::Result<Array> {
+    buffer
+        .narrow(
+            1,
+            positions.start as usize,
+            (positions.end - positions.start) as usize,
+        )
+        .and_then(|span| span.transpose(1, 2))
 }
 
 impl CacheAttentionAccumulator<RocmTensor, RocmContext> for RocmPagedAttention {
@@ -609,8 +811,12 @@ impl CacheAttentionAccumulator<RocmTensor, RocmContext> for RocmPagedAttention {
 
     fn begin_pass(&mut self, index: usize, queue: &RocmContext) -> Result<(), BackendFailure> {
         queue.check_healthy()?;
-        if index != 1 || !self.two_sweeps || self.probabilities.is_some() {
+        if index != 1 || !self.two_sweeps || self.probabilities.is_some() || self.pass != 0 {
             return Err(invalid("invalid paged attention pass"));
+        }
+        self.pass = 1;
+        if self.gathered.is_some() {
+            return Ok(());
         }
         self.normalize()
     }
@@ -630,6 +836,29 @@ impl CacheAttentionAccumulator<RocmTensor, RocmContext> for RocmPagedAttention {
         let length = self.geometry.check_block(tensors[0], tensors[1])?;
         if positions.start < 0 || positions.end - positions.start != length as i64 {
             return Err(invalid("cache page length differs from its positions"));
+        }
+        if self.gathered.is_some() {
+            if self.pass != 0 {
+                drop(retention);
+                return Ok(self.scratch());
+            }
+            match self.gather(&positions, tensors[0], tensors[1]) {
+                Ok(true) => {
+                    drop(retention);
+                    return Ok(self.scratch());
+                }
+                Ok(false) => {
+                    let pages = self.degrade()?;
+                    if !self.two_sweeps {
+                        self.kept.extend(
+                            pages
+                                .into_iter()
+                                .map(|(positions, _, values)| (positions, values)),
+                        );
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
         let result = (|| {
             if self.probabilities.is_none() {
@@ -662,7 +891,24 @@ impl CacheAttentionAccumulator<RocmTensor, RocmContext> for RocmPagedAttention {
 
     fn finish(mut self, queue: &RocmContext) -> Result<RocmTensor, BackendFailure> {
         queue.check_healthy()?;
-        if !self.two_sweeps {
+        if let Some(mut gathered) = self.gathered.take() {
+            if !gathered.ranges.is_empty() && gathered.end() == self.scan.context_end {
+                Self::flush(&mut gathered, queue)?;
+                return self.gathered_decode(gathered);
+            }
+            self.gathered = Some(gathered);
+            let pages = self.degrade()?;
+            self.normalize()?;
+            for (positions, _, values) in &pages {
+                while self
+                    .columns
+                    .get(self.cursor)
+                    .is_some_and(|columns| columns.page == *positions)
+                {
+                    self.page_values(positions, values)?;
+                }
+            }
+        } else if !self.two_sweeps {
             self.normalize()?;
             for (page, values) in std::mem::take(&mut self.kept) {
                 while self
