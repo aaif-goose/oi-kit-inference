@@ -64,20 +64,41 @@ __device__ inline float saferocm_i64_to_f32_odd(long long x) {
     const float r = saferocm_u64_to_f32_odd(m);
     return x < 0 ? -r : r;
 }
+#define U64(x) ((unsigned long long)(x))
 #if RANK > 0
 struct saferocm_geometry {
     long long dims[RANK];
     long long strides[NOP][RANK];
 };
 #define SAFEROCM_GEOMETRY_PARAM , saferocm_geometry g
+/* The offsets of flat index `i`. When the index and every extent fit in 32
+   bits the decomposition divides in 32-bit arithmetic (64-bit division is
+   a long instruction sequence); extents of 1 contribute nothing. */
 #define SAFEROCM_OFFSETS(i, off) { \
-    unsigned long long rest = (i); \
     for (int k = 0; k < NOP; ++k) { off[k] = 0; } \
-    _Pragma("unroll") for (int d = RANK - 1; d >= 0; --d) { \
-        const unsigned long long dim = (unsigned long long)g.dims[d]; \
-        const long long idx = (long long)(rest % dim); \
-        rest /= dim; \
-        for (int k = 0; k < NOP; ++k) { off[k] += idx * g.strides[k][d]; } \
+    bool narrow = U64(i) <= 0xffffffffull; \
+    _Pragma("unroll") for (int d = 0; d < RANK; ++d) { \
+        narrow = narrow && U64(g.dims[d]) <= 0xffffffffull; \
+    } \
+    if (narrow) { \
+        unsigned int rest = (unsigned int)(i); \
+        _Pragma("unroll") for (int d = RANK - 1; d >= 0; --d) { \
+            const unsigned int dim = (unsigned int)g.dims[d]; \
+            if (dim != 1u) { \
+                const unsigned int q = rest / dim; \
+                const long long idx = (long long)(rest - q * dim); \
+                rest = q; \
+                for (int k = 0; k < NOP; ++k) { off[k] += idx * g.strides[k][d]; } \
+            } \
+        } \
+    } else { \
+        unsigned long long rest = (i); \
+        _Pragma("unroll") for (int d = RANK - 1; d >= 0; --d) { \
+            const unsigned long long dim = (unsigned long long)g.dims[d]; \
+            const long long idx = (long long)(rest % dim); \
+            rest /= dim; \
+            for (int k = 0; k < NOP; ++k) { off[k] += idx * g.strides[k][d]; } \
+        } \
     } }
 #else
 #define SAFEROCM_GEOMETRY_PARAM
@@ -86,7 +107,6 @@ struct saferocm_geometry {
 #define SAFEROCM_LOOP(n) \
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; \
          i < (n); i += (unsigned long long)gridDim.x * blockDim.x)
-#define U64(x) ((unsigned long long)(x))
 "#;
 
 /// Value classes selecting the arithmetic: 16- and 32-bit floats compute in
