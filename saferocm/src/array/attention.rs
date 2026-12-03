@@ -1,6 +1,8 @@
-//! Attention of one query position per sequence in one launch: scores,
-//! scale, softcap, mask, sinks, softmax and the value product, with
-//! grouped-query heads, over strided key and value views.
+//! Attention of one query position per sequence: scores, scale, softcap,
+//! mask, sinks, softmax and the value product, with grouped-query heads,
+//! over strided key and value views. A row runs in one block of one
+//! launch, or, when the rows alone would leave multiprocessors idle and
+//! the keys are many, over key ranges in four launches.
 
 use std::sync::OnceLock;
 
@@ -37,12 +39,18 @@ pub struct DecodeAttentionParams<'a> {
     pub work: DType,
 }
 
-/// The decode attention kernel for one input dtype and work dtype.
+/// The decode attention kernel for one input dtype, work dtype and phase:
+/// 0 for the one-launch form, 1 to 4 for the launches of the key-range
+/// form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AttentionKernel {
     pub dtype: DType,
     pub work: DType,
+    pub phase: u32,
 }
+
+/// The launches of the key-range form.
+const PHASES: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
@@ -64,6 +72,9 @@ struct Geometry {
     mask: [i64; 3],
     sinks: i64,
     first_visible: i64,
+    /// Key ranges per row and keys per range (1 and `keys` in one launch).
+    splits: i64,
+    chunk: i64,
     scale: f32,
     cap: f32,
     reciprocal_cap: f32,
@@ -106,6 +117,8 @@ struct saferocm_attention {
     long long mask[3];
     long long sinks;
     long long first_visible;
+    long long splits;
+    long long chunk;
     float scale;
     float cap;
     float reciprocal_cap;
@@ -123,134 +136,262 @@ __device__ inline float saferocm_load_kind(const unsigned char* p, long long i, 
     }
     return saferocm_bf16_to_f32(((const saferocm_bf16*)p)[i]);
 }
-/* NaN wins; otherwise the larger value. */
+/* A NaN operand is dropped unless both are NaN; otherwise the larger. The
+   result over a set does not depend on the order. */
 __device__ inline float saferocm_attention_max(float a, float b) {
     return (a != a || b > a) ? b : a;
 }
+/* The block's maximum of `v`, returned to every thread. */
+__device__ inline float saferocm_block_max(float v, float* shared) {
+    for (int off = warpSize >> 1; off > 0; off >>= 1) {
+        v = saferocm_attention_max(v, __shfl_down(v, off, warpSize));
+    }
+    if (threadIdx.x % warpSize == 0) {
+        shared[threadIdx.x / warpSize] = v;
+    }
+    __syncthreads();
+    float m = shared[0];
+    for (int w = 1; w < (int)(blockDim.x / warpSize); ++w) {
+        m = saferocm_attention_max(m, shared[w]);
+    }
+    __syncthreads();
+    return m;
+}
+/* The block's sum of `v` merged pairwise, thread `i` taking thread `i +
+   off` for `off = threads / 2, ..., 1`, returned to every thread. Rounds
+   whose partner is in another wavefront go through shared memory. */
+__device__ inline float saferocm_block_sum(float v, float* shared) {
+    const int tid = threadIdx.x;
+    int off = blockDim.x >> 1;
+    shared[tid] = v;
+    __syncthreads();
+    for (; off >= warpSize; off >>= 1) {
+        if (tid < off) {
+            shared[tid] = shared[tid] + shared[tid + off];
+        }
+        __syncthreads();
+    }
+    if (tid < warpSize) {
+        float s = shared[tid];
+        for (; off > 0; off >>= 1) {
+            const float other = __shfl_down(s, off, warpSize);
+            if (tid < off) {
+                s = s + other;
+            }
+        }
+        if (tid == 0) {
+            shared[0] = s;
+        }
+    }
+    __syncthreads();
+    const float total = shared[0];
+    __syncthreads();
+    return total;
+}
+/* Scores of keys `j0 <= j < j1` of query row `row` into `sr`: lane `l` of
+   a position's `lanes` lanes folds features `i % lanes == l` in ascending
+   order, then the lanes merge pairwise. */
+__device__ inline void saferocm_scores(
+    const T* q, const T* k, const unsigned char* mask, float* sr,
+    const saferocm_attention& g, long long row, long long j0, long long j1)
+{
+    const int tid = threadIdx.x;
+    const int lanes = g.lanes;
+    const int lane = tid % lanes;
+    const int slots = blockDim.x / lanes;
+    const int slot = tid / lanes;
+    const long long b = row / g.heads;
+    const long long h = row - b * g.heads;
+    const long long hk = h / g.group;
+    const T* qr = q + b * g.q[0] + h * g.q[1];
+    const T* kr = k + b * g.k[0] + hk * g.k[1];
+    for (long long j = j0 + slot; j < j1; j += slots) {
+        const T* kj = kr + j * g.k[2];
+        float acc = -0.0f;
+        for (long long i = lane; i < g.width; i += lanes) {
+            acc = fmaf(LOAD(qr[i * g.q[2]]), LOAD(kj[i * g.k[3]]), acc);
+        }
+        for (int off = lanes >> 1; off > 0; off >>= 1) {
+            acc = acc + __shfl_down(acc, off, lanes);
+        }
+        if (lane == 0) {
+            float s = ROUND_W(g.scale * acc);
+            if (g.softcap) {
+                s = ROUND_W(tanhf(s * g.reciprocal_cap) * g.cap);
+            }
+            if (g.mask_kind == 1) {
+                if (mask[b * g.mask[0] + h * g.mask[1] + j * g.mask[2]] == 0) {
+                    s = -__builtin_inff();
+                }
+            } else if (g.mask_kind >= 2) {
+                const float m = saferocm_load_kind(
+                    mask, b * g.mask[0] + h * g.mask[1] + j * g.mask[2], g.mask_kind);
+                s = ROUND_W(s + ROUND_W(m));
+            }
+            if (j < g.first_visible) {
+                s = -__builtin_inff();
+            }
+            sr[j] = s;
+        }
+    }
+}
+__device__ inline float saferocm_sink(const unsigned char* sinks, const saferocm_attention& g,
+                                      long long row) {
+    const long long h = row % g.heads;
+    return g.sink_kind != 0 ? ROUND_W(saferocm_load_kind(sinks, h * g.sinks, g.sink_kind)) : 0.0f;
+}
+/* Value product over keys `j0 <= j < j1` of row `row` with probabilities
+   `sr`: lane `c % wave` of wavefront `w` folds keys `j % waves == w` (from
+   `j0`) in ascending order, then the wavefronts merge pairwise. `emit`
+   receives each column's merged sum. */
+template <typename Emit>
+__device__ inline void saferocm_value_product(
+    const T* v, const float* sr, float* shared, const saferocm_attention& g, long long row,
+    long long j0, long long j1, Emit emit)
+{
+    const int tid = threadIdx.x;
+    const int wave = warpSize;
+    const int waves = blockDim.x / wave;
+    const int column = tid % wave;
+    const int w = tid / wave;
+    const long long b = row / g.heads;
+    const long long hk = (row - b * g.heads) / g.group;
+    const T* vr = v + b * g.v[0] + hk * g.v[1];
+    for (long long c0 = 0; c0 < g.value_width; c0 += wave) {
+        const long long c = c0 + column;
+        float acc = -0.0f;
+        if (c < g.value_width) {
+            const T* vc = vr + c * g.v[3];
+            /* Key ranges are long: several loads in flight per lane. */
+#if PHASE == 3
+            _Pragma("unroll 4")
+#endif
+            for (long long j = j0 + w; j < j1; j += waves) {
+                acc = fmaf(sr[j], LOAD(vc[j * g.v[2]]), acc);
+            }
+        }
+        shared[w * wave + column] = acc;
+        __syncthreads();
+        for (int off = waves >> 1; off > 0; off >>= 1) {
+            if (w < off) {
+                shared[w * wave + column] =
+                    shared[w * wave + column] + shared[(w + off) * wave + column];
+            }
+            __syncthreads();
+        }
+        if (w == 0 && c < g.value_width) {
+            emit(c, shared[column]);
+        }
+        __syncthreads();
+    }
+}
+/* PHASE 0 runs the whole attention of a row in one block. The split form
+   runs it over `splits` key ranges of `chunk` keys in four launches with
+   the same rounding points: 1 scores and range maxima, 2 range sums of
+   exp(s - m) under the row maximum, 3 probabilities and range value
+   products, 4 the sum of the range products in ascending range order. */
 extern "C" __global__ void ENTRY(
-    T* out, const T* q, const T* k, const T* v, float* scores,
+    T* out, const T* q, const T* k, const T* v, float* scores, float* stats, float* partial,
     const unsigned char* mask, const unsigned char* sinks, saferocm_attention g)
 {
     __shared__ float shared[512];
     const int tid = threadIdx.x;
     const int threads = blockDim.x;
-    const int lanes = g.lanes;
-    const int lane = tid % lanes;
-    const int slots = threads / lanes;
-    const int slot = tid / lanes;
-    const int wave = warpSize;
-    const int waves = threads / wave;
     const long long t = g.keys;
+#if PHASE == 0
     for (long long row = blockIdx.x; row < g.rows; row += gridDim.x) {
-        const long long b = row / g.heads;
-        const long long h = row - b * g.heads;
-        const long long hk = h / g.group;
-        const T* qr = q + b * g.q[0] + h * g.q[1];
-        const T* kr = k + b * g.k[0] + hk * g.k[1];
-        const T* vr = v + b * g.v[0] + hk * g.v[1];
         float* sr = scores + row * t;
-        /* Scores: lane `l` of a position's `lanes` lanes folds features
-           `i % lanes == l` in ascending order, then the lanes merge
-           pairwise. */
-        for (long long j = slot; j < t; j += slots) {
-            const T* kj = kr + j * g.k[2];
-            float acc = -0.0f;
-            for (long long i = lane; i < g.width; i += lanes) {
-                acc = fmaf(LOAD(qr[i * g.q[2]]), LOAD(kj[i * g.k[3]]), acc);
-            }
-            for (int off = lanes >> 1; off > 0; off >>= 1) {
-                acc = acc + __shfl_down(acc, off, lanes);
-            }
-            if (lane == 0) {
-                float s = ROUND_W(g.scale * acc);
-                if (g.softcap) {
-                    s = ROUND_W(tanhf(s * g.reciprocal_cap) * g.cap);
-                }
-                if (g.mask_kind == 1) {
-                    if (mask[b * g.mask[0] + h * g.mask[1] + j * g.mask[2]] == 0) {
-                        s = -__builtin_inff();
-                    }
-                } else if (g.mask_kind >= 2) {
-                    const float m = saferocm_load_kind(
-                        mask, b * g.mask[0] + h * g.mask[1] + j * g.mask[2], g.mask_kind);
-                    s = ROUND_W(s + ROUND_W(m));
-                }
-                if (j < g.first_visible) {
-                    s = -__builtin_inff();
-                }
-                sr[j] = s;
-            }
-        }
-        float sink = 0.0f;
-        if (g.sink_kind != 0) {
-            sink = ROUND_W(saferocm_load_kind(sinks, h * g.sinks, g.sink_kind));
-        }
+        saferocm_scores(q, k, mask, sr, g, row, 0, t);
+        const float sink = saferocm_sink(sinks, g, row);
         const long long logits = t + (g.sink_kind != 0 ? 1 : 0);
         __syncthreads();
-        /* Row maximum, exact in any order. */
         float m = -__builtin_inff();
         for (long long j = tid; j < logits; j += threads) {
             m = saferocm_attention_max(m, j < t ? sr[j] : sink);
         }
-        shared[tid] = m;
-        __syncthreads();
-        for (int off = threads >> 1; off > 0; off >>= 1) {
-            if (tid < off) {
-                shared[tid] = saferocm_attention_max(shared[tid], shared[tid + off]);
-            }
-            __syncthreads();
-        }
-        m = shared[0];
-        __syncthreads();
+        m = saferocm_block_max(m, shared);
         /* Sum of exp(s - max): thread `p` folds logits `j % threads == p`
            in ascending order, then the threads merge pairwise. */
         float sum = 0.0f;
         for (long long j = tid; j < logits; j += threads) {
             sum = sum + expf((j < t ? sr[j] : sink) - m);
         }
-        shared[tid] = sum;
-        __syncthreads();
-        for (int off = threads >> 1; off > 0; off >>= 1) {
-            if (tid < off) {
-                shared[tid] = shared[tid] + shared[tid + off];
-            }
-            __syncthreads();
-        }
-        sum = shared[0];
+        sum = saferocm_block_sum(sum, shared);
         const bool finite = m - m == 0.0f;
-        __syncthreads();
         for (long long j = tid; j < t; j += threads) {
             sr[j] = finite ? ROUND_W(expf(sr[j] - m) / sum) : __builtin_nanf("");
         }
         __syncthreads();
-        /* Value product: lane `c % wave` of wavefront `w` folds keys
-           `j % waves == w` in ascending order, then the wavefronts merge
-           pairwise. */
-        const int column = tid % wave;
-        const int w = tid / wave;
-        for (long long c0 = 0; c0 < g.value_width; c0 += wave) {
-            const long long c = c0 + column;
-            float acc = -0.0f;
-            if (c < g.value_width) {
-                for (long long j = w; j < t; j += waves) {
-                    acc = fmaf(sr[j], LOAD(vr[j * g.v[2] + c * g.v[3]]), acc);
-                }
+        saferocm_value_product(v, sr, shared, g, row, 0, t, [&](long long c, float acc) {
+            out[row * g.value_width + c] = STORE(ROUND_W(acc));
+        });
+    }
+#elif PHASE == 4
+    for (long long row = blockIdx.x; row < g.rows; row += gridDim.x) {
+        const float* pr = partial + row * g.splits * g.value_width;
+        for (long long c = tid; c < g.value_width; c += threads) {
+            float acc = pr[c];
+            for (long long s = 1; s < g.splits; ++s) {
+                acc = acc + pr[s * g.value_width + c];
             }
-            shared[w * wave + column] = acc;
-            __syncthreads();
-            for (int off = waves >> 1; off > 0; off >>= 1) {
-                if (w < off) {
-                    shared[w * wave + column] =
-                        shared[w * wave + column] + shared[(w + off) * wave + column];
-                }
-                __syncthreads();
-            }
-            if (w == 0 && c < g.value_width) {
-                out[row * g.value_width + c] = STORE(ROUND_W(shared[column]));
-            }
-            __syncthreads();
+            out[row * g.value_width + c] = STORE(ROUND_W(acc));
         }
     }
+#else
+    for (long long block = blockIdx.x; block < g.rows * g.splits; block += gridDim.x) {
+        const long long row = block / g.splits;
+        const long long split = block - row * g.splits;
+        const long long j0 = split * g.chunk;
+        const long long j1 = j0 + g.chunk < t ? j0 + g.chunk : t;
+        float* sr = scores + row * t;
+        float* st = stats + row * g.splits * 2;
+#if PHASE == 1
+        saferocm_scores(q, k, mask, sr, g, row, j0, j1);
+        __syncthreads();
+        float m = -__builtin_inff();
+        for (long long j = j0 + tid; j < j1; j += threads) {
+            m = saferocm_attention_max(m, sr[j]);
+        }
+        m = saferocm_block_max(m, shared);
+        if (tid == 0) {
+            st[split * 2] = m;
+        }
+#else
+        const float sink = saferocm_sink(sinks, g, row);
+        float m = g.sink_kind != 0 ? sink : -__builtin_inff();
+        for (long long s = 0; s < g.splits; ++s) {
+            m = saferocm_attention_max(m, st[s * 2]);
+        }
+#if PHASE == 2
+        /* The sink is the last logit of the last range. */
+        const long long end = split == g.splits - 1 && g.sink_kind != 0 ? t + 1 : j1;
+        float sum = 0.0f;
+        for (long long j = j0 + tid; j < end; j += threads) {
+            sum = sum + expf((j < t ? sr[j] : sink) - m);
+        }
+        sum = saferocm_block_sum(sum, shared);
+        if (tid == 0) {
+            st[split * 2 + 1] = sum;
+        }
+#else
+        float sum = st[1];
+        for (long long s = 1; s < g.splits; ++s) {
+            sum = sum + st[s * 2 + 1];
+        }
+        const bool finite = m - m == 0.0f;
+        for (long long j = j0 + tid; j < j1; j += threads) {
+            sr[j] = finite ? ROUND_W(expf(sr[j] - m) / sum) : __builtin_nanf("");
+        }
+        __syncthreads();
+        float* pr = partial + (row * g.splits + split) * g.value_width;
+        saferocm_value_product(v, sr, shared, g, row, j0, j1, [&](long long c, float acc) {
+            pr[c] = acc;
+        });
+#endif
+#endif
+        __syncthreads();
+    }
+#endif
 }
 "#;
 
@@ -258,6 +399,9 @@ impl AttentionKernel {
     /// The kernel source, instantiated once per process.
     pub fn source(&self) -> Result<&'static KernelSource> {
         check_dtypes(self.dtype, self.work)?;
+        if self.phase > PHASES {
+            return Err(invalid(format!("no phase {}", self.phase)));
+        }
         static TABLE: OnceLock<SourceTable> = OnceLock::new();
         instantiated(
             &TABLE,
@@ -269,21 +413,25 @@ impl AttentionKernel {
                     "WORK_F32",
                     TemplateArg::Int(i64::from(self.work == DType::F32)),
                 ),
+                ("PHASE", TemplateArg::Int(i64::from(self.phase))),
             ],
         )
     }
 
     /// Every instantiation, for ahead-of-time compilation: each input dtype
-    /// with itself and with F32 as the work dtype.
+    /// with itself and with F32 as the work dtype, in every phase.
     pub fn catalogue() -> Vec<AttentionKernel> {
         let mut kernels = Vec::new();
         for dtype in ATTENTION_DTYPES {
-            kernels.push(Self { dtype, work: dtype });
-            if dtype != DType::F32 {
-                kernels.push(Self {
-                    dtype,
-                    work: DType::F32,
-                });
+            let works: &[DType] = if dtype == DType::F32 {
+                &[DType::F32]
+            } else {
+                &[dtype, DType::F32]
+            };
+            for &work in works {
+                for phase in 0..=PHASES {
+                    kernels.push(Self { dtype, work, phase });
+                }
             }
         }
         kernels
@@ -447,6 +595,15 @@ impl Array {
         let scores = Self::empty_on(stream, DType::F32, &[query_rows, t])?;
         let device = stream.device();
         let threads = eight_wavefronts(device).next_power_of_two();
+        let lanes = score_lanes(device.info().warp_size, width, dtype.size());
+        let splits = key_ranges(
+            query_rows,
+            t,
+            (threads / lanes) as usize,
+            device.info().multiprocessor_count as usize,
+        );
+        let chunk = t.div_ceil(splits);
+        let splits = if splits > 1 { t.div_ceil(chunk) } else { 1 };
         let to_i64 = |value: usize| i64::try_from(value).map_err(|_| Error::Overflow("attention"));
         let (q, k, v) = (self.strides(), keys.strides(), values.strides());
         let geometry = Geometry {
@@ -462,58 +619,105 @@ impl Array {
             mask: mask_strides,
             sinks: params.sinks.map_or(0, |sinks| sinks.strides()[0]),
             first_visible: to_i64(params.first_visible.min(t))?,
+            splits: to_i64(splits)?,
+            chunk: to_i64(chunk.max(1))?,
             scale: params.scale,
             cap: params.softcap.unwrap_or(1.0),
             reciprocal_cap: params.softcap.map_or(1.0, f32::recip),
             softcap: i32::from(params.softcap.is_some()),
             mask_kind,
             sink_kind,
-            lanes: score_lanes(device.info().warp_size, width, dtype.size()) as i32,
+            lanes: lanes as i32,
             padding: 0,
         };
-        let kernel = AttentionKernel {
-            dtype,
-            work: params.work,
+        // Range statistics (maximum, sum) and range value products.
+        let scratch = if splits > 1 {
+            Some((
+                Self::empty_on(stream, DType::F32, &[query_rows, splits, 2])?,
+                Self::empty_on(stream, DType::F32, &[query_rows, splits, value_width])?,
+            ))
+        } else {
+            None
         };
-        let (function, _) = device.load_kernel(kernel.source()?, &KernelCompiler::global())?;
         let size = dtype.size();
         let offset = |array: &Array, size: usize| {
             mul(array.layout.offset(), size, "attention operand offset")
         };
-        let mut args = KernelArgs::new();
-        args.buffer_at(&out.buffer, 0)?
-            .input_at(&self.buffer, offset(self, size)?)?
-            .input_at(&keys.buffer, offset(keys, size)?)?
-            .input_at(&values.buffer, offset(values, size)?)?
-            .buffer_at(&scores.buffer, 0)?;
-        match params.mask {
-            Some(mask) => args.input_at(&mask.buffer, offset(mask, mask.dtype.size())?)?,
-            None => args.value(0u64),
-        };
-        match params.sinks {
-            Some(sinks) => args.input_at(&sinks.buffer, offset(sinks, sinks.dtype.size())?)?,
-            None => args.value(0u64),
-        };
-        args.value(geometry);
-        let blocks = (query_rows as u64).min(u64::from(blocks_per_multiprocessor(device, 32)));
-        let config = LaunchConfig {
-            grid: [blocks as u32, 1, 1],
-            block: [threads, 1, 1],
-            shared_memory_bytes: 0,
-        };
-        // SAFETY: the kernel takes (out, q, k, v, scores, mask, sinks,
-        // geometry). For query row `r = b * heads + h` it reads the query at
-        // `b, h, i` (`i < width`), keys at `b, h / group, j, i` and values at
-        // `b, h / group, j, c` (`j < keys`, `c < value_width`) through the
-        // operands' own strides, the mask at `b, h, j` through the strides of
-        // its broadcast to `[batch, heads, 1, keys]` and the sinks at `h`:
-        // all positions of their layouts, which lie within their buffers (an
-        // `Array` invariant). It writes `scores[r * keys + j]` of a fresh
-        // `[rows, keys]` F32 array and `out[r * value_width + c]` of a fresh
-        // contiguous output. Blocks have at most 512 threads (eight
-        // wavefronts of at most 64), the size of the shared array, and a
-        // multiple of the wavefront size and of the score lanes.
-        unsafe { function.launch(stream, config, &args)? };
+        let phases: &[u32] = if splits > 1 { &[1, 2, 3, 4] } else { &[0] };
+        let row_blocks = u64::from(blocks_per_multiprocessor(device, 32));
+        for &phase in phases {
+            let kernel = AttentionKernel {
+                dtype,
+                work: params.work,
+                phase,
+            };
+            let (function, _) = device.load_kernel(kernel.source()?, &KernelCompiler::global())?;
+            let mut args = KernelArgs::new();
+            args.buffer_at(&out.buffer, 0)?
+                .input_at(&self.buffer, offset(self, size)?)?
+                .input_at(&keys.buffer, offset(keys, size)?)?
+                .input_at(&values.buffer, offset(values, size)?)?
+                .buffer_at(&scores.buffer, 0)?;
+            match &scratch {
+                Some((stats, partial)) => {
+                    args.buffer_at(&stats.buffer, 0)?
+                        .buffer_at(&partial.buffer, 0)?;
+                }
+                None => {
+                    args.value(0u64).value(0u64);
+                }
+            }
+            match params.mask {
+                Some(mask) => args.input_at(&mask.buffer, offset(mask, mask.dtype.size())?)?,
+                None => args.value(0u64),
+            };
+            match params.sinks {
+                Some(sinks) => args.input_at(&sinks.buffer, offset(sinks, sinks.dtype.size())?)?,
+                None => args.value(0u64),
+            };
+            args.value(geometry);
+            let work_items = if matches!(phase, 1..=3) {
+                query_rows * splits
+            } else {
+                query_rows
+            };
+            let blocks = (work_items as u64).min(row_blocks);
+            let config = LaunchConfig {
+                grid: [blocks as u32, 1, 1],
+                block: [threads, 1, 1],
+                shared_memory_bytes: 0,
+            };
+            // SAFETY: the kernel takes (out, q, k, v, scores, stats, partial,
+            // mask, sinks, geometry). For query row `r = b * heads + h` it
+            // reads the query at `b, h, i` (`i < width`), keys at `b, h /
+            // group, j, i` and values at `b, h / group, j, c` (`j < keys`,
+            // `c < value_width`) through the operands' own strides, the mask
+            // at `b, h, j` through the strides of its broadcast to `[batch,
+            // heads, 1, keys]` and the sinks at `h`: all positions of their
+            // layouts, which lie within their buffers (an `Array` invariant).
+            // It writes `scores[r * keys + j]` of a fresh `[rows, keys]` F32
+            // array, `out[r * value_width + c]` of a fresh contiguous output
+            // and, in the key-range phases (`splits > 1`), `stats[(r *
+            // splits + s) * 2 + i]` (`i < 2`) and `partial[(r * splits + s)
+            // * value_width + c]` of fresh arrays of those shapes, for
+            // ranges `s < splits` of `chunk` keys covering the keys. Blocks
+            // have at most 512 threads (eight wavefronts of at most 64), the
+            // size of the shared array, and a multiple of the wavefront size
+            // and of the score lanes.
+            unsafe { function.launch(stream, config, &args)? };
+        }
         Ok(out)
     }
+}
+
+/// Key ranges per row for `rows` query rows over `keys` keys: one unless
+/// the rows leave multiprocessors without a block and every range keeps
+/// at least four passes of the block's `slots` key positions, so the extra
+/// launches of the range form are paid for by parallel work.
+fn key_ranges(rows: usize, keys: usize, slots: usize, multiprocessors: usize) -> usize {
+    let min_keys = 4 * slots.max(1);
+    if rows == 0 || rows >= multiprocessors || keys < 2 * min_keys {
+        return 1;
+    }
+    multiprocessors.div_ceil(rows).min(keys / min_keys).max(1)
 }

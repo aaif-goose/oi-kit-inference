@@ -435,7 +435,7 @@ per dtype and rank bucket: 12.
 ### Decode attention
 
 `decode_attention(keys, values, params)` computes scaled dot-product
-attention for one query position per sequence in one launch: queries
+attention for one query position per sequence: queries
 `[batch, heads, 1, width]`, keys `[batch, kv_heads, keys, width]` and
 values `[batch, kv_heads, keys, value_width]` of one dtype (F32, F16 or
 BF16), read through any strides (so key/value cache views are used in
@@ -476,9 +476,14 @@ axis is accepted only with sinks (the output is then `-0.0`).
   folds keys `j % waves == w` in ascending order from `-0` and the
   wavefronts merge pairwise. The scores and probabilities of a row live
   in an F32 scratch array of `rows * keys` elements allocated on the
-  stream.
-- `AttentionKernel` has one instantiation per input dtype and work dtype
-  (the input dtype, and F32 for F16 and BF16): 5.
+  stream. When the rows alone would leave multiprocessors idle and the
+  keys are many, a row runs over key ranges in four launches instead
+  (scores and range maxima, range sums under the row maximum,
+  probabilities and range value products, their sum), in a different
+  summation order.
+- `AttentionKernel` has one instantiation per input dtype, work dtype (the
+  input dtype, and F32 for F16 and BF16) and phase (the one-launch form
+  and the four launches): 25.
 
 ### Matrix products and convolutions
 
