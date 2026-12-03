@@ -73,7 +73,8 @@ impl RocmNeuralBackend {
         .union(NeuralOperatorCapabilities::RFFT)
         .union(NeuralOperatorCapabilities::IRFFT)
         .union(NeuralOperatorCapabilities::REQUIRE_FINITE)
-        .union(NeuralOperatorCapabilities::GATED_GROUP_RMS_NORM);
+        .union(NeuralOperatorCapabilities::GATED_GROUP_RMS_NORM)
+        .union(NeuralOperatorCapabilities::GATED_DELTA_SCAN);
 }
 
 fn unary(input: &RocmTensor, op: UnaryOp, context: &RocmContext) -> Result<RocmTensor, Error> {
@@ -417,6 +418,13 @@ impl NeuralBackend for RocmNeuralBackend {
             oi_kit_inference_nn::OutputGateActivation::Sigmoid => Self::sigmoid(gate, context)?,
         };
         scaled.multiply(&gate, context)?.cast_dtype(dtype, context)
+    }
+
+    fn gated_delta_scan(
+        input: oi_kit_inference_nn::GatedDeltaScanInput<'_, RocmTensor>,
+        context: &RocmContext,
+    ) -> Result<oi_kit_inference_nn::GatedDeltaScanOutput<RocmTensor>, Error> {
+        crate::recurrent::gated_delta_scan(input, context)
     }
 
     fn gelu_approximate(input: RocmTensor, context: &RocmContext) -> Result<RocmTensor, Error> {

@@ -110,6 +110,8 @@ A projection that requests GGML block dots (`LinearArithmetic::GgmlBlockDot`,
 which Llama Q4_K_M files set) runs the same packed product on unquantized
 F32 activations; one that requests `Q8Blocks` reductions is refused with a
 typed error.
+The gated-delta recurrent scan of hybrid layers runs in one launch per call,
+for decode and prefill alike, and returns a new state array each call.
 
 Rejected with a typed error (`Unsupported` or an invalid plan) instead of running:
 GGUF files with tensors in the IQ types (IQ1_S to IQ4_XS), MXFP4 or NVFP4,
