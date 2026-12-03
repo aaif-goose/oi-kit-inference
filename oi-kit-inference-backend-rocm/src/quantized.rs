@@ -1,10 +1,10 @@
 //! GGUF block-quantized parameters.
 //!
 //! Blocks of the formats with device kernels (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
-//! Q4_K, Q5_K, Q6_K; see [`device_format`]) stay packed on the device: a
-//! parameter holds the encoded rows as a U8 `[rows, row bytes]` array, so
-//! device memory equals the encoded size. Projections multiply them
-//! through `saferocm`'s packed kernels, embeddings decode the gathered
+//! Q2_K, Q3_K, Q4_K, Q5_K, Q6_K; see [`device_format`]) stay packed on the
+//! device: a parameter holds the encoded rows as a U8 `[rows, row bytes]`
+//! array, so device memory equals the encoded size. Projections multiply
+//! them through `saferocm`'s packed kernels, embeddings decode the gathered
 //! rows, and the few operations without a packed kernel (a weighted sum
 //! over the vocabulary) decode the whole matrix into a transient F32 array.
 //! The numeric rule is `saferocm::array::packed`'s: weights decoded exactly
@@ -12,8 +12,8 @@
 //! against F32 activations, so results equal the dense product with the
 //! decoded F32 weight up to summation order.
 //!
-//! Blocks of the other formats `BlockDecoder` reads (Q2_K, Q3_K, the IQ
-//! types, MXFP4, NVFP4) are refused with `Unsupported` in every loading mode (see
+//! Blocks of the other formats `BlockDecoder` reads (the IQ types, MXFP4,
+//! NVFP4) are refused with `Unsupported` in every loading mode (see
 //! [`refuse_decoded`]).
 
 use oi_kit_inference_checkpoint::{Endian, GgmlType, LinearFormat};
@@ -41,6 +41,8 @@ pub(crate) fn device_format(format: GgmlType) -> Option<BlockFormat> {
         GgmlType::Q4K => BlockFormat::Q4K,
         GgmlType::Q5K => BlockFormat::Q5K,
         GgmlType::Q6K => BlockFormat::Q6K,
+        GgmlType::Q2K => BlockFormat::Q2K,
+        GgmlType::Q3K => BlockFormat::Q3K,
         _ => return None,
     })
 }

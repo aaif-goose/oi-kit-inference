@@ -55,25 +55,27 @@ diagnostics, and may change.
 
 Dense text models from SafeTensors and GGUF run on one device, resident,
 host-layerwise or disk-streamed, with prompt caching, chunked prefill and
-controlled sessions. GGUF blocks of Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K
-and Q6_K stay packed on the device (the stored copy holds the encoded
-bytes; see Limitations for transient decodes) and run through packed
-products whose values equal the decoded-F32 product up
+controlled sessions. GGUF blocks of Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q2_K to
+Q6_K stay packed on the device (the stored copy holds the encoded bytes;
+see Limitations for transient decodes) and run through packed products whose values equal the decoded-F32 product up
 to summation order. Tokens are sampled on the host from one score row read per token.
+A projection that requests GGML block dots (`LinearArithmetic::GgmlBlockDot`,
+which Llama Q4_K_M files set) runs the same packed product on unquantized
+F32 activations; one that requests `Q8Blocks` reductions is refused with a
+typed error.
 
 Rejected with a typed error (`Unsupported` or an invalid plan) instead of running:
-GGUF files with tensors in Q2_K, Q3_K, the IQ types (IQ1_S to IQ4_XS),
-MXFP4 or NVFP4, in every loading mode, while the model loads, when such
-a tensor's source is validated and before it is read (through the
-facade the load fails with kind `Other`, whose source chain holds a
-failure of kind `Io` with the refusal's message as text). The backend
-has no kernels for these formats and would have to decode them to F32,
-several times their encoded size,
-while loading plans parameter memory, residency reservations and the
-budgets of the bounded modes from the encoded bytes, so such a load
-could be admitted and then fail to hold its weights. A capacity bound in
-the shared planning crates that sees the checkpoint's encoding will lift
-this refusal.
+GGUF files with tensors in the IQ types (IQ1_S to IQ4_XS), MXFP4 or NVFP4,
+in every loading mode, while the model loads, when such a tensor's source
+is validated and before it is read (through the facade the load fails
+with kind `Other`, whose source chain holds a failure of kind `Io` with
+the refusal's message as text). The backend has no kernels for these
+formats and would have to decode them to F32, several times their
+encoded size, while loading plans parameter memory, residency
+reservations and the budgets of the bounded modes from the encoded
+bytes, so such a load could be admitted and then fail to hold its
+weights. A capacity bound in the shared planning crates that sees the
+checkpoint's encoding will lift this refusal.
 Also rejected:
 speculative decoding (no speculative mechanism is reported; an external draft
 model is refused by the factory), image, video and audio inputs (including
