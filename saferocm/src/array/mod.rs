@@ -107,7 +107,8 @@ pub use norm::{
     RmsNormKernel, RmsNormParams, RmsNormScale, RmsScaleMode, NORM_DTYPES,
 };
 pub use packed::{
-    BlockFormat, PackedKernel, PackedPath, DEQUANTIZED_TILE_BYTES, DIRECT_LANES, DIRECT_ROWS,
+    BlockFormat, PackedKernel, PackedPath, PackedRowProjection, DEQUANTIZED_TILE_BYTES,
+    DIRECT_LANES, DIRECT_ROWS,
 };
 
 use layout::Collapsed;
