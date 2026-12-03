@@ -34,104 +34,81 @@ fn counter(value: usize, source: &str) -> Observed<u64> {
     }
 }
 
+pub(crate) fn physical_semantics(device: &saferocm::Device) -> PhysicalMemorySemantics {
+    if device.info().integrated {
+        PhysicalMemorySemantics::Unified
+    } else {
+        PhysicalMemorySemantics::SeparateTiers
+    }
+}
+
+/// Host memory and, for a discrete card, the device's capacity and the
+/// bytes this process could still allocate on it.
+pub(crate) fn available_memory(device: &saferocm::Device) -> AvailableMemory {
+    let semantics = physical_semantics(device);
+    let mut memory = oi_kit_inference_core::host_memory::observe(semantics);
+    if semantics == PhysicalMemorySemantics::SeparateTiers {
+        let cached = device.memory_stats().cached_bytes;
+        memory.device = Some(DeviceMemoryCapacity {
+            total_bytes: Observed::exact(
+                bytes(device.info().total_memory),
+                "HIP device properties total global memory",
+            ),
+            available_bytes: device.memory_info().map_or_else(
+                |error| Observed::unavailable(error.to_string()),
+                |info| Observed::Available {
+                    value: bytes(info.free.saturating_add(cached)),
+                    kind: ObservationKind::Observational,
+                    source: "hipMemGetInfo free memory plus this process's saferocm cache".into(),
+                },
+            ),
+        });
+    }
+    memory
+}
+
 impl RocmContext {
     /// Whether the device shares physical memory with the host.
     pub fn physical_semantics(&self) -> PhysicalMemorySemantics {
-        if self.device().info().integrated {
-            PhysicalMemorySemantics::Unified
-        } else {
-            PhysicalMemorySemantics::SeparateTiers
-        }
+        physical_semantics(self.device())
     }
 
     /// Allocator counters of this context's device, shared by every context
     /// on it.
     pub fn memory_facts(&self) -> NativeMemoryFacts {
-        let stats = self.device().memory_stats();
-        let unavailable = stats
-            .active_bytes
-            .saturating_add(stats.retiring_bytes)
-            .saturating_add(stats.quarantined_bytes);
-        NativeMemoryFacts {
-            active_allocation_bytes: counter(
-                unavailable,
-                "saferocm active, retiring and quarantined device bytes",
-            ),
-            allocator_cache_bytes: counter(stats.cached_bytes, "saferocm size-class cache"),
-            device_allocated_bytes: counter(
-                stats.reserved_bytes,
-                "saferocm bytes reserved from HIP",
-            ),
-            pinned_host_bytes: counter(
-                stats
-                    .staging_in_use_bytes
-                    .saturating_add(stats.staging_cached_bytes)
-                    .saturating_add(stats.quarantined_host_bytes),
-                "saferocm staging pool and quarantined pinned bytes",
-            ),
-            physical_semantics: self.physical_semantics(),
-        }
+        memory_facts(self.device())
     }
 
     /// Host memory and, for a discrete card, the device's capacity and the
     /// bytes this process could still allocate on it: HIP's free memory plus
     /// this process's reusable cache.
     pub fn available_memory(&self) -> AvailableMemory {
-        let semantics = self.physical_semantics();
-        let mut memory = oi_kit_inference_core::host_memory::observe(semantics);
-        if semantics == PhysicalMemorySemantics::SeparateTiers {
-            let device = self.device();
-            let cached = device.memory_stats().cached_bytes;
-            memory.device = Some(DeviceMemoryCapacity {
-                total_bytes: Observed::exact(
-                    bytes(device.info().total_memory),
-                    "HIP device properties total global memory",
-                ),
-                available_bytes: device.memory_info().map_or_else(
-                    |error| Observed::unavailable(error.to_string()),
-                    |info| Observed::Available {
-                        value: bytes(info.free.saturating_add(cached)),
-                        kind: ObservationKind::Observational,
-                        source: "hipMemGetInfo free memory plus this process's saferocm cache"
-                            .into(),
-                    },
-                ),
-            });
-        }
-        memory
+        available_memory(self.device())
     }
 
-    /// The allocator cache bound of the device's current policy.
+    /// The device memory the allocator's current policy lets it hold beyond
+    /// live buffers (see [`allocator_allowance`]).
     pub fn allocator_cache_limit(&self) -> Observed<u64> {
         let device = self.device();
         let default = device.allocator_policy_is_default();
-        match device.cache_limit() {
+        match allocator_allowance(device.allocator_policy()) {
             Some(limit) => Observed::exact(
-                bytes(limit),
+                limit,
                 if default {
-                    "saferocm default allocator cache limit (a quarter of the smaller of total and free device memory when first opened)"
+                    "saferocm default allocator cache limit plus retiring limit (a quarter and a thirty-second of the smaller of total and free device memory when first opened)"
                 } else {
-                    "saferocm allocator cache limit set on the device"
+                    "saferocm allocator cache limit set on the device plus its retiring limit"
                 },
             ),
-            None => Observed::unsupported("the saferocm allocator cache limit was removed"),
+            None => {
+                Observed::unsupported("the saferocm allocator cache or retiring limit was removed")
+            }
         }
     }
 
     /// The allocator cache policy, unless its limit was removed.
     pub fn cache_policy(&self) -> Option<AllocatorCachePolicyReport> {
-        let device = self.device();
-        let source = if device.allocator_policy_is_default() {
-            AllocatorCachePolicySource::NativeDefault
-        } else {
-            AllocatorCachePolicySource::Explicit
-        };
-        device
-            .cache_limit()
-            .map(|limit| AllocatorCachePolicyReport {
-                limit_bytes: bytes(limit),
-                source,
-            })
+        cache_policy(self.device())
     }
 
     /// Placement, allocator counters and capacity for parameter memory
@@ -152,15 +129,70 @@ impl RocmContext {
 
     /// Cache policy and allocator telemetry.
     pub fn allocator_observation(&self) -> AllocatorObservation {
-        let native = self.memory_facts();
-        AllocatorObservation {
-            cache_policy: self.cache_policy(),
-            telemetry: AllocatorTelemetry {
-                active_bytes: native.active_allocation_bytes.value().copied(),
-                cache_bytes: native.allocator_cache_bytes.value().copied(),
-                device_allocated_bytes: native.device_allocated_bytes.value().copied(),
-                ..AllocatorTelemetry::default()
-            },
-        }
+        allocator_observation(self.device())
+    }
+}
+
+pub(crate) fn memory_facts(device: &saferocm::Device) -> NativeMemoryFacts {
+    let stats = device.memory_stats();
+    let unavailable = stats
+        .active_bytes
+        .saturating_add(stats.retiring_bytes)
+        .saturating_add(stats.quarantined_bytes);
+    NativeMemoryFacts {
+        active_allocation_bytes: counter(
+            unavailable,
+            "saferocm active, retiring and quarantined device bytes",
+        ),
+        allocator_cache_bytes: counter(stats.cached_bytes, "saferocm size-class cache"),
+        device_allocated_bytes: counter(stats.reserved_bytes, "saferocm bytes reserved from HIP"),
+        pinned_host_bytes: counter(
+            stats
+                .staging_in_use_bytes
+                .saturating_add(stats.staging_cached_bytes)
+                .saturating_add(stats.quarantined_host_bytes),
+            "saferocm staging pool and quarantined pinned bytes",
+        ),
+        physical_semantics: physical_semantics(device),
+    }
+}
+
+/// The device memory an allocator with `policy` holds beyond live buffers:
+/// its cache limit plus its retiring limit, since dropped buffers whose last
+/// use has not completed wait outside the cache until that limit, and only
+/// an allocation of the same size class on the same stream reuses them
+/// earlier. `None` when either is unbounded. Rounding of live buffers to
+/// size classes is not part of it.
+pub(crate) fn allocator_allowance(policy: saferocm::AllocatorPolicy) -> Option<u64> {
+    let total = policy.cache_limit?.checked_add(policy.retiring_limit?)?;
+    Some(bytes(total))
+}
+
+/// The allocator policy of `device`, with [`allocator_allowance`] as its
+/// limit.
+pub(crate) fn cache_policy(device: &saferocm::Device) -> Option<AllocatorCachePolicyReport> {
+    let source = if device.allocator_policy_is_default() {
+        AllocatorCachePolicySource::NativeDefault
+    } else {
+        AllocatorCachePolicySource::Explicit
+    };
+    allocator_allowance(device.allocator_policy()).map(|limit_bytes| AllocatorCachePolicyReport {
+        limit_bytes,
+        source,
+    })
+}
+
+/// Cache policy and allocator telemetry of `device`, shared by every
+/// context on it.
+pub(crate) fn allocator_observation(device: &saferocm::Device) -> AllocatorObservation {
+    let native = memory_facts(device);
+    AllocatorObservation {
+        cache_policy: cache_policy(device),
+        telemetry: AllocatorTelemetry {
+            active_bytes: native.active_allocation_bytes.value().copied(),
+            cache_bytes: native.allocator_cache_bytes.value().copied(),
+            device_allocated_bytes: native.device_allocated_bytes.value().copied(),
+            ..AllocatorTelemetry::default()
+        },
     }
 }
