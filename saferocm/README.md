@@ -374,9 +374,9 @@ array of the same shape and dtype in one launch. A group of `lanes`
 threads handles one row (for `rms_norm`, one of `params.groups` equal
 groups of the row's features): each lane accumulates its elements in
 `float` (`double` for F64) as the reduction kernel does, loading several
-of its elements before folding them in, the lanes merge pairwise in
-shared memory, and then all threads of the block write the outputs of
-the block's rows.
+of its elements before folding them in, the lanes merge pairwise (in
+shared memory across wavefronts, by shuffles within one), and then all
+threads of the block write the outputs of the block's rows.
 `ReduceOrder::Lanes(l)` uses `l` lanes; `Auto` uses the lanes of an
 unsegmented `Auto` reduction of that row length (`ceil(n / 4)` rounded up
 to a power of two, at most 256), on every device. So the mean of

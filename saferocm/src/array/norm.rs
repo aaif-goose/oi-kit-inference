@@ -216,6 +216,12 @@ __device__ inline St saferocm_element(St s, C x) {
     s.b = s.b + d * (x - s.a);
     return s;
 }
+__device__ inline St saferocm_shfl_down(St s, int delta, int width) {
+    s.a = __shfl_down(s.a, delta, width);
+    s.b = __shfl_down(s.b, delta, width);
+    s.i = __shfl_down(s.i, delta, width);
+    return s;
+}
 __device__ inline St saferocm_merge(St x, St y) {
     if (y.i == 0) {
         return x;
@@ -238,7 +244,22 @@ typedef C St;
 __device__ inline St saferocm_identity() { return -(C)0; }
 __device__ inline St saferocm_element(St s, C x) { return s + x * x; }
 __device__ inline St saferocm_merge(St x, St y) { return x + y; }
+__device__ inline St saferocm_shfl_down(St s, int delta, int width) {
+    return __shfl_down(s, delta, width);
+}
 #endif
+/* `a / b` and `a % b` for nonnegative operands, in 32-bit arithmetic when
+   both fit: 64-bit division is a long instruction sequence. */
+__device__ inline long long saferocm_div(long long a, long long b, long long* rem) {
+    if (((unsigned long long)a | (unsigned long long)b) <= 0xffffffffull) {
+        const unsigned int q = (unsigned int)a / (unsigned int)b;
+        *rem = (long long)((unsigned int)a - q * (unsigned int)b);
+        return q;
+    }
+    const long long q = a / b;
+    *rem = a - q * b;
+    return q;
+}
 /* What the output pass needs of one row: where it starts, its first
    feature, and the mean and deviation (layer) or the inverse RMS. */
 struct saferocm_row {
@@ -267,12 +288,15 @@ extern "C" __global__ void ENTRY(
         long long base = 0;
         long long f0 = 0;
         if (active) {
-            long long rest = v / g.groups;
-            f0 = (v % g.groups) * g.n;
+            long long group;
+            long long rest = saferocm_div(v, g.groups, &group);
+            f0 = group * g.n;
             _Pragma("unroll") for (int d = 6; d >= 0; --d) {
-                const long long idx = rest % g.dims[d];
-                rest /= g.dims[d];
-                base += idx * g.strides[d];
+                if (g.dims[d] != 1) {
+                    long long idx;
+                    rest = saferocm_div(rest, g.dims[d], &idx);
+                    base += idx * g.strides[d];
+                }
             }
         }
         St s = saferocm_identity();
@@ -293,16 +317,31 @@ extern "C" __global__ void ENTRY(
                 s = saferocm_element(s, LOAD(row[j * g.feature_stride]));
             }
         }
-        saferocm_lanes[tid] = s;
-        __syncthreads();
-        for (int off = lanes >> 1; off > 0; off >>= 1) {
-            if (lane < off) {
-                saferocm_lanes[tid] = saferocm_merge(saferocm_lanes[tid], saferocm_lanes[tid + off]);
-            }
+        /* Merge rounds whose partner lies in another wavefront go through
+           shared memory, the rest through shuffles; either way lane `i`
+           takes lane `i + off`. */
+        int off = lanes >> 1;
+        if (off >= warpSize) {
+            saferocm_lanes[tid] = s;
             __syncthreads();
+            for (; off >= warpSize; off >>= 1) {
+                if (lane < off) {
+                    saferocm_lanes[tid] =
+                        saferocm_merge(saferocm_lanes[tid], saferocm_lanes[tid + off]);
+                }
+                __syncthreads();
+            }
+            s = saferocm_lanes[tid];
+        }
+        const int width = lanes < warpSize ? lanes : warpSize;
+        for (; off > 0; off >>= 1) {
+            const St other = saferocm_shfl_down(s, off, width);
+            if (lane < off) {
+                s = saferocm_merge(s, other);
+            }
         }
         if (active && lane == 0) {
-            const St total = saferocm_lanes[tid];
+            const St total = s;
             saferocm_row r;
             r.base = base;
             r.f0 = f0;
@@ -320,8 +359,8 @@ extern "C" __global__ void ENTRY(
         const long long count =
             (g.rows - first < per_block ? g.rows - first : per_block) * g.n;
         for (long long k = tid; k < count; k += blockDim.x) {
-            const long long i = k / g.n;
-            const long long j = k - i * g.n;
+            long long j;
+            const long long i = saferocm_div(k, g.n, &j);
             const saferocm_row r = rows[i];
             const long long f = r.f0 + j;
             const C x = LOAD(in[r.base + f * g.feature_stride]);
