@@ -1984,16 +1984,20 @@ impl<B: NeuralBackend> Attention<B> {
                 .transpose_axes(&[0, 2, 1, 3], context)
         };
         let (mut query, mut key, value) = match &mut self.input_projection {
-            AttentionInputProjection::ExternalValue { query, key } => (
-                query.forward(hidden, context)?,
-                key.forward(hidden, context)?,
-                external_value.ok_or_else(|| {
-                    Error::backend("attention requires a provider-projected value")
-                })?,
-            ),
+            AttentionInputProjection::ExternalValue { query, key } => {
+                let [query, key] = shared_projections::<B, 2>(&mut [query, key], hidden, context)?;
+                (
+                    query,
+                    key,
+                    external_value.ok_or_else(|| {
+                        Error::backend("attention requires a provider-projected value")
+                    })?,
+                )
+            }
             AttentionInputProjection::Split { query, key, value } => {
-                let (query, key) = query.forward_pair(key, hidden, context)?;
-                (query, key, value.forward(hidden, context)?)
+                let [query, key, value] =
+                    shared_projections::<B, 3>(&mut [query, key, value], hidden, context)?;
+                (query, key, value)
             }
             AttentionInputProjection::Fused(fused) => {
                 let projected = fused.projection.forward(hidden, context)?;
@@ -2449,6 +2453,18 @@ impl<B: NeuralBackend> Attention<B> {
         )?;
         B::row_parallel_linear(&mut self.output, &attended, parallel, context)
     }
+}
+
+/// Projects one input through `N` projections with
+/// [`NeuralBackend::project_shared_input`].
+fn shared_projections<B: NeuralBackend, const N: usize>(
+    projections: &mut [&mut B::Linear; N],
+    input: &B::Tensor,
+    context: &<B::Tensor as Tensor>::Context,
+) -> Result<[B::Tensor; N], Error> {
+    B::project_shared_input(projections, input, context)?
+        .try_into()
+        .map_err(|_| Error::backend("shared-input projection returned a different output count"))
 }
 
 /// Whether [`paired_rotary`] rotates the complete final axis of `input`.

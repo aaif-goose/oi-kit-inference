@@ -5988,6 +5988,32 @@ pub trait NeuralBackend: Sized + 'static {
     ) -> Result<Self::Tensor, Error> {
         arithmetic::ordered_f32::unit_rms::<Self>(input, epsilon, context)
     }
+    /// Applies several projections to one common input and returns their
+    /// outputs in order. Each output equals `projection.forward(input)`, with
+    /// that projection's own arithmetic and rounding; a backend may run the
+    /// projections together but must not change any output value beyond the
+    /// summation order the projection contract already leaves open. The
+    /// default projects the first two through `LinearOperator::forward_pair`
+    /// and each further one through its own forward.
+    fn project_shared_input(
+        projections: &mut [&mut Self::Linear],
+        input: &Self::Tensor,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Vec<Self::Tensor>, Error> {
+        let mut outputs = Vec::with_capacity(projections.len());
+        let rest = match projections {
+            [first, second, rest @ ..] => {
+                let (first, second) = first.forward_pair(second, input, context)?;
+                outputs.extend([first, second]);
+                rest
+            }
+            rest => rest,
+        };
+        for projection in rest {
+            outputs.push(projection.forward(input, context)?);
+        }
+        Ok(outputs)
+    }
     /// Applies two linear projections to a common input and combines them with
     /// the selected gated-product equation.
     fn project_gated_product(
