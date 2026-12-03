@@ -674,7 +674,8 @@ is then a flat run with stride 1, the contiguous path (bucket 0) indexes by
 the flat position. Otherwise the strided path (bucket 4 or 8, the smallest
 that holds the collapsed rank) receives the shape and every operand's
 signed strides by value in a `#[repr(C)]` struct, padded with leading
-size-1 dimensions, and decomposes the flat index. Operand pointers carry
+size-1 dimensions, and decomposes the flat index (in 32-bit division
+when the index and extents fit, skipping extents of 1). Operand pointers carry
 the element offset. Launches use eight wavefronts per block from the
 device's reported wavefront size (32 on RDNA, 64 on CDNA), at most 32
 blocks per multiprocessor and a grid-stride loop with 64-bit indices.
