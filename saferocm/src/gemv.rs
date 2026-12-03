@@ -75,11 +75,11 @@ __device__ inline float saferocm_float(float v) {
 #define STORE(v) T_FROM_F32(saferocm_float(v))
 #endif
 #define CHUNK (16 / (int)sizeof(T))
-/* Complete chunks each lane loads before folding them in, in order: four
+/* Complete chunks each lane loads before folding them in, in order: eight
    16-byte loads per operand, or, with element loads, which take a register
    per element, two chunks. */
 #if VEC
-#define UNROLL 4
+#define UNROLL 8
 #else
 #define UNROLL 2
 #endif
