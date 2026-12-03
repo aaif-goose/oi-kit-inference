@@ -17,7 +17,9 @@ pub(crate) fn classify(error: &saferocm::Error) -> Classification {
     let (kind, fences) = match error {
         _ if error.is_out_of_memory() => (BackendFailureKind::ResourceExhausted, false),
         _ if error.is_no_device() => (BackendFailureKind::Unsupported, false),
-        E::ExecutionFailed(_) => (BackendFailureKind::InvalidSession, true),
+        E::ExecutionFailed(_) | E::WaitTimedOut { .. } => {
+            (BackendFailureKind::InvalidSession, true)
+        }
         E::ShapeMismatch { .. }
         | E::DTypeMismatch { .. }
         | E::Layout { .. }

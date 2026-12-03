@@ -375,7 +375,8 @@ fn timeline(device: &Device, stream: &Stream, axpy: &KernelSource) -> Result<(),
         after.created as usize - after.pooled,
         after.pooled
     );
-    if max_pending > 32 + 1 || after.created - before.created > 64 {
+    // Up to 32 completion events and 32 progress events are in flight.
+    if max_pending > 32 + 1 || after.created - before.created > 96 {
         return Err("event count was not bounded".into());
     }
     let stats = device.memory_stats();
