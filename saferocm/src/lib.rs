@@ -30,7 +30,9 @@ pub use device::{
 };
 pub use dtype::{DType, Element, DEVICE_PRELUDE};
 pub use error::{Error, Result};
-pub use gemm::{Gemm, GemmPath, GemmPolicy};
+#[cfg(feature = "fault-injection")]
+pub use gemm::fail_next_handle_creations;
+pub use gemm::{Gemm, GemmPath, GemmPolicy, HIPBLASLT_HANDLE_BYTES};
 pub use kernel::{
     default_cache_dir, target_arch, CacheOutcome, CodeObject, Function, KernelArgs, KernelCompiler,
     KernelSource, KernelTemplate, KernelValue, LaunchConfig, TemplateArg,

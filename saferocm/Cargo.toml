@@ -12,6 +12,10 @@ categories.workspace = true
 license.workspace = true
 readme = "README.md"
 
+[features]
+# Test hooks that make selected ROCm calls fail (`fail_next_*` functions).
+fault-injection = []
+
 [dependencies]
 saferocm-sys = { path = "../saferocm-sys" }
 half.workspace = true

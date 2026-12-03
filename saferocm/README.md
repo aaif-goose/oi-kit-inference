@@ -826,7 +826,7 @@ strided batch offset, including stride 0 for a broadcast operand. A bias
 (one element per column of `C`) runs as the `HIPBLASLT_EPILOGUE_BIAS`
 epilogue.
 
-Per device, the hipBLASLt plan for a problem (matmul descriptor, three
+Per stream, the hipBLASLt plan for a problem (matmul descriptor, three
 matrix layouts and the heuristic's algorithm, or the fact that the
 heuristic found none) is cached by dtype, operations, stored shapes and
 leading dimensions, batch count and strides, bias and
@@ -938,11 +938,29 @@ of the device; it does not exist in ROCm 7.14, so it is not used.
 addresses are stored as integers. Streams, events, `Function` and the loaded
 module implement `Send` and `Sync` explicitly: HIP allows these opaque
 handles to be used from any host thread, and they are destroyed only on
-drop. hipBLASLt calls through a device's handle are serialized, and each
-product records a write of the handle, so products on different streams of
-one device run one after another on the device: hipBLASLt does not allow a
-handle to be used on several streams at once, and a separate handle per
-stream would hold about 30 MB of device memory each.
+drop. Each stream creates its own hipBLASLt handle on its first product,
+because hipBLASLt does not allow a handle to be used on several streams at
+once; calls through a stream's handle are serialized. A handle holds
+device memory outside the allocator and its statistics (hipBLASLt
+allocates `HIPBLASLT_HANDLE_BYTES`, 33 MiB, when creating it; more as it
+plans products) until its stream is dropped and the stream's retiring
+work is released (a stream that failed keeps it for the rest of the
+process, since its work may never drain).
+Dropping a stream whose products are still running synchronizes it before
+the handle is destroyed, a counted host wait in whichever thread drops the
+last reference; an idle stream is not waited for.
+hipBLASLt ends the process when its allocations at handle creation fail,
+so a stream's first product first checks that the device reports that
+much free memory, after waiting for retiring memory and trimming the
+cache, and otherwise fails with an out-of-memory error. The device
+allocator stays locked from that check until the handle exists, so no
+allocation of this process through the allocator takes the memory in
+between; the check and the creation are still not atomic against other
+processes on the device or memory this process takes outside the
+allocator (loaded code objects, other libraries), and if those take it
+in between, hipBLASLt still ends the process. A failed handle
+creation is an error for that product, never a switch to the fallback
+kernel, whose bits differ.
 
 ## Validation
 

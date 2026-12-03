@@ -182,6 +182,8 @@ pub(crate) struct StreamInner {
     /// `PROGRESS_INTERVAL`th submission and observed only by bounded waits,
     /// so the timeline and everything judged from it are unaffected.
     progress: Mutex<VecDeque<PooledEvent>>,
+    /// The stream's hipBLASLt handle, created on its first product.
+    blas: OnceLock<crate::gemm::BlasHandle>,
 }
 
 // SAFETY: the stream handle is an opaque runtime object that HIP allows to be
@@ -210,6 +212,10 @@ impl StreamInner {
     #[allow(dead_code)]
     pub(crate) fn raw(&self) -> sys::hipStream_t {
         self.raw
+    }
+
+    pub(crate) fn blas(&self) -> &OnceLock<crate::gemm::BlasHandle> {
+        &self.blas
     }
 
     /// Enqueues work through `enqueue` under the submission lock and assigns
@@ -563,6 +569,29 @@ impl Drop for StreamInner {
         // Every completion and retained use holds this stream, so nothing
         // depends on its events any more; they return to the pool.
         drop(lock(&self.timeline).drain());
+        if let Some(blas) = self.blas.take() {
+            // The handle's device memory may still be in use by products
+            // enqueued here, so a stream with pending work is synchronized
+            // first, which is a counted host wait. A completion of this
+            // work would hold the stream, so the deferred queue cannot
+            // retire the handle instead. A failed stream may never drain,
+            // so its handle is leaked rather than waited for.
+            let drained = self.failed_from.load(Ordering::Acquire) == u64::MAX
+                && self.device.activate().is_ok_and(|hip| {
+                    // SAFETY: `raw` is live until destroyed below.
+                    unsafe {
+                        hip.hipStreamQuery(self.raw) == sys::hipSuccess || {
+                            self.device.count_host_wait();
+                            hip.hipStreamSynchronize(self.raw) == sys::hipSuccess
+                        }
+                    }
+                });
+            if drained {
+                drop(blas);
+            } else {
+                std::mem::forget(blas);
+            }
+        }
         if let Ok(hip) = self.device.activate() {
             // SAFETY: `raw` is live and destroyed once. HIP lets pending work
             // finish before releasing the stream's resources.
@@ -621,6 +650,7 @@ impl Stream {
                 failed_from: AtomicU64::new(u64::MAX),
                 ordered: Mutex::new(SmallList::Empty),
                 progress: Mutex::new(VecDeque::new()),
+                blas: OnceLock::new(),
             }),
         })
     }

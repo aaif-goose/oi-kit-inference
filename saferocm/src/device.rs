@@ -128,13 +128,12 @@ pub(crate) struct DeviceInner {
     pub(crate) modules: Mutex<HashMap<[u8; 32], Arc<Module>>>,
     /// Loaded functions keyed by source digest and compile-options digest.
     pub(crate) functions: Mutex<HashMap<FunctionKey, Function, crate::kernel::FastBuild>>,
-    pub(crate) blas: OnceLock<crate::gemm::BlasHandle>,
     pub(crate) events: crate::stream::EventPool,
     failure: Mutex<Option<String>>,
 }
 
 /// A HIP device. Every `Device` for one ordinal shares one process-wide
-/// state: allocator, module table and hipBLASLt handle. That state lives for
+/// state: allocator, module table and event pool. That state lives for
 /// the rest of the process once a device is first opened.
 ///
 /// Every operation that touches native state first selects this device for
@@ -202,7 +201,6 @@ impl Device {
             staging: Mutex::new(Default::default()),
             modules: Mutex::new(HashMap::new()),
             functions: Mutex::new(HashMap::default()),
-            blas: OnceLock::new(),
             events: Default::default(),
             failure: Mutex::new(None),
         })
