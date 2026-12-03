@@ -8,12 +8,12 @@
 //! materialized weight must be ordered after the weight's upload.
 //!
 //! SafeTensors and dense GGUF tensors keep their stored dtype. Block-quantized
-//! GGUF tensors are refused as `Unsupported` while their sources are
-//! validated, before their bytes are read (see `quantized`); recipes over
-//! such blocks are rejected, because their operations address packed
-//! bytes. Recipes over dense sources run on the device, except the scaled
-//! FP8 decode, F32 scaling and negative logarithm, whose validation needs
-//! host values.
+//! GGUF tensors are kept packed in the formats this backend has device
+//! kernels for, and refused as `Unsupported` in the others while their
+//! sources are validated (see `quantized`); recipes over such blocks are
+//! rejected, because their operations address packed bytes. Recipes over
+//! dense sources run on the device, except the scaled FP8 decode, F32
+//! scaling and negative logarithm, whose validation needs host values.
 
 use oi_kit_inference_checkpoint::{
     lowering::WeightLoweringDescriptor,
@@ -36,7 +36,7 @@ use saferocm::{Array, BinaryOp, DType, Scalar};
 
 use crate::{
     error::{invalid, unsupported},
-    quantized::{decode_blocks, decodes, refuse_decoded},
+    quantized::{decodes, known_blocks, load_blocks, refuse_blocks},
     tensor::{dims, native, wrap},
     RocmContext, RocmNeuralBackend, RocmTensor,
 };
@@ -150,7 +150,7 @@ fn pinned(len: usize, context: &RocmContext) -> Result<saferocm::PinnedBuffer, E
 }
 
 /// Copies one acquired source selection into page-locked host memory,
-/// decoding GGUF blocks, without touching the device.
+/// GGUF blocks as their packed rows, without touching the device.
 pub(crate) fn host_import(
     lease: CheckpointLease,
     context: &RocmContext,
@@ -229,19 +229,15 @@ pub(crate) fn host_import(
                     "GGUF blocks differ from their admitted packed shape",
                 ));
             }
-            let len = crate::quantized::decoded_bytes(value.ggml_type, value.data.len() as u64)
-                .and_then(|len| usize::try_from(len).ok())
-                .ok_or_else(|| invalid("GGUF block bytes are not whole blocks"))?;
-            let mut bytes = pinned(len, context)?;
-            let shape = crate::quantized::decode_blocks_into(
-                &value,
-                bytes
-                    .as_elements_mut::<f32>()
-                    .map_err(native(context, "write host parameter"))?,
-            )?;
+            let shape = crate::quantized::packed_host_layout(&value)?;
+            let mut bytes = pinned(value.data.len(), context)?;
+            bytes
+                .as_mut_slice()
+                .map_err(native(context, "write host parameter"))?
+                .copy_from_slice(&value.data);
             Ok(HostParameter {
                 bytes,
-                dtype: DType::F32,
+                dtype: DType::U8,
                 shape,
                 blocks: Some(value.ggml_type),
             })
@@ -270,9 +266,14 @@ fn validate_source(encoding: SourceTensorEncoding) -> Result<(), Error> {
             ggml_type: GgmlType::F16 | GgmlType::Bf16 | GgmlType::F32 | GgmlType::I32,
             ..
         } => Ok(()),
-        SourceTensorEncoding::Gguf { ggml_type, endian } if decodes(ggml_type, endian) => {
-            Err(refuse_decoded(ggml_type))
-        }
+        SourceTensorEncoding::Gguf { ggml_type, endian } if decodes(ggml_type, endian) => Ok(()),
+        SourceTensorEncoding::Gguf { ggml_type, endian } => Err(refuse_blocks(
+            ggml_type,
+            endian,
+            unsupported(format!(
+                "the ROCm backend does not load {encoding:?} checkpoint sources"
+            )),
+        )),
         encoding => Err(unsupported(format!(
             "the ROCm backend does not load {encoding:?} checkpoint sources"
         ))),
@@ -288,7 +289,7 @@ fn preflight_catalog(
         for key in recipe.source_keys() {
             if is_gguf_blocks(&encoding(key).map_err(Error::from)?) {
                 return Err(unsupported(
-                    "the ROCm backend decodes GGUF blocks only as whole recipe sources",
+                    "the ROCm backend loads GGUF blocks only as whole recipe sources",
                 ));
             }
         }
@@ -406,7 +407,7 @@ fn materialize_gguf(
                     "GGUF blocks differ from their admitted packed shape",
                 ));
             }
-            decode_blocks(&value, context)
+            load_blocks(&value, context)
         }
         _ => Err(unsupported(
             "the ROCm backend does not load converted affine or MXFP4 GGUF words",
@@ -414,7 +415,7 @@ fn materialize_gguf(
     }
 }
 
-/// Uploads one acquired source selection, decoding GGUF blocks.
+/// Uploads one acquired source selection, GGUF blocks as their packed rows.
 fn import(lease: CheckpointLease, context: &RocmContext) -> Result<RocmTensor, Error> {
     context.check_healthy().map_err(Error::from)?;
     if let CheckpointLease::Gguf(lease) = lease {
@@ -619,12 +620,13 @@ impl CheckpointParameterBackend for RocmNeuralBackend {
         Ok(weight.clone())
     }
 
-    /// A slot decoded from GGUF blocks takes the decoded F32 weight of its
-    /// logical shape; any other slot takes a weight of its binding target.
+    /// A slot of GGUF blocks, which exists only for a format kept packed,
+    /// takes the packed blocks of that format and its logical shape. Any
+    /// other slot takes a weight of its binding target.
     fn validate_bind(parameter: &RocmTensor, weight: &RocmTensor) -> Result<(), Error> {
         if parameter.blocks().is_some() {
             if parameter.shape() != weight.shape()
-                || weight.dtype() != DType::F32
+                || !weight.is_packed()
                 || parameter.array().device().ordinal() != weight.array().device().ordinal()
                 || parameter.blocks() != weight.blocks()
             {
@@ -661,8 +663,8 @@ impl CheckpointParameterBackend for RocmNeuralBackend {
 }
 
 impl ExactParameterMaterializer<Self> for RocmNeuralBackend {
-    /// A slot decoded from GGUF blocks is bound to its encoded source rows
-    /// (`[rows, row bytes]` of U8), which loading decodes into the slot.
+    /// A slot of GGUF blocks is bound to its encoded source rows (`[rows,
+    /// row bytes]` of U8), which loading keeps packed.
     fn parameter_target(parameter: &RocmTensor) -> Option<ParameterBindingTarget> {
         if let Some(format) = parameter.blocks() {
             let &[rows, columns] = parameter.shape() else {
@@ -717,9 +719,9 @@ impl RocmNeuralBackend {
     /// Whether a checkpoint source of the descriptor's encoding is loaded
     /// into its executable format directly: dense SafeTensors, recipe and
     /// GGUF scalars into dense weights, and little-endian GGUF blocks with a
-    /// shared host decoder into projections of the same block format. Loading
-    /// refuses every block format as `Unsupported` (see `quantized`); they
-    /// are admitted here so that the refusal reports its reason.
+    /// shared host decoder into projections of the same block format. Blocks
+    /// with a device kernel are kept packed; the others are admitted here
+    /// and refused as `Unsupported` while loading (see `quantized`).
     pub fn supports_direct_lowering(descriptor: &WeightLoweringDescriptor) -> bool {
         let supported = match (descriptor.source(), descriptor.executable()) {
             (
@@ -750,7 +752,7 @@ impl RocmNeuralBackend {
                     endian: executable_endian,
                 },
             ) => {
-                decodes(*ggml_type, *endian)
+                known_blocks(*ggml_type, *endian)
                     && *ggml_type == executable
                     && *endian == executable_endian
                     && *endian == Endian::Little
@@ -864,8 +866,8 @@ impl ParameterReadScope for RocmContext {
         std::num::NonZeroUsize::MIN
     }
 
-    /// Byte-preserving reads of dense sources. GGUF blocks are decoded, so
-    /// their bindings take the ordinary path.
+    /// Byte-preserving reads of dense sources. GGUF blocks take the
+    /// ordinary path, which records their format.
     fn direct_read(
         &self,
         source: &dyn CheckpointSource,

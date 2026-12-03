@@ -77,6 +77,7 @@ impl RocmNeuralBackend {
 }
 
 fn unary(input: &RocmTensor, op: UnaryOp, context: &RocmContext) -> Result<RocmTensor, Error> {
+    let input = &*input.logical(context)?;
     require_float(input, "activation")?;
     wrap(
         input.array().unary(context.stream(), op),
@@ -93,6 +94,7 @@ fn l2_normalize(
     floor: bool,
     context: &RocmContext,
 ) -> Result<RocmTensor, Error> {
+    let input = &*input.logical(context)?;
     oi_kit_inference_nn::operation_geometry::NormalizationGeometry::new(input.shape(), epsilon)?;
     require_float(input, "L2 normalization")?;
     let dtype = input.dtype();
@@ -150,6 +152,7 @@ fn gated_product(
     context: &RocmContext,
 ) -> Result<RocmTensor, Error> {
     policy.validate()?;
+    let (gate, up) = (&*gate.logical(context)?, &*up.logical(context)?);
     if policy.softcaps().is_some() {
         return policy.apply_softcapped::<RocmNeuralBackend>(gate, up, context);
     }
@@ -295,6 +298,7 @@ impl NeuralBackend for RocmNeuralBackend {
         if !beta.is_finite() || beta <= 0. {
             return Err(invalid("softplus beta must be positive and finite"));
         }
+        let input = input.logical(context)?;
         require_float(&input, "softplus")?;
         let dtype = input.dtype();
         let stream = context.stream();
@@ -431,6 +435,7 @@ impl NeuralBackend for RocmNeuralBackend {
         epsilon: f32,
         context: &RocmContext,
     ) -> Result<RocmTensor, Error> {
+        let (input, weight) = (&*input.logical(context)?, &*weight.logical(context)?);
         rms(
             input,
             Gain::Rounded(weight),

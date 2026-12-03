@@ -56,8 +56,8 @@ impl RocmPreparation {
 
     /// Whether activations of a model whose floating weights are stored as
     /// `encoding` (a GGML block format by its canonical name) run in F32:
-    /// true for the GGUF block formats, whose weights would be decoded to
-    /// F32 (loading refuses them).
+    /// true for the block formats this backend reads, including those
+    /// refused while loading, so that the refusal states its reason.
     fn decodes_encoding(encoding: &str) -> bool {
         use oi_kit_inference_checkpoint::{Endian, GgmlType};
         const BLOCK_FORMATS: [GgmlType; 21] = [
@@ -84,7 +84,8 @@ impl RocmPreparation {
             GgmlType::NvFp4,
         ];
         BLOCK_FORMATS.into_iter().any(|format| {
-            crate::quantized::decodes(format, Endian::Little) && encoding == format!("{format:?}")
+            crate::quantized::known_blocks(format, Endian::Little)
+                && encoding == format!("{format:?}")
         })
     }
 }
@@ -132,7 +133,8 @@ impl ReplicatedTextMechanismSupport for RocmPreparation {
     }
 
     /// GGUF blocks are kept in their encoding, so the runtime never converts
-    /// them first; loading refuses every block format (see `quantized`).
+    /// them first: loading stores the packed formats as they are and
+    /// refuses the others.
     fn prefers_original_encoding(
         &self,
         descriptor: &oi_kit_inference_checkpoint::lowering::WeightLoweringDescriptor,

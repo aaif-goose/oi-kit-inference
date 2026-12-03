@@ -363,10 +363,16 @@ impl CaptureBackend for RocmCapture<'_> {
     }
 
     fn shape(&self, tensor: &RocmTensor) -> Result<Vec<u64>, BackendFailure> {
-        Ok(tensor.array().shape().iter().map(|&n| n as u64).collect())
+        Ok(oi_kit_inference_nn::Tensor::shape(tensor)
+            .iter()
+            .map(|&n| n as u64)
+            .collect())
     }
 
     fn source_dtype(&self, tensor: &RocmTensor) -> Option<TensorDtype> {
+        if tensor.is_packed() {
+            return Some(TensorDtype::F32);
+        }
         Some(portable_dtype(tensor.array().dtype()))
     }
 
@@ -389,6 +395,7 @@ impl CaptureBackend for RocmCapture<'_> {
         slice: &ResolvedCaptureSlice,
         score_row: Option<u64>,
     ) -> Result<CapturePayload, BackendFailure> {
+        let tensor = &*tensor.logical(self.context).map_err(into_failure)?;
         self.context
             .check_device(tensor.array())
             .map_err(into_failure)?;
