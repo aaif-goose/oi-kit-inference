@@ -48,6 +48,7 @@
 //! checks happen before anything is enqueued.
 
 mod arange;
+mod attention;
 mod conv;
 mod gated;
 mod indexing;
@@ -87,6 +88,7 @@ pub use rotary::{RotaryAngles, RotaryKernel, RotaryParams, RotaryRounding, ROTAR
 pub use scalar::Scalar;
 
 pub use arange::ArangeKernel;
+pub use attention::{AttentionKernel, DecodeAttentionParams, ATTENTION_DTYPES};
 pub use conv::{Conv1dParams, Conv2dParams, ConvTranspose1dParams, CONV_WORKSPACE_LIMIT};
 pub use gated::{GateActivation, GatedKernel, GatedParams, GATED_DTYPES};
 pub(crate) use indexing::poll_status_slabs;
