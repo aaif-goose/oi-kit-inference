@@ -814,8 +814,10 @@ impl Device {
             state.stats.active_bytes = add(state.stats.active_bytes, class, "active bytes")?;
             Ok(ptr)
         });
+        let held = state.stats.reserved_bytes;
         drop(state);
         drop(released);
+        let allocated = allocated.map_err(|error| self.describe_out_of_memory(error, len, held));
         let uses = Uses::default();
         if let Some((_, completion, stream)) = &carried {
             // Later work on `stream` runs after these uses by stream order;
@@ -834,6 +836,44 @@ impl Device {
                 uses,
             }),
         })
+    }
+
+    /// `error` with the sizes involved when it reports exhausted device
+    /// memory: the request, the device's free and total memory and what
+    /// this process holds on it.
+    fn describe_out_of_memory(&self, error: Error, len: usize, held: usize) -> Error {
+        let Error::Hip {
+            call,
+            code,
+            name,
+            message,
+        } = error
+        else {
+            return error;
+        };
+        if code != sys::hipErrorOutOfMemory as i32 {
+            return Error::Hip {
+                call,
+                code,
+                name,
+                message,
+            };
+        }
+        let device = match self.memory_info() {
+            Ok(info) => format!("{} free of {}", mib(info.free), mib(info.total)),
+            Err(_) => "free memory unknown".into(),
+        };
+        Error::Hip {
+            call,
+            code,
+            name,
+            message: format!(
+                "out of device memory on ROCm device {}: {} requested, {device}, {} held by this process",
+                self.ordinal(),
+                mib(len),
+                mib(held)
+            ),
+        }
     }
 
     /// Allocates room for `count` elements of `T`.
@@ -1565,4 +1605,8 @@ impl Stream {
         }
         Ok(out)
     }
+}
+
+fn mib(bytes: usize) -> String {
+    format!("{:.1} MiB", bytes as f64 / f64::from(1u32 << 20))
 }
