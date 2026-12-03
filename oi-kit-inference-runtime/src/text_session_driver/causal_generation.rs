@@ -238,6 +238,18 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
         })
     }
 
+    fn hint_causal_selection(
+        &self,
+        backend: &B,
+        filter: &oi_kit_inference_core::TokenFilter,
+        state: &CausalRequest<B>,
+    ) {
+        <B as TextSamplingNative<B>>::hint_plain_greedy(
+            state.plain_greedy(filter),
+            <B as oi_kit_inference_core::backend::TextSessionNative<B>>::context(backend),
+        );
+    }
+
     fn sample_causal_submission(
         &self,
         backend: &B,

@@ -2245,6 +2245,19 @@ pub trait TextOperationDriver<B: TextGenerationBackend>: BackendSession<B> + Siz
         config: TextGenerationConfig,
     ) -> Result<Self::TextGenerationState, B::Error>;
 
+    /// Tells the backend, before the causal forward of the next decision is
+    /// submitted, whether that decision will be a plain greedy selection,
+    /// so that the backend may enqueue the selection with the forward. It
+    /// changes no request state and nothing a step boundary observes. The
+    /// default tells nothing, which backends read as "not plain greedy".
+    fn hint_causal_selection(
+        &self,
+        _backend: &B,
+        _filter: &TokenFilter,
+        _state: &Self::TextGenerationState,
+    ) {
+    }
+
     /// Samples once from the submitted causal scores under the current filter.
     fn sample_causal_submission(
         &self,
@@ -3341,6 +3354,18 @@ pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
         Ok(None)
     }
 
+    /// Hint for the next text forward on `context`: `Some(admitted)` when its
+    /// last score row will be selected by [`Self::greedy_tokens`] over the
+    /// first `admitted` scores, `None` when it will not. A hint applies to
+    /// the next forward only; the selection is still requested through
+    /// [`Self::greedy_tokens`], which must give the same outcome whether or
+    /// not the hint was acted on. The default ignores it.
+    fn hint_plain_greedy(
+        _admitted: Option<usize>,
+        _context: &<Self::TextValues as NativeTextValues>::Context,
+    ) {
+    }
+
     /// Observes the realized collective coordinates without submitting work.
     fn sampling_group_coordinates(
         group: &<Self::TextValues as NativeTextValues>::Group,
@@ -3508,6 +3533,7 @@ where
         self.validate_session_admission()
             .map_err(TextOperationError::Backend)?;
         let (backend, session) = self.parts_mut();
+        session.hint_causal_selection(backend, decision.filter(), state);
         let submission = match input {
             PendingTextInput::Prefill(prompt) => {
                 session.submit_causal_prefill(backend, prompt, decision.capture_domain(), state)
