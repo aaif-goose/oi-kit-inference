@@ -238,6 +238,8 @@ impl StreamInner {
         if let Some((_, reason)) = lock(&self.timeline).failure() {
             return Err(Error::ExecutionFailed(reason.clone()));
         }
+        #[cfg(any(debug_assertions, feature = "submit-race-check"))]
+        let _submitting = crate::memory::Submitting::enter(self.id, resources);
         self.order_after_conflicts(resources)?;
         let hip = self.device.activate()?;
         let mut tail = lock(&self.tail);

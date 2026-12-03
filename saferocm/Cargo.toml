@@ -13,6 +13,9 @@ license.workspace = true
 readme = "README.md"
 
 [features]
+# Panics on conflicting submissions on two streams made at the same time
+# (always on in debug builds).
+submit-race-check = []
 # Test hooks that make selected ROCm calls fail (`fail_next_*` functions).
 fault-injection = []
 

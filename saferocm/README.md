@@ -71,7 +71,12 @@ an error.
   two writes can interleave. Callers that share a buffer across threads
   hand it off: the producer's submission returns before the consumer's
   starts (a lock, a channel, or waiting for its completion), as for any
-  data shared between threads. `EventStats::stream_orderings` counts the
+  data shared between threads. Debug builds, and builds with the
+  `submit-race-check` feature, detect such a race: a submission registers
+  its resources from before its conflict check until its uses are
+  recorded, and one that conflicts with another stream's submission in
+  that window panics with the buffer and both streams. Release builds
+  without the feature compile no check. `EventStats::stream_orderings` counts the
   device-side waits this inserted. Buffers are device-local (every operation
   rejects operands of another device), so conflicts on device memory are
   always on one device. A pinned host buffer can be used from several
