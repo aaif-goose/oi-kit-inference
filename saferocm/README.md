@@ -485,6 +485,29 @@ axis is accepted only with sinks (the output is then `-0.0`).
   input dtype, and F32 for F16 and BF16) and phase (the one-launch form
   and the four launches): 25.
 
+### Packed quantisation blocks
+
+`Gemm::packed_linear` multiplies F32 activations by a matrix stored as
+packed GGML blocks (a U8 `[rows, row bytes]` array of Q4_0, Q4_1, Q5_0,
+Q5_1, Q8_0, Q4_K, Q5_K or Q6_K blocks); `dequantize_blocks`
+decodes such rows to F32. Every weight decodes to exactly the F32 value of
+the reference decoder (binary16 scales widened exactly, each product and
+difference of the format rounded to F32 in the reference order, no
+contraction), and products accumulate in F32 with one fused multiply-add
+each, so results equal the dense product with the decoded matrix up to
+summation order. Inputs that one pass of the direct kernel takes (at
+most `DIRECT_ROWS`, 8 rows: the rows its largest instantiation holds
+accumulators for) run that kernel, which reads each block once for all
+rows, in a documented order that depends only on the format and the
+width (lanes: the units of a row rounded up to a power of two, at most
+`DIRECT_LANES`, 32; see the `array::packed` module documentation). More
+rows would decode every block again per pass, so they decode row tiles
+of at most `DEQUANTIZED_TILE_BYTES` into a transient F32 workspace and
+run the dense GEMM on each, in the dense product's order. The boundary
+is a function of the row count alone, and the two sides sum in different
+orders: a row's bits are the same for any count of 1 to 8 rows, but not
+between a launch of 8 rows and one of 9.
+
 ### Matrix products and convolutions
 
 `Gemm::array_matmul` and `Gemm::array_matmul_into` (and `Array::matmul`,
