@@ -2582,7 +2582,9 @@ impl<B: NeuralBackend> Mlp<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
         let (gate, up) = match &mut self.input_projection {
-            GatedInputProjection::Split { gate, up } => gate.forward_pair(up, input, context)?,
+            GatedInputProjection::Split { gate, up } => {
+                return B::project_split_gated_product(gate, up, input, self.policy, context);
+            }
             GatedInputProjection::Fused(fused) => {
                 let projected = fused.projection.forward(input, context)?;
                 let mut components = fused.layout.split(&projected, context)?.into_iter();

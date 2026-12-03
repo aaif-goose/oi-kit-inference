@@ -5985,6 +5985,23 @@ pub trait NeuralBackend: Sized + 'static {
         Self::gated_product(gate, up, policy, context)
     }
 
+    /// Applies the separate gate and up projections of a dense gated MLP to
+    /// a common input and combines them with the selected gated-product
+    /// equation, `gated_product` of `gate.forward_pair(up, input)`.
+    /// Each projection is rounded to its output type before the gated
+    /// product, so a backend that runs the three steps together keeps those
+    /// rounding points; only the projections' summation order stays open.
+    fn project_split_gated_product(
+        gate: &mut Self::Linear,
+        up: &mut Self::Linear,
+        input: &Self::Tensor,
+        policy: GatedProductPolicy,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Self::Tensor, Error> {
+        let (gate, up) = gate.forward_pair(up, input, context)?;
+        Self::gated_product(gate, up, policy, context)
+    }
+
     /// Applies a validated gated-product equation.
     fn gated_product(
         gate: Self::Tensor,
