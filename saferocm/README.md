@@ -427,8 +427,11 @@ input dtype; `InputProducts` also rounds each product to it before the
 sum. Recurrent angles combine the two products with one fused
 multiply-add, as the host recurrence does. Leading axes that do not merge
 into two strided dimensions are copied to a contiguous array first.
-`RotaryKernel` has one instantiation per dtype, angle source and rounding
-mode: 24 in total.
+`rotary_pair(other, angles, params)` rotates two arrays of one dtype
+(each with its own shape and strides) with the same angles and
+parameters in one launch; each output is bit-identical to its own
+`rotary`. `RotaryKernel` has one instantiation per dtype, angle source,
+rounding mode and single or paired input: 48 in total.
 
 ### Normalization
 
