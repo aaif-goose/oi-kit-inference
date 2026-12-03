@@ -48,6 +48,7 @@ mod performance;
 mod prediction;
 mod prediction_binding;
 mod quantized;
+mod recurrent;
 mod residency;
 mod retirement;
 mod rotary;

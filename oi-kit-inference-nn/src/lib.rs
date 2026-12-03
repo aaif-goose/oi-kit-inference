@@ -5433,6 +5433,11 @@ impl NeuralOperatorCapabilities {
         Self(self.0 | other.0)
     }
 
+    /// Removes operations whose requirements the selected mechanisms cannot meet.
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
     /// Returns whether this set contains every required capability.
     pub const fn contains(self, required: Self) -> bool {
         self.0 & required.0 == required.0

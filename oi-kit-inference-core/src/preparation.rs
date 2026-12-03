@@ -304,6 +304,12 @@ pub trait ReplicatedTextMechanismSupport {
     /// Reports collection-independent facts for an exact native storage placement.
     fn facts(&self, placement: StateComponentPlacement) -> BackendMechanismFacts;
 
+    /// Whether the advertised gated-delta scan supports all positive per-head
+    /// key widths through `width`. The default imposes no additional limit.
+    fn supports_gated_delta_key_width(&self, _width: u64) -> bool {
+        true
+    }
+
     /// Reports native realization of one semantically valid direct descriptor.
     fn supports_direct(&self, descriptor: &WeightLoweringDescriptor) -> bool;
 

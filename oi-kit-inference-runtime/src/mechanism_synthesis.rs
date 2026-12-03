@@ -6,7 +6,6 @@ use oi_kit_inference_checkpoint::{LinearFormat, SourceTensorEncoding, StoredDtyp
 use oi_kit_inference_core::cache::{StateComponentPolicy, StateResidencyClass};
 #[cfg(test)]
 use oi_kit_inference_core::{checkpoint::TensorDtype, SessionCapabilities};
-#[cfg(test)]
 use oi_kit_inference_nn::NeuralOperatorCapabilities;
 
 use crate::{
@@ -31,7 +30,15 @@ pub fn synthesize_replicated_text_capabilities(
     request: &ReplicatedTextSelectionRequest,
     support: &(impl ReplicatedTextMechanismSupport + ?Sized),
 ) -> BackendMechanismCapabilities {
-    let facts = support.facts(state_placement(request.state()));
+    let mut facts = support.facts(state_placement(request.state()));
+    let scan = NeuralOperatorCapabilities::GATED_DELTA_SCAN;
+    if facts.operators.contains(scan)
+        && requirements.operators().contains(scan)
+        && widest_gated_delta_key(requirements)
+            .is_some_and(|width| !support.supports_gated_delta_key_width(width))
+    {
+        facts.operators = facts.operators.without(scan);
+    }
     let mut weight_lowerings = Vec::new();
     for parameter in requirements
         .parameters()
@@ -96,6 +103,36 @@ pub fn synthesize_replicated_text_capabilities(
         Some(storage) => capabilities.with_addressable_storage(storage),
         None => capabilities,
     }
+}
+
+/// A scan's key width is the row count of its per-head recurrent matrix.
+/// Without an invocation topology, use the declared scan state directly.
+fn widest_gated_delta_key(requirements: &ReplicatedTextRequirements) -> Option<u64> {
+    use crate::execution_topology::TokenMixerTopology;
+    use oi_kit_inference_core::cache::{StateTensorDimension as D, StateTensorRole};
+
+    if let Some(topology) = requirements.execution_topology() {
+        return topology
+            .layers
+            .iter()
+            .filter_map(|layer| match layer.mixer {
+                TokenMixerTopology::GatedDelta { key_width, .. } => Some(key_width),
+                _ => None,
+            })
+            .max();
+    }
+    requirements
+        .state_layout()
+        .layers()
+        .iter()
+        .flat_map(|layer| layer.fixed_state())
+        .filter_map(|tensor| match (tensor.role, tensor.shape.as_slice()) {
+            (StateTensorRole::Recurrent, [D::Batch, _, D::Fixed(keys), _]) => {
+                Some(u64::from(keys.get()))
+            }
+            _ => None,
+        })
+        .max()
 }
 
 /// Enumerates one independent state role using existing backend support predicates.

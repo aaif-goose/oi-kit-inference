@@ -123,6 +123,19 @@ impl ReplicatedTextMechanismSupport for RocmPreparation {
         .with_chunked_prefill(true)
     }
 
+    fn supports_gated_delta_key_width(&self, width: u64) -> bool {
+        use saferocm::array::GatedDeltaKernel;
+        let Ok(keys) = usize::try_from(width) else {
+            return false;
+        };
+        // Both supported wavefronts can run the wave32 widths. Only wider
+        // heads need the configured card's static properties, never a stream.
+        GatedDeltaKernel::for_shape(32, keys, false).is_ok()
+            || (GatedDeltaKernel::for_shape(64, keys, false).is_ok()
+                && saferocm::device_info(self.placement().ordinal())
+                    .is_ok_and(|info| info.warp_size == 64))
+    }
+
     fn supports_direct(
         &self,
         descriptor: &oi_kit_inference_checkpoint::lowering::WeightLoweringDescriptor,
@@ -236,6 +249,11 @@ impl oi_kit_inference_core::preparation::NativePreparation for RocmPreparation {
             .with_input_modalities(oi_kit_inference_core::InputModalities::TEXT)
             .with_replicated_text_facts(&self.facts(StateComponentPlacement::Device));
         facts.eager_layer_workspace = true;
+        facts.gated_delta_scan = Some(
+            oi_kit_inference_core::recurrent::GatedDeltaScanWorkspace::Chunked(
+                crate::recurrent::SCAN,
+            ),
+        );
         facts
     }
 
