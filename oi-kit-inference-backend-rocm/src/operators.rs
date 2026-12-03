@@ -23,14 +23,14 @@ use oi_kit_inference_nn::{
     ProjectionInputObserver, Tensor, TensorElementType,
 };
 use saferocm::{
-    array::{ReduceOrder, RmsNormParams, RmsNormScale},
+    array::{ReduceOrder, RmsNormParams, RmsNormScale, RowEpilogue, RowProjection},
     DType,
 };
 
 use crate::{
     error::{invalid, unsupported},
     quantized::{dequantized, packed_projection, packed_rows, weight_blocks},
-    tensor::{compute_dtype, element, promotion, require_float, wrap},
+    tensor::{compute_dtype, element, native, promotion, require_float, wrap},
     RocmContext, RocmTensor,
 };
 
@@ -140,6 +140,11 @@ impl RocmLinear {
         })
     }
 
+    /// The number of outputs.
+    pub(crate) fn output_width(&self) -> i32 {
+        self.weight.as_ref().dim(0)
+    }
+
     /// The F32 or explicit element the input is converted to, or `None` for
     /// native arithmetic.
     fn compute_element(&self) -> Option<TensorElementType> {
@@ -206,6 +211,55 @@ impl LinearOperator<RocmTensor> for RocmLinear {
             Ok(output)
         }
     }
+}
+
+/// `projections` of one input row in one launch through
+/// [`saferocm::Gemm::linear_rows`], followed by `epilogue`, or `None` when
+/// a projection is outside that kernel's class. Inside it (one input row,
+/// dense weights and biases of the input's float dtype, native
+/// arithmetic) the native projection is exactly `Gemm::linear` on the
+/// stored operands, whose values `linear_rows` reproduces bit for bit, so
+/// each result equals the separate projection (and its epilogue) for
+/// finite values; NaN results stay NaN.
+pub(crate) fn projected_rows(
+    projections: &[&RocmLinear],
+    input: &RocmTensor,
+    epilogue: RowEpilogue<'_>,
+    context: &RocmContext,
+) -> Result<Option<Vec<RocmTensor>>, Error> {
+    let dtype = input.dtype();
+    let gemm = context.gemm();
+    if !gemm.takes_row(input.array()) {
+        return Ok(None);
+    }
+    let in_class = |projection: &&RocmLinear| {
+        let weight = projection.weight.as_ref();
+        projection.compute_element().is_none()
+            && !weight.is_packed()
+            && weight.dtype() == dtype
+            && projection
+                .bias
+                .as_ref()
+                .is_none_or(|bias| bias.as_ref().dtype() == dtype)
+    };
+    if !projections.iter().all(in_class) {
+        return Ok(None);
+    }
+    let rows: Vec<RowProjection<'_>> = projections
+        .iter()
+        .map(|projection| RowProjection {
+            weight: projection.weight.as_ref().array(),
+            bias: projection.bias.as_ref().map(|bias| bias.as_ref().array()),
+        })
+        .collect();
+    let outputs = gemm
+        .linear_rows(context.stream(), input.array(), &rows, epilogue)
+        .map_err(native(context, "linear_rows"))?;
+    outputs
+        .into_iter()
+        .map(|output| wrap(Ok(output), context, "linear_rows"))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 /// Vocabulary embedding and tied readout with a dense weight or a weight
