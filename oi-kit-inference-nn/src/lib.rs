@@ -6014,6 +6014,19 @@ pub trait NeuralBackend: Sized + 'static {
         }
         Ok(outputs)
     }
+    /// Adds a projected branch to a residual stream:
+    /// `residual.add(projection.forward(input))`. The projection is rounded
+    /// to its output type before the addition, which rounds once, so a
+    /// backend that fuses the addition into the projection keeps both
+    /// rounding points; only the projection's summation order stays open.
+    fn project_residual(
+        projection: &mut Self::Linear,
+        input: &Self::Tensor,
+        residual: &Self::Tensor,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Self::Tensor, Error> {
+        residual.add(&projection.forward(input, context)?, context)
+    }
     /// Applies two linear projections to a common input and combines them with
     /// the selected gated-product equation.
     fn project_gated_product(

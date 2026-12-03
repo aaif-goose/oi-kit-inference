@@ -2701,6 +2701,26 @@ pub trait DecoderProjectionOperator<B: NeuralBackend>:
     ) -> Result<B::Tensor, Error> {
         self.forward_feed_forward(input, context)
     }
+
+    /// Adds the replicated, unobserved feed-forward contribution to
+    /// `residual`: `residual.add(output)` with `output` from
+    /// [`Self::forward_feed_forward_observed`] without instrumentation.
+    /// Implementations may fuse the addition into their output projection
+    /// through [`NeuralBackend::project_residual`], which keeps the rounding
+    /// of the output before the addition.
+    fn forward_feed_forward_residual(
+        &mut self,
+        input: &B::Tensor,
+        residual: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error> {
+        let output = self.forward_feed_forward_observed(
+            input,
+            context,
+            &mut ComponentInstrumentation::disabled(),
+        )?;
+        residual.add(&output, context)
+    }
 }
 
 /// Additive feed-forward execution for tensor-parallel realizations.
@@ -2735,6 +2755,15 @@ impl<B: NeuralBackend> DecoderProjectionOperator<B> for Mlp<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
         self.forward(input, context)
+    }
+    fn forward_feed_forward_residual(
+        &mut self,
+        input: &B::Tensor,
+        residual: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error> {
+        let hidden = self.hidden(input, context)?;
+        B::project_residual(&mut self.down, &hidden, residual, context)
     }
     fn forward_feed_forward_observed(
         &mut self,
@@ -3034,6 +3063,7 @@ where
         state: &mut D,
         values: V,
         feed_forward: H,
+        ordinary_feed_forward: bool,
     ) -> Result<B::Tensor, Error>
     where
         C: AttentionCache<B::Tensor>,
@@ -3074,48 +3104,71 @@ where
             context,
         )?;
         let attended = instrumentation.apply("attention.channels", attended)?;
-        let attention = instrumentation.project::<B>(
-            "attention.write_input",
-            &mut self.self_attention.output,
-            &attended,
-            parallel,
-            context,
-        )?;
-        let attention = match output_adapter {
-            Some(adapter) => {
-                let element = attention.element_type().ok_or_else(|| {
-                    Error::backend("unknown base projection precision for low-rank delta")
-                })?;
-                let combined =
-                    attention.add(&adapter.forward(&attended, parallel, context)?, context)?;
-                // PEFT adds in the adapter's promoted precision and restores the
-                // base output type once, after the complete additive update.
-                if combined.element_type() == Some(element) {
-                    combined
-                } else {
-                    combined.cast_float(element, context)?
+        // Without observers, adapters or an output norm, no intermediate
+        // between the output projection and the residual sum is visible.
+        let hidden = if !instrumentation.enabled()
+            && output_adapter.is_none()
+            && parallel.is_none()
+            && self.attention_output_norm.is_none()
+        {
+            B::project_residual(
+                &mut self.self_attention.output,
+                &attended,
+                input.hidden,
+                context,
+            )?
+        } else {
+            let attention = instrumentation.project::<B>(
+                "attention.write_input",
+                &mut self.self_attention.output,
+                &attended,
+                parallel,
+                context,
+            )?;
+            let attention = match output_adapter {
+                Some(adapter) => {
+                    let element = attention.element_type().ok_or_else(|| {
+                        Error::backend("unknown base projection precision for low-rank delta")
+                    })?;
+                    let combined =
+                        attention.add(&adapter.forward(&attended, parallel, context)?, context)?;
+                    // PEFT adds in the adapter's promoted precision and restores the
+                    // base output type once, after the complete additive update.
+                    if combined.element_type() == Some(element) {
+                        combined
+                    } else {
+                        combined.cast_float(element, context)?
+                    }
                 }
-            }
-            None => attention,
+                None => attention,
+            };
+            let attention = instrumentation.apply("attention.write", attention)?;
+            let attention = match &mut self.attention_output_norm {
+                Some(norm) => norm.forward(&attention, context)?,
+                None => attention,
+            };
+            let attention = instrumentation.apply("attention.output", attention)?;
+            input.hidden.add(&attention, context)?
         };
-        let attention = instrumentation.apply("attention.write", attention)?;
-        let attention = match &mut self.attention_output_norm {
-            Some(norm) => norm.forward(&attention, context)?,
-            None => attention,
-        };
-        let attention = instrumentation.apply("attention.output", attention)?;
-        let hidden = input.hidden.add(&attention, context)?;
         let hidden = instrumentation.apply("attention.residual", hidden)?;
         let normalized = self.post_attention_norm.forward(&hidden, context)?;
         let normalized = instrumentation.apply("feed_forward.input", normalized)?;
-        let mlp = feed_forward(&mut self.mlp, &normalized, state, context, instrumentation)?;
-        let mlp = instrumentation.apply("feed_forward.write", mlp)?;
-        let mlp = match &mut self.feed_forward_output_norm {
-            Some(norm) => norm.forward(&mlp, context)?,
-            None => mlp,
+        let hidden = if ordinary_feed_forward
+            && !instrumentation.enabled()
+            && self.feed_forward_output_norm.is_none()
+        {
+            self.mlp
+                .forward_feed_forward_residual(&normalized, &hidden, context)?
+        } else {
+            let mlp = feed_forward(&mut self.mlp, &normalized, state, context, instrumentation)?;
+            let mlp = instrumentation.apply("feed_forward.write", mlp)?;
+            let mlp = match &mut self.feed_forward_output_norm {
+                Some(norm) => norm.forward(&mlp, context)?,
+                None => mlp,
+            };
+            let mlp = instrumentation.apply(self.mlp.residual_observation(), mlp)?;
+            instrumentation.apply("feed_forward.residual", hidden.add(&mlp, context)?)?
         };
-        let mlp = instrumentation.apply(self.mlp.residual_observation(), mlp)?;
-        let hidden = instrumentation.apply("feed_forward.residual", hidden.add(&mlp, context)?)?;
         match output_norm {
             Some(norm) => norm.forward(&hidden, context),
             None => Ok(hidden),
@@ -3148,6 +3201,7 @@ where
             |policy, input, _, context, instrumentation| {
                 policy.forward_feed_forward_observed(input, context, instrumentation)
             },
+            true,
         )
     }
 
@@ -3173,6 +3227,7 @@ where
             |policy, input, _, context, instrumentation| {
                 policy.forward_feed_forward_observed(input, context, instrumentation)
             },
+            true,
         )
     }
 
@@ -3211,6 +3266,7 @@ where
                 ),
                 None => policy.forward_feed_forward_observed(input, context, instrumentation),
             },
+            parallel.is_none(),
         )
     }
 
@@ -3236,6 +3292,7 @@ where
             &mut (),
             |policy, input, _, context, _| policy.project_values(input, context),
             |policy, input, _, context, _| feed_forward(policy, input, context),
+            false,
         )
     }
 
@@ -3292,6 +3349,7 @@ where
                     instrumentation,
                 )
             },
+            false,
         )
     }
 
@@ -3318,6 +3376,7 @@ where
             &mut (),
             |policy, input, _, context, _| policy.project_values(input, context),
             |policy, input, _, context, _| feed_forward(policy, input, context),
+            false,
         )
     }
 
@@ -3352,6 +3411,7 @@ where
             |policy, input, provider, context, _| {
                 policy.forward_with_provider(layer, input, pass, provider, context)
             },
+            false,
         )
     }
 
@@ -3405,6 +3465,7 @@ where
                     points.clone(),
                 )
             },
+            false,
         )
     }
 
@@ -3442,6 +3503,7 @@ where
                 policy
                     .forward_parallel_with_provider(layer, input, pass, provider, parallel, context)
             },
+            false,
         )
     }
 
@@ -3497,6 +3559,7 @@ where
                     points.clone(),
                 )
             },
+            false,
         )
     }
 }
