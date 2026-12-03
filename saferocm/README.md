@@ -931,7 +931,19 @@ or `A`'s row `j`), F32, F16, BF16 or F64, with optional bias, `alpha` and
   is not, neighbouring threads take neighbouring outputs and the lanes
   merge in shared memory. Each lane loads up to eight chunks (two with
   element loads) of each operand before folding them in, so several loads
-  are in flight per lane without relying on occupancy.
+  are in flight per lane without relying on occupancy; the gated row
+  epilogue loads the gate and up chunks of an output together.
+- *Row projections.* `Gemm::linear_rows` runs up to three projections
+  `input @ Wᵀ + bias` of one input row (every dimension but the last of
+  extent 1) in one launch of the grouped matrix-vector kernel: each
+  projection gets its own blocks, lanes and fold, exactly those of its
+  own matrix-vector launch, so every value is bit-identical to
+  `Gemm::linear`. Epilogues: `Residual(r)` stores `r + v` with `v`
+  rounded to the dtype first and the sum rounded once (a separate
+  projection then elementwise addition); `Gated(params)` computes a gate
+  and an up projection of equal geometry, rounds both, and stores their
+  gated product (`gated_product`'s rule). The epilogues give the
+  separate operations' bits for finite values; NaN results stay NaN.
 
 **Row-tiled kernel.** Under `MatrixVectorOrder` a product with one row on
 the left runs the matrix-vector kernel and every other product runs the
