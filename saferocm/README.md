@@ -472,6 +472,21 @@ separate operations bit for bit wherever the reductions agree, for finite
 values (NaN results stay NaN): every
 conversion to F16 rounds the `float` result (an empty assembly statement
 keeps the compiler from converting an unrounded product directly).
+`l2_normalize(epsilon, floor)` reuses the kernel with the sum of squares
+(accumulated in the same lanes) and writes `x / sqrt(sum + epsilon)`, or
+with `floor` `x / max(sqrt(sum), epsilon)` (NaN propagating as the
+elementwise maximum does). `rms_norm_gated(weight, gate, activation,
+params)` forms `rms_norm`'s `v`, then `(v * w) * a(g)` in the compute
+type with `a` the gate's SiLU (`g / (1 + exp(-g))`) or sigmoid (`1 / (1 +
+exp(-g))`) and rounds once; the gate has the input's shape, is
+contiguous and has the weight's dtype. Both equal the separate
+operations (square, sum, root, maximum or addition, division; unit RMS
+normalization, products and the activation) bit for bit wherever the
+reductions agree, for finite values; NaN results stay NaN.
+`RmsNormKernel` has one instantiation per input dtype, weight dtype and
+scale mode (30), `LayerNormKernel` per input dtype, affine dtype, form
+and rounding (52), `L2NormKernel` per dtype and form (8),
+`GatedRmsNormKernel` per input dtype, weight dtype and activation (26).
 
 `rms_norm_cascaded(weight, epsilon)` is RMS normalization whose sum of
 squares follows a fixed cascade of four chains of eight lanes with
@@ -485,9 +500,12 @@ once, or with a weight `v` rounded, multiplied by the weight converted to
 the input dtype and rounded again. `CascadedRmsKernel` has one
 instantiation per input dtype, weight dtype and scaling (17).
 
-`RmsNormKernel` has one instantiation per input dtype, weight dtype and
-scale mode (30), `LayerNormKernel` per input dtype, affine dtype, form
-and rounding (52).
+`softplus(beta)` computes, elementwise in one launch, `x` where `x *
+beta > 20` and `log1p(exp(x * beta)) / beta` otherwise, each operation
+rounded in the compute type with the unary kernels' `exp` and `log1p`,
+and rounds once to the dtype (F32, F16, BF16, F64); a non-contiguous
+input is copied first. `SoftplusKernel` has one instantiation per dtype
+(4).
 
 ### Gated product
 

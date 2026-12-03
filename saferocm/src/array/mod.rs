@@ -47,6 +47,7 @@
 //! waiting, except readbacks to the host. Shape, dtype, aliasing and device
 //! checks happen before anything is enqueued.
 
+mod activation;
 mod arange;
 mod attention;
 mod conv;
@@ -92,6 +93,7 @@ pub use rms_cascade::{CascadedRmsKernel, CASCADED_RMS_DTYPES};
 pub use rotary::{RotaryAngles, RotaryKernel, RotaryParams, RotaryRounding, ROTARY_DTYPES};
 pub use scalar::Scalar;
 
+pub use activation::{SoftplusKernel, ACTIVATION_DTYPES};
 pub use arange::ArangeKernel;
 pub use attention::{
     select_form, AttentionForm, AttentionKernel, AttentionTree, DecodeAttentionParams,
@@ -109,8 +111,9 @@ pub(crate) use indexing::poll_status_slabs;
 pub use linalg::{RowEpilogue, RowProjection, MAX_ROW_PROJECTIONS};
 pub use linalg_kernels::{LinalgKernel, LINALG_DTYPES};
 pub use norm::{
-    norm_affine_dtypes, LayerNormForm, LayerNormKernel, LayerNormParams, LayerNormRounding,
-    RmsNormKernel, RmsNormParams, RmsNormScale, RmsScaleMode, NORM_DTYPES,
+    norm_affine_dtypes, GatedRmsNormKernel, L2NormKernel, LayerNormForm, LayerNormKernel,
+    LayerNormParams, LayerNormRounding, NormGate, RmsNormKernel, RmsNormParams, RmsNormScale,
+    RmsScaleMode, NORM_DTYPES,
 };
 pub use packed::{
     BlockFormat, PackedKernel, PackedPath, PackedRowProjection, DEQUANTIZED_TILE_BYTES,

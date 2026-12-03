@@ -10,7 +10,7 @@ use oi_kit_inference_nn::{
     RowParallelProjection, Tensor,
 };
 use saferocm::{
-    array::{GateActivation, GatedParams, ReduceOp, ReduceOrder, RowEpilogue, MAX_ROW_PROJECTIONS},
+    array::{GateActivation, GatedParams, ReduceOrder, RowEpilogue, MAX_ROW_PROJECTIONS},
     BinaryOp, DType, Scalar, UnaryOp,
 };
 
@@ -18,7 +18,7 @@ use crate::{
     attention::{self, ScoreAdjustments},
     error::invalid,
     operators::{native_projection, projected_rows, rms, Gain},
-    tensor::{compute_dtype, native, require_float, wrap},
+    tensor::{native, require_float, wrap},
     RocmCompletion, RocmContext, RocmEmbedding, RocmLinear, RocmNormalization, RocmRotary,
     RocmTensor,
 };
@@ -88,7 +88,9 @@ fn unary(input: &RocmTensor, op: UnaryOp, context: &RocmContext) -> Result<RocmT
 }
 
 /// `input / sqrt(sum(input²) + epsilon)`, or with `floor`
-/// `input / max(sqrt(sum(input²)), epsilon)`, over the last axis in F32.
+/// `input / max(sqrt(sum(input²)), epsilon)`, over the last axis in the
+/// compute dtype, in one launch; the sum of squares is accumulated as a
+/// one-pass `Auto` reduction of the row accumulates it.
 fn l2_normalize(
     input: &RocmTensor,
     epsilon: f32,
@@ -98,33 +100,78 @@ fn l2_normalize(
     let input = &*input.logical(context)?;
     oi_kit_inference_nn::operation_geometry::NormalizationGeometry::new(input.shape(), epsilon)?;
     require_float(input, "L2 normalization")?;
-    let dtype = input.dtype();
-    let stream = context.stream();
-    let fail = native(context, "l2_normalize");
-    let wide = input.cast_dtype(compute_dtype(dtype), context)?;
-    let last = wide.rank() - 1;
-    let squares = wide
-        .array()
-        .unary(stream, UnaryOp::Square)
-        .and_then(|squares| squares.reduce(stream, ReduceOp::Sum, &[last], true))
-        .map_err(&fail)?;
-    let norm = if floor {
-        squares
-            .unary(stream, UnaryOp::Sqrt)
-            .and_then(|norm| norm.binary_scalar(stream, BinaryOp::Max, Scalar::from(epsilon)))
-    } else {
-        squares
-            .binary_scalar(stream, BinaryOp::Add, Scalar::from(epsilon))
-            .and_then(|sum| sum.unary(stream, UnaryOp::Sqrt))
-    }
-    .map_err(&fail)?;
     wrap(
-        wide.array()
-            .binary(stream, BinaryOp::Div, &norm)
-            .and_then(|normalized| normalized.cast(stream, dtype)),
+        input.array().l2_normalize(context.stream(), epsilon, floor),
         context,
         "l2_normalize",
     )
+}
+
+/// The output-gated grouped RMS normalization in one launch, where it
+/// equals the composition of `output_gated_group_rms_norm`: an F32, F16 or
+/// BF16 input whose normalization is not rounded to a narrower dtype
+/// before the gain (Float32 arithmetic, or an F32 input), and a weight and
+/// gate of one of those dtypes. `None` otherwise.
+#[allow(clippy::too_many_arguments)]
+fn fused_output_gated_norm(
+    input: &RocmTensor,
+    gate: &RocmTensor,
+    weight: &RocmTensor,
+    groups: i32,
+    epsilon: f32,
+    activation: oi_kit_inference_nn::OutputGateActivation,
+    arithmetic: oi_kit_inference_nn::OutputGatedNormArithmetic,
+    context: &RocmContext,
+) -> Result<Option<RocmTensor>, Error> {
+    let narrow = |dtype: DType| matches!(dtype, DType::F32 | DType::F16 | DType::BF16);
+    let rounded =
+        arithmetic == oi_kit_inference_nn::OutputGatedNormArithmetic::RoundedNormalization;
+    if !narrow(input.dtype())
+        || (rounded && input.dtype() != DType::F32)
+        || !narrow(weight.dtype())
+        || !narrow(gate.dtype())
+        || input.is_packed()
+        || weight.is_packed()
+        || gate.is_packed()
+    {
+        return Ok(None);
+    }
+    let stream = context.stream();
+    let fail = native(context, "output_gated_group_rms_norm");
+    // Widening to F32 is exact, so a weight and gate of different dtypes
+    // meet in F32, as the composition computes them.
+    let common = if weight.dtype() == gate.dtype() {
+        weight.dtype()
+    } else {
+        DType::F32
+    };
+    let weight = weight.cast_dtype(common, context)?;
+    let gate = gate.cast_dtype(common, context)?;
+    let gate = if gate.array().is_contiguous() {
+        gate.array().clone()
+    } else {
+        gate.array().contiguous(stream).map_err(&fail)?
+    };
+    let activation = match activation {
+        oi_kit_inference_nn::OutputGateActivation::Silu => saferocm::array::NormGate::Silu,
+        oi_kit_inference_nn::OutputGateActivation::Sigmoid => saferocm::array::NormGate::Sigmoid,
+    };
+    wrap(
+        input.array().rms_norm_gated(
+            stream,
+            weight.array(),
+            &gate,
+            activation,
+            &saferocm::array::RmsNormParams {
+                epsilon,
+                groups: groups as usize,
+                order: ReduceOrder::Auto,
+            },
+        ),
+        context,
+        "output_gated_group_rms_norm",
+    )
+    .map(Some)
 }
 
 fn grouped_geometry(
@@ -303,24 +350,8 @@ impl NeuralBackend for RocmNeuralBackend {
         }
         let input = input.logical(context)?;
         require_float(&input, "softplus")?;
-        let dtype = input.dtype();
-        let stream = context.stream();
-        let wide = input.cast_dtype(compute_dtype(dtype), context)?;
-        let wide = wide.array();
-        // Above 20 the correction is below F32 resolution and `exp`
-        // overflows sooner, so the input passes through.
         wrap(
-            wide.binary_scalar(stream, BinaryOp::Mul, Scalar::from(beta))
-                .and_then(|scaled| {
-                    let large =
-                        scaled.binary_scalar(stream, BinaryOp::Gt, Scalar::from(20.0f32))?;
-                    let smooth = scaled
-                        .unary(stream, UnaryOp::Exp)?
-                        .unary(stream, UnaryOp::Log1p)?
-                        .binary_scalar(stream, BinaryOp::Div, Scalar::from(beta))?;
-                    large.where_select(stream, wide, &smooth)
-                })
-                .and_then(|value| value.cast(stream, dtype)),
+            input.array().softplus(context.stream(), beta),
             context,
             "softplus",
         )
@@ -384,6 +415,11 @@ impl NeuralBackend for RocmNeuralBackend {
     ) -> Result<RocmTensor, Error> {
         grouped_geometry(input, gate, weight, groups, epsilon)?;
         require_float(input, "output-gated grouped RMS normalization")?;
+        if let Some(fused) = fused_output_gated_norm(
+            input, gate, weight, groups, epsilon, activation, arithmetic, context,
+        )? {
+            return Ok(fused);
+        }
         let dtype = input.dtype();
         let wide = input.cast_dtype(DType::F32, context)?;
         let normalized = rms(
