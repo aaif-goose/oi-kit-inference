@@ -545,6 +545,10 @@ impl AllocatorState {
 struct UseState {
     all: UseSet<Arc<StreamInner>>,
     writes: UseSet<Arc<StreamInner>>,
+    /// The stream and access of each submission using the resource that is
+    /// between its conflict check and its recorded use.
+    #[cfg(any(debug_assertions, feature = "submit-race-check"))]
+    submitting: Vec<(u64, Access)>,
 }
 
 /// The last use and the last write of one resource on each stream that used
@@ -578,6 +582,35 @@ impl Uses {
         match access {
             Access::Read => state.writes.others(stream, found),
             Access::Write => state.all.others(stream, found),
+        }
+    }
+
+    /// Registers a submission on `stream` in progress and returns a
+    /// submission of another stream in progress whose access conflicts
+    /// with `access`, if any.
+    #[cfg(any(debug_assertions, feature = "submit-race-check"))]
+    fn begin_submit(&self, stream: u64, access: Access) -> Option<(u64, Access)> {
+        let mut state = self.lock();
+        let racing = state
+            .submitting
+            .iter()
+            .find(|&&(other, other_access)| {
+                other != stream && (access == Access::Write || other_access == Access::Write)
+            })
+            .copied();
+        state.submitting.push((stream, access));
+        racing
+    }
+
+    #[cfg(any(debug_assertions, feature = "submit-race-check"))]
+    fn end_submit(&self, stream: u64, access: Access) {
+        let mut state = self.lock();
+        if let Some(index) = state
+            .submitting
+            .iter()
+            .position(|&entry| entry == (stream, access))
+        {
+            state.submitting.swap_remove(index);
         }
     }
 
@@ -627,6 +660,59 @@ impl Uses {
 /// outlives the work.
 pub(crate) trait Tracked {
     fn uses(&self) -> &Uses;
+
+    /// Names the resource in a report of racing submissions.
+    #[cfg(any(debug_assertions, feature = "submit-race-check"))]
+    fn describe(&self) -> String {
+        format!("resource {:p}", self.uses())
+    }
+}
+
+/// Detects conflicting submissions on two streams that run at the same
+/// time, which are not ordered with each other (see the README's
+/// "Cross-stream ordering"): it registers a submission's resources from
+/// before its conflict check until its uses are recorded, and panics when
+/// another stream's submission in that window conflicts on a resource.
+/// Active in debug builds and with the `submit-race-check` feature.
+#[cfg(any(debug_assertions, feature = "submit-race-check"))]
+pub(crate) struct Submitting<'a, 'b> {
+    stream: u64,
+    resources: &'a [(&'b dyn Tracked, Access)],
+    entered: usize,
+}
+
+#[cfg(any(debug_assertions, feature = "submit-race-check"))]
+impl<'a, 'b> Submitting<'a, 'b> {
+    pub(crate) fn enter(stream: u64, resources: &'a [(&'b dyn Tracked, Access)]) -> Self {
+        let mut guard = Self {
+            stream,
+            resources,
+            entered: 0,
+        };
+        for (resource, access) in resources {
+            let racing = resource.uses().begin_submit(stream, *access);
+            guard.entered += 1;
+            if let Some((other, other_access)) = racing {
+                panic!(
+                    "racing submissions: a {access:?} of {} on stream {stream} was submitted \
+                     while a {other_access:?} of it on stream {other} was being submitted by \
+                     another thread; conflicting submissions on two streams are unordered \
+                     unless one is handed off after the other returned",
+                    resource.describe()
+                );
+            }
+        }
+        guard
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "submit-race-check"))]
+impl Drop for Submitting<'_, '_> {
+    fn drop(&mut self) {
+        for (resource, access) in &self.resources[..self.entered] {
+            resource.uses().end_submit(self.stream, *access);
+        }
+    }
 }
 
 struct BufferInner {
@@ -736,6 +822,16 @@ impl DeviceBuffer {
 impl Tracked for DeviceBuffer {
     fn uses(&self) -> &Uses {
         &self.inner.uses
+    }
+
+    #[cfg(any(debug_assertions, feature = "submit-race-check"))]
+    fn describe(&self) -> String {
+        format!(
+            "device buffer {:#x} ({} bytes) on device {}",
+            self.inner.ptr,
+            self.inner.len,
+            self.inner.device.ordinal()
+        )
     }
 }
 
