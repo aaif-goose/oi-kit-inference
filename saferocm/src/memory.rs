@@ -1452,7 +1452,13 @@ impl Device {
             let (ptr, class) = match plan {
                 Acquire::Reuse { ptr, class } => (ptr, class),
                 Acquire::Wait(completion) => {
-                    completion.wait()?;
+                    // The chunk belongs to another transfer: its failure is
+                    // not this one's, and the next poll quarantines it.
+                    if let Err(error) = completion.wait() {
+                        if crate::teardown::closed() {
+                            return Err(error);
+                        }
+                    }
                     continue;
                 }
                 Acquire::Allocate => {

@@ -72,6 +72,11 @@ impl Drop for Open {
     }
 }
 
+/// Whether the process is exiting.
+pub(crate) fn closed() -> bool {
+    STATE.load(Ordering::Acquire) & CLOSED != 0
+}
+
 /// A guard to hold while releasing a runtime resource, or `None` once the
 /// process is exiting and the release must be skipped. Guards nest.
 pub(crate) fn open() -> Option<Open> {
