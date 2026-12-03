@@ -399,9 +399,10 @@ view of a larger buffer.
   array, then gathers source rows into them; a count that differs from
   the source rows sets `MASK_COUNT`. Gathers and scatters read and write
   no operand that overlaps the destination. `concatenate` copies each
-  non-empty input into its range of the output with `copy_into`, one
-  launch per input, reusing the elementwise collapse and every input's own
-  layout; `stack` concatenates inputs with an inserted axis. `pad` writes
+  non-empty input into its range of the output: up to four inputs whose
+  ranges occupy disjoint byte spans in one `copy_pairs` launch, otherwise
+  with `copy_into`, one launch per input, reusing the elementwise collapse
+  and every input's own layout; `stack` concatenates inputs with an inserted axis. `pad` writes
   each output element once, either the constant or the source element
   (clamped for `Edge`). `take_pages` gathers whole pages of a
   `[pages, page_size, ..]` pool through `take` on axis 0 and returns the

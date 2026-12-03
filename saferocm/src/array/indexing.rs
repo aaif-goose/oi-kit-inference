@@ -1525,8 +1525,11 @@ impl Array {
         Ok(out)
     }
 
-    /// [`Self::concatenate`] into `dst`, one copy per non-empty input into
-    /// its range of `dst` along `axis`. No input may overlap `dst`.
+    /// [`Self::concatenate`] into `dst`: each non-empty input is copied
+    /// into its range of `dst` along `axis`, all in one launch when there
+    /// are at most [`MAX_COPY_PAIRS`](super::MAX_COPY_PAIRS) of them and
+    /// their ranges occupy disjoint byte spans (as with a single leading
+    /// row), otherwise one copy per input. No input may overlap `dst`.
     pub fn concatenate_into(
         stream: &Stream,
         inputs: &[&Array],
@@ -1544,6 +1547,30 @@ impl Array {
             input.check_device(stream)?;
         }
         check_disjoint(OP, dst, inputs)?;
+        let filled: Vec<&Array> = inputs
+            .iter()
+            .copied()
+            .filter(|input| input.element_count() > 0)
+            .collect();
+        if (2..=super::MAX_COPY_PAIRS).contains(&filled.len()) {
+            let mut parts = Vec::with_capacity(filled.len());
+            let mut start = 0;
+            for input in inputs {
+                let len = input.shape()[axis];
+                if input.element_count() > 0 {
+                    parts.push(dst.narrow(axis, start, len)?);
+                }
+                start += len;
+            }
+            let mut pairs: Vec<(&Array, &mut Array)> =
+                filled.iter().copied().zip(parts.iter_mut()).collect();
+            // Parts whose byte spans interleave (several leading rows) are
+            // refused before anything is enqueued; they copy one by one.
+            match Self::copy_pairs(stream, &mut pairs) {
+                Err(Error::Layout { .. }) => {}
+                result => return result,
+            }
+        }
         // Every copy is prepared before the first is enqueued.
         let mut copies = Vec::with_capacity(inputs.len());
         let mut start = 0;
