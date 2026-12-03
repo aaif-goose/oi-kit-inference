@@ -123,6 +123,7 @@ struct ContextInner {
     /// Submission leases of this context's sessions, each released once its
     /// completion is releasable (see [`RocmContext::retain_lease`]).
     leases: Mutex<Vec<(saferocm::Completion, SubmissionLease)>>,
+    greedy: Mutex<crate::sampling::GreedyPrefetch>,
 }
 
 impl Drop for ContextInner {
@@ -225,6 +226,7 @@ impl RocmContext {
                 prefix_copies: AtomicU64::new(0),
                 prefix_copied_bytes: AtomicU64::new(0),
                 leases: Mutex::new(Vec::new()),
+                greedy: Mutex::default(),
             }),
         })
     }
@@ -308,6 +310,10 @@ impl RocmContext {
             saferocm::DType::F16 | saferocm::DType::BF16 => &self.inner.row_order_gemm,
             _ => &self.inner.gemm,
         }
+    }
+
+    pub(crate) fn greedy_prefetch(&self) -> MutexGuard<'_, crate::sampling::GreedyPrefetch> {
+        lock(&self.inner.greedy)
     }
 
     pub(crate) fn validation(&self) -> MutexGuard<'_, Validation> {
