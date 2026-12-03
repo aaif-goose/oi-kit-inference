@@ -1,15 +1,14 @@
 //! Affine projection, embedding and RMS normalization operators.
 //!
-//! Parameters are never widened per call. A projection whose activation and
-//! weight differ in floating dtype under native arithmetic converts the
-//! activation instead: up to the weight's dtype when the weight is the wider
-//! one (the same values as widening both), otherwise to the weight's dtype,
-//! so the product runs on the stored weight with F32 accumulation and only
-//! the activation is rounded; the result is then converted to the promoted
-//! dtype of the two. Explicit F32 compute
-//! policies (`Compute`, `RowMajorAffine`, `ChannelMajorAffine`) require F32
-//! operands; with a narrower stored weight they widen it per call, which
-//! the context counts as an operand promotion.
+//! A projection whose activation and weight differ in floating dtype under
+//! native arithmetic computes in the promoted dtype of the two, as the
+//! shared contract does. When the weight is the wider one the activation is
+//! converted up to it (the same values as widening both); when the weight
+//! is narrower, it is widened per call, which the context counts as an
+//! operand promotion: rounding the activation to the weight's dtype would
+//! round the activation and the product. Explicit F32 compute policies
+//! (`Compute`, `RowMajorAffine`, `ChannelMajorAffine`) require F32
+//! operands; with a narrower stored weight they widen it per call as well.
 //!
 //! Projections and embeddings declared over GGUF blocks hold the packed
 //! blocks and run the packed kernels on them, as F32 weights (see
@@ -58,10 +57,9 @@ fn matrix_slot(
     })
 }
 
-/// `input @ weightᵀ + bias` under native arithmetic, converting only the
-/// activation when its floating dtype differs from the weight's (see the
-/// module documentation). The result has the promoted dtype of the two, as
-/// for elementwise arithmetic.
+/// `input @ weightᵀ + bias` under native arithmetic, in the promoted
+/// floating dtype of activation and weight (see the module documentation).
+/// The result has that dtype, as for elementwise arithmetic.
 pub(crate) fn native_projection(
     input: &RocmTensor,
     weight: &RocmTensor,
@@ -79,13 +77,7 @@ pub(crate) fn native_projection(
         let input = input.cast_dtype(to, context)?;
         return RocmTensor::linear(&input, weight, bias, context);
     }
-    let rounded = input.cast_dtype(to, context)?;
-    let product =
-        RocmTensor::linear(&rounded, weight, None, context)?.cast_dtype(promoted, context)?;
-    match bias {
-        Some(bias) => product.add(bias, context),
-        None => Ok(product),
-    }
+    RocmTensor::linear(input, weight, bias, context)
 }
 
 /// [`native_projection`] with a packed weight, whose values are F32. The
