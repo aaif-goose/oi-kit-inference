@@ -10,9 +10,10 @@
 //!
 //! Physical sizes: a device copy holds one allocation per binding, of the
 //! allocator's size class of its payload; a host copy holds its payload
-//! exactly. Loading refuses GGUF block weights (see `quantized`), so every
-//! payload is the encoded bytes that loading plans and the capacity bound
-//! counts.
+//! exactly. GGUF block weights are kept packed, so every payload is the
+//! encoded bytes that loading plans and the capacity bound counts; block
+//! formats without device kernels are refused while loading (see
+//! `quantized`).
 //!
 //! Host waits: a device copy acquired without a returned transfer
 //! (`finish_device(submit = false)`) waits for its upload, and a host copy
@@ -95,7 +96,8 @@ impl std::fmt::Debug for RocmHostTensor {
 }
 
 impl RocmHostTensor {
-    /// The logical shape.
+    /// The shape of the device array these bytes are copied into: the
+    /// logical shape, except for packed GGUF blocks (`[rows, row bytes]`).
     pub fn shape(&self) -> &[i32] {
         &self.shape
     }
@@ -777,11 +779,11 @@ impl ParameterReadScope for RocmWeightRead<'_> {
 }
 
 impl RocmWeightRead<'_> {
-    /// The device payload `binding` must have: its encoded bytes, or the
-    /// decoded size of a binding decoded from blocks.
+    /// The payload `binding` must have: its encoded bytes, `None` for
+    /// blocks that are not whole blocks of a format kept packed.
     fn expected_payload(binding: &WeightBinding, blocks: Option<GgmlType>) -> Option<u64> {
         match blocks {
-            Some(format) => crate::quantized::decoded_bytes(format, binding.expected_bytes()),
+            Some(format) => crate::quantized::held_bytes(format, binding.expected_bytes()),
             None => Some(binding.expected_bytes()),
         }
     }

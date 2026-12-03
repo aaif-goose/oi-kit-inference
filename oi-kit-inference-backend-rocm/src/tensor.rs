@@ -10,6 +10,8 @@
 //! matrix products, linear projections and convolutions; integers are never
 //! promoted. F16 and BF16 compute in F32 and round once on store.
 
+use std::borrow::Cow;
+
 use oi_kit_inference_checkpoint::GgmlType;
 use oi_kit_inference_nn::{
     multimodal::{MaskedOutputProjectionInput, MultiAxisRotarySpec},
@@ -32,10 +34,12 @@ use crate::{
 /// A strided `saferocm` array with its logical shape in the neutral
 /// dimension representation. Clones and views share the device buffer.
 ///
-/// A parameter slot declared over GGUF blocks records the block format, so
-/// binding can check that it receives a weight of that encoding; loading
-/// refuses every block format (see `quantized`), so no such weight is
-/// bound. Results of operations and views carry no format.
+/// A parameter loaded from GGUF blocks, and the parameter slot that
+/// receives it, record the block format, so binding can check that a slot
+/// declared for one encoding receives a weight loaded from it. Such a
+/// parameter holds the packed blocks (a U8 `[rows, row bytes]` array; its
+/// logical shape is `[rows, columns]` and its values are F32, see
+/// `quantized`). Results of operations and views carry no format.
 ///
 /// A view of cache storage also holds the cache's claim on the positions it
 /// shows (see `cache`), and so does every view derived from it, so the
@@ -96,10 +100,24 @@ impl RocmTensor {
         })
     }
 
-    /// This tensor recorded as decoded from GGUF blocks of `format`.
+    /// This tensor recorded as loaded from GGUF blocks of `format`. A
+    /// rank-2 U8 array is the packed blocks, whose logical shape is their
+    /// rows by the values the row bytes hold.
     pub(crate) fn with_blocks(mut self, format: GgmlType) -> Self {
+        if let (DType::U8, &[rows, row_bytes]) = (self.array.dtype(), self.array.shape()) {
+            if let Some(columns) = crate::quantized::packed_columns(format, row_bytes) {
+                if let (Ok(rows), Ok(columns)) = (i32::try_from(rows), i32::try_from(columns)) {
+                    self.shape = Box::new([rows, columns]);
+                }
+            }
+        }
         self.blocks = Some(format);
         self
+    }
+
+    /// Whether this parameter holds packed GGUF blocks.
+    pub(crate) fn is_packed(&self) -> bool {
+        self.blocks.is_some() && self.array.dtype() == DType::U8
     }
 
     /// The GGUF block format of this parameter or slot.
@@ -149,6 +167,35 @@ impl RocmTensor {
     fn view(&self, result: saferocm::Result<Array>, context: &RocmContext) -> Result<Self, Error> {
         self.derived(result.map_err(|error| context.error(error, "tensor view"))?)
     }
+}
+
+impl RocmTensor {
+    /// This tensor's logical values: a packed GGUF parameter decoded to a
+    /// new dense F32 tensor (counted in [`RocmContext::packed_decodes`]),
+    /// any other tensor as it is. Operations without a packed kernel go
+    /// through this, so none of them reads the encoded bytes as values.
+    pub(crate) fn logical(&self, context: &RocmContext) -> Result<Cow<'_, Self>, Error> {
+        if self.is_packed() {
+            crate::quantized::dequantized(self, context).map(Cow::Owned)
+        } else {
+            Ok(Cow::Borrowed(self))
+        }
+    }
+
+    fn logical_option<'a>(
+        tensor: Option<&'a Self>,
+        context: &RocmContext,
+    ) -> Result<Option<Cow<'a, Self>>, Error> {
+        tensor.map(|tensor| tensor.logical(context)).transpose()
+    }
+}
+
+/// Rebinds each named operand to its logical values (see
+/// [`RocmTensor::logical`]).
+macro_rules! logical {
+    ($context:expr; $($operand:ident),+) => {
+        $( let $operand = $operand.logical($context)?; let $operand = &*$operand; )+
+    };
 }
 
 /// Wraps the result of operation `operation`.
@@ -322,7 +369,9 @@ impl RocmTensor {
         context: &RocmContext,
         operation: &'static str,
     ) -> Result<Self, Error> {
-        let (lhs, rhs) = floating_operands(&self.array, &rhs.array, context)?;
+        let lhs = self.logical(context)?;
+        logical!(context; rhs);
+        let (lhs, rhs) = floating_operands(&lhs.array, &rhs.array, context)?;
         wrap(lhs.binary(context.stream(), op, &rhs), context, operation)
     }
 
@@ -332,7 +381,8 @@ impl RocmTensor {
         context: &RocmContext,
         operation: &'static str,
     ) -> Result<Self, Error> {
-        wrap(self.array.unary(context.stream(), op), context, operation)
+        let input = self.logical(context)?;
+        wrap(input.array.unary(context.stream(), op), context, operation)
     }
 
     fn zeros(shape: &[i32], dtype: DType, context: &RocmContext) -> Result<Self, Error> {
@@ -401,10 +451,16 @@ impl Tensor for RocmTensor {
     }
 
     fn element_type(&self) -> Option<TensorElementType> {
+        if self.is_packed() {
+            return Some(TensorElementType::F32);
+        }
         Some(element(self.dtype()))
     }
 
     fn cast_float(&self, target: TensorElementType, context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.cast_float(target, context);
+        }
         require_float(self, "cast_float")?;
         wrap(
             self.array.cast(context.stream(), float_dtype(target)?),
@@ -434,7 +490,12 @@ impl Tensor for RocmTensor {
     }
 
     fn zeros_like(&self, context: &RocmContext) -> Result<Self, Error> {
-        Self::zeros(&self.shape, self.dtype(), context)
+        let dtype = if self.is_packed() {
+            DType::F32
+        } else {
+            self.dtype()
+        };
+        Self::zeros(&self.shape, dtype, context)
     }
 
     fn from_f32_slice(values: &[f32], shape: &[i32], context: &RocmContext) -> Result<Self, Error> {
@@ -454,6 +515,9 @@ impl Tensor for RocmTensor {
     }
 
     fn to_f32_vec(&self, context: &RocmContext) -> Result<Vec<f32>, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.to_f32_vec(context);
+        }
         let values = self
             .array
             .cast(context.stream(), DType::F32)
@@ -462,6 +526,11 @@ impl Tensor for RocmTensor {
     }
 
     fn to_i32_vec(&self, context: &RocmContext) -> Result<Vec<i32>, Error> {
+        if self.is_packed() {
+            return Err(invalid(
+                "to_i32_vec requires I32 values, got a packed GGUF parameter of F32 values",
+            ));
+        }
         if self.dtype() != DType::I32 {
             return Err(invalid(format!(
                 "to_i32_vec requires I32 values, got {}",
@@ -496,6 +565,9 @@ impl Tensor for RocmTensor {
     }
 
     fn multiply_scalar(&self, rhs: f32, context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.multiply_scalar(rhs, context);
+        }
         wrap(
             self.array
                 .binary_scalar(context.stream(), BinaryOp::Mul, Scalar::from(rhs)),
@@ -533,6 +605,9 @@ impl Tensor for RocmTensor {
     }
 
     fn sin_cos(&self, context: &RocmContext) -> Result<(Self, Self), Error> {
+        if self.is_packed() {
+            return self.logical(context)?.sin_cos(context);
+        }
         if self.dtype() != DType::F32 {
             return Err(invalid("sine/cosine requires F32 input"));
         }
@@ -543,6 +618,9 @@ impl Tensor for RocmTensor {
     }
 
     fn require_finite(&self, context: &RocmContext) -> Result<(), Error> {
+        if self.is_packed() {
+            return self.logical(context)?.require_finite(context);
+        }
         require_float(self, "finite-value admission")?;
         let operation = "require_finite";
         let all = self
@@ -559,6 +637,9 @@ impl Tensor for RocmTensor {
     }
 
     fn maximum_scalar(&self, rhs: f32, context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.maximum_scalar(rhs, context);
+        }
         require_float(self, "maximum_scalar")?;
         wrap(
             self.array
@@ -591,6 +672,9 @@ impl Tensor for RocmTensor {
         _precise: bool,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.softmax_axis(axis, _precise, context);
+        }
         // F16 and BF16 rows are already normalized in F32 and rounded once,
         // which is what the precise variant asks for.
         let axis = self.axis(axis)?;
@@ -602,6 +686,9 @@ impl Tensor for RocmTensor {
     }
 
     fn reshape(&self, shape: &[i32], context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.reshape(shape, context);
+        }
         let mut resolved = shape.to_vec();
         if let Some(hole) = shape.iter().position(|&dim| dim == -1) {
             resolved[hole] = 1;
@@ -638,10 +725,16 @@ impl Tensor for RocmTensor {
     }
 
     fn broadcast_to(&self, shape: &[i32], context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.broadcast_to(shape, context);
+        }
         self.view(self.array.broadcast_to(&dims(shape)?), context)
     }
 
     fn transpose_axes(&self, axes: &[i32], context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.transpose_axes(axes, context);
+        }
         let axes = axes
             .iter()
             .map(|&dim| self.axis(dim))
@@ -650,6 +743,9 @@ impl Tensor for RocmTensor {
     }
 
     fn swap_axes(&self, left: i32, right: i32, context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.swap_axes(left, right, context);
+        }
         self.view(
             self.array.transpose(self.axis(left)?, self.axis(right)?),
             context,
@@ -657,6 +753,9 @@ impl Tensor for RocmTensor {
     }
 
     fn transpose(&self, context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.transpose(context);
+        }
         if self.rank() < 2 {
             return Err(invalid("transpose requires rank two or more"));
         }
@@ -667,6 +766,9 @@ impl Tensor for RocmTensor {
     }
 
     fn expand_dims(&self, dim: i32, context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.expand_dims(dim, context);
+        }
         if self.rank() >= saferocm::array::MAX_RANK {
             return Err(invalid("expand_dims exceeds the ROCm maximum rank"));
         }
@@ -674,6 +776,9 @@ impl Tensor for RocmTensor {
     }
 
     fn squeeze_axes(&self, axes: &[i32], context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.squeeze_axes(axes, context);
+        }
         let mut axes = axes
             .iter()
             .map(|&dim| self.axis(dim))
@@ -692,6 +797,9 @@ impl Tensor for RocmTensor {
     }
 
     fn index(&self, indexes: &[Index], context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            return self.logical(context)?.index(indexes, context);
+        }
         if indexes.len() > self.rank() {
             return Err(invalid("too many tensor indexes"));
         }
@@ -725,6 +833,11 @@ impl Tensor for RocmTensor {
     }
 
     fn compact(&self, context: &RocmContext) -> Result<Self, Error> {
+        if self.is_packed() {
+            // Packed parameters are whole contiguous allocations of their
+            // encoded rows.
+            return Ok(self.clone());
+        }
         let array = &self.array;
         let bytes = array.element_count() * array.dtype().size();
         let whole =
@@ -736,7 +849,16 @@ impl Tensor for RocmTensor {
     }
 
     fn take_axis(&self, indexes: &Self, axis: i32, context: &RocmContext) -> Result<Self, Error> {
+        logical!(context; indexes);
         let axis = self.axis(axis)?;
+        if self.is_packed() {
+            return if axis == 0 {
+                crate::quantized::packed_rows(self, indexes, context)
+            } else {
+                self.logical(context)?
+                    .take_axis(indexes, axis as i32, context)
+            };
+        }
         let ids = index_operand(indexes, context)?;
         let mut validation = context.validation();
         wrap(
@@ -752,6 +874,9 @@ impl Tensor for RocmTensor {
     }
 
     fn ranked_topk(&self, count: i32, context: &RocmContext) -> Result<(Self, Self), Error> {
+        if self.is_packed() {
+            return self.logical(context)?.ranked_topk(count, context);
+        }
         require_float(self, "ranked_topk")?;
         if self.rank() == 0 {
             return Err(invalid("ranked_topk requires a final axis"));
@@ -770,6 +895,12 @@ impl Tensor for RocmTensor {
         values: &Self,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        if self.is_packed() || indices.is_packed() || values.is_packed() {
+            logical!(context; indices, values);
+            return self
+                .logical(context)?
+                .scatter_last_axis(indices, values, context);
+        }
         let operation = "scatter_last_axis";
         if !matches!(indices.dtype(), DType::I32 | DType::I64) {
             return Err(invalid("scatter_last_axis requires I32 or I64 indices"));
@@ -847,6 +978,7 @@ impl Tensor for RocmTensor {
         when_false: &Self,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        logical!(context; condition_tensor, when_true, when_false);
         let mask = condition(condition_tensor, context)?;
         let (when_true, when_false) =
             floating_operands(&when_true.array, &when_false.array, context)?;
@@ -863,6 +995,10 @@ impl Tensor for RocmTensor {
         source: &Self,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        if self.is_packed() || mask.is_packed() || source.is_packed() {
+            logical!(context; mask, source);
+            return self.logical(context)?.masked_scatter(mask, source, context);
+        }
         let [batch, tokens, width] = *self.shape else {
             return Err(invalid(
                 "masked_scatter requires a [batch, tokens, width] destination",
@@ -896,6 +1032,13 @@ impl Tensor for RocmTensor {
     }
 
     fn concatenate(values: &[Self], axis: i32, context: &RocmContext) -> Result<Self, Error> {
+        if values.iter().any(Self::is_packed) {
+            let values = values
+                .iter()
+                .map(|value| value.logical(context).map(Cow::into_owned))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Self::concatenate(&values, axis, context);
+        }
         let first = values
             .first()
             .ok_or_else(|| invalid("concatenate requires tensors"))?;
@@ -909,6 +1052,13 @@ impl Tensor for RocmTensor {
     }
 
     fn stack(values: &[Self], axis: i32, context: &RocmContext) -> Result<Self, Error> {
+        if values.iter().any(Self::is_packed) {
+            let values = values
+                .iter()
+                .map(|value| value.logical(context).map(Cow::into_owned))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Self::stack(&values, axis, context);
+        }
         let first = values
             .first()
             .ok_or_else(|| invalid("stack requires tensors"))?;
@@ -922,6 +1072,7 @@ impl Tensor for RocmTensor {
     }
 
     fn matmul(lhs: &Self, rhs: &Self, context: &RocmContext) -> Result<Self, Error> {
+        logical!(context; lhs, rhs);
         let (lhs, rhs) = floating_operands(&lhs.array, &rhs.array, context)?;
         wrap(
             context
@@ -939,6 +1090,7 @@ impl Tensor for RocmTensor {
         keep_dims: bool,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        logical!(context; value);
         let axis = value.axis(axis)?;
         wrap(
             value
@@ -955,6 +1107,7 @@ impl Tensor for RocmTensor {
         keep_dims: bool,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        logical!(context; value);
         let axis = value.axis(axis)?;
         wrap(
             value
@@ -966,6 +1119,9 @@ impl Tensor for RocmTensor {
     }
 
     fn rfft(&self, length: i32, axis: i32, context: &RocmContext) -> Result<(Self, Self), Error> {
+        if self.is_packed() {
+            return self.logical(context)?.rfft(length, axis, context);
+        }
         // host fallback: no device FFT; the contract's host F32 transform.
         context.check_device(&self.array)?;
         oi_kit_inference_nn::host_fft::rfft(self, length, axis, context)
@@ -977,6 +1133,9 @@ impl Tensor for RocmTensor {
         axis: i32,
         context: &RocmContext,
     ) -> Result<(Self, Self), Error> {
+        if self.is_packed() {
+            return self.logical(context)?.host_rfft(length, axis, context);
+        }
         context.check_device(&self.array)?;
         oi_kit_inference_nn::host_fft::rfft(self, length, axis, context)
     }
@@ -988,6 +1147,7 @@ impl Tensor for RocmTensor {
         axis: i32,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        logical!(context; real, imaginary);
         // host fallback: no device FFT; the contract's host F32 transform.
         context.check_device(&real.array)?;
         context.check_device(&imaginary.array)?;
@@ -1000,6 +1160,7 @@ impl Tensor for RocmTensor {
         mode: PadMode,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        logical!(context; value);
         if widths.len() != value.rank() {
             return Err(invalid("padding requires one width pair per axis"));
         }
@@ -1027,6 +1188,7 @@ impl Tensor for RocmTensor {
         groups: i32,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        logical!(context; input, weight);
         let (stride, padding, dilation, groups) = (
             positive_size(stride)?,
             size(padding)?,
@@ -1072,6 +1234,7 @@ impl Tensor for RocmTensor {
         groups: i32,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        logical!(context; input, weight);
         let stride = [positive_size(stride.0)?, positive_size(stride.1)?];
         let padding = [size(padding.0)?, size(padding.1)?];
         let dilation = [positive_size(dilation.0)?, positive_size(dilation.1)?];
@@ -1122,6 +1285,7 @@ impl Tensor for RocmTensor {
         groups: i32,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        logical!(context; input, weight);
         let (stride, padding, dilation, groups) = (
             positive_size(stride)?,
             size(padding)?,
@@ -1162,6 +1326,12 @@ impl Tensor for RocmTensor {
         context: &RocmContext,
     ) -> Result<Self, Error> {
         let operation = "linear";
+        if weight.is_packed() && input.dtype() == DType::F32 && !bias.is_some_and(Self::is_packed) {
+            return crate::quantized::packed_projection(input, weight, bias, context);
+        }
+        logical!(context; input, weight);
+        let bias = Self::logical_option(bias, context)?;
+        let bias = bias.as_deref();
         if weight.rank() != 2 || input.rank() == 0 {
             return Err(invalid(
                 "linear requires [.., in] input and [out, in] weight",
@@ -1223,6 +1393,12 @@ impl Tensor for RocmTensor {
                 "layer normalization arithmetic {arithmetic:?} is not implemented on ROCm"
             )));
         }
+        logical!(context; input);
+        let (weight, bias) = (
+            Self::logical_option(weight, context)?,
+            Self::logical_option(bias, context)?,
+        );
+        let (weight, bias) = (weight.as_deref(), bias.as_deref());
         let geometry = oi_kit_inference_nn::operation_geometry::NormalizationGeometry::new(
             input.shape(),
             epsilon,
@@ -1306,10 +1482,12 @@ impl Tensor for RocmTensor {
     }
 
     fn gelu(input: &Self, context: &RocmContext) -> Result<Self, Error> {
+        logical!(context; input);
         input.unary(UnaryOp::GeluErf, context, "gelu")
     }
 
     fn elu(input: &Self, alpha: f32, context: &RocmContext) -> Result<Self, Error> {
+        logical!(context; input);
         require_float(input, "elu")?;
         let stream = context.stream();
         let fail = native(context, "elu");
@@ -1344,6 +1522,7 @@ impl Tensor for RocmTensor {
         offset: i32,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        logical!(context; input);
         crate::rotary::rope(input, dimensions, traditional, base, scale, offset, context)
     }
 
@@ -1381,6 +1560,14 @@ impl Tensor for RocmTensor {
         context: &RocmContext,
     ) -> Result<Self, Error> {
         input.validate()?;
+        if [input.hidden, input.centroid_logits, input.token_ordering]
+            .into_iter()
+            .any(Self::is_packed)
+        {
+            return Err(invalid(
+                "masked output projection takes a packed GGUF parameter only as its output weight",
+            ));
+        }
         let [batch, sequence, hidden] = [0, 1, 2].map(|d| input.hidden.shape[d]);
         let vocabulary = input.output_weight.shape[0];
         let centroids = input.centroid_logits.shape[2];
@@ -1399,9 +1586,12 @@ impl Tensor for RocmTensor {
             .reshape(&[centroids, per_centroid], context)?
             .take_axis(&top, 0, context)?
             .reshape(&[-1], context)?;
-        let weights = input
-            .output_weight
-            .take_axis(&ids, 0, context)?
+        let weights = if input.output_weight.is_packed() {
+            crate::quantized::packed_rows(input.output_weight, &ids, context)?
+        } else {
+            input.output_weight.take_axis(&ids, 0, context)?
+        };
+        let weights = weights
             .reshape(&[batch, sequence, selected, hidden], context)?
             .transpose_axes(&[0, 1, 3, 2], context)?;
         let values = Self::matmul(&input.hidden.expand_dims(-2, context)?, &weights, context)?
@@ -1443,6 +1633,15 @@ impl Tensor for RocmTensor {
         mask: AttentionMask<'_, Self>,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        logical!(context; queries, keys, values);
+        let mask_values = match mask {
+            AttentionMask::Tensor(mask) => Some(mask.logical(context)?),
+            _ => None,
+        };
+        let mask = match &mask_values {
+            Some(values) => AttentionMask::Tensor(&**values),
+            None => mask,
+        };
         crate::attention::attention(
             queries,
             keys,

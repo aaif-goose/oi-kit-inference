@@ -174,6 +174,11 @@ impl InterventionBackend for RocmCapture<'_> {
         value: &RocmTensor,
         indices: &[u64],
     ) -> Option<Result<RocmTensor, BackendFailure>> {
+        let value = match value.logical(self.context) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(into_failure(error))),
+        };
+        let value = &*value;
         Some(select_elements(value, indices, self.context).and_then(wrap))
     }
 
@@ -183,6 +188,16 @@ impl InterventionBackend for RocmCapture<'_> {
         indices: &[u64],
         replacement: &RocmTensor,
     ) -> Option<Result<RocmTensor, BackendFailure>> {
+        let value = match value.logical(self.context) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(into_failure(error))),
+        };
+        let value = &*value;
+        let replacement = match replacement.logical(self.context) {
+            Ok(replacement) => replacement,
+            Err(error) => return Some(Err(into_failure(error))),
+        };
+        let replacement = &*replacement;
         Some((|| {
             self.context
                 .check_device(replacement.array())
@@ -215,6 +230,9 @@ impl InterventionBackend for RocmCapture<'_> {
     }
 
     fn intervention_dtype(&self, tensor: &RocmTensor) -> Result<InterventionDtype, BackendFailure> {
+        if tensor.is_packed() {
+            return Ok(InterventionDtype::Float32);
+        }
         match tensor.array().dtype() {
             DType::F32 => Ok(InterventionDtype::Float32),
             DType::F16 => Ok(InterventionDtype::Float16),
@@ -236,6 +254,8 @@ impl InterventionBackend for RocmCapture<'_> {
         value: &RocmTensor,
         slice: &ResolvedCaptureSlice,
     ) -> Result<RocmTensor, BackendFailure> {
+        let value = value.logical(self.context).map_err(into_failure)?;
+        let value = &*value;
         self.context
             .check_device(value.array())
             .map_err(into_failure)?;
@@ -248,6 +268,10 @@ impl InterventionBackend for RocmCapture<'_> {
         slice: &ResolvedCaptureSlice,
         replacement: &RocmTensor,
     ) -> Result<RocmTensor, BackendFailure> {
+        let value = value.logical(self.context).map_err(into_failure)?;
+        let value = &*value;
+        let replacement = replacement.logical(self.context).map_err(into_failure)?;
+        let replacement = &*replacement;
         for tensor in [value, replacement] {
             self.context
                 .check_device(tensor.array())
@@ -285,6 +309,8 @@ impl InterventionBackend for RocmCapture<'_> {
     }
 
     fn scale(&mut self, value: &RocmTensor, factor: f32) -> Result<RocmTensor, BackendFailure> {
+        let value = value.logical(self.context).map_err(into_failure)?;
+        let value = &*value;
         self.require_float(value)?;
         wrap(
             value
@@ -300,6 +326,8 @@ impl InterventionBackend for RocmCapture<'_> {
         keep: &[bool],
         fill: f32,
     ) -> Result<RocmTensor, BackendFailure> {
+        let value = value.logical(self.context).map_err(into_failure)?;
+        let value = &*value;
         if keep.len() != value.array().element_count() {
             return Err(invalid("activation mask extent differs"));
         }
@@ -314,6 +342,8 @@ impl InterventionBackend for RocmCapture<'_> {
         indices: &[u32],
         keep_selected: bool,
     ) -> Result<RocmTensor, BackendFailure> {
+        let value = value.logical(self.context).map_err(into_failure)?;
+        let value = &*value;
         let mask = self.component_mask(value, indices, keep_selected)?;
         self.keep_where(value, mask, 0.0)
     }
@@ -336,6 +366,10 @@ impl InterventionBackend for RocmCapture<'_> {
     }
 
     fn add(&mut self, left: &RocmTensor, right: &RocmTensor) -> Result<RocmTensor, BackendFailure> {
+        let left = left.logical(self.context).map_err(into_failure)?;
+        let left = &*left;
+        let right = right.logical(self.context).map_err(into_failure)?;
+        let right = &*right;
         self.require_float(left)?;
         self.context
             .check_device(right.array())
@@ -360,6 +394,8 @@ impl InterventionBackend for RocmCapture<'_> {
         ids: &[u32],
         fill: f32,
     ) -> Result<RocmTensor, BackendFailure> {
+        let value = value.logical(self.context).map_err(into_failure)?;
+        let value = &*value;
         let mask = self.component_mask(value, ids, false)?;
         self.keep_where(value, mask, fill)
     }

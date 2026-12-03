@@ -7,8 +7,9 @@
 //! [`RocmNeuralBackend`] implements the neutral neural operator and
 //! submission contracts. Index faults recorded by indexed operations are
 //! attributed through [`RocmValidationScope`]. Checkpoint parameters are
-//! uploaded through the pinned staging pool without waiting; GGUF block
-//! formats are refused while loading. Key/value caches
+//! uploaded through the pinned staging pool without waiting; GGUF blocks stay
+//! packed on the device and run through packed products; block formats
+//! without device kernels are refused while loading. Key/value caches
 //! ([`RocmCacheStorage`]) append into preallocated device capacity in
 //! place and attend over strided views of it. [`RocmCapture`] captures
 //! activations within admitted bounds, reading only selected values back,
@@ -68,7 +69,7 @@ pub use capture::{capabilities as capture_capabilities, RocmCapture};
 pub use checkpoint::RocmParameterReadError;
 pub use completion::RocmCompletion;
 pub use component::RocmCommunicationMetadata;
-pub use device::{CachePrefixCopies, OperandPromotions, RocmContext, RocmPlacement};
+pub use device::{CachePrefixCopies, OperandPromotions, PackedDecodes, RocmContext, RocmPlacement};
 pub use error::{backend_failure, into_failure};
 pub use factory::{RocmBackendFactory, RocmDraftBinding};
 pub use grouped::{RocmGatedProductGroups, RocmLinearGroups, RocmRelu2Groups, RocmSelector};

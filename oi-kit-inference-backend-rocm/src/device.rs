@@ -115,8 +115,19 @@ struct ContextInner {
     tables: Mutex<HashMap<TableKey, saferocm::Array>>,
     promotions: AtomicU64,
     promoted_largest: AtomicU64,
+    packed_decodes: AtomicU64,
+    packed_decoded_largest: AtomicU64,
     prefix_copies: AtomicU64,
     prefix_copied_bytes: AtomicU64,
+}
+
+/// Whole packed GGUF parameters decoded to dense F32 on demand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackedDecodes {
+    /// Decodes so far.
+    pub count: u64,
+    /// Values of the largest decode so far.
+    pub largest_elements: u64,
 }
 
 /// Visible key/value cache prefixes copied into fresh capacity because an
@@ -193,6 +204,8 @@ impl RocmContext {
                 tables: Mutex::new(HashMap::new()),
                 promotions: AtomicU64::new(0),
                 promoted_largest: AtomicU64::new(0),
+                packed_decodes: AtomicU64::new(0),
+                packed_decoded_largest: AtomicU64::new(0),
                 prefix_copies: AtomicU64::new(0),
                 prefix_copied_bytes: AtomicU64::new(0),
             }),
@@ -271,6 +284,25 @@ impl RocmContext {
         self.inner.promotions.fetch_add(1, Ordering::Relaxed);
         self.inner
             .promoted_largest
+            .fetch_max(elements as u64, Ordering::Relaxed);
+    }
+
+    /// Whole packed GGUF parameters of this timeline decoded to dense F32
+    /// so far, for operations without a packed kernel (generic tensor
+    /// operations, reads and captures of a packed weight, the weighted
+    /// vocabulary sum). `count` counts decodes, `largest_elements` the
+    /// values of the largest one.
+    pub fn packed_decodes(&self) -> PackedDecodes {
+        PackedDecodes {
+            count: self.inner.packed_decodes.load(Ordering::Relaxed),
+            largest_elements: self.inner.packed_decoded_largest.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn record_packed_decode(&self, elements: usize) {
+        self.inner.packed_decodes.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .packed_decoded_largest
             .fetch_max(elements as u64, Ordering::Relaxed);
     }
 

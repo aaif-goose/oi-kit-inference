@@ -373,9 +373,10 @@ draft model is refused while planning; block refinement (diffusion
 decoding) and pinned-canvas decisions on such models are rejected; routing
 capture and router interventions are unavailable because grouped expert
 operators are; media inputs and distributed placement are rejected; GGUF
-block-quantized tensors are refused in every weight residency mode while
-the model loads, with an `Unsupported` backend failure that reaches facade
-callers as kind `Other` (see the backend README).
+tensors in Q2_K, Q3_K, the IQ types, MXFP4 or NVFP4 are refused in every
+weight residency mode while the model loads, with an `Unsupported` backend
+failure that reaches facade callers as kind `Other` (see the backend
+README).
 
 ## Prompt prefill
 

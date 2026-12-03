@@ -11,9 +11,10 @@
 //! operands; with a narrower stored weight they widen it per call, which
 //! the context counts as an operand promotion.
 //!
-//! Projections and embeddings can be declared over GGUF blocks, which would
-//! hold an F32 weight decoded from them and run the dense path on it, but
-//! loading refuses every block format (see `quantized`).
+//! Projections and embeddings declared over GGUF blocks hold the packed
+//! blocks and run the packed kernels on them, as F32 weights (see
+//! `quantized`); block formats without device kernels are refused while
+//! loading.
 
 use oi_kit_inference_nn::{
     operation_geometry::NormalizationGeometry, EmbeddingOperator, EmbeddingSpec, Error,
@@ -28,7 +29,7 @@ use saferocm::{
 
 use crate::{
     error::{invalid, unsupported},
-    quantized::weight_blocks,
+    quantized::{dequantized, packed_projection, packed_rows, weight_blocks},
     tensor::{compute_dtype, element, promotion, require_float, wrap},
     RocmContext, RocmTensor,
 };
@@ -39,7 +40,7 @@ fn placeholder(shape: &[i32], context: &RocmContext) -> Result<RocmTensor, Error
 }
 
 /// The slot of a `[rows, columns]` weight stored in `format`: dense, or
-/// GGUF blocks, which loading refuses. Other encodings are rejected.
+/// loaded from GGUF blocks. Other encodings are rejected.
 fn matrix_slot(
     format: &oi_kit_inference_nn::LinearFormatSpec,
     rows: i32,
@@ -67,6 +68,9 @@ pub(crate) fn native_projection(
     bias: Option<&RocmTensor>,
     context: &RocmContext,
 ) -> Result<RocmTensor, Error> {
+    if weight.is_packed() {
+        return packed_native(input, weight, bias, context);
+    }
     let (from, to) = (input.dtype(), weight.dtype());
     let Some(promoted) = promotion(from, to) else {
         return RocmTensor::linear(input, weight, bias, context);
@@ -84,7 +88,28 @@ pub(crate) fn native_projection(
     }
 }
 
-/// Affine projection with dense weights (loading refuses GGUF block weights).
+/// [`native_projection`] with a packed weight, whose values are F32.
+fn packed_native(
+    input: &RocmTensor,
+    weight: &RocmTensor,
+    bias: Option<&RocmTensor>,
+    context: &RocmContext,
+) -> Result<RocmTensor, Error> {
+    require_float(input, "packed projection")?;
+    match promotion(input.dtype(), DType::F32) {
+        Some(DType::F64) => {
+            let product =
+                packed_projection(input, weight, None, context)?.cast_dtype(DType::F64, context)?;
+            match bias {
+                Some(bias) => product.add(bias, context),
+                None => Ok(product),
+            }
+        }
+        _ => packed_projection(input, weight, bias, context),
+    }
+}
+
+/// Affine projection with dense weights or weights loaded from GGUF blocks.
 #[derive(Clone, Debug, Parameterized)]
 #[parameterized(tensor = "RocmTensor")]
 pub struct RocmLinear {
@@ -176,6 +201,12 @@ impl LinearOperator<RocmTensor> for RocmLinear {
         let weight = self.weight.as_ref();
         let bias = self.bias.as_ref().map(Parameter::as_ref);
         let output = match compute_element {
+            Some(_) if weight.is_packed() => {
+                if source.dtype() != DType::F32 {
+                    return Err(unsupported("packed GGUF projections compute in F32 only"));
+                }
+                packed_projection(source, weight, bias, context)?
+            }
             Some(_) => RocmTensor::linear(source, weight, bias, context)?,
             None => native_projection(source, weight, bias, context)?,
         };
@@ -187,8 +218,8 @@ impl LinearOperator<RocmTensor> for RocmLinear {
     }
 }
 
-/// Vocabulary embedding and tied readout with a dense weight (loading
-/// refuses GGUF block weights).
+/// Vocabulary embedding and tied readout with a dense weight or a weight
+/// loaded from GGUF blocks.
 #[derive(Clone, Debug, Parameterized)]
 #[parameterized(tensor = "RocmTensor")]
 pub struct RocmEmbedding {
@@ -229,12 +260,22 @@ impl EmbeddingOperator<RocmTensor> for RocmEmbedding {
                 "weighted embedding requires a complete vocabulary axis",
             ));
         }
+        if weight.is_packed() {
+            // No packed kernel reads the matrix by columns; this rare path
+            // decodes it into a transient F32 array.
+            let coefficients = coefficients.cast_float(TensorElementType::F32, context)?;
+            return RocmTensor::matmul(&coefficients, &dequantized(weight, context)?, context);
+        }
         let coefficients = coefficients.cast_float(element(weight.dtype()), context)?;
         RocmTensor::matmul(&coefficients, weight, context)
     }
 
     fn forward(&mut self, input: &RocmTensor, context: &RocmContext) -> Result<RocmTensor, Error> {
-        self.weight.as_ref().take_axis(input, 0, context)
+        let weight = self.weight.as_ref();
+        if weight.is_packed() {
+            return packed_rows(weight, input, context);
+        }
+        weight.take_axis(input, 0, context)
     }
 
     fn as_linear(
