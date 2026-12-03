@@ -510,12 +510,14 @@ impl oi_kit_inference_core::execution_control::TextSnapshotNative for RocmContex
 impl oi_kit_inference_core::checkpoint_mechanisms::NativeTextWeights for RocmTextValues {
     type Parameters = RocmNeuralBackend;
 
+    /// The row, with the greedy selection the runtime hinted for it
+    /// enqueued behind it (see [`crate::sampling::prefetch_greedy`]).
     fn text_output_row(
         output: RocmTensor,
         index: i32,
         context: &RocmContext,
     ) -> Result<RocmTensor, BackendFailure> {
-        output
+        let row = output
             .index(
                 &[
                     oi_kit_inference_nn::Index::Full,
@@ -523,15 +525,20 @@ impl oi_kit_inference_core::checkpoint_mechanisms::NativeTextWeights for RocmTex
                 ],
                 context,
             )
-            .map_err(crate::into_failure)
+            .map_err(crate::into_failure)?;
+        crate::sampling::prefetch_greedy(&row, context);
+        Ok(row)
     }
 
-    /// Waits for the output and the state (the contract settles them).
+    /// Waits for the output and the state (the contract settles them),
+    /// after enqueuing a hinted greedy selection that the output row did
+    /// not already take (see [`crate::sampling::prefetch_greedy`]).
     fn complete_text_output(
         output: &RocmTensor,
         state_roots: &[&RocmTensor],
         queue: &RocmContext,
     ) -> Result<(), BackendFailure> {
+        crate::sampling::prefetch_greedy(output, queue);
         let roots = std::iter::once(output).chain(state_roots.iter().copied());
         let completion = queue.submit(roots)?;
         oi_kit_inference_core::Completion::wait(&completion).map_err(crate::into_failure)
