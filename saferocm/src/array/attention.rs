@@ -1,8 +1,36 @@
 //! Attention of one query position per sequence: scores, scale, softcap,
 //! mask, sinks, softmax and the value product, with grouped-query heads,
-//! over strided key and value views. A row runs in one block of one
-//! launch, or, when the rows alone would leave multiprocessors idle and
-//! the keys are many, over key ranges in four launches.
+//! over strided key and value views. A row of at most one key chunk runs
+//! in one block of one launch; longer rows run over their key chunks in
+//! four launches.
+//!
+//! The summation tree of a query row depends only on the number of keys,
+//! the key and value widths and the input dtype, never on the device, its
+//! wavefront size or multiprocessor count, or the number of rows:
+//!
+//! - Keys are cut into chunks of `C` keys: `C` = [`KEY_CHUNK`] (128) for up
+//!   to `KEY_CHUNK * MAX_CHUNKS` (4,096) keys, otherwise `KEY_CHUNK *
+//!   ceil(keys / 4096)` up to `KEY_CHUNK * MAX_CHUNK_SCALE` (512). The last
+//!   chunk ends at the last key and also holds the sink (the logit after
+//!   the last key).
+//! - A score folds the products of a key row in `L` lanes, `L` the number
+//!   of 16-byte chunks of a key row rounded up to a power of two and at
+//!   most [`SCORE_LANES`] (32): chunk `c` goes to lane `c % L`, a lane folds
+//!   its chunks in ascending order (each chunk's features ascending) with
+//!   fused multiply-adds from `-0`, and the lanes merge pairwise (lane `i`
+//!   takes lane `i + s` for `s = L / 2, ..., 1`).
+//! - The softmax normalizer of a chunk folds `exp(x - m)` of its logits in
+//!   [`SUM_LANES`] (32) lanes (logit `j` to lane `(j - first) % 32`,
+//!   ascending, from `0`) merged pairwise; the chunk sums are then added in
+//!   ascending chunk order.
+//! - The value product of a chunk folds keys in `W` key lanes (key `j` to
+//!   lane `(j - first) % W`, ascending, one fused multiply-add each from
+//!   `-0`) merged pairwise, with `W = min(32, 256 / P)` and `P` the number
+//!   of 16-byte chunks of a value row rounded up to a power of two (at most
+//!   256); the chunk results are then added in ascending chunk order.
+//!
+//! The maximum is exact, so its order is free. The device decides only the
+//! number of blocks.
 
 use std::sync::OnceLock;
 
@@ -14,10 +42,31 @@ use crate::kernel::{
 use crate::kernels::{instantiated, SourceTable};
 use crate::stream::Stream;
 
-use super::{blocks_per_multiprocessor, eight_wavefronts, Array};
+use super::{blocks_per_multiprocessor, Array};
 
 /// The input dtypes of [`Array::decode_attention`].
 pub const ATTENTION_DTYPES: [DType; 3] = [DType::F32, DType::F16, DType::BF16];
+
+/// Keys per chunk of the summation tree.
+pub const KEY_CHUNK: usize = 128;
+
+/// Chunks a row is cut into before its chunks grow: a row of more than
+/// `KEY_CHUNK * MAX_CHUNKS` keys takes chunks of `KEY_CHUNK * ceil(keys /
+/// (KEY_CHUNK * MAX_CHUNKS))` keys, at most `KEY_CHUNK * MAX_CHUNK_SCALE`.
+pub const MAX_CHUNKS: usize = 32;
+
+/// The most a chunk grows, in multiples of [`KEY_CHUNK`].
+pub const MAX_CHUNK_SCALE: usize = 4;
+
+/// The most lanes a score folds in.
+pub const SCORE_LANES: usize = 32;
+
+/// Lanes of a chunk's softmax normalizer.
+pub const SUM_LANES: usize = 32;
+
+/// Threads per block; the value product's key lanes derive from it, so it
+/// is part of the summation tree and the same on every device.
+const THREADS: u32 = 256;
 
 /// Scores and adjustments of one decode attention.
 #[derive(Clone, Copy, Debug)]
@@ -72,7 +121,7 @@ struct Geometry {
     mask: [i64; 3],
     sinks: i64,
     first_visible: i64,
-    /// Key ranges per row and keys per range (1 and `keys` in one launch).
+    /// Key chunks per row and keys per chunk.
     splits: i64,
     chunk: i64,
     scale: f32,
@@ -83,8 +132,11 @@ struct Geometry {
     mask_kind: i32,
     /// 0 none, 2 F32, 3 F16, 4 BF16.
     sink_kind: i32,
+    /// Score lanes and value key lanes.
     lanes: i32,
-    padding: i32,
+    key_lanes: i32,
+    /// 1 when the one-launch form keeps a row's scores in shared memory.
+    local_scores: i32,
 }
 
 impl KernelValue for Geometry {}
@@ -104,6 +156,8 @@ __device__ inline float saferocm_float(float v) {
 #endif
 #define LOAD(x) T_TO_F32(x)
 #define STORE(v) T_FROM_F32(saferocm_float(v))
+#define CHUNK (16 / (int)sizeof(T))
+#define SUM_LANES 32
 struct saferocm_attention {
     long long rows;
     long long heads;
@@ -126,7 +180,8 @@ struct saferocm_attention {
     int mask_kind;
     int sink_kind;
     int lanes;
-    int padding;
+    int key_lanes;
+    int local_scores;
 };
 __device__ inline float saferocm_load_kind(const unsigned char* p, long long i, int kind) {
     if (kind == 2) {
@@ -157,31 +212,26 @@ __device__ inline float saferocm_block_max(float v, float* shared) {
     __syncthreads();
     return m;
 }
-/* The block's sum of `v` merged pairwise, thread `i` taking thread `i +
-   off` for `off = threads / 2, ..., 1`, returned to every thread. Rounds
-   whose partner is in another wavefront go through shared memory. */
-__device__ inline float saferocm_block_sum(float v, float* shared) {
+/* The normalizer of the logits `j0 <= j < end` (logit `keys` is the
+   sink) under the maximum `m`: lane `p` of the first SUM_LANES threads
+   folds `exp(x - m)` of logits `j0 + p, j0 + p + SUM_LANES, ...` from 0,
+   then the lanes merge pairwise. Returned to every thread. */
+__device__ inline float saferocm_chunk_sum(
+    const float* sr, float sink, float m, long long j0, long long end, long long keys,
+    float* shared)
+{
     const int tid = threadIdx.x;
-    int off = blockDim.x >> 1;
-    shared[tid] = v;
-    __syncthreads();
-    for (; off >= warpSize; off >>= 1) {
-        if (tid < off) {
-            shared[tid] = shared[tid] + shared[tid + off];
+    float sum = 0.0f;
+    if (tid < SUM_LANES) {
+        for (long long j = j0 + tid; j < end; j += SUM_LANES) {
+            sum = sum + expf((j < keys ? sr[j] : sink) - m);
         }
-        __syncthreads();
     }
-    if (tid < warpSize) {
-        float s = shared[tid];
-        for (; off > 0; off >>= 1) {
-            const float other = __shfl_down(s, off, warpSize);
-            if (tid < off) {
-                s = s + other;
-            }
-        }
-        if (tid == 0) {
-            shared[0] = s;
-        }
+    for (int off = SUM_LANES >> 1; off > 0; off >>= 1) {
+        sum = sum + __shfl_down(sum, off, SUM_LANES);
+    }
+    if (tid == 0) {
+        shared[0] = sum;
     }
     __syncthreads();
     const float total = shared[0];
@@ -189,8 +239,11 @@ __device__ inline float saferocm_block_sum(float v, float* shared) {
     return total;
 }
 /* Scores of keys `j0 <= j < j1` of query row `row` into `sr`: lane `l` of
-   a position's `lanes` lanes folds features `i % lanes == l` in ascending
-   order, then the lanes merge pairwise. */
+   a position's `lanes` lanes folds the 16-byte chunks `c % lanes == l` in
+   ascending order (each chunk's features ascending), then the lanes merge
+   pairwise. A slot takes SAFEROCM_KEY_BATCH of its positions at once, so
+   their loads are in flight together. */
+#define SAFEROCM_KEY_BATCH 4
 __device__ inline void saferocm_scores(
     const T* q, const T* k, const unsigned char* mask, float* sr,
     const saferocm_attention& g, long long row, long long j0, long long j1)
@@ -205,33 +258,61 @@ __device__ inline void saferocm_scores(
     const long long hk = h / g.group;
     const T* qr = q + b * g.q[0] + h * g.q[1];
     const T* kr = k + b * g.k[0] + hk * g.k[1];
-    for (long long j = j0 + slot; j < j1; j += slots) {
-        const T* kj = kr + j * g.k[2];
-        float acc = -0.0f;
-        for (long long i = lane; i < g.width; i += lanes) {
-            acc = fmaf(LOAD(qr[i * g.q[2]]), LOAD(kj[i * g.k[3]]), acc);
+    const long long chunks = (g.width + CHUNK - 1) / CHUNK;
+    for (long long j = j0 + slot; j < j1; j += (long long)SAFEROCM_KEY_BATCH * slots) {
+        float acc[SAFEROCM_KEY_BATCH];
+        const T* kj[SAFEROCM_KEY_BATCH];
+        _Pragma("unroll") for (int u = 0; u < SAFEROCM_KEY_BATCH; ++u) {
+            const long long ju = j + (long long)u * slots;
+            acc[u] = -0.0f;
+            kj[u] = kr + (ju < j1 ? ju : j) * g.k[2];
         }
-        for (int off = lanes >> 1; off > 0; off >>= 1) {
-            acc = acc + __shfl_down(acc, off, lanes);
+        for (long long c = lane; c < chunks; c += lanes) {
+            const long long i0 = c * CHUNK;
+            const int count = g.width - i0 < CHUNK ? (int)(g.width - i0) : CHUNK;
+            _Pragma("unroll") for (int e = 0; e < CHUNK; ++e) {
+                if (e < count) {
+                    const long long i = i0 + e;
+                    const float qi = LOAD(qr[i * g.q[2]]);
+                    float ki[SAFEROCM_KEY_BATCH];
+                    _Pragma("unroll") for (int u = 0; u < SAFEROCM_KEY_BATCH; ++u) {
+                        ki[u] = LOAD(kj[u][i * g.k[3]]);
+                    }
+                    _Pragma("unroll") for (int u = 0; u < SAFEROCM_KEY_BATCH; ++u) {
+                        acc[u] = fmaf(qi, ki[u], acc[u]);
+                    }
+                }
+            }
+        }
+        _Pragma("unroll") for (int u = 0; u < SAFEROCM_KEY_BATCH; ++u) {
+            for (int off = lanes >> 1; off > 0; off >>= 1) {
+                acc[u] = acc[u] + __shfl_down(acc[u], off, lanes);
+            }
         }
         if (lane == 0) {
-            float s = ROUND_W(g.scale * acc);
-            if (g.softcap) {
-                s = ROUND_W(tanhf(s * g.reciprocal_cap) * g.cap);
-            }
-            if (g.mask_kind == 1) {
-                if (mask[b * g.mask[0] + h * g.mask[1] + j * g.mask[2]] == 0) {
+            _Pragma("unroll") for (int u = 0; u < SAFEROCM_KEY_BATCH; ++u) {
+                const long long ju = j + (long long)u * slots;
+                if (ju >= j1) {
+                    continue;
+                }
+                float s = ROUND_W(g.scale * acc[u]);
+                if (g.softcap) {
+                    s = ROUND_W(tanhf(s * g.reciprocal_cap) * g.cap);
+                }
+                if (g.mask_kind == 1) {
+                    if (mask[b * g.mask[0] + h * g.mask[1] + ju * g.mask[2]] == 0) {
+                        s = -__builtin_inff();
+                    }
+                } else if (g.mask_kind >= 2) {
+                    const float m = saferocm_load_kind(
+                        mask, b * g.mask[0] + h * g.mask[1] + ju * g.mask[2], g.mask_kind);
+                    s = ROUND_W(s + ROUND_W(m));
+                }
+                if (ju < g.first_visible) {
                     s = -__builtin_inff();
                 }
-            } else if (g.mask_kind >= 2) {
-                const float m = saferocm_load_kind(
-                    mask, b * g.mask[0] + h * g.mask[1] + j * g.mask[2], g.mask_kind);
-                s = ROUND_W(s + ROUND_W(m));
+                sr[ju] = s;
             }
-            if (j < g.first_visible) {
-                s = -__builtin_inff();
-            }
-            sr[j] = s;
         }
     }
 }
@@ -240,67 +321,77 @@ __device__ inline float saferocm_sink(const unsigned char* sinks, const saferocm
     const long long h = row % g.heads;
     return g.sink_kind != 0 ? ROUND_W(saferocm_load_kind(sinks, h * g.sinks, g.sink_kind)) : 0.0f;
 }
-/* Value product over keys `j0 <= j < j1` of row `row` with probabilities
-   `sr`: lane `c % wave` of wavefront `w` folds keys `j % waves == w` (from
-   `j0`) in ascending order, then the wavefronts merge pairwise. `emit`
-   receives each column's merged sum. */
+/* Value product over keys `j0 <= j < j1` (one chunk) of row `row` with
+   probabilities `sr`: key lane `w` of a column's `key_lanes` lanes folds
+   keys `j0 + w, j0 + w + key_lanes, ...` in ascending order, then the
+   lanes merge pairwise. A slot of `key_lanes` adjacent threads takes the
+   16-byte column chunks `cc % slots == slot`. `emit` receives each
+   column's merged sum. */
 template <typename Emit>
 __device__ inline void saferocm_value_product(
-    const T* v, const float* sr, float* shared, const saferocm_attention& g, long long row,
-    long long j0, long long j1, Emit emit)
+    const T* v, const float* sr, const saferocm_attention& g, long long row, long long j0,
+    long long j1, Emit emit)
 {
     const int tid = threadIdx.x;
-    const int wave = warpSize;
-    const int waves = blockDim.x / wave;
-    const int column = tid % wave;
-    const int w = tid / wave;
+    const int lanes = g.key_lanes;
+    const int w = tid % lanes;
+    const int slot = tid / lanes;
+    const int slots = blockDim.x / lanes;
     const long long b = row / g.heads;
     const long long hk = (row - b * g.heads) / g.group;
     const T* vr = v + b * g.v[0] + hk * g.v[1];
-    for (long long c0 = 0; c0 < g.value_width; c0 += wave) {
-        const long long c = c0 + column;
-        float acc = -0.0f;
-        if (c < g.value_width) {
-            const T* vc = vr + c * g.v[3];
-            /* Key ranges are long: several loads in flight per lane. */
-#if PHASE == 3
-            _Pragma("unroll 4")
-#endif
-            for (long long j = j0 + w; j < j1; j += waves) {
-                acc = fmaf(sr[j], LOAD(vc[j * g.v[2]]), acc);
+    const long long dv = g.value_width;
+    const long long chunks = (dv + CHUNK - 1) / CHUNK;
+    for (long long cc = slot; cc < chunks; cc += slots) {
+        const int count = dv - cc * CHUNK < CHUNK ? (int)(dv - cc * CHUNK) : CHUNK;
+        const T* vc = vr + cc * CHUNK * g.v[3];
+        float acc[CHUNK];
+        _Pragma("unroll") for (int e = 0; e < CHUNK; ++e) {
+            acc[e] = -0.0f;
+        }
+        _Pragma("unroll 4")
+        for (long long j = j0 + w; j < j1; j += lanes) {
+            const float p = sr[j];
+            const T* at = vc + j * g.v[2];
+            _Pragma("unroll") for (int e = 0; e < CHUNK; ++e) {
+                if (e < count) {
+                    acc[e] = fmaf(p, LOAD(at[e * g.v[3]]), acc[e]);
+                }
             }
         }
-        shared[w * wave + column] = acc;
-        __syncthreads();
-        for (int off = waves >> 1; off > 0; off >>= 1) {
-            if (w < off) {
-                shared[w * wave + column] =
-                    shared[w * wave + column] + shared[(w + off) * wave + column];
+        for (int off = lanes >> 1; off > 0; off >>= 1) {
+            _Pragma("unroll") for (int e = 0; e < CHUNK; ++e) {
+                acc[e] = acc[e] + __shfl_down(acc[e], off, lanes);
             }
-            __syncthreads();
         }
-        if (w == 0 && c < g.value_width) {
-            emit(c, shared[column]);
+        if (w == 0) {
+            _Pragma("unroll") for (int e = 0; e < CHUNK; ++e) {
+                if (e < count) {
+                    emit(cc * CHUNK + e, acc[e]);
+                }
+            }
         }
-        __syncthreads();
     }
 }
-/* PHASE 0 runs the whole attention of a row in one block. The split form
-   runs it over `splits` key ranges of `chunk` keys in four launches with
-   the same rounding points: 1 scores and range maxima, 2 range sums of
-   exp(s - m) under the row maximum, 3 probabilities and range value
-   products, 4 the sum of the range products in ascending range order. */
+/* PHASE 0 runs the whole attention of a row of one key chunk in one
+   block. Rows of more chunks run over `splits` chunks of `chunk` keys in
+   four launches with the same tree and rounding points: 1 scores and
+   chunk maxima, 2 chunk normalizers under the row maximum, 3
+   probabilities and chunk value products, 4 the sum of the chunk products
+   in ascending chunk order. */
 extern "C" __global__ void ENTRY(
     T* out, const T* q, const T* k, const T* v, float* scores, float* stats, float* partial,
     const unsigned char* mask, const unsigned char* sinks, saferocm_attention g)
 {
-    __shared__ float shared[512];
+    __shared__ float shared[64];
+    extern __shared__ float saferocm_local_scores[];
     const int tid = threadIdx.x;
     const int threads = blockDim.x;
     const long long t = g.keys;
 #if PHASE == 0
     for (long long row = blockIdx.x; row < g.rows; row += gridDim.x) {
-        float* sr = scores + row * t;
+        /* Scores stay in shared memory when the launch reserved it. */
+        float* sr = g.local_scores ? saferocm_local_scores : scores + row * t;
         saferocm_scores(q, k, mask, sr, g, row, 0, t);
         const float sink = saferocm_sink(sinks, g, row);
         const long long logits = t + (g.sink_kind != 0 ? 1 : 0);
@@ -310,19 +401,13 @@ extern "C" __global__ void ENTRY(
             m = saferocm_attention_max(m, j < t ? sr[j] : sink);
         }
         m = saferocm_block_max(m, shared);
-        /* Sum of exp(s - max): thread `p` folds logits `j % threads == p`
-           in ascending order, then the threads merge pairwise. */
-        float sum = 0.0f;
-        for (long long j = tid; j < logits; j += threads) {
-            sum = sum + expf((j < t ? sr[j] : sink) - m);
-        }
-        sum = saferocm_block_sum(sum, shared);
+        const float sum = saferocm_chunk_sum(sr, sink, m, 0, logits, t, shared);
         const bool finite = m - m == 0.0f;
         for (long long j = tid; j < t; j += threads) {
             sr[j] = finite ? ROUND_W(expf(sr[j] - m) / sum) : __builtin_nanf("");
         }
         __syncthreads();
-        saferocm_value_product(v, sr, shared, g, row, 0, t, [&](long long c, float acc) {
+        saferocm_value_product(v, sr, g, row, 0, t, [&](long long c, float acc) {
             out[row * g.value_width + c] = STORE(ROUND_W(acc));
         });
     }
@@ -363,13 +448,9 @@ extern "C" __global__ void ENTRY(
             m = saferocm_attention_max(m, st[s * 2]);
         }
 #if PHASE == 2
-        /* The sink is the last logit of the last range. */
+        /* The sink is the last logit of the last chunk. */
         const long long end = split == g.splits - 1 && g.sink_kind != 0 ? t + 1 : j1;
-        float sum = 0.0f;
-        for (long long j = j0 + tid; j < end; j += threads) {
-            sum = sum + expf((j < t ? sr[j] : sink) - m);
-        }
-        sum = saferocm_block_sum(sum, shared);
+        const float sum = saferocm_chunk_sum(sr, sink, m, j0, end, t, shared);
         if (tid == 0) {
             st[split * 2 + 1] = sum;
         }
@@ -384,7 +465,7 @@ extern "C" __global__ void ENTRY(
         }
         __syncthreads();
         float* pr = partial + (row * g.splits + split) * g.value_width;
-        saferocm_value_product(v, sr, shared, g, row, j0, j1, [&](long long c, float acc) {
+        saferocm_value_product(v, sr, g, row, j0, j1, [&](long long c, float acc) {
             pr[c] = acc;
         });
 #endif
@@ -467,12 +548,48 @@ fn float_kind(dtype: DType) -> Option<i32> {
     }
 }
 
-/// Lanes per score: one per 16-byte chunk of a key row, rounded up to a
-/// power of two, at most the wavefront size (a power of two).
-fn score_lanes(wave: u32, width: usize, size: usize) -> u32 {
-    let wave = wave.clamp(1, 64).next_power_of_two() as usize;
-    let chunks = (width * size).div_ceil(16).max(1);
-    chunks.next_power_of_two().min(wave) as u32
+/// The 16-byte chunks of a row of `width` elements of `size` bytes.
+fn row_chunks(width: usize, size: usize) -> usize {
+    (width * size).div_ceil(16)
+}
+
+/// The summation tree of one query row: the score lanes, the value key
+/// lanes and column slots, and the keys per chunk with the chunk count.
+/// A function of the shapes and the input dtype only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionTree {
+    pub score_lanes: usize,
+    pub key_lanes: usize,
+    pub column_slots: usize,
+    pub chunk: usize,
+    pub chunks: usize,
+}
+
+impl AttentionTree {
+    /// The tree for `keys` keys, key width `width` and value width
+    /// `value_width` of an input dtype of `size` bytes.
+    pub fn new(keys: usize, width: usize, value_width: usize, size: usize) -> Self {
+        let score_lanes = row_chunks(width, size)
+            .max(1)
+            .next_power_of_two()
+            .min(SCORE_LANES);
+        let column_slots = row_chunks(value_width, size)
+            .max(1)
+            .next_power_of_two()
+            .min(THREADS as usize);
+        let key_lanes = (THREADS as usize / column_slots).clamp(1, 32);
+        let chunk = KEY_CHUNK
+            * keys
+                .div_ceil(KEY_CHUNK * MAX_CHUNKS)
+                .clamp(1, MAX_CHUNK_SCALE);
+        Self {
+            score_lanes,
+            key_lanes,
+            column_slots,
+            chunk,
+            chunks: keys.div_ceil(chunk).max(1),
+        }
+    }
 }
 
 impl Array {
@@ -592,18 +709,16 @@ impl Array {
         if query_rows == 0 || value_width == 0 {
             return Ok(out);
         }
-        let scores = Self::empty_on(stream, DType::F32, &[query_rows, t])?;
         let device = stream.device();
-        let threads = eight_wavefronts(device).next_power_of_two();
-        let lanes = score_lanes(device.info().warp_size, width, dtype.size());
-        let splits = key_ranges(
-            query_rows,
-            t,
-            (threads / lanes) as usize,
-            device.info().multiprocessor_count as usize,
-        );
-        let chunk = t.div_ceil(splits);
-        let splits = if splits > 1 { t.div_ceil(chunk) } else { 1 };
+        let threads = THREADS;
+        let tree = AttentionTree::new(t, width, value_width, dtype.size());
+        let (splits, chunk) = (tree.chunks, tree.chunk);
+        let local_scores = splits == 1 && t * 4 <= LOCAL_SCORE_BYTES;
+        let scores = if local_scores {
+            None
+        } else {
+            Some(Self::empty_on(stream, DType::F32, &[query_rows, t])?)
+        };
         let to_i64 = |value: usize| i64::try_from(value).map_err(|_| Error::Overflow("attention"));
         let (q, k, v) = (self.strides(), keys.strides(), values.strides());
         let geometry = Geometry {
@@ -627,8 +742,9 @@ impl Array {
             softcap: i32::from(params.softcap.is_some()),
             mask_kind,
             sink_kind,
-            lanes: lanes as i32,
-            padding: 0,
+            lanes: tree.score_lanes as i32,
+            key_lanes: tree.key_lanes as i32,
+            local_scores: i32::from(local_scores),
         };
         // Range statistics (maximum, sum) and range value products.
         let scratch = if splits > 1 {
@@ -656,8 +772,11 @@ impl Array {
             args.buffer_at(&out.buffer, 0)?
                 .input_at(&self.buffer, offset(self, size)?)?
                 .input_at(&keys.buffer, offset(keys, size)?)?
-                .input_at(&values.buffer, offset(values, size)?)?
-                .buffer_at(&scores.buffer, 0)?;
+                .input_at(&values.buffer, offset(values, size)?)?;
+            match &scores {
+                Some(scores) => args.buffer_at(&scores.buffer, 0)?,
+                None => args.value(0u64),
+            };
             match &scratch {
                 Some((stats, partial)) => {
                     args.buffer_at(&stats.buffer, 0)?
@@ -685,7 +804,7 @@ impl Array {
             let config = LaunchConfig {
                 grid: [blocks as u32, 1, 1],
                 block: [threads, 1, 1],
-                shared_memory_bytes: 0,
+                shared_memory_bytes: if local_scores { (t * 4) as u32 } else { 0 },
             };
             // SAFETY: the kernel takes (out, q, k, v, scores, stats, partial,
             // mask, sinks, geometry). For query row `r = b * heads + h` it
@@ -696,28 +815,23 @@ impl Array {
             // heads, 1, keys]` and the sinks at `h`: all positions of their
             // layouts, which lie within their buffers (an `Array` invariant).
             // It writes `scores[r * keys + j]` of a fresh `[rows, keys]` F32
-            // array, `out[r * value_width + c]` of a fresh contiguous output
+            // array, or, with `local_scores`, element `j` of the `keys`
+            // floats of dynamic shared memory the launch reserves, `out[r *
+            // value_width + c]` of a fresh contiguous output
             // and, in the key-range phases (`splits > 1`), `stats[(r *
             // splits + s) * 2 + i]` (`i < 2`) and `partial[(r * splits + s)
             // * value_width + c]` of fresh arrays of those shapes, for
-            // ranges `s < splits` of `chunk` keys covering the keys. Blocks
-            // have at most 512 threads (eight wavefronts of at most 64), the
-            // size of the shared array, and a multiple of the wavefront size
-            // and of the score lanes.
+            // chunks `s < splits` of `chunk` keys covering the keys. Blocks
+            // have 256 threads, a multiple of the wavefront size (32 or 64,
+            // checked at device creation), of the score lanes and of the key
+            // lanes; the shared array holds at most one float per
+            // wavefront.
             unsafe { function.launch(stream, config, &args)? };
         }
         Ok(out)
     }
 }
 
-/// Key ranges per row for `rows` query rows over `keys` keys: one unless
-/// the rows leave multiprocessors without a block and every range keeps
-/// at least four passes of the block's `slots` key positions, so the extra
-/// launches of the range form are paid for by parallel work.
-fn key_ranges(rows: usize, keys: usize, slots: usize, multiprocessors: usize) -> usize {
-    let min_keys = 4 * slots.max(1);
-    if rows == 0 || rows >= multiprocessors || keys < 2 * min_keys {
-        return 1;
-    }
-    multiprocessors.div_ceil(rows).min(keys / min_keys).max(1)
-}
+/// The most shared memory the one-launch form takes for a row's scores
+/// (one `float` per key); rows with more keys keep them in device memory.
+const LOCAL_SCORE_BYTES: usize = 16 * 1024;

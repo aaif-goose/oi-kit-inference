@@ -508,23 +508,30 @@ axis is accepted only with sinks (the output is then `-0.0`).
   in the accumulating class of those operations; it is not bit-identical
   to them, because the summation orders below differ from hipBLASLt's and
   from the reduction kernel's online max/sum.
-- *Order.* One block per query row (`batch * heads` rows, at most 32
-  blocks per multiprocessor, looping over further rows) of eight
-  wavefronts of the reported wavefront size. A score's `L` lanes (one per
-  16-byte chunk of a key row, rounded up to a power of two, at most the
-  wavefront size) fold
-  features `i % L == l` in ascending order from `-0` and merge pairwise by
-  shuffles; the block's threads fold the logits `j % threads == p` for the
-  maximum (exact) and the sum (from `0`, ascending) and merge pairwise in
-  shared memory; for the value product, lane `c % wave` of wavefront `w`
-  folds keys `j % waves == w` in ascending order from `-0` and the
-  wavefronts merge pairwise. The scores and probabilities of a row live
-  in an F32 scratch array of `rows * keys` elements allocated on the
-  stream. When the rows alone would leave multiprocessors idle and the
-  keys are many, a row runs over key ranges in four launches instead
-  (scores and range maxima, range sums under the row maximum,
-  probabilities and range value products, their sum), in a different
-  summation order.
+- *Order.* The summation tree of a query row depends only on the number
+  of keys, the key and value widths and the input dtype, never on the
+  device (wavefront size, multiprocessor count) or on the number of rows.
+  Keys are cut into chunks of 128 keys (for more than 4,096 keys, `128 *
+  ceil(keys / 4096)` keys, at most 512); the last chunk also holds the
+  sink. A score's `L` lanes (one per 16-byte chunk of a key row, rounded
+  up to a power of two, at most 32) take chunk `c` in lane `c % L`, fold
+  their chunks in ascending order from `-0` with fused multiply-adds and
+  merge pairwise by shuffles. The maximum is exact. A chunk's normalizer
+  folds `exp(x - m)` in 32 lanes (logit `j` in lane `(j - first) % 32`,
+  ascending, from `0`) merged pairwise; a chunk's value product folds keys
+  in `W` key lanes (`W = min(32, 256 / P)`, `P` the 16-byte chunks of a
+  value row rounded up to a power of two, at most 256), ascending from
+  `-0`, merged pairwise. Chunk normalizers and chunk value products are
+  then added in ascending chunk order.
+- *Launches.* Blocks have 256 threads on every device. A row of one chunk
+  runs in one launch, one block per query row (at most 32 blocks per
+  multiprocessor, looping over further rows), with its scores in shared
+  memory. A row of more chunks runs in four launches over (row, chunk)
+  blocks: scores and chunk maxima, chunk normalizers under the row
+  maximum, probabilities and chunk value products, and the sum of the
+  chunk products; its scores live in an F32 scratch array of `rows *
+  keys` elements, with chunk statistics and products, allocated on the
+  stream. The device decides only the number of blocks.
 - `AttentionKernel` has one instantiation per input dtype, work dtype (the
   input dtype, and F32 for F16 and BF16) and phase (the one-launch form
   and the four launches): 25.
