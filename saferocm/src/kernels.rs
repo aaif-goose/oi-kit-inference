@@ -141,10 +141,14 @@ pub(crate) fn gemm_fallback_source(dtype: DType) -> Result<&'static KernelSource
 
 /// Every kernel source the crate ships, for ahead-of-time compilation
 /// checks: the matrix-product and convolution kernels of
-/// [`crate::array::LinalgKernel::catalogue`].
+/// [`crate::array::LinalgKernel::catalogue`] and the packed block kernels
+/// of [`crate::array::PackedKernel::catalogue`].
 pub fn shipped_sources() -> Result<Vec<&'static KernelSource>> {
     let mut sources = Vec::new();
     for kernel in crate::array::LinalgKernel::catalogue() {
+        sources.push(kernel.source()?);
+    }
+    for kernel in crate::array::PackedKernel::catalogue() {
         sources.push(kernel.source()?);
     }
     Ok(sources)

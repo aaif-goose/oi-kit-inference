@@ -58,6 +58,7 @@ mod layout;
 mod linalg;
 mod linalg_kernels;
 mod norm;
+mod packed;
 mod rank;
 mod reduce;
 mod reduce_kernels;
@@ -98,6 +99,9 @@ pub use linalg_kernels::{LinalgKernel, LINALG_DTYPES};
 pub use norm::{
     norm_affine_dtypes, LayerNormForm, LayerNormKernel, LayerNormParams, LayerNormRounding,
     RmsNormKernel, RmsNormParams, RmsNormScale, RmsScaleMode, NORM_DTYPES,
+};
+pub use packed::{
+    BlockFormat, PackedKernel, PackedPath, DEQUANTIZED_TILE_BYTES, DIRECT_LANES, DIRECT_ROWS,
 };
 
 use layout::Collapsed;
