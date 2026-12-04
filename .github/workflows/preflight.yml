@@ -25,6 +25,31 @@ jobs:
       - name: Test Candle CPU through the CLI and facade
         run: cargo test --locked -p oi-kit-inference-cli --no-default-features --features candle,vision,realtime --bin oi-kit-inference --test decisions
 
+  rocm-build:
+    name: ROCm compile and lint
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the repository Rust toolchain
+        run: rustup toolchain install
+      # The ROCm crates load the HIP runtime, hipRTC and hipBLASLt when a
+      # device is opened, so neither step needs a ROCm SDK or a GPU.
+      - name: Check the ROCm crates, facade and CLI
+        run: >-
+          cargo check --locked --all-targets --no-default-features
+          -p saferocm-sys -p saferocm -p oi-kit-inference-backend-rocm -p oi-kit-inference -p oi-kit-inference-cli
+          --features oi-kit-inference/rocm,oi-kit-inference/tensor-capture,oi-kit-inference-cli/rocm,oi-kit-inference-cli/vision,oi-kit-inference-cli/realtime
+      - name: Lint the ROCm crates and facade with warnings denied
+        run: >-
+          cargo clippy --locked --all-targets --no-default-features --no-deps
+          -p saferocm-sys -p saferocm -p oi-kit-inference-backend-rocm -p oi-kit-inference
+          --features oi-kit-inference/rocm,oi-kit-inference/tensor-capture
+          -- -D warnings
+
   native:
     name: ${{ matrix.suite == 'portable' && 'Portable workspace' || format('Native {0}', matrix.suite) }}
     timeout-minutes: ${{ (matrix.suite == 'consumers' || startsWith(matrix.suite, 'examples-')) && 120 || 45 }}
