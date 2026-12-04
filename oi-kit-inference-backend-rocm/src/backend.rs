@@ -502,7 +502,10 @@ impl NeuralBackend for RocmNeuralBackend {
     }
 
     /// One launch for one input row of dense projections in the input's
-    /// dtype (see [`projected_rows`]); otherwise the separate projections.
+    /// dtype, or one per block format of packed projections (see
+    /// [`projected_rows`]); dense and packed projections of one input are
+    /// grouped separately. Projections outside those classes run
+    /// separately.
     fn project_shared_input(
         projections: &mut [&mut RocmLinear],
         input: &RocmTensor,
@@ -514,9 +517,27 @@ impl NeuralBackend for RocmNeuralBackend {
                 return Ok(outputs);
             }
         }
+        let mut outputs: Vec<Option<RocmTensor>> = vec![None; projections.len()];
+        let packed = |index: &usize| projections[*index].weight.as_ref().is_packed();
+        let (packed, dense): (Vec<usize>, Vec<usize>) = (0..projections.len()).partition(packed);
+        for members in [packed, dense] {
+            if members.len() < 2 || members.len() > MAX_ROW_PROJECTIONS {
+                continue;
+            }
+            let shared: Vec<&RocmLinear> = members.iter().map(|&i| &*projections[i]).collect();
+            if let Some(results) = projected_rows(&shared, input, RowEpilogue::Plain, context)? {
+                for (&index, result) in members.iter().zip(results) {
+                    outputs[index] = Some(result);
+                }
+            }
+        }
         projections
             .iter_mut()
-            .map(|projection| projection.forward(input, context))
+            .zip(outputs)
+            .map(|(projection, output)| match output {
+                Some(output) => Ok(output),
+                None => projection.forward(input, context),
+            })
             .collect()
     }
 
