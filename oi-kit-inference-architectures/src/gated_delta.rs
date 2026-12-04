@@ -336,6 +336,34 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
         self.forward_inner(input, state, context, instrumentation, None)
     }
 
+    /// The unobserved, unpartitioned mixer may add and normalize the
+    /// residual directly after projecting the completed channels.
+    pub(crate) fn forward_residual_normalized<S>(
+        &mut self,
+        input: &B::Tensor,
+        residual: &B::Tensor,
+        normalization: &mut B::Normalization,
+        state: &mut S,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<(B::Tensor, B::Tensor), Error>
+    where
+        S: RuntimeStateComponents<B>,
+    {
+        let channels = self.channels(
+            input,
+            state,
+            context,
+            &mut ComponentInstrumentation::disabled(),
+        )?;
+        B::project_residual_normalized(
+            &mut self.output,
+            &channels,
+            residual,
+            normalization,
+            context,
+        )
+    }
+
     fn forward_inner<S>(
         &mut self,
         input: &B::Tensor,
@@ -343,6 +371,26 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
         parallel: Option<&B::ParallelContext>,
+    ) -> Result<B::Tensor, Error>
+    where
+        S: RuntimeStateComponents<B>,
+    {
+        let channels = self.channels(input, state, context, instrumentation)?;
+        instrumentation.project::<B>(
+            "mixer.write_input",
+            &mut self.output,
+            &channels,
+            parallel,
+            context,
+        )
+    }
+
+    fn channels<S>(
+        &mut self,
+        input: &B::Tensor,
+        state: &mut S,
+        context: &<B::Tensor as Tensor>::Context,
+        instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error>
     where
         S: RuntimeStateComponents<B>,
@@ -528,13 +576,7 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
         } else {
             channels
         };
-        instrumentation.project::<B>(
-            "mixer.write_input",
-            &mut self.output,
-            &channels,
-            parallel,
-            context,
-        )
+        Ok(channels)
     }
 }
 

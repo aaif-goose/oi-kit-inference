@@ -916,6 +916,30 @@ where
     S: AttentionCache<B::Tensor> + RuntimeStateComponents<B>,
 {
     let normalized = norm.forward(hidden, context)?;
+    if !instrumentation.observed() {
+        return match mixer {
+            TokenMixer::Linear(linear) => linear.forward_residual_normalized(
+                &normalized,
+                hidden,
+                feed_forward_norm,
+                state,
+                context,
+            ),
+            TokenMixer::Attention(attention) => attention.forward_residual_normalized(
+                AttentionInput {
+                    selected_positions: None,
+                    hidden: &normalized,
+                    mask,
+                    cache: Some(state),
+                    allow_sliding_prefill: true,
+                    rotary_position,
+                },
+                hidden,
+                feed_forward_norm,
+                context,
+            ),
+        };
+    }
     let (mixed, boundary) = match mixer {
         TokenMixer::Linear(linear) => {
             let normalized = instrumentation.apply("mixer.input", normalized)?;

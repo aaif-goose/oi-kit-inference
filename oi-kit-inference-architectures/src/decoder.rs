@@ -2544,6 +2544,41 @@ impl<B: NeuralBackend> Attention<B> {
         )
     }
 
+    /// Projects unobserved, unpartitioned channels, adds the residual and
+    /// normalizes the sum. Explicit output scales precede the addition.
+    pub(crate) fn forward_residual_normalized<C: AttentionCache<B::Tensor>>(
+        &mut self,
+        input: AttentionInput<'_, B::Tensor, C>,
+        residual: &B::Tensor,
+        normalization: &mut B::Normalization,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<(B::Tensor, B::Tensor), Error> {
+        if self.fp8_scales.is_some() {
+            return normalization.forward_residual(
+                residual,
+                &self.forward(input, context)?,
+                context,
+            );
+        }
+        let attended = self.attend(
+            input.hidden,
+            input.mask,
+            input.cache,
+            input.allow_sliding_prefill,
+            input.rotary_position,
+            None,
+            input.selected_positions,
+            context,
+        )?;
+        B::project_residual_normalized(
+            &mut self.output,
+            &attended,
+            residual,
+            normalization,
+            context,
+        )
+    }
+
     /// Executes ordinary attention with already mixed provider-projected values.
     /// Values enter the same KV cache exactly once, before attention.
     pub fn forward_with_value<C: AttentionCache<B::Tensor>>(

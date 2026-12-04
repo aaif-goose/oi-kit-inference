@@ -361,6 +361,10 @@
       "tags": ["qwen4-exp-packed-recurrent-output"]
     },
     {
+      "path": "oi-kit-inference-architectures/src/gated_delta.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-architectures/src/gated_delta/checkpoint.rs",
       "all": true
     },
