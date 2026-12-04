@@ -2428,6 +2428,29 @@ impl<B: NeuralBackend> Attention<B> {
         )
     }
 
+    /// Adds the unobserved attention output to `residual`:
+    /// `residual.add(output)` with `output` from [`Self::forward_instrumented`]
+    /// without instrumentation or partition, the output projection and the
+    /// sum running through [`NeuralBackend::project_residual`].
+    pub fn forward_residual<C: AttentionCache<B::Tensor>>(
+        &mut self,
+        input: AttentionInput<'_, B::Tensor, C>,
+        residual: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error> {
+        let attended = self.attend(
+            input.hidden,
+            input.mask,
+            input.cache,
+            input.allow_sliding_prefill,
+            input.rotary_position,
+            None,
+            input.selected_positions,
+            context,
+        )?;
+        B::project_residual(&mut self.output, &attended, residual, context)
+    }
+
     /// Executes ordinary attention with already mixed provider-projected values.
     /// Values enter the same KV cache exactly once, before attention.
     pub fn forward_with_value<C: AttentionCache<B::Tensor>>(

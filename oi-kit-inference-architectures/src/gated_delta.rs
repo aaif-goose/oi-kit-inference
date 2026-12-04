@@ -333,7 +333,30 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
     where
         S: RuntimeStateComponents<B>,
     {
-        self.forward_inner(input, state, context, instrumentation, None)
+        self.forward_inner(input, state, context, instrumentation, None, None)
+    }
+
+    /// Adds the unobserved mixer output to `residual`: `residual.add(output)`
+    /// with `output` from [`Self::forward`], the output projection and the
+    /// sum running through [`NeuralBackend::project_residual`].
+    pub fn forward_residual<S>(
+        &mut self,
+        input: &B::Tensor,
+        residual: &B::Tensor,
+        state: &mut S,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error>
+    where
+        S: RuntimeStateComponents<B>,
+    {
+        self.forward_inner(
+            input,
+            state,
+            context,
+            &mut ComponentInstrumentation::disabled(),
+            None,
+            Some(residual),
+        )
     }
 
     fn forward_inner<S>(
@@ -343,6 +366,7 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
         parallel: Option<&B::ParallelContext>,
+        residual: Option<&B::Tensor>,
     ) -> Result<B::Tensor, Error>
     where
         S: RuntimeStateComponents<B>,
@@ -528,13 +552,16 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
         } else {
             channels
         };
-        instrumentation.project::<B>(
-            "mixer.write_input",
-            &mut self.output,
-            &channels,
-            parallel,
-            context,
-        )
+        match residual {
+            Some(residual) => B::project_residual(&mut self.output, &channels, residual, context),
+            None => instrumentation.project::<B>(
+                "mixer.write_input",
+                &mut self.output,
+                &channels,
+                parallel,
+                context,
+            ),
+        }
     }
 }
 
@@ -571,6 +598,6 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> GatedDelt
     where
         S: RuntimeStateComponents<B>,
     {
-        self.forward_inner(input, state, context, instrumentation, Some(parallel))
+        self.forward_inner(input, state, context, instrumentation, Some(parallel), None)
     }
 }
