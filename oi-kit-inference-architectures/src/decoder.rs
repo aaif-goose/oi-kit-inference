@@ -2507,7 +2507,7 @@ impl<B: NeuralBackend> Attention<B> {
 
 /// Projects one input through `N` projections with
 /// [`NeuralBackend::project_shared_input`].
-fn shared_projections<B: NeuralBackend, const N: usize>(
+pub(crate) fn shared_projections<B: NeuralBackend, const N: usize>(
     projections: &mut [&mut B::Linear; N],
     input: &B::Tensor,
     context: &<B::Tensor as Tensor>::Context,

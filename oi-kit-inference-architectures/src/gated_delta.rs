@@ -214,6 +214,17 @@ impl GatedDeltaMixerSpec {
     }
 }
 
+/// Which compositions of one mixer invocation may run fused through the
+/// backend's entry points, decided once per invocation: an entry point may
+/// only replace a composition whose intermediates nothing can observe or
+/// change.
+#[derive(Clone, Copy, Debug)]
+struct MixerFusion {
+    /// The query/key/value, update, decay and gate projections of the
+    /// common input, through [`NeuralBackend::project_shared_input`].
+    shared_input: bool,
+}
+
 /// One recurrent gated-delta attention operator.
 #[derive(Debug, Clone, oi_kit_inference_nn::Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
@@ -378,7 +389,26 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
             )));
         }
         let (batch, sequence) = (shape[0], shape[1]);
-        let projected = self.input_qkv.forward(input, context)?;
+        let fusion = MixerFusion {
+            shared_input: !instrumentation.enabled(),
+        };
+        let [mut early_beta, mut early_decay, mut early_gate] = [None, None, None];
+        let projected = if fusion.shared_input {
+            let [qkv, beta, decay, gate] = crate::decoder::shared_projections::<B, 4>(
+                &mut [
+                    &mut self.input_qkv,
+                    &mut self.input_beta,
+                    &mut self.input_decay,
+                    &mut self.input_gate,
+                ],
+                input,
+                context,
+            )?;
+            (early_beta, early_decay, early_gate) = (Some(beta), Some(decay), Some(gate));
+            qkv
+        } else {
+            self.input_qkv.forward(input, context)?
+        };
         instrumentation.observe("mixer.qkv.projected", &projected)?;
         let projected = if self.convolution.history_len() == 0 {
             self.convolution.forward(&projected, None, context)?.output
@@ -457,7 +487,8 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
         };
         let key = normalize(&key)?;
         let beta = {
-            let projected = self.input_beta.forward(input, context)?;
+            let projected =
+                take_or_project::<B>(&mut early_beta, &mut self.input_beta, input, context)?;
             instrumentation.observe("mixer.update.projected", &projected)?;
             B::sigmoid(projected, context)?
         };
@@ -478,7 +509,8 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
         };
         let decay = B::softplus(
             {
-                let projected = self.input_decay.forward(input, context)?;
+                let projected =
+                    take_or_project::<B>(&mut early_decay, &mut self.input_decay, input, context)?;
                 instrumentation.observe("mixer.decay.projected", &projected)?;
                 projected
                     .cast_float(TensorElementType::F32, context)?
@@ -509,7 +541,8 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
             .map_err(Error::backend)? = Some(scan.state);
         state.advance_fixed(sequence).map_err(Error::backend)?;
         let gate = {
-            let projected = self.input_gate.forward(input, context)?;
+            let projected =
+                take_or_project::<B>(&mut early_gate, &mut self.input_gate, input, context)?;
             instrumentation.observe("mixer.gate.projected", &projected)?;
             projected.reshape(
                 &[batch, sequence, self.value_heads, self.value_head_dim],
@@ -562,6 +595,20 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
                 context,
             ),
         }
+    }
+}
+
+/// A projection of the common input computed ahead with the others, or
+/// `projection` applied to it now.
+fn take_or_project<B: NeuralBackend>(
+    early: &mut Option<B::Tensor>,
+    projection: &mut B::Linear,
+    input: &B::Tensor,
+    context: &<B::Tensor as Tensor>::Context,
+) -> Result<B::Tensor, Error> {
+    match early.take() {
+        Some(projected) => Ok(projected),
+        None => projection.forward(input, context),
     }
 }
 
