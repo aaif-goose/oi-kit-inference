@@ -110,6 +110,30 @@ F32 activations; one that requests `Q8Blocks` reductions is refused with a
 typed error.
 The gated-delta recurrent scan of hybrid layers runs in one launch per call,
 for decode and prefill alike, and returns a new state array each call.
+Cold selection admits up to 1,024 keys per head on either supported wavefront
+size. Widths from 1,025 through 2,048 require a device reporting 64 lanes.
+
+These operators run in one launch, with the values of their composition
+from separate operators (bit for bit for finite values where the composition
+fixes the order, NaN results staying NaN; products and reductions keep the
+summation order their contract leaves open), and otherwise fall back to that composition:
+
+- RMS, layer, L2 and output-gated grouped RMS normalization;
+- softplus and the other elementwise activations;
+- the concatenation of up to four inputs, and copies of several arrays;
+- rotary embedding of queries and keys together;
+- decode attention over the cache and the append of keys and values;
+- the products of one input row with several projections, grouped by dense
+  dtype and packed block format (one launch per eligible group in
+  `LinearOperator::forward_shared`); the gate and up projections with
+  the gated product (`project_gated_product`); a projection with the
+  residual addition in its store (`project_residual` or
+  `project_residual_normalized`);
+- the gated-delta scan, and the scan from a mixer's projected inputs with
+  their normalization, expansion, activations and scaling
+  (`projected_gated_delta_scan`);
+- a multichannel causal depthwise convolution step with its history
+  (`causal_depthwise_convolution`).
 
 Rejected with a typed error (`Unsupported` or an invalid plan) instead of running:
 GGUF files with tensors in the IQ types (IQ1_S to IQ4_XS), MXFP4 or NVFP4,
