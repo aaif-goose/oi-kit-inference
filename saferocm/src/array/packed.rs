@@ -336,18 +336,20 @@ __device__ inline void saferocm_unit(const saferocm_u8* __restrict__ b, int p, f
     unsigned int h[8];
     saferocm_load<32, VEC>(b + 16, h);
 #endif
-    _Pragma("unroll") for (int i = 0; i < 32; ++i) {
-        const unsigned int byte = SAFEROCM_BYTE(q, i);
+    /* Four codes per word: the low and high nibbles of four code bytes,
+       with the unit's two high bits of the same four positions. */
+    _Pragma("unroll") for (int k = 0; k < 8; ++k) {
+        unsigned int lo = q[k] & 0x0f0f0f0fu;
+        unsigned int hi = (q[k] >> 4) & 0x0f0f0f0fu;
 #if FMT == 6
-        const unsigned int hb = SAFEROCM_BYTE(h, i);
-        const unsigned int lo = (byte & 15u) | (((hb >> (2 * p)) & 1u) << 4);
-        const unsigned int hi = (byte >> 4) | (((hb >> (2 * p + 1)) & 1u) << 4);
-#else
-        const unsigned int lo = byte & 15u;
-        const unsigned int hi = byte >> 4;
+        const unsigned int hb = h[k] >> (2 * p);
+        lo |= (hb & 0x01010101u) << 4;
+        hi |= (hb & 0x02020202u) << 3;
 #endif
-        w[i] = s0 * (float)lo - n0;
-        w[i + 32] = s1 * (float)hi - n1;
+        _Pragma("unroll") for (int j = 0; j < 4; ++j) {
+            w[4 * k + j] = s0 * (float)((lo >> (8 * j)) & 0xffu) - n0;
+            w[4 * k + j + 32] = s1 * (float)((hi >> (8 * j)) & 0xffu) - n1;
+        }
     }
 #elif FMT == 8 || FMT == 9
     /* Unit p holds groups 4p..4p+3 of sixteen values; group 4p + j reads
