@@ -1,5 +1,5 @@
 [package]
-publish = false
+publish = ["crates-io"]
 name = "saferocm"
 version = "0.1.0"
 authors.workspace = true
@@ -10,7 +10,11 @@ repository.workspace = true
 keywords = ["rocm", "hip", "amd", "gpu"]
 categories.workspace = true
 license.workspace = true
+documentation = "https://docs.rs/saferocm"
 readme = "README.md"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 # Panics on conflicting submissions on two streams made at the same time
@@ -20,7 +24,7 @@ submit-race-check = []
 fault-injection = []
 
 [dependencies]
-saferocm-sys = { path = "../saferocm-sys" }
+saferocm-sys.workspace = true
 half.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

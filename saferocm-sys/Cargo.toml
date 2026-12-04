@@ -1,5 +1,5 @@
 [package]
-publish = false
+publish = ["crates-io"]
 name = "saferocm-sys"
 version = "0.1.0"
 authors.workspace = true
@@ -11,7 +11,11 @@ repository.workspace = true
 keywords = ["rocm", "hip", "amd", "gpu"]
 categories.workspace = true
 license.workspace = true
+documentation = "https://docs.rs/saferocm-sys"
 readme = "README.md"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 # Regenerates the bindings from ROCm headers instead of using the checked-in
