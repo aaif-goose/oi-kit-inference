@@ -161,3 +161,20 @@ allocator wait from that check until the handle exists, but the check and
 the creation are not atomic: another process on the card, or memory this
 process takes outside the allocator, can still take the memory in
 between, and the process then ends.
+
+## Validation
+
+The backend is compared with the Candle CPU backend on the same
+checkpoint and token sequence; [ROCm acceptance](../doc/rocm-validation.md)
+lists the checkpoints, the method, the results with ROCm 10.2.0 and 7.14.0
+on two cards, and what is not validated. Greedy tokens equal Candle's on
+SmolLM2-135M (BF16, exactly widened F32, Q8_0 and Q4_K_M GGUF),
+Qwen3-0.6B (Q4_K_M GGUF) and MiniCPM5-1B, and F32 scores agree within an
+absolute `5e-4`. Whole BF16 models do not meet the fixed BF16 limits
+against Candle (relative L2 0.02, cosine 0.999), and GGUF scores differ
+from Candle's because Candle quantizes the activations of its block
+products; the document reports both, and the measured BF16 error next to
+Candle's own error against the widened F32 model, without using them as
+a gate. Target-only speculative batches (`SpeculativeDraft::Target`),
+which settle every step through the verification path, produce Candle's
+tokens and step observations on four of these checkpoints.

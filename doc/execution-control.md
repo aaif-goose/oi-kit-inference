@@ -369,13 +369,15 @@ interventions run at the selected architecture's ordinary activation and
 logits points, reading back only the selected values. Exceptions, reported
 through capabilities or rejected with a typed error: no speculative
 mechanism is reported, so drafting is not routed to ROCm and an external
-draft model is refused while planning; block refinement (diffusion
-decoding) and pinned-canvas decisions on such models are rejected; routing
-capture and router interventions are unavailable because grouped expert
-operators are; media inputs and distributed placement are rejected; GGUF
-tensors in the IQ types, MXFP4 or NVFP4 are refused in every weight
-residency mode while the model loads, with an `Unsupported` backend failure
-that reaches facade callers as kind `Other` (see the backend README).
+draft model is refused while planning (target-only speculative batches,
+`SpeculativeDraft::Target`, run: each step verifies the target's own
+token); block refinement (diffusion decoding) and pinned-canvas decisions
+on such models are rejected; routing capture and router interventions are
+unavailable because grouped expert operators are; media inputs and
+distributed placement are rejected; GGUF tensors in the IQ types, MXFP4 or
+NVFP4 are refused in every weight residency mode while the model loads,
+with an `Unsupported` backend failure that reaches facade callers as kind
+`Other` (see the backend README).
 
 ## Prompt prefill
 
