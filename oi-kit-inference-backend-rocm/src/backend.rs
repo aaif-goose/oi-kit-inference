@@ -107,6 +107,68 @@ fn l2_normalize(
     )
 }
 
+/// [`RocmNeuralBackend::causal_depthwise_convolution`] in one launch, or
+/// `None` outside that kernel's class.
+fn causal_conv_step(
+    convolution: &oi_kit_inference_nn::CausalDepthwiseConvolution<RocmNeuralBackend>,
+    input: &RocmTensor,
+    history: Option<&RocmTensor>,
+    context: &RocmContext,
+) -> Result<Option<oi_kit_inference_nn::CausalDepthwiseConvolutionOutput<RocmTensor>>, Error> {
+    let channels = convolution.channels();
+    let dtype = input.dtype();
+    let parameters = [
+        Some(convolution.weight.as_ref()),
+        convolution.bias.as_ref().map(|b| b.as_ref()),
+    ];
+    if convolution.arithmetic() != oi_kit_inference_nn::ConvolutionArithmetic::Native
+        || convolution.history_len() == 0
+        || !saferocm::array::CAUSAL_CONV_DTYPES.contains(&dtype)
+        || input.rank() != 3
+        || input.shape()[2] != channels
+        || input.is_packed()
+        || history.is_some_and(|history| history.dtype() != dtype || history.is_packed())
+        || parameters
+            .iter()
+            .flatten()
+            .any(|parameter| parameter.dtype() != dtype || parameter.is_packed())
+    {
+        return Ok(None);
+    }
+    let input = input.logical(context)?;
+    let history = history
+        .map(|history| history.logical(context))
+        .transpose()?;
+    let weight = convolution.weight.as_ref().logical(context)?;
+    let bias = convolution
+        .bias
+        .as_ref()
+        .map(|bias| bias.as_ref().logical(context))
+        .transpose()?;
+    let taps = weight
+        .array()
+        .squeeze(1)
+        .map_err(native(context, "causal_conv_step"))?;
+    let (output, history) = saferocm::Array::causal_conv_step(
+        context.stream(),
+        &saferocm::array::CausalConvStep {
+            input: input.array(),
+            history: history.as_deref().map(RocmTensor::array),
+            weight: &taps,
+            bias: bias.as_deref().map(RocmTensor::array),
+            dilation: convolution.dilation() as usize,
+            silu: convolution.activation() == oi_kit_inference_nn::ConvolutionActivation::Silu,
+        },
+    )
+    .map_err(native(context, "causal_conv_step"))?;
+    Ok(Some(
+        oi_kit_inference_nn::CausalDepthwiseConvolutionOutput {
+            output: RocmTensor::from_array(output)?,
+            history: Some(RocmTensor::from_array(history)?),
+        },
+    ))
+}
+
 /// The output-gated grouped RMS normalization in one launch, where it
 /// equals the composition of `output_gated_group_rms_norm`: an F32, F16 or
 /// BF16 input whose normalization is not rounded to a narrower dtype
@@ -461,6 +523,22 @@ impl NeuralBackend for RocmNeuralBackend {
         context: &RocmContext,
     ) -> Result<oi_kit_inference_nn::GatedDeltaScanOutput<RocmTensor>, Error> {
         crate::recurrent::gated_delta_scan(input, context)
+    }
+
+    /// One launch of `saferocm`'s causal convolution step for native
+    /// arithmetic over operands of one F32, F16 or BF16 dtype, with the
+    /// values of the composition for finite values (NaN results stay NaN);
+    /// the composition otherwise.
+    fn causal_depthwise_convolution(
+        convolution: &oi_kit_inference_nn::CausalDepthwiseConvolution<Self>,
+        input: &RocmTensor,
+        history: Option<&RocmTensor>,
+        context: &RocmContext,
+    ) -> Result<oi_kit_inference_nn::CausalDepthwiseConvolutionOutput<RocmTensor>, Error> {
+        if let Some(output) = causal_conv_step(convolution, input, history, context)? {
+            return Ok(output);
+        }
+        convolution.forward(input, history, context)
     }
 
     /// One launch (see [`crate::recurrent::projected_gated_delta_scan`]);
