@@ -463,6 +463,18 @@ impl NeuralBackend for RocmNeuralBackend {
         crate::recurrent::gated_delta_scan(input, context)
     }
 
+    /// One launch (see [`crate::recurrent::projected_gated_delta_scan`]);
+    /// outside that kernel's class, the composition.
+    fn projected_gated_delta_scan(
+        input: oi_kit_inference_nn::ProjectedGatedDeltaScanInput<'_, RocmTensor>,
+        context: &RocmContext,
+    ) -> Result<oi_kit_inference_nn::GatedDeltaScanOutput<RocmTensor>, Error> {
+        match crate::recurrent::projected_gated_delta_scan(&input, context)? {
+            Some(output) => Ok(output),
+            None => oi_kit_inference_nn::compose_projected_gated_delta_scan::<Self>(input, context),
+        }
+    }
+
     fn gelu_approximate(input: RocmTensor, context: &RocmContext) -> Result<RocmTensor, Error> {
         unary(&input, UnaryOp::GeluTanh, context)
     }
