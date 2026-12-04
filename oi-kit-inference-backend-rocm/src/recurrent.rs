@@ -25,10 +25,14 @@ use std::num::NonZeroU32;
 
 use oi_kit_inference_core::recurrent::ChunkedGatedDeltaScan;
 use oi_kit_inference_nn::{
-    Error, GatedDeltaScanInput, GatedDeltaScanOutput, HeadExpansion, NeuralBackend, Tensor,
+    Error, GatedDeltaScanArithmetic, GatedDeltaScanInput, GatedDeltaScanOutput, HeadExpansion,
+    NeuralBackend, ProjectedGatedDeltaScanInput, Tensor,
 };
 use saferocm::{
-    array::{GatedDeltaKernel, GatedDeltaScan},
+    array::{
+        GatedDeltaKernel, GatedDeltaScan, ProjectedGatedDeltaArithmetic, ProjectedGatedDeltaKernel,
+        ProjectedGatedDeltaScan, GATED_DELTA_DTYPES,
+    },
     Array, DType,
 };
 
@@ -152,4 +156,76 @@ fn expand_query_heads(
         RocmNeuralBackend::expand_heads(query, expansion, context)?,
         RocmNeuralBackend::expand_heads(key, expansion, context)?,
     )))
+}
+
+/// [`oi_kit_inference_nn::NeuralBackend::projected_gated_delta_scan`] in one
+/// launch of `saferocm`'s projected scan kernel, whose values are those of
+/// the composition's launches for finite values, NaN results staying NaN
+/// (see [`Array::projected_gated_delta_scan`]);
+/// `None` outside its class: inputs other than F32, F16 or BF16, key widths
+/// above the kernel's register budget, or an L2 normalization whose lanes
+/// exceed a wavefront.
+pub(crate) fn projected_gated_delta_scan(
+    input: &ProjectedGatedDeltaScanInput<'_, RocmTensor>,
+    context: &RocmContext,
+) -> Result<Option<GatedDeltaScanOutput<RocmTensor>>, Error> {
+    let geometry = input.geometry;
+    let operands = [
+        input.mixed.logical(context)?,
+        input.update.logical(context)?,
+        input.decay.logical(context)?,
+        input.decay_bias.logical(context)?,
+        input.transition.logical(context)?,
+    ];
+    if operands
+        .iter()
+        .any(|operand| !GATED_DELTA_DTYPES.contains(&operand.dtype()))
+    {
+        return Ok(None);
+    }
+    let [mixed, update, decay, decay_bias, transition] = &operands;
+    let state = input
+        .initial_state
+        .map(|state| state.logical(context))
+        .transpose()?;
+    let lanes = context.device().info().warp_size;
+    let (key_dim, value_dim) = (
+        geometry.key_dimensions() as usize,
+        geometry.value_dimensions() as usize,
+    );
+    if ProjectedGatedDeltaKernel::for_shape(lanes, key_dim, value_dim).is_err() {
+        return Ok(None);
+    }
+    let scan = Array::projected_gated_delta_scan(
+        context.stream(),
+        &ProjectedGatedDeltaScan {
+            mixed: mixed.array(),
+            update: update.array(),
+            decay: decay.array(),
+            decay_bias: decay_bias.array(),
+            transition: transition.array(),
+            state: state.as_deref().map(RocmTensor::array),
+            key_heads: geometry.key_heads() as usize,
+            key_dim,
+            value_heads: geometry.value_heads() as usize,
+            value_dim,
+            epsilon: input.l2_epsilon,
+            arithmetic: match input.arithmetic {
+                GatedDeltaScanArithmetic::LogTransition => {
+                    ProjectedGatedDeltaArithmetic::LogTransition
+                }
+                GatedDeltaScanArithmetic::NegativeTransition => {
+                    ProjectedGatedDeltaArithmetic::NegativeTransition
+                }
+            },
+        },
+    )
+    .map_err(native(context, "projected_gated_delta_scan"))?;
+    scan.map(|(state, output)| {
+        Ok(GatedDeltaScanOutput {
+            state: RocmTensor::from_array(state)?,
+            output: RocmTensor::from_array(output)?,
+        })
+    })
+    .transpose()
 }
