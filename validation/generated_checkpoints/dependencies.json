@@ -563,6 +563,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-nn/src/projected_gated_delta.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-nn/src/lib.rs",
       "all": true
     },
