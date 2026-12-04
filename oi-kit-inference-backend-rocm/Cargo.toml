@@ -1,5 +1,6 @@
 [package]
-publish = false
+publish = ["crates-io"]
+documentation = "https://docs.rs/oi-kit-inference-backend-rocm"
 name = "oi-kit-inference-backend-rocm"
 version = "0.1.0"
 edition.workspace = true
@@ -8,6 +9,10 @@ repository.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "ROCm backend mechanisms for oi-kit-inference, built on saferocm"
+readme = "README.md"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [lints]
 workspace = true

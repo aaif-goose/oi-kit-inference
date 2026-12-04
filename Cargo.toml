@@ -60,6 +60,7 @@ oi-kit-inference-nn = { version = "0.2.0", path = "oi-kit-inference-nn", default
 oi-kit-inference-nn-macros = { version = "0.1.1", path = "oi-kit-inference-nn-macros" }
 oi-kit-inference-backend-mlx = { version = "0.3.0", path = "oi-kit-inference-backend-mlx", default-features = false }
 oi-kit-inference-backend-candle = { version = "0.3.0", path = "oi-kit-inference-backend-candle", default-features = false }
+saferocm-sys = { version = "0.1.0", path = "saferocm-sys" }
 saferocm = { version = "0.1.0", path = "saferocm" }
 oi-kit-inference-runtime = { version = "0.4.0", path = "oi-kit-inference-runtime" }
 oi-kit-inference-architectures = { version = "0.4.0", path = "oi-kit-inference-architectures" }
