@@ -101,7 +101,10 @@ pub use attention::{
     ATTENTION_DTYPES, KEY_CHUNK, MAX_CHUNKS, MAX_CHUNK_SCALE, PROMPT_ROWS, ROWS_FORM_BYTES,
     SCORE_LANES, SUM_LANES,
 };
-pub use conv::{Conv1dParams, Conv2dParams, ConvTranspose1dParams, CONV_WORKSPACE_LIMIT};
+pub use conv::{
+    CausalConvKernel, CausalConvStep, Conv1dParams, Conv2dParams, ConvTranspose1dParams,
+    CAUSAL_CONV_DTYPES, CONV_WORKSPACE_LIMIT,
+};
 pub use copy_pairs::{CopyPairsKernel, MAX_COPY_PAIRS};
 pub(crate) use gated::{gated_values, GatedValues, GATED_VALUE};
 pub use gated::{GateActivation, GatedKernel, GatedParams, GATED_DTYPES};

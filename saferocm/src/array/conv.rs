@@ -535,3 +535,292 @@ unsafe fn launch(stream: &Stream, kernel: LinalgKernel, n: usize, args: &KernelA
     unsafe { function.launch(stream, launch_config(device, n)?, args)? };
     Ok(())
 }
+
+/// The dtypes of [`Array::causal_conv_step`].
+pub const CAUSAL_CONV_DTYPES: [DType; 3] = [DType::F32, DType::F16, DType::BF16];
+
+const CAUSAL_CONV_BODY: &str = r#"
+#pragma clang fp contract(off)
+struct saferocm_causal_conv {
+    long long batch;
+    long long sequence;
+    long long channels;
+    long long kernel;
+    long long dilation;
+    long long history;
+    long long x[3];
+    long long h[3];
+    long long w[2];
+    long long bias_stride;
+    int has_history;
+    int has_bias;
+    int silu;
+    int padding;
+};
+/* Element `[b, p, c]` of the history followed by the input. */
+__device__ inline T saferocm_causal_padded(
+    const saferocm_causal_conv& g, const T* in, const T* history, long long b, long long p,
+    long long c)
+{
+    if (p < g.history) {
+        return g.has_history ? history[b * g.h[0] + p * g.h[1] + c * g.h[2]] : T_FROM_F32(0.0f);
+    }
+    return in[b * g.x[0] + (p - g.history) * g.x[1] + c * g.x[2]];
+}
+__device__ inline float saferocm_causal_round(float v) {
+    return T_TO_F32(T_FROM_F32(v));
+}
+extern "C" __global__ void ENTRY(
+    T* out, T* out_history, const T* in, const T* history, const T* w, const T* bias,
+    saferocm_causal_conv g)
+{
+    const long long span = g.sequence > g.history ? g.sequence : g.history;
+    const unsigned long long total = (unsigned long long)(g.batch * span * g.channels);
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < total; i += (unsigned long long)gridDim.x * blockDim.x) {
+        const long long c = (long long)(i % (unsigned long long)g.channels);
+        const long long rest = (long long)(i / (unsigned long long)g.channels);
+        const long long t = rest % span;
+        const long long b = rest / span;
+        if (t < g.sequence) {
+            float acc = 0;
+            for (long long k = 0; k < g.kernel; ++k) {
+                acc += T_TO_F32(saferocm_causal_padded(g, in, history, b, t + k * g.dilation, c))
+                     * T_TO_F32(w[c * g.w[0] + k * g.w[1]]);
+            }
+            float y = saferocm_causal_round(acc);
+            if (g.has_bias) {
+                y = saferocm_causal_round(y + T_TO_F32(bias[c * g.bias_stride]));
+            }
+            if (g.silu) {
+                y = y / (1.0f + expf(-y));
+            }
+            out[(b * g.sequence + t) * g.channels + c] = T_FROM_F32(y);
+        }
+        if (t < g.history) {
+            out_history[(b * g.history + t) * g.channels + c] =
+                saferocm_causal_padded(g, in, history, b, g.sequence + t, c);
+        }
+    }
+}
+"#;
+
+/// The kernel of [`Array::causal_conv_step`] for one dtype.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CausalConvKernel {
+    pub dtype: DType,
+}
+
+impl CausalConvKernel {
+    /// The kernel source, instantiated once per process.
+    pub fn source(&self) -> Result<&'static crate::kernel::KernelSource> {
+        if !CAUSAL_CONV_DTYPES.contains(&self.dtype) {
+            return Err(Error::UnsupportedDType {
+                op: "causal_conv_step",
+                dtype: self.dtype,
+            });
+        }
+        static TABLE: std::sync::OnceLock<crate::kernels::SourceTable> = std::sync::OnceLock::new();
+        crate::kernels::instantiated(
+            &TABLE,
+            CAUSAL_CONV_BODY,
+            "saferocm_causal_conv",
+            &[("T", crate::kernel::TemplateArg::Type(self.dtype))],
+        )
+    }
+
+    /// Every instantiation, for ahead-of-time compilation.
+    pub fn catalogue() -> Vec<CausalConvKernel> {
+        CAUSAL_CONV_DTYPES
+            .iter()
+            .map(|&dtype| Self { dtype })
+            .collect()
+    }
+}
+
+/// The inputs of [`Array::causal_conv_step`].
+#[derive(Clone, Copy, Debug)]
+pub struct CausalConvStep<'a> {
+    /// `[batch, sequence, channels]`.
+    pub input: &'a Array,
+    /// `[batch, history, channels]`; zeros when absent.
+    pub history: Option<&'a Array>,
+    /// `[channels, kernel]`: the taps of each channel, oldest first.
+    pub weight: &'a Array,
+    /// `[channels]`.
+    pub bias: Option<&'a Array>,
+    pub dilation: usize,
+    /// Apply `x / (1 + exp(-x))` after the bias.
+    pub silu: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct CausalConvGeometry {
+    batch: i64,
+    sequence: i64,
+    channels: i64,
+    kernel: i64,
+    dilation: i64,
+    history: i64,
+    x: [i64; 3],
+    h: [i64; 3],
+    w: [i64; 2],
+    bias_stride: i64,
+    has_history: i32,
+    has_bias: i32,
+    silu: i32,
+    padding: i32,
+}
+
+impl crate::kernel::KernelValue for CausalConvGeometry {}
+
+impl Array {
+    /// One step of a causal depthwise convolution with its retained
+    /// history, in one launch: over `padded`, the history (`(kernel - 1) *
+    /// dilation` positions, zeros when absent) followed by the input, output
+    /// position `t` of channel `c` is `y = sum over k of padded[t + k *
+    /// dilation, c] * weight[c, k]`, accumulated in `float` from `+0` in
+    /// ascending `k`, each product rounded and then the sum, and rounded to
+    /// the dtype; then `y + bias[c]` rounded to the dtype, and with `silu`
+    /// `y / (1 + exp(-y))` rounded to the dtype. For finite values these are
+    /// the values of the direct depthwise convolution of [`Array::conv1d`]
+    /// over the concatenation, the separate bias addition and the separate
+    /// SiLU; NaN results stay NaN. The
+    /// new history is the last `(kernel - 1) * dilation` positions of
+    /// `padded`. Returns the output `[batch, sequence, channels]` and the
+    /// history `[batch, history, channels]`, both fresh and contiguous; every
+    /// operand is of one dtype (F32, F16 or BF16) and is read through any
+    /// strides. A kernel of one tap is rejected: it has no history.
+    pub fn causal_conv_step(stream: &Stream, step: &CausalConvStep<'_>) -> Result<(Array, Array)> {
+        let CausalConvStep {
+            input,
+            history,
+            weight,
+            bias,
+            dilation,
+            silu,
+        } = *step;
+        let op = "causal_conv_step";
+        let invalid = |reason: String| Error::InvalidArgument(format!("{op}: {reason}"));
+        let dtype = input.dtype();
+        CausalConvKernel { dtype }.source()?;
+        let [batch, sequence, channels] = *input.shape() else {
+            return Err(invalid(format!(
+                "input must have three axes, got {:?}",
+                input.shape()
+            )));
+        };
+        let [weight_channels, kernel] = *weight.shape() else {
+            return Err(invalid(format!(
+                "weight must have two axes, got {:?}",
+                weight.shape()
+            )));
+        };
+        if weight_channels != channels || kernel < 2 || dilation == 0 {
+            return Err(invalid(format!(
+                "weight {:?} and dilation {dilation} do not convolve {channels} channels with history",
+                weight.shape()
+            )));
+        }
+        let retained = (kernel - 1)
+            .checked_mul(dilation)
+            .ok_or(Error::Overflow("causal_conv_step history"))?;
+        if let Some(history) = history {
+            if history.shape() != [batch, retained, channels] {
+                return Err(invalid(format!(
+                    "history shape {:?}, expected {:?}",
+                    history.shape(),
+                    [batch, retained, channels]
+                )));
+            }
+        }
+        if let Some(bias) = bias {
+            if bias.shape() != [channels] {
+                return Err(invalid(format!(
+                    "bias shape {:?}, expected [{channels}]",
+                    bias.shape()
+                )));
+            }
+        }
+        for operand in [Some(input), history, Some(weight), bias]
+            .into_iter()
+            .flatten()
+        {
+            operand.check_device(stream)?;
+            if operand.dtype() != dtype {
+                return Err(Error::DTypeMismatch {
+                    op,
+                    expected: dtype,
+                    found: operand.dtype(),
+                });
+            }
+        }
+        let output = Self::empty_on(stream, dtype, &[batch, sequence, channels])?;
+        let new_history = Self::empty_on(stream, dtype, &[batch, retained, channels])?;
+        let total = batch
+            .checked_mul(sequence.max(retained))
+            .and_then(|n| n.checked_mul(channels))
+            .filter(|&n| i64::try_from(n).is_ok())
+            .ok_or(Error::Overflow("causal_conv_step elements"))?;
+        if total == 0 {
+            return Ok((output, new_history));
+        }
+        let strides3 = |array: &Array| -> [i64; 3] {
+            let s = array.strides();
+            [s[0], s[1], s[2]]
+        };
+        let geometry = CausalConvGeometry {
+            batch: batch as i64,
+            sequence: sequence as i64,
+            channels: channels as i64,
+            kernel: kernel as i64,
+            dilation: dilation as i64,
+            history: retained as i64,
+            x: strides3(input),
+            h: history.map_or([0; 3], strides3),
+            w: [weight.strides()[0], weight.strides()[1]],
+            bias_stride: bias.map_or(0, |bias| bias.strides()[0]),
+            has_history: i32::from(history.is_some()),
+            has_bias: i32::from(bias.is_some()),
+            silu: i32::from(silu),
+            padding: 0,
+        };
+        let device = stream.device();
+        let (function, _) = device.load_kernel(
+            CausalConvKernel { dtype }.source()?,
+            &KernelCompiler::global(),
+        )?;
+        let offset = |array: &Array| {
+            mul(
+                array.layout.offset(),
+                dtype.size(),
+                "causal_conv_step offset",
+            )
+        };
+        let mut args = KernelArgs::new();
+        args.buffer_at(&output.buffer, 0)?
+            .buffer_at(&new_history.buffer, 0)?
+            .input_at(&input.buffer, offset(input)?)?;
+        match history {
+            Some(history) => args.input_at(&history.buffer, offset(history)?)?,
+            None => args.value(0u64),
+        };
+        args.input_at(&weight.buffer, offset(weight)?)?;
+        match bias {
+            Some(bias) => args.input_at(&bias.buffer, offset(bias)?)?,
+            None => args.value(0u64),
+        };
+        args.value(geometry);
+        // SAFETY: the kernel takes (out, out_history, in, history, weight,
+        // bias, geometry). Element `i < batch * max(sequence, history) *
+        // channels` writes at most output element `[b, t, c]` (`t <
+        // sequence`) and history element `[b, t, c]` (`t < history`) of the
+        // two fresh contiguous arrays of those shapes; it reads the input,
+        // history, weight and bias only inside their checked shapes through
+        // their own strides (an `Array` invariant keeps them in their
+        // buffers), and the history and bias only when present.
+        unsafe { function.launch(stream, launch_config(device, total)?, &args)? };
+        Ok((output, new_history))
+    }
+}
