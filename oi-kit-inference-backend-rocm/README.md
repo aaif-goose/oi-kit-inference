@@ -116,6 +116,28 @@ typed error.
 The gated-delta recurrent scan of hybrid layers runs in one launch per call,
 for decode and prefill alike, and returns a new state array each call.
 
+These operators run in one launch, with the values of their composition
+from separate operators (bit for bit for finite values where the composition
+fixes the order, NaN results staying NaN; products and reductions keep the
+summation order their contract leaves open), and otherwise fall back to that composition:
+
+- RMS, layer, L2 and output-gated grouped RMS normalization;
+- softplus and the other elementwise activations;
+- the concatenation of up to four inputs, and copies of several arrays;
+- rotary embedding of queries and keys together;
+- decode attention over the cache, the append of keys and values, and greedy
+  selection over score rows;
+- the products of one input row with several projections, grouped by dense
+  dtype and packed block format (`project_shared_input`); the gate and up
+  projections with the gated product (`project_gated_product`,
+  `project_split_gated_product`); a projection with the residual addition in
+  its store (`project_residual`);
+- the gated-delta scan, and the scan from a mixer's projected inputs with
+  their normalization, expansion, activations and scaling
+  (`projected_gated_delta_scan`);
+- a causal depthwise convolution step with its history
+  (`causal_depthwise_convolution`).
+
 Rejected with a typed error (`Unsupported` or an invalid plan) instead of running:
 GGUF files with tensors in the IQ types (IQ1_S to IQ4_XS), MXFP4 or NVFP4,
 in every loading mode, while the model is planned: the backend reports
