@@ -5797,6 +5797,18 @@ pub trait NeuralBackend: Sized + 'static {
     ) -> Result<GatedDeltaScanOutput<Self::Tensor>, Error> {
         compose_projected_gated_delta_scan::<Self>(input, context)
     }
+    /// Applies `convolution` to `input` after the retained `history` and
+    /// returns its output and replacement history, as
+    /// [`CausalDepthwiseConvolution::forward`] composes them. A backend may
+    /// run the composition together but must return its values.
+    fn causal_depthwise_convolution(
+        convolution: &CausalDepthwiseConvolution<Self>,
+        input: &Self::Tensor,
+        history: Option<&Self::Tensor>,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<CausalDepthwiseConvolutionOutput<Self::Tensor>, Error> {
+        convolution.forward(input, history, context)
+    }
     /// Executes a grouped selective state-space recurrence in FP32 state.
     fn selective_state_space_scan(
         input: SelectiveStateSpaceScanInput<'_, Self::Tensor>,
@@ -8292,6 +8304,26 @@ impl<B: NeuralBackend> CausalDepthwiseConvolution<B> {
     /// Returns the exact retained causal-history length.
     pub const fn history_len(&self) -> i32 {
         self.history_len
+    }
+
+    /// Number of independent channels.
+    pub const fn channels(&self) -> i32 {
+        self.channels
+    }
+
+    /// Spacing between consecutive kernel taps in token positions.
+    pub const fn dilation(&self) -> i32 {
+        self.dilation
+    }
+
+    /// Convolution and additive-bias rounding boundary.
+    pub const fn arithmetic(&self) -> ConvolutionArithmetic {
+        self.arithmetic
+    }
+
+    /// Activation applied after convolution and bias.
+    pub const fn activation(&self) -> ConvolutionActivation {
+        self.activation
     }
 
     /// Applies the convolution and returns the replacement bounded history.

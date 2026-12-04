@@ -232,6 +232,9 @@ struct MixerFusion {
     /// The query/key/value, update, decay and gate projections of the
     /// common input, through [`NeuralBackend::project_shared_input`].
     shared_input: bool,
+    /// The causal convolution step, through
+    /// [`NeuralBackend::causal_depthwise_convolution`].
+    convolution_step: bool,
     /// The scan with its preprocessing, through
     /// [`NeuralBackend::projected_gated_delta_scan`].
     projected_scan: bool,
@@ -404,6 +407,7 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
         let unobserved = !instrumentation.enabled();
         let fusion = MixerFusion {
             shared_input: unobserved,
+            convolution_step: unobserved,
             projected_scan: unobserved,
         };
         let [mut early_beta, mut early_decay, mut early_gate] = [None, None, None];
@@ -424,15 +428,18 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
             self.input_qkv.forward(input, context)?
         };
         instrumentation.observe("mixer.qkv.projected", &projected)?;
+        let convolution = &self.convolution;
+        let convolve = |history| match fusion.convolution_step {
+            true => B::causal_depthwise_convolution(convolution, &projected, history, context),
+            false => convolution.forward(&projected, history, context),
+        };
         let projected = if self.convolution.history_len() == 0 {
-            self.convolution.forward(&projected, None, context)?.output
+            convolve(None)?.output
         } else {
             let history = state
                 .fixed_component(StateTensorRole::Convolution { slot: 0 })
                 .map_err(Error::backend)?;
-            let output = self
-                .convolution
-                .forward(&projected, history.as_ref(), context)?;
+            let output = convolve(history.as_ref())?;
             *history = output.history;
             output.output
         };
