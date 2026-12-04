@@ -721,28 +721,56 @@ __device__ inline float saferocm_gdp_round(float v, int type) {
     }
     return v;
 }
-/* The sum of squares of a row of `keys` elements as the L2 normalization
-   kernel accumulates it in `n` lanes (a power of two up to LANES): lane `l`
-   folds the elements `l, l + n, ...` in ascending order into `-0`, then for
-   `off = n / 2, ..., 1` lane `i < off` adds lane `i + off`'s partial; every
-   lane returns lane 0's total. */
-__device__ inline float saferocm_gdp_squares(
-    const void* p, long long base, long long stride, int type, long long keys, int n, int lane)
+/* The sums of squares of the query and key rows (`keys` elements each) as
+   the L2 normalization kernel accumulates them in `n` lanes (a power of two
+   up to LANES): lane `l` folds the elements `l, l + n, ...` in ascending
+   order into `-0`, then for `off = n / 2, ..., 1` lane `i < off` adds lane
+   `i + off`'s partial, and lane 0 holds the total. With `n == LANES` the
+   lane's elements are the ones it holds (element `lane + r * LANES` at `r`)
+   and the merge is the butterfly of `saferocm_gdn_merge`, whose every lane
+   ends with lane 0's total: at each round lane 0's partner is `off`, as in
+   the tree. Otherwise the elements are loaded again and merged as the
+   normalization kernel merges them. Both totals are returned to every lane
+   in `sums`. */
+__device__ inline void saferocm_gdp_squares(
+    float (&sums)[2], const float (&q)[HELD], const float (&k)[HELD], const void* p,
+    long long qb, long long kb, long long stride, int type, long long keys, int n, int lane)
 {
-    float s = -0.0f;
+    sums[0] = -0.0f;
+    sums[1] = -0.0f;
+    if (n == LANES) {
+        _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+            if (lane + (long long)r * LANES < keys) {
+                sums[0] = sums[0] + q[r] * q[r];
+                sums[1] = sums[1] + k[r] * k[r];
+            }
+        }
+        _Pragma("unroll") for (int off = LANES / 2; off > 0; off >>= 1) {
+            _Pragma("unroll") for (int c = 0; c < 2; ++c) {
+                sums[c] = sums[c] + __shfl_xor(sums[c], off, LANES);
+            }
+        }
+        return;
+    }
     if (lane < n) {
         for (long long j = lane; j < keys; j += n) {
-            const float x = saferocm_gdn_load(p, base + j * stride, type);
-            s = s + x * x;
+            const float x = saferocm_gdn_load(p, qb + j * stride, type);
+            const float y = saferocm_gdn_load(p, kb + j * stride, type);
+            sums[0] = sums[0] + x * x;
+            sums[1] = sums[1] + y * y;
         }
     }
     for (int off = n >> 1; off > 0; off >>= 1) {
-        const float other = __shfl_down(s, off, n);
-        if (lane < off) {
-            s = s + other;
+        _Pragma("unroll") for (int c = 0; c < 2; ++c) {
+            const float other = __shfl_down(sums[c], off, n);
+            if (lane < off) {
+                sums[c] = sums[c] + other;
+            }
         }
     }
-    return __shfl(s, 0, LANES);
+    _Pragma("unroll") for (int c = 0; c < 2; ++c) {
+        sums[c] = __shfl(sums[c], 0, LANES);
+    }
 }
 /* The factor that normalizes the elements of a row with sum of squares
    `total`: the L2 normalization's divisor (LogTransition), or the inverse
@@ -775,23 +803,35 @@ __device__ inline void saferocm_gdp_fetch(
     const long long kh = h / g.repeats;
     const long long qb = row + kh * g.keys * g.m[2];
     const long long kb = row + (g.key_width + kh * g.keys) * g.m[2];
-    const float qf = saferocm_gdp_factor(
-        saferocm_gdp_squares(mixed, qb, g.m[2], g.m_type, g.keys, g.norm_lanes, lane), g);
-    const float kf = saferocm_gdp_factor(
-        saferocm_gdp_squares(mixed, kb, g.m[2], g.m_type, g.keys, g.norm_lanes, lane), g);
     _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
         const long long i = lane + (long long)r * LANES;
         in.k[r] = 0.0f;
         in.q[r] = 0.0f;
         if (i < g.keys) {
-            in.k[r] = saferocm_gdp_normalize(
-                saferocm_gdn_load(mixed, kb + i * g.m[2], g.m_type), kf, g, false);
-            in.q[r] = saferocm_gdp_normalize(
-                saferocm_gdn_load(mixed, qb + i * g.m[2], g.m_type), qf, g, true);
+            in.k[r] = saferocm_gdn_load(mixed, kb + i * g.m[2], g.m_type);
+            in.q[r] = saferocm_gdn_load(mixed, qb + i * g.m[2], g.m_type);
         }
     }
+    const long long vb = row + (2 * g.key_width + h * g.values) * g.m[2];
+    _Pragma("unroll") for (int c = 0; c < WIDE; ++c) {
+        in.v[c] = saferocm_gdn_load(mixed, vb + (j0 + c) * g.m[2], g.m_type);
+    }
+    const float u = saferocm_gdn_load(update, b * g.u[0] + t * g.u[1] + h * g.u[2], g.u_type);
     const float a = saferocm_gdn_load(decay, b * g.d[0] + t * g.d[1] + h * g.d[2], g.d_type)
                   + saferocm_gdn_load(bias, h * g.bias_stride, g.bias_type);
+    float transition_value =
+        saferocm_gdn_load(transition, h * g.transition_stride, g.transition_type);
+    float sums[2];
+    saferocm_gdp_squares(
+        sums, in.q, in.k, mixed, qb, kb, g.m[2], g.m_type, g.keys, g.norm_lanes, lane);
+    const float qf = saferocm_gdp_factor(sums[0], g);
+    const float kf = saferocm_gdp_factor(sums[1], g);
+    _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+        if (lane + (long long)r * LANES < g.keys) {
+            in.k[r] = saferocm_gdp_normalize(in.k[r], kf, g, false);
+            in.q[r] = saferocm_gdp_normalize(in.q[r], qf, g, true);
+        }
+    }
     const float s = a * 1.0f;
     float softplus;
     if (s > 20.0f) {
@@ -799,17 +839,10 @@ __device__ inline void saferocm_gdp_fetch(
     } else {
         softplus = log1pf(expf(s)) / 1.0f;
     }
-    float transition_value =
-        saferocm_gdn_load(transition, h * g.transition_stride, g.transition_type);
     if (!g.negative) {
         transition_value = expf(transition_value) * -1.0f;
     }
     in.x[0] = softplus * transition_value;
-    const long long vb = row + (2 * g.key_width + h * g.values) * g.m[2];
-    _Pragma("unroll") for (int c = 0; c < WIDE; ++c) {
-        in.v[c] = saferocm_gdn_load(mixed, vb + (j0 + c) * g.m[2], g.m_type);
-    }
-    const float u = saferocm_gdn_load(update, b * g.u[0] + t * g.u[1] + h * g.u[2], g.u_type);
     in.beta = saferocm_gdp_round(1.0f / (1.0f + expf(-u)), g.u_type);
 }
 extern "C" __global__ void ENTRY(
