@@ -241,12 +241,45 @@ impl LinearOperator<RocmTensor> for RocmLinear {
         input: &RocmTensor,
         context: &RocmContext,
     ) -> Result<[RocmTensor; N], Error> {
+        let shared: [&Self; N] = projections.each_ref().map(|p| &**p);
         if (2..=MAX_ROW_PROJECTIONS).contains(&N) {
-            let shared: [&Self; N] = projections.each_ref().map(|p| &**p);
             if let Some(outputs) = projected_rows(&shared, input, RowEpilogue::Plain, context)? {
                 return outputs
                     .try_into()
                     .map_err(|_| invalid("missing shared projection"));
+            }
+        }
+        // The launch limit applies to each group, not the entire request.
+        // Four projections can, for example, form two packed and two dense rows.
+        if N >= 3
+            && context
+                .projection_gemm(input.dtype())
+                .takes_row(input.array())
+        {
+            let packed = shared.map(|p| p.weight.as_ref().is_packed());
+            if packed.contains(&true) && packed.contains(&false) {
+                let mut outputs = [const { None }; N];
+                for class in [true, false] {
+                    let members: Vec<_> = (0..N).filter(|&i| packed[i] == class).collect();
+                    if !(2..=MAX_ROW_PROJECTIONS).contains(&members.len()) {
+                        continue;
+                    }
+                    let group: Vec<_> = members.iter().map(|&i| shared[i]).collect();
+                    if let Some(results) =
+                        projected_rows(&group, input, RowEpilogue::Plain, context)?
+                    {
+                        for (i, result) in members.into_iter().zip(results) {
+                            outputs[i] = Some(result);
+                        }
+                    }
+                }
+                for (slot, projection) in outputs.iter_mut().zip(projections) {
+                    if slot.is_none() {
+                        implementation("rocm.independent_projections");
+                        *slot = Some(projection.forward(input, context)?);
+                    }
+                }
+                return Ok(outputs.map(|slot| slot.expect("one output per projection")));
             }
         }
         implementation("rocm.independent_projections");
