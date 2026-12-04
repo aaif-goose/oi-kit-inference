@@ -384,15 +384,24 @@ __device__ inline void saferocm_unit(const saferocm_u8* __restrict__ b, int p, f
         const float scaled = d * (float)scale;
         const float minimum = 0.0f;
 #endif
-        _Pragma("unroll") for (int i = 0; i < 16; ++i) {
-            int code = (int)((SAFEROCM_BYTE(q, (j & 1) * 16 + i) >> shift) & 3u);
 #if FMT == 9
-            if (((SAFEROCM_BYTE(hm, (j & 1) * 16 + i) >> (g >> 1)) & 1u) == 0u) {
-                code -= 4;
+        /* Four codes per word: two bits of four code bytes with the
+           inverted high-mask bit as bit 2, so that the three bits read as
+           a signed number are the code. */
+        _Pragma("unroll") for (int k = 0; k < 4; ++k) {
+            const unsigned int c = ((q[(j & 1) * 4 + k] >> shift) & 0x03030303u)
+                | (((~hm[(j & 1) * 4 + k] >> (g >> 1)) & 0x01010101u) << 2);
+            _Pragma("unroll") for (int i = 0; i < 4; ++i) {
+                const int code = (int)(c << (29 - 8 * i)) >> 29;
+                w[j * 16 + 4 * k + i] = scaled * (float)code - minimum;
             }
-#endif
+        }
+#else
+        _Pragma("unroll") for (int i = 0; i < 16; ++i) {
+            const int code = (int)((SAFEROCM_BYTE(q, (j & 1) * 16 + i) >> shift) & 3u);
             w[j * 16 + i] = scaled * (float)code - minimum;
         }
+#endif
     }
 #else
     const int section = p >> 1;
