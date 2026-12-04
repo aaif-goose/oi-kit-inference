@@ -36,6 +36,10 @@ mod gated;
 pub use gated::{FusedGatedProductSpec, GatedProductSpec};
 mod gated_delta_geometry;
 pub use gated_delta_geometry::GatedDeltaHeadGeometry;
+mod projected_gated_delta;
+pub use projected_gated_delta::{
+    compose_projected_gated_delta_scan, GatedDeltaScanArithmetic, ProjectedGatedDeltaScanInput,
+};
 mod latent_attention;
 pub use latent_attention::LatentAttentionGeometry;
 mod attention_projection;
@@ -5780,6 +5784,18 @@ pub trait NeuralBackend: Sized + 'static {
         Err(Error::backend(
             "gated-delta scan is not implemented by this backend",
         ))
+    }
+    /// Executes [`Self::gated_delta_scan`] on a gated-delta mixer's projected
+    /// and convolved inputs, with the preprocessing between them (query and
+    /// key normalization, the update sigmoid, the biased
+    /// softplus decay and its transition, and the scaling of the arithmetic)
+    /// as [`compose_projected_gated_delta_scan`] composes it. A backend may
+    /// run them together but must return the composition's values.
+    fn projected_gated_delta_scan(
+        input: ProjectedGatedDeltaScanInput<'_, Self::Tensor>,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<GatedDeltaScanOutput<Self::Tensor>, Error> {
+        compose_projected_gated_delta_scan::<Self>(input, context)
     }
     /// Executes a grouped selective state-space recurrence in FP32 state.
     fn selective_state_space_scan(
