@@ -269,6 +269,11 @@ __device__ inline void saferocm_load(const saferocm_u8* __restrict__ p, unsigned
 #define BB 110
 #endif
 
+/* Formats whose decode leaves room for a second unit's loads in flight:
+   a lane's loop over its units is unrolled by two (the fold order is
+   unchanged). */
+#define UNROLL_UNITS (FMT == 6)
+
 #if FMT == 5 || FMT == 6
 /* The six-bit scale and minimum of group g of a Q4_K/Q5_K scale table. */
 __device__ inline void saferocm_scale_min(const unsigned int* t, int g, unsigned int* sc, unsigned int* m) {
@@ -452,6 +457,9 @@ extern "C" __global__ void ENTRY(
             acc[r] = -0.0f;
         }
         const saferocm_u8* wr = w + j * g.w_row;
+#if UNROLL_UNITS && NB == 1
+        _Pragma("unroll 2")
+#endif
         for (long long u = lane; u < g.units; u += lanes) {
             const long long block = u / UPB;
             const int p = (int)(u - block * UPB);
@@ -529,6 +537,9 @@ __device__ inline float saferocm_packed_dot(
     int lanes)
 {
     float acc = -0.0f;
+#if UNROLL_UNITS
+    _Pragma("unroll 2")
+#endif
     for (long long u = lane; u < units; u += lanes) {
         const long long block = u / UPB;
         const int p = (int)(u - block * UPB);
