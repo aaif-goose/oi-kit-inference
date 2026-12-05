@@ -4,7 +4,8 @@ use oi_kit_inference_nn::{
     multimodal::multi_axis_rotary_embeddings,
     sequence_layout::{patch_positions, validate_patch_grid, PatchTraversal},
     AttentionArithmetic, AttentionRequest, Error, Index, LayerNorm, LinearOperator, NeuralBackend,
-    NormalizationOperator, Parameter, Parameterized, Tensor, TensorElementType,
+    NormalizationOperator, Parameter, Parameterized, RotaryOperator, RotaryPosition, Tensor,
+    TensorElementType,
 };
 
 use super::{
@@ -156,6 +157,7 @@ struct Attention<B: NeuralBackend> {
     output: B::Linear,
     query_norm: B::Normalization,
     key_norm: B::Normalization,
+    rotary: B::Rotary,
     #[parameter(skip)]
     query_heads: i32,
     #[parameter(skip)]
@@ -177,6 +179,7 @@ impl<B: NeuralBackend> Attention<B> {
             output: B::linear(spec.projections.output, context)?,
             query_norm: B::normalization(spec.query_norm, context)?,
             key_norm: B::normalization(spec.key_norm, context)?,
+            rotary: B::rotary(spec.rotary.prepare()?, context)?,
         })
     }
 
@@ -199,18 +202,21 @@ impl<B: NeuralBackend> Attention<B> {
             .value
             .forward(hidden, context)?
             .reshape(&[sequence, self.kv_heads, self.head_dim], context)?;
-        let query = rotary(
-            &self.query_norm.forward(&query, context)?,
-            &state.cosine,
-            &state.sine,
-            context,
-        )?;
-        let key = rotary(
-            &self.key_norm.forward(&key, context)?,
-            &state.cosine,
-            &state.sine,
-            context,
-        )?;
+        let heads_first =
+            |tensor: &B::Tensor| tensor.swap_axes(0, 1, context)?.expand_dims(0, context);
+        let mut rotate = |tensor: &B::Tensor| {
+            self.rotary.forward(
+                &heads_first(tensor)?,
+                RotaryPosition::Embeddings {
+                    cosine: &state.cosine,
+                    sine: &state.sine,
+                },
+                context,
+            )
+        };
+        let query = rotate(&self.query_norm.forward(&query, context)?)?;
+        let key = rotate(&self.key_norm.forward(&key, context)?)?;
+        let value = heads_first(&value)?;
         // Eager BF16 attention rounds the scores and softmax probabilities
         // before the value projection.
         let arithmetic = if query.element_type() == Some(TensorElementType::Bf16) {
@@ -223,13 +229,15 @@ impl<B: NeuralBackend> Attention<B> {
         for &(height, width) in &state.frame_shapes {
             let end = start + height * width;
             let slice = |value: &B::Tensor| {
-                value
-                    .index(
-                        &[Index::Range(start, end), Index::Full, Index::Full],
-                        context,
-                    )?
-                    .transpose_axes(&[1, 0, 2], context)?
-                    .expand_dims(0, context)
+                value.index(
+                    &[
+                        Index::Full,
+                        Index::Full,
+                        Index::Range(start, end),
+                        Index::Full,
+                    ],
+                    context,
+                )
             };
             // Every frame has its complete key set. There is no causal text
             // mask, sliding-window retention or cross-frame KV state here.
@@ -257,27 +265,6 @@ impl<B: NeuralBackend> Attention<B> {
             .reshape(&[sequence, self.query_heads * self.head_dim], context)?;
         self.output.forward(&attended, context)
     }
-}
-
-fn rotary<T: Tensor>(value: &T, cosine: &T, sine: &T, context: &T::Context) -> Result<T, Error> {
-    let dtype = value
-        .element_type()
-        .ok_or_else(|| Error::backend("vision rotary requires an explicit floating dtype"))?;
-    let value = value.cast_float(TensorElementType::F32, context)?;
-    let half = value.dim(2) / 2;
-    let first = value.index(&[Index::Full, Index::Full, Index::Range(0, half)], context)?;
-    let second = value.index(
-        &[Index::Full, Index::Full, Index::Range(half, value.dim(2))],
-        context,
-    )?;
-    let rotated = T::concatenate(&[second.multiply_scalar(-1.0, context)?, first], 2, context)?;
-    value
-        .multiply(&cosine.expand_dims(1, context)?, context)?
-        .add(
-            &rotated.multiply(&sine.expand_dims(1, context)?, context)?,
-            context,
-        )?
-        .cast_float(dtype, context)
 }
 
 #[derive(Debug, Clone, Parameterized)]

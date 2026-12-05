@@ -4,7 +4,8 @@ use super::{ProjectorConfig, VisionConfig, VisionLayerKind};
 use oi_kit_inference_nn::{
     DeclareLogicalParameters, Error, LayerNormalizationConstructionSpec, LinearArithmetic,
     LinearSpec, LogicalParameterDeclaration, LogicalParameterRole, NormalizationConstructionSpec,
-    ParameterSpec, SelfAttentionProjectionSpec, SplitGatedProductSpec,
+    ParameterSpec, RotaryAlgorithm, RotaryArithmetic, RotarySpec, SelfAttentionProjectionSpec,
+    SplitGatedProductSpec,
 };
 
 fn parameter(name: impl Into<String>) -> Result<ParameterSpec, Error> {
@@ -56,6 +57,7 @@ pub enum VisionUnit {
 #[derive(Debug, Clone)]
 pub(super) struct AttentionSpec {
     pub projections: SelfAttentionProjectionSpec,
+    pub rotary: RotarySpec,
     pub query_norm: NormalizationConstructionSpec,
     pub key_norm: NormalizationConstructionSpec,
 }
@@ -162,6 +164,13 @@ impl Declaration {
                                 linear(&format!("{p}.v_proj"), h, g.value_width(), false)?,
                                 linear(&format!("{p}.out_proj"), g.attended_width(), h, false)?,
                             )?,
+                            rotary: RotarySpec {
+                                arithmetic: RotaryArithmetic::Float32Products,
+                                dimensions: head,
+                                base: config.rope_parameters.rope_theta,
+                                traditional: false,
+                                algorithm: RotaryAlgorithm::Default,
+                            },
                             query_norm: rms(&format!("{p}.q_layernorm"), head, config.norm_eps)?,
                             key_norm: rms(&format!("{p}.k_layernorm"), head, config.norm_eps)?,
                         })
