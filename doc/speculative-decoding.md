@@ -111,7 +111,8 @@ draft-cache transactions in each live lane. A base `deepseek4` GGUF contains tar
 its metadata may describe omitted companion prediction weights but does not
 advertise an embedded-draft capability. The usable proposal depth is capped by
 the checkpoint's validated capability. For sequential MTP that capacity is the
-number of prediction layers. For a fused DSpark head it is
+number of prediction layers, except that a one-layer Qwen4 head reuses its layer for up
+to three drafts. For a fused DSpark head it is
 `dspark_block_size`, which is independent of the number of DSpark layers used
 to compute the block.
 

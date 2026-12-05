@@ -549,7 +549,9 @@ pub(super) fn embedded_draft_capacity(
         .and_then(|admitted| admitted.embedded.clone()?.ok())
         .and_then(|head| {
             let layers = head.header_plan().configuration().prediction.as_ref()?;
-            Some(layers.layers.len())
+            Some(crate::prediction_extension::qwen4_draft_capacity(
+                layers.layers.len(),
+            ))
         })
         .unwrap_or(0)
 }

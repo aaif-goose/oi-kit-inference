@@ -1287,3 +1287,197 @@ fn qwen4_gguf_prediction_heads_resolve_embedded_or_from_a_head_only_file() {
         issues(&outcome)
     );
 }
+
+/// A small qwen4_exp SafeTensors configuration, the geometry of
+/// `qwen4_gguf_fixture`, with a prediction head of `layers` layers.
+fn qwen4_safetensors_config(layers: usize) -> serde_json::Value {
+    let rope = serde_json::json!({
+        "rope_type": "default",
+        "rope_theta": 10000000,
+        "partial_rotary_factor": 0.5,
+        "mrope_interleaved": true,
+        "mrope_section": [2, 1, 1]
+    });
+    let mtp = serde_json::json!({
+        "hybrid": true,
+        "num_hidden_layers": layers,
+        "layer_types": vec!["full_attention"; layers],
+        "mtp_use_hidden_state_from_layer": null,
+        "rope_theta": 10000000
+    });
+    let mut text = serde_json::json!({
+        "model_type": "qwen4_exp_text",
+        "attention_bias": false,
+        "hidden_act": "silu",
+        "hidden_size": 16,
+        "vocab_size": 32,
+        "bos_token_id": 31,
+        "eos_token_id": 31,
+        "tie_word_embeddings": false,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-6,
+        "num_hidden_layers": 4,
+        "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        "full_attention_interval": 4,
+        "hc_count": 2,
+        "hc_lowrank": 4,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 16,
+        "output_gate_type": "sigmoid",
+        "indexer_n_heads": 1,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 16,
+        "indexer_budget": 8,
+        "indexer_compress_ratio": 4,
+        "linear_conv_kernel_dim": 4,
+        "linear_num_key_heads": 1,
+        "linear_key_head_dim": 8,
+        "linear_num_value_heads": 2,
+        "linear_value_head_dim": 8,
+    });
+    let routing = serde_json::json!({
+        "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 8,
+            "shared_expert_intermediate_size": 8,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": rope,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 4,
+            "ple_conv_kernel_size": 4,
+            "heads_per_ngram": 2,
+            "ngram_size": 3,
+            "ngram_vocab_size_base": 37,
+            "make_ngram_vocab_size_divisible_by": 4,
+            "split_ngram_parts": 1,
+            "mtp_num_hidden_layers": layers,
+            "mtp_use_dedicated_embeddings": false,
+            "mtp": mtp
+    });
+    text.as_object_mut()
+        .unwrap()
+        .extend(routing.as_object().unwrap().clone());
+    serde_json::json!({
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "model_type": "qwen4_exp",
+        "language_model_only": true,
+        "tie_word_embeddings": false,
+        "image_token_id": 30,
+        "video_token_id": 29,
+        "vision_start_token_id": 28,
+        "vision_end_token_id": 27,
+        "text_config": text
+    })
+}
+
+/// `qwen4_safetensors_config` with zero payloads: the headers of its
+/// checkpoint plan, with the lexical table's integer controls as I64 and its
+/// one row shard, which the plan does not enumerate.
+fn qwen4_safetensors_fixture(layers: usize) -> tempfile::TempDir {
+    let (root, _) = safetensors_fixture_with_config(false, qwen4_safetensors_config(layers));
+    let path = root.path().join("model.safetensors");
+    let file = std::fs::read(&path).unwrap();
+    let length = u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+    let header: BTreeMap<String, serde_json::Value> =
+        serde_json::from_slice(&file[8..8 + length]).unwrap();
+    let table = "model.layers.1.ple.ple_embedding";
+    let mut tensors: BTreeMap<String, (&str, Vec<u64>)> = header
+        .into_iter()
+        .filter(|(name, _)| name != "__metadata__")
+        .map(|(name, entry)| {
+            let shape = serde_json::from_value(entry["shape"].clone()).unwrap();
+            let dtype = if name.starts_with(table) {
+                "I64"
+            } else {
+                "F32"
+            };
+            (name, (dtype, shape))
+        })
+        .collect();
+    tensors.insert(
+        format!("{table}.ngram_embedding.shard_0.weight"),
+        ("F32", vec![36, 1]),
+    );
+    let mut header = serde_json::Map::new();
+    let mut offset = 0u64;
+    for (name, (dtype, shape)) in &tensors {
+        let size = shape.iter().product::<u64>() * if *dtype == "I64" { 8 } else { 4 };
+        header.insert(
+            name.clone(),
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + size]}),
+        );
+        offset += size;
+    }
+    let json = serde_json::to_vec(&header).unwrap();
+    let mut file = (json.len() as u64).to_le_bytes().to_vec();
+    file.extend(json);
+    file.resize(file.len() + offset as usize, 0);
+    std::fs::write(&path, file).unwrap();
+    root
+}
+
+#[test]
+fn qwen4_prediction_heads_reuse_only_a_single_layer() {
+    let issues = |outcome: &ModelInspectionOutcome| format!("{:?}", outcome.report().issues);
+    for (layers, capacity) in [(1, 3), (2, 2)] {
+        let root = qwen4_safetensors_fixture(layers);
+        let inspect = |tokens| {
+            oi_kit_inference_architectures::inspect_model(
+                root.path(),
+                &embedded_drafting(tokens),
+                &Qwen4Mechanisms,
+                MEDIA,
+            )
+        };
+        let outcome = inspect(capacity);
+        assert!(
+            outcome.report().is_loadable(),
+            "{layers} layers: {}",
+            issues(&outcome)
+        );
+        let outcome = inspect(capacity + 1);
+        assert!(
+            !outcome.report().is_loadable(),
+            "{layers} layers admitted {} drafts",
+            capacity + 1
+        );
+        assert!(
+            issues(&outcome).contains(&format!("exceeds architecture capacity {capacity}")),
+            "{}",
+            issues(&outcome)
+        );
+    }
+}
+
+#[test]
+fn qwen4_gguf_prediction_heads_draft_up_to_three_tokens_with_one_layer() {
+    let (_plain_root, plain, _) = qwen4_gguf_fixture(Qwen4Head::None);
+    let (_embedded_root, embedded, _) = qwen4_gguf_fixture(Qwen4Head::Embedded);
+    let (_head_root, head, _) = qwen4_gguf_fixture(Qwen4Head::Only);
+    let inspect = |path: &std::path::Path, request: &NormalizedLoadRequest| {
+        oi_kit_inference_architectures::inspect_model(path, request, &Qwen4Mechanisms, MEDIA)
+    };
+    let issues = |outcome: &ModelInspectionOutcome| format!("{:?}", outcome.report().issues);
+    for tokens in [2, 3] {
+        let outcome = inspect(&embedded, &embedded_drafting(tokens));
+        assert!(outcome.report().is_loadable(), "{}", issues(&outcome));
+        let outcome = inspect(
+            &plain,
+            &embedded_drafting(tokens).with_prediction_source(&head),
+        );
+        assert!(outcome.report().is_loadable(), "{}", issues(&outcome));
+    }
+    let outcome = inspect(&embedded, &embedded_drafting(4));
+    assert!(!outcome.report().is_loadable());
+    assert!(
+        issues(&outcome).contains("exceeds architecture capacity 3"),
+        "{}",
+        issues(&outcome)
+    );
+    let outcome = inspect(&embedded, &NormalizedLoadRequest::default());
+    assert_eq!(
+        outcome.report().resources.embedded_draft_capacity.value(),
+        Some(&3)
+    );
+}
