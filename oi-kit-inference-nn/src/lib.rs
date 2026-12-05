@@ -5814,14 +5814,15 @@ pub trait NeuralBackend: Sized + 'static {
         )
     }
     /// Optionally combine independent FP32 input and message rows using tanh
-    /// forget/gain gates and finish with learned RMS normalization. The first
-    /// dimension selects the bank. The gates contain all forget rows followed
-    /// by all gain rows, and the RMS weight has one vector per bank.
+    /// forget/gain gates and finish with learned RMS normalization. Input and
+    /// message use `[banks, batch, tokens, width]`. Gates contain the forget
+    /// banks followed by the gain banks. Each RMS gain is a width-vector
+    /// shared by all batch and token rows of its bank.
     fn try_tanh_gated_rms(
         _input: &Self::Tensor,
         _message: &Self::Tensor,
         _gates: &Self::Tensor,
-        _gain: &Self::Tensor,
+        _gains: &[Self::Tensor],
         _epsilon: f32,
         _profile: arithmetic::GatedRmsArithmetic,
         _context: &<Self::Tensor as Tensor>::Context,

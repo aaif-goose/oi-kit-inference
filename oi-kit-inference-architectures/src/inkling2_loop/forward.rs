@@ -1113,11 +1113,10 @@ fn mix_messages<B: NeuralBackend>(
         DecoderArithmetic::OrderedFloat32 if ordered => Some(GatedRmsArithmetic::OrderedF32),
         _ => None,
     };
-    if let Some(profile) = gated_rms.filter(|_| cached_prefix && input.shape()[1..3] == [1, 1]) {
-        let gain = B::Tensor::stack(norm_gains, 0, context)?;
-        if let Some(normalized) =
-            B::try_tanh_gated_rms(&input, &message, &gates, &gain, epsilon, profile, context)?
-        {
+    if let Some(profile) = gated_rms {
+        if let Some(normalized) = B::try_tanh_gated_rms(
+            &input, &message, &gates, norm_gains, epsilon, profile, context,
+        )? {
             return (0..banks)
                 .map(|i| normalized.index(&[Index::At(i)], context))
                 .collect();

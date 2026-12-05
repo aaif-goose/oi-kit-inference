@@ -1,6 +1,8 @@
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
-uint row = threadgroup_position_in_grid.y;
+uint bank = threadgroup_position_in_grid.z;
+size_t rows = threads_per_grid.y;
+size_t row = bank * rows + threadgroup_position_in_grid.y;
 uint tid = thread_position_in_threadgroup.x;
 size_t base = size_t(row) * WIDTH;
 threadgroup float merged[WIDTH];
@@ -10,7 +12,7 @@ threadgroup float inverse;
 for (uint col = tid; col < WIDTH; col += THREADS) {
     size_t i = base + col;
     float forget = gates[i];
-    float gain_logit = gates[size_t(BANKS) * WIDTH + i];
+    float gain_logit = gates[rows * threads_per_grid.z * WIDTH + i];
     forget = PAIRED ? paired_tanh_f32(forget) : ordered_tanh_f32(forget);
     float gain_factor = PAIRED ? paired_tanh_f32(gain_logit) : ordered_tanh_f32(gain_logit);
     float x = input[i];
@@ -36,5 +38,5 @@ if constexpr (CHUNKS > 1) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (uint col = tid; col < WIDTH; col += THREADS) {
-    out[base + col] = Output((merged[col] * inverse) * float(gain[base + col]));
+    out[base + col] = Output((merged[col] * inverse) * float(gain[size_t(bank) * WIDTH + col]));
 }

@@ -861,7 +861,7 @@ pub(super) fn tanh_gated_rms(
     input: &Array,
     message: &Array,
     gates: &Array,
-    gain: &Array,
+    gains: &[impl AsRef<Array>],
     epsilon: f32,
     profile: oi_kit_inference_nn::arithmetic::GatedRmsArithmetic,
     stream: &Stream,
@@ -873,21 +873,28 @@ pub(super) fn tanh_gated_rms(
         GatedRmsArithmetic::PairedBf16 => Dtype::Bfloat16,
         GatedRmsArithmetic::OrderedF32 => Dtype::Float32,
     };
-    let [banks, 1, 1, width] = *input.shape() else {
+    let [banks, batch, tokens, width] = *input.shape() else {
         return Ok(None);
     };
-    if banks <= 0
+    let Some(rows) = batch.checked_mul(tokens) else {
+        return Ok(None);
+    };
+    if rows <= 0
+        || banks <= 0
         || width <= 0
         || width > 3072
         || !epsilon.is_finite()
         || epsilon <= 0.0
-        || !matches!(
-            gain.dtype(),
-            Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16
-        )
+        || gains.len() != banks as usize
+        || gains.iter().map(AsRef::as_ref).any(|gain| {
+            gain.shape() != [width]
+                || !matches!(
+                    gain.dtype(),
+                    Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16
+                )
+        })
         || input.shape() != message.shape()
-        || gates.shape() != [banks.saturating_mul(2), 1, 1, width]
-        || gain.shape() != [banks, width]
+        || gates.shape() != [banks.saturating_mul(2), batch, tokens, width]
         || [input, message, gates]
             .iter()
             .any(|v| v.dtype() != Dtype::Float32)
@@ -896,7 +903,7 @@ pub(super) fn tanh_gated_rms(
         return Ok(None);
     }
     let paired = output == Dtype::Bfloat16;
-    let chunks = if paired {
+    let chunks = if paired && rows <= 4 {
         rms_cascade_chunks(width, 4)
     } else {
         1
@@ -904,17 +911,17 @@ pub(super) fn tanh_gated_rms(
     let threads = if chunks > 1 { chunks * 32 } else { 128 };
     let config = CustomKernelConfig::new()
         .with_template_arg_dtype("Output", output)
-        .with_template_arg_int("BANKS", banks)
         .with_template_arg_int("WIDTH", width)
         .with_template_arg_bool("PAIRED", paired)
         .with_template_arg_int("CHUNKS", chunks)
         .with_template_arg_int("THREADS", threads)
-        .with_grid([threads, banks, 1])
+        .with_grid([threads, rows, banks])
         .with_thread_group([threads, 1, 1])
         .with_output_arg(input.shape(), output);
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
+    let gain = safemlx::ops::stack_axis(gains, 0, stream)?;
     let epsilon = Array::from_slice(&[epsilon], &[1]);
     KERNEL.with_borrow_mut(|slot| {
         if slot.is_none() {
@@ -939,7 +946,7 @@ pub(super) fn tanh_gated_rms(
         }
         slot.as_ref()
             .unwrap()
-            .apply_one_device([input, message, gates, gain, &epsilon], &config, stream)
+            .apply_one_device([input, message, gates, &gain, &epsilon], &config, stream)
             .map(Some)
     })
 }
