@@ -40,6 +40,15 @@ pub fn transform_rgb8(
     source: RgbImageView<'_>,
     plan: RgbTransformPlan,
 ) -> Result<NormalizedImage, MediaError> {
+    let resized = resize_for_transform(source, plan)?;
+    let pixels = resized.as_ref().map_or(source, RgbImage::as_view);
+    normalize_rgb8(pixels, plan.rescale, plan.mean, plan.std)
+}
+
+pub(crate) fn resize_for_transform(
+    source: RgbImageView<'_>,
+    plan: RgbTransformPlan,
+) -> Result<Option<RgbImage>, MediaError> {
     let width = u32::try_from(plan.width)
         .map_err(|_| MediaError::invalid("RGB target width exceeds u32"))?;
     let height = u32::try_from(plan.height)
@@ -49,7 +58,7 @@ pub fn transform_rgb8(
         RgbResample::BilinearAlignCorners | RgbResample::AntialiasedBicubic => true,
     };
     if resample_available && (width, height) == (source.width, source.height) {
-        return normalize_rgb8(source, plan.rescale, plan.mean, plan.std);
+        return Ok(None);
     }
     let resized = match plan.resample {
         RgbResample::BilinearAlignCorners => {
@@ -59,7 +68,7 @@ pub fn transform_rgb8(
         RgbResample::AntialiasedBicubic => resize_rgb8_antialiased_bicubic(source, width, height)?,
         RgbResample::Lanczos3 => resize_rgb8_lanczos3(source, width, height)?,
     };
-    normalize_rgb8(resized.as_view(), plan.rescale, plan.mean, plan.std)
+    Ok(Some(resized))
 }
 
 /// Memory order of a normalized RGB output buffer.
@@ -129,6 +138,10 @@ impl<'a> RgbImageView<'a> {
     /// Image height in pixels.
     pub fn height(self) -> u32 {
         self.height
+    }
+
+    pub(crate) fn row(self, y: usize) -> &'a [u8] {
+        &self.pixels[y * self.row_stride..][..self.width as usize * 3]
     }
 
     /// Returns tightly packed row-major RGB pixels without row padding.
@@ -521,13 +534,11 @@ pub fn rescale_and_normalize_rgb8(
     normalize_rgb8(image, Rgb8Rescale::Multiply(rescale_factor), mean, std)
 }
 
-/// Rescales and normalizes RGB8 pixels with the selected arithmetic.
-pub fn normalize_rgb8(
-    image: RgbImageView<'_>,
+pub(crate) fn validate_rgb_normalization(
     rescale: Rgb8Rescale,
     mean: [f32; 3],
     std: [f32; 3],
-) -> Result<NormalizedImage, MediaError> {
+) -> Result<(), MediaError> {
     let valid = match rescale {
         Rgb8Rescale::Multiply(factor) => factor.is_finite(),
         Rgb8Rescale::Divide(divisor) => divisor.is_finite() && divisor != 0.0,
@@ -547,19 +558,35 @@ pub fn normalize_rgb8(
             "image normalization standard deviations must be finite and nonzero, got {std:?}"
         )));
     }
+    Ok(())
+}
+
+pub(crate) fn normalized_byte(byte: u8, rescale: Rgb8Rescale, mean: f32, std: f32) -> f32 {
+    let value = f32::from(byte);
+    let value = match rescale {
+        Rgb8Rescale::Multiply(factor) => value * factor,
+        Rgb8Rescale::Divide(divisor) => value / divisor,
+    };
+    (value - mean) / std
+}
+
+/// Rescales and normalizes RGB8 pixels with the selected arithmetic.
+pub fn normalize_rgb8(
+    image: RgbImageView<'_>,
+    rescale: Rgb8Rescale,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Result<NormalizedImage, MediaError> {
+    validate_rgb_normalization(rescale, mean, std)?;
     let width = image.width as usize;
     let height = image.height as usize;
     let mut data = vec![0.0f32; 3 * width * height];
     for y in 0..height {
-        let row = &image.pixels[y * image.row_stride..][..width * 3];
+        let row = image.row(y);
         for x in 0..width {
             for channel in 0..3 {
-                let value = row[x * 3 + channel] as f32;
-                let value = match rescale {
-                    Rgb8Rescale::Multiply(factor) => value * factor,
-                    Rgb8Rescale::Divide(divisor) => value / divisor,
-                };
-                let normalized = (value - mean[channel]) / std[channel];
+                let normalized =
+                    normalized_byte(row[x * 3 + channel], rescale, mean[channel], std[channel]);
                 if !normalized.is_finite() {
                     return Err(MediaError::invalid(
                         "image normalization produced a non-finite value",

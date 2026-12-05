@@ -157,16 +157,7 @@ const fn default_qwen_max_frames() -> usize {
     768
 }
 
-/// Qwen patch packing geometry consumed by a concrete backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QwenPatchPlan {
-    /// Spatial patch side length.
-    pub patch_size: usize,
-    /// Frames folded into each patch row.
-    pub temporal_patch_size: usize,
-    /// Spatial merge side length used for patch ordering.
-    pub merge_size: usize,
-}
+pub use oi_kit_inference_media::patches::SpatiotemporalPatchSpec as QwenPatchPlan;
 
 /// Complete Qwen still-image preprocessing plan.
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -1,6 +1,6 @@
 //! Retained Qwen request geometry. Planning performs no resize, normalization or packing.
 use super::*;
-use oi_kit_inference_media::image::RgbResample;
+use oi_kit_inference_media::patches::rgb8_group_scratch_bytes;
 use std::borrow::Cow;
 
 pub(super) struct Request<'a> {
@@ -224,31 +224,15 @@ impl<'a> Request<'a> {
         self.resources.decoder_positions = add(self.resources.decoder_positions, positions)?;
         self.resources.output_tensor_bytes =
             add(self.resources.output_tensor_bytes, add(payload, 12)?)?;
-        let buffers = oi_kit_inference_media::image::rgb_preparation_buffers(
+        rgb8_group_scratch_bytes(
             source.width(),
             source.height(),
             width,
             height,
+            frames,
+            transform.resample,
         )
-        .map_err(mechanism_error)?;
-        let resize_peak = if transform.resample == RgbResample::AntialiasedBicubic {
-            // The shared bound assumes a vertical-first intermediate. Include
-            // the horizontal-first alternative used by antialiased cubic resize.
-            let horizontal = oi_kit_inference_media::image::rgb_preparation_buffers(
-                source.height(),
-                source.width(),
-                height,
-                width,
-            )
-            .map_err(mechanism_error)?;
-            buffers.peak_bytes.max(horizontal.peak_bytes)
-        } else {
-            buffers.peak_bytes
-        };
-        // The packed tensor is charged to output. Scratch peaks while normalizing
-        // the last frame, with earlier frames still live and the current one in resize_peak.
-        let earlier_frames = mul(buffers.normalized_bytes, frames - 1)?;
-        Ok(add(earlier_frames, resize_peak)?)
+        .map_err(mechanism_error)
     }
     pub fn execute<M: ProcessorOperations, E: std::fmt::Display>(
         &self,
@@ -258,7 +242,13 @@ impl<'a> Request<'a> {
         for step in &self.steps {
             match step {
                 Step::Tokens(ids) => push_tokens(&mut parts, ids, mechanisms)?,
-                Step::Image(image, plan) => parts.push(qwen_image(image, plan, mechanisms)?),
+                Step::Image(image, plan) => parts.push(packed_part(
+                    &[rgb_view(image).map_err(media_error)?],
+                    InputModality::Image,
+                    plan.transform,
+                    plan.patches,
+                    mechanisms,
+                )?),
                 Step::Video {
                     video,
                     indices,
@@ -267,29 +257,52 @@ impl<'a> Request<'a> {
                 } => {
                     let frames = indices
                         .iter()
-                        .map(|index| {
-                            normalize_rgb(&video.frames()[*index], *transform).map_err(media_error)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let (values, shape, grid) = pack_qwen(&frames, *patches, false)?;
-                    let payload = mechanisms
-                        .tensor_f32(values, &shape)
-                        .map_err(mechanism_error)?;
-                    let metadata = mechanisms
-                        .tensor_i32(&grid, &[1, 3])
-                        .map_err(mechanism_error)?;
-                    parts.push(
-                        PreparedInputPart::new(
-                            InputModality::Video,
-                            PreparedInputPayload::Tensor(payload),
-                            [(InputMetadataKey::PatchGrid, metadata)],
-                        )
-                        .map_err(ProcessorExecutionError::Prepared)?,
-                    );
+                        .map(|&index| rgb_view(&video.frames()[index]))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(media_error)?;
+                    parts.push(packed_part(
+                        &frames,
+                        InputModality::Video,
+                        *transform,
+                        *patches,
+                        mechanisms,
+                    )?);
                 }
             }
         }
         PreparedModelInput::new(parts, |tensor| mechanisms.identity(tensor))
             .map_err(ProcessorExecutionError::Prepared)
     }
+}
+
+fn rgb_view(image: &RgbImage) -> Result<RgbImageView<'_>, MediaError> {
+    RgbImageView::packed(image.pixels(), image.width(), image.height())
+}
+
+fn packed_part<M: ProcessorOperations, E: std::fmt::Display>(
+    frames: &[RgbImageView<'_>],
+    modality: InputModality,
+    transform: RgbTransformPlan,
+    patches: QwenPatchPlan,
+    mechanisms: &mut M,
+) -> Result<PreparedInputPart<M::Tensor>, ProcessorExecutionError<E, M::Error>> {
+    let packed = patches
+        .pack_rgb8_group(frames, transform)
+        .map_err(media_error)?;
+    let grid = packed
+        .grid()
+        .map(|n| i32::try_from(n).expect("planned patch grid fits i32"));
+    let shape = packed.shape();
+    let payload = mechanisms
+        .tensor_f32(packed.into_values(), &shape)
+        .map_err(mechanism_error)?;
+    let metadata = mechanisms
+        .tensor_i32(&grid, &[1, 3])
+        .map_err(mechanism_error)?;
+    PreparedInputPart::new(
+        modality,
+        PreparedInputPayload::Tensor(payload),
+        [(InputMetadataKey::PatchGrid, metadata)],
+    )
+    .map_err(ProcessorExecutionError::Prepared)
 }
