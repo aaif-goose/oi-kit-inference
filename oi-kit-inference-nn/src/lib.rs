@@ -7504,6 +7504,20 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
         context: &Self::Context,
     ) -> Result<Self, Error>;
 
+    /// Optional native causal depthwise convolution of a validated `[batch, rows, channels]`
+    /// block with `[channels, 1, taps]` weights. Missing history supplies zero rows.
+    /// Returns the convolution before bias and activation, and a compact copy of the
+    /// last `(taps - 1) * dilation` rows of the combined history and input.
+    fn try_causal_depthwise_conv1d(
+        _input: &Self,
+        _history: Option<&Self>,
+        _weight: &Self,
+        _dilation: i32,
+        _context: &Self::Context,
+    ) -> Result<Option<(Self, Self)>, Error> {
+        Ok(None)
+    }
+
     /// Optional native depthwise FP32 reduction for validated padded input and taps.
     fn try_depthwise_f32_sum(
         _input: &Self,
@@ -8032,13 +8046,12 @@ impl<B: NeuralBackend> CausalDepthwiseConvolution<B> {
         let padded_len = shape[1]
             .checked_add(history_len)
             .ok_or_else(|| Error::backend("causal convolution padded length exceeds i32"))?;
-        let padded = if history_len == 0 {
+        if history_len == 0 {
             if history.is_some() {
                 return Err(Error::backend(
                     "width-one causal convolution does not accept history",
                 ));
             }
-            input.clone()
         } else if let Some(history) = history {
             let expected = [shape[0], history_len, self.channels];
             if history.shape() != expected {
@@ -8047,41 +8060,21 @@ impl<B: NeuralBackend> CausalDepthwiseConvolution<B> {
                     history.shape()
                 )));
             }
-            B::Tensor::concatenate(&[history.clone(), input.clone()], 1, context)?
-        } else {
-            B::Tensor::pad(
+        }
+        let direct = if arithmetic == ConvolutionArithmetic::Native && history_len > 0 {
+            B::Tensor::try_causal_depthwise_conv1d(
                 input,
-                &[(0, 0), (history_len, 0), (0, 0)],
-                PadMode::Constant,
+                history,
+                self.weight.as_ref(),
+                self.dilation,
                 context,
             )?
+        } else {
+            None
         };
-        let execution_weight = self.weight.as_ref().swap_axes(1, 2, context)?;
-        let element = input.element_type();
-        let (work, execution_weight) = match arithmetic {
-            ConvolutionArithmetic::Native => (padded.clone(), execution_weight),
-            ConvolutionArithmetic::FourLaneFloat32Affine => (
-                padded.cast_float(TensorElementType::F32, context)?,
-                execution_weight.cast_float(TensorElementType::F32, context)?,
-            ),
-        };
-        let mut output = match arithmetic {
-            ConvolutionArithmetic::Native => B::Tensor::conv1d(
-                &work,
-                &execution_weight,
-                1,
-                0,
-                self.dilation,
-                self.channels,
-                context,
-            )?,
-            ConvolutionArithmetic::FourLaneFloat32Affine => arithmetic::depthwise_f32_sum(
-                &work,
-                &execution_weight,
-                self.dilation,
-                arithmetic::DepthwiseTapReduction::FourLane,
-                context,
-            )?,
+        let (mut output, history) = match direct {
+            Some((output, history)) => (output, Some(history)),
+            None => self.convolve_padded(input, history, padded_len, context)?,
         };
         if output.shape() != shape {
             return Err(Error::backend(format!(
@@ -8103,7 +8096,7 @@ impl<B: NeuralBackend> CausalDepthwiseConvolution<B> {
         }
         if arithmetic == ConvolutionArithmetic::FourLaneFloat32Affine {
             output = output.cast_float(
-                element.ok_or_else(|| {
+                input.element_type().ok_or_else(|| {
                     Error::backend(
                         "explicit convolution arithmetic requires a known floating input type",
                     )
@@ -8114,17 +8107,63 @@ impl<B: NeuralBackend> CausalDepthwiseConvolution<B> {
         if self.activation == ConvolutionActivation::Silu {
             output = B::silu(output, context)?;
         }
+        Ok(CausalDepthwiseConvolutionOutput { output, history })
+    }
+
+    fn convolve_padded(
+        &self,
+        input: &B::Tensor,
+        history: Option<&B::Tensor>,
+        padded_len: i32,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<(B::Tensor, Option<B::Tensor>), Error> {
+        let history_len = self.history_len();
+        let padded = if history_len == 0 {
+            input.clone()
+        } else if let Some(history) = history {
+            B::Tensor::concatenate(&[history.clone(), input.clone()], 1, context)?
+        } else {
+            B::Tensor::pad(
+                input,
+                &[(0, 0), (history_len, 0), (0, 0)],
+                PadMode::Constant,
+                context,
+            )?
+        };
+        let execution_weight = self.weight.as_ref().swap_axes(1, 2, context)?;
+        let output = match self.arithmetic {
+            ConvolutionArithmetic::Native => B::Tensor::conv1d(
+                &padded,
+                &execution_weight,
+                1,
+                0,
+                self.dilation,
+                self.channels,
+                context,
+            )?,
+            ConvolutionArithmetic::FourLaneFloat32Affine => arithmetic::depthwise_f32_sum(
+                &padded.cast_float(TensorElementType::F32, context)?,
+                &execution_weight.cast_float(TensorElementType::F32, context)?,
+                self.dilation,
+                arithmetic::DepthwiseTapReduction::FourLane,
+                context,
+            )?,
+        };
         let history = (history_len > 0)
             .then(|| {
                 padded
                     .index(
-                        &[Index::Full, Index::Range(shape[1], padded_len), Index::Full],
+                        &[
+                            Index::Full,
+                            Index::Range(input.shape()[1], padded_len),
+                            Index::Full,
+                        ],
                         context,
                     )?
                     .compact(context)
             })
             .transpose()?;
-        Ok(CausalDepthwiseConvolutionOutput { output, history })
+        Ok((output, history))
     }
 }
 

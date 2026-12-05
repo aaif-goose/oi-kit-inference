@@ -165,6 +165,7 @@ impl Tensor for MlxTensor {
             "bf16_expert_panel",
             "bf16_row_projection",
             "bf16_short_column_projection",
+            "causal_depthwise_conv1d",
             "depthwise_f32_sum",
             "residual_depthwise_block",
             "f32_cascade_rms",
@@ -1390,6 +1391,26 @@ impl Tensor for MlxTensor {
             Some(mode),
             context,
         ))
+    }
+
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    fn try_causal_depthwise_conv1d(
+        input: &Self,
+        history: Option<&Self>,
+        weight: &Self,
+        dilation: i32,
+        context: &Stream,
+    ) -> Result<Option<(Self, Self)>, Error> {
+        backend(
+            crate::backend::nn::gated_convolution::causal_depthwise_conv1d(
+                input.as_array(),
+                history.map(Self::as_array),
+                weight.as_array(),
+                dilation,
+                context,
+            ),
+        )
+        .map(|result| result.map(|(output, history)| (output.into(), history.into())))
     }
 
     #[cfg(all(feature = "metal", not(feature = "cuda")))]

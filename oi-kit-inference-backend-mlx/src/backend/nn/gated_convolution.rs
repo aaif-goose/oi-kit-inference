@@ -308,3 +308,68 @@ pub(crate) fn residual_depthwise_block(
         Ok(Some((output, history)))
     })
 }
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+pub(crate) fn causal_depthwise_conv1d(
+    input: &Array,
+    history: Option<&Array>,
+    weight: &Array,
+    dilation: i32,
+    stream: &Stream,
+) -> Result<Option<(Array, Array)>, Exception> {
+    use std::cell::RefCell;
+    let ([batch, rows, channels], [outputs, 1, taps]) = (input.shape(), weight.shape()) else {
+        return Ok(None);
+    };
+    let dtype = input.dtype();
+    if *batch <= 0
+        || *rows <= 0
+        || *channels <= 0
+        || channels != outputs
+        || !(2..=8).contains(taps)
+        || !(1..=8).contains(&dilation)
+        || !matches!(dtype, Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16)
+        || weight.dtype() != dtype
+        || stream.get_device()?.get_type()? != DeviceType::Gpu
+    {
+        return Ok(None);
+    }
+    let history_shape = [*batch, (taps - 1) * dilation, *channels];
+    if history.is_some_and(|h| h.shape() != history_shape || h.dtype() != dtype) {
+        return Ok(None);
+    }
+    let rows_per_thread = if dilation == 1 && *rows >= 32 { 8 } else { 1 };
+    let row_tiles = (rows - 1) / rows_per_thread + 1;
+    let config = CustomKernelConfig::new()
+        .with_template_arg_dtype("T", dtype)
+        .with_template_arg_int("ROWS_PER_THREAD", rows_per_thread)
+        .with_template_arg_int("TAPS", *taps)
+        .with_template_arg_int("DILATION", dilation)
+        .with_template_arg_bool("HAS_HISTORY", history.is_some())
+        .with_grid([*channels, row_tiles, *batch])
+        .with_thread_group([128, 1, 1])
+        .with_output_arg(input.shape(), dtype)
+        .with_output_arg(history_shape, dtype);
+    thread_local! { static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) }; }
+    KERNEL.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = Some(MetalKernel::new(
+                "causal_depthwise_conv1d",
+                ["input", "history", "weight"],
+                ["output", "next_history"],
+                include_str!("causal_depthwise_conv1d.metal"),
+                "",
+                false,
+                false,
+            )?);
+        }
+        let outputs = slot
+            .as_ref()
+            .expect("causal depthwise kernel initialized")
+            .apply_device([input, history.unwrap_or(input), weight], &config, stream)?;
+        let [output, history] = outputs
+            .try_into()
+            .map_err(|_| Exception::custom("causal depthwise convolution requires two outputs"))?;
+        Ok(Some((output, history)))
+    })
+}
