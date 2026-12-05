@@ -9,7 +9,7 @@ use super::{
 use crate::decoder::{Attention, AttentionInput, ComponentInstrumentation};
 use oi_kit_inference_nn::{
     residual_streams::{GatedResidual, GatedResidualSpec},
-    AttentionArithmetic, AttentionCache, DeclareLogicalParameters, Error, NeuralBackend,
+    AttentionArithmetic, AttentionCache, DeclareLogicalParameters, Error, Index, NeuralBackend,
     NeuralOperatorCapabilities as C, RotaryPosition, RotarySpec, Tensor, TensorElementType,
 };
 use oi_kit_inference_runtime::{RuntimeAppendStreams, RuntimeStateComponents};
@@ -220,6 +220,19 @@ impl<B: NeuralBackend> IndexedSublayer<B> {
             context,
         )?;
         instrumentation.observe("attention.selected_positions", &selected)?;
+        // QSA packs unique causal positions before its -1 padding. No query in
+        // this invocation can use more slots than the entire prefix contains.
+        let prefix = offset
+            .checked_add(hidden.dim(1))
+            .ok_or(QsaError::Geometry)?;
+        let selected = if prefix < selected.dim(2) {
+            selected.index(
+                &[Index::Full, Index::Full, Index::Range(0, prefix)],
+                context,
+            )?
+        } else {
+            selected
+        };
         let output = self.attention.forward_instrumented(
             AttentionInput {
                 hidden: &hidden,
