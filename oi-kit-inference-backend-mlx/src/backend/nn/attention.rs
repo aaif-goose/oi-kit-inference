@@ -338,7 +338,7 @@ pub fn sliding_window_prefill_attention_with_softcap(
             None,
             stream,
         )?;
-        chunks.push(attention_with_softcap(
+        let attended = attention_with_softcap(
             &query_chunk,
             &key_chunk,
             &value_chunk,
@@ -348,14 +348,13 @@ pub fn sliding_window_prefill_attention_with_softcap(
             softcap,
             arithmetic,
             stream,
-        )?);
+        )?;
+        // Join in token-major order so flattening the heads is a view.
+        chunks.push(attended.transpose_axes(&[0, 2, 1, 3], stream)?);
         start = end;
     }
 
-    let refs = chunks.iter().collect::<Vec<_>>();
-    concatenate_axis(&refs, 2, stream)?
-        .transpose_axes(&[0, 2, 1, 3], stream)?
-        .reshape(&[batch, seq_len, -1], stream)
+    concatenate_axis(&chunks, 1, stream)?.reshape(&[batch, seq_len, -1], stream)
 }
 
 const INPUT_SCORE_TILE_ELEMENTS: u64 = 8192;
