@@ -144,7 +144,7 @@ impl AdmittedVoiceChatSource {
         Ok(Self {
             config: config.clone(),
             physical: PhysicalArtifactPreparation::Safetensors {
-                catalog: catalog.tensors().clone(),
+                catalog: catalog.shared_tensors(),
                 shards: catalog.admitted_shards(),
                 resolution,
             },

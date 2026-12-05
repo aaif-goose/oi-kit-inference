@@ -266,7 +266,7 @@ fn open(
 ) -> Result<SharedCheckpointSource, ArtifactError> {
     open_validated_safetensors_source(
         catalog.admitted_shards(),
-        catalog.tensors().clone(),
+        catalog.shared_tensors(),
         plan,
         resolution,
         max_cached_shards,

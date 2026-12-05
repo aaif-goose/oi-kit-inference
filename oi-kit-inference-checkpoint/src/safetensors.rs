@@ -509,6 +509,11 @@ impl SafetensorsMetadataCatalog {
         &self.tensors
     }
 
+    /// Shares the immutable name index with a prepared payload store.
+    pub fn shared_tensors(&self) -> Arc<BTreeMap<String, TensorMetadata>> {
+        Arc::clone(&self.tensors)
+    }
+
     /// Returns exact metadata for one admitted tensor.
     pub fn tensor(&self, name: &str) -> Option<&TensorMetadata> {
         self.tensors.get(name)

@@ -19,7 +19,7 @@ pub enum PhysicalArtifactPreparation {
     /// Exact admitted SafeTensors headers, shard identities and chosen aliases.
     Safetensors {
         /// Admitted physical tensor headers.
-        catalog: BTreeMap<String, oi_kit_inference_checkpoint::store::TensorMetadata>,
+        catalog: Arc<BTreeMap<String, oi_kit_inference_checkpoint::store::TensorMetadata>>,
         /// Retained shard file identities.
         shards: oi_kit_inference_checkpoint::safetensors::SafetensorsShards,
         /// Exact chosen alias and layout resolution.
@@ -391,7 +391,7 @@ pub(crate) fn source_declarations(
             declarations.roles.get_mut(&ArtifactSourceRole::Target).expect("target role").insert(id.clone(), keys.clone());
             declarations.roles.insert(ArtifactSourceRole::Component("draft_adapter"), BTreeMap::from([(id.clone(), keys)]));
             declarations.artifacts.insert(id, PhysicalArtifactPreparation::Safetensors {
-                catalog: adapter.catalog.tensors().clone(), shards: adapter.catalog.admitted_shards(), resolution: adapter.resolution.clone(),
+                catalog: adapter.catalog.shared_tensors(), shards: adapter.catalog.admitted_shards(), resolution: adapter.resolution.clone(),
             });
         }
         for companion in plan.media_companions() {

@@ -455,7 +455,7 @@ mod tests {
     use super::*;
     use safetensors::tensor::{serialize_to_file, TensorView};
 
-    fn fixture() -> (tempfile::TempDir, PreparedCheckpointSource) {
+    fn fixture() -> (tempfile::TempDir, SafetensorsWeightStore) {
         let directory = tempfile::tempdir().unwrap();
         let mut weight_map = BTreeMap::new();
         for (filename, values) in [
@@ -485,10 +485,11 @@ mod tests {
         .unwrap();
         let admitted =
             crate::safetensors::SafetensorsMetadataCatalog::discover(directory.path()).unwrap();
-        let source = PreparedCheckpointSource::open_admitted_safetensors(
+        let source = SafetensorsWeightStore::open_verified(
             admitted.admitted_shards(),
-            admitted.tensors().clone(),
+            admitted.shared_tensors(),
             1,
+            None,
         )
         .unwrap();
         (directory, source)
@@ -773,7 +774,7 @@ mod tests {
     fn recipe_read_infers_nested_expert_layout_and_falls_back_for_transforms() {
         use crate::recipe::DerivedWeightRecipe as Recipe;
         let (_directory, source) = fixture();
-        struct BatchOnly(PreparedCheckpointSource);
+        struct BatchOnly(SafetensorsWeightStore);
         impl CheckpointSource for BatchOnly {
             fn source_keys(&self) -> Vec<String> {
                 self.0.source_keys()

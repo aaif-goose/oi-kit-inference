@@ -82,10 +82,9 @@ impl AdmittedSource {
         max_cached_shards: usize,
         cache: Option<&PreparedCheckpointCachePolicy>,
     ) -> Result<SharedCheckpointSource, StoreError> {
-        let tensors = self.catalog.tensors().clone();
         open_validated_safetensors_source(
-            self.catalog.into_admitted_shards(),
-            tensors,
+            self.catalog.admitted_shards(),
+            self.catalog.shared_tensors(),
             &self.plan,
             self.resolution,
             max_cached_shards,

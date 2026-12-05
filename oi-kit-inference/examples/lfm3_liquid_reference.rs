@@ -116,7 +116,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         resolve_safetensors_plan(&catalog, &plan).map_err(|e| format!("codec admission: {e:?}"))?;
     let source = open_prepared_safetensors_source(
         catalog.admitted_shards(),
-        catalog.tensors().clone(),
+        catalog.shared_tensors(),
         resolution,
         2,
         None,

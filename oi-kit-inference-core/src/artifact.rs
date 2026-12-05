@@ -1088,7 +1088,7 @@ pub fn open_prepared_safetensors_artifact(
 /// This performs no file discovery, payload reads, or backend allocation.
 pub fn prepared_safetensors_metadata(
     tensors: &TensorCatalog,
-) -> Result<BTreeMap<String, TensorMetadata>, ArtifactError> {
+) -> Result<Arc<BTreeMap<String, TensorMetadata>>, ArtifactError> {
     tensors
         .descriptors()
         .map(|tensor| {
@@ -1111,7 +1111,8 @@ pub fn prepared_safetensors_metadata(
                 },
             ))
         })
-        .collect()
+        .collect::<Result<_, _>>()
+        .map(Arc::new)
 }
 
 fn tensor_dtype_to_stored(dtype: &TensorDtype) -> StoredDtype {

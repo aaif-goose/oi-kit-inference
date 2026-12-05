@@ -565,17 +565,13 @@ pub use bulk::EncodedReadBatch;
 /// does not acquire tensor payloads.
 pub fn open_prepared_safetensors_source(
     shards: SafetensorsShards,
-    catalog: BTreeMap<String, TensorMetadata>,
+    catalog: Arc<BTreeMap<String, TensorMetadata>>,
     resolution: crate::validation::ResolvedCheckpointPlan,
     max_cached_shards: usize,
     cache: Option<&crate::prepared_cache::PreparedCheckpointCachePolicy>,
 ) -> Result<SharedCheckpointSource, StoreError> {
     let prepared =
-        PreparedCheckpointSource::open_admitted_safetensors(shards, catalog, max_cached_shards)?;
-    let prepared = match cache {
-        Some(policy) => prepared.with_prepared_cache(policy.clone()),
-        None => prepared,
-    };
+        SafetensorsWeightStore::open_verified(shards, catalog, max_cached_shards, cache)?;
     Ok(Arc::new(ResolvedCheckpointSource::new(
         Arc::new(prepared),
         resolution,
@@ -588,14 +584,14 @@ pub fn open_prepared_safetensors_source(
 /// remain lazy behind later leases.
 pub fn open_validated_safetensors_source(
     shards: SafetensorsShards,
-    catalog: BTreeMap<String, TensorMetadata>,
+    catalog: Arc<BTreeMap<String, TensorMetadata>>,
     checkpoint_plan: &crate::schema::SafetensorsCheckpointPlan,
     admitted_resolution: crate::validation::ResolvedCheckpointPlan,
     max_cached_shards: usize,
     cache: Option<&crate::prepared_cache::PreparedCheckpointCachePolicy>,
 ) -> Result<SharedCheckpointSource, StoreError> {
     let prepared =
-        PreparedCheckpointSource::open_admitted_safetensors(shards, catalog, max_cached_shards)?;
+        SafetensorsWeightStore::open_verified(shards, catalog, max_cached_shards, cache)?;
     let current = crate::validation::resolve_safetensors_plan(
         &prepared as &dyn CheckpointSource,
         checkpoint_plan,
@@ -610,10 +606,6 @@ pub fn open_validated_safetensors_source(
             "admitted SafeTensors checkpoint resolution changed during source preparation".into(),
         ));
     }
-    let prepared = match cache {
-        Some(policy) => prepared.with_prepared_cache(policy.clone()),
-        None => prepared,
-    };
     Ok(Arc::new(ResolvedCheckpointSource::new(
         Arc::new(prepared),
         current,
@@ -666,60 +658,6 @@ impl PreparedCheckpointSource {
             })
             .collect::<Result<BTreeMap<_, _>, StoreError>>()?;
         Self::new(source, catalog)
-    }
-
-    /// Opens an exact admitted SafeTensors shard set and pins it to metadata
-    /// retained by header-only preparation.
-    ///
-    /// This performs no directory or index rediscovery and materializes no
-    /// tensor payload. Deferred exact-range acquisition admits immutable bytes
-    /// only after metadata, provenance, selection, and encoded-length checks.
-    pub fn open_admitted_safetensors(
-        shards: SafetensorsShards,
-        catalog: BTreeMap<String, TensorMetadata>,
-        max_cached_shards: usize,
-    ) -> Result<Self, StoreError> {
-        let source = Arc::new(SafetensorsWeightStore::open_admitted(
-            shards,
-            max_cached_shards,
-        )?);
-        if source.catalog.len() != catalog.len() {
-            return Err(StoreError::PreparedCatalogMismatch {
-                key: "<catalog>".into(),
-            });
-        }
-        for (key, metadata) in &catalog {
-            if source.cached_metadata(key)? != *metadata {
-                return Err(StoreError::PreparedCatalogMismatch { key: key.clone() });
-            }
-        }
-        let catalog = catalog
-            .into_iter()
-            .map(|(key, metadata)| {
-                let provenance = TensorSourceProvenance {
-                    catalog_key: key.clone(),
-                    physical_tensor: key.clone(),
-                    output: key.clone(),
-                    backing_shard: metadata.backing_shard.clone(),
-                    source_encoding: crate::SourceTensorEncoding::Safetensors(
-                        metadata.stored_dtype.clone(),
-                    ),
-                };
-                (
-                    key,
-                    PreparedTensorSource {
-                        metadata,
-                        provenance,
-                    },
-                )
-            })
-            .collect();
-        Ok(Self {
-            source,
-            catalog,
-            recipes: RecipeInferenceCache::default(),
-            prepared_cache: None,
-        })
     }
 
     /// Pins a source to the supplied exact catalog.
@@ -1986,6 +1924,8 @@ impl EncodedTensorLease for SafetensorsLease {
 /// Persistent neutral SafeTensors catalog with bounded shard-buffer ownership.
 #[derive(Debug)]
 pub struct SafetensorsWeightStore {
+    verified_metadata: Option<Arc<BTreeMap<String, TensorMetadata>>>,
+    prepared_cache: Option<crate::prepared_cache::PreparedCheckpointCachePolicy>,
     catalog: StoreTensorIndex,
     shards: SafetensorsShards,
     cache: Arc<Mutex<CacheState>>,
@@ -2029,12 +1969,46 @@ impl SafetensorsWeightStore {
             }
         };
         Ok(Self {
+            verified_metadata: None,
+            prepared_cache: None,
             catalog,
             shards,
             cache: Arc::new(Mutex::new(CacheState::default())),
             read_telemetry: Arc::new(EncodedReadTelemetry::default()),
             max_cached_shards,
         })
+    }
+
+    /// Checks the entire supplied catalog against the immutable shard headers and
+    /// reuses that catalog for name lookup and provenance. No tensor payloads are read.
+    pub fn open_verified(
+        shards: SafetensorsShards,
+        expected: Arc<BTreeMap<String, TensorMetadata>>,
+        max_cached_shards: usize,
+        cache: Option<&crate::prepared_cache::PreparedCheckpointCachePolicy>,
+    ) -> Result<Self, StoreError> {
+        let mut store = Self::open_admitted(shards, max_cached_shards)?;
+        if store.catalog.len() != expected.len() {
+            return Err(StoreError::PreparedCatalogMismatch {
+                key: "<catalog>".into(),
+            });
+        }
+        for path in store.shards.payload_paths() {
+            let header = store.shards.admission(path).header(path)?;
+            if !Arc::ptr_eq(&header.tensors, &expected) {
+                for (key, tensor) in header.tensors.iter() {
+                    if expected.get(key) != Some(tensor) {
+                        return Err(StoreError::PreparedCatalogMismatch { key: key.clone() });
+                    }
+                }
+            }
+            if !header.tensors.is_empty() {
+                store.lock_cache()?.touched.insert(path.clone());
+            }
+        }
+        store.verified_metadata = Some(expected);
+        store.prepared_cache = cache.cloned();
+        Ok(store)
     }
 
     fn lock_cache(&self) -> Result<MutexGuard<'_, CacheState>, StoreError> {
@@ -2096,7 +2070,12 @@ impl SafetensorsWeightStore {
         Ok(shard)
     }
 
-    fn cached_metadata(&self, key: &str) -> Result<TensorMetadata, StoreError> {
+    fn cached_metadata(&self, key: &str) -> Result<&TensorMetadata, StoreError> {
+        if let Some(tensors) = &self.verified_metadata {
+            return tensors
+                .get(key)
+                .ok_or_else(|| StoreError::UnknownTensor { key: key.into() });
+        }
         let path = self.catalog.path(key)?;
         let metadata = self
             .shards
@@ -2104,7 +2083,6 @@ impl SafetensorsWeightStore {
             .header(path)?
             .tensors
             .get(key)
-            .cloned()
             .ok_or_else(|| StoreError::UnknownTensor { key: key.into() })?;
         self.lock_cache()?.touched.insert(path.to_owned());
         Ok(metadata)
@@ -2123,13 +2101,13 @@ impl WeightStore for SafetensorsWeightStore {
     }
 
     fn metadata(&self, key: &str) -> Result<TensorMetadata, StoreError> {
-        self.cached_metadata(key)
+        self.cached_metadata(key).cloned()
     }
 
     fn acquire(&self, request: TensorReadRequest) -> Result<Self::Lease, StoreError> {
         let path = self.catalog.path(&request.key)?;
         let shard = self.acquire_shard(path)?;
-        let metadata = self.cached_metadata(&request.key)?;
+        let metadata = self.cached_metadata(&request.key)?.clone();
         let header = shard.admission.header(&shard.path)?;
         let info = header.metadata.info(&request.key).ok_or_else(|| {
             io_error(
@@ -2254,6 +2232,16 @@ impl CheckpointSource for SafetensorsWeightStore {
     fn retained_payload_bytes_upper_bound(&self) -> Option<u64> {
         // Full-tensor cache entries are weak; selected buffers belong to leases.
         Some(0)
+    }
+
+    fn prepared_cache_policy(
+        &self,
+    ) -> Option<&crate::prepared_cache::PreparedCheckpointCachePolicy> {
+        self.prepared_cache.as_ref()
+    }
+
+    fn source_provenance(&self, key: &str) -> Result<TensorSourceProvenance, StoreError> {
+        self.cached_metadata(key).map(bulk::provenance)
     }
 
     fn recipe_cache(&self) -> Option<&RecipeInferenceCache> {
@@ -3063,10 +3051,11 @@ mod tests {
             }
         }
         assert!(store.diagnostics().unwrap().evictions >= 4);
-        let prepared = PreparedCheckpointSource::open_admitted_safetensors(
+        let prepared = SafetensorsWeightStore::open_verified(
             shards.clone(),
-            catalog.tensors().clone(),
+            catalog.shared_tensors(),
             1,
+            None,
         )
         .unwrap();
         let left = &locations["left"];
@@ -3139,10 +3128,11 @@ mod tests {
         let mut changed = catalog.tensors().clone();
         changed.get_mut("weight").unwrap().logical_shape = vec![1, 2];
         assert!(matches!(
-            PreparedCheckpointSource::open_admitted_safetensors(
+            SafetensorsWeightStore::open_verified(
                 catalog.admitted_shards(),
-                changed,
-                1
+                Arc::new(changed),
+                1,
+                None
             ),
             Err(StoreError::PreparedCatalogMismatch { .. })
         ));
@@ -3255,10 +3245,11 @@ mod tests {
         .unwrap();
         let admitted =
             crate::safetensors::SafetensorsMetadataCatalog::discover(directory.path()).unwrap();
-        let prepared = PreparedCheckpointSource::open_admitted_safetensors(
+        let prepared = SafetensorsWeightStore::open_verified(
             admitted.admitted_shards(),
-            admitted.tensors().clone(),
+            admitted.shared_tensors(),
             1,
+            None,
         )
         .unwrap();
 
@@ -3307,10 +3298,11 @@ mod tests {
         let admitted =
             crate::safetensors::SafetensorsMetadataCatalog::discover(directory.path()).unwrap();
         let before = open_descriptor_count();
-        let prepared = PreparedCheckpointSource::open_admitted_safetensors(
+        let prepared = SafetensorsWeightStore::open_verified(
             admitted.admitted_shards(),
-            admitted.tensors().clone(),
+            admitted.shared_tensors(),
             1,
+            None,
         )
         .unwrap();
         let after = open_descriptor_count();
@@ -3354,10 +3346,11 @@ mod tests {
         )
         .unwrap();
 
-        let prepared = PreparedCheckpointSource::open_admitted_safetensors(
+        let prepared = SafetensorsWeightStore::open_verified(
             admitted.admitted_shards(),
-            admitted.tensors().clone(),
+            admitted.shared_tensors(),
             1,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -3392,10 +3385,11 @@ mod tests {
         .unwrap();
         let admitted =
             crate::safetensors::SafetensorsMetadataCatalog::discover(directory.path()).unwrap();
-        let prepared = PreparedCheckpointSource::open_admitted_safetensors(
+        let prepared = SafetensorsWeightStore::open_verified(
             admitted.admitted_shards(),
-            admitted.tensors().clone(),
+            admitted.shared_tensors(),
             1,
+            None,
         )
         .unwrap();
         assert_eq!(prepared.source_diagnostics().unwrap().physical_reads, 0);
@@ -3444,10 +3438,11 @@ mod tests {
         .unwrap();
         let admitted =
             crate::safetensors::SafetensorsMetadataCatalog::discover(directory.path()).unwrap();
-        let prepared = PreparedCheckpointSource::open_admitted_safetensors(
+        let prepared = SafetensorsWeightStore::open_verified(
             admitted.admitted_shards(),
-            admitted.tensors().clone(),
+            admitted.shared_tensors(),
             1,
+            None,
         )
         .unwrap();
         let admitted_metadata = std::fs::metadata(&path).unwrap();
@@ -3502,10 +3497,11 @@ mod tests {
         .unwrap();
         let admitted =
             crate::safetensors::SafetensorsMetadataCatalog::discover(directory.path()).unwrap();
-        let prepared = PreparedCheckpointSource::open_admitted_safetensors(
+        let prepared = SafetensorsWeightStore::open_verified(
             admitted.admitted_shards(),
-            admitted.tensors().clone(),
+            admitted.shared_tensors(),
             1,
+            None,
         )
         .unwrap();
         let request = TensorReadRequest {

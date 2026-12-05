@@ -309,7 +309,7 @@ impl Bf16MediaCompanion {
     /// Exact physical authority consumed by ordinary prepared construction.
     pub fn preparation(&self) -> PhysicalArtifactPreparation {
         PhysicalArtifactPreparation::Safetensors {
-            catalog: self.catalog.tensors().clone(),
+            catalog: self.catalog.shared_tensors(),
             shards: self.catalog.admitted_shards(),
             resolution: self.resolution.clone(),
         }
@@ -322,7 +322,7 @@ impl Bf16MediaCompanion {
         self.verify_unchanged()?;
         let source = open_prepared_safetensors_source(
             self.catalog.admitted_shards(),
-            self.catalog.tensors().clone(),
+            self.catalog.shared_tensors(),
             self.resolution.clone(),
             readers,
             None,

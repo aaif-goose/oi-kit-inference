@@ -1058,7 +1058,7 @@ fn prepare_selected_moshi_realtime_source(
     )?;
     let source = oi_kit_inference_checkpoint::store::open_validated_safetensors_source(
         shards,
-        selected.source_metadata().clone(),
+        selected.preparation.shared_source_metadata(),
         selected.checkpoint_plan(),
         selected.resolved_checkpoint_plan().clone(),
         selected.selected().max_cached_shards(),

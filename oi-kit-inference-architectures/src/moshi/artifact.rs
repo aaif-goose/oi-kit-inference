@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use oi_kit_inference_checkpoint::{
@@ -32,7 +33,7 @@ pub struct MoshiPreparationPlan {
     parameters: super::MoshiParameterContract,
     checkpoint_plan: SafetensorsCheckpointPlan,
     resolved_checkpoint_plan: ResolvedCheckpointPlan,
-    source_metadata: BTreeMap<String, TensorMetadata>,
+    source_metadata: Arc<BTreeMap<String, TensorMetadata>>,
     recipes: AtomicRecipeSet,
     recipe_outputs: BTreeMap<String, RecipeMetadata>,
     admitted_shards: Option<SafetensorsShards>,
@@ -77,6 +78,10 @@ impl MoshiPreparationPlan {
     /// resolved plan retain the exact artifact and source identities instead.
     pub fn source_metadata(&self) -> &BTreeMap<String, TensorMetadata> {
         &self.source_metadata
+    }
+
+    pub(super) fn shared_source_metadata(&self) -> Arc<BTreeMap<String, TensorMetadata>> {
+        Arc::clone(&self.source_metadata)
     }
 
     /// Architecture-declared canonical parameter recipes.
@@ -131,7 +136,7 @@ pub struct MoshiPreparationArtifact {
     parameters: Option<super::MoshiParameterContract>,
     checkpoint_plan: Option<SafetensorsCheckpointPlan>,
     resolved_checkpoint_plan: Option<ResolvedCheckpointPlan>,
-    source_metadata: Option<BTreeMap<String, TensorMetadata>>,
+    source_metadata: Option<Arc<BTreeMap<String, TensorMetadata>>>,
     recipes: Option<AtomicRecipeSet>,
     recipe_outputs: Option<BTreeMap<String, RecipeMetadata>>,
     admitted_shards: Option<SafetensorsShards>,
@@ -178,6 +183,7 @@ impl MoshiPreparationArtifact {
     pub fn take_source_metadata(&mut self) -> BTreeMap<String, TensorMetadata> {
         self.source_metadata
             .take()
+            .map(Arc::unwrap_or_clone)
             .expect("checkpoint source metadata already taken")
     }
     /// Takes canonical binding recipes exactly once.
@@ -274,7 +280,7 @@ where
         checkpoint_plan,
         parameters,
         resolved_checkpoint_plan: admitted.resolved_checkpoint_plan,
-        source_metadata: admitted.source_metadata,
+        source_metadata: Arc::new(admitted.source_metadata),
         recipes: admitted.recipes,
         recipe_outputs: admitted.recipe_outputs,
         admitted_shards: None,

@@ -188,7 +188,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect::<std::collections::BTreeSet<_>>();
     let source = open_prepared_safetensors_source(
         catalog.admitted_shards(),
-        catalog.tensors().clone(),
+        catalog.shared_tensors(),
         resolution,
         SOURCE_READER_BOUND,
         None,

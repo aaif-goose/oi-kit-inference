@@ -153,7 +153,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map_err(|issues| std::io::Error::other(format!("checkpoint admission: {issues:?}")))?;
     let source = open_prepared_safetensors_source(
         catalog.admitted_shards(),
-        catalog.tensors().clone(),
+        catalog.shared_tensors(),
         resolution,
         2,
         None,
