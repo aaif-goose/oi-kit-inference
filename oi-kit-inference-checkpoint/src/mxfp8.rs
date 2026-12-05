@@ -117,35 +117,29 @@ impl MxFp8MatrixFormat {
             });
         }
 
-        let mut decoded = Vec::with_capacity(elements);
+        let mut decoded = Vec::with_capacity(elements / BLOCK_COLUMNS);
+        let (weight_blocks, _) = weights.as_chunks::<BLOCK_COLUMNS>();
         for row in rows {
-            let row_weights = &weights[row * self.columns..(row + 1) * self.columns];
-            let row_scales = &scales[row * blocks_per_row..(row + 1) * blocks_per_row];
-            for (block, (weights, &scale)) in row_weights
-                .chunks_exact(BLOCK_COLUMNS)
-                .zip(row_scales)
-                .enumerate()
-            {
+            let span = row * blocks_per_row..(row + 1) * blocks_per_row;
+            let blocks = weight_blocks[span.clone()].iter().zip(&scales[span]);
+            for (block, (weights, &scale)) in blocks.enumerate() {
                 let column = block * BLOCK_COLUMNS;
                 let multiplier = match scale {
                     0 => f32::from_bits(1 << 22),
                     255 => return Err(MxFp8Error::NonFinite { row, column }),
                     value => f32::from_bits(u32::from(value) << 23),
                 };
-                for (offset, &bits) in weights.iter().enumerate() {
-                    let error = || MxFp8Error::NonFinite {
+                let values = weights.map(|bits| E4M3FN[usize::from(bits)] * multiplier);
+                if let Some(offset) = values.iter().position(|v| !v.is_finite()) {
+                    return Err(MxFp8Error::NonFinite {
                         row,
                         column: column + offset,
-                    };
-                    let value = E4M3FN[usize::from(bits)] * multiplier;
-                    if !value.is_finite() {
-                        return Err(error());
-                    }
-                    decoded.push(encode(value));
+                    });
                 }
+                decoded.push(values.map(&encode));
             }
         }
-        Ok(decoded)
+        Ok(decoded.into_flattened())
     }
 }
 
