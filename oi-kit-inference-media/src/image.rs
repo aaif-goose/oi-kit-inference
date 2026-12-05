@@ -739,43 +739,52 @@ pub fn resize_rgb8_antialiased_bicubic(
         });
     }
     let overflow = || MediaError::invalid("cubic resize storage overflow");
-    let mut horizontal = Vec::new();
-    let intermediate = source_height
-        .checked_mul(width)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or_else(overflow)?;
-    horizontal
-        .try_reserve_exact(intermediate)
-        .map_err(|_| overflow())?;
-    horizontal.resize(intermediate, 0u8);
+    let row_bytes = width.checked_mul(3).ok_or_else(overflow)?;
+    let output = row_bytes.checked_mul(height).ok_or_else(overflow)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(output).map_err(|_| overflow())?;
     let mut weights = Vec::new();
     let x_bits = cubic_weight_bits(source_width, width, &mut weights);
-    for x in 0..width {
-        let start = antialias_cubic_weights(source_width, width, x, &mut weights);
-        quantize_cubic_weights(&mut weights, x_bits);
-        for y in 0..source_height {
-            for channel in 0..3 {
-                let source = y * image.row_stride + 3 * start + channel;
-                horizontal[(y * width + x) * 3 + channel] =
-                    cubic_pixel(&weights, x_bits, |tap| image.pixels[source + tap * 3]);
+    let y_bits = cubic_weight_bits(source_height, height, &mut weights);
+
+    // Keep only the horizontal rows needed by the vertical filter for this strip.
+    const STRIP_ROWS: usize = 32;
+    let mut horizontal = Vec::new();
+    for first in (0..height).step_by(STRIP_ROWS) {
+        let end = (first + STRIP_ROWS).min(height);
+        let source_first = antialias_cubic_weights(source_height, height, first, &mut weights);
+        let source_end =
+            antialias_cubic_weights(source_height, height, end - 1, &mut weights) + weights.len();
+        let size = (source_end - source_first)
+            .checked_mul(row_bytes)
+            .ok_or_else(overflow)?;
+        horizontal
+            .try_reserve_exact(size.saturating_sub(horizontal.len()))
+            .map_err(|_| overflow())?;
+        horizontal.resize(size, 0);
+        for x in 0..width {
+            let start = antialias_cubic_weights(source_width, width, x, &mut weights);
+            quantize_cubic_weights(&mut weights, x_bits);
+            for (row, y) in horizontal
+                .chunks_exact_mut(row_bytes)
+                .zip(source_first..source_end)
+            {
+                let source = y * image.row_stride + 3 * start;
+                let samples = &image.pixels[source..source + 3 * weights.len()];
+                row[3 * x..3 * x + 3].copy_from_slice(&cubic_rgb(samples, &weights, x_bits));
             }
         }
-    }
-
-    let mut pixels = Vec::new();
-    let output = width
-        .checked_mul(height)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or_else(overflow)?;
-    pixels.try_reserve_exact(output).map_err(|_| overflow())?;
-    let y_bits = cubic_weight_bits(source_height, height, &mut weights);
-    for y in 0..height {
-        let start = antialias_cubic_weights(source_height, height, y, &mut weights);
-        quantize_cubic_weights(&mut weights, y_bits);
-        for offset in 0..width * 3 {
-            pixels.push(cubic_pixel(&weights, y_bits, |tap| {
-                horizontal[(start + tap) * width * 3 + offset]
-            }));
+        for y in first..end {
+            let start =
+                antialias_cubic_weights(source_height, height, y, &mut weights) - source_first;
+            quantize_cubic_weights(&mut weights, y_bits);
+            append_cubic_row(
+                &mut pixels,
+                &horizontal[start * row_bytes..],
+                row_bytes,
+                &weights,
+                y_bits,
+            );
         }
     }
     Ok(RgbImage {
@@ -783,6 +792,39 @@ pub fn resize_rgb8_antialiased_bicubic(
         width: width as u32,
         height: height as u32,
     })
+}
+
+fn cubic_rgb(samples: &[u8], weights: &[f64], bits: u32) -> [u8; 3] {
+    let mut sums = [1_i64 << (bits - 1); 3];
+    for (rgb, &weight) in samples.chunks_exact(3).zip(weights) {
+        let coefficient = weight as i64;
+        for channel in 0..3 {
+            sums[channel] += i64::from(rgb[channel]) * coefficient;
+        }
+    }
+    sums.map(|sum| (sum >> bits).clamp(0, 255) as u8)
+}
+
+fn append_cubic_row(
+    pixels: &mut Vec<u8>,
+    source: &[u8],
+    row_bytes: usize,
+    weights: &[f64],
+    bits: u32,
+) {
+    // Accumulate adjacent channels together so every tap reads contiguous bytes.
+    const BLOCK: usize = 64;
+    for offset in (0..row_bytes).step_by(BLOCK) {
+        let mut sums = [1_i64 << (bits - 1); BLOCK];
+        let sums = &mut sums[..(row_bytes - offset).min(BLOCK)];
+        for (row, &weight) in source.chunks_exact(row_bytes).zip(weights) {
+            let coefficient = weight as i64;
+            for (sum, &sample) in sums.iter_mut().zip(&row[offset..]) {
+                *sum += i64::from(sample) * coefficient;
+            }
+        }
+        pixels.extend(sums.iter().map(|sum| (sum >> bits).clamp(0, 255) as u8));
+    }
 }
 
 fn antialias_cubic_weights(
@@ -833,15 +875,6 @@ fn quantize_cubic_weights(weights: &mut [f64], bits: u32) {
     for weight in weights {
         *weight = (*weight * scale).round();
     }
-}
-
-fn cubic_pixel(weights: &[f64], bits: u32, pixel: impl Fn(usize) -> u8) -> u8 {
-    let sum = weights
-        .iter()
-        .enumerate()
-        .map(|(tap, &weight)| i64::from(pixel(tap)) * weight as i64)
-        .sum::<i64>();
-    ((sum + (1 << (bits - 1))) >> bits).clamp(0, 255) as u8
 }
 
 #[cfg(test)]
