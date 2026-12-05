@@ -2509,6 +2509,7 @@ dependencies = [
 name = "oi-kit-inference-architectures"
 version = "0.2.0"
 dependencies = [
+ "bytemuck",
  "chrono",
  "half",
  "oi-kit-inference-checkpoint",

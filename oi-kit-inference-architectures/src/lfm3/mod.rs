@@ -175,13 +175,29 @@ fn update_pipeline_tensor_digest<T: oi_kit_inference_nn::Tensor>(
     for dimension in tensor.shape() {
         digest.update(dimension.to_le_bytes());
     }
-    for value in tensor
+    update_pipeline_values_digest(digest, tensor, context)
+}
+
+// The Audio descriptor records geometry separately. Both descriptor formats use
+// the same little-endian FP32 payload, in logical row-major order.
+fn update_pipeline_values_digest<T: oi_kit_inference_nn::Tensor>(
+    digest: &mut sha2::Sha256,
+    tensor: &T,
+    context: &T::Context,
+) -> Result<(), Error> {
+    use sha2::Digest;
+    tensor
         .cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?
-        .to_f32_vec(context)?
-    {
-        digest.update(value.to_bits().to_le_bytes());
-    }
-    Ok(())
+        .with_f32_values(context, |values| {
+            if cfg!(target_endian = "little") {
+                digest.update(bytemuck::cast_slice::<f32, u8>(values));
+            } else {
+                for value in values {
+                    digest.update(value.to_le_bytes());
+                }
+            }
+            Ok(())
+        })
 }
 
 /// Architecture-owned values retained for one LFM3 forward pass.

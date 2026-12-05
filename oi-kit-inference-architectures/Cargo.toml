@@ -32,6 +32,7 @@ oi-kit-inference-text = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+bytemuck = "1"
 half.workspace = true
 thiserror.workspace = true
 regex = "1"

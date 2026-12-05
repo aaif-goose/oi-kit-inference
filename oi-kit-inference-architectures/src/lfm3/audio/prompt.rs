@@ -184,12 +184,7 @@ impl<'a, T: Tensor> AudioPrompt<'a, T> {
             digest.update(id.to_le_bytes());
         }
         for tensor in [self.input, self.output].into_iter().flatten() {
-            for value in tensor
-                .cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?
-                .to_f32_vec(context)?
-            {
-                digest.update(value.to_bits().to_le_bytes());
-            }
+            crate::lfm3::update_pipeline_values_digest(&mut digest, tensor, context)?;
         }
         let digest = digest.finalize();
         let mut descriptor = [0x4c464d3341554449, 0, 0, 0, 0, 0, 0, 0];
