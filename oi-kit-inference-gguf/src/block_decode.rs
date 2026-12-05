@@ -75,6 +75,17 @@ impl BlockDecoder {
         if self.encoding.is_iq() {
             return crate::iquant::decode_into(self.encoding, encoded, self.endian, output, encode);
         }
+        if self.encoding == GgmlType::Q8_0 {
+            let (blocks, _) = encoded.as_chunks::<34>();
+            let (rows, _) = output.as_chunks_mut::<32>();
+            for (block, values) in blocks.iter().zip(rows) {
+                let scale = self.half(block);
+                for (value, &code) in values.iter_mut().zip(&block[2..]) {
+                    *value = encode(scale * f32::from(code as i8));
+                }
+            }
+            return Ok(());
+        }
         if self.encoding == GgmlType::NvFp4
             && encoded
                 .chunks_exact(self.bytes)
@@ -179,12 +190,6 @@ impl BlockDecoder {
                     } else {
                         d * (code - if q5 { 16 } else { 8 }) as f32
                     });
-                }
-            }
-            GgmlType::Q8_0 => {
-                let d = self.half(b);
-                for i in 0..32 {
-                    y[i] = encode(d * (b[2 + i] as i8) as f32);
                 }
             }
             GgmlType::Q4K | GgmlType::Q5K => {
