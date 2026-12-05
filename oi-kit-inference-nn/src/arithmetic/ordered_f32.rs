@@ -275,25 +275,29 @@ pub fn rotate_interleaved<T: crate::Tensor>(
     if cosines.len() != tokens * pairs || sines.len() != cosines.len() {
         return Err(invalid());
     }
-    let mut values = input.to_f32_vec(context)?;
-    for (token, row) in values.chunks_exact_mut(heads * width).enumerate() {
-        let cosines = &cosines[token * pairs..][..pairs];
-        let sines = &sines[token * pairs..][..pairs];
-        for head in row.chunks_exact_mut(width) {
-            for (([real, imaginary], &cosine), &sine) in head
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(cosines)
-                .zip(sines)
+    input.with_f32_values(context, |values| {
+        T::init_f32(input.shape(), context, |output| {
+            for (row, (src, dst)) in values
+                .chunks_exact(width)
+                .zip(output.chunks_exact_mut(width))
+                .enumerate()
             {
-                let (x, y) = (*real, *imaginary);
-                *real = x.mul_add(cosine, -(y * sine));
-                *imaginary = x.mul_add(sine, y * cosine);
+                let offset = (row / heads) * pairs;
+                let angles = cosines[offset..][..pairs]
+                    .iter()
+                    .zip(&sines[offset..][..pairs]);
+                for ((&[x, y], out), (&cosine, &sine)) in src
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<2>().0)
+                    .zip(angles)
+                {
+                    *out = [x.mul_add(cosine, -(y * sine)), x.mul_add(sine, y * cosine)];
+                }
             }
-        }
-    }
-    T::from_f32_slice(&values, input.shape(), context)
+        })
+    })
 }
 
 pub(crate) fn map_scalar<T: crate::Tensor>(
