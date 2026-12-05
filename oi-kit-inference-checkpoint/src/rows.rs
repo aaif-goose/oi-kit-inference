@@ -12,6 +12,38 @@ use crate::{
     },
 };
 
+/// Physical row traversal for expanding block-encoded matrices.
+#[derive(Clone)]
+pub(crate) enum DecodeRows {
+    Contiguous(Range<usize>),
+    /// Gate rows precede up rows in the result of decoding an alternating bank.
+    EvenThenOdd,
+}
+
+impl DecodeRows {
+    pub(crate) fn start(&self) -> usize {
+        match self {
+            Self::Contiguous(range) => range.start,
+            Self::EvenThenOdd => 0,
+        }
+    }
+
+    pub(crate) fn indices(self, extent: usize) -> Option<impl ExactSizeIterator<Item = usize>> {
+        let (range, half) = match self {
+            Self::Contiguous(range) if range.start <= range.end && range.end <= extent => {
+                (range, None)
+            }
+            Self::EvenThenOdd if extent.is_multiple_of(2) => (0..extent, Some(extent / 2)),
+            _ => return None,
+        };
+        Some(range.map(move |row| match half {
+            Some(half) if row < half => 2 * row,
+            Some(half) => 2 * (row - half) + 1,
+            None => row,
+        }))
+    }
+}
+
 /// Hard host planning limits supplied by the consuming residency mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowReadLimits {

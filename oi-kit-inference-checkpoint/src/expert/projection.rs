@@ -6,6 +6,7 @@ use crate::{
     mxfp8::MxFp8MatrixFormat,
     nvfp4::NvFp4MatrixFormat,
     recipe::{ArtifactCatalog, RecipeCatalog, RecipeInferenceCache},
+    rows::DecodeRows,
     store::{
         validate_selection, BoundedReadProof, CheckpointLease, CheckpointSource,
         EncodedTensorLease, MemoryLease, PreparedCheckpointSource, PreparedTensorSource,
@@ -252,6 +253,7 @@ impl ExpertProjection {
         source: &dyn CheckpointSource,
         expert: usize,
         dtype: ExpertProjectionDtype,
+        decode_rows: DecodeRows,
     ) -> Result<(Vec<u8>, BoundedReadProof), StoreError> {
         let invalid =
             |detail: &str| StoreError::InvalidPreparation(format!("{}: {detail}", self.weight));
@@ -346,10 +348,10 @@ impl ExpertProjection {
                 };
                 match dtype {
                     ExpertProjectionDtype::F32 => format
-                        .decode_amax_rows_as(weights, 0..rows, required, f32::to_le_bytes)
+                        .decode_amax_rows_as(weights, decode_rows, required, f32::to_le_bytes)
                         .map(Vec::into_flattened),
                     ExpertProjectionDtype::Bf16 => format
-                        .decode_amax_rows_as(weights, 0..rows, required, |v| {
+                        .decode_amax_rows_as(weights, decode_rows, required, |v| {
                             half::bf16::from_f32(v).to_le_bytes()
                         })
                         .map(Vec::into_flattened),
@@ -364,10 +366,10 @@ impl ExpertProjection {
                     MxFp8MatrixFormat::new(rows, columns).map_err(|e| invalid(&e.to_string()))?;
                 match dtype {
                     ExpertProjectionDtype::F32 => format
-                        .decode_rows_as(weights, scales, 0..rows, required, f32::to_le_bytes)
+                        .decode_rows_as(weights, scales, decode_rows, required, f32::to_le_bytes)
                         .map(Vec::into_flattened),
                     ExpertProjectionDtype::Bf16 => format
-                        .decode_rows_as(weights, scales, 0..rows, required, |v| {
+                        .decode_rows_as(weights, scales, decode_rows, required, |v| {
                             half::bf16::from_f32(v).to_le_bytes()
                         })
                         .map(Vec::into_flattened),
@@ -710,8 +712,17 @@ impl CheckpointSource for PreparedExpertSource {
                 .ok_or_else(|| StoreError::Overflow {
                     context: format!("expert output bytes for {:?}", request.key),
                 })?;
-        let reorder_rows = projection.alternate_gate_up
+        let alternating = projection.alternate_gate_up
             && !matches!(projection.output, ProjectionOutput::GlobalScales(_));
+        // Block decoders emit canonical rows. A byte-preserving projection
+        // or a dense source still needs to gather rows from physical order.
+        let (decode_rows, reorder_rows) = match (&projection.encoding, projection.output) {
+            (
+                ExpertProjectionEncoding::NvFp4Amax { .. } | ExpertProjectionEncoding::MxFp8 { .. },
+                ProjectionOutput::Matrix,
+            ) if alternating => (DecodeRows::EvenThenOdd, false),
+            _ => (DecodeRows::Contiguous(0..rows_per_member), alternating),
+        };
         let whole_member = !reorder_rows
             && output_elements == member_elements
             && match &request.selection {
@@ -757,8 +768,12 @@ impl CheckpointSource for PreparedExpertSource {
             None => selected_axis(0, projection.experts),
         };
         for expert in experts {
-            let (values, reads) =
-                projection.decode_with_proof(self.source.as_ref(), expert, dtype)?;
+            let (values, reads) = projection.decode_with_proof(
+                self.source.as_ref(),
+                expert,
+                dtype,
+                decode_rows.clone(),
+            )?;
             accumulate_read_proof(&request.key, &mut proof, &reads)?;
             if whole_member {
                 if values.len() != output_bytes {

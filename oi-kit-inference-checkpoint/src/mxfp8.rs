@@ -1,5 +1,6 @@
 //! Exact row-local MXFP8 weight decoding without native tensors.
 
+use crate::rows::DecodeRows;
 use std::ops::Range;
 
 const BLOCK_COLUMNS: usize = 32;
@@ -86,7 +87,7 @@ impl MxFp8MatrixFormat {
         self.decode_rows_as(
             weights,
             scales,
-            rows,
+            DecodeRows::Contiguous(rows),
             output_byte_limit,
             std::convert::identity,
         )
@@ -96,18 +97,15 @@ impl MxFp8MatrixFormat {
         self,
         weights: &[u8],
         scales: &[u8],
-        rows: Range<usize>,
+        rows: DecodeRows,
         output_byte_limit: usize,
         encode: impl Fn(f32) -> T,
     ) -> Result<Vec<T>, MxFp8Error> {
         let blocks_per_row = self.columns / BLOCK_COLUMNS;
-        if weights.len() != self.rows * self.columns
-            || scales.len() != self.rows * blocks_per_row
-            || rows.start > rows.end
-            || rows.end > self.rows
-        {
+        if weights.len() != self.rows * self.columns || scales.len() != self.rows * blocks_per_row {
             return Err(MxFp8Error::Geometry);
         }
+        let rows = rows.indices(self.rows).ok_or(MxFp8Error::Geometry)?;
         let elements = rows.len() * self.columns;
         let required = elements
             .checked_mul(size_of::<f32>())

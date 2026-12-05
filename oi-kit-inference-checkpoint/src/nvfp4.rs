@@ -1,5 +1,6 @@
 //! Bounded ModelOpt NVFP4 weight decoding, independent of native execution.
 
+use crate::rows::DecodeRows;
 use std::ops::Range;
 
 /// Logical geometry of a packed E2M1 matrix with block-16 E4M3 scales.
@@ -103,7 +104,7 @@ impl NvFp4MatrixFormat {
             packed,
             block_scales,
             GlobalScale::Direct(global_scales),
-            rows,
+            DecodeRows::Contiguous(rows),
             output_byte_limit,
             std::convert::identity,
         )
@@ -127,7 +128,7 @@ impl NvFp4MatrixFormat {
                 amax,
                 denominator,
             },
-            rows,
+            DecodeRows::Contiguous(rows),
             output_byte_limit,
             std::convert::identity,
         )
@@ -136,7 +137,7 @@ impl NvFp4MatrixFormat {
     pub(crate) fn decode_amax_rows_as<T>(
         self,
         weights: AmaxScaledWeights<'_>,
-        rows: Range<usize>,
+        rows: DecodeRows,
         output_byte_limit: usize,
         encode: impl Fn(f32) -> T,
     ) -> Result<Vec<T>, NvFp4Error> {
@@ -151,14 +152,14 @@ impl NvFp4MatrixFormat {
         }
         if !amax.is_finite() || amax < 0.0 || !denominator.is_finite() || denominator <= 0.0 {
             return Err(NvFp4Error::Scale {
-                row: rows.start,
+                row: rows.start(),
                 block: 0,
             });
         }
         let factor = amax / denominator;
         if !factor.is_finite() {
             return Err(NvFp4Error::Scale {
-                row: rows.start,
+                row: rows.start(),
                 block: 0,
             });
         }
@@ -177,19 +178,19 @@ impl NvFp4MatrixFormat {
         packed: &[u8],
         block_scales: &[u8],
         global_scale: GlobalScale<'_>,
-        rows: Range<usize>,
+        rows: DecodeRows,
         output_byte_limit: usize,
         encode: impl Fn(f32) -> T,
     ) -> Result<Vec<T>, NvFp4Error> {
         if packed.len() != self.rows * (self.columns / 2)
             || block_scales.len() != self.rows * (self.columns / 16)
             || matches!(global_scale, GlobalScale::Direct(scales) if scales.len() != self.scale_partitions)
-            || rows.start > rows.end
-            || rows.end > self.rows
         {
             return Err(NvFp4Error::Geometry);
         }
-        let elements = (rows.end - rows.start)
+        let rows = rows.indices(self.rows).ok_or(NvFp4Error::Geometry)?;
+        let elements = rows
+            .len()
             .checked_mul(self.columns)
             .ok_or(NvFp4Error::Geometry)?;
         let required = elements.checked_mul(4).ok_or(NvFp4Error::Geometry)?;
