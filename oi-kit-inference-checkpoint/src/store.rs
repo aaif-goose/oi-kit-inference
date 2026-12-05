@@ -1865,7 +1865,7 @@ pub(crate) struct AdmittedShard {
 pub(crate) struct AdmittedHeader {
     pub(crate) metadata: Metadata,
     pub(crate) payload_offset: usize,
-    pub(crate) tensors: BTreeMap<String, TensorMetadata>,
+    pub(crate) tensors: Arc<BTreeMap<String, TensorMetadata>>,
 }
 
 impl AdmittedShard {
@@ -1932,7 +1932,7 @@ impl AdmittedShard {
                 Ok(Arc::new(AdmittedHeader {
                     metadata,
                     payload_offset,
-                    tensors,
+                    tensors: Arc::new(tensors),
                 }))
             })
             .as_ref()

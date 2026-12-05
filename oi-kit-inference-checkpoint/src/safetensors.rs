@@ -418,7 +418,7 @@ impl Eq for SafetensorsShards {}
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SafetensorsMetadataCatalog {
     shards: SafetensorsShards,
-    tensors: BTreeMap<String, TensorMetadata>,
+    tensors: Arc<BTreeMap<String, TensorMetadata>>,
 }
 
 impl SafetensorsMetadataCatalog {
@@ -456,21 +456,28 @@ impl SafetensorsMetadataCatalog {
 
     /// Builds a catalog using the retained shard admissions without rereading headers.
     pub fn from_admitted(shards: SafetensorsShards) -> Result<Self, SafetensorsShardError> {
-        let mut tensors = BTreeMap::new();
-        for shard in shards.payload_paths() {
-            let header = shards
-                .admission(shard)
-                .header(shard)
-                .map_err(|error| malformed_shard(shard, error.to_string()))?;
-            for (name, metadata) in &header.tensors {
-                if tensors.insert(name.clone(), metadata.clone()).is_some() {
-                    return Err(malformed_shard(
-                        shard,
-                        format!("tensor {name:?} occurs in more than one admitted shard"),
-                    ));
+        let header = |path: &Path| {
+            shards
+                .admission(path)
+                .header(path)
+                .map_err(|error| malformed_shard(path, error.to_string()))
+        };
+        let tensors = if let [path] = shards.payload_paths() {
+            Arc::clone(&header(path)?.tensors)
+        } else {
+            let mut tensors = BTreeMap::new();
+            for path in shards.payload_paths() {
+                for (name, metadata) in header(path)?.tensors.iter() {
+                    if tensors.insert(name.clone(), metadata.clone()).is_some() {
+                        return Err(malformed_shard(
+                            path,
+                            format!("tensor {name:?} occurs in more than one admitted shard"),
+                        ));
+                    }
                 }
             }
-        }
+            Arc::new(tensors)
+        };
         Ok(Self { shards, tensors })
     }
 
@@ -498,7 +505,7 @@ impl SafetensorsMetadataCatalog {
     }
 
     /// Returns exact tensor metadata in deterministic name order.
-    pub const fn tensors(&self) -> &BTreeMap<String, TensorMetadata> {
+    pub fn tensors(&self) -> &BTreeMap<String, TensorMetadata> {
         &self.tensors
     }
 
