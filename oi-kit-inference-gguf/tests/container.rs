@@ -23,8 +23,8 @@ fn metadata() -> BTreeMap<String, V> {
         (
             "n.nested".into(),
             V::Array(A::Array(vec![
-                A::String(vec!["x".into()]),
-                A::String(vec!["y".into(), "z".into()]),
+                A::String(["x"].into()),
+                A::String(["y", "z"].into()),
             ])),
         ),
         ("o.empty".into(), V::Array(A::Uint8(vec![]))),

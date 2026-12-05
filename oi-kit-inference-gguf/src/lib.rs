@@ -37,7 +37,8 @@ pub use convert::{
 };
 pub use error::{Error, Result};
 pub use format::{
-    Endian, GgmlType, MetadataArray, MetadataValue, TensorDescriptor, DEFAULT_ALIGNMENT,
+    Endian, GgmlType, MetadataArray, MetadataStrings, MetadataValue, TensorDescriptor,
+    DEFAULT_ALIGNMENT,
 };
 pub use reader::{
     DenseTensorSpan, DenseTensorSpanPlan, EncodedSpan, Limits, Reader, SelectionAlignment,

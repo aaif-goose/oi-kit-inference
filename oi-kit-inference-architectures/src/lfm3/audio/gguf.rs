@@ -276,7 +276,7 @@ impl AdmittedAudioGguf {
             (tokens.text_end, "<|text_end|>"),
             (tokens.mixed_start, "<|mixed_start|>"),
         ] {
-            if vocabulary[id as usize] != token {
+            if &vocabulary[id as usize] != token {
                 return Err(AudioGgufError::Metadata("Audio protocol token identity"));
             }
         }

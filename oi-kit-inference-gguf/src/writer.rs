@@ -309,7 +309,7 @@ impl<W: Write> Encoder<'_, W> {
                 Ok(())
             }
             MetadataArray::String(v) => {
-                for x in v {
+                for x in v.iter() {
                     self.string(x)?;
                 }
                 Ok(())

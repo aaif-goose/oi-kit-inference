@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oi_kit_inference_gguf::MetadataValue as GgufMetadataValue;
+use oi_kit_inference_gguf::{MetadataStrings, MetadataValue as GgufMetadataValue};
 use serde_json::{Map, Value};
 use tokenizers::{
     decoders::{
@@ -96,7 +96,7 @@ pub fn template_kwargs(
 }
 
 fn build_gpt(
-    tokens: &[String],
+    tokens: &MetadataStrings,
     metadata: &HashMap<String, GgufMetadataValue>,
 ) -> Result<Tokenizer, Error> {
     let merges = required_merges(metadata)?;
@@ -227,7 +227,7 @@ fn build_gpt(
 }
 
 fn build_llama(
-    tokens: &[String],
+    tokens: &MetadataStrings,
     metadata: &HashMap<String, GgufMetadataValue>,
 ) -> Result<Tokenizer, Error> {
     let merges = match metadata
@@ -269,7 +269,7 @@ fn build_llama(
 }
 
 fn build_gemma(
-    tokens: &[String],
+    tokens: &MetadataStrings,
     metadata: &HashMap<String, GgufMetadataValue>,
 ) -> Result<Tokenizer, Error> {
     if let Some(merges) = metadata
@@ -311,7 +311,7 @@ fn build_gemma(
             } else if !token.is_empty() && token.chars().all(|character| character == ' ') {
                 "▁".repeat(token.chars().count())
             } else {
-                token.clone()
+                token.to_owned()
             };
             (token, f64::from(score))
         })
@@ -367,13 +367,13 @@ fn sentencepiece_decoder(
     Ok(DecoderSequence::new(decoders))
 }
 
-fn vocab(tokens: &[String]) -> Result<Vocab, Error> {
+fn vocab(tokens: &MetadataStrings) -> Result<Vocab, Error> {
     tokens
         .iter()
         .enumerate()
         .map(|(id, token)| {
             u32::try_from(id)
-                .map(|id| (token.clone(), id))
+                .map(|id| (token.to_owned(), id))
                 .map_err(|_| tokenizer_error("vocabulary has more than u32::MAX entries"))
         })
         .collect()
@@ -389,7 +389,7 @@ fn required_merges(
     parse_merges(values)
 }
 
-fn parse_merges(values: &[String]) -> Result<Vec<(String, String)>, Error> {
+fn parse_merges(values: &MetadataStrings) -> Result<Vec<(String, String)>, Error> {
     values
         .iter()
         .map(|merge| {
@@ -402,13 +402,12 @@ fn parse_merges(values: &[String]) -> Result<Vec<(String, String)>, Error> {
 }
 
 fn derive_merges(
-    tokens: &[String],
+    tokens: &MetadataStrings,
     metadata: &HashMap<String, GgufMetadataValue>,
 ) -> Result<Vec<(String, String)>, Error> {
     let scores = required_scores(metadata, tokens.len())?;
     let token_scores = tokens
         .iter()
-        .map(String::as_str)
         .zip(scores.iter().copied())
         .collect::<HashMap<_, _>>();
     // Stable score order preserves vocabulary order across tied tokens and
@@ -458,7 +457,7 @@ fn required_scores(
 
 fn register_special_tokens(
     tokenizer: &mut Tokenizer,
-    tokens: &[String],
+    tokens: &MetadataStrings,
     metadata: &HashMap<String, GgufMetadataValue>,
 ) -> Result<(), Error> {
     let mut ids = HashSet::new();
@@ -518,7 +517,7 @@ fn register_special_tokens(
         .map(|id| {
             tokens
                 .get(id)
-                .cloned()
+                .map(str::to_owned)
                 .map(|token| {
                     AddedToken::from(token, true)
                         .normalized(false)
@@ -534,14 +533,14 @@ fn register_special_tokens(
     tokenizer.add_tokens(
         user_defined
             .into_iter()
-            .map(|id| AddedToken::from(tokens[id].clone(), false).normalized(false)),
+            .map(|id| AddedToken::from(tokens[id].to_owned(), false).normalized(false)),
     )?;
     Ok(())
 }
 
 fn configure_post_processor(
     tokenizer: &mut Tokenizer,
-    tokens: &[String],
+    tokens: &MetadataStrings,
     metadata: &HashMap<String, GgufMetadataValue>,
 ) -> Result<(), Error> {
     let bos = metadata_bool(metadata, "tokenizer.ggml.add_bos_token")?
@@ -617,7 +616,7 @@ fn special_token_kwargs(
 
 fn special_token(
     metadata: &HashMap<String, GgufMetadataValue>,
-    tokens: &[String],
+    tokens: &MetadataStrings,
     name: &str,
 ) -> Result<Option<String>, Error> {
     let id = if name == "eos_token_id" {
@@ -626,7 +625,7 @@ fn special_token(
         special_id(metadata, name)?
     };
     id.map(|id| {
-        tokens.get(id).cloned().ok_or_else(|| {
+        tokens.get(id).map(str::to_owned).ok_or_else(|| {
             tokenizer_error(format!(
                 "tokenizer.ggml.{name}={id} is outside the vocabulary"
             ))
@@ -711,10 +710,10 @@ mod tests {
             ),
             (
                 "tokenizer.ggml.merges".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(vec![])),
+                GgufMetadataValue::Array(GgufMetadataArray::String([].into())),
             ),
         ]);
-        let tokenizer = build_gpt(&["x".into()], &metadata).unwrap();
+        let tokenizer = build_gpt(&["x"].into(), &metadata).unwrap();
         let input = "it's 1234567\n  A";
         let mut pretokenized = tokenizers::PreTokenizedString::from(input);
         tokenizer
@@ -749,15 +748,13 @@ mod tests {
             ),
             (
                 "tokenizer.ggml.tokens".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(vec![
-                    "x".into(),
-                    "<|im_end|>".into(),
-                    "Ġ".into(),
-                ])),
+                GgufMetadataValue::Array(GgufMetadataArray::String(
+                    ["x", "<|im_end|>", "Ġ"].into(),
+                )),
             ),
             (
                 "tokenizer.ggml.merges".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(vec![])),
+                GgufMetadataValue::Array(GgufMetadataArray::String([].into())),
             ),
         ]);
         let tokenizer = from_metadata(&metadata).unwrap().unwrap().tokenizer;
@@ -780,10 +777,10 @@ mod tests {
             ),
             (
                 "tokenizer.ggml.merges".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(vec![])),
+                GgufMetadataValue::Array(GgufMetadataArray::String([].into())),
             ),
         ]);
-        let tokenizer = build_gpt(&["x".into()], &metadata).unwrap();
+        let tokenizer = build_gpt(&["x"].into(), &metadata).unwrap();
         let input = "a\u{301}b x\u{200c}y\u{200d}z 1234567";
         let mut pretokenized = tokenizers::PreTokenizedString::from(input);
         tokenizer
@@ -823,27 +820,18 @@ mod tests {
             ),
             (
                 "tokenizer.ggml.tokens".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(vec![
-                    "<eos>".into(),
-                    "h".into(),
-                    "e".into(),
-                    "l".into(),
-                    "o".into(),
-                    "he".into(),
-                    "ll".into(),
-                    "hell".into(),
-                    "hello".into(),
-                    "<eos2>".into(),
-                ])),
+                GgufMetadataValue::Array(GgufMetadataArray::String(
+                    [
+                        "<eos>", "h", "e", "l", "o", "he", "ll", "hell", "hello", "<eos2>",
+                    ]
+                    .into(),
+                )),
             ),
             (
                 "tokenizer.ggml.merges".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(vec![
-                    "h e".into(),
-                    "l l".into(),
-                    "he ll".into(),
-                    "hell o".into(),
-                ])),
+                GgufMetadataValue::Array(GgufMetadataArray::String(
+                    ["h e", "l l", "he ll", "hell o"].into(),
+                )),
             ),
             (
                 "tokenizer.ggml.eos_token_id".into(),
@@ -884,15 +872,11 @@ mod tests {
             ),
             (
                 "tokenizer.ggml.tokens".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(
-                    tokens.map(str::to_owned).to_vec(),
-                )),
+                GgufMetadataValue::Array(GgufMetadataArray::String(tokens.into())),
             ),
             (
                 "tokenizer.ggml.merges".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(
-                    merges.map(str::to_owned).to_vec(),
-                )),
+                GgufMetadataValue::Array(GgufMetadataArray::String(merges.into())),
             ),
         ]);
         let tokenizer = from_metadata(&metadata).unwrap().unwrap().tokenizer;
@@ -921,14 +905,11 @@ mod tests {
             ),
             (
                 "tokenizer.ggml.tokens".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(vec![
-                    "<eos>".into(),
-                    "a".into(),
-                ])),
+                GgufMetadataValue::Array(GgufMetadataArray::String(["<eos>", "a"].into())),
             ),
             (
                 "tokenizer.ggml.merges".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(vec![])),
+                GgufMetadataValue::Array(GgufMetadataArray::String([].into())),
             ),
         ]);
         let tokenizer = from_metadata(&metadata).unwrap().unwrap().tokenizer;
@@ -952,7 +933,7 @@ mod tests {
             (
                 "tokenizer.ggml.tokens".into(),
                 GgufMetadataValue::Array(GgufMetadataArray::String(
-                    ["a", "b", "ab", "[PAD3]"].map(str::to_owned).to_vec(),
+                    ["a", "b", "ab", "[PAD3]"].into(),
                 )),
             ),
             (
@@ -961,7 +942,7 @@ mod tests {
             ),
             (
                 "tokenizer.ggml.merges".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(Vec::new())),
+                GgufMetadataValue::Array(GgufMetadataArray::String([].into())),
             ),
         ]);
         let tokenizer = from_metadata(&metadata).unwrap().unwrap().tokenizer;
@@ -988,11 +969,11 @@ mod tests {
                 ),
                 (
                     "tokenizer.ggml.tokens".into(),
-                    GgufMetadataValue::Array(GgufMetadataArray::String(vec!["a".into()])),
+                    GgufMetadataValue::Array(GgufMetadataArray::String(["a"].into())),
                 ),
                 (
                     "tokenizer.ggml.merges".into(),
-                    GgufMetadataValue::Array(GgufMetadataArray::String(vec![])),
+                    GgufMetadataValue::Array(GgufMetadataArray::String([].into())),
                 ),
             ]);
             let tokenizer = from_metadata(&metadata).unwrap().unwrap().tokenizer;
@@ -1038,7 +1019,7 @@ mod tests {
             ),
             (
                 "tokenizer.ggml.tokens".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(tokens)),
+                GgufMetadataValue::Array(GgufMetadataArray::String(tokens.into_iter().collect())),
             ),
             (
                 "tokenizer.ggml.token_type".into(),
@@ -1047,9 +1028,7 @@ mod tests {
             (
                 "tokenizer.ggml.merges".into(),
                 GgufMetadataValue::Array(GgufMetadataArray::String(
-                    ["a b", "\u{cc} \u{123}", &format!("a {mark}")]
-                        .map(str::to_owned)
-                        .to_vec(),
+                    ["a b", "\u{cc} \u{123}", &format!("a {mark}")].into(),
                 )),
             ),
         ]);
@@ -1129,19 +1108,13 @@ mod tests {
         metadata.insert(
             "tokenizer.ggml.tokens".into(),
             GgufMetadataValue::Array(GgufMetadataArray::String(
-                ["<unk>", "▁", "a", "b", "ab", "▁ab", "ab▁ab", "\n", "\n\n"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
+                ["<unk>", "▁", "a", "b", "ab", "▁ab", "ab▁ab", "\n", "\n\n"].into(),
             )),
         );
         metadata.insert(
             "tokenizer.ggml.merges".into(),
             GgufMetadataValue::Array(GgufMetadataArray::String(
-                ["a b", "▁ ab", "ab ▁ab", "\n \n"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
+                ["a b", "▁ ab", "ab ▁ab", "\n \n"].into(),
             )),
         );
         metadata.insert(
@@ -1203,16 +1176,9 @@ mod tests {
             ),
             (
                 "tokenizer.ggml.tokens".into(),
-                GgufMetadataValue::Array(GgufMetadataArray::String(vec![
-                    "<unk>".into(),
-                    "▁".into(),
-                    "h".into(),
-                    "i".into(),
-                    "hi".into(),
-                    "▁hi".into(),
-                    "\n".into(),
-                    "\n\n".into(),
-                ])),
+                GgufMetadataValue::Array(GgufMetadataArray::String(
+                    ["<unk>", "▁", "h", "i", "hi", "▁hi", "\n", "\n\n"].into(),
+                )),
             ),
             (
                 "tokenizer.ggml.scores".into(),

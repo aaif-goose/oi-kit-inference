@@ -73,6 +73,74 @@ pub enum MetadataValue {
     Float64(f64),
 }
 
+/// Ordered GGUF strings, stored as shared UTF-8 bytes with one boundary per entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataStrings(std::sync::Arc<StringTable>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct StringTable {
+    text: Box<str>,
+    offsets: Vec<usize>,
+}
+
+impl MetadataStrings {
+    /// Offsets start at zero and end at each successive string's UTF-8 boundary.
+    pub(crate) fn from_parts(text: String, offsets: Vec<usize>) -> Self {
+        Self(std::sync::Arc::new(StringTable {
+            text: text.into_boxed_str(),
+            offsets,
+        }))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.offsets.len() - 1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, index: usize) -> Option<&str> {
+        let bounds = self.0.offsets.get(index..)?.first_chunk::<2>()?;
+        Some(&self.0.text[bounds[0]..bounds[1]])
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &str> + DoubleEndedIterator {
+        self.0
+            .offsets
+            .windows(2)
+            .map(|bounds| &self.0.text[bounds[0]..bounds[1]])
+    }
+}
+
+impl std::ops::Index<usize> for MetadataStrings {
+    type Output = str;
+
+    fn index(&self, index: usize) -> &str {
+        self.get(index).expect("GGUF string index out of bounds")
+    }
+}
+
+impl<S: AsRef<str>> FromIterator<S> for MetadataStrings {
+    fn from_iter<I: IntoIterator<Item = S>>(values: I) -> Self {
+        let values = values.into_iter();
+        let mut offsets = Vec::with_capacity(values.size_hint().0.saturating_add(1));
+        let mut text = String::new();
+        offsets.push(0);
+        for value in values {
+            text.push_str(value.as_ref());
+            offsets.push(text.len());
+        }
+        Self::from_parts(text, offsets)
+    }
+}
+
+impl<const N: usize> From<[&str; N]> for MetadataStrings {
+    fn from(values: [&str; N]) -> Self {
+        values.into_iter().collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataArray {
     Uint8(Vec<u8>),
@@ -83,7 +151,7 @@ pub enum MetadataArray {
     Int32(Vec<i32>),
     Float32(Vec<f32>),
     Bool(Vec<bool>),
-    String(Vec<String>),
+    String(MetadataStrings),
     Array(Vec<MetadataArray>),
     Uint64(Vec<u64>),
     Int64(Vec<i64>),
@@ -111,7 +179,7 @@ impl MetadataArray {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    pub fn as_strings(&self) -> Option<&[String]> {
+    pub fn as_strings(&self) -> Option<&MetadataStrings> {
         if let Self::String(v) = self {
             Some(v)
         } else {
@@ -186,7 +254,7 @@ impl MetadataValue {
             None
         }
     }
-    pub fn as_strings(&self) -> Option<&[String]> {
+    pub fn as_strings(&self) -> Option<&MetadataStrings> {
         self.as_array()?.as_strings()
     }
     pub fn as_bool(&self) -> Option<bool> {

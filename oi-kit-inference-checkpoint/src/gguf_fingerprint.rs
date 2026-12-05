@@ -217,7 +217,7 @@ fn array_hash(digest: &mut Sha256, value: &MetadataArray) {
         MetadataArray::String(x) => {
             digest.update([8]);
             count(digest, x.len());
-            for value in x {
+            for value in x.iter() {
                 string(digest, value);
             }
         }
@@ -276,7 +276,7 @@ mod tests {
             ),
             (
                 "tokenizer.ggml.tokens".into(),
-                MetadataValue::Array(MetadataArray::String(vec!["one".into(), "two".into()])),
+                MetadataValue::Array(MetadataArray::String(["one", "two"].into())),
             ),
             ("fixture.norm_epsilon".into(), MetadataValue::Float32(1e-5)),
         ]);
@@ -314,7 +314,7 @@ mod tests {
         );
         metadata.insert(
             "tokenizer.ggml.tokens".into(),
-            MetadataValue::Array(MetadataArray::String(vec!["one".into(), "changed".into()])),
+            MetadataValue::Array(MetadataArray::String(["one", "changed"].into())),
         );
         write(&original, &metadata, &[a, b], 32);
         assert_ne!(
@@ -323,7 +323,7 @@ mod tests {
         );
         metadata.insert(
             "tokenizer.ggml.tokens".into(),
-            MetadataValue::Array(MetadataArray::String(vec!["one".into(), "two".into()])),
+            MetadataValue::Array(MetadataArray::String(["one", "two"].into())),
         );
         let mut changed = packed.clone();
         changed[17] ^= 1;

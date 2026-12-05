@@ -326,7 +326,7 @@ fn validate_split_backbone_tokenizer(
         }
         let mut hash = Sha256::new();
         hash.update((count as u64).to_le_bytes());
-        for value in values {
+        for value in values.iter() {
             hash.update((value.len() as u64).to_le_bytes());
             hash.update(value.as_bytes());
         }

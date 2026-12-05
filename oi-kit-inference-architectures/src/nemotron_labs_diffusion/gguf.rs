@@ -358,10 +358,10 @@ impl TextGgufPlan {
             .and_then(MetadataValue::as_strings)
             .ok_or_else(|| invalid("missing complete GGUF vocabulary".into()))?;
         if tokens.len() != if provenance.vlm { 131073 } else { 131072 }
-            || tokens[1] != "<s>"
-            || tokens[11] != "<|im_end|>"
-            || tokens[100] != "<SPECIAL_100>"
-            || (provenance.vlm && tokens[131072] != "|<MASK>|")
+            || &tokens[1] != "<s>"
+            || &tokens[11] != "<|im_end|>"
+            || &tokens[100] != "<SPECIAL_100>"
+            || (provenance.vlm && &tokens[131072] != "|<MASK>|")
         {
             return Err(invalid(
                 "GGUF vocabulary extent or reserved identities disagree".into(),

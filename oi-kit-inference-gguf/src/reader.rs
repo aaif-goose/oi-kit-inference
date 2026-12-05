@@ -1267,7 +1267,32 @@ impl<R: Read> Parser<'_, R> {
                 }
                 MetadataArray::Bool(v)
             }
-            8 => vals!(String, self.string()),
+            8 => {
+                let mut bytes = Vec::new();
+                let mut offsets = Vec::with_capacity(
+                    n.checked_add(1)
+                        .ok_or(Error::Overflow("string array offsets"))?,
+                );
+                offsets.push(0);
+                for _ in 0..n {
+                    let start = bytes.len();
+                    let end = start
+                        .checked_add(self.string_len()?)
+                        .ok_or(Error::Overflow("string array bytes"))?;
+                    bytes.resize(end, 0);
+                    self.exact(&mut bytes[start..])?;
+                    offsets.push(end);
+                }
+                let text = String::from_utf8(bytes)
+                    .map_err(|e| Error::InvalidHeader(format!("invalid UTF-8 string: {e}")))?;
+                // Adjacent malformed entries can form valid UTF-8 when joined.
+                if offsets.iter().any(|&offset| !text.is_char_boundary(offset)) {
+                    return Err(Error::InvalidHeader(
+                        "GGUF string ends inside a UTF-8 character".into(),
+                    ));
+                }
+                MetadataArray::String(crate::MetadataStrings::from_parts(text, offsets))
+            }
             9 => vals!(Array, self.array(depth + 1)),
             10 => vals!(Uint64, self.u64()),
             11 => vals!(Int64, self.u64().map(|v| v as i64)),
