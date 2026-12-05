@@ -30,12 +30,14 @@ thread_local! {
     static VECTOR_KERNELS: RefCell<Option<RecurrentScanKernel>> = const { RefCell::new(None) };
 }
 
+// Each chunk materializes a full FP32 state matrix. Use the full 64-token
+// kernel for every complete chunk so only the tail needs a shorter one.
 pub(crate) const CHUNKED_SCAN: oi_kit_inference_core::recurrent::ChunkedGatedDeltaScan =
     oi_kit_inference_core::recurrent::ChunkedGatedDeltaScan {
         single_kernel_limit: 64,
         medium_limit: 256,
-        medium_chunk: std::num::NonZeroU32::new(16).unwrap(),
-        long_chunk: std::num::NonZeroU32::new(32).unwrap(),
+        medium_chunk: std::num::NonZeroU32::new(64).unwrap(),
+        long_chunk: std::num::NonZeroU32::new(64).unwrap(),
     };
 
 #[cfg(not(feature = "cuda"))]
