@@ -5,6 +5,19 @@ use oi_kit_inference_nn::{residual_streams::ResidualStreamGeometry, EmbeddingOpe
 use oi_kit_inference_runtime::speculative::PredictionModule;
 use oi_kit_inference_runtime::{RuntimeState, TensorParallelParameterProvider};
 
+/// Draft tokens per round of a one-layer head. The released head has one
+/// layer trained over several steps and is applied repeatedly; a head with
+/// more layers drafts one token per layer, without reuse.
+const SINGLE_LAYER_DRAFT_CAPACITY: usize = 3;
+
+pub(crate) fn draft_capacity(layers: usize) -> usize {
+    if layers == 1 {
+        SINGLE_LAYER_DRAFT_CAPACITY
+    } else {
+        layers
+    }
+}
+
 /// Target-owned vocabulary access for prediction. The target session keeps these
 /// physical parameters resident across the complete prediction operation.
 pub trait Qwen4PredictionTarget<B: GroupedNeuralBackend + DistributedNeuralBackend> {
@@ -370,19 +383,22 @@ where
         A: oi_kit_inference_runtime::LayeredArchitecture<B, S, Error = oi_kit_inference_nn::Error>,
         I: PredictionOperationInvoker<A, B, S>,
     {
+        // Draft steps beyond a one-layer head reuse its layer; each step
+        // appends one position to the layer's own state.
         let count = self.units.len();
-        let unit = self.units.get_mut(draft_index).ok_or_else(|| {
-            I::invalid(format!(
-                "prediction depth {draft_index} exceeds {count} units"
-            ))
-        })?;
+        if count == 0 || draft_index >= draft_capacity(count) {
+            return Err(I::invalid(format!(
+                "draft step {draft_index} exceeds the prediction capacity"
+            )));
+        }
+        let depth = draft_index % count;
         invoker
             .invoke(Qwen4PredictionOperation::<B, M, P> {
-                unit,
+                unit: &mut self.units[depth],
                 shared: &mut self.shared,
                 hidden,
                 tokens: token,
-                depth: draft_index,
+                depth,
                 state: lane,
                 provider: &mut self.provider,
                 observer,
@@ -777,14 +793,17 @@ pub(crate) fn speculative_contract(
         ));
     }
     let geometry = spec.shared.fusion.geometry;
-    let depth = NonZeroUsize::new(spec.units.len())
-        .ok_or_else(|| invalid("prediction depth must be positive"))?;
+    if spec.units.is_empty() {
+        return Err(invalid("prediction depth must be positive"));
+    }
+    let capacity = NonZeroUsize::new(draft_capacity(spec.units.len()))
+        .expect("the draft capacity is positive");
     let state = spec.state_layout().map_err(|e| invalid(e.to_string()))?;
     finish_embedded_speculative_contract(
         EmbeddedFamilyContract {
             family: "qwen4-exp-mtp",
             class: SpeculativeStrategyClass::EmbeddedSequential,
-            architecture_capacity: depth,
+            architecture_capacity: capacity,
             capture: EmbeddedCaptureContract::Single {
                 path: "target.final_residual".into(),
                 shape: vec![

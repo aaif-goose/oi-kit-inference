@@ -18,7 +18,9 @@ mod qwen4_exp;
 pub use oi_kit_inference_runtime::speculative::{
     PredictionConstructionError, PreparedRoutedPrediction,
 };
-pub(crate) use qwen4_exp::speculative_contract as qwen4_speculative_contract;
+pub(crate) use qwen4_exp::{
+    draft_capacity as qwen4_draft_capacity, speculative_contract as qwen4_speculative_contract,
+};
 pub use qwen4_exp::{
     MaterializedQwen4Prediction, PreparedQwen4PredictionWeights, Qwen4PredictionTarget,
 };
