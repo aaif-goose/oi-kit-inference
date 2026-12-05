@@ -28,25 +28,25 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-struct Transform {
+pub(super) struct Transform {
     offset: bool,
     neg_log: bool,
     heads: Option<(usize, usize)>, // axis and unchanged prefix
     reshape: Option<Vec<usize>>,
 }
 #[derive(Clone)]
-struct Entry {
-    physical: String,
-    canonical: String,
-    shape: Vec<usize>,
-    scope: ParameterScope,
+pub(super) struct Entry {
+    pub(super) physical: String,
+    pub(super) canonical: String,
+    pub(super) shape: Vec<usize>,
+    pub(super) scope: ParameterScope,
     expert: bool,
-    transform: Transform,
+    pub(super) transform: Transform,
     /// Output-row range inside a merged physical tensor.
-    rows: Option<(usize, usize)>,
+    pub(super) rows: Option<(usize, usize)>,
 }
 impl Entry {
-    fn new(
+    pub(super) fn new(
         physical: impl Into<String>,
         canonical: impl Into<String>,
         shape: Vec<usize>,
@@ -62,7 +62,7 @@ impl Entry {
             rows: None,
         }
     }
-    fn offset(mut self) -> Self {
+    pub(super) fn offset(mut self) -> Self {
         self.transform.offset = true;
         self
     }
@@ -166,42 +166,7 @@ fn entries(parameters: &TargetParameters) -> Result<Vec<Entry>, String> {
             ));
         }
     }
-    let residual = |e: &mut Vec<Entry>,
-                    physical: &str,
-                    spec: &oi_kit_inference_nn::residual_streams::GatedResidualSpec,
-                    scope|
-     -> Result<(), String> {
-        for parameter in spec
-            .normalization
-            .logical_parameters()
-            .map_err(|e| e.to_string())?
-        {
-            e.push(
-                Entry::new(
-                    format!("{physical}_norm.weight"),
-                    parameter.parameter.id.to_string(),
-                    parameter.shape,
-                    scope,
-                )
-                .offset(),
-            );
-        }
-        for (suffix, projection) in [("down", &spec.down), ("up", &spec.up)]
-            .into_iter()
-            .chain(spec.injection.as_ref().map(|p| ("inject", p)))
-        {
-            for parameter in projection.logical_parameters().map_err(|e| e.to_string())? {
-                e.push(Entry::new(
-                    format!("{physical}_{suffix}.weight"),
-                    parameter.parameter.id.to_string(),
-                    parameter.shape,
-                    scope,
-                ));
-            }
-        }
-        Ok(())
-    };
-    residual(
+    residual_entries(
         &mut e,
         "output_hc",
         &statics.readout,
@@ -217,148 +182,8 @@ fn entries(parameters: &TargetParameters) -> Result<Vec<Entry>, String> {
             continue;
         };
         let l = *l;
-        let scope = ParameterScope::Target(l);
         let p = format!("blk.{l}");
-        let mixer_residual = match mixer {
-            MixerParameters::Recurrent(spec) => &spec.residual,
-            MixerParameters::Indexed { residual, .. } => residual,
-        };
-        residual(&mut e, &format!("{p}.hc_attn"), mixer_residual, scope)?;
-        residual(
-            &mut e,
-            &format!("{p}.hc_ffn"),
-            &feed_forward.residual,
-            scope,
-        )?;
-        match mixer {
-            MixerParameters::Recurrent(sublayer) => {
-                let spec = &sublayer.mixer;
-                let key_prefix = spec.geometry.qkv_ranges().map_err(|e| e.to_string())?[2].start;
-                for (physical, projection, axis, prefix) in [
-                    ("attn_qkv", &spec.input_qkv, 0, key_prefix),
-                    ("attn_gate", &spec.input_gate, 0, 0),
-                    ("ssm_alpha", &spec.input_decay, 0, 0),
-                    ("ssm_beta", &spec.input_beta, 0, 0),
-                    ("ssm_out", &spec.output, 1, 0),
-                ] {
-                    for parameter in projection.logical_parameters().map_err(|e| e.to_string())? {
-                        e.push(
-                            Entry::new(
-                                format!("{p}.{physical}.weight"),
-                                parameter.parameter.id.to_string(),
-                                parameter.shape,
-                                scope,
-                            )
-                            .heads(axis, prefix),
-                        );
-                    }
-                }
-                for parameter in spec
-                    .convolution
-                    .logical_parameters()
-                    .map_err(|e| e.to_string())?
-                {
-                    e.push(
-                        Entry::new(
-                            format!("{p}.ssm_conv1d.weight"),
-                            parameter.parameter.id.to_string(),
-                            vec![parameter.shape[0], parameter.shape[2]],
-                            scope,
-                        )
-                        .heads(0, key_prefix)
-                        .reshape(parameter.shape),
-                    );
-                }
-                let declarations = spec.logical_parameters().map_err(|e| e.to_string())?;
-                for (physical, parameter, heads, neg_log) in [
-                    ("ssm_dt.bias", &spec.decay_bias, true, false),
-                    ("ssm_a", &spec.transition, true, true),
-                    ("ssm_norm.weight", &spec.normalization_weight, false, false),
-                ] {
-                    let declaration = declarations
-                        .iter()
-                        .find(|d| d.parameter.id == parameter.id)
-                        .ok_or_else(|| {
-                            format!("unresolved recurrent source slot {}", parameter.id)
-                        })?;
-                    let mut entry = Entry::new(
-                        format!("{p}.{physical}"),
-                        parameter.id.to_string(),
-                        declaration.shape.clone(),
-                        scope,
-                    );
-                    if heads {
-                        entry = entry.heads(0, 0);
-                    }
-                    if neg_log {
-                        entry = entry.neg_log();
-                    }
-                    e.push(entry);
-                }
-            }
-            MixerParameters::Indexed { parameters, .. } => {
-                use oi_kit_inference_nn::{DeclareLogicalParameters, LogicalParameterRole};
-                for (physical, projection) in ["attn_q", "attn_k", "attn_v", "attn_output"]
-                    .into_iter()
-                    .zip(parameters.projection.projections())
-                {
-                    for parameter in projection.logical_parameters().map_err(|e| e.to_string())? {
-                        if parameter.role == LogicalParameterRole::LinearWeight {
-                            e.push(Entry::new(
-                                format!("{p}.{physical}.weight"),
-                                parameter.parameter.id.to_string(),
-                                parameter.shape,
-                                scope,
-                            ));
-                        }
-                    }
-                }
-                for (physical, source) in ["indexer.q_proj", "indexer.k_proj"]
-                    .into_iter()
-                    .zip(indexer_sources(parameters)?)
-                {
-                    e.push(Entry::new(
-                        format!("{p}.{physical}.weight"),
-                        source.canonical,
-                        source.shape,
-                        scope,
-                    ));
-                }
-                for (physical, norm) in [
-                    ("attn_q_norm", &parameters.query_norm),
-                    ("attn_k_norm", &parameters.key_norm),
-                    ("indexer.q_norm", &parameters.index_query_norm),
-                    ("indexer.k_norm", &parameters.index_key_norm),
-                ] {
-                    for parameter in norm.logical_parameters().map_err(|e| e.to_string())? {
-                        e.push(
-                            Entry::new(
-                                format!("{p}.{physical}.weight"),
-                                parameter.parameter.id.to_string(),
-                                parameter.shape,
-                                scope,
-                            )
-                            .offset(),
-                        );
-                    }
-                }
-                for (physical, projection) in ["attn_q", "attn_k", "attn_v"]
-                    .into_iter()
-                    .zip(parameters.projection.projections())
-                {
-                    for parameter in projection.logical_parameters().map_err(|e| e.to_string())? {
-                        if parameter.role == LogicalParameterRole::LinearBias {
-                            e.push(Entry::new(
-                                format!("{p}.{physical}.bias"),
-                                parameter.parameter.id.to_string(),
-                                parameter.shape,
-                                scope,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
+        block_entries(&mut e, &p, mixer, feed_forward, ParameterScope::Target(l))?;
         if let Some(parameters) = parameters.units.iter().find_map(|unit| match unit {
             UnitParameters::Lexical { layer, parameters } if *layer == l => Some(parameters),
             _ => None,
@@ -410,55 +235,239 @@ fn entries(parameters: &TargetParameters) -> Result<Vec<Entry>, String> {
                 );
             }
         }
-        use oi_kit_inference_nn::DeclareLogicalParameters;
-        let parameters = &feed_forward.feed_forward.parameters;
-        for parameter in parameters
-            .routed
-            .selector
-            .logical_parameters()
-            .map_err(|e| e.to_string())?
-        {
+    }
+    Ok(e)
+}
+
+/// Normalization and projections of one gated residual mixer site.
+pub(super) fn residual_entries(
+    e: &mut Vec<Entry>,
+    physical: &str,
+    spec: &oi_kit_inference_nn::residual_streams::GatedResidualSpec,
+    scope: ParameterScope,
+) -> Result<(), String> {
+    use oi_kit_inference_nn::DeclareLogicalParameters;
+    for parameter in spec
+        .normalization
+        .logical_parameters()
+        .map_err(|e| e.to_string())?
+    {
+        e.push(
+            Entry::new(
+                format!("{physical}_norm.weight"),
+                parameter.parameter.id.to_string(),
+                parameter.shape,
+                scope,
+            )
+            .offset(),
+        );
+    }
+    for (suffix, projection) in [("down", &spec.down), ("up", &spec.up)]
+        .into_iter()
+        .chain(spec.injection.as_ref().map(|p| ("inject", p)))
+    {
+        for parameter in projection.logical_parameters().map_err(|e| e.to_string())? {
             e.push(Entry::new(
-                format!("{p}.ffn_gate_inp.weight"),
+                format!("{physical}_{suffix}.weight"),
                 parameter.parameter.id.to_string(),
                 parameter.shape,
                 scope,
             ));
         }
-        for (physical, projection) in [
-            ("gate_inp_shexp", &parameters.shared_gate),
-            ("gate_shexp", &parameters.shared.gate),
-            ("up_shexp", &parameters.shared.up),
-            ("down_shexp", &parameters.shared.down),
-        ] {
-            for parameter in projection.logical_parameters().map_err(|e| e.to_string())? {
+    }
+    Ok(())
+}
+
+/// Mixer, residual and feed-forward tensors of one decoder block stored
+/// under the physical prefix `p` (`blk.N`).
+pub(super) fn block_entries(
+    e: &mut Vec<Entry>,
+    p: &str,
+    mixer: &MixerParameters,
+    feed_forward: &crate::qwen4_exp::feed_forward::FeedForwardSublayerSpec,
+    scope: ParameterScope,
+) -> Result<(), String> {
+    let mixer_residual = match mixer {
+        MixerParameters::Recurrent(spec) => &spec.residual,
+        MixerParameters::Indexed { residual, .. } => residual,
+    };
+    residual_entries(e, &format!("{p}.hc_attn"), mixer_residual, scope)?;
+    residual_entries(e, &format!("{p}.hc_ffn"), &feed_forward.residual, scope)?;
+    match mixer {
+        MixerParameters::Recurrent(sublayer) => {
+            let spec = &sublayer.mixer;
+            let key_prefix = spec.geometry.qkv_ranges().map_err(|e| e.to_string())?[2].start;
+            for (physical, projection, axis, prefix) in [
+                ("attn_qkv", &spec.input_qkv, 0, key_prefix),
+                ("attn_gate", &spec.input_gate, 0, 0),
+                ("ssm_alpha", &spec.input_decay, 0, 0),
+                ("ssm_beta", &spec.input_beta, 0, 0),
+                ("ssm_out", &spec.output, 1, 0),
+            ] {
+                for parameter in projection.logical_parameters().map_err(|e| e.to_string())? {
+                    e.push(
+                        Entry::new(
+                            format!("{p}.{physical}.weight"),
+                            parameter.parameter.id.to_string(),
+                            parameter.shape,
+                            scope,
+                        )
+                        .heads(axis, prefix),
+                    );
+                }
+            }
+            for parameter in spec
+                .convolution
+                .logical_parameters()
+                .map_err(|e| e.to_string())?
+            {
+                e.push(
+                    Entry::new(
+                        format!("{p}.ssm_conv1d.weight"),
+                        parameter.parameter.id.to_string(),
+                        vec![parameter.shape[0], parameter.shape[2]],
+                        scope,
+                    )
+                    .heads(0, key_prefix)
+                    .reshape(parameter.shape),
+                );
+            }
+            let declarations = spec.logical_parameters().map_err(|e| e.to_string())?;
+            for (physical, parameter, heads, neg_log) in [
+                ("ssm_dt.bias", &spec.decay_bias, true, false),
+                ("ssm_a", &spec.transition, true, true),
+                ("ssm_norm.weight", &spec.normalization_weight, false, false),
+            ] {
+                let declaration = declarations
+                    .iter()
+                    .find(|d| d.parameter.id == parameter.id)
+                    .ok_or_else(|| format!("unresolved recurrent source slot {}", parameter.id))?;
+                let mut entry = Entry::new(
+                    format!("{p}.{physical}"),
+                    parameter.id.to_string(),
+                    declaration.shape.clone(),
+                    scope,
+                );
+                if heads {
+                    entry = entry.heads(0, 0);
+                }
+                if neg_log {
+                    entry = entry.neg_log();
+                }
+                e.push(entry);
+            }
+        }
+        MixerParameters::Indexed { parameters, .. } => {
+            use oi_kit_inference_nn::{DeclareLogicalParameters, LogicalParameterRole};
+            for (physical, projection) in ["attn_q", "attn_k", "attn_v", "attn_output"]
+                .into_iter()
+                .zip(parameters.projection.projections())
+            {
+                for parameter in projection.logical_parameters().map_err(|e| e.to_string())? {
+                    if parameter.role == LogicalParameterRole::LinearWeight {
+                        e.push(Entry::new(
+                            format!("{p}.{physical}.weight"),
+                            parameter.parameter.id.to_string(),
+                            parameter.shape,
+                            scope,
+                        ));
+                    }
+                }
+            }
+            for (physical, source) in ["indexer.q_proj", "indexer.k_proj"]
+                .into_iter()
+                .zip(indexer_sources(parameters)?)
+            {
                 e.push(Entry::new(
-                    format!("{p}.ffn_{physical}.weight"),
-                    parameter.parameter.id.to_string(),
-                    parameter.shape,
+                    format!("{p}.{physical}.weight"),
+                    source.canonical,
+                    source.shape,
                     scope,
                 ));
             }
-        }
-        for (physical, source) in ["gate", "up", "down"]
-            .into_iter()
-            .zip(super::experts::sources(
-                &feed_forward.feed_forward.parameters.routed.experts,
-                super::experts::SourceLayout::SplitBanks,
-            )?)
-        {
-            e.push(
-                Entry::new(
-                    format!("{p}.ffn_{physical}_exps.weight"),
-                    source.name,
-                    source.shape,
-                    scope,
-                )
-                .expert(),
-            );
+            for (physical, norm) in [
+                ("attn_q_norm", &parameters.query_norm),
+                ("attn_k_norm", &parameters.key_norm),
+                ("indexer.q_norm", &parameters.index_query_norm),
+                ("indexer.k_norm", &parameters.index_key_norm),
+            ] {
+                for parameter in norm.logical_parameters().map_err(|e| e.to_string())? {
+                    e.push(
+                        Entry::new(
+                            format!("{p}.{physical}.weight"),
+                            parameter.parameter.id.to_string(),
+                            parameter.shape,
+                            scope,
+                        )
+                        .offset(),
+                    );
+                }
+            }
+            for (physical, projection) in ["attn_q", "attn_k", "attn_v"]
+                .into_iter()
+                .zip(parameters.projection.projections())
+            {
+                for parameter in projection.logical_parameters().map_err(|e| e.to_string())? {
+                    if parameter.role == LogicalParameterRole::LinearBias {
+                        e.push(Entry::new(
+                            format!("{p}.{physical}.bias"),
+                            parameter.parameter.id.to_string(),
+                            parameter.shape,
+                            scope,
+                        ));
+                    }
+                }
+            }
         }
     }
-    Ok(e)
+    use oi_kit_inference_nn::DeclareLogicalParameters;
+    let parameters = &feed_forward.feed_forward.parameters;
+    for parameter in parameters
+        .routed
+        .selector
+        .logical_parameters()
+        .map_err(|e| e.to_string())?
+    {
+        e.push(Entry::new(
+            format!("{p}.ffn_gate_inp.weight"),
+            parameter.parameter.id.to_string(),
+            parameter.shape,
+            scope,
+        ));
+    }
+    for (physical, projection) in [
+        ("gate_inp_shexp", &parameters.shared_gate),
+        ("gate_shexp", &parameters.shared.gate),
+        ("up_shexp", &parameters.shared.up),
+        ("down_shexp", &parameters.shared.down),
+    ] {
+        for parameter in projection.logical_parameters().map_err(|e| e.to_string())? {
+            e.push(Entry::new(
+                format!("{p}.ffn_{physical}.weight"),
+                parameter.parameter.id.to_string(),
+                parameter.shape,
+                scope,
+            ));
+        }
+    }
+    for (physical, source) in ["gate", "up", "down"]
+        .into_iter()
+        .zip(super::experts::sources(
+            &feed_forward.feed_forward.parameters.routed.experts,
+            super::experts::SourceLayout::SplitBanks,
+        )?)
+    {
+        e.push(
+            Entry::new(
+                format!("{p}.ffn_{physical}_exps.weight"),
+                source.name,
+                source.shape,
+                scope,
+            )
+            .expert(),
+        );
+    }
+    Ok(())
 }
 /// Projections that current llama.cpp converters publish as one tensor whose
 /// output rows are the members' rows in this order.
@@ -470,7 +479,10 @@ const MERGED_ROWS: [(&str, [&str; 2]); 4] = [
 ];
 /// Points member entries at a published merged tensor and its row range. A layer
 /// must use either the merged tensor or all of its members, never both.
-fn use_merged_rows(entries: &mut [Entry], checkpoint: &Checkpoint) -> Result<(), String> {
+pub(super) fn use_merged_rows(
+    entries: &mut [Entry],
+    checkpoint: &Checkpoint,
+) -> Result<(), String> {
     let descriptors: BTreeMap<&str, _> = checkpoint
         .tensors()
         .map(|t| (t.descriptor().name.as_str(), t.descriptor()))
@@ -579,18 +591,7 @@ impl GgufTextPlan {
         let parameters = Arc::new(parameters);
         let mut entries = entries(&parameters).map_err(fail)?;
         use_merged_rows(&mut entries, checkpoint).map_err(fail)?;
-        // The published gate is [1,h]; accept its equivalent squeezed vector too.
-        for entry in &mut entries {
-            if entry.canonical.ends_with(".shared_expert_gate.weight")
-                && checkpoint.tensors().any(|t| {
-                    t.descriptor().name == entry.physical
-                        && t.descriptor().row_major_shape() == [entry.shape[1] as u64]
-                })
-            {
-                entry.transform.reshape = Some(entry.shape.clone());
-                entry.shape.remove(0);
-            }
-        }
+        squeeze_shared_gates(&mut entries, checkpoint);
         let mut decoded = Vec::new();
         // A head permutation across a GGML block requires scalar decoding before
         // reordering. Whole-block permutations keep encoded weights/companions.
@@ -613,95 +614,18 @@ impl GgufTextPlan {
                 }
             }
         }
-        // Concatenated Q/K and gate/up matrices must have one exact encoding.
-        // Differently encoded inputs get bounded F32 views, never a full bank read.
-        for layer in parameters.units.iter().filter_map(|unit| match unit {
-            UnitParameters::Decoder { layer, .. } => Some(*layer),
-            _ => None,
-        }) {
-            for pair in [
-                [
-                    format!("blk.{layer}.indexer.q_proj.weight"),
-                    format!("blk.{layer}.indexer.k_proj.weight"),
-                ],
-                [
-                    format!("blk.{layer}.ffn_gate_exps.weight"),
-                    format!("blk.{layer}.ffn_up_exps.weight"),
-                ],
-            ] {
-                let ts: Vec<_> = pair
-                    .iter()
-                    .filter_map(|name| {
-                        checkpoint.shards().iter().find_map(|s| {
-                            s.tensors()
-                                .iter()
-                                .find(|t| t.descriptor().name == *name)
-                                .map(|t| (s, t))
-                        })
-                    })
-                    .collect();
-                if ts.len() == 2
-                    && (crate::linear_format::gguf_tensor_format(ts[0].1, ts[0].0.endian())
-                        != crate::linear_format::gguf_tensor_format(ts[1].1, ts[1].0.endian())
-                        || ts[0].1.outputs()[0].dtype != ts[1].1.outputs()[0].dtype)
-                {
-                    for (_, t) in ts {
-                        if t.descriptor()
-                            .ggml_type
-                            .block_and_bytes()
-                            .map_err(|e| fail(e.to_string()))?
-                            .0
-                            > 1
-                        {
-                            decoded.push(t.descriptor().name.clone());
-                        }
-                    }
-                }
-            }
-        }
+        decoded.extend(mixed_pairs(
+            checkpoint,
+            parameters.units.iter().filter_map(|unit| match unit {
+                UnitParameters::Decoder { layer, .. } => Some(format!("blk.{layer}")),
+                _ => None,
+            }),
+        )?);
         let checkpoint = checkpoint
             .clone()
             .into_tensor_representation(decoded, QuantizedTensorRepresentation::DecodedF32)
             .map_err(|e| fail(e.to_string()))?;
-        let mut merged_shapes = BTreeMap::<&str, Vec<usize>>::new();
-        for e in &entries {
-            if let Some((_, end)) = e.rows {
-                let shape = merged_shapes
-                    .entry(&e.physical)
-                    .or_insert_with(|| vec![0, e.shape[1]]);
-                if shape[1] != e.shape[1] {
-                    return Err(fail(format!(
-                        "{} members have different input widths",
-                        e.physical
-                    )));
-                }
-                shape[0] = shape[0].max(end);
-            }
-        }
-        let mut constraints: Vec<_> = entries
-            .iter()
-            .filter(|e| e.rows.is_none())
-            .map(|e| {
-                GgufTensorConstraint::required(
-                    &e.physical,
-                    e.shape.clone(),
-                    GgufTypeConstraint::OperationClass(
-                        if e.shape.len() == 1 || e.transform.reshape.is_some() {
-                            TensorOperation::Dense
-                        } else {
-                            TensorOperation::Matrix
-                        },
-                    ),
-                )
-            })
-            .collect();
-        constraints.extend(merged_shapes.into_iter().map(|(physical, shape)| {
-            GgufTensorConstraint::required(
-                physical,
-                shape,
-                GgufTypeConstraint::OperationClass(TensorOperation::Matrix),
-            )
-        }));
+        let mut constraints = entry_constraints(&entries)?;
         constraints.push(table.constraint().clone());
         // All owners share one physical source; each binding projects its exact keys.
         let plan = GgufCheckpointPlan::new(
@@ -711,60 +635,14 @@ impl GgufTextPlan {
             CatalogPolicy::non_strict(),
         )
         .map_err(|e| fail(e.to_string()))?;
-        let mut mapped = BTreeMap::new();
-        let mut formats = BTreeMap::new();
-        for entry in &entries {
-            if let Some((shard, tensor)) = checkpoint.shards().iter().find_map(|s| {
-                s.tensors()
-                    .iter()
-                    .find(|t| t.descriptor().name == entry.physical)
-                    .map(|t| (s, t))
-            }) {
-                formats.insert(
-                    entry.canonical.clone(),
-                    crate::linear_format::gguf_tensor_format(tensor, shard.endian())
-                        .map_err(fail)?,
-                );
-                // Merged tensors keep their physical keys; recipes select member rows.
-                if entry.rows.is_none() {
-                    for output in tensor.outputs() {
-                        mapped.insert(output.name.clone(), entry.output(&output.name));
-                    }
-                }
-            }
-        }
+        let (mapped, mut formats) = entry_outputs(&entries, &checkpoint)?;
         let mapping = checkpoint
             .translated_outputs(|name| mapped.get(name).cloned().unwrap_or_else(|| name.into()))
             .map_err(|e| fail(e.to_string()))?;
         let resolution = resolve_gguf_plan(&checkpoint, &plan)
             .map_err(|e| fail(format!("GGUF text contract did not resolve: {e:?}")))?;
         let catalog = GgufCatalog::from_resolved_checkpoint(&checkpoint, &resolution, &mapping)?;
-        for unit in &parameters.units {
-            let UnitParameters::Decoder {
-                mixer,
-                feed_forward,
-                ..
-            } = unit
-            else {
-                continue;
-            };
-            let mut sources = super::experts::sources(
-                &feed_forward.feed_forward.parameters.routed.experts,
-                super::experts::SourceLayout::SplitBanks,
-            )
-            .map_err(fail)?;
-            let gate = sources.remove(0);
-            let mut links = vec![(gate.logical.to_string(), gate.name)];
-            if let MixerParameters::Indexed { parameters, .. } = mixer {
-                let [query, _] = indexer_sources(parameters).map_err(fail)?;
-                links.push((query.logical.to_string(), query.canonical));
-            }
-            for (target, member) in links {
-                if let Some(&format) = formats.get(&member) {
-                    formats.insert(target, format);
-                }
-            }
-        }
+        link_formats(&mut formats, &parameters.units)?;
         if parameters.static_parameters.head.is_none() {
             let statics = &parameters.static_parameters;
             let output = statics.output_projection();
@@ -876,106 +754,14 @@ impl GgufTextPlan {
                 "GGUF text artifact does not contain this parameter scope".into(),
             ));
         }
-        let mut result = BTreeMap::new();
-        for e in self
-            .entries
-            .iter()
-            .filter(|e| e.scope == scope && !e.expert)
-        {
-            let source = if e.rows.is_some() {
-                &e.physical
-            } else {
-                &e.canonical
-            };
-            let source_prefix = source.strip_suffix(".weight").unwrap_or(source);
-            let target_prefix = e.canonical.strip_suffix(".weight").unwrap_or(&e.canonical);
-            let keys = self.catalog.keys();
-            for key in keys.into_iter().filter(|k| {
-                k == source
-                    || (source.ends_with(".weight")
-                        && (*k == format!("{source_prefix}.scales")
-                            || *k == format!("{source_prefix}.biases")))
-            }) {
-                let mut shape = self.catalog.metadata(&key)?.logical_shape;
-                // Member rows are read directly from the merged source, together
-                // with the same rows of any scale or bias companion.
-                let selection = match e.rows {
-                    Some((start, end)) => {
-                        shape[0] = end - start;
-                        TensorSelection::Range {
-                            axis: 0,
-                            start,
-                            end,
-                        }
-                    }
-                    None => TensorSelection::Full,
-                };
-                let mut recipe = Recipe::source(&key, selection);
-                let target = if key == *source {
-                    e.canonical.clone()
-                } else {
-                    format!("{target_prefix}{}", &key[source_prefix.len()..])
-                };
-                if e.transform.neg_log {
-                    recipe = Recipe::NegLog {
-                        input: Box::new(recipe),
-                    };
-                }
-                if e.transform.offset {
-                    recipe = Recipe::SubtractOne {
-                        input: Box::new(recipe),
-                    };
-                }
-                if let Some((axis, prefix)) = e.transform.heads {
-                    recipe = crate::gated_delta::checkpoint::grouped_value_heads(
-                        recipe,
-                        &shape,
-                        axis,
-                        prefix,
-                        self.recurrent_geometry(scope)?.key_heads() as usize,
-                        self.recurrent_geometry(scope)?.value_heads() as usize,
-                    )
-                    .map_err(fail)?;
-                }
-                if let Some(shape) = &e.transform.reshape {
-                    recipe = Recipe::Reshape {
-                        input: Box::new(recipe),
-                        shape: shape.clone(),
-                    };
-                }
-                result.insert(target, recipe);
-            }
-        }
+        let mut result = role_recipes(&self.entries, &self.catalog, scope, |scope| {
+            self.recurrent_geometry(scope)
+        })?;
         if let ParameterScope::Target(l) = scope {
             if let Some((MixerParameters::Indexed { parameters, .. }, _)) =
                 self.parameters.decoder(l)
             {
-                let [query, key] = indexer_sources(parameters).map_err(fail)?;
-                let companion = |weight: &str, suffix: &str| {
-                    format!(
-                        "{}.{}",
-                        weight
-                            .strip_suffix(".weight")
-                            .expect("declared indexer weight"),
-                        suffix
-                    )
-                };
-                for suffix in ["weight", "scales", "biases"] {
-                    let q = companion(&query.canonical, suffix);
-                    let k = companion(&key.canonical, suffix);
-                    if let Some(q) = result.remove(&q) {
-                        let k = result
-                            .remove(&k)
-                            .ok_or_else(|| fail("incomplete indexer companion pair".into()))?;
-                        result.insert(
-                            companion(query.logical.as_str(), suffix),
-                            Recipe::Concatenate {
-                                axis: 0,
-                                inputs: self.uniform_inputs(vec![q, k])?,
-                            },
-                        );
-                    }
-                }
+                concat_indexer(&mut result, parameters, &self.catalog)?;
             }
         }
         if scope == ParameterScope::Static && self.parameters.static_parameters.head.is_none() {
@@ -1009,34 +795,6 @@ impl GgufTextPlan {
         ))
     }
 
-    fn uniform_inputs(&self, inputs: Vec<Recipe>) -> Result<Vec<Recipe>, PreparationError> {
-        let dtypes = inputs
-            .iter()
-            .map(|r| {
-                r.infer(&self.catalog)
-                    .map(|m| m.dtype)
-                    .map_err(|e| PreparationError::Contract(e.to_string()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if dtypes.windows(2).all(|d| d[0] == d[1]) {
-            return Ok(inputs);
-        }
-        if !dtypes
-            .iter()
-            .all(|d| matches!(d, RecipeDtype::F16 | RecipeDtype::BF16 | RecipeDtype::F32))
-        {
-            return Err(PreparationError::Contract(
-                "incompatible concatenated GGUF storage types".into(),
-            ));
-        }
-        Ok(inputs
-            .into_iter()
-            .map(|input| Recipe::Cast {
-                input: Box::new(input),
-                dtype: RecipeDtype::F32,
-            })
-            .collect())
-    }
     /// One expert selection, including every scale/bias companion; no full bank read.
     pub fn expert_recipes(
         &self,
@@ -1088,36 +846,383 @@ impl GgufTextPlan {
             .parameters
             .decoder(layer)
             .ok_or_else(|| PreparationError::Contract("expert layer is outside target".into()))?;
-        let source = feed_forward
-            .feed_forward
-            .parameters
-            .routed
-            .experts
-            .packed_parameters()?;
-        let root = super::experts::source_root(&source).map_err(PreparationError::Contract)?;
-        let mut recipes = crate::shared_routed::checkpoint::gated_expert_recipes(
+        bank_recipes(
             &self.catalog,
-            root,
-            0..source.group_count(),
-            TensorSelection::Full,
-            super::schema::aliases,
-        )
-        .map_err(PreparationError::Contract)?;
-        for recipe in recipes.values_mut() {
-            if let Recipe::Concatenate { inputs, .. } = recipe {
-                *inputs = self.uniform_inputs(std::mem::take(inputs))?;
-            }
-        }
-        self.validate_recipes(
-            recipes
-                .into_iter()
-                .map(|(name, recipe)| {
-                    super::experts::binding_target(&source, &name).map(|target| (target, recipe))
-                })
-                .collect::<Result<_, _>>()
-                .map_err(PreparationError::Contract)?,
+            &feed_forward.feed_forward.parameters.routed.experts,
         )
     }
+}
+
+/// Recipes of every non-expert entry of `scope`: the source tensor (or the
+/// member rows of a merged one) with its companions and the
+/// declared transforms.
+pub(super) fn role_recipes(
+    entries: &[Entry],
+    catalog: &GgufCatalog,
+    scope: ParameterScope,
+    recurrent_geometry: impl Fn(
+        ParameterScope,
+    )
+        -> Result<oi_kit_inference_nn::GatedDeltaHeadGeometry, PreparationError>,
+) -> Result<BTreeMap<String, Recipe>, PreparationError> {
+    let fail = |e: String| PreparationError::Contract(e);
+    let mut result = BTreeMap::new();
+    for e in entries.iter().filter(|e| e.scope == scope && !e.expert) {
+        let source = if e.rows.is_some() {
+            &e.physical
+        } else {
+            &e.canonical
+        };
+        let source_prefix = source.strip_suffix(".weight").unwrap_or(source);
+        let target_prefix = e.canonical.strip_suffix(".weight").unwrap_or(&e.canonical);
+        let keys = catalog.keys();
+        for key in keys.into_iter().filter(|k| {
+            k == source
+                || (source.ends_with(".weight")
+                    && (*k == format!("{source_prefix}.scales")
+                        || *k == format!("{source_prefix}.biases")))
+        }) {
+            let mut shape = catalog.metadata(&key)?.logical_shape;
+            // Member rows are read directly from the merged source, together
+            // with the same rows of any scale or bias companion.
+            let selection = match e.rows {
+                Some((start, end)) => {
+                    shape[0] = end - start;
+                    TensorSelection::Range {
+                        axis: 0,
+                        start,
+                        end,
+                    }
+                }
+                None => TensorSelection::Full,
+            };
+            let mut recipe = Recipe::source(&key, selection);
+            let target = if key == *source {
+                e.canonical.clone()
+            } else {
+                format!("{target_prefix}{}", &key[source_prefix.len()..])
+            };
+            if e.transform.neg_log {
+                recipe = Recipe::NegLog {
+                    input: Box::new(recipe),
+                };
+            }
+            if e.transform.offset {
+                recipe = Recipe::SubtractOne {
+                    input: Box::new(recipe),
+                };
+            }
+            if let Some((axis, prefix)) = e.transform.heads {
+                recipe = crate::gated_delta::checkpoint::grouped_value_heads(
+                    recipe,
+                    &shape,
+                    axis,
+                    prefix,
+                    recurrent_geometry(scope)?.key_heads() as usize,
+                    recurrent_geometry(scope)?.value_heads() as usize,
+                )
+                .map_err(fail)?;
+            }
+            if let Some(shape) = &e.transform.reshape {
+                recipe = Recipe::Reshape {
+                    input: Box::new(recipe),
+                    shape: shape.clone(),
+                };
+            }
+            result.insert(target, recipe);
+        }
+    }
+    Ok(result)
+}
+
+/// Replaces the published query and key projections of an indexer by the
+/// family's fused projection, with each companion concatenated alike.
+pub(super) fn concat_indexer(
+    result: &mut BTreeMap<String, Recipe>,
+    parameters: &crate::qwen4_exp::indexed::IndexedParameters,
+    catalog: &GgufCatalog,
+) -> Result<(), PreparationError> {
+    let fail = |e: String| PreparationError::Contract(e);
+    let [query, key] = indexer_sources(parameters).map_err(fail)?;
+    let companion = |weight: &str, suffix: &str| {
+        format!(
+            "{}.{}",
+            weight
+                .strip_suffix(".weight")
+                .expect("declared indexer weight"),
+            suffix
+        )
+    };
+    for suffix in ["weight", "scales", "biases"] {
+        let q = companion(&query.canonical, suffix);
+        let k = companion(&key.canonical, suffix);
+        if let Some(q) = result.remove(&q) {
+            let k = result
+                .remove(&k)
+                .ok_or_else(|| fail("incomplete indexer companion pair".into()))?;
+            result.insert(
+                companion(query.logical.as_str(), suffix),
+                Recipe::Concatenate {
+                    axis: 0,
+                    inputs: uniform_inputs(catalog, vec![q, k])?,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Concatenated inputs share one storage type; differing floating types are
+/// widened to F32.
+pub(super) fn uniform_inputs(
+    catalog: &GgufCatalog,
+    inputs: Vec<Recipe>,
+) -> Result<Vec<Recipe>, PreparationError> {
+    let dtypes = inputs
+        .iter()
+        .map(|r| {
+            r.infer(catalog)
+                .map(|m| m.dtype)
+                .map_err(|e| PreparationError::Contract(e.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if dtypes.windows(2).all(|d| d[0] == d[1]) {
+        return Ok(inputs);
+    }
+    if !dtypes
+        .iter()
+        .all(|d| matches!(d, RecipeDtype::F16 | RecipeDtype::BF16 | RecipeDtype::F32))
+    {
+        return Err(PreparationError::Contract(
+            "incompatible concatenated GGUF storage types".into(),
+        ));
+    }
+    Ok(inputs
+        .into_iter()
+        .map(|input| Recipe::Cast {
+            input: Box::new(input),
+            dtype: RecipeDtype::F32,
+        })
+        .collect())
+}
+
+/// Recipes of a complete split expert bank, keyed by their binding targets.
+pub(super) fn bank_recipes(
+    catalog: &GgufCatalog,
+    experts: &oi_kit_inference_nn::GroupedGatedProductSpec,
+) -> Result<BTreeMap<String, Recipe>, PreparationError> {
+    let source = experts.packed_parameters()?;
+    let root = super::experts::source_root(&source).map_err(PreparationError::Contract)?;
+    let mut recipes = crate::shared_routed::checkpoint::gated_expert_recipes(
+        catalog,
+        root,
+        0..source.group_count(),
+        TensorSelection::Full,
+        super::schema::aliases,
+    )
+    .map_err(PreparationError::Contract)?;
+    for recipe in recipes.values_mut() {
+        if let Recipe::Concatenate { inputs, .. } = recipe {
+            *inputs = uniform_inputs(catalog, std::mem::take(inputs))?;
+        }
+    }
+    let recipes = recipes
+        .into_iter()
+        .map(|(name, recipe)| {
+            super::experts::binding_target(&source, &name).map(|target| (target, recipe))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()
+        .map_err(PreparationError::Contract)?;
+    for recipe in recipes.values() {
+        recipe
+            .infer(catalog)
+            .map_err(|e| PreparationError::Contract(e.to_string()))?;
+    }
+    Ok(recipes)
+}
+
+/// Accepts the published `[1, h]` shared-expert gate as its squeezed vector.
+pub(super) fn squeeze_shared_gates(entries: &mut [Entry], checkpoint: &Checkpoint) {
+    for entry in entries.iter_mut() {
+        if entry.canonical.ends_with(".shared_expert_gate.weight")
+            && checkpoint.tensors().any(|t| {
+                t.descriptor().name == entry.physical
+                    && t.descriptor().row_major_shape() == [entry.shape[1] as u64]
+            })
+        {
+            entry.transform.reshape = Some(entry.shape.clone());
+            entry.shape.remove(0);
+        }
+    }
+}
+
+/// Tensors of concatenated Q/K and gate/up pairs that must be decoded to F32
+/// because the members of a pair differ in encoding. Whole-block pairs keep
+/// their encoding; a full bank is never read.
+pub(super) fn mixed_pairs(
+    checkpoint: &Checkpoint,
+    blocks: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>, PreparationError> {
+    let fail = |e: String| PreparationError::Contract(e);
+    let mut decoded = Vec::new();
+    for p in blocks {
+        for pair in [
+            [
+                format!("{p}.indexer.q_proj.weight"),
+                format!("{p}.indexer.k_proj.weight"),
+            ],
+            [
+                format!("{p}.ffn_gate_exps.weight"),
+                format!("{p}.ffn_up_exps.weight"),
+            ],
+        ] {
+            let ts: Vec<_> = pair
+                .iter()
+                .filter_map(|name| {
+                    checkpoint.shards().iter().find_map(|s| {
+                        s.tensors()
+                            .iter()
+                            .find(|t| t.descriptor().name == *name)
+                            .map(|t| (s, t))
+                    })
+                })
+                .collect();
+            if ts.len() == 2
+                && (crate::linear_format::gguf_tensor_format(ts[0].1, ts[0].0.endian())
+                    != crate::linear_format::gguf_tensor_format(ts[1].1, ts[1].0.endian())
+                    || ts[0].1.outputs()[0].dtype != ts[1].1.outputs()[0].dtype)
+            {
+                for (_, t) in ts {
+                    if t.descriptor()
+                        .ggml_type
+                        .block_and_bytes()
+                        .map_err(|e| fail(e.to_string()))?
+                        .0
+                        > 1
+                    {
+                        decoded.push(t.descriptor().name.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(decoded)
+}
+
+/// Header constraints of every entry; a merged tensor is constrained once
+/// with the combined member rows.
+pub(super) fn entry_constraints(
+    entries: &[Entry],
+) -> Result<Vec<GgufTensorConstraint>, PreparationError> {
+    let fail = |e: String| PreparationError::Contract(e);
+    let mut merged_shapes = BTreeMap::<&str, Vec<usize>>::new();
+    for e in entries {
+        if let Some((_, end)) = e.rows {
+            let shape = merged_shapes
+                .entry(&e.physical)
+                .or_insert_with(|| vec![0, e.shape[1]]);
+            if shape[1] != e.shape[1] {
+                return Err(fail(format!(
+                    "{} members have different input widths",
+                    e.physical
+                )));
+            }
+            shape[0] = shape[0].max(end);
+        }
+    }
+    let mut constraints: Vec<_> = entries
+        .iter()
+        .filter(|e| e.rows.is_none())
+        .map(|e| {
+            GgufTensorConstraint::required(
+                &e.physical,
+                e.shape.clone(),
+                GgufTypeConstraint::OperationClass(
+                    if e.shape.len() == 1 || e.transform.reshape.is_some() {
+                        TensorOperation::Dense
+                    } else {
+                        TensorOperation::Matrix
+                    },
+                ),
+            )
+        })
+        .collect();
+    constraints.extend(merged_shapes.into_iter().map(|(physical, shape)| {
+        GgufTensorConstraint::required(
+            physical,
+            shape,
+            GgufTypeConstraint::OperationClass(TensorOperation::Matrix),
+        )
+    }));
+    Ok(constraints)
+}
+
+/// Canonical output names of every entry read whole, and the selected format
+/// of every entry present in the checkpoint. Merged tensors keep their
+/// physical keys; recipes select their members.
+pub(super) fn entry_outputs(
+    entries: &[Entry],
+    checkpoint: &Checkpoint,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, LinearFormat>), PreparationError> {
+    let fail = |e: String| PreparationError::Contract(e);
+    let mut mapped = BTreeMap::new();
+    let mut formats = BTreeMap::new();
+    for entry in entries {
+        if let Some((shard, tensor)) = checkpoint.shards().iter().find_map(|s| {
+            s.tensors()
+                .iter()
+                .find(|t| t.descriptor().name == entry.physical)
+                .map(|t| (s, t))
+        }) {
+            formats.insert(
+                entry.canonical.clone(),
+                crate::linear_format::gguf_tensor_format(tensor, shard.endian()).map_err(fail)?,
+            );
+            // Merged tensors keep their physical keys; recipes select member rows.
+            if entry.rows.is_none() {
+                for output in tensor.outputs() {
+                    mapped.insert(output.name.clone(), entry.output(&output.name));
+                }
+            }
+        }
+    }
+    Ok((mapped, formats))
+}
+
+/// Gives fused logical parameters (the gate/up bank, the indexer Q/K
+/// projection) the format of their first published member.
+pub(super) fn link_formats(
+    formats: &mut BTreeMap<String, LinearFormat>,
+    units: &[UnitParameters],
+) -> Result<(), PreparationError> {
+    let fail = |e: String| PreparationError::Contract(e);
+    for unit in units {
+        let UnitParameters::Decoder {
+            mixer,
+            feed_forward,
+            ..
+        } = unit
+        else {
+            continue;
+        };
+        let mut sources = super::experts::sources(
+            &feed_forward.feed_forward.parameters.routed.experts,
+            super::experts::SourceLayout::SplitBanks,
+        )
+        .map_err(fail)?;
+        let gate = sources.remove(0);
+        let mut links = vec![(gate.logical.to_string(), gate.name)];
+        if let MixerParameters::Indexed { parameters, .. } = mixer {
+            let [query, _] = indexer_sources(parameters).map_err(fail)?;
+            links.push((query.logical.to_string(), query.canonical));
+        }
+        for (target, member) in links {
+            if let Some(&format) = formats.get(&member) {
+                formats.insert(target, format);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Exact text recipes bound to the source checked by its header plan.
