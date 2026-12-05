@@ -50,6 +50,11 @@ impl EncodedReadBatch {
         offset: u64,
         ranges: Vec<Range<usize>>,
     ) -> Result<(), StoreError> {
+        let shard = self.shards.entry(path).or_insert_with(|| ReadShard {
+            admitted,
+            spans: Vec::new(),
+        });
+        shard.spans.reserve(ranges.len());
         for range in ranges {
             let invalid = || StoreError::Overflow {
                 context: "encoded read span".into(),
@@ -60,17 +65,10 @@ impl EncodedReadBatch {
             let end = self.byte_len.checked_add(range.len()).ok_or_else(invalid)?;
             let start = offset.checked_add(range.start as u64).ok_or_else(invalid)?;
             let file_end = offset.checked_add(range.end as u64).ok_or_else(invalid)?;
-            self.shards
-                .entry(path.clone())
-                .or_insert_with(|| ReadShard {
-                    admitted: admitted.clone(),
-                    spans: Vec::new(),
-                })
-                .spans
-                .push(ReadSpan {
-                    file: start..file_end,
-                    destination: self.byte_len..end,
-                });
+            shard.spans.push(ReadSpan {
+                file: start..file_end,
+                destination: self.byte_len..end,
+            });
             self.byte_len = end;
         }
         self.tensors.push(metadata);
@@ -364,20 +362,17 @@ pub(super) fn prepare(
     }
     for shard in batch.shards.values_mut() {
         shard.spans.sort_unstable_by_key(|span| span.file.start);
-        let mut merged = Vec::<ReadSpan>::with_capacity(shard.spans.len());
-        for span in std::mem::take(&mut shard.spans) {
-            if let Some(previous) = merged.last_mut() {
-                if previous.file.end == span.file.start
-                    && previous.destination.end == span.destination.start
-                {
-                    previous.file.end = span.file.end;
-                    previous.destination.end = span.destination.end;
-                    continue;
-                }
+        shard.spans.dedup_by(|next, previous| {
+            if previous.file.end == next.file.start
+                && previous.destination.end == next.destination.start
+            {
+                previous.file.end = next.file.end;
+                previous.destination.end = next.destination.end;
+                true
+            } else {
+                false
             }
-            merged.push(span);
-        }
-        shard.spans = merged;
+        });
     }
     Ok(batch)
 }
