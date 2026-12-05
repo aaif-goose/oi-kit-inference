@@ -436,21 +436,22 @@ impl PackedGatedProductGroups {
                 None,
                 stream,
             )?
+        } else if self.native_fp8 {
+            crate::backend::nn::fp8::grouped_projection(
+                hidden_states,
+                self.gate_up_proj.as_ref(),
+                self.gate_up_proj_scales
+                    .as_ref()
+                    .as_ref()
+                    .expect("native FP8 gate/up scales"),
+                &plan.sorted_group_ids,
+                Some(&plan.token_indices),
+                self.gate_up_row_layout,
+                stream,
+            )?
         } else {
             let hidden = gather_grouped_rows(hidden_states, &plan, stream)?;
-            if self.native_fp8 {
-                crate::backend::nn::fp8::grouped_linear_with_row_layout(
-                    &hidden,
-                    self.gate_up_proj.as_ref(),
-                    self.gate_up_proj_scales
-                        .as_ref()
-                        .as_ref()
-                        .expect("native FP8 gate/up scales"),
-                    &plan.sorted_group_ids,
-                    self.gate_up_row_layout,
-                    stream,
-                )?
-            } else if let Some(iquant) = self.gate_up_iquant {
+            if let Some(iquant) = self.gate_up_iquant {
                 let (ggml_type, endian) = iquant.gguf_iquant().expect("IQ group format");
                 native_grouped_linear_from_array(
                     &hidden,
