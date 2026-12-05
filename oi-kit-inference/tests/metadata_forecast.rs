@@ -682,3 +682,404 @@ fn supplied_affine_safetensors_forecasts_include_quantization_companions() {
 #[cfg(feature = "candle")]
 #[path = "metadata_forecast/qwen4_residency.rs"]
 mod qwen4_residency;
+
+/// The cold facts above plus those qwen4exp preparation reads: an F32 state
+/// representation, addressable table rows and every speculative mechanism.
+struct Qwen4Mechanisms;
+impl ReplicatedTextMechanismSupport for Qwen4Mechanisms {
+    fn facts(&self, placement: StateComponentPlacement) -> BackendMechanismFacts {
+        Mechanisms.facts(placement)
+    }
+    fn supports_direct(&self, descriptor: &WeightLoweringDescriptor) -> bool {
+        Mechanisms.supports_direct(descriptor)
+    }
+    fn supports_transform(&self, descriptor: &WeightLoweringDescriptor) -> bool {
+        Mechanisms.supports_transform(descriptor)
+    }
+    fn floating_state_dtype(
+        &self,
+        source: &oi_kit_inference_core::checkpoint::TensorDtype,
+    ) -> Option<StateStorageDtype> {
+        ReplicatedTextMechanismSupport::floating_state_dtype(&Mechanisms, source)
+    }
+    fn supports_state_component(
+        &self,
+        dimensions: &[oi_kit_inference_core::cache::StateTensorDimension],
+        dtype: StateStorageDtype,
+        placement: StateComponentPlacement,
+    ) -> bool {
+        Mechanisms.supports_state_component(dimensions, dtype, placement)
+    }
+}
+impl PreparationMechanismProvider for Qwen4Mechanisms {
+    fn floating_state_dtype(
+        &self,
+        _: &oi_kit_inference_core::checkpoint::TensorDtype,
+    ) -> Option<StateStorageDtype> {
+        Some(StateStorageDtype::F32)
+    }
+    fn row_lookup_storage(&self) -> Option<AddressableStorageCapabilities> {
+        Some(AddressableStorageCapabilities::new(
+            true,
+            true,
+            true,
+            u64::MAX,
+        ))
+    }
+    fn row_lookup_workspace(
+        &self,
+        _: &RowLookupDescriptor,
+    ) -> Result<Option<RowLookupWorkspace>, RowLookupError> {
+        Ok(Some(RowLookupWorkspace {
+            decode_bytes: 1 << 20,
+            scalar_bytes: 0,
+        }))
+    }
+    fn replicated_text_support(&self) -> Option<&dyn ReplicatedTextMechanismSupport> {
+        Some(self)
+    }
+    fn preparation_capabilities(&self) -> PreparationMechanismCapabilities {
+        Mechanisms.preparation_capabilities()
+    }
+    fn supports_grouped_operation(&self, requirement: GroupedOperationRequirement) -> bool {
+        Mechanisms.supports_grouped_operation(requirement)
+    }
+    fn replicated_text_capabilities(
+        &self,
+        r: &ReplicatedTextRequirements,
+        q: &ReplicatedTextSelectionRequest,
+    ) -> BackendMechanismCapabilities {
+        synthesize_replicated_text_capabilities(r, q, self)
+    }
+    fn processor_capabilities(&self) -> MediaPrimitiveCapabilities {
+        Mechanisms.processor_capabilities()
+    }
+    fn speculative_capabilities(&self) -> SpeculativeMechanismCapabilities {
+        use oi_kit_inference_core::speculative::SpeculativeMechanism as M;
+        SpeculativeMechanismCapabilities::new([
+            M::TensorOperations,
+            M::NeuralOperations,
+            M::GroupedNeuralOperations,
+            M::HyperNeuralOperations,
+            M::PayloadMaterialization,
+            M::LogitsProcessing,
+            M::Sampling,
+            M::Randomness,
+            M::StateStorage,
+            M::StorageResidency,
+            M::ExactCompletion,
+            M::Observation,
+            M::Timing,
+            M::QueueBinding,
+            M::Communication,
+            M::Agreement,
+            M::Publication,
+            M::SameDeviceHandoff,
+            M::CrossDeviceTransfer,
+        ])
+    }
+    fn communication_capabilities(&self) -> CommunicationCapabilities {
+        Mechanisms.communication_capabilities()
+    }
+    fn recipe_materialization_workspace<
+        C: oi_kit_inference_checkpoint::recipe::RecipeCatalog + ?Sized,
+    >(
+        &self,
+        recipe: &oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe,
+        source: &C,
+    ) -> Result<u64, String> {
+        Mechanisms.recipe_materialization_workspace(recipe, source)
+    }
+}
+
+/// Shapes of a qwen4exp GGUF: the plain target, the target with its
+/// prediction head embedded, and a head-only file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Qwen4Head {
+    None,
+    Embedded,
+    Only,
+}
+
+/// A small qwen4exp GGUF with zero payloads: three recurrent layers and one
+/// indexed layer, the lexical table on layer 1 and, with a head, one more
+/// indexed block with the `nextn.*` fusion and readout tensors.
+fn qwen4_gguf_fixture(
+    head: Qwen4Head,
+) -> (tempfile::TempDir, std::path::PathBuf, ArtifactMetadata) {
+    use oi_kit_inference_gguf::{GgmlType, MetadataArray as A, MetadataValue as V, Writer};
+    let (h, streams, rank, vocabulary) = (16u64, 2u64, 4u64, 32u64);
+    let width = streams * h;
+    let (heads, kv, head_dim, index_heads, index_dim) = (2u64, 1u64, 16u64, 1u64, 16u64);
+    let (key_heads, key_dim, value_heads, value_dim) = (1u64, 8u64, 2u64, 8u64);
+    let inner = value_heads * value_dim;
+    let qkv = 2 * key_heads * key_dim + inner;
+    let (experts, expert_ff, shared_ff) = (4u64, 8u64, 8u64);
+    let (table_width, hash_heads) = (4u64, 4u64);
+    let moduli = vec![5u64, 7, 11, 13];
+    let offsets = vec![0u64, 5, 12, 23];
+    let table_rows = 36u64;
+    let layers = 4u64;
+    let mut tensors: Vec<(String, Vec<u64>)> = Vec::new();
+    let mut add = |name: String, shape: &[u64]| tensors.push((name, shape.to_vec()));
+    let mixer = |add: &mut dyn FnMut(String, &[u64]), prefix: String, inject: bool| {
+        add(format!("{prefix}_norm.weight"), &[width]);
+        if inject {
+            add(
+                format!("{prefix}_down_inject.weight"),
+                &[rank + streams, width],
+            );
+        } else {
+            add(format!("{prefix}_down.weight"), &[rank, width]);
+        }
+        add(format!("{prefix}_up.weight"), &[width, rank]);
+    };
+    let block = |add: &mut dyn FnMut(String, &[u64]), layer: u64, recurrent: bool| {
+        let p = format!("blk.{layer}");
+        mixer(add, format!("{p}.hc_attn"), true);
+        mixer(add, format!("{p}.hc_ffn"), true);
+        add(format!("{p}.ffn_gate_inp.weight"), &[experts, h]);
+        add(format!("{p}.ffn_gate_inp_shexp.weight"), &[h]);
+        add(format!("{p}.ffn_gate_shexp.weight"), &[shared_ff, h]);
+        add(format!("{p}.ffn_up_shexp.weight"), &[shared_ff, h]);
+        add(format!("{p}.ffn_down_shexp.weight"), &[h, shared_ff]);
+        add(
+            format!("{p}.ffn_gate_exps.weight"),
+            &[experts, expert_ff, h],
+        );
+        add(format!("{p}.ffn_up_exps.weight"), &[experts, expert_ff, h]);
+        add(
+            format!("{p}.ffn_down_exps.weight"),
+            &[experts, h, expert_ff],
+        );
+        if recurrent {
+            add(format!("{p}.attn_qkv_gate.weight"), &[qkv + inner, h]);
+            add(format!("{p}.ssm_a"), &[value_heads]);
+            add(format!("{p}.ssm_beta_alpha.weight"), &[2 * value_heads, h]);
+            add(format!("{p}.ssm_conv1d.weight"), &[qkv, 4]);
+            add(format!("{p}.ssm_dt.bias"), &[value_heads]);
+            add(format!("{p}.ssm_norm.weight"), &[value_dim]);
+            add(format!("{p}.ssm_out.weight"), &[h, inner]);
+            if layer == 1 {
+                add(format!("{p}.ple_conv1d.weight"), &[width, 4]);
+                add(
+                    format!("{p}.ple_key.weight"),
+                    &[width, hash_heads * table_width],
+                );
+                add(
+                    format!("{p}.ple_value.weight"),
+                    &[h, hash_heads * table_width],
+                );
+                for norm in ["conv", "key", "query"] {
+                    add(format!("{p}.ple_norm_{norm}.weight"), &[width]);
+                }
+            }
+        } else {
+            add(format!("{p}.attn_q.weight"), &[2 * heads * head_dim, h]);
+            add(format!("{p}.attn_k.weight"), &[kv * head_dim, h]);
+            add(format!("{p}.attn_v.weight"), &[kv * head_dim, h]);
+            add(format!("{p}.attn_output.weight"), &[h, heads * head_dim]);
+            add(format!("{p}.attn_q_norm.weight"), &[head_dim]);
+            add(format!("{p}.attn_k_norm.weight"), &[head_dim]);
+            add(
+                format!("{p}.indexer.q_proj.weight"),
+                &[index_heads * index_dim, h],
+            );
+            add(format!("{p}.indexer.k_proj.weight"), &[index_dim, h]);
+            add(format!("{p}.indexer.q_norm.weight"), &[index_dim]);
+            add(format!("{p}.indexer.k_norm.weight"), &[index_dim]);
+        }
+    };
+    add("token_embd.weight".into(), &[vocabulary, h]);
+    add("output.weight".into(), &[vocabulary, h]);
+    if head != Qwen4Head::Only {
+        mixer(&mut add, "output_hc".into(), false);
+        add(
+            "per_layer_token_embd.weight".into(),
+            &[table_rows, table_width],
+        );
+        for layer in 0..layers {
+            block(&mut add, layer, !(layer + 1).is_multiple_of(4));
+        }
+    }
+    if head != Qwen4Head::None {
+        block(&mut add, layers, false);
+        let p = format!("blk.{layers}.nextn");
+        add(format!("{p}.eh_proj.weight"), &[h, 2 * h]);
+        add(format!("{p}.enorm.weight"), &[h]);
+        add(format!("{p}.hnorm.weight"), &[width]);
+        mixer(&mut add, format!("{p}.hc_head"), false);
+    }
+    let blocks = layers + u64::from(head != Qwen4Head::None);
+    let indexed = |l: u64| l >= layers || (l + 1).is_multiple_of(4);
+    let q = |k: &str| format!("qwen4exp.{k}");
+    let u = |v: u64| V::Uint32(v as u32);
+    let mut metadata = BTreeMap::from([
+        ("general.architecture".into(), V::String("qwen4exp".into())),
+        (q("block_count"), u(blocks)),
+        (q("context_length"), u(4096)),
+        (q("embedding_length"), u(h)),
+        (q("attention.head_count"), u(heads)),
+        (q("attention.head_count_kv"), u(kv)),
+        (q("attention.key_length"), u(head_dim)),
+        (q("attention.value_length"), u(head_dim)),
+        (q("attention.layer_norm_rms_epsilon"), V::Float32(1e-6)),
+        (q("attention.indexer.head_count"), u(index_heads)),
+        (q("attention.indexer.key_length"), u(index_dim)),
+        (q("attention.indexer.top_k"), u(8)),
+        (
+            q("attention.compress_ratios"),
+            V::Array(A::Int32(
+                (0..blocks)
+                    .map(|l| if indexed(l) { 4 } else { 0 })
+                    .collect(),
+            )),
+        ),
+        (
+            q("attention.recurrent_layers"),
+            V::Array(A::Bool((0..blocks).map(|l| !indexed(l)).collect())),
+        ),
+        (q("full_attention_interval"), u(4)),
+        (q("expert_count"), u(experts)),
+        (q("expert_used_count"), u(2)),
+        (q("expert_feed_forward_length"), u(expert_ff)),
+        (q("expert_shared_feed_forward_length"), u(shared_ff)),
+        (q("hyper_connection.count"), u(streams)),
+        (q("hyper_connection.low_rank"), u(rank)),
+        (q("rope.dimension_count"), u(8)),
+        (
+            q("rope.dimension_sections"),
+            V::Array(A::Int32(vec![2, 1, 1, 0])),
+        ),
+        (q("rope.freq_base"), V::Float32(10_000_000.0)),
+        (q("ssm.conv_kernel"), u(4)),
+        (q("ssm.group_count"), u(key_heads)),
+        (q("ssm.inner_size"), u(inner)),
+        (q("ssm.state_size"), u(key_dim)),
+        (q("ssm.time_step_rank"), u(value_heads)),
+    ]);
+    if head != Qwen4Head::Only {
+        metadata.extend([
+            (q("embedding_length_per_layer_input"), u(table_width)),
+            (q("ple.conv_kernel"), u(4)),
+            (q("ple.eos_token_id"), u(vocabulary - 1)),
+            (q("ple.image_token_id"), u(vocabulary - 2)),
+            (q("ple.heads_per_ngram"), u(2)),
+            (q("ple.ngram_size"), u(3)),
+            (q("ple.layers"), V::Array(A::Int32(vec![1]))),
+            (q("ple.head_offsets"), V::Array(A::Uint64(offsets))),
+            (q("ple.head_vocab_sizes"), V::Array(A::Uint64(moduli))),
+            (
+                q("ple.layer_multipliers"),
+                V::Array(A::Uint64(vec![
+                    23703573157769,
+                    20109073645365,
+                    8052911324071,
+                ])),
+            ),
+        ]);
+    }
+    if head != Qwen4Head::None {
+        metadata.insert(q("nextn_predict_layers"), u(1));
+    }
+    let data = tensors
+        .iter()
+        .map(|(_, shape)| vec![0u8; shape.iter().product::<u64>() as usize * 4])
+        .collect::<Vec<_>>();
+    let dimensions = tensors
+        .iter()
+        .map(|(_, shape)| shape.iter().rev().copied().collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let inputs = tensors
+        .iter()
+        .zip(&data)
+        .zip(&dimensions)
+        .map(
+            |(((name, _), data), dimensions)| oi_kit_inference_gguf::TensorInput {
+                name,
+                dimensions,
+                ggml_type: GgmlType::F32,
+                data,
+            },
+        )
+        .collect::<Vec<_>>();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    Writer::default()
+        .write(&mut bytes, &metadata, &inputs)
+        .unwrap();
+    let mut bytes = bytes.into_inner();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("model.gguf");
+    std::fs::write(&path, &bytes).unwrap();
+    let reader = oi_kit_inference_gguf::Reader::new(std::io::Cursor::new(&bytes)).unwrap();
+    let offset = reader
+        .tensors()
+        .iter()
+        .map(|t| t.data_offset)
+        .min()
+        .unwrap() as usize;
+    let file_len = bytes.len() as u64;
+    bytes.truncate(offset);
+    let metadata = ArtifactMetadata {
+        provenance: provenance(),
+        checkpoint: CheckpointMetadata::Gguf {
+            headers: vec![GgufHeader {
+                member: "model.gguf".into(),
+                bytes,
+                file_len,
+            }],
+            companions: Vec::new(),
+        },
+        sidecars: BTreeMap::new(),
+    };
+    (root, path, metadata)
+}
+
+#[test]
+fn qwen4_gguf_targets_admit_an_embedded_head_without_drafting() {
+    let request = NormalizedLoadRequest::default();
+    let inspect = |head| {
+        let (root, path, metadata) = qwen4_gguf_fixture(head);
+        let local =
+            oi_kit_inference_architectures::inspect_model(&path, &request, &Qwen4Mechanisms, MEDIA);
+        let remote = inspect_model_metadata(&metadata, &request, &Qwen4Mechanisms, MEDIA);
+        (root, local, remote)
+    };
+    let (_plain_root, plain, _) = inspect(Qwen4Head::None);
+    assert!(plain.report().is_loadable(), "{:?}", plain.report().issues);
+    let (_root, embedded, remote) = inspect(Qwen4Head::Embedded);
+    assert!(
+        embedded.report().is_loadable(),
+        "{:?}",
+        embedded.report().issues
+    );
+    // With drafting off the head is not part of the target.
+    assert_eq!(
+        embedded.report().resources.materialized_parameter_bytes,
+        plain.report().resources.materialized_parameter_bytes
+    );
+    assert_eq!(
+        embedded.report().resources.embedded_draft_capacity,
+        plain.report().resources.embedded_draft_capacity
+    );
+    // Supplied headers alone admit the same target.
+    assert!(
+        remote.report().is_compatible(),
+        "{:?}",
+        remote.report().issues
+    );
+    assert_eq!(
+        remote.report().resources.materialized_parameter_bytes,
+        embedded.report().resources.materialized_parameter_bytes
+    );
+    let (_head_root, head, _) = inspect(Qwen4Head::Only);
+    assert!(!head.report().is_loadable());
+    assert!(
+        head.report()
+            .issues
+            .iter()
+            .any(|issue| format!("{issue:?}").contains("prediction source of a target")),
+        "{:?}",
+        head.report().issues
+    );
+}

@@ -95,7 +95,16 @@ bounded/accounted inference is not a support requirement.
 | [Inherited Qwen converter](https://github.com/ggml-org/llama.cpp/blob/2145525a4081d66ff1a87cf43ef809f95a85ac0c/conversion/qwen.py) | `2145525a4081d66ff1a87cf43ef809f95a85ac0c` | `cd71afd8d1c310fb79f83bd7d0e9f965e3ccaa39bbfd58dc650335999adfde05` |
 | [Base text converter](https://github.com/ggml-org/llama.cpp/blob/2145525a4081d66ff1a87cf43ef809f95a85ac0c/conversion/base.py) | `2145525a4081d66ff1a87cf43ef809f95a85ac0c` | `dee6c8ab37e130e10a8aaa13ab8231615c25a1988c3f7524927b41088d555b4d` |
 | [GGUF family runner](https://github.com/ggml-org/llama.cpp/blob/2145525a4081d66ff1a87cf43ef809f95a85ac0c/src/models/qwen4exp.cpp) | `2145525a4081d66ff1a87cf43ef809f95a85ac0c` | `863b5df1a53dd132ff994f1b44dcd1c88a2eecd4ad4e031817104c67c03139ac` |
+| [GGUF prediction-head converter](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/conversion/qwen4exp.py) | `1579b02545274244eb159d204218d8dfab37baf0` | `7ee6dacd35f8456cd6cfaaec53245a964860bfc7fea8c021db91bcfc5c54aea9` |
+| [GGUF prediction-head tensor renames](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/conversion/qwen.py) | `1579b02545274244eb159d204218d8dfab37baf0` | `7b864f7e4aaaf4afc78a80131f77cde3eb2bf8e701cd6250b06f2f40fbe7460b` |
+| [GGUF prediction-head graph](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/src/models/qwen4exp.cpp) | `1579b02545274244eb159d204218d8dfab37baf0` | `8b6400ba9ceea98338c6d567d5ae2c18aa6882e1c3ee540cde639bfb1edf174c` |
+| [GGUF head-only file detection](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/src/llama-model.cpp) | `1579b02545274244eb159d204218d8dfab37baf0` | `ce1c0d2e26052582f0a2ef0a2cdbe7f9e5a5397b46ff3ace5ae2da681ab56547` |
+| [GGUF prediction block count](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/src/llama-hparams.cpp) | `1579b02545274244eb159d204218d8dfab37baf0` | `3a43ddd1103479f2f1f06a3c53a0725183f97dfbbae75e4ad563bb7824a245f5` |
 | [SGLang prediction equations](https://github.com/sgl-project/sglang/blob/7bdd8fe6ec2a94d6a0d11b885ca9fe6a9f610d53/python/sglang/srt/models/qwen4_exp_mtp.py) | `7bdd8fe6ec2a94d6a0d11b885ca9fe6a9f610d53` | `81610c54803cc45d3093c1d2db285fb0b9031c2ee896282ddda18f62eb50c0f2` |
+
+The GGUF prediction head (`nextn_predict_layers`, `blk.N.nextn.*`, embedded or head-only
+files) is admitted from the layout at llama.cpp `1579b02`; the `2145525a` rows pin the
+target contract, and whether that revision writes the head was not checked.
 
 These are source/configuration hashes, not checkpoint payload hashes. The pinned
 configuration declares 48 layers, four residual streams, sigmoid recurrent output
