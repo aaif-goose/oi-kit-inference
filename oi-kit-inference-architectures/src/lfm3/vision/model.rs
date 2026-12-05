@@ -301,6 +301,22 @@ impl<B: NeuralBackend> Convolution<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
         let fused = self.input.forward(hidden, context)?;
+        // Official source kernels are OIHW. The neutral convolution mechanism
+        // consumes OHWI; this is a per-invocation view, not a retained replica.
+        let weight = self
+            .weight
+            .as_ref()
+            .transpose_axes(&[0, 2, 3, 1], context)?;
+        let merge = state.config.spatial_merge_size;
+        if let Some(mixed) = B::Tensor::try_gated_spatial_depthwise_conv2d(
+            &fused,
+            &weight,
+            state.frame_shapes(),
+            merge,
+            context,
+        )? {
+            return self.output.forward(&mixed, context);
+        }
         let part = |i| {
             fused.index(
                 &[
@@ -311,12 +327,6 @@ impl<B: NeuralBackend> Convolution<B> {
             )
         };
         let gated = part(0)?.multiply(&part(2)?, context)?;
-        // Official source kernels are OIHW. The neutral convolution mechanism
-        // consumes OHWI; this is a per-invocation view, not a retained replica.
-        let weight = self
-            .weight
-            .as_ref()
-            .transpose_axes(&[0, 2, 3, 1], context)?;
         // The released BF16 mixer accumulates spatial products in F32 and
         // rounds once before the output gate.
         let widen = gated.element_type() == Some(TensorElementType::Bf16);
@@ -325,7 +335,6 @@ impl<B: NeuralBackend> Convolution<B> {
         } else {
             weight
         };
-        let merge = state.config.spatial_merge_size;
         let mut start = 0;
         let mut outputs = Vec::with_capacity(state.frame_shapes.len());
         for &(height, width) in &state.frame_shapes {

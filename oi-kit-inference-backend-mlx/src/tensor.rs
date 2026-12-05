@@ -1,3 +1,5 @@
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+mod gated_spatial_conv;
 mod masked_projection;
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 mod masked_scatter;
@@ -1507,6 +1509,24 @@ impl Tensor for MlxTensor {
             groups,
             context,
         ))
+    }
+
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    fn try_gated_spatial_depthwise_conv2d(
+        projected: &Self,
+        weight: &Self,
+        frames: &[(i32, i32)],
+        tile: i32,
+        context: &Stream,
+    ) -> Result<Option<Self>, Error> {
+        backend(gated_spatial_conv::apply(
+            projected.as_array(),
+            weight.as_array(),
+            frames,
+            tile,
+            context,
+        ))
+        .map(|result| result.map(Self::from_array))
     }
 
     fn conv2d(

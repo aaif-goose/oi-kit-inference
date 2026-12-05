@@ -7590,6 +7590,24 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
         Ok(None)
     }
 
+    /// Optional zero-padded, stride-one depthwise convolution over spatially tiled frames.
+    /// Each frame consists of raster-ordered square tiles with raster-ordered pixels.
+    /// Frame shapes are (height, width) in patches, each divisible by the tile side.
+    /// Projected rows are `[patches, 3 * channels]` and weights are `[channels, kh, kw, 1]`
+    /// with odd spatial sizes and symmetric padding that preserves frame dimensions.
+    /// Multiply the first and third channel groups at input precision, accumulate each
+    /// channel's spatial convolution in F32, round to input precision, then multiply by
+    /// the second group. The result retains the input patch order and precision.
+    fn try_gated_spatial_depthwise_conv2d(
+        _projected: &Self,
+        _weight: &Self,
+        _frames: &[(i32, i32)],
+        _tile: i32,
+        _context: &Self::Context,
+    ) -> Result<Option<Self>, Error> {
+        Ok(None)
+    }
+
     /// One-dimensional convolution.
     #[allow(clippy::too_many_arguments)]
     fn conv1d(
