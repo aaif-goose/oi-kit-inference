@@ -18,7 +18,12 @@ pub struct Dspark<B: NeuralBackend, P> {
     geometry: DsparkAssistantGeometry,
     rotary: B::Rotary,
     policy: P,
-    folded_head: Option<B::Tensor>,
+    folded_head: Option<FoldedHead<B::Tensor>>,
+}
+
+struct FoldedHead<T> {
+    weight: T,
+    bias: T,
 }
 
 /// Parameters of one admitted DSpark execution unit.
@@ -195,9 +200,9 @@ impl<B: NeuralBackend, P> Dspark<B, P> {
     }
 
     pub(super) fn retained_derived_parameter_bytes(&self) -> u64 {
-        self.folded_head
-            .as_ref()
-            .map_or(0, |head| head.dim(0) as u64 * head.dim(1) as u64 * 2)
+        self.folded_head.as_ref().map_or(0, |head| {
+            head.weight.dim(0) as u64 * (head.weight.dim(1) as u64 + 1) * 2
+        })
     }
 
     pub(super) fn policy(&self) -> &P {
@@ -491,7 +496,7 @@ where
         forward
             .complete(
                 &base,
-                folded.iter(),
+                folded.iter().flat_map(|head| [&head.weight, &head.bias]),
                 std::iter::once(&hidden).chain(basis.iter()),
             )
             .map_err(Into::into)?;
@@ -571,15 +576,13 @@ where
             .folded_head
             .as_ref()
             .ok_or_else(|| Error::backend("DSpark projected vocabulary is absent"))?;
-        let fold = folded_head
-            .index(&[Index::Full, Index::Range(0, rank)], context)?
-            .cast_float(F32, context)?;
-        let bias = folded_head
-            .index(&[Index::Full, Index::At(rank)], context)?
-            .cast_float(F32, context)?;
-        let correction = project(&latent.cast_float(F32, context)?, &fold, context)?
-            .add(&bias, context)?
-            .cast_float(BF16, context)?;
+        let correction = project(
+            &latent.cast_float(F32, context)?,
+            &folded_head.weight,
+            context,
+        )?
+        .add(&folded_head.bias.cast_float(F32, context)?, context)?
+        .cast_float(BF16, context)?;
         let base = proposal
             .base
             .index(&[Index::Full, Index::At(proposal.next)], context)?;
@@ -601,7 +604,8 @@ where
                     &proposal.base,
                     &proposal.recurrent,
                     previous_ids,
-                    folded_head,
+                    &folded_head.weight,
+                    &folded_head.bias,
                 ]
                 .into_iter(),
             )
@@ -662,15 +666,23 @@ fn fold_head<T: Tensor>(
     basis: &T,
     vocabulary: usize,
     context: &T::Context,
-) -> Result<T, Error> {
-    let mut folded = Vec::new();
+) -> Result<FoldedHead<T>, Error> {
+    let rank = basis.dim(1) - 1;
+    let mut weights = Vec::new();
+    let mut biases = Vec::new();
     for start in (0..vocabulary).step_by(4096) {
         let end = (start + 4096).min(vocabulary);
         let rows = head.index(&[Index::Range(dim(start)?, dim(end)?)], context)?;
         let row = T::matmul_cast(&rows, basis, TensorElementType::F64, BF16, context)?;
-        folded.push(row.compact(context)?);
+        weights.push(row.index(&[Index::Full, Index::Range(0, rank)], context)?);
+        biases.push(row.index(&[Index::Full, Index::At(rank)], context)?);
     }
-    T::concatenate(&folded, 0, context)
+    // Keep the BF16 matrix dense so mixed-precision projections can widen
+    // coefficients as they are loaded for each proposal.
+    Ok(FoldedHead {
+        weight: T::concatenate(&weights, 0, context)?.compact(context)?,
+        bias: T::concatenate(&biases, 0, context)?.compact(context)?,
+    })
 }
 
 fn dim(size: usize) -> Result<i32, Error> {
