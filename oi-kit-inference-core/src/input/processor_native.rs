@@ -23,13 +23,17 @@ pub trait ProcessorMechanisms {
     /// Inspects native tensors after binding and observation.
     fn inspector(&self) -> &dyn PreparedInputInspector<Self::Tensor>;
 
-    // Constructors must own copied inputs and retain asynchronous resources
+    // Constructors must retain their data and asynchronous resources
     // through completion, including on failure.
     /// Constructs a native unsigned token tensor.
     fn tensor_u32(&mut self, values: &[u32], shape: &[usize]) -> Result<Self::Tensor, Self::Error>;
 
-    /// Constructs a native floating-point tensor.
-    fn tensor_f32(&mut self, values: &[f32], shape: &[usize]) -> Result<Self::Tensor, Self::Error>;
+    /// Transfers the owned feature buffer to a native floating-point tensor.
+    fn tensor_f32(
+        &mut self,
+        values: Vec<f32>,
+        shape: &[usize],
+    ) -> Result<Self::Tensor, Self::Error>;
 
     /// Constructs a native signed metadata tensor.
     fn tensor_i32(&mut self, values: &[i32], shape: &[usize]) -> Result<Self::Tensor, Self::Error>;

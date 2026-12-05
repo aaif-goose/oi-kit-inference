@@ -516,12 +516,20 @@ impl oi_kit_inference_core::input::ProcessorMechanisms for CandleProcessorScope 
 
     fn tensor_f32(
         &mut self,
-        values: &[f32],
+        values: Vec<f32>,
         shape: &[usize],
     ) -> Result<CandleTensor, BackendFailure> {
-        let shape = processor_shape(shape)?;
-        let tensor = CandleTensor::from_f32_slice(values, &shape, &self.0.queue)
+        shape
+            .iter()
+            .copied()
+            .try_for_each(|dim| i32::try_from(dim).map(drop))
             .map_err(BackendFailure::from_error)?;
+        let tensor = CandleTensor::wrap(candle_core::Tensor::from_vec(
+            values,
+            shape,
+            &self.0.queue.device,
+        ))
+        .map_err(BackendFailure::from_error)?;
         self.0.resources_mut().push(tensor.clone());
         Ok(tensor)
     }

@@ -136,6 +136,33 @@ impl<Tensor> PreparedInputPart<Tensor> {
         &self.extents
     }
 
+    /// Converts the owned payload and metadata tensors, preserving their roles and extents.
+    pub fn try_map_tensors<U, E>(
+        self,
+        mut convert: impl FnMut(Tensor) -> Result<U, E>,
+    ) -> Result<PreparedInputPart<U>, E> {
+        let payload = match self.payload {
+            PreparedInputPayload::TokenIds(value) => {
+                PreparedInputPayload::TokenIds(convert(value)?)
+            }
+            PreparedInputPayload::Tensor(value) => PreparedInputPayload::Tensor(convert(value)?),
+            PreparedInputPayload::Embeddings(value) => {
+                PreparedInputPayload::Embeddings(convert(value)?)
+            }
+        };
+        let metadata = self
+            .metadata
+            .into_iter()
+            .map(|(key, value)| Ok((key, convert(value)?)))
+            .collect::<Result<_, E>>()?;
+        Ok(PreparedInputPart {
+            modality: self.modality,
+            payload,
+            metadata,
+            extents: self.extents,
+        })
+    }
+
     /// Builds and validates the core descriptor for this exact tensor part.
     pub fn descriptor(
         &self,

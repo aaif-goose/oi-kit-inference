@@ -307,7 +307,7 @@ impl HostTensor {
 }
 
 fn lower_host_tensor<M, E>(
-    tensor: &HostTensor,
+    tensor: HostTensor,
     mechanisms: &mut M,
 ) -> Result<M::Tensor, ProcessorExecutionError<E, M::Error>>
 where
@@ -316,16 +316,16 @@ where
 {
     match tensor {
         HostTensor::U32 { values, shape } => mechanisms
-            .tensor_u32(values, shape)
+            .tensor_u32(&values, &shape)
             .map_err(ProcessorExecutionError::Mechanism),
         HostTensor::F32 { values, shape } => mechanisms
-            .tensor_f32(values, shape)
+            .tensor_f32(values, &shape)
             .map_err(ProcessorExecutionError::Mechanism),
         HostTensor::I32 { values, shape } => mechanisms
-            .tensor_i32(values, shape)
+            .tensor_i32(&values, &shape)
             .map_err(ProcessorExecutionError::Mechanism),
         HostTensor::Bool { values, shape } => mechanisms
-            .tensor_bool(values, shape)
+            .tensor_bool(&values, &shape)
             .map_err(optional_mechanism_error),
     }
 }
@@ -339,34 +339,11 @@ where
     M: ProcessorMechanisms + ?Sized,
     E: std::fmt::Display,
 {
-    let mut parts = Vec::with_capacity(host.len());
-    for part in host.parts() {
-        let payload = match part.payload() {
-            PreparedInputPayload::TokenIds(value) => {
-                PreparedInputPayload::TokenIds(lower_host_tensor(value, mechanisms)?)
-            }
-            PreparedInputPayload::Tensor(value) => {
-                PreparedInputPayload::Tensor(lower_host_tensor(value, mechanisms)?)
-            }
-            PreparedInputPayload::Embeddings(value) => {
-                PreparedInputPayload::Embeddings(lower_host_tensor(value, mechanisms)?)
-            }
-        };
-        let metadata = part
-            .metadata()
-            .iter()
-            .map(|(key, tensor)| lower_host_tensor(tensor, mechanisms).map(|tensor| (*key, tensor)))
-            .collect::<Result<Vec<_>, _>>()?;
-        parts.push(
-            PreparedInputPart::new_with_extents(
-                part.modality(),
-                payload,
-                metadata,
-                part.extents().iter().copied(),
-            )
-            .map_err(ProcessorExecutionError::Prepared)?,
-        );
-    }
+    let parts = host
+        .into_parts()
+        .into_iter()
+        .map(|part| part.try_map_tensors(|tensor| lower_host_tensor(tensor, mechanisms)))
+        .collect::<Result<_, _>>()?;
     PreparedModelInput::new(parts, |tensor| mechanisms.inspector().identity(tensor))
         .map_err(ProcessorExecutionError::Prepared)
 }

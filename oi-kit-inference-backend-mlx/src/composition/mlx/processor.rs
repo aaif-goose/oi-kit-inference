@@ -132,10 +132,10 @@ impl ProcessorMechanisms for MlxProcessorMechanisms {
             .retain(Array::from_slice(values, &mlx_shape(shape)?)))
     }
 
-    fn tensor_f32(&mut self, values: &[f32], shape: &[usize]) -> Result<Array, Self::Error> {
+    fn tensor_f32(&mut self, values: Vec<f32>, shape: &[usize]) -> Result<Array, Self::Error> {
         Ok(self
             .roots
-            .retain(Array::from_slice(values, &mlx_shape(shape)?)))
+            .retain(Array::try_from_owned_data(values, &mlx_shape(shape)?)?))
     }
 
     fn tensor_i32(&mut self, values: &[i32], shape: &[usize]) -> Result<Array, Self::Error> {
@@ -208,7 +208,7 @@ impl ProcessorMechanisms for MlxProcessorScope {
         self.mechanisms.tensor_u32(values, shape)
     }
 
-    fn tensor_f32(&mut self, values: &[f32], shape: &[usize]) -> Result<Array, Error> {
+    fn tensor_f32(&mut self, values: Vec<f32>, shape: &[usize]) -> Result<Array, Error> {
         self.mechanisms.tensor_f32(values, shape)
     }
 
