@@ -8,8 +8,8 @@ use crate::decoder::ComponentInstrumentation;
 use oi_kit_inference_core::cache::StateTensorRole;
 use oi_kit_inference_nn::{
     CausalDepthwiseConvolution, CausalDepthwiseConvolutionSpec, Error, GatedDeltaHeadGeometry,
-    GatedDeltaScanInput, HeadExpansion, LinearOperator, LinearSpec, NeuralBackend,
-    OutputGateActivation, Parameter, ParameterSpec, Tensor, TensorElementType,
+    GatedDeltaScanInput, LinearOperator, LinearSpec, NeuralBackend, OutputGateActivation,
+    Parameter, ParameterSpec, Tensor, TensorElementType,
 };
 use oi_kit_inference_runtime::RuntimeStateComponents;
 
@@ -19,7 +19,6 @@ const COMMON_OPERATORS: oi_kit_inference_nn::NeuralOperatorCapabilities = {
         .union(C::SOFTPLUS)
         .union(C::OUTPUT_GATED_GROUP_RMS_NORM)
         .union(C::GATED_DELTA_SCAN)
-        .union(C::BROADCAST_TO)
         .union(C::CAST_FLOAT)
 };
 
@@ -393,11 +392,6 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
                 &[batch, sequence, self.value_heads, self.value_head_dim],
                 context,
             )?;
-        let expansion = HeadExpansion {
-            axis: 2,
-            source_heads: self.key_heads,
-            target_heads: self.value_heads,
-        };
         let head_dim = self.key_head_dim as f32;
         let scale = head_dim.sqrt().recip();
         let normalize = |value| match self.arithmetic {
@@ -408,12 +402,12 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
                     .multiply_scalar(scale, context)
             }
         };
-        let query = B::expand_heads(&normalize(&query)?, expansion, context)?;
+        let query = normalize(&query)?;
         let query = match self.arithmetic {
             GatedDeltaArithmetic::LogTransition => query.multiply_scalar(scale, context)?,
             GatedDeltaArithmetic::NegativeTransition => query,
         };
-        let key = B::expand_heads(&normalize(&key)?, expansion, context)?;
+        let key = normalize(&key)?;
         let beta = {
             let projected = self.input_beta.forward(input, context)?;
             instrumentation.observe("mixer.update.projected", &projected)?;

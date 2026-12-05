@@ -2,7 +2,8 @@
 //!
 //! The state layout is `[batch, heads, key_dim, value_dim]`. Queries, keys,
 //! values, log decays, and beta values are sequence-major:
-//! `[batch, sequence, heads, ...]`. Both scalar log decay
+//! `[batch, sequence, heads, ...]`. Adjacent value heads can share a query/key head.
+//! State, decay, and beta use the value-head count. Both scalar log decay
 //! `[batch, sequence, heads]` and per-key-channel log decay
 //! `[batch, sequence, heads, key_dim]` are supported.
 
@@ -108,7 +109,7 @@ fn metal_kernels(vector_decay: bool) -> Result<RecurrentScanKernel, Exception> {
             "uint vd = elem % VD;",
             "uint group = elem / VD;",
             "uint state_base = group * KD * VD;",
-            "uint vec_base = group * KD;",
+            "uint vec_base = (group / REPEATS) * KD;",
             "uint value_base = group * VD;",
             "float kv_mem = 0.0f;",
             "for (uint kd = 0; kd < KD; ++kd) {{",
@@ -176,28 +177,30 @@ fn recurrent_step(
     let value = value.as_dtype(Dtype::Float32, stream)?;
     let beta = beta.as_dtype(Dtype::Float32, stream)?;
     let gated_state = state.multiply(decay.as_dtype(Dtype::Float32, stream)?, stream)?;
-    let key_column = key.try_index_device((.., .., .., NewAxis), stream)?;
-    let memory = sum_axis(
-        gated_state.multiply(&key_column, stream)?,
-        -2,
-        false,
-        stream,
-    )?;
+    let (batch, heads, key_dim, value_dim) =
+        (state.dim(0), state.dim(1), state.dim(2), state.dim(3));
+    let key_heads = key.dim(1);
+    let repeats = heads / key_heads;
+    let grouped = gated_state.reshape(&[batch, key_heads, repeats, key_dim, value_dim], stream)?;
+    let column = [batch, key_heads, 1, key_dim, 1];
+    let key_column = key.reshape(&column, stream)?;
+    let memory = sum_axis(grouped.multiply(&key_column, stream)?, -2, false, stream)?
+        .reshape(value.shape(), stream)?;
     let delta = value
         .subtract(memory, stream)?
         .multiply(beta.try_index_device((.., .., NewAxis), stream)?, stream)?
-        .try_index_device((.., .., NewAxis, ..), stream)?;
-    let state = gated_state.add(key_column.multiply(delta, stream)?, stream)?;
+        .reshape(&[batch, key_heads, repeats, 1, value_dim], stream)?;
+    let updated = grouped.add(key_column.multiply(delta, stream)?, stream)?;
     let output = sum_axis(
-        state.multiply(
-            query.try_index_device((.., .., .., NewAxis), stream)?,
-            stream,
-        )?,
+        updated.multiply(query.reshape(&column, stream)?, stream)?,
         -2,
         false,
         stream,
     )?;
-    Ok((state, output))
+    Ok((
+        updated.reshape(state.shape(), stream)?,
+        output.reshape(value.shape(), stream)?,
+    ))
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -225,7 +228,7 @@ fn metal_scan_chunk(
     let shape = query.shape();
     let batch = shape[0];
     let sequence = shape[1];
-    let heads = shape[2];
+    let heads = value.dim(2);
     let key_dim = shape[3];
     let value_dim = value.dim(-1);
     let vector_decay = log_decay.ndim() == 4;
@@ -243,6 +246,7 @@ fn metal_scan_chunk(
         let config = CustomKernelConfig::new()
             .with_template_arg_int("KD", key_dim)
             .with_template_arg_int("VD", value_dim)
+            .with_template_arg_int("REPEATS", heads / shape[2])
             .with_template_arg_dtype("OutT", query.dtype())
             .with_grid([batch * heads * value_dim, 1, 1])
             .with_thread_group([if decode { 256 } else { 32 }, 1, 1])
@@ -325,33 +329,38 @@ pub fn gated_delta_scan(
             "gated-delta query, key, and value tensors must be rank 4",
         ));
     }
-    if query.shape()[..3] != key.shape()[..3] || query.shape()[..3] != value.shape()[..3] {
+    if query.shape() != key.shape()
+        || query.shape()[..2] != value.shape()[..2]
+        || query.dim(2) <= 0
+        || value.dim(2) <= 0
+        || value.dim(2) % query.dim(2) != 0
+    {
         return Err(Exception::custom(
-            "gated-delta query, key, and value batch/sequence/head dimensions must match",
+            "gated-delta requires matching query/key shapes and equal groups of value heads",
         ));
     }
     let shape = query.shape();
     let batch = shape[0];
     let sequence = shape[1];
-    let heads = shape[2];
+    let heads = value.dim(2);
     let key_dim = shape[3];
     let value_dim = value.dim(-1);
-    let expected_decay_rank = if log_decay.ndim() == 3 { 3 } else { 4 };
+    let value_groups = &value.shape()[..3];
     if !matches!(log_decay.ndim(), 3 | 4)
-        || log_decay.shape()[..3] != shape[..3]
-        || (expected_decay_rank == 4 && log_decay.dim(-1) != key_dim)
+        || &log_decay.shape()[..3] != value_groups
+        || (log_decay.ndim() == 4 && log_decay.dim(-1) != key_dim)
     {
         return Err(Exception::custom(format!(
-            "gated-delta log decay shape {:?} is incompatible with query shape {:?}",
+            "gated-delta log decay shape {:?} is incompatible with value heads {:?} and key width {}",
             log_decay.shape(),
-            query.shape()
+            value_groups, key_dim
         )));
     }
-    if beta.shape() != &shape[..3] {
+    if beta.shape() != value_groups {
         return Err(Exception::custom(format!(
             "gated-delta beta shape {:?} must equal {:?}",
             beta.shape(),
-            &shape[..3]
+            value_groups
         )));
     }
 

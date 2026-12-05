@@ -5683,11 +5683,9 @@ pub trait NeuralBackend: Sized + 'static {
         let _ = fp32;
         residual.add(branch, context)
     }
-    /// Executes a gated-delta recurrent scan over projected head-major values.
-    ///
-    /// Inputs are `[batch, sequence, heads, dimensions]` except `beta`, which
-    /// is `[batch, sequence, heads]`. The optional initial and returned state
-    /// are `[batch, heads, dimensions, dimensions]` in FP32 semantic storage.
+    /// Executes a gated-delta recurrent scan over sequence-major projections.
+    /// Each query/key head serves an equal number of adjacent value heads.
+    /// Initial and returned FP32 state use `[batch, value_heads, key_dim, value_dim]`.
     fn gated_delta_scan(
         input: GatedDeltaScanInput<'_, Self::Tensor>,
         context: &<Self::Tensor as Tensor>::Context,
@@ -6323,15 +6321,16 @@ where
 /// Projected inputs to one gated-delta recurrent scan.
 #[derive(Debug, Clone, Copy)]
 pub struct GatedDeltaScanInput<'a, T> {
-    /// Normalized queries `[batch, sequence, heads, dimensions]`.
+    /// Normalized queries `[batch, sequence, key_heads, key_dim]`.
     pub query: &'a T,
-    /// Normalized keys `[batch, sequence, heads, dimensions]`.
+    /// Normalized keys `[batch, sequence, key_heads, key_dim]`.
     pub key: &'a T,
-    /// Values `[batch, sequence, heads, dimensions]`.
+    /// Values `[batch, sequence, value_heads, value_dim]`. The positive value-head
+    /// count must be a multiple of the positive key-head count.
     pub value: &'a T,
-    /// Log transition decay, scalar- or vector-valued per head.
+    /// Log transition decay, scalar- or key-channel-valued per value head.
     pub log_decay: &'a T,
-    /// Update strength `[batch, sequence, heads]`.
+    /// Update strength `[batch, sequence, value_heads]`.
     pub beta: &'a T,
     /// Optional FP32 recurrent matrix.
     pub initial_state: Option<&'a T>,
@@ -6342,7 +6341,7 @@ pub struct GatedDeltaScanInput<'a, T> {
 pub struct GatedDeltaScanOutput<T> {
     /// FP32 recurrent state after the final token.
     pub state: T,
-    /// Recurrent output `[batch, sequence, heads, dimensions]`.
+    /// Recurrent output `[batch, sequence, value_heads, value_dim]`.
     pub output: T,
 }
 

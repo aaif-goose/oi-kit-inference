@@ -293,9 +293,27 @@ impl NeuralBackend for CandleNeuralBackend {
 
     fn gated_delta_scan(
         input: oi_kit_inference_nn::GatedDeltaScanInput<'_, CandleTensor>,
-        _: &CandleContext,
+        context: &CandleContext,
     ) -> Result<oi_kit_inference_nn::GatedDeltaScanOutput<CandleTensor>, Error> {
-        crate::recurrent::gated_delta_scan(input)
+        let heads = |tensor: &CandleTensor| {
+            tensor
+                .shape()
+                .get(2)
+                .copied()
+                .ok_or_else(|| Error::backend("gated-delta input lacks a head axis"))
+        };
+        let expansion = oi_kit_inference_nn::HeadExpansion {
+            axis: 2,
+            source_heads: heads(input.query)?,
+            target_heads: heads(input.value)?,
+        };
+        let query = Self::expand_heads(input.query, expansion, context)?;
+        let key = Self::expand_heads(input.key, expansion, context)?;
+        crate::recurrent::gated_delta_scan(oi_kit_inference_nn::GatedDeltaScanInput {
+            query: &query,
+            key: &key,
+            ..input
+        })
     }
 
     fn gelu_approximate(input: CandleTensor, _: &CandleContext) -> Result<CandleTensor, Error> {

@@ -15,11 +15,11 @@ if constexpr (keep_local) {
 }
 for (uint t = 0; t < L; ++t) {
     uint gh = (b * L + t) * H + h;
-    uint vec_base = gh * KD;
+    uint vec_base = (gh / REPEATS) * KD;
     uint value_base = gh * VD;
     float kv_mem = 0.0f;
     for (uint kd = 0; kd < KD; ++kd) {
-        float gate = metal::exp(float(g[VECTOR_DECAY ? vec_base + kd : gh]));
+        float gate = metal::exp(float(g[VECTOR_DECAY ? gh * KD + kd : gh]));
         uint index = state_base + kd * VD;
         float prev = keep_local ? memory[kd] : (t == 0 ? float(state[index]) : state_out[index]);
         kv_mem += prev * gate * float(key[vec_base + kd]);
@@ -27,7 +27,7 @@ for (uint t = 0; t < L; ++t) {
     float delta = (float(value[value_base + vd]) - kv_mem) * float(beta[gh]);
     float acc = 0.0f;
     for (uint kd = 0; kd < KD; ++kd) {
-        float gate = metal::exp(float(g[VECTOR_DECAY ? vec_base + kd : gh]));
+        float gate = metal::exp(float(g[VECTOR_DECAY ? gh * KD + kd : gh]));
         uint index = state_base + kd * VD;
         float prev = keep_local ? memory[kd] : (t == 0 ? float(state[index]) : state_out[index]);
         float updated = prev * gate + float(key[vec_base + kd]) * delta;
