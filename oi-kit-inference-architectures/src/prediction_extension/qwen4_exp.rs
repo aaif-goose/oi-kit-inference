@@ -282,8 +282,16 @@ where
         visitor.visit_units::<crate::qwen4_exp::mtp::PredictionUnit<B>>(1, self.units.iter_mut())
     }
 
+    /// Declared units, which bound the observation scopes; draft steps past
+    /// the last unit reuse the units (see `proposal_unit`).
     fn depth(&self) -> usize {
         self.units.len()
+    }
+
+    fn proposal_unit(&self, draft_index: usize) -> usize {
+        draft_index
+            .checked_rem(self.units.len())
+            .unwrap_or(draft_index)
     }
 
     fn maximum_prefill_chunk_tokens(
@@ -391,7 +399,8 @@ where
                 "draft step {draft_index} exceeds the prediction capacity"
             )));
         }
-        let depth = draft_index % count;
+        let depth =
+            <Self as MaterializedPredictionExecutor<A, B, M>>::proposal_unit(self, draft_index);
         invoker
             .invoke(Qwen4PredictionOperation::<B, M, P> {
                 unit: &mut self.units[depth],
