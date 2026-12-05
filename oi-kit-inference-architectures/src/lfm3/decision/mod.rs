@@ -295,7 +295,7 @@ pub fn cap_image(
         oi_kit_inference_media::image::resize_rgb8_antialiased_bicubic(view, width, height)
             .map_err(oi_kit_inference_nn::Error::invalid_input_source)?;
     Ok(
-        oi_kit_inference_core::RgbImage::new(resized.pixels().to_vec(), width, height)
+        oi_kit_inference_core::RgbImage::new(resized.into_pixels(), width, height)
             .map_err(oi_kit_inference_nn::Error::invalid_input_source)?,
     )
 }

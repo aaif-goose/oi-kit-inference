@@ -220,6 +220,11 @@ impl RgbImage {
         &self.pixels
     }
 
+    /// Transfers the tightly packed RGB8 pixel buffer.
+    pub fn into_pixels(self) -> Vec<u8> {
+        self.pixels
+    }
+
     /// Image width in pixels.
     pub fn width(&self) -> u32 {
         self.width
