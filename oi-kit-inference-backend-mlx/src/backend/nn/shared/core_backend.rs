@@ -348,6 +348,24 @@ impl NeuralBackend for MlxNeuralBackend {
         compute_tensor(common::layers::sigmoid(input.into_array(), context))
     }
 
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    fn try_sigmoid_weighted_stream_mean(
+        logits: &MlxTensor,
+        values: &MlxTensor,
+        geometry: oi_kit_inference_nn::residual_streams::ResidualStreamGeometry,
+        context: &Stream,
+    ) -> Result<Option<MlxTensor>, ComputeError> {
+        compute(
+            super::super::gated_arithmetic::sigmoid_weighted_stream_mean(
+                logits.as_array(),
+                values.as_array(),
+                geometry,
+                context,
+            ),
+        )
+        .map(|out| out.map(MlxTensor::from_array))
+    }
+
     fn softplus(input: MlxTensor, beta: f32, context: &Stream) -> Result<MlxTensor, ComputeError> {
         if !beta.is_finite() || beta <= 0.0 {
             return Err(ComputeError::backend(

@@ -20,6 +20,62 @@ pub(super) fn ordered_softcap_header() -> String {
 
 pub(crate) const MAX_LAZY_EXPERT_ACTIVATION_BYTES: usize = 256 * 1024;
 
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+pub(super) fn sigmoid_weighted_stream_mean(
+    logits: &Array,
+    values: &Array,
+    geometry: oi_kit_inference_nn::residual_streams::ResidualStreamGeometry,
+    stream: &Stream,
+) -> Result<Option<Array>, Exception> {
+    use std::cell::RefCell;
+    let [batch, tokens, flattened] = *values.shape() else {
+        return Ok(None);
+    };
+    let width = geometry.hidden_size();
+    let streams = geometry.streams();
+    // Metal sums up to eight short-column terms in stream order. A power-of-two
+    // divisor also preserves its native narrow-precision mean rounding.
+    if logits.shape() != values.shape()
+        || logits.dtype() != values.dtype()
+        || !matches!(
+            values.dtype(),
+            Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16
+        )
+        || flattened != geometry.flattened_width()
+        || !matches!(streams, 2 | 4 | 8)
+        || width < 2
+        || values.size() == 0
+        || stream.get_device()?.get_type()? != DeviceType::Gpu
+    {
+        return Ok(None);
+    }
+    let config = CustomKernelConfig::new()
+        .with_template_arg_dtype("T", values.dtype())
+        .with_template_arg_int("STREAMS", streams)
+        .with_grid([width, tokens, batch])
+        .with_thread_group([width.min(256), 1, 1])
+        .with_output_arg([batch, tokens, width], values.dtype());
+    thread_local! { static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) }; }
+    KERNEL.with_borrow_mut(|kernel| {
+        if kernel.is_none() {
+            *kernel = Some(MetalKernel::new(
+                "sigmoid_weighted_stream_mean",
+                ["logits", "values"],
+                ["out"],
+                include_str!("sigmoid_weighted_stream_mean.metal"),
+                super::arithmetic::metal_arithmetic_header(),
+                false,
+                false,
+            )?);
+        }
+        kernel
+            .as_ref()
+            .expect("stream mean kernel initialized")
+            .apply_one_device([logits, values], &config, stream)
+            .map(Some)
+    })
+}
+
 /// Caps supported by the BF16 Metal lookup kernel and its bounded batch sizing.
 pub(super) fn bf16_lookup_softcaps(
     policy: oi_kit_inference_nn::GatedProductPolicy,

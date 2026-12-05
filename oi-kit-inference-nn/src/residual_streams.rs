@@ -232,11 +232,22 @@ impl<B: NeuralBackend> GatedResidual<B> {
             .forward(&normalized, context)?
             .multiply_scalar(1.0 / self.geometry.streams as f32, context)?;
         let low_rank = B::silu(low_rank, context)?;
-        let weights = B::sigmoid(self.up.forward(&low_rank, context)?, context)?;
-        let weighted = self
-            .geometry
-            .unflatten(&weights.multiply(&normalized, context)?, context)?;
-        let mixed = B::Tensor::mean_axis(&weighted, 2, false, context)?;
+        let logits = self.up.forward(&low_rank, context)?;
+        let mixed = match B::try_sigmoid_weighted_stream_mean(
+            &logits,
+            &normalized,
+            self.geometry,
+            context,
+        )? {
+            Some(mixed) => mixed,
+            None => {
+                let weights = B::sigmoid(logits, context)?;
+                let weighted = self
+                    .geometry
+                    .unflatten(&weights.multiply(&normalized, context)?, context)?;
+                B::Tensor::mean_axis(&weighted, 2, false, context)?
+            }
+        };
         let injection = self
             .injection
             .as_mut()

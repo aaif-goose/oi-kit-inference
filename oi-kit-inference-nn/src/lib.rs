@@ -5553,6 +5553,19 @@ pub trait NeuralBackend: Sized + 'static {
         let _ = (input, context);
         Err(Error::backend("sigmoid is not implemented by this backend"))
     }
+    /// Optionally averages `sigmoid(logits) * values` over residual streams.
+    /// Both inputs have shape `[batch, tokens, streams * hidden]`. The result
+    /// has shape `[batch, tokens, hidden]` and preserves the rounding of the
+    /// separate sigmoid, product and mean operations.
+    fn try_sigmoid_weighted_stream_mean(
+        logits: &Self::Tensor,
+        values: &Self::Tensor,
+        geometry: residual_streams::ResidualStreamGeometry,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Option<Self::Tensor>, Error> {
+        let _ = (logits, values, geometry, context);
+        Ok(None)
+    }
     /// Applies `log(1 + exp(beta * x)) / beta` with positive finite beta.
     /// Floating intermediates may widen, but the output preserves the input dtype.
     fn softplus(
