@@ -5920,15 +5920,15 @@ pub trait NeuralBackend: Sized + 'static {
     ) -> Result<Self::Tensor, Error> {
         Self::rms_norm_without_weight(input, epsilon, context)?.multiply(weight, context)
     }
-    /// Applies a learned RMS gain in FP32 and casts after the gain.
-    fn rms_norm_f32_with_weight(
+    /// Normalizes in FP32, applies an optional gain in FP32, then casts to the output type.
+    fn rms_norm_f32(
         input: &Self::Tensor,
-        weight: &Self::Tensor,
+        weight: Option<&Self::Tensor>,
         epsilon: f32,
         output: TensorElementType,
         context: &<Self::Tensor as Tensor>::Context,
     ) -> Result<Self::Tensor, Error> {
-        arithmetic::rms_norm_f32_with_weight::<Self>(input, weight, epsilon, output, context)
+        arithmetic::rms_norm_f32::<Self>(input, weight, epsilon, output, context)
     }
     /// Applies the ordered FP32 RMS arithmetic with a unit gain.
     fn ordered_f32_unit_rms(

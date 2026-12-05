@@ -1211,9 +1211,9 @@ impl NeuralBackend for MlxNeuralBackend {
         compute_tensor(output.as_dtype(input.as_array().dtype(), context))
     }
 
-    fn rms_norm_f32_with_weight(
+    fn rms_norm_f32(
         input: &MlxTensor,
-        weight: &MlxTensor,
+        weight: Option<&MlxTensor>,
         epsilon: f32,
         output: oi_kit_inference_nn::TensorElementType,
         context: &Stream,
@@ -1225,7 +1225,7 @@ impl NeuralBackend for MlxNeuralBackend {
         if let Some(dtype) = crate::tensor::floating_dtype(output) {
             if let Some(result) = compute(super::super::normalization::f32_cascade_rms(
                 input.as_array(),
-                Some(weight.as_array()),
+                weight.map(MlxTensor::as_array),
                 epsilon,
                 4,
                 dtype,
@@ -1234,7 +1234,7 @@ impl NeuralBackend for MlxNeuralBackend {
                 return Ok(MlxTensor::from_array(result));
             }
         }
-        oi_kit_inference_nn::arithmetic::rms_norm_f32_with_weight::<Self>(
+        oi_kit_inference_nn::arithmetic::rms_norm_f32::<Self>(
             input, weight, epsilon, output, context,
         )
     }

@@ -1088,7 +1088,7 @@ pub(super) fn norm<B: NeuralBackend>(
     context: &<B::Tensor as Tensor>::Context,
 ) -> Result<B::Tensor, Error> {
     if output == TensorElementType::Bf16 {
-        return B::rms_norm_f32_with_weight(input, gain, epsilon, output, context);
+        return B::rms_norm_f32(input, Some(gain), epsilon, output, context);
     }
     let input = input.cast_float(TensorElementType::F32, context)?;
     let gain = gain.cast_float(TensorElementType::F32, context)?;
@@ -1122,12 +1122,11 @@ fn mix_messages<B: NeuralBackend>(
         if ordered {
             B::ordered_f32_unit_rms(value, epsilon, context)
         } else {
-            B::rms_norm_without_weight(value, epsilon, context)
+            B::rms_norm_f32(value, None, epsilon, dtype, context)
         }
     };
     let features =
-        B::Tensor::concatenate(&[normalize(&input)?, normalize(&message)?], -1, context)?
-            .cast_float(dtype, context)?;
+        B::Tensor::concatenate(&[normalize(&input)?, normalize(&message)?], -1, context)?;
     let projection = if ordered {
         ProjectionArithmetic::OrderedF32
     } else {

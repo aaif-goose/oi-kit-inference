@@ -94,19 +94,24 @@ pub fn softcapped_silu_factors<B: NeuralBackend>(
     Ok((gated, ordered_f32::divided_tanh_cap(&up, up_cap, context)?))
 }
 
-/// Composes weighted FP32 normalization with a single final rounding.
-pub fn rms_norm_f32_with_weight<B: NeuralBackend>(
+/// Composes FP32 RMS normalization and an optional gain with a single final rounding.
+pub fn rms_norm_f32<B: NeuralBackend>(
     input: &B::Tensor,
-    weight: &B::Tensor,
+    weight: Option<&B::Tensor>,
     epsilon: f32,
     output: TensorElementType,
     context: &<B::Tensor as Tensor>::Context,
 ) -> Result<B::Tensor, Error> {
     let input = input.cast_float(TensorElementType::F32, context)?;
-    let weight = weight.cast_float(TensorElementType::F32, context)?;
-    B::rms_norm_without_weight(&input, epsilon, context)?
-        .multiply(&weight, context)?
-        .cast_float(output, context)
+    let normalized = B::rms_norm_without_weight(&input, epsilon, context)?;
+    let scaled = match weight {
+        Some(weight) => normalized.multiply(
+            &weight.cast_float(TensorElementType::F32, context)?,
+            context,
+        )?,
+        None => normalized,
+    };
+    scaled.cast_float(output, context)
 }
 
 /// Projects rows with FP32 arithmetic and an independent product for each row.
