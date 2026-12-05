@@ -160,7 +160,7 @@ impl<B: LocalCausalBackend> LocalCausalSession<B> {
                     .map_err(BackendFailure::from_error)?;
             }
             let result = B::complete_host_token(token, session.acquire_submission()?)?;
-            state.pending = Some(PendingSample { sample, random });
+            state.pending = Some(PendingSample::Sampled { sample, random });
             return Ok(Submission {
                 output: TextOperationOutput::Token(result.output),
                 completion: result.completion,
