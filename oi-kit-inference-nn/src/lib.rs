@@ -7724,7 +7724,8 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
             "masked output projection is not implemented by this backend",
         ))
     }
-    /// Scaled dot-product attention. Backends retain control over fusion.
+    /// Scaled dot-product attention. Each key/value head serves a contiguous
+    /// group of query heads when their counts differ.
     fn scaled_dot_product_attention(
         queries: &Self,
         keys: &Self,

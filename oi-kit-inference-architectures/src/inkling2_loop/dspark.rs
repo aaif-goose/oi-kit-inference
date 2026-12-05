@@ -397,21 +397,10 @@ where
                 context,
             )?;
             let [keys, values] = join(prior, current, context)?;
-            let expand = |tensor: B::Tensor| {
-                let kv_heads = tensor.dim(1);
-                let length = tensor.dim(2);
-                tensor
-                    .reshape(&[batch, kv_heads, 1, length, dim_head], context)?
-                    .broadcast_to(
-                        &[batch, kv_heads, heads / kv_heads, length, dim_head],
-                        context,
-                    )?
-                    .reshape(&[batch, heads, length, dim_head], context)
-            };
             let attention = B::Tensor::scaled_dot_product_attention(
                 &query,
-                &expand(keys)?,
-                &expand(values)?,
+                &keys,
+                &values,
                 (dim_head as f32).sqrt().recip(),
                 AttentionMask::None,
                 context,
