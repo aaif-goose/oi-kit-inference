@@ -26,48 +26,112 @@ const TOOL_USE_CHAT_TEMPLATE_NAME: &str = "tool_use";
 /// Ambiguous aliases use the tokenizer's canonical reverse spelling; IDs whose
 /// reverse spelling encodes to a different ID are excluded.
 pub fn token_id_vocabulary(tokenizer: &tokenizers::Tokenizer) -> BTreeMap<u32, String> {
-    let canonical_entry = |id| {
-        let token = tokenizer.id_to_token(id)?;
-        (tokenizer.token_to_id(&token) == Some(id)).then_some((id, token))
-    };
-    // A round trip accounts for one distinct spelling. If every slot is
-    // accounted for, the mapping is complete without copying the forward map.
     let size = tokenizer.get_vocab_size(true);
-    let mut entries: Vec<_> = (0..=u32::MAX)
-        .take(size)
-        .map_while(canonical_entry)
-        .collect();
-    if entries.len() < size {
-        // After the first hole, discover remaining IDs from the forward map.
-        // Sparse tokenizers may place them arbitrarily far apart.
-        let prefix_len = entries.len();
-        entries.extend(
-            tokenizer
-                .get_vocab(true)
-                .into_values()
-                .filter(|&id| id as usize >= prefix_len)
-                .filter_map(canonical_entry),
-        );
-    }
+    let mut entries = Vec::with_capacity(size);
+    visit_canonical_tokens(tokenizer, size, |id, token| entries.push((id, token)));
     entries.into_iter().collect()
 }
 
 /// Computes a stable fingerprint of the complete token-id vocabulary mapping.
 pub fn vocabulary_fingerprint(tokenizer: &tokenizers::Tokenizer) -> [u8; 32] {
-    fingerprint_token_id_vocabulary(&token_id_vocabulary(tokenizer))
+    fingerprint_with_domain(tokenizer).0
+}
+
+/// Fingerprints the canonical mapping and marks each valid ID in its generation domain.
+pub fn vocabulary_fingerprint_and_mask(tokenizer: &tokenizers::Tokenizer) -> ([u8; 32], Vec<bool>) {
+    let (digest, domain) = fingerprint_with_domain(tokenizer);
+    let extent = domain
+        .tail
+        .last()
+        .map_or(domain.prefix, |&id| id as usize + 1);
+    let mut mask = vec![false; extent];
+    mask[..domain.prefix].fill(true);
+    for id in domain.tail {
+        mask[id as usize] = true;
+    }
+    (digest, mask)
+}
+
+struct CanonicalDomain {
+    prefix: usize,
+    tail: Vec<u32>,
+}
+
+fn visit_canonical_tokens(
+    tokenizer: &tokenizers::Tokenizer,
+    size: usize,
+    mut visit: impl FnMut(u32, String),
+) -> CanonicalDomain {
+    let mut visit_id = |id| {
+        let token = tokenizer.id_to_token(id)?;
+        if tokenizer.token_to_id(&token) != Some(id) {
+            return None;
+        }
+        visit(id, token);
+        Some(())
+    };
+    // Each round trip accounts for one distinct spelling. If every slot is
+    // accounted for, the mapping is complete without copying the forward map.
+    let prefix = (0..=u32::MAX).take(size).map_while(&mut visit_id).count();
+    let mut tail = Vec::new();
+    if prefix < size {
+        // After the first hole, forward IDs can be arbitrarily far apart.
+        tail.extend(
+            tokenizer
+                .get_vocab(true)
+                .into_values()
+                .filter(|&id| id as usize >= prefix),
+        );
+        tail.sort_unstable();
+        tail.dedup();
+        tail.retain(|&id| visit_id(id).is_some());
+    }
+    CanonicalDomain { prefix, tail }
+}
+
+fn fingerprint_with_domain(tokenizer: &tokenizers::Tokenizer) -> ([u8; 32], CanonicalDomain) {
+    let size = tokenizer.get_vocab_size(true);
+    let mut hasher = vocabulary_hasher(size);
+    let domain = visit_canonical_tokens(tokenizer, size, |id, token| {
+        hash_token(&mut hasher, id, &token)
+    });
+    let canonical_count = domain.prefix + domain.tail.len();
+    if canonical_count != size {
+        // Aliases change the canonical count in the digest header. Replay the
+        // IDs that passed the round-trip check using their reverse spellings.
+        hasher = vocabulary_hasher(canonical_count);
+        let prefix = (0..=u32::MAX).take(domain.prefix);
+        for id in prefix.chain(domain.tail.iter().copied()) {
+            hash_token(
+                &mut hasher,
+                id,
+                &tokenizer.id_to_token(id).expect("canonical token"),
+            );
+        }
+    }
+    (hasher.finalize().into(), domain)
 }
 
 /// Fingerprints an ordered mapping returned by [`token_id_vocabulary`].
 pub fn fingerprint_token_id_vocabulary(vocabulary: &BTreeMap<u32, String>) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"oi-kit-inference-token-id-vocabulary-v2");
-    hasher.update((vocabulary.len() as u64).to_le_bytes());
-    for (token_id, token) in vocabulary {
-        hasher.update(token_id.to_le_bytes());
-        hasher.update((token.len() as u64).to_le_bytes());
-        hasher.update(token.as_bytes());
+    let mut hasher = vocabulary_hasher(vocabulary.len());
+    for (&id, token) in vocabulary {
+        hash_token(&mut hasher, id, token);
     }
     hasher.finalize().into()
+}
+
+fn vocabulary_hasher(count: usize) -> Sha256 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"oi-kit-inference-token-id-vocabulary-v2");
+    hasher.update((count as u64).to_le_bytes());
+    hasher
+}
+
+fn hash_token(hasher: &mut Sha256, id: u32, token: &str) {
+    hasher.update(id.to_le_bytes());
+    hasher.update((token.len() as u64).to_le_bytes());
+    hasher.update(token.as_bytes());
 }
 
 /// A single chat template or a Hugging Face named-template collection.

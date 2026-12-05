@@ -19,16 +19,8 @@ use super::TextModelOptions;
 pub(crate) fn generation_vocabulary(
     tokenizer: &Tokenizer,
 ) -> ([u8; 32], oi_kit_inference_core::TokenFilter) {
-    let vocabulary = oi_kit_inference_text::tokenizer::token_id_vocabulary(tokenizer);
-    let fingerprint =
-        oi_kit_inference_text::tokenizer::fingerprint_token_id_vocabulary(&vocabulary);
-    let width = vocabulary
-        .last_key_value()
-        .map_or(0, |(&id, _)| id as usize + 1);
-    let mut allowed = vec![false; width];
-    for id in vocabulary.into_keys() {
-        allowed[id as usize] = true;
-    }
+    let (fingerprint, allowed) =
+        oi_kit_inference_text::tokenizer::vocabulary_fingerprint_and_mask(tokenizer);
     (
         fingerprint,
         oi_kit_inference_core::TokenFilter::Allowed(allowed),
