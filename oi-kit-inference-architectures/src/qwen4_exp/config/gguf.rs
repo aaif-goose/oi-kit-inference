@@ -1,4 +1,6 @@
-//! Published qwen4exp text metadata, llama.cpp 2145525a4081d66ff1a87cf43ef809f95a85ac0c.
+//! Published qwen4exp text metadata, llama.cpp 2145525a4081d66ff1a87cf43ef809f95a85ac0c;
+//! the prediction head (`nextn_predict_layers`) follows llama.cpp
+//! 1579b02545274244eb159d204218d8dfab37baf0.
 use super::*;
 use oi_kit_inference_gguf::{Checkpoint, MetadataArray, MetadataValue};
 use serde_json::{json, Map};
@@ -42,8 +44,10 @@ impl Fields<'_> {
 impl Config {
     /// Normalizes the published GGUF text contract using only retained headers.
     /// No sidecar, payload access, tokenizer reconstruction or native context is needed.
-    /// The pinned exporter omits prediction weights and uses a separate vision
-    /// projector: neither is fabricated here. `eos[0]` is the literal PLE reset;
+    /// Prediction layers declared by `nextn_predict_layers` are trailing blocks
+    /// and are not part of the target; a file without the first target block is
+    /// a head-only file and is refused as a target. Vision uses a separate
+    /// projector and is not fabricated here. `eos[0]` is the literal PLE reset;
     /// tokenizer termination metadata remains owned by the shared text/facade policy.
     pub fn from_gguf(checkpoint: &Checkpoint) -> Result<Self, ConfigError> {
         let f = Fields(checkpoint.metadata());
@@ -54,10 +58,15 @@ impl Config {
         {
             return Err(invalid("expected GGUF architecture qwen4exp"));
         }
-        if f.get("nextn_predict_layers")
-            .is_some_and(|v| v.as_i64() != Some(0))
+        let predicted = prediction_layers(&f)?;
+        if predicted > 0
+            && !checkpoint
+                .tensors()
+                .any(|t| t.descriptor().name.starts_with("blk.0."))
         {
-            return Err(invalid("the pinned qwen4exp exporter omits MTP; prediction weights require a matching separate source"));
+            return Err(invalid(
+                "this qwen4exp file holds only prediction weights; use it as the prediction source of a target",
+            ));
         }
         if f.get("rope.scaling.type")
             .is_some_and(|v| v.as_str() != Some("none"))
@@ -76,53 +85,7 @@ impl Config {
         {
             return Err(invalid("released qwen4exp routing requires softmax gating"));
         }
-        let count = f.integer("block_count")? as usize;
-        // Check before creating schedules, even for malicious tiny headers.
-        if count > 4096 {
-            return Err(invalid(
-                "GGUF layer schedule exceeds the 4096-entry metadata bound",
-            ));
-        }
-        let recurrent = match f.get("attention.recurrent_layers") {
-            Some(MetadataValue::Array(MetadataArray::Bool(values))) if values.len() == count => {
-                values.clone()
-            }
-            Some(_) => {
-                return Err(invalid(
-                    "recurrent_layers must be a boolean array covering every layer",
-                ))
-            }
-            None => {
-                let interval = if f.get("full_attention_interval").is_some() {
-                    f.integer("full_attention_interval")?
-                } else {
-                    4
-                } as usize;
-                (0..count).map(|i| (i + 1) % interval != 0).collect()
-            }
-        };
-        let ratios = f.integers("attention.compress_ratios", count)?;
-        let mut ratio = None;
-        for (&is_recurrent, &value) in recurrent.iter().zip(&ratios) {
-            if is_recurrent {
-                if value != 0 {
-                    return Err(invalid("recurrent layers must have zero QSA compression"));
-                }
-            } else {
-                let value = i32::try_from(value)
-                    .ok()
-                    .filter(|v| *v > 0)
-                    .ok_or_else(|| invalid("indexed layers require positive QSA compression"))?;
-                if ratio
-                    .replace(value)
-                    .is_some_and(|previous| previous != value)
-                {
-                    return Err(invalid("layer-varying QSA compression is not implemented"));
-                }
-            }
-        }
-        let ratio =
-            ratio.ok_or_else(|| invalid("released GGUF schedule requires indexed attention"))?;
+        let (count, recurrent, ratio) = target_schedule(&f, predicted)?;
         let hidden = f.integer("embedding_length")?;
         let shape = |name: &str| -> Result<Vec<u64>, ConfigError> {
             checkpoint
@@ -296,4 +259,94 @@ impl Config {
             .map_err(|e| invalid(e.to_string()))?;
         Ok(config)
     }
+}
+
+/// Declared prediction layers: absent or zero for a file without a head.
+fn prediction_layers(f: &Fields<'_>) -> Result<usize, ConfigError> {
+    let Some(value) = f.get("nextn_predict_layers") else {
+        return Ok(0);
+    };
+    let layers = value
+        .as_i64()
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| invalid("qwen4exp.nextn_predict_layers must be a non-negative integer"))?;
+    // Each GGUF head layer carries its own fusion tensors, unlike the one
+    // shared fusion of the family's prediction declaration.
+    if layers > 1 {
+        return Err(invalid(
+            "GGUF prediction heads with more than one layer are not implemented",
+        ));
+    }
+    Ok(layers)
+}
+
+/// Target layer count, recurrent schedule and the one QSA ratio. Files with
+/// a head declare it as trailing blocks, which must be indexed layers with
+/// the target's ratio; they are excluded from the target schedule.
+fn target_schedule(
+    f: &Fields<'_>,
+    predicted: usize,
+) -> Result<(usize, Vec<bool>, i32), ConfigError> {
+    let declared = f.integer("block_count")? as usize;
+    // Check before creating schedules, even for malicious tiny headers.
+    if declared > 4096 {
+        return Err(invalid(
+            "GGUF layer schedule exceeds the 4096-entry metadata bound",
+        ));
+    }
+    if predicted >= declared {
+        return Err(invalid("prediction layers leave no target layer"));
+    }
+    let recurrent = match f.get("attention.recurrent_layers") {
+        Some(MetadataValue::Array(MetadataArray::Bool(values))) if values.len() == declared => {
+            values.clone()
+        }
+        Some(_) => {
+            return Err(invalid(
+                "recurrent_layers must be a boolean array covering every layer",
+            ))
+        }
+        None => {
+            let interval = if f.get("full_attention_interval").is_some() {
+                f.integer("full_attention_interval")?
+            } else {
+                4
+            } as usize;
+            (0..declared).map(|i| (i + 1) % interval != 0).collect()
+        }
+    };
+    let ratios = f.integers("attention.compress_ratios", declared)?;
+    let mut ratio = None;
+    for (&is_recurrent, &value) in recurrent.iter().zip(&ratios) {
+        if is_recurrent {
+            if value != 0 {
+                return Err(invalid("recurrent layers must have zero QSA compression"));
+            }
+        } else {
+            let value = i32::try_from(value)
+                .ok()
+                .filter(|v| *v > 0)
+                .ok_or_else(|| invalid("indexed layers require positive QSA compression"))?;
+            if ratio
+                .replace(value)
+                .is_some_and(|previous| previous != value)
+            {
+                return Err(invalid("layer-varying QSA compression is not implemented"));
+            }
+        }
+    }
+    let ratio =
+        ratio.ok_or_else(|| invalid("released GGUF schedule requires indexed attention"))?;
+    let count = declared - predicted;
+    if recurrent[count..].iter().any(|&r| r) {
+        return Err(invalid(
+            "prediction layers must be indexed attention layers",
+        ));
+    }
+    let mut recurrent = recurrent;
+    recurrent.truncate(count);
+    if recurrent.iter().all(|&r| r) {
+        return Err(invalid("released GGUF schedule requires indexed attention"));
+    }
+    Ok((count, recurrent, ratio))
 }
