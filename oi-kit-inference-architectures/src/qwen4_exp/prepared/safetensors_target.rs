@@ -16,7 +16,7 @@ use oi_kit_inference_runtime::{ReplicatedTextPhysicalSource, SelectedRowLookupPl
 #[derive(Debug, Clone)]
 pub struct SafetensorsTargetPlan {
     declaration: Arc<crate::qwen4_exp::Declaration>,
-    prediction: Option<SafetensorsPredictionPlan>,
+    prediction: Option<PredictionHeaderPlan>,
     parameters: Arc<TargetParameters>,
     formats: ParameterFormats,
     banks: BTreeMap<String, Arc<ParameterBankRecipes>>,
@@ -144,7 +144,7 @@ impl SafetensorsTargetPlan {
         let keys = resolution.source_keys().iter().cloned().collect::<Vec<_>>();
         let prediction = prediction_parameters
             .map(|parameters| {
-                SafetensorsPredictionPlan::prepare_from_parameters(
+                PredictionHeaderPlan::prepare_from_parameters(
                     &catalog,
                     config.clone(),
                     encoding.clone(),

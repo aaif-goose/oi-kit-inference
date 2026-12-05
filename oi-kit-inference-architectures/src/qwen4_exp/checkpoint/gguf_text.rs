@@ -44,6 +44,9 @@ pub(super) struct Entry {
     pub(super) transform: Transform,
     /// Output-row range inside a merged physical tensor.
     pub(super) rows: Option<(usize, usize)>,
+    /// Input-column range inside a physical tensor that concatenates its
+    /// members along the input; the range consists of whole encoded blocks.
+    pub(super) columns: Option<(usize, usize)>,
 }
 impl Entry {
     pub(super) fn new(
@@ -60,10 +63,15 @@ impl Entry {
             expert: false,
             transform: Transform::default(),
             rows: None,
+            columns: None,
         }
     }
     pub(super) fn offset(mut self) -> Self {
         self.transform.offset = true;
+        self
+    }
+    pub(super) fn with_columns(mut self, start: usize, end: usize) -> Self {
+        self.columns = Some((start, end));
         self
     }
     fn heads(mut self, axis: usize, prefix: usize) -> Self {
@@ -854,7 +862,7 @@ impl GgufTextPlan {
 }
 
 /// Recipes of every non-expert entry of `scope`: the source tensor (or the
-/// member rows of a merged one) with its companions and the
+/// member rows or columns of a merged one) with its companions and the
 /// declared transforms.
 pub(super) fn role_recipes(
     entries: &[Entry],
@@ -868,7 +876,7 @@ pub(super) fn role_recipes(
     let fail = |e: String| PreparationError::Contract(e);
     let mut result = BTreeMap::new();
     for e in entries.iter().filter(|e| e.scope == scope && !e.expert) {
-        let source = if e.rows.is_some() {
+        let source = if e.rows.is_some() || e.columns.is_some() {
             &e.physical
         } else {
             &e.canonical
@@ -884,9 +892,11 @@ pub(super) fn role_recipes(
         }) {
             let mut shape = catalog.metadata(&key)?.logical_shape;
             // Member rows are read directly from the merged source, together
-            // with the same rows of any scale or bias companion.
-            let selection = match e.rows {
-                Some((start, end)) => {
+            // with the same rows of any scale or bias companion. Member
+            // columns are whole encoded blocks or quantization groups of each
+            // row, in the source and in each companion.
+            let selection = match (e.rows, e.columns) {
+                (Some((start, end)), _) => {
                     shape[0] = end - start;
                     TensorSelection::Range {
                         axis: 0,
@@ -894,7 +904,31 @@ pub(super) fn role_recipes(
                         end,
                     }
                 }
-                None => TensorSelection::Full,
+                (None, Some((start, end))) => {
+                    // Native block encodings expose their rows in encoded
+                    // units and affine encodings in packed words or groups,
+                    // so the input range is scaled to this key's own width.
+                    let width = entries
+                        .iter()
+                        .filter(|other| other.physical == e.physical)
+                        .filter_map(|other| other.columns.map(|(_, end)| end))
+                        .max()
+                        .unwrap_or(end);
+                    let units = shape[1];
+                    if (start * units) % width != 0 || (end * units) % width != 0 {
+                        return Err(fail(format!(
+                            "{key} input columns {start}..{end} are not whole encoded blocks or groups"
+                        )));
+                    }
+                    let (start, end) = (start * units / width, end * units / width);
+                    shape[1] = end - start;
+                    TensorSelection::Range {
+                        axis: 1,
+                        start,
+                        end,
+                    }
+                }
+                (None, None) => TensorSelection::Full,
             };
             let mut recipe = Recipe::source(&key, selection);
             let target = if key == *source {
@@ -1110,7 +1144,7 @@ pub(super) fn mixed_pairs(
 }
 
 /// Header constraints of every entry; a merged tensor is constrained once
-/// with the combined member rows.
+/// with the combined member rows or columns.
 pub(super) fn entry_constraints(
     entries: &[Entry],
 ) -> Result<Vec<GgufTensorConstraint>, PreparationError> {
@@ -1129,10 +1163,22 @@ pub(super) fn entry_constraints(
             }
             shape[0] = shape[0].max(end);
         }
+        if let Some((_, end)) = e.columns {
+            let shape = merged_shapes
+                .entry(&e.physical)
+                .or_insert_with(|| vec![e.shape[0], 0]);
+            if shape[0] != e.shape[0] {
+                return Err(fail(format!(
+                    "{} members have different output widths",
+                    e.physical
+                )));
+            }
+            shape[1] = shape[1].max(end);
+        }
     }
     let mut constraints: Vec<_> = entries
         .iter()
-        .filter(|e| e.rows.is_none())
+        .filter(|e| e.rows.is_none() && e.columns.is_none())
         .map(|e| {
             GgufTensorConstraint::required(
                 &e.physical,
@@ -1178,8 +1224,8 @@ pub(super) fn entry_outputs(
                 entry.canonical.clone(),
                 crate::linear_format::gguf_tensor_format(tensor, shard.endian()).map_err(fail)?,
             );
-            // Merged tensors keep their physical keys; recipes select member rows.
-            if entry.rows.is_none() {
+            // Merged tensors keep their physical keys; recipes select members.
+            if entry.rows.is_none() && entry.columns.is_none() {
                 for output in tensor.outputs() {
                     mapped.insert(output.name.clone(), entry.output(&output.name));
                 }

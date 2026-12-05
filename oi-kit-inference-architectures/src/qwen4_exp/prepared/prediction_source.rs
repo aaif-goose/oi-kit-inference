@@ -8,21 +8,55 @@ use oi_kit_inference_checkpoint::{
 };
 use oi_kit_inference_runtime::ReplicatedTextPhysicalSource;
 
-/// Immutable prediction-only SafeTensors headers and physical provenance. A full
-/// checkpoint is accepted, but target, vision and table tensors are not retained.
+/// Header metadata of the prediction role in its source container.
+#[derive(Clone)]
+enum PredictionCatalog {
+    Safetensors(HeaderCatalog),
+    Gguf {
+        catalog: oi_kit_inference_checkpoint::gguf_store::GgufCatalog,
+        checkpoint: oi_kit_inference_gguf::Checkpoint,
+        mapping: Vec<oi_kit_inference_gguf::TranslatedTensorLayout>,
+    },
+}
+impl std::fmt::Debug for PredictionCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Safetensors(catalog) => f.debug_tuple("Safetensors").field(catalog).finish(),
+            Self::Gguf { catalog, .. } => f
+                .debug_struct("Gguf")
+                .field("keys", &catalog.keys())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+impl RecipeCatalog for PredictionCatalog {
+    fn tensor_metadata(
+        &self,
+        key: &str,
+    ) -> Result<oi_kit_inference_checkpoint::store::TensorMetadata, StoreError> {
+        match self {
+            Self::Safetensors(catalog) => catalog.tensor_metadata(key),
+            Self::Gguf { catalog, .. } => catalog.metadata(key),
+        }
+    }
+}
+
+/// Immutable prediction-only headers and physical provenance, from SafeTensors
+/// or from the head of a GGUF file. A full checkpoint is accepted, but target,
+/// vision and table tensors are not retained.
 #[derive(Debug, Clone)]
-pub struct SafetensorsPredictionPlan {
+pub struct PredictionHeaderPlan {
     config: Config,
     pub(super) parameters: Arc<crate::qwen4_exp::mtp::declarations::PredictionParameters>,
     pub(super) formats: ParameterFormats,
     pub(super) banks: BTreeMap<String, Arc<ParameterBankRecipes>>,
     shared_recipes: BTreeMap<String, DerivedWeightRecipe>,
     unit_recipes: Vec<BTreeMap<String, DerivedWeightRecipe>>,
-    catalog: HeaderCatalog,
+    catalog: PredictionCatalog,
     resolution: ResolvedCheckpointPlan,
     physical: BTreeMap<String, ReplicatedTextPhysicalSource>,
 }
-impl SafetensorsPredictionPlan {
+impl PredictionHeaderPlan {
     /// Resolves prediction aliases and companions without reading any payload.
     pub fn prepare<C: SafetensorsCatalog + ?Sized>(
         catalog: &C,
@@ -47,6 +81,11 @@ impl SafetensorsPredictionPlan {
         mut self,
         physical: BTreeMap<String, ReplicatedTextPhysicalSource>,
     ) -> Result<Self, PreparationError> {
+        let PredictionCatalog::Safetensors(catalog) = &self.catalog else {
+            return Err(PreparationError::Contract(
+                "GGUF prediction provenance comes from its own headers".into(),
+            ));
+        };
         self.physical = self
             .resolution
             .source_keys()
@@ -57,7 +96,7 @@ impl SafetensorsPredictionPlan {
                         "missing prediction physical declaration {key}"
                     ))
                 })?;
-                let header = &self.catalog.0[key];
+                let header = &catalog.0[key];
                 if entry.catalog_key() != key
                     || entry.source_encoding()
                         != &oi_kit_inference_checkpoint::SourceTensorEncoding::Safetensors(
@@ -143,10 +182,111 @@ impl SafetensorsPredictionPlan {
             banks,
             shared_recipes,
             unit_recipes,
-            catalog,
+            catalog: PredictionCatalog::Safetensors(catalog),
             resolution,
             physical: BTreeMap::new(),
         })
+    }
+
+    /// Admits the prediction head of a GGUF file, embedded after the target's
+    /// blocks or alone in a head-only file, for the independently admitted
+    /// target. Only headers are read.
+    pub fn gguf(
+        checkpoint: &oi_kit_inference_gguf::Checkpoint,
+        target: &Config,
+    ) -> Result<Self, PreparationError> {
+        let role = checkpoint::gguf_prediction::GgufPredictionRole::prepare(checkpoint, target)?;
+        let formats = ParameterFormats(role.formats, BTreeMap::new());
+        let parameters = Arc::new(prediction_parameters_from_formats(
+            &role.parameters,
+            &formats,
+        )?);
+        let mut banks = BTreeMap::new();
+        for unit in &role.parameters.units {
+            let Some(experts) = unit.expert_bank() else {
+                continue;
+            };
+            let packed = experts.packed_parameters()?;
+            let root = checkpoint::experts::source_root(&packed)
+                .map_err(PreparationError::Contract)?
+                .to_owned();
+            let recipes = role.banks.get(&root).cloned().ok_or_else(|| {
+                PreparationError::Contract(format!("missing prediction bank {root}"))
+            })?;
+            banks.insert(
+                root,
+                Arc::new(ParameterBankRecipes::new(
+                    &role.catalog,
+                    recipes,
+                    packed.group_count(),
+                )?),
+            );
+        }
+        let physical = role
+            .catalog
+            .keys()
+            .into_iter()
+            .map(|key| {
+                let metadata = role.catalog.metadata(&key)?;
+                let p = role.catalog.source_provenance(&key)?;
+                let shard = p.backing_shard.ok_or_else(|| {
+                    PreparationError::Contract(format!("GGUF header lacks backing shard for {key}"))
+                })?;
+                Ok((
+                    key,
+                    ReplicatedTextPhysicalSource::new(
+                        p.catalog_key,
+                        p.physical_tensor,
+                        shard,
+                        p.output,
+                        p.source_encoding,
+                        metadata.encoded_byte_len,
+                    )
+                    .map_err(|e| PreparationError::Contract(e.to_string()))?,
+                ))
+            })
+            .collect::<Result<_, PreparationError>>()?;
+        Ok(Self {
+            config: role.config,
+            parameters,
+            formats,
+            banks,
+            shared_recipes: role.shared_recipes,
+            unit_recipes: role.unit_recipes,
+            catalog: PredictionCatalog::Gguf {
+                catalog: role.catalog,
+                checkpoint: role.checkpoint,
+                mapping: role.mapping,
+            },
+            resolution: role.resolution,
+            physical,
+        })
+    }
+
+    /// Keys the opened prediction source exposes: physical keys for
+    /// SafeTensors, canonical outputs (and merged physical tensors) for GGUF.
+    pub fn source_keys(&self) -> BTreeSet<String> {
+        match &self.catalog {
+            PredictionCatalog::Safetensors(_) => self.resolution.source_keys().clone(),
+            PredictionCatalog::Gguf { catalog, .. } => catalog.keys().into_iter().collect(),
+        }
+    }
+
+    /// The GGUF checkpoint and canonical output mapping that open this role.
+    pub fn gguf_source(
+        &self,
+    ) -> Option<(
+        &oi_kit_inference_gguf::Checkpoint,
+        &[oi_kit_inference_gguf::TranslatedTensorLayout],
+    )> {
+        match &self.catalog {
+            PredictionCatalog::Gguf {
+                checkpoint,
+                mapping,
+                ..
+            } => Some((checkpoint, mapping)),
+            PredictionCatalog::Safetensors(_) => None,
+        }
     }
 
     pub(super) fn recipes(
@@ -211,14 +351,23 @@ impl SafetensorsPredictionPlan {
         self,
         source: SharedCheckpointSource,
     ) -> Result<PreparedPredictionSource, PreparationError> {
-        let keys: BTreeSet<_> = source
-            .source_keys()
-            .into_iter()
-            .filter(|key| key.starts_with("mtp."))
-            .collect();
-        if keys != *self.resolution.source_keys()
-            && keys != self.catalog.0.keys().cloned().collect()
-        {
+        let keys: BTreeSet<_> = match &self.catalog {
+            PredictionCatalog::Safetensors(_) => source
+                .source_keys()
+                .into_iter()
+                .filter(|key| key.starts_with("mtp."))
+                .collect(),
+            PredictionCatalog::Gguf { .. } => source.source_keys().into_iter().collect(),
+        };
+        let admitted: BTreeSet<String> = match &self.catalog {
+            PredictionCatalog::Safetensors(catalog) => catalog.0.keys().cloned().collect(),
+            PredictionCatalog::Gguf { catalog, .. } => catalog.keys().into_iter().collect(),
+        };
+        let retained = match &self.catalog {
+            PredictionCatalog::Safetensors(_) => self.resolution.source_keys().clone(),
+            PredictionCatalog::Gguf { .. } => admitted.clone(),
+        };
+        if keys != retained && keys != admitted {
             return Err(PreparationError::Contract(
                 "prediction source set differs from admitted headers".into(),
             ));
@@ -226,15 +375,15 @@ impl SafetensorsPredictionPlan {
         let artifact: SharedCheckpointSource = Arc::new(PreparedCheckpointSource::retain(
             source,
             "qwen4_exp prepared owner",
-            self.resolution.source_keys().clone(),
+            retained.clone(),
         )?);
-        for key in self.resolution.source_keys() {
+        for key in &retained {
             let metadata = artifact.source_metadata(key)?;
-            let admitted = &self.catalog.0[key];
-            if metadata.logical_shape != admitted.shape
-                || metadata.physical_shape != admitted.shape
+            let admitted = self.catalog.tensor_metadata(key)?;
+            if metadata.logical_shape != admitted.logical_shape
+                || metadata.physical_shape != admitted.physical_shape
                 || metadata.stored_dtype != admitted.stored_dtype
-                || Some(metadata.encoded_byte_len) != HeaderCatalog::tensor_bytes(admitted)
+                || metadata.encoded_byte_len != admitted.encoded_byte_len
             {
                 return Err(PreparationError::Contract(format!(
                     "prediction source changed for {key}"
@@ -260,7 +409,7 @@ impl SafetensorsPredictionPlan {
         })
     }
 }
-impl RecipeCatalog for SafetensorsPredictionPlan {
+impl RecipeCatalog for PredictionHeaderPlan {
     fn tensor_metadata(
         &self,
         key: &str,
@@ -293,7 +442,7 @@ impl PreparedPredictionSource {
         config: Config,
         encoding: SafetensorsEncoding,
     ) -> Result<Self, PreparationError> {
-        SafetensorsPredictionPlan::prepare_metadata(source.as_ref(), config, encoding)?.bind(source)
+        PredictionHeaderPlan::prepare_metadata(source.as_ref(), config, encoding)?.bind(source)
     }
 
     /// Exact prediction-only source, retaining original physical provenance.

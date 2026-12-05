@@ -191,22 +191,23 @@ pub(super) fn target_parameters<C: oi_kit_inference_checkpoint::recipe::RecipeCa
     Ok((declared.parameters, declared.derived, declared.outputs))
 }
 
-/// Sources that several parameters read as disjoint axis-0 row ranges of the
-/// source selection itself, as for the merged GGUF projections. Any other use
-/// of a source keeps it exclusive.
-fn row_partitioned_sources(recipes: &BTreeMap<String, DerivedWeightRecipe>) -> BTreeSet<String> {
-    fn rows<'a>(recipe: &'a DerivedWeightRecipe, found: &mut Vec<(&'a str, usize, usize)>) {
+/// Sources read by several recipes as disjoint ranges along one axis, each
+/// recipe reading only its range: member rows (or input columns) of a
+/// merged physical tensor. A source also claimed along another axis stays
+/// exclusive, since such ranges can overlap.
+pub(super) fn partitioned_sources(
+    recipes: &BTreeMap<String, DerivedWeightRecipe>,
+) -> BTreeSet<String> {
+    fn rows<'a>(
+        recipe: &'a DerivedWeightRecipe,
+        found: &mut Vec<((&'a str, usize), usize, usize)>,
+    ) {
         use DerivedWeightRecipe as R;
         match recipe {
             R::Source {
                 key,
-                selection:
-                    TensorSelection::Range {
-                        axis: 0,
-                        start,
-                        end,
-                    },
-            } => found.push((key, *start, *end)),
+                selection: TensorSelection::Range { axis, start, end },
+            } => found.push(((key, *axis), *start, *end)),
             R::Source { .. } => {}
             R::DecodeTensorFp8 { weight, scale } | R::ScaleF32 { weight, scale } => {
                 rows(weight, found);
@@ -224,17 +225,19 @@ fn row_partitioned_sources(recipes: &BTreeMap<String, DerivedWeightRecipe>) -> B
             | R::SubtractOne { input } => rows(input, found),
         }
     }
-    let mut ranges = BTreeMap::<&str, Vec<(usize, usize)>>::new();
+    let mut ranges = BTreeMap::<(&str, usize), Vec<(usize, usize)>>::new();
     let mut row_uses = BTreeMap::<&str, usize>::new();
+    let mut axes = BTreeMap::<&str, BTreeSet<usize>>::new();
     let mut uses = BTreeMap::<&str, usize>::new();
     for recipe in recipes.values() {
         let mut found = Vec::new();
         rows(recipe, &mut found);
-        let mut spans = BTreeMap::<&str, (usize, usize)>::new();
+        let mut spans = BTreeMap::<(&str, usize), (usize, usize)>::new();
         for &(key, start, end) in &found {
             let span = spans.entry(key).or_insert((start, end));
             *span = (span.0.min(start), span.1.max(end));
-            *row_uses.entry(key).or_default() += 1;
+            *row_uses.entry(key.0).or_default() += 1;
+            axes.entry(key.0).or_default().insert(key.1);
         }
         for (key, span) in spans {
             ranges.entry(key).or_default().push(span);
@@ -252,9 +255,12 @@ fn row_partitioned_sources(recipes: &BTreeMap<String, DerivedWeightRecipe>) -> B
                 .iter()
                 .zip(sorted.iter().skip(1))
                 .all(|(left, right)| left.1 <= right.0);
-            sorted.len() > 1 && disjoint && row_uses.get(key) == uses.get(key)
+            sorted.len() > 1
+                && disjoint
+                && axes[key.0].len() == 1
+                && row_uses.get(key.0) == uses.get(key.0)
         })
-        .map(|(key, _)| key.to_owned())
+        .map(|((key, _), _)| key.to_owned())
         .collect()
 }
 
@@ -404,7 +410,7 @@ pub(super) fn target_requirements<
     .with_derived_recipes_and_shared_sources(
         parameters.1.clone(),
         parameters.2.clone(),
-        row_partitioned_sources(&parameters.1),
+        partitioned_sources(&parameters.1),
     )
     .map_err(invalid)?
     .with_append_streams(streams)

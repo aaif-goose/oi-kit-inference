@@ -17,7 +17,7 @@ streams. The vocabulary weights retain their admitted encoding.
 | Text and media | Ordinary prepared text, image and video loading supports resident, host-layerwise and disk-streamed weights. Original token IDs survive media embedding replacement and pipeline transport. |
 | Sparse attention and lexical injection | QSA retains full K/V history and pooled index summaries, selects visible blocks in bounded tiles and includes the causal tail. N-gram hashing uses exact integers; lexical convolution retains its dilated history. |
 | Table residency | Compact recipes expose 128 shards as one logical row source. Lookup deduplicates/coalesces rows, decodes required blocks and retains source/residency leases through completion. |
-| Embedded MTP | SafeTensors supports joint target/prediction construction. GGUF targets accept matching SafeTensors prediction companions through `ExecutionPlan::with_prediction_source`. Prediction state is independent; declared embedding/output parameters belong to the target. |
+| Embedded MTP | SafeTensors supports joint target/prediction construction. GGUF targets accept a matching SafeTensors prediction companion or head-only GGUF file through `ExecutionPlan::with_prediction_source`; a GGUF file that embeds the head (`nextn_predict_layers`) loads as a plain target and is its own prediction source when embedded drafting is requested. The fused `nextn.eh_proj` is read as its embedding and hidden input-column halves. Prediction state is independent; declared embedding/output parameters belong to the target. |
 | Parallel execution | Ordinary text and media construction supports TP, PP, EP and their combinations. Shared execution conformance covers partition, cache and controlled-session contracts; released distributed numerical parity is unvalidated. |
 | Chunked media/control | `prepare_observed_input` derives decoder IDs from the prepared prompt. Controlled steps commit one nonfinal chunk without sampling. Captures carry absolute spans; snapshots, restore and fork retain prepared media and completed encoder products. |
 | Tools | Pinned template/tokenizer fixtures exercise thinking controls, preserved reasoning, tagged parameters, EOS and tool-result replay through shared ordinary/controlled drivers. |
@@ -34,7 +34,7 @@ recipes and compact table declarations before request-specific selection.
 `TargetPreparationPlan` retains load policy and row admission; `SelectedTargetPreparation`
 binds the selected target and prediction roles without rebuilding family recipes.
 Conditional and partitioned plans consume the same target declaration. Embedded prediction
-shares the primary SafeTensors artifact; a separately admitted prediction companion retains
+shares the primary artifact (SafeTensors, or a GGUF file that embeds the head); a separately admitted prediction companion retains
 its own source identity while using the target's embedding and output parameters.
 Metadata-only catalogs support cold preparation without payload reads. Binding validates
 source metadata and provenance before deferred SafeTensors hash controls and scalar table
@@ -195,7 +195,11 @@ for comparison. Use the same pinned checkpoint revision on both hosts. The probe
 prompt IDs, including a prompt crossing the QSA selection budget for released validation.
 The MTP reference is the pinned SGLang implementation below. CLI MTP setup has these limits:
 manual `--no-auto` detection uses a projection hook that excludes retained Flash-Next construction, and a GGUF target's matching
-SafeTensors prediction companion has no CLI flag; the public execution plan supports it.
+prediction companion (SafeTensors or head-only GGUF) has no CLI flag; the public execution plan supports it.
+Inspection reports the draft capacity of a head that a GGUF file embeds, so the automatic
+planner can enable embedded drafting for it, as for SafeTensors heads; a load without a drafting
+request leaves it off. A head-only GGUF file is named per request and drafts only through an
+explicit `DraftingPlan::Embedded`.
 
 ## Candle CPU GGUF embedding precision
 

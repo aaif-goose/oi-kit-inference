@@ -68,23 +68,7 @@ impl Config {
                 "this qwen4exp file holds only prediction weights; use it as the prediction source of a target",
             ));
         }
-        if f.get("rope.scaling.type")
-            .is_some_and(|v| v.as_str() != Some("none"))
-        {
-            return Err(invalid(
-                "GGUF rotary scaling beyond the released unscaled contract is not implemented",
-            ));
-        }
-        if f.get("attention.causal")
-            .is_some_and(|v| v.as_bool() != Some(true))
-        {
-            return Err(invalid("released qwen4exp attention is causal"));
-        }
-        if f.get("expert_gating_func")
-            .is_some_and(|v| v.as_i64() != Some(1))
-        {
-            return Err(invalid("released qwen4exp routing requires softmax gating"));
-        }
+        released_equations(&f)?;
         let (count, recurrent, ratio) = target_schedule(&f, predicted)?;
         let hidden = f.integer("embedding_length")?;
         let shape = |name: &str| -> Result<Vec<u64>, ConfigError> {
@@ -259,6 +243,155 @@ impl Config {
             .map_err(|e| invalid(e.to_string()))?;
         Ok(config)
     }
+}
+
+impl Config {
+    /// Normalizes the prediction head of a GGUF file, embedded in `target`'s
+    /// own file or in a head-only file, against the independently admitted
+    /// target configuration. The head shares the target's equations, so every
+    /// geometry key the file declares must equal the target's; the head adds
+    /// its trailing indexed blocks and rotary base. Lexical keys are absent from
+    /// head-only files and are never read: the head has no lexical injection.
+    pub fn from_gguf_prediction(
+        checkpoint: &Checkpoint,
+        target: &Config,
+    ) -> Result<Self, ConfigError> {
+        let f = Fields(checkpoint.metadata());
+        if f.0
+            .get("general.architecture")
+            .and_then(MetadataValue::as_str)
+            != Some("qwen4exp")
+        {
+            return Err(invalid("expected GGUF architecture qwen4exp"));
+        }
+        let predicted = prediction_layers(&f)?;
+        if predicted == 0 {
+            return Err(invalid("GGUF file declares no prediction layers"));
+        }
+        released_equations(&f)?;
+        let (count, recurrent, ratio) = target_schedule(&f, predicted)?;
+        let target_recurrent = target
+            .layers
+            .iter()
+            .map(|kind| *kind == LayerKind::Recurrent)
+            .collect::<Vec<_>>();
+        if count != target.layers.len()
+            || recurrent != target_recurrent
+            || ratio != target.attention.ratio
+        {
+            return Err(invalid(
+                "prediction file layer schedule differs from the target",
+            ));
+        }
+        let a = &target.attention;
+        let r = &target.recurrent;
+        let e = &target.experts;
+        for (key, expected) in [
+            ("embedding_length", target.hidden_size),
+            ("context_length", target.max_positions),
+            ("hyper_connection.count", target.residual.streams),
+            ("hyper_connection.low_rank", target.residual.rank),
+            ("attention.head_count", a.heads),
+            ("attention.head_count_kv", a.kv_heads),
+            ("attention.key_length", a.head_dim),
+            ("attention.indexer.head_count", a.index_heads),
+            ("attention.indexer.key_length", a.index_head_dim),
+            ("attention.indexer.top_k", a.budget),
+            ("rope.dimension_count", a.rotary_dim),
+            ("ssm.group_count", r.key_heads),
+            ("ssm.state_size", r.key_dim),
+            ("ssm.time_step_rank", r.value_heads),
+            ("ssm.inner_size", r.value_heads * r.value_dim),
+            ("ssm.conv_kernel", r.kernel),
+            ("expert_count", e.count),
+            ("expert_used_count", e.selected),
+            ("expert_feed_forward_length", e.intermediate),
+            ("expert_shared_feed_forward_length", e.shared_intermediate),
+        ] {
+            if f.integer(key)? != expected {
+                return Err(invalid(format!(
+                    "prediction file qwen4exp.{key} differs from the target"
+                )));
+            }
+        }
+        if f.get("attention.value_length").is_some()
+            && f.integer("attention.value_length")? != a.head_dim
+        {
+            return Err(invalid(
+                "prediction file attention.value_length differs from the target",
+            ));
+        }
+        if f.float("attention.layer_norm_rms_epsilon")? != target.norm_epsilon {
+            return Err(invalid(
+                "prediction file RMS epsilon differs from the target",
+            ));
+        }
+        let sections = f.integers("rope.dimension_sections", 4)?;
+        let target_sections = a
+            .rope
+            .get("mrope_section")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|v| {
+                v.iter()
+                    .map(serde_json::Value::as_i64)
+                    .collect::<Option<Vec<_>>>()
+            });
+        if Some(&sections[..3]) != target_sections.as_deref() || sections[3] != 0 {
+            return Err(invalid(
+                "prediction file rotary sections differ from the target",
+            ));
+        }
+        let theta = f.float("rope.freq_base")?;
+        if theta != a.rotary.base {
+            return Err(invalid(
+                "prediction file rotary base differs from the target",
+            ));
+        }
+        // The vocabulary matrices stay with the target; only their shapes are checked.
+        for name in ["token_embd.weight", "output.weight"] {
+            if let Some(tensor) = checkpoint.tensors().find(|t| t.descriptor().name == name) {
+                if tensor.descriptor().row_major_shape()
+                    != [target.vocabulary as u64, target.hidden_size as u64]
+                {
+                    return Err(invalid(format!(
+                        "prediction file {name} shape differs from the target vocabulary"
+                    )));
+                }
+            }
+        }
+        let mut config = target.clone();
+        config.prediction = Some(PredictionGeometry {
+            layers: oi_kit_inference_core::LayerSchedule::new(
+                predicted,
+                vec![LayerKind::Indexed; predicted],
+            )
+            .map_err(|e| invalid(e.to_string()))?,
+            rope_theta: theta,
+        });
+        Ok(config)
+    }
+}
+
+/// Refuses declared equations other than the released ones.
+fn released_equations(f: &Fields<'_>) -> Result<(), ConfigError> {
+    if f.get("rope.scaling.type")
+        .is_some_and(|v| v.as_str() != Some("none"))
+    {
+        return Err(invalid(
+            "GGUF rotary scaling beyond the released unscaled contract is not implemented",
+        ));
+    }
+    if f.get("attention.causal")
+        .is_some_and(|v| v.as_bool() != Some(true))
+    {
+        return Err(invalid("released qwen4exp attention is causal"));
+    }
+    if f.get("expert_gating_func")
+        .is_some_and(|v| v.as_i64() != Some(1))
+    {
+        return Err(invalid("released qwen4exp routing requires softmax gating"));
+    }
+    Ok(())
 }
 
 /// Declared prediction layers: absent or zero for a file without a head.

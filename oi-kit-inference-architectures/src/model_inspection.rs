@@ -472,8 +472,11 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
             })
             .transpose()
             .map_err(|error| PreparationSelectionError::PredictionProjection(error.into()))?
-            .map_or(
-                capabilities.embedded_draft_layers().unwrap_or(0),
+            .map_or_else(
+                || {
+                    crate::preparation_selection::qwen4_gguf_embedded_draft_capacity(&inspection)
+                        .unwrap_or_else(|| capabilities.embedded_draft_layers().unwrap_or(0))
+                },
                 |capacity| capacity.get(),
             );
         Ok((capabilities, capacity))

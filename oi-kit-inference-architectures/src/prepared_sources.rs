@@ -1648,7 +1648,7 @@ fn retained_source_declarations(
         let artifact = prediction.artifact_declaration()?;
         declarations.roles.insert(
             ArtifactSourceRole::Prediction,
-            BTreeMap::from([(id.clone(), artifact.resolution().source_keys().clone())]),
+            BTreeMap::from([(id.clone(), prediction.source_keys())]),
         );
         declarations.artifacts.insert(id, artifact);
     }

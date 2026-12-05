@@ -71,16 +71,27 @@ pub(super) fn select(
     )
     .map_err(load_error)?;
     let embedded = request.drafting().embedded_capacity();
-    let prediction = if embedded.is_some() && normalized.target.gguf_source().is_some() {
-        let path = request.prediction_source().ok_or_else(|| {
-            load_error(crate::qwen4_exp::prepared::PreparationError::MissingPrediction.into())
-        })?;
-        Some(std::sync::Arc::new(
-            crate::prepared_sources::prediction::InspectedPredictionSource::inspect(path)
-                .map_err(|e| PreparationSelectionError::PredictionSource(std::sync::Arc::new(e)))?,
-        ))
-    } else {
-        None
+    let prediction = match normalized.target.gguf_source() {
+        Some(_) if embedded.is_some() => {
+            // A named source takes precedence; otherwise the head embedded in
+            // the target file is its own prediction source.
+            let source = match (request.prediction_source(), &normalized.embedded) {
+                (Some(path), _) => {
+                    crate::prepared_sources::prediction::InspectedPredictionSource::inspect(path)
+                        .and_then(|source| source.for_target(normalized.target.configuration()))
+                        .map(std::sync::Arc::new)
+                        .map_err(std::sync::Arc::new)
+                }
+                (None, Some(head)) => head.clone(),
+                (None, None) => {
+                    return Err(load_error(
+                        crate::qwen4_exp::prepared::PreparationError::MissingPrediction.into(),
+                    ))
+                }
+            };
+            Some(source.map_err(PreparationSelectionError::PredictionSource)?)
+        }
+        _ => None,
     };
     let target_request = if normalized.target.gguf_source().is_some() {
         request
@@ -513,10 +524,34 @@ fn prediction_streams(
         .collect()
 }
 
+/// Admitted head embedded in a GGUF target, or why it was not admitted.
+type EmbeddedHead = Result<
+    std::sync::Arc<crate::prepared_sources::prediction::InspectedPredictionSource>,
+    std::sync::Arc<oi_kit_inference_core::artifact::ArtifactError>,
+>;
+
 #[derive(Clone)]
 pub(crate) struct AdmittedTarget {
     target: crate::qwen4_exp::prepared::TargetArtifactDeclaration,
     vision: Option<crate::qwen4_exp::prepared::VisionPlan>,
+    /// Validated with the target, so that inspection without drafting
+    /// reports its capacity; a refused head leaves the target loadable.
+    embedded: Option<EmbeddedHead>,
+}
+
+/// Draft capacity of the head embedded in an admitted GGUF target: zero
+/// without a head, or when the head or the target is refused.
+pub(super) fn embedded_draft_capacity(
+    inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
+) -> usize {
+    normalized_target(inspection)
+        .ok()
+        .and_then(|admitted| admitted.embedded.clone()?.ok())
+        .and_then(|head| {
+            let layers = head.header_plan().configuration().prediction.as_ref()?;
+            Some(layers.layers.len())
+        })
+        .unwrap_or(0)
 }
 impl std::fmt::Debug for AdmittedTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -658,8 +693,29 @@ fn normalized_target(
                     *primary = primary.difference(keys).cloned().collect();
                 }
             }
+            let embedded = target
+                .gguf_source()
+                .filter(|gguf| {
+                    gguf.checkpoint()
+                        .metadata()
+                        .get("qwen4exp.nextn_predict_layers")
+                        .and_then(oi_kit_inference_gguf::MetadataValue::as_i64)
+                        .is_some_and(|layers| layers > 0)
+                })
+                .map(|gguf| {
+                    crate::prepared_sources::prediction::InspectedPredictionSource::embedded(
+                        gguf.checkpoint(),
+                        target.configuration(),
+                    )
+                    .map(std::sync::Arc::new)
+                    .map_err(std::sync::Arc::new)
+                });
             let target = target.with_sources(std::sync::Arc::new(sources));
-            Ok(std::sync::Arc::new(AdmittedTarget { target, vision }))
+            Ok(std::sync::Arc::new(AdmittedTarget {
+                target,
+                vision,
+                embedded,
+            }))
         })
         .clone()
 }
