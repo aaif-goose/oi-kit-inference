@@ -14,14 +14,15 @@ use crate::{Endian, Error, GgmlType, Result};
 use half::f16;
 
 // BlockDecoder validates the encoded and output extents before dispatch.
-pub(crate) fn decode_into(
+pub(crate) fn decode_into<T>(
     ty: GgmlType,
     raw: &[u8],
     endian: Endian,
-    output: &mut [f32],
+    output: &mut [T],
+    encode: impl Fn(f32) -> T,
 ) -> Result<()> {
     let mut output = output.iter_mut();
-    let mut emit = |value| *output.next().expect("IQ block output extent") = value;
+    let mut emit = |value| *output.next().expect("IQ block output extent") = encode(value);
     match ty {
         GgmlType::IQ2XXS => iq2_xxs(raw, endian, &mut emit),
         GgmlType::IQ2XS => iq2_xs(raw, endian, &mut emit),

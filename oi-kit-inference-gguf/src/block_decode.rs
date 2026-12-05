@@ -57,6 +57,15 @@ impl BlockDecoder {
     /// Decodes only the supplied complete blocks. Scratch contains scalar locals;
     /// all decoded storage belongs to the caller and is checked before writes.
     pub fn decode_into(self, encoded: &[u8], output: &mut [f32]) -> Result<()> {
+        self.decode_as(encoded, output, std::convert::identity)
+    }
+
+    fn decode_as<T>(
+        self,
+        encoded: &[u8],
+        output: &mut [T],
+        encode: impl Fn(f32) -> T,
+    ) -> Result<()> {
         if self.output_len(encoded.len())? != output.len() {
             return Err(Error::tensor(
                 "<blocks>",
@@ -64,7 +73,7 @@ impl BlockDecoder {
             ));
         }
         if self.encoding.is_iq() {
-            return crate::iquant::decode_into(self.encoding, encoded, self.endian, output);
+            return crate::iquant::decode_into(self.encoding, encoded, self.endian, output, encode);
         }
         if self.encoding == GgmlType::NvFp4
             && encoded
@@ -77,7 +86,7 @@ impl BlockDecoder {
             .chunks_exact(self.bytes)
             .zip(output.chunks_exact_mut(self.values))
         {
-            self.block(block, output);
+            self.block(block, output, &encode);
         }
         Ok(())
     }
@@ -90,26 +99,17 @@ impl BlockDecoder {
         output: &mut [u8],
         endian: Endian,
     ) -> Result<()> {
-        let count = self.output_len(encoded.len())?;
-        if count.checked_mul(4) != Some(output.len()) {
+        let (words, tail) = output.as_chunks_mut::<4>();
+        if !tail.is_empty() {
             return Err(Error::tensor(
                 "<blocks>",
                 "decoded byte length differs from encoded blocks",
             ));
         }
-        let mut tile = [0.0f32; 1024];
-        let blocks_per_tile = tile.len() / self.values;
-        for (input, bytes) in encoded
-            .chunks(blocks_per_tile * self.bytes)
-            .zip(output.chunks_mut(blocks_per_tile * self.values * 4))
-        {
-            let values = &mut tile[..bytes.len() / 4];
-            self.decode_into(input, values)?;
-            for (&value, destination) in values.iter().zip(bytes.as_chunks_mut::<4>().0) {
-                *destination = endian.put_u32(value.to_bits());
-            }
+        match endian {
+            Endian::Little => self.decode_as(encoded, words, f32::to_le_bytes),
+            Endian::Big => self.decode_as(encoded, words, f32::to_be_bytes),
         }
-        Ok(())
     }
 
     /// Borrows packed storage as a flat sequence of physical rows. Each row
@@ -149,7 +149,7 @@ impl BlockDecoder {
     fn half(self, bytes: &[u8]) -> f32 {
         half::f16::from_bits(self.endian.u16([bytes[0], bytes[1]])).to_f32()
     }
-    fn block(self, b: &[u8], y: &mut [f32]) {
+    fn block<T>(self, b: &[u8], y: &mut [T], encode: &impl Fn(f32) -> T) {
         match self.encoding {
             GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 => {
                 let d = self.half(b);
@@ -174,17 +174,17 @@ impl BlockDecoder {
                         b[offset + j - 16] >> 4
                     };
                     let code = i32::from(code) | if q5 { ((high >> j) & 1) as i32 * 16 } else { 0 };
-                    y[j] = if asymmetric {
+                    y[j] = encode(if asymmetric {
                         d * code as f32 + bias
                     } else {
                         d * (code - if q5 { 16 } else { 8 }) as f32
-                    };
+                    });
                 }
             }
             GgmlType::Q8_0 => {
                 let d = self.half(b);
                 for i in 0..32 {
-                    y[i] = d * (b[2 + i] as i8) as f32;
+                    y[i] = encode(d * (b[2 + i] as i8) as f32);
                 }
             }
             GgmlType::Q4K | GgmlType::Q5K => {
@@ -204,7 +204,7 @@ impl BlockDecoder {
                             } else {
                                 0
                             };
-                        y[g * 32 + i] = scale * code as f32 - minimum;
+                        y[g * 32 + i] = encode(scale * code as f32 - minimum);
                     }
                 }
             }
@@ -218,7 +218,7 @@ impl BlockDecoder {
                                 | (((b[128 + section * 32 + i] >> (part * 2)) & 3) << 4);
                             let sc = b[192 + section * 8 + part * 2 + i / 16] as i8;
                             y[section * 128 + part * 32 + i] =
-                                d * sc as f32 * (i32::from(code) - 32) as f32;
+                                encode(d * sc as f32 * (i32::from(code) - 32) as f32);
                         }
                     }
                 }
@@ -250,7 +250,7 @@ impl BlockDecoder {
                             } else {
                                 0
                             };
-                        y[g * 16 + i] = scaled * code as f32 - minimum;
+                        y[g * 16 + i] = encode(scaled * code as f32 - minimum);
                     }
                 }
             }
@@ -258,8 +258,8 @@ impl BlockDecoder {
                 // Pinned GGML uses doubled FP4 integers and a halved E8M0
                 // scale, including exponents 0/1/255. Byte order is irrelevant.
                 for i in 0..16 {
-                    y[i] = crate::packed_words::mxfp4_value(b[i + 1] & 15, b[0]);
-                    y[i + 16] = crate::packed_words::mxfp4_value(b[i + 1] >> 4, b[0]);
+                    y[i] = encode(crate::packed_words::mxfp4_value(b[i + 1] & 15, b[0]));
+                    y[i + 16] = encode(crate::packed_words::mxfp4_value(b[i + 1] >> 4, b[0]));
                 }
             }
             GgmlType::NvFp4 => {
@@ -268,8 +268,10 @@ impl BlockDecoder {
                 for (group, &scale) in b[..4].iter().enumerate() {
                     let d = nvfp4_half_scale(scale);
                     for (i, &codes) in b[4 + group * 8..][..8].iter().enumerate() {
-                        y[group * 16 + i] = d * f32::from(FP4_CODES[usize::from(codes & 15)]);
-                        y[group * 16 + i + 8] = d * f32::from(FP4_CODES[usize::from(codes >> 4)]);
+                        y[group * 16 + i] =
+                            encode(d * f32::from(FP4_CODES[usize::from(codes & 15)]));
+                        y[group * 16 + i + 8] =
+                            encode(d * f32::from(FP4_CODES[usize::from(codes >> 4)]));
                     }
                 }
             }
