@@ -82,6 +82,11 @@ impl EncodedReadBatch {
         &self.tensors
     }
 
+    /// Rebinds occurrence metadata for byte-preserving projected tensor views.
+    pub(crate) fn tensors_mut(&mut self) -> &mut [TensorMetadata] {
+        &mut self.tensors
+    }
+
     /// Exact size required of the destination buffer.
     pub fn byte_len(&self) -> usize {
         self.byte_len

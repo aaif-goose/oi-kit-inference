@@ -8,7 +8,7 @@ use crate::{
     recipe::{ArtifactCatalog, RecipeCatalog, RecipeInferenceCache},
     rows::DecodeRows,
     store::{
-        validate_selection, BoundedReadProof, CheckpointLease, CheckpointSource,
+        validate_selection, BoundedReadProof, CheckpointLease, CheckpointSource, EncodedReadBatch,
         EncodedTensorLease, MemoryLease, PreparedCheckpointSource, PreparedTensorSource,
         ReadPolicy, SharedCheckpointSource, StoreError, TensorMetadata, TensorReadRequest,
         TensorSelection, TensorSourceProvenance, WeightStoreBackend, WeightStoreDiagnostics,
@@ -679,6 +679,53 @@ impl CheckpointSource for PreparedExpertSource {
 
     fn retained_payload_bytes_upper_bound(&self) -> Option<u64> {
         self.source.retained_payload_bytes_upper_bound()
+    }
+
+    fn prepare_encoded_read(
+        &self,
+        requests: &[TensorReadRequest],
+    ) -> Result<Option<EncodedReadBatch>, StoreError> {
+        let mut physical = Vec::new();
+        for request in requests {
+            let projection = self.declaration.projection(&request.key)?;
+            // Each U32 word views four consecutive source bytes. Whole-row
+            // selections use identical coordinates in both catalogs.
+            if !matches!(projection.output, ProjectionOutput::Words)
+                || projection.alternate_gate_up
+                || !matches!(
+                    request.selection,
+                    TensorSelection::Full
+                        | TensorSelection::Range { axis: 0 | 1, .. }
+                        | TensorSelection::Indices { axis: 0 | 1, .. }
+                )
+            {
+                return Ok(None);
+            }
+            physical.push(TensorReadRequest {
+                key: projection.weight.clone(),
+                selection: request.selection.clone(),
+                policy: ReadPolicy::RequireBounded,
+            });
+        }
+        let Some(mut batch) = self.source.prepare_encoded_read(&physical)? else {
+            return Ok(None);
+        };
+        if batch.tensors().len() != requests.len() {
+            return Err(StoreError::Internal(
+                "incorrect number of expert read occurrences".into(),
+            ));
+        }
+        for ((metadata, input), output) in
+            batch.tensors_mut().iter_mut().zip(&physical).zip(requests)
+        {
+            if metadata != &self.declaration.inputs[&input.key].metadata {
+                return Err(StoreError::PreparedCatalogMismatch {
+                    key: input.key.clone(),
+                });
+            }
+            *metadata = self.declaration.source_metadata(&output.key)?;
+        }
+        Ok(Some(batch))
     }
 
     fn acquire_lease(&self, request: TensorReadRequest) -> Result<CheckpointLease, StoreError> {
