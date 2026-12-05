@@ -591,20 +591,14 @@ impl<B: NeuralBackend<Tensor = T>, T: Tensor> DecoderAttention<B> {
         )?;
         let h = &self.heads;
         let (query, relative) = if self.window.is_none() {
-            let (floor, alpha) = self.log_scaling;
-            let scale = (query_offset..end)
-                .map(|position| {
-                    1.0 + alpha * (((position + 1) as f32 / floor as f32).max(1.0)).ln()
-                })
-                .collect::<Vec<_>>();
-            let scale = T::from_f32_slice(&scale, &[1, tokens, 1, 1], context)?;
-            let scale_tensor = |value: &T| {
-                value
-                    .cast_float(TensorElementType::F32, context)?
-                    .multiply(&scale, context)?
-                    .cast_float(dtype, context)
-            };
-            (scale_tensor(&query)?, scale_tensor(&relative)?)
+            scale_global_queries(
+                query,
+                relative,
+                query_offset..end,
+                self.log_scaling,
+                dtype,
+                context,
+            )?
         } else {
             (query, relative)
         };
@@ -810,6 +804,40 @@ impl<B: NeuralBackend<Tensor = T>, T: Tensor> Convolution<B> {
 
 pub(super) fn project<T: Tensor>(input: &T, weight: &T, context: &T::Context) -> Result<T, Error> {
     T::linear_projection(input, weight, true, context)
+}
+
+fn scale_global_queries<T: Tensor>(
+    query: T,
+    relative: T,
+    positions: std::ops::Range<i32>,
+    (floor, alpha): (i32, f32),
+    dtype: TensorElementType,
+    context: &T::Context,
+) -> Result<(T, T), Error> {
+    // The exclusive end is the last one-based position used in the logarithm.
+    if (positions.end <= floor || alpha == 0.0)
+        && matches!(
+            dtype,
+            TensorElementType::Bf16 | TensorElementType::F16 | TensorElementType::F32
+        )
+        && query.element_type() == Some(dtype)
+        && relative.element_type() == Some(dtype)
+    {
+        return Ok((query, relative));
+    }
+
+    let tokens = positions.end - positions.start;
+    let scale = positions
+        .map(|position| 1.0 + alpha * (((position + 1) as f32 / floor as f32).max(1.0)).ln())
+        .collect::<Vec<_>>();
+    let scale = T::from_f32_slice(&scale, &[1, tokens, 1, 1], context)?;
+    let apply = |value: T| {
+        value
+            .cast_float(TensorElementType::F32, context)?
+            .multiply(&scale, context)?
+            .cast_float(dtype, context)
+    };
+    Ok((apply(query)?, apply(relative)?))
 }
 
 fn float_type<T: Tensor>(input: &T) -> Result<TensorElementType, Error> {
