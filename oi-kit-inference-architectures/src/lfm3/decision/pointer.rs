@@ -6,20 +6,36 @@ use oi_kit_inference_core::decision::{SpanExtraction, TextSpan};
 
 use super::{readout::interpolate, DecisionError};
 
+/// Inserted marker ends are byte offsets relative to the escaped state.
+pub(super) struct StateSource<'a> {
+    pub(super) text: &'a str,
+    pub(super) prompt_start: usize,
+    pub(super) escape_ends: Vec<usize>,
+}
+
+impl StateSource<'_> {
+    fn original_offset(&self, escaped: usize) -> usize {
+        let marker_len = super::ESCAPE_MARKER.len_utf8();
+        let complete = self.escape_ends.partition_point(|&end| end <= escaped);
+        // All byte boundaries inside a marker map to the original insertion point.
+        let boundary = self
+            .escape_ends
+            .get(complete)
+            .map_or(escaped, |&next| escaped.min(next - marker_len));
+        boundary - complete * marker_len
+    }
+}
+
 pub(super) struct StatePositions {
     text: String,
     offsets: Vec<Option<Range<usize>>>,
 }
 
 impl StatePositions {
-    pub(super) fn new(
-        text: &str,
-        prompt: &str,
-        start: usize,
-        boundaries: &[usize],
-        tokens: &[(usize, usize)],
-    ) -> Self {
-        let stop = start + boundaries.len() - 1;
+    pub(super) fn new(source: &StateSource<'_>, prompt: &str, tokens: &[(usize, usize)]) -> Self {
+        let start = source.prompt_start;
+        let stop =
+            start + source.text.len() + source.escape_ends.len() * super::ESCAPE_MARKER.len_utf8();
         let mut offsets: Vec<_> = tokens
             .iter()
             .map(|&(a, b)| {
@@ -31,8 +47,8 @@ impl StatePositions {
                 {
                     return None;
                 }
-                let span = boundaries[lo - start]..boundaries[hi - start];
-                (!text.get(span.clone())?.trim().is_empty()).then_some(span)
+                let span = source.original_offset(lo - start)..source.original_offset(hi - start);
+                (!source.text.get(span.clone())?.trim().is_empty()).then_some(span)
             })
             .collect();
         offsets.truncate(
@@ -42,7 +58,7 @@ impl StatePositions {
                 .map_or(1, |i| i + 1),
         );
         Self {
-            text: text.into(),
+            text: source.text.into(),
             offsets,
         }
     }

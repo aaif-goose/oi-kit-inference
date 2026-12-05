@@ -392,10 +392,13 @@ impl TextChoicePreparation {
     }
 
     fn suffix(&self, body: &str) -> String {
-        format!(
-            "{}{IM_END}\n{IM_START}assistant\n<think></think>",
-            self.plain(body)
-        )
+        let mut suffix = String::with_capacity(body.len());
+        self.push_escaped(&mut suffix, body, |_| {});
+        suffix.push_str(IM_END);
+        suffix.push('\n');
+        suffix.push_str(IM_START);
+        suffix.push_str("assistant\n<think></think>");
+        suffix
     }
 
     fn binary_readout(&self, temperature: f64) -> Result<ChoiceReadout, DecisionError> {
@@ -471,7 +474,7 @@ impl TextChoicePreparation {
             if index != 0 {
                 suffix.push('\n');
             }
-            suffix.push_str(&self.plain(name));
+            self.push_escaped(&mut suffix, name, |_| {});
             suffix.push(':');
             ends.push(suffix.len());
         }
@@ -569,24 +572,27 @@ impl TextChoicePreparation {
         })
     }
 
-    pub(super) fn plain(&self, text: &str) -> String {
-        self.escape(text, |_| {})
-    }
-
-    pub(super) fn escape(&self, text: &str, mut inserted: impl FnMut(usize)) -> String {
-        let mut text = text.to_owned();
-        while let Some((at, token)) = self
-            .special_tokens
-            .iter()
-            .filter_map(|token| text.find(token).map(|at| (at, token)))
-            .min_by_key(|&(at, token)| (at, std::cmp::Reverse(token.len())))
-        {
-            let first = token.chars().next().expect("nonempty special token");
-            let at = at + first.len_utf8();
-            text.insert(at, '\u{200b}');
-            inserted(at);
+    pub(super) fn push_escaped(
+        &self,
+        output: &mut String,
+        mut text: &str,
+        mut inserted: impl FnMut(usize),
+    ) {
+        let start = output.len();
+        while let Some(found) = self.special_tokens.find(text) {
+            // Inserting after the first character breaks every match with this
+            // start. Resume there to catch patterns overlapping the rest.
+            let first = text[found.start()..]
+                .chars()
+                .next()
+                .expect("nonempty token");
+            let (prefix, rest) = text.split_at(found.start() + first.len_utf8());
+            output.push_str(prefix);
+            output.push(super::ESCAPE_MARKER);
+            inserted(output.len() - start);
+            text = rest;
         }
-        text
+        output.push_str(text);
     }
 }
 

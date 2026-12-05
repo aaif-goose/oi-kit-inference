@@ -36,5 +36,6 @@ bytemuck = "1"
 half.workspace = true
 thiserror.workspace = true
 regex = "1"
+aho-corasick = "1"
 unicode-normalization = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }

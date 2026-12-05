@@ -25,6 +25,7 @@ use readout::Readout;
 
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
+const ESCAPE_MARKER: char = '\u{200b}';
 const QUESTION_HEADER: &str = "QUESTION:\n";
 const MAX_TRAINED_SET_SIZE: usize = 128;
 
@@ -309,7 +310,7 @@ pub fn is_d1_config(config: &Value) -> bool {
 /// Retained tokenizer, question-set policy and calibration for d1.
 pub struct TextChoicePreparation {
     tokenizer: Tokenizer,
-    special_tokens: Vec<String>,
+    special_tokens: aho_corasick::AhoCorasick,
     bos: String,
     context: usize,
     vocab: usize,
@@ -406,17 +407,16 @@ impl TextChoicePreparation {
             })
             .ok_or(DecisionError::Declaration("BOS token identity"))?
             .to_owned();
-        let mut special_tokens: Vec<_> = tokenizer
-            .get_added_tokens_decoder()
-            .into_values()
-            .filter(|token| {
-                token.special
-                    && token.content.chars().count() > 1
-                    && !token.content.contains('\u{200b}')
-            })
-            .map(|token| token.content)
-            .collect();
-        special_tokens.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        let added = tokenizer.get_added_tokens_decoder();
+        let special_tokens = aho_corasick::AhoCorasick::builder()
+            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+            .build(added.values().filter_map(|token| {
+                (token.special
+                    && token.content.chars().nth(1).is_some()
+                    && !token.content.contains(ESCAPE_MARKER))
+                .then_some(token.content.as_str())
+            }))
+            .map_err(|error| DecisionError::Tokenizer(error.to_string()))?;
         let calibration_sha256 = Sha256::digest(calibration).into();
         let calibration: Calibration = serde_json::from_slice(calibration)?;
         if std::iter::once(&calibration.default)
@@ -731,15 +731,15 @@ impl TextChoicePreparation {
         let mut prefix = format!("{}{IM_START}user\n{markup}", self.bos);
         if let Some(state) = state {
             if plans.iter().any(|plan| plan.readout.is_pointer()) {
-                let mut boundaries: Vec<_> = (0..=state.len()).collect();
-                let escaped = self.escape(state, |at| {
-                    let original = boundaries[at];
-                    boundaries.splice(at..at, [original; 3]);
-                });
-                source = Some((state, prefix.len(), boundaries));
-                prefix.push_str(&escaped);
+                let mut aligned = pointer::StateSource {
+                    text: state,
+                    prompt_start: prefix.len(),
+                    escape_ends: Vec::new(),
+                };
+                self.push_escaped(&mut prefix, state, |end| aligned.escape_ends.push(end));
+                source = Some(aligned);
             } else {
-                prefix.push_str(&self.plain(state));
+                self.push_escaped(&mut prefix, state, |_| {});
             }
             prefix.push_str("\n\n\n");
             prefix.push_str(header);
@@ -762,7 +762,7 @@ impl TextChoicePreparation {
         prefix: &str,
         header: &str,
         questions: impl Iterator<Item = QuestionPlan>,
-        source: Option<&(&str, usize, Vec<usize>)>,
+        source: Option<&pointer::StateSource<'_>>,
     ) -> Result<PackedChoiceSet, DecisionError> {
         let mut tokens = Vec::new();
         let mut slots = Vec::new();
@@ -779,18 +779,13 @@ impl TextChoicePreparation {
             let mut question_start = tokens.len();
             if index == 0 {
                 let prompt = format!("{prefix}{suffix}");
-                tokens = if let Some((text, start, boundaries)) = source {
+                tokens = if let Some(source) = source {
                     let encoded = self
                         .tokenizer
                         .encode(prompt.as_str(), false)
                         .map_err(|error| DecisionError::Tokenizer(error.to_string()))?;
-                    let positions = pointer::StatePositions::new(
-                        text,
-                        &prompt,
-                        *start,
-                        boundaries,
-                        encoded.get_offsets(),
-                    );
+                    let positions =
+                        pointer::StatePositions::new(source, &prompt, encoded.get_offsets());
                     if positions.width() > self.vocab {
                         return Err(DecisionError::Request(
                             "pointer positions exceed the readout width",
