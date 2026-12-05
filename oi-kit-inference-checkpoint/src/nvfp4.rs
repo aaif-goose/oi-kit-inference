@@ -201,7 +201,7 @@ impl NvFp4MatrixFormat {
         }
         let blocks = self.columns / 16;
         let partition_rows = self.rows / self.scale_partitions;
-        let mut result = Vec::with_capacity(elements);
+        let mut result = Vec::with_capacity(elements / 16);
         for row in rows {
             let global = match global_scale {
                 GlobalScale::Direct(scales) => scales[row / partition_rows],
@@ -223,18 +223,23 @@ impl NvFp4MatrixFormat {
                     return Err(NvFp4Error::Scale { row, block });
                 }
                 let first_byte = row * (self.columns / 2) + block * 8;
-                for byte in &packed[first_byte..first_byte + 8] {
-                    for bits in [byte & 15, byte >> 4] {
-                        let value = (decode_value(bits) * block_multiplier) * outer_multiplier;
-                        if !value.is_finite() {
-                            return Err(NvFp4Error::Scale { row, block });
-                        }
-                        result.push(encode(value));
-                    }
+                let packed = &packed[first_byte..first_byte + 8];
+                let values: [f32; 16] = std::array::from_fn(|column| {
+                    let byte = packed[column / 2];
+                    let bits = if column % 2 == 0 {
+                        byte & 15
+                    } else {
+                        byte >> 4
+                    };
+                    (decode_value(bits) * block_multiplier) * outer_multiplier
+                });
+                if values.iter().any(|value| !value.is_finite()) {
+                    return Err(NvFp4Error::Scale { row, block });
                 }
+                result.push(values.map(&encode));
             }
         }
-        Ok(result)
+        Ok(result.into_flattened())
     }
 }
 
