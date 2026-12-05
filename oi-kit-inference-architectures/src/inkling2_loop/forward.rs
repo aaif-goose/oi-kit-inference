@@ -871,15 +871,21 @@ impl<T: Tensor> DecoderChunk<T> {
         output_norm: &T,
         context: &T::Context,
     ) -> Result<T, Error> {
+        self.finish_frame::<B>(&self.frame, output_query, output_norm, context)
+    }
+
+    fn finish_frame<B: NeuralBackend<Tensor = T>>(
+        &self,
+        frame: &ResidualFrame<T>,
+        output_query: &T,
+        output_norm: &T,
+        context: &T::Context,
+    ) -> Result<T, Error> {
         if self.next != self.schedule.logical_count() {
             return Err(Error::backend("Inkling 2 decoder has unexecuted visits"));
         }
-        let values = residual_values::<B>(
-            &self.frame.completed,
-            &self.frame.hidden,
-            self.arithmetic,
-            context,
-        )?;
+        let values =
+            residual_values::<B>(&frame.completed, &frame.hidden, self.arithmetic, context)?;
         let input = message_at(
             &read_residuals(
                 output_query,
@@ -906,23 +912,41 @@ impl<T: Tensor> DecoderChunk<T> {
         readout: &mut DecoderReadout<B>,
         context: &T::Context,
     ) -> Result<T, Error> {
-        self.scores_observed::<B>(readout, false, context, |_| Ok(()))
+        self.scores_observed::<B>(readout, context, |_| Ok(()))
+    }
+
+    /// Text prefill reads only the last position of each independent residual
+    /// stream. Narrow before stacking the completed streams for the readout.
+    pub(super) fn final_scores<B: NeuralBackend<Tensor = T>>(
+        &self,
+        readout: &mut DecoderReadout<B>,
+        context: &T::Context,
+    ) -> Result<T, Error> {
+        if self.frame.hidden.dim(1) == 1 {
+            return self.scores::<B>(readout, context);
+        }
+        let last = |value: &T| crate::decoder::final_hidden_position(value, context);
+        let frame = ResidualFrame {
+            hidden: last(&self.frame.hidden)?,
+            completed: self
+                .frame
+                .completed
+                .iter()
+                .map(last)
+                .collect::<Result<_, _>>()?,
+        };
+        let hidden = self.finish_frame::<B>(&frame, &readout.query, &readout.norm, context)?;
+        readout.project(&hidden, context)
     }
 
     pub(super) fn scores_observed<B: NeuralBackend<Tensor = T>>(
         &self,
         readout: &mut DecoderReadout<B>,
-        final_position: bool,
         context: &T::Context,
         observe: impl FnOnce(&T) -> Result<(), Error>,
     ) -> Result<T, Error> {
         let hidden = self.finish::<B>(&readout.query, &readout.norm, context)?;
         observe(&hidden)?;
-        let hidden = if final_position {
-            crate::decoder::final_hidden_position(&hidden, context)?
-        } else {
-            hidden
-        };
         readout.project(&hidden, context)
     }
 }

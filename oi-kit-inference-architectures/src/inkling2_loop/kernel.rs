@@ -709,7 +709,7 @@ where
         forward: &Self::ForwardContext,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
-        forward.scores_observed::<B>(&mut self.readout::<B>(context)?, true, context, |_| Ok(()))
+        forward.final_scores::<B>(&mut self.readout::<B>(context)?, context)
     }
 
     fn finish_observed<O>(
@@ -723,7 +723,7 @@ where
     where
         O: oi_kit_inference_runtime::ActivationObserver<B::Tensor, Error> + ?Sized,
     {
-        forward.scores_observed::<B>(&mut self.readout::<B>(context)?, false, context, |hidden| {
+        forward.scores_observed::<B>(&mut self.readout::<B>(context)?, context, |hidden| {
             observer.observe(super::assistant::FINAL_NORMALIZED_CAPTURE, hidden)
         })
     }
