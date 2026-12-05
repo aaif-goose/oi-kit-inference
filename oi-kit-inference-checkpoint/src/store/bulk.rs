@@ -136,14 +136,13 @@ impl EncodedReadBatch {
         // another store happens to name the same filesystem path.
         let mut sources = BTreeMap::new();
         let mut group_indices = BTreeMap::<(PathBuf, usize), usize>::new();
-        let mut groups = Vec::<DestinationShard<'_>>::new();
-        for (batch, destination) in batches.into_iter().zip(destinations.iter_mut()) {
+        let mut groups = Vec::<DestinationShard>::new();
+        for (destination, batch) in batches.into_iter().enumerate() {
             let source_index = Arc::as_ptr(&batch.telemetry) as usize;
             // Retain even empty batches' source identities until grouping ends.
             sources
                 .entry(source_index)
                 .or_insert_with(|| Arc::clone(&batch.telemetry));
-            let mut spans = Vec::new();
             for (path, shard) in batch.shards {
                 let index = *group_indices
                     .entry((path.clone(), source_index))
@@ -152,7 +151,7 @@ impl EncodedReadBatch {
                         groups.push(DestinationShard {
                             path,
                             admitted: Arc::clone(&shard.admitted),
-                            spans: Vec::new(),
+                            parts: Vec::new(),
                             telemetry: Arc::clone(&batch.telemetry),
                             cache: batch.cache.clone(),
                         });
@@ -165,34 +164,13 @@ impl EncodedReadBatch {
                         path: groups[index].path.clone(),
                     });
                 }
-                spans.extend(shard.spans.into_iter().map(|span| (index, span)));
-            }
-            // Split each allocation in destination order to obtain disjoint
-            // mutable borrows, then rearrange those borrows into file order.
-            spans.sort_unstable_by_key(|(_, span)| span.destination.start);
-            let mut remaining = &mut **destination;
-            let mut position = 0;
-            for (index, span) in spans {
-                let (_, tail) = remaining.split_at_mut(span.destination.start - position);
-                let (bytes, tail) = tail.split_at_mut(span.destination.len());
-                remaining = tail;
-                position = span.destination.end;
-                let mut offset = span.file.start;
-                for bytes in bytes.chunks_mut(MAX_READ_BYTES) {
-                    let end = offset + bytes.len() as u64;
-                    groups[index].spans.push(DestinationSpan {
-                        file: offset..end,
-                        bytes,
-                    });
-                    offset = end;
-                }
+                groups[index].parts.push((destination, shard.spans));
             }
         }
         groups.sort_by(|left, right| left.path.cmp(&right.path));
-        for mut group in groups {
-            group.spans.sort_unstable_by_key(|span| span.file.start);
+        for group in groups {
             let mut file = group.admitted.open_validated(&group.path)?;
-            read_destination_spans(&mut file, group.spans, &group.telemetry)
+            read_shard_parts(&mut file, group.parts, destinations, &group.telemetry)
                 .map_err(|error| io_error(&group.path, error))?;
             if let Some(cache) = &group.cache {
                 cache
@@ -219,12 +197,107 @@ struct DestinationSpan<'a> {
     bytes: &'a mut [u8],
 }
 
-struct DestinationShard<'a> {
+struct DestinationShard {
     path: PathBuf,
     admitted: Arc<AdmittedFile>,
-    spans: Vec<DestinationSpan<'a>>,
+    parts: Vec<(usize, Vec<ReadSpan>)>,
     telemetry: Arc<EncodedReadTelemetry>,
     cache: Option<Arc<Mutex<CacheState>>>,
+}
+
+// Each part retains the admitted spans for one output allocation. When their
+// file ranges are separated, positioned reads can use those spans directly.
+fn read_shard_parts(
+    file: &mut File,
+    mut parts: Vec<(usize, Vec<ReadSpan>)>,
+    destinations: &mut [&mut [u8]],
+    telemetry: &EncodedReadTelemetry,
+) -> io::Result<()> {
+    parts.sort_unstable_by_key(|(_, spans)| spans.first().map(|s| s.file.start));
+    let separated = parts
+        .iter()
+        .flat_map(|(_, spans)| spans)
+        .is_sorted_by(|previous, next| previous.file.end < next.file.start);
+    if separated {
+        for (index, spans) in parts {
+            let output = &mut destinations[index];
+            for span in spans {
+                read_positioned(
+                    file,
+                    span.file.start,
+                    &mut output[span.destination],
+                    telemetry,
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
+    // Borrow non-overlapping slices in destination order, then gather adjacent
+    // file ranges with vectored I/O, including across independent allocations.
+    parts.sort_unstable_by_key(|(index, _)| *index);
+    let mut buffers = Vec::new();
+    let mut outputs = destinations.iter_mut();
+    let mut next_index = 0;
+    for (index, mut spans) in parts {
+        let output = outputs
+            .nth(index - next_index)
+            .expect("validated destination index");
+        next_index = index + 1;
+        spans.sort_unstable_by_key(|span| span.destination.start);
+        let mut remaining = &mut **output;
+        let mut position = 0;
+        for span in spans {
+            let tail = &mut remaining[span.destination.start - position..];
+            let (bytes, tail) = tail.split_at_mut(span.destination.len());
+            remaining = tail;
+            position = span.destination.end;
+            let mut offset = span.file.start;
+            for bytes in bytes.chunks_mut(MAX_READ_BYTES) {
+                let end = offset + bytes.len() as u64;
+                buffers.push(DestinationSpan {
+                    file: offset..end,
+                    bytes,
+                });
+                offset = end;
+            }
+        }
+    }
+    buffers.sort_unstable_by_key(|span| span.file.start);
+    read_destination_spans(file, buffers, telemetry)
+}
+
+fn read_positioned(
+    file: &mut File,
+    mut offset: u64,
+    mut destination: &mut [u8],
+    telemetry: &EncodedReadTelemetry,
+) -> io::Result<()> {
+    while !destination.is_empty() {
+        let length = destination.len().min(MAX_READ_BYTES);
+        #[cfg(unix)]
+        let result = std::os::unix::fs::FileExt::read_at(file, &mut destination[..length], offset);
+        #[cfg(windows)]
+        let result =
+            std::os::windows::fs::FileExt::seek_read(file, &mut destination[..length], offset);
+        #[cfg(not(any(unix, windows)))]
+        let result = file
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| file.read(&mut destination[..length]));
+        let count = match result {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        telemetry.physical_reads.fetch_add(1, Ordering::Relaxed);
+        telemetry
+            .physical_read_bytes
+            .fetch_add(count as u64, Ordering::Relaxed);
+        destination = &mut destination[count..];
+        offset += count as u64;
+    }
+    Ok(())
 }
 
 fn read_destination_spans(
