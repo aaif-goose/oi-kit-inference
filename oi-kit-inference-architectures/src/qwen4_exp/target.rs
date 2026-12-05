@@ -811,14 +811,13 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> TargetKernel<B> {
             .units
             .get(index)
             .ok_or_else(|| Error::backend("target unit ordinal out of bounds"))?;
-        let padding = request.padding(hidden, context)?;
         let result = match (spec, unit) {
             (UnitSpec::Lexical { .. }, Unit::Lexical(unit)) => unit
                 .forward(
                     LexicalSublayerInput {
                         residual: hidden,
                         ids: Some(request.ids()),
-                        padding: Some(&padding),
+                        padding: request.padding(hidden, context)?.as_ref(),
                         offset: request.offset(),
                     },
                     state,
@@ -844,24 +843,31 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> TargetKernel<B> {
                 },
             ) => {
                 let hidden = match (declared, mixer) {
-                    (MixerSpec::Recurrent(_), Mixer::Recurrent(m)) => match parallel {
-                        Some(parallel) => m.forward_parallel(
-                            hidden,
-                            Some(&padding),
-                            state,
-                            parallel,
-                            context,
-                            instrumentation,
-                        )?,
-                        None => {
-                            m.forward(hidden, Some(&padding), state, context, instrumentation)?
+                    (MixerSpec::Recurrent(_), Mixer::Recurrent(m)) => {
+                        let padding = request.padding(hidden, context)?;
+                        match parallel {
+                            Some(parallel) => m.forward_parallel(
+                                hidden,
+                                padding.as_ref(),
+                                state,
+                                parallel,
+                                context,
+                                instrumentation,
+                            )?,
+                            None => m.forward(
+                                hidden,
+                                padding.as_ref(),
+                                state,
+                                context,
+                                instrumentation,
+                            )?,
                         }
-                    },
+                    }
                     (MixerSpec::Indexed(_), Mixer::Indexed(m)) => m
                         .forward(
                             IndexedSublayerInput {
                                 residual: hidden,
-                                visible: Some(request.visible()),
+                                visible: request.visible(),
                                 rotary: Some(request.rotary()),
                             },
                             state,

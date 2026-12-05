@@ -130,7 +130,7 @@ pub enum RequestError {
 pub struct RequestContext<T> {
     boundary: RequestBoundary<T>,
     ids: Arc<[u64]>,
-    visible: Arc<[bool]>,
+    visible: Option<Arc<[bool]>>,
     offset: i32,
     rotary_offset: Option<i32>,
     position_delta: i32,
@@ -157,14 +157,13 @@ impl<T: Tensor> RequestContext<T> {
             .as_ref()
             .map(|v| v.resolve(batch, tokens, max_tokens, context))
             .transpose()?;
-        let visible = visible.as_deref();
         let count = usize::try_from(batch)
             .ok()
             .and_then(|b| usize::try_from(tokens).ok().and_then(|t| b.checked_mul(t)))
             .filter(|n| *n > 0 && *n <= max_tokens)
             .ok_or(RequestError::Boundary)?;
         if ids.len() != count
-            || visible.is_some_and(|v| v.len() != count)
+            || visible.as_ref().is_some_and(|v| v.len() != count)
             || offset < 0
             || offset.checked_add(tokens).is_none()
             || rotary_width <= 0
@@ -183,9 +182,15 @@ impl<T: Tensor> RequestContext<T> {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let visibility: Vec<_> = (0..count)
-            .map(|i| i32::from(visible.is_none_or(|v| v[i])))
-            .collect();
+        let visible = visible.filter(|v| v.contains(&false));
+        let wire_visibility = match &visible {
+            Some(values) => {
+                let values: Vec<_> = values.iter().copied().map(i32::from).collect();
+                T::from_i32_slice(&values, &[batch, tokens], context)?
+            }
+            None => T::from_i32_slice(&[1], &[1, 1], context)?
+                .broadcast_to(&[batch, tokens], context)?,
+        };
         let shape = [batch, tokens, rotary_width];
         let rotary = match rotary {
             Some(rotary) => rotary,
@@ -232,7 +237,7 @@ impl<T: Tensor> RequestContext<T> {
         };
         let boundary = RequestBoundary {
             ids: T::from_i32_slice(&ids, &[batch, tokens], context)?,
-            visible: T::from_i32_slice(&visibility, &[batch, tokens], context)?,
+            visible: wire_visibility,
             control: T::from_i32_slice(
                 &[offset, mode, rotary_offset, position_delta],
                 &[4],
@@ -244,7 +249,7 @@ impl<T: Tensor> RequestContext<T> {
         Ok(Self {
             boundary,
             ids: ids.into_iter().map(|id| id as u64).collect(),
-            visible: visibility.into_iter().map(|v| v == 1).collect(),
+            visible: visible.map(Arc::from),
             offset,
             position_delta,
             rotary_offset: (mode == 0).then_some(rotary_offset),
@@ -309,7 +314,9 @@ impl<T: Tensor> RequestContext<T> {
             position_delta: control[3],
             rotary_offset: (control[1] == 0).then_some(control[2]),
             ids: raw.into_iter().map(|id| id as u64).collect(),
-            visible: visible.into_iter().map(|v| v == 1).collect(),
+            visible: visible
+                .contains(&0)
+                .then(|| visible.into_iter().map(|v| v == 1).collect()),
             boundary,
         })
     }
@@ -317,9 +324,9 @@ impl<T: Tensor> RequestContext<T> {
     pub fn ids(&self) -> &[u64] {
         &self.ids
     }
-    /// Key visibility for QSA and recurrent/lexical padding.
-    pub fn visible(&self) -> &[bool] {
-        &self.visible
+    /// Key visibility when at least one token is padded.
+    pub fn visible(&self) -> Option<&[bool]> {
+        self.visible.as_deref()
     }
     /// Absolute prefix before this pass begins.
     pub fn offset(&self) -> i32 {
@@ -339,22 +346,22 @@ impl<T: Tensor> RequestContext<T> {
     pub fn position_delta(&self) -> i32 {
         self.position_delta
     }
-    /// Zero/one mask in the current residual scalar kind, avoiding dtype promotion.
-    pub fn padding(&self, like: &T, context: &T::Context) -> Result<T, Error> {
-        T::from_f32_slice(
-            &self
-                .visible
-                .iter()
-                .map(|v| u8::from(*v) as f32)
-                .collect::<Vec<_>>(),
-            self.boundary.ids.shape(),
-            context,
-        )?
-        .cast_float(
+    /// Zero/one mask in the current residual scalar kind for padded requests.
+    pub fn padding(&self, like: &T, context: &T::Context) -> Result<Option<T>, Error> {
+        let Some(visible) = self.visible() else {
+            return Ok(None);
+        };
+        let mask = T::init_f32(self.boundary.ids.shape(), context, |mask| {
+            for (dst, &show) in mask.iter_mut().zip(visible) {
+                *dst = f32::from(show);
+            }
+        })?;
+        mask.cast_float(
             like.element_type()
                 .ok_or_else(|| Error::backend("missing residual scalar kind"))?,
             context,
         )
+        .map(Some)
     }
     /// Cheap retained handles for transport; host IDs are reconstructed only from exact I32.
     pub fn boundary(&self) -> RequestBoundary<T> {
