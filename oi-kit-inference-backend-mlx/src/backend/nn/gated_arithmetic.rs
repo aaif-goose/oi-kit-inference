@@ -377,6 +377,68 @@ pub(crate) fn grouped_rms(
     }
 }
 
+/// Applies the learned scale and output gate using the native reduction's inverse RMS.
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+pub(super) fn finish_output_gated_rms(
+    input: &Array,
+    inverse: &Array,
+    gate: &Array,
+    weight: &Array,
+    activation: oi_kit_inference_nn::OutputGateActivation,
+    arithmetic: oi_kit_inference_nn::OutputGatedNormArithmetic,
+    stream: &Stream,
+) -> Result<Option<Array>, Exception> {
+    use oi_kit_inference_nn::{OutputGateActivation, OutputGatedNormArithmetic};
+    use std::cell::RefCell;
+
+    // Small rows do not amortize a custom dispatch or packing strided operands.
+    if input.size() < 32 * 1024
+        || [input, gate, weight]
+            .iter()
+            .any(|v| !matches!(v.dtype(), Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16))
+        || stream.get_device()?.get_type()? != DeviceType::Gpu
+    {
+        return Ok(None);
+    }
+    let width = input.dim(-1);
+    let Ok(size) = i32::try_from(input.size()) else {
+        return Ok(None);
+    };
+    let normalized = match arithmetic {
+        OutputGatedNormArithmetic::RoundedNormalization => input.dtype(),
+        OutputGatedNormArithmetic::Float32 => Dtype::Float32,
+    };
+    let product = Dtype::from_promoting_types(normalized, weight.dtype());
+    let config = CustomKernelConfig::new()
+        .with_template_arg_dtype("Normalized", normalized)
+        .with_template_arg_dtype("Product", product)
+        .with_template_arg_bool("SILU", matches!(activation, OutputGateActivation::Silu))
+        .with_template_arg_int("GROUP_WIDTH", width / inverse.dim(1))
+        .with_template_arg_int("WIDTH", width)
+        .with_grid([size, 1, 1])
+        .with_thread_group([256, 1, 1])
+        .with_output_arg(input.shape(), input.dtype());
+    thread_local! { static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) }; }
+    KERNEL.with_borrow_mut(|kernel| {
+        if kernel.is_none() {
+            *kernel = Some(MetalKernel::new(
+                "output_gated_rms",
+                ["input", "inverse", "gate", "weight"],
+                ["out"],
+                include_str!("output_gated_rms.metal"),
+                "",
+                true,
+                false,
+            )?);
+        }
+        kernel
+            .as_ref()
+            .expect("output-gated RMS kernel initialized")
+            .apply_one_device([input, inverse, gate, weight], &config, stream)
+            .map(Some)
+    })
+}
+
 /// Tanh-GELU followed by an independent product, with FP32 intermediates.
 pub(crate) fn gelu_product(
     gate: &Array,

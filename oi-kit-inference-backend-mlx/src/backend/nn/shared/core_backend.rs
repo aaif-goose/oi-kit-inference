@@ -471,8 +471,8 @@ impl NeuralBackend for MlxNeuralBackend {
                 "invalid output-gated grouped RMS normalization geometry",
             ));
         }
-        let input = compute(input.as_dtype(Dtype::Float32, context))?;
-        let grouped = compute(input.reshape(&[-1, groups, width / groups], context))?;
+        let wide = compute(input.as_dtype(Dtype::Float32, context))?;
+        let grouped = compute(wide.reshape(&[-1, groups, width / groups], context))?;
         let variance = compute(safemlx::ops::mean_axis(
             compute(grouped.square(context))?,
             -1,
@@ -483,6 +483,12 @@ impl NeuralBackend for MlxNeuralBackend {
             compute(variance.add(Array::from_f32(epsilon), context))?,
             context,
         ))?;
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        if let Some(output) = compute(super::super::gated_arithmetic::finish_output_gated_rms(
+            input, &scale, gate, weight, activation, arithmetic, context,
+        ))? {
+            return Ok(MlxTensor::from_array(output));
+        }
         let normalized = compute(grouped.multiply(&scale, context))?;
         let normalized = compute(normalized.reshape(&shape, context))?;
         let normalized = match arithmetic {
