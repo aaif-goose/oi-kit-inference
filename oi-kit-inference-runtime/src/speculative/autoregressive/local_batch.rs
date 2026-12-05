@@ -1,6 +1,6 @@
 //! Portable batch assembly for causal targets with eager host score readout.
 
-use std::{convert::Infallible, num::NonZeroUsize};
+use std::num::NonZeroUsize;
 
 use oi_kit_inference_core::{
     backend::{
@@ -55,7 +55,6 @@ pub trait LocalCausalBackend:
             Embedded = <Self as HostCausalVerification>::Embedded,
             Context: 'static,
             Scores: Clone,
-            Group = Infallible,
         >,
     > + PlainTextTokens<<Self as TextGenerationBackend>::InputTensor>
     + TextSamplingNative<
@@ -81,7 +80,6 @@ impl<B> LocalCausalBackend for B where
                 Embedded = <B as HostCausalVerification>::Embedded,
                 Context: 'static,
                 Scores: Clone,
-                Group = Infallible,
             >,
         > + PlainTextTokens<B::InputTensor>
         + TextSamplingNative<
@@ -301,6 +299,7 @@ where
     C: SpeculativeTokenFilterController + 'static,
     V: SpeculativeGenerationVisitor,
 {
+    refuse_partitioned_target(target)?;
     let capacity = draft.as_ref().map_or(0, |draft| draft.capacity.get());
     for lane in &lanes {
         validate_lane_proposal_capacity(lane.config(), capacity)
@@ -397,6 +396,7 @@ where
     V: SpeculativeGenerationVisitor,
 {
     use oi_kit_inference_core::backend::TextOperationDriver;
+    refuse_partitioned_target(runtime)?;
     if !runtime.session().decoding_capabilities().speculation {
         return Err(failure(
             BackendFailureKind::Unsupported,
@@ -472,6 +472,7 @@ where
     C: SpeculativeTokenFilterController + 'static,
     V: SpeculativeGenerationVisitor,
 {
+    refuse_partitioned_target(runtime)?;
     let queue = B::context(runtime.backend()).clone();
     let context = Context::<B>::single(&queue);
     runtime.session_mut().with_model_transaction(|model| {
@@ -582,6 +583,18 @@ where
             )
         })?
     })
+}
+
+/// Refuses a batch on a partitioned target before any lane is prepared.
+///
+/// Every route of this scheduler selects tokens on the host from the scores of
+/// the rank it runs on, without the partition's token exchange.
+fn refuse_partitioned_target<B: LocalCausalBackend>(
+    runtime: &Runtime<B>,
+) -> Result<(), BackendFailure> {
+    runtime.session().refuse_unexchanged_selection(
+        "speculative and target-only batches select tokens without the partition's token exchange",
+    )
 }
 
 fn failure(kind: BackendFailureKind, message: &'static str) -> BackendFailure {

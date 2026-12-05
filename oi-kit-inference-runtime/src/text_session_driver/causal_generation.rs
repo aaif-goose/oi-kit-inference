@@ -72,9 +72,63 @@ impl<B: LocalCausalBackend> Clone for HostCausalSamplingState<B> {
     }
 }
 
-struct PendingSample {
-    sample: HostSample,
-    random: Option<HostRandomState>,
+/// Token selected for the current step and held until the shared driver commits it.
+///
+/// The sampling rank owns the sampler history, adaptive state and random stream.
+/// A rank that receives the token from that rank commits only its position, so
+/// every rank observes the same token at the same step boundary.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "One pending step per request keeps the sampled state inline"
+)]
+enum PendingSample {
+    /// Selected on this rank from its own final score row.
+    Sampled {
+        sample: HostSample,
+        random: Option<HostRandomState>,
+    },
+    /// Selected by the partition's sampling rank and received through the exchange.
+    Received { token: u32 },
+}
+
+impl PendingSample {
+    /// Exactly one of a local selection and a received token describes the step.
+    fn staged(
+        selected: Option<HostSample>,
+        random: Option<HostRandomState>,
+        received: Option<u32>,
+    ) -> Result<Self, BackendFailure> {
+        match (selected, received) {
+            (Some(sample), None) => Ok(Self::Sampled { sample, random }),
+            (None, Some(token)) => Ok(Self::Received { token }),
+            _ => Err(invalid_sample_state(
+                "host sample was neither produced locally nor received from the sampling rank",
+            )),
+        }
+    }
+
+    const fn token(&self) -> u32 {
+        match self {
+            Self::Sampled { sample, .. } => sample.token,
+            Self::Received { token } => *token,
+        }
+    }
+
+    fn commit(
+        self,
+        sampler: &mut TextSampler,
+        random: &mut Option<HostRandomState>,
+    ) -> Result<(), BackendFailure> {
+        if let Self::Sampled {
+            sample,
+            random: advanced,
+        } = self
+        {
+            sample.commit(sampler)?;
+            *random = advanced;
+        }
+        Ok(())
+    }
 }
 
 type Output<B, N> = oi_kit_inference_core::backend::SessionSubmission<
@@ -139,15 +193,20 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
                 oi_kit_inference_core::GenerationError::InvalidMirostatTemperature(temperature),
             ));
         }
+        let refinement = self.start_local_refinement::<B>(&config)?;
+        let shared = self.start_local_shared::<B>(&config)?;
+        if refinement.is_some() || shared.is_some() {
+            self.refuse_unexchanged_selection(UNEXCHANGED_DECODING)?;
+        }
         Ok(CausalRequest {
             sampling: HostCausalSamplingState {
                 next_prediction: 0,
                 sampler,
                 temperature,
                 random: (temperature > 0.0).then(|| HostRandomState::with_seed(config.seed())),
-                refinement: self.start_local_refinement::<B>(&config)?,
+                refinement,
                 refinement_drafts: config.draft_events(),
-                shared: self.start_local_shared::<B>(&config)?,
+                shared,
             },
             pending: None,
             readout: Default::default(),
@@ -169,7 +228,8 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
         state.require_committed()?;
         let mut random = state.sampling.random.clone();
         let mut selected = None;
-        let submission = super::causal::sample_causal_with::<B, B>(
+        let mut received = None;
+        let submission = super::causal::sample_or_receive_causal::<B, B>(
             &self.resources().model,
             backend,
             submission,
@@ -185,14 +245,12 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
                 selected = Some(sample);
                 Ok(token)
             },
+            |token| received = Some(*token),
         )
         .map_err(TextOperationError::Backend)?;
-        let sample = selected.ok_or_else(|| {
-            TextOperationError::Backend(invalid_sample_state(
-                "host sample was not produced locally",
-            ))
-        })?;
-        state.pending = Some(PendingSample { sample, random });
+        let pending = PendingSample::staged(selected, random, received)
+            .map_err(TextOperationError::Backend)?;
+        state.pending = Some(pending);
         Ok(submission)
     }
 
@@ -281,7 +339,7 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
         let pending = state
             .pending
             .take()
-            .filter(|pending| pending.sample.token == token)
+            .filter(|pending| pending.token() == token)
             .ok_or_else(|| {
                 invalid_sample_state("host sample does not match the committed token")
             })?;
@@ -293,8 +351,7 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
         if let Some(shared) = &mut state.sampling.shared {
             Self::commit_local_shared(runtime, shared, token)?;
         }
-        pending.sample.commit(&mut state.sampling.sampler)?;
-        state.sampling.random = pending.random;
+        pending.commit(&mut state.sampling.sampler, &mut state.sampling.random)?;
         state.sampling.next_prediction = next;
         Ok(())
     }
@@ -421,6 +478,10 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
         >,
         TextOperationError<BackendFailure>,
     > {
+        runtime
+            .session()
+            .refuse_unexchanged_selection(UNEXCHANGED_DECODING)
+            .map_err(TextOperationError::Backend)?;
         if state.sampling.shared.is_some() {
             state.require_committed()?;
             return Self::advance_local_shared(runtime, input, decision, state, remaining)
@@ -532,6 +593,35 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
             TextOperationKind::CausalDecision,
             LocalRefinementBlock::operation_kind,
         )
+    }
+}
+
+const UNEXCHANGED_DECODING: &str =
+    "block refinement and shared-backbone drafting select tokens without the partition's token exchange";
+
+impl<B: LocalCausalBackend> LocalCausalSession<B> {
+    /// Refuses a token selection that only this rank would make.
+    ///
+    /// Under a partition only the sampling rank holds the final scores, and
+    /// [`TextOperationDriver::sample_causal_submission`] is the only selection
+    /// that hands its token to the other ranks. A session without a partition
+    /// has no sampling context and is never refused.
+    pub(crate) fn refuse_unexchanged_selection(
+        &self,
+        selection: &'static str,
+    ) -> Result<(), BackendFailure> {
+        if self
+            .resources()
+            .model
+            .as_ref()
+            .partition_sampling_context()
+            .is_none()
+        {
+            return Ok(());
+        }
+        Err(BackendFailure::from_error(
+            oi_kit_inference_core::decoding::DecodingModeError::Unsupported(selection),
+        ))
     }
 }
 

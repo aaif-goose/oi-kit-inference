@@ -118,6 +118,25 @@ where
     B: oi_kit_inference_core::TextGenerationBackend,
     N: TextSessionMechanisms<B> + TextSamplingNative<B>,
 {
+    sample_or_receive_causal::<B, N>(model, backend, submission, sample_row, |_| {})
+}
+
+/// Samples on the partition's sampling rank and passes the token that any
+/// other rank receives from the exchange to `received` before completion.
+pub(super) fn sample_or_receive_causal<B, N>(
+    model: &N::Model,
+    backend: &B,
+    submission: Submission<N::Output, N::Completion>,
+    sample_row: impl FnOnce(
+        N::ScoreRow,
+        &<N::TextValues as NativeTextValues>::Context,
+    ) -> Result<N::Sample, B::Error>,
+    received: impl FnOnce(&N::Sample),
+) -> Result<Submission<N::Token, N::SamplingCompletion>, B::Error>
+where
+    B: oi_kit_inference_core::TextGenerationBackend,
+    N: TextSessionMechanisms<B> + TextSamplingNative<B>,
+{
     use crate::executable_binding::ErasedTextExecutable as _;
 
     let context = N::context(backend);
@@ -144,7 +163,12 @@ where
                 ));
             }
             let token = (local == rank).then(sample).transpose()?;
-            N::exchange_sampled_token(token, rank, group, authority, exchange_context)
+            let exchanged =
+                N::exchange_sampled_token(token, rank, group, authority, exchange_context)?;
+            if local != rank {
+                received(&exchanged);
+            }
+            Ok(exchanged)
         })(),
         None => sample(),
     };
