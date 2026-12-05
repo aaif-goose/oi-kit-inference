@@ -515,6 +515,8 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
         let mechanisms = [
             M::TensorOperations,
             M::NeuralOperations,
+            M::GroupedNeuralOperations,
+            M::HyperNeuralOperations,
             M::PayloadMaterialization,
             M::LogitsProcessing,
             M::Sampling,
