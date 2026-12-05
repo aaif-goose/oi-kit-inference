@@ -890,7 +890,7 @@ mod tests {
 }
 
 /// Prepares a byte-preserving matrix transpose under the ordinary cache policy.
-/// Only encoded recipes are supported. Two host tiles fit `max_working_set_bytes`;
+/// Only encoded recipes are supported. The input tile and output strip fit `max_working_set_bytes`;
 /// final native allocations and logical views remain the materializer's concern.
 /// Unsupported geometry or insufficient optional cache capacity returns `None`.
 pub fn prepare_transposed_matrix(
@@ -974,26 +974,64 @@ pub fn prepare_transposed_matrix(
     match entry {
         PreparedCheckpointEntry::Cached(source) => Ok(Some(source)),
         PreparedCheckpointEntry::Vacant(mut writer) => {
+            // Gather adjacent columns together to reuse source cache lines. Each
+            // strip is already contiguous in the prepared file.
+            // Keep writes substantial even for matrices with very short columns.
+            let strip_columns = tile_columns.min((256 * 1024 / column_bytes).max(32));
+            let mut input = vec![0u8; column_bytes * tile_columns];
+            let mut strip = Vec::new();
             for start in (0..columns).step_by(tile_columns) {
                 let count = tile_columns.min(columns - start);
-                let mut input = vec![0u8; column_bytes * count];
+                let input = &mut input[..column_bytes * count];
                 let read = selected(start, start + count)?
                     .prepare_encoded_read(source)
                     .map_err(|e| invalid(e.to_string()))?
                     .ok_or_else(|| invalid("encoded transpose support changed"))?;
-                read.read_into(&mut input)?;
-                let mut output = vec![0u8; input.len()];
-                for column in 0..count {
-                    for row in 0..rows {
-                        let from = (row * count + column) * scalar_bytes;
-                        let to = (column * rows + row) * scalar_bytes;
-                        output[to..to + scalar_bytes]
-                            .copy_from_slice(&input[from..from + scalar_bytes]);
-                    }
+                read.read_into(input)?;
+                if rows == 1 || count == 1 {
+                    writer.write("matrix", (start * column_bytes) as u64, input)?;
+                    continue;
                 }
-                writer.write("matrix", (start * column_bytes) as u64, &output)?;
+                strip.resize(column_bytes * strip_columns.min(count), 0);
+                for first in (0..count).step_by(strip_columns) {
+                    let width = strip_columns.min(count - first);
+                    let output = &mut strip[..width * column_bytes];
+                    match scalar_bytes {
+                        1 => gather_columns::<1>(input, output, count, rows, first),
+                        2 => gather_columns::<2>(input, output, count, rows, first),
+                        4 => gather_columns::<4>(input, output, count, rows, first),
+                        8 => gather_columns::<8>(input, output, count, rows, first),
+                        _ => unreachable!("validated matrix storage type"),
+                    }
+                    writer.write("matrix", ((start + first) * column_bytes) as u64, output)?;
+                }
             }
+            drop(strip);
+            drop(input);
             Ok(Some(writer.finish()?))
+        }
+    }
+}
+
+fn gather_columns<const N: usize>(
+    input: &[u8],
+    output: &mut [u8],
+    stride: usize,
+    rows: usize,
+    first: usize,
+) {
+    let input = input.as_chunks::<N>().0;
+    let output = output.as_chunks_mut::<N>().0;
+    // Work on a small row block before advancing across the source matrix.
+    for (block, source) in input.chunks(rows.min(32) * stride).enumerate() {
+        let row_start = block * 32;
+        for (column, dest) in output.chunks_exact_mut(rows).enumerate() {
+            for (slot, row) in dest[row_start..]
+                .iter_mut()
+                .zip(source.chunks_exact(stride))
+            {
+                *slot = row[first + column];
+            }
         }
     }
 }
