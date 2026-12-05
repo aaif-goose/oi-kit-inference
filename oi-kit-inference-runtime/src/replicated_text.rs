@@ -1514,6 +1514,36 @@ impl ReplicatedTextRequirements {
         Ok(self)
     }
 
+    /// Declares auxiliary physical sources which intentionally feed more than
+    /// one auxiliary destination, such as member ranges of one merged tensor.
+    pub fn with_auxiliary_shared_sources(
+        mut self,
+        shared_source_keys: BTreeSet<String>,
+    ) -> Result<Self, ReplicatedTextContractError> {
+        let auxiliary = self
+            .auxiliary_parameters
+            .iter()
+            .map(|parameter| parameter.name())
+            .collect::<BTreeSet<_>>();
+        for key in &shared_source_keys {
+            let claims = self
+                .derived_recipes
+                .iter()
+                .filter(|(target, recipe)| {
+                    auxiliary.contains(target.as_str())
+                        && recipe.source_keys().contains(&key.as_str())
+                })
+                .count();
+            if claims < 2 || self.shared_source_keys.contains(key) {
+                return Err(ReplicatedTextContractError::invalid(format!(
+                    "declared shared source {key:?} is not claimed by multiple auxiliary targets"
+                )));
+            }
+        }
+        self.shared_source_keys.extend(shared_source_keys);
+        Ok(self)
+    }
+
     /// Attaches the exact architecture-owned derivations selected for this artifact.
     pub fn with_derived_recipes(
         mut self,

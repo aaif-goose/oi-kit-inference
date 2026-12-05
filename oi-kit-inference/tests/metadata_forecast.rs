@@ -861,8 +861,27 @@ enum Qwen4Head {
 fn qwen4_gguf_fixture(
     head: Qwen4Head,
 ) -> (tempfile::TempDir, std::path::PathBuf, ArtifactMetadata) {
+    qwen4_gguf_fixture_with(head, [])
+}
+
+/// `qwen4_gguf_fixture` with the given `qwen4exp.*` keys added or replaced.
+fn qwen4_gguf_fixture_with<const N: usize>(
+    head: Qwen4Head,
+    keys: [(&str, oi_kit_inference_gguf::MetadataValue); N],
+) -> (tempfile::TempDir, std::path::PathBuf, ArtifactMetadata) {
+    qwen4_gguf_fixture_of(head, keys, 16, oi_kit_inference_gguf::GgmlType::F32)
+}
+
+/// `qwen4_gguf_fixture_with` of hidden size `h`, with the head's fused
+/// `nextn.eh_proj` stored as `projection`.
+fn qwen4_gguf_fixture_of<const N: usize>(
+    head: Qwen4Head,
+    keys: [(&str, oi_kit_inference_gguf::MetadataValue); N],
+    h: u64,
+    projection: oi_kit_inference_gguf::GgmlType,
+) -> (tempfile::TempDir, std::path::PathBuf, ArtifactMetadata) {
     use oi_kit_inference_gguf::{GgmlType, MetadataArray as A, MetadataValue as V, Writer};
-    let (h, streams, rank, vocabulary) = (16u64, 2u64, 4u64, 32u64);
+    let (streams, rank, vocabulary) = (2u64, 4u64, 32u64);
     let width = streams * h;
     let (heads, kv, head_dim, index_heads, index_dim) = (2u64, 1u64, 16u64, 1u64, 16u64);
     let (key_heads, key_dim, value_heads, value_dim) = (1u64, 8u64, 2u64, 8u64);
@@ -1036,9 +1055,24 @@ fn qwen4_gguf_fixture(
     if head != Qwen4Head::None {
         metadata.insert(q("nextn_predict_layers"), u(1));
     }
+    metadata.extend(keys.into_iter().map(|(key, value)| (q(key), value)));
+    let types = tensors
+        .iter()
+        .map(|(name, _)| {
+            if name.ends_with("nextn.eh_proj.weight") {
+                projection
+            } else {
+                GgmlType::F32
+            }
+        })
+        .collect::<Vec<_>>();
     let data = tensors
         .iter()
-        .map(|(_, shape)| vec![0u8; shape.iter().product::<u64>() as usize * 4])
+        .zip(&types)
+        .map(|((_, shape), ty)| {
+            let (values, bytes) = ty.block_and_bytes().unwrap();
+            vec![0u8; (shape.iter().product::<u64>() / values * bytes) as usize]
+        })
         .collect::<Vec<_>>();
     let dimensions = tensors
         .iter()
@@ -1048,11 +1082,12 @@ fn qwen4_gguf_fixture(
         .iter()
         .zip(&data)
         .zip(&dimensions)
+        .zip(&types)
         .map(
-            |(((name, _), data), dimensions)| oi_kit_inference_gguf::TensorInput {
+            |((((name, _), data), dimensions), &ggml_type)| oi_kit_inference_gguf::TensorInput {
                 name,
                 dimensions,
-                ggml_type: GgmlType::F32,
+                ggml_type,
                 data,
             },
         )
@@ -1112,10 +1147,6 @@ fn qwen4_gguf_targets_admit_an_embedded_head_without_drafting() {
         embedded.report().resources.materialized_parameter_bytes,
         plain.report().resources.materialized_parameter_bytes
     );
-    assert_eq!(
-        embedded.report().resources.embedded_draft_capacity,
-        plain.report().resources.embedded_draft_capacity
-    );
     // Supplied headers alone admit the same target.
     assert!(
         remote.report().is_compatible(),
@@ -1135,5 +1166,115 @@ fn qwen4_gguf_targets_admit_an_embedded_head_without_drafting() {
             .any(|issue| format!("{issue:?}").contains("prediction source of a target")),
         "{:?}",
         head.report().issues
+    );
+}
+
+#[test]
+fn qwen4_gguf_head_only_files_declare_the_released_equations() {
+    use oi_kit_inference_gguf::MetadataValue as V;
+    let (_plain_root, plain, _) = qwen4_gguf_fixture(Qwen4Head::None);
+    for (key, value, refusal) in [
+        ("expert_gating_func", V::Uint32(2), "softmax gating"),
+        ("attention.causal", V::Bool(false), "attention is causal"),
+        (
+            "rope.scaling.type",
+            V::String("yarn".into()),
+            "rotary scaling",
+        ),
+    ] {
+        let (_head_root, head, _) = qwen4_gguf_fixture_with(Qwen4Head::Only, [(key, value)]);
+        let outcome = oi_kit_inference_architectures::inspect_model(
+            &plain,
+            &embedded_drafting(1).with_prediction_source(&head),
+            &Qwen4Mechanisms,
+            MEDIA,
+        );
+        let issues = format!("{:?}", outcome.report().issues);
+        assert!(
+            !outcome.report().is_loadable(),
+            "head-only file with {key} admitted"
+        );
+        assert!(issues.contains(refusal), "{issues}");
+    }
+}
+
+#[test]
+fn qwen4_gguf_head_only_files_admit_a_quantized_fused_projection() {
+    use oi_kit_inference_gguf::GgmlType;
+    // A head-only file is read without backend selection: Q4_K keeps native
+    // blocks, Q4_0 becomes packed weights with scale and bias companions.
+    for (hidden, projection) in [(256, GgmlType::Q4K), (32, GgmlType::Q4_0)] {
+        let (_plain_root, plain, _) =
+            qwen4_gguf_fixture_of(Qwen4Head::None, [], hidden, projection);
+        let (_head_root, head, _) = qwen4_gguf_fixture_of(Qwen4Head::Only, [], hidden, projection);
+        let outcome = oi_kit_inference_architectures::inspect_model(
+            &plain,
+            &embedded_drafting(1).with_prediction_source(&head),
+            &Qwen4Mechanisms,
+            MEDIA,
+        );
+        assert!(
+            outcome.report().is_loadable(),
+            "{projection:?}: {:?}",
+            outcome.report().issues
+        );
+    }
+}
+
+fn embedded_drafting(tokens: usize) -> NormalizedLoadRequest {
+    NormalizedLoadRequest::default().with_drafting(DraftingLoadRequest::embedded(tokens).unwrap())
+}
+
+#[test]
+fn qwen4_gguf_prediction_heads_resolve_embedded_or_from_a_head_only_file() {
+    let (_plain_root, plain, _) = qwen4_gguf_fixture(Qwen4Head::None);
+    let (_embedded_root, embedded, _) = qwen4_gguf_fixture(Qwen4Head::Embedded);
+    let (_head_root, head, _) = qwen4_gguf_fixture(Qwen4Head::Only);
+    let inspect = |path: &std::path::Path, request: &NormalizedLoadRequest| {
+        oi_kit_inference_architectures::inspect_model(path, request, &Qwen4Mechanisms, MEDIA)
+    };
+    let issues = |outcome: &ModelInspectionOutcome| format!("{:?}", outcome.report().issues);
+    let capacity = |outcome: &ModelInspectionOutcome| {
+        *outcome
+            .report()
+            .resources
+            .embedded_draft_capacity
+            .value()
+            .unwrap()
+    };
+    // Inspection without drafting reports the capacity drafting admits.
+    let request = NormalizedLoadRequest::default();
+    assert_eq!(capacity(&inspect(&plain, &request)), 0);
+    let admitted = capacity(&inspect(&embedded, &request));
+    assert!(admitted > 0, "embedded head reported no draft capacity");
+    let outcome = inspect(&embedded, &embedded_drafting(admitted));
+    assert!(outcome.report().is_loadable(), "{}", issues(&outcome));
+    assert!(!inspect(&embedded, &embedded_drafting(admitted + 1))
+        .report()
+        .is_loadable());
+    // The embedded head is the target file's own prediction source.
+    let outcome = inspect(&embedded, &embedded_drafting(1));
+    assert!(outcome.report().is_loadable(), "{}", issues(&outcome));
+    // A head-only file is named as the prediction source of a plain target.
+    let outcome = inspect(&plain, &embedded_drafting(1).with_prediction_source(&head));
+    assert!(outcome.report().is_loadable(), "{}", issues(&outcome));
+    // A plain target without a named source has no head.
+    let outcome = inspect(&plain, &embedded_drafting(1));
+    assert!(!outcome.report().is_loadable());
+    assert!(
+        issues(&outcome).contains("prediction"),
+        "{}",
+        issues(&outcome)
+    );
+    // A complete file is not a head-only prediction source.
+    let outcome = inspect(
+        &plain,
+        &embedded_drafting(1).with_prediction_source(&embedded),
+    );
+    assert!(!outcome.report().is_loadable());
+    assert!(
+        issues(&outcome).contains("head-only"),
+        "{}",
+        issues(&outcome)
     );
 }

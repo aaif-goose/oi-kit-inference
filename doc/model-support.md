@@ -933,9 +933,10 @@ commits one nonfinal chunk without sampling, and captures retain absolute prompt
 Snapshots, restore and fork preserve cursor/model state and immutable encoder products.
 Partial-chunk interventions return a typed rejection; single-invocation interventions work.
 
-Explicit embedded drafting selects joint target/prediction execution. GGUF targets require a
-matching SafeTensors prediction companion through `ExecutionPlan::with_prediction_source`;
-GGUF embedding/output weights remain authoritative. The caller supplies matching training
+Explicit embedded drafting selects joint target/prediction execution. A GGUF target that
+embeds the head (`nextn_predict_layers`) is its own prediction source; a plain GGUF target
+takes a matching SafeTensors prediction companion or head-only GGUF file through
+`ExecutionPlan::with_prediction_source`. GGUF embedding/output weights remain authoritative. The caller supplies matching training
 lineage. MTP owns separate state and streams text/media prefill across invocation boundaries,
 using the shared speculative driver's control boundaries.
 

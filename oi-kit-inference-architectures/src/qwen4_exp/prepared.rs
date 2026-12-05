@@ -327,7 +327,10 @@ pub use execution::{SelectedTargetExecution, TargetExecutionPlan, TargetSelectio
 mod prediction;
 pub use prediction::{PreparedPrediction, PreparedTensorPrediction};
 mod prediction_source;
-pub use prediction_source::{PreparedPredictionSource, SafetensorsPredictionPlan};
+pub use prediction_source::{PredictionHeaderPlan, PreparedPredictionSource};
+/// Former name of [`PredictionHeaderPlan`], which also admits GGUF heads.
+#[deprecated(note = "renamed to PredictionHeaderPlan")]
+pub type SafetensorsPredictionPlan = PredictionHeaderPlan;
 
 mod prediction_plan;
 pub use prediction_plan::PreparedPredictionExecution;

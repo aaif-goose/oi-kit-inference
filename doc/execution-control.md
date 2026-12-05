@@ -1893,9 +1893,10 @@ Default loading runs the target even when MTP weights are present. Explicit embe
 prediction installs separately selected prediction state and the shared speculative
 executor. Target residual capture preserves every stream before collapse, and the
 target owns shared embedding/output parameters. A GGUF target accepts a matching
-SafeTensors prediction companion through `ExecutionPlan::with_prediction_source(path)`;
-full and prediction-only companions retain source admission and provenance separately
-from the target.
+SafeTensors prediction companion or, for Qwen4, a head-only GGUF file through
+`ExecutionPlan::with_prediction_source(path)`; a Qwen4 GGUF file that embeds the head is
+its own prediction source. Full and prediction-only companions retain source admission and
+provenance separately from the target.
 
 Text and image/video prediction prefill use causal chunks at the selected invocation
 limit. The final residual of a chunk pairs with the first original token of the next

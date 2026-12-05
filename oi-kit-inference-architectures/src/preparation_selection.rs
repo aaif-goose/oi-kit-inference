@@ -447,6 +447,17 @@ impl<P: PreparationMechanismProvider>
     }
 }
 
+/// Draft capacity of the prediction head a Qwen4 GGUF target embeds, read
+/// from its cold projection without a drafting request. `None` for other
+/// artifacts.
+pub(crate) fn qwen4_gguf_embedded_draft_capacity(
+    inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
+) -> Option<usize> {
+    (inspection.format() == ArtifactFormat::Gguf
+        && inspection.architecture_plan().model_kind() == crate::ModelKind::Qwen4Exp)
+        .then(|| qwen4::embedded_draft_capacity(inspection))
+}
+
 pub(crate) fn project_text_inspection(
     mut inspection: ArtifactInspection<ArtifactArchitecturePlan>,
     mechanisms: &impl PreparationMechanismProvider,

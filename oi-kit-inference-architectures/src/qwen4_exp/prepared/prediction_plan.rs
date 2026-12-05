@@ -248,10 +248,13 @@ pub(super) fn prediction_requirements<
             ("prediction", format!("{prediction:?}")),
         ],
     );
+    let shared_sources = super::requirements::partitioned_sources(&declared.derived);
     let text = target_requirements
         .text()
         .clone()
         .with_auxiliary_parameters(declared.parameters, declared.derived, declared.outputs)
+        .map_err(invalid)?
+        .with_auxiliary_shared_sources(shared_sources)
         .map_err(invalid)?
         .with_replicated_static_roles(["embedding", "output"])
         .map_err(invalid)?
