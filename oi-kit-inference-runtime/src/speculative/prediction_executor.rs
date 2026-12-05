@@ -138,6 +138,14 @@ where
     /// Returns the proposal depth exposed to the scheduler.
     fn depth(&self) -> usize;
 
+    /// Declared unit, by its proposal depth, that sequential proposal step
+    /// `draft_index` invokes. The step executes and is observed as this unit,
+    /// so an architecture that drafts more steps than it declares units names
+    /// the unit each step reuses.
+    fn proposal_unit(&self, draft_index: usize) -> usize {
+        draft_index
+    }
+
     /// Whether this exact extension implements internal prefill, proposal and
     /// replay hooks. This does not establish public collector or transport support.
     fn supports_internal_observations(&self) -> bool {

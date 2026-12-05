@@ -1561,7 +1561,12 @@ Internal speculative activation plans use schema 3. The admitted scope binds
 phase applicability: `PredictionContext` runs only during prediction prefill and
 replay, `FusedProposal` only during fused proposal execution, and sequential
 `Prediction { depth }` only during its own proposal depth or prediction
-prefill/replay. Changing this binding changes admitted identity and requires a
+prefill/replay. A predictor that drafts more steps than it declares units
+(Qwen4's one-layer head drafts up to three) reuses its units; the prediction
+executor names the unit each step invokes, and the step runs and is observed as
+that unit's proposal depth, so the unit's captures and edits apply at every
+step, and the record's origin tells the steps apart.
+Changing this binding changes admitted identity and requires a
 new plan. Physical proposal rows remain distinct from prediction depth and
 committed token positions. Neutral conformance verifies causal phase-selective
 edits, original/effective evidence and replay without refunded usage. Complete

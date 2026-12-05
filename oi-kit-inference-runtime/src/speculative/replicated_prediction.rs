@@ -774,7 +774,9 @@ where
         let token = N::token(last_token, tensor_context)?;
         observation::neural(
             observer,
-            SpeculativeActivationPhase::Proposal { depth },
+            SpeculativeActivationPhase::Proposal {
+                depth: self.extension.proposal_unit(depth),
+            },
             1,
             N::target_failure,
             |observer| {

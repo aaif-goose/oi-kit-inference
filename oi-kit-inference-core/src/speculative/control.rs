@@ -746,7 +746,11 @@ pub enum SpeculativeActivationPhase {
     PredictionPrefill,
     /// One tentative sequential prediction invocation.
     Proposal {
-        /// Zero-based depth within the current proposal block.
+        /// Zero-based depth of the prediction unit this step invokes, as the
+        /// prediction executor names it. It equals the step's position in the
+        /// proposal block unless the architecture reuses fewer declared units
+        /// for more steps; a reused unit reports its own depth, and
+        /// `origin.prediction` still distinguishes the steps.
         depth: usize,
     },
     /// A tentative fused prediction block.
