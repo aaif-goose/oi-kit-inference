@@ -25,7 +25,7 @@ pub use routed::BoundInkling2RoutedText;
 mod vision;
 pub use forward::{
     DecoderBranch, DecoderChunk, DecoderReadout, DecoderStep, Inkling2PipelineBoundary,
-    Inkling2PipelineBoundarySchema, MessageController, ResidualBlockWeights,
+    Inkling2PipelineBoundarySchema, MessageController, QkvInputs, ResidualBlockWeights,
 };
 pub(crate) use kernel::{
     composite_requirements, prepare_composite, prepare_routed_text, prepare_selected_partition,

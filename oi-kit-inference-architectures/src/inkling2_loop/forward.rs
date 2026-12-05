@@ -47,6 +47,23 @@ impl<T: Tensor> MessageController<T> {
     }
 }
 
+/// Shared or independent values for the three attention inputs.
+pub enum QkvInputs<T> {
+    /// One value used for query, key and value.
+    Shared(T),
+    /// Independent values in query, key, value order.
+    Separate([T; 3]),
+}
+
+impl<T> QkvInputs<T> {
+    fn each_ref(&self) -> [&T; 3] {
+        match self {
+            Self::Shared(value) => [value; 3],
+            Self::Separate(values) => values.each_ref(),
+        }
+    }
+}
+
 /// Residual input weights used at one physical decoder block.
 pub struct ResidualBlockWeights<T> {
     /// Physical block index used to bind these weights.
@@ -54,7 +71,7 @@ pub struct ResidualBlockWeights<T> {
     /// Attention residual query, absent for the initial block.
     pub attention_query: Option<T>,
     /// Shared or separate Q/K/V normalization gains.
-    pub attention_norm: [T; 3],
+    pub attention_norm: QkvInputs<T>,
     /// Query for the input to the feed-forward branch.
     pub mlp_query: T,
     /// Feed-forward input normalization gain.
@@ -333,15 +350,11 @@ impl Text {
             .map(|query| load(format!("model.llm.attn_res.attn_queries.{query}")))
             .transpose()?;
         let attention_norm = if self.local_layer_ids.contains(&physical) {
-            let norm = load(format!("{root}.attn_norm.weight"))?;
-            [norm.clone(), norm.clone(), norm]
+            QkvInputs::Shared(load(format!("{root}.attn_norm.weight"))?)
         } else {
-            ["q", "k", "v"]
-                .map(|input| load(format!("{root}.{input}_input_norm.weight")))
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?
-                .try_into()
-                .map_err(|_| Error::backend("Inkling 2 Q/K/V normalization requires three gains"))?
+            let [q, k, v] =
+                ["q", "k", "v"].map(|input| load(format!("{root}.{input}_input_norm.weight")));
+            QkvInputs::Separate([q?, k?, v?])
         };
         let repeat = &self.loop_config;
         let (cross_pass_queries, controllers) =
@@ -658,17 +671,24 @@ impl<T: Tensor> DecoderChunk<T> {
                     )
                 })
                 .transpose()?;
-            let inputs = (0..3)
-                .map(|index| match &attention_input {
-                    Some(input) if input.dim(2) == 1 => message_at(input, 0, context),
-                    Some(input) if input.dim(2) == 3 => message_at(input, index, context),
-                    Some(_) => Err(Error::backend(
+            let inputs = match &attention_input {
+                Some(input) if input.dim(2) == 1 => {
+                    QkvInputs::Shared(message_at(input, 0, context)?)
+                }
+                Some(input) if input.dim(2) == 3 => {
+                    let [q, k, v] = [0, 1, 2].map(|index| message_at(input, index, context));
+                    QkvInputs::Separate([q?, k?, v?])
+                }
+                Some(_) => {
+                    return Err(Error::backend(
                         "Inkling 2 attention residual query count differs",
-                    )),
-                    None => Ok(base.clone()),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                    ))
+                }
+                None => QkvInputs::Shared(base.clone()),
+            };
             let mut outputs = if let Some((messages, controllers)) = &messages {
+                let inputs = inputs.each_ref().map(Clone::clone);
+                let gains = weights.attention_norm.each_ref().map(Clone::clone);
                 let reads = (0..3)
                     .map(|index| message_at(messages, index, context))
                     .collect::<Result<Vec<_>, _>>()?;
@@ -682,7 +702,7 @@ impl<T: Tensor> DecoderChunk<T> {
                         &inputs[start..end],
                         &reads[start..end],
                         bank,
-                        &weights.attention_norm[start..end],
+                        &gains[start..end],
                         self.norm_epsilon,
                         self.arithmetic,
                         cached_prefix,
@@ -692,19 +712,28 @@ impl<T: Tensor> DecoderChunk<T> {
                 }
                 outputs
             } else {
-                inputs
-                    .iter()
-                    .zip(&weights.attention_norm)
-                    .map(|(input, gain)| {
-                        norm::<B>(
-                            input,
-                            gain,
-                            self.norm_epsilon,
-                            self.activation_dtype,
-                            context,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
+                let normalize = |input: &T, gain: &T| {
+                    norm::<B>(
+                        input,
+                        gain,
+                        self.norm_epsilon,
+                        self.activation_dtype,
+                        context,
+                    )
+                };
+                match (&inputs, &weights.attention_norm) {
+                    // Single-token projection replay also serves later passes with
+                    // independent Q/K/V. Record three independent output handles.
+                    (QkvInputs::Shared(input), QkvInputs::Shared(gain)) if input.dim(1) > 1 => {
+                        vec![normalize(input, gain)?; 3]
+                    }
+                    (inputs, gains) => inputs
+                        .each_ref()
+                        .into_iter()
+                        .zip(gains.each_ref())
+                        .map(|(input, gain)| normalize(input, gain))
+                        .collect::<Result<Vec<_>, _>>()?,
+                }
             };
             if completes_block {
                 outputs.push(normalized_base);
@@ -737,7 +766,7 @@ impl<T: Tensor> DecoderChunk<T> {
             let bindings = std::iter::once(&base)
                 .chain(&frame.completed)
                 .chain(weights.attention_query.iter())
-                .chain(&weights.attention_norm)
+                .chain(weights.attention_norm.each_ref())
                 .chain(previous.iter())
                 .chain(
                     weights
