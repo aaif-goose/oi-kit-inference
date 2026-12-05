@@ -380,11 +380,13 @@ where
             if *slots as usize != row.answer_positions().len() || *width <= 0 {
                 return Err(DecisionError::Request("unexpected answer slot dimensions").into());
             }
-            let values = output
-                .to_f32_vec(context)
-                .map_err(BackendFailure::from_error)?;
-            let logits = values.chunks_exact(*width as usize).collect::<Vec<_>>();
-            Ok(readout(row, &logits)?)
+            output
+                .with_f32_values(context, |values| {
+                    let logits = values.chunks_exact(*width as usize).collect::<Vec<_>>();
+                    Ok(readout(row, &logits))
+                })
+                .map_err(BackendFailure::from_error)?
+                .map_err(Into::into)
         })();
         self.agree_result(
             [0x4445435245414400, 0, 0, 0, 0, 0, 0, 0],
