@@ -9,6 +9,7 @@ use std::{path::Path, sync::Arc};
 
 use super::{AudioTokens, BindingSource, TextAssets};
 
+mod merges;
 mod speech;
 pub(in crate::lfm3) use speech::{
     input_encoder_recipes, input_projector_catalog, select_input_formats,
@@ -246,29 +247,11 @@ impl AdmittedAudioGguf {
                 "sidecar vocabulary differs from tokenizer.ggml.tokens",
             ));
         }
-        let tokenizer_json: serde_json::Value = serde_json::from_slice(&assets.tokenizer)
-            .map_err(|error| AudioGgufError::Declaration(error.to_string()))?;
         let merges = metadata
             .get("tokenizer.ggml.merges")
             .and_then(MetadataValue::as_strings)
             .ok_or(AudioGgufError::Metadata("tokenizer.ggml.merges"))?;
-        let sidecar_merges = tokenizer_json["model"]["merges"]
-            .as_array()
-            .ok_or(AudioGgufError::Metadata("sidecar tokenizer merges"))?;
-        if merges.len() != sidecar_merges.len()
-            || merges.iter().zip(sidecar_merges).any(|(rule, sidecar)| {
-                match (rule.split_once(' '), sidecar.as_array().map(Vec::as_slice)) {
-                    (Some((left, right)), Some([a, b])) => {
-                        a.as_str() != Some(left) || b.as_str() != Some(right)
-                    }
-                    _ => sidecar.as_str() != Some(rule),
-                }
-            })
-        {
-            return Err(AudioGgufError::Metadata(
-                "sidecar merges differ from tokenizer.ggml.merges",
-            ));
-        }
+        merges::validate(&assets.tokenizer, merges)?;
         for (id, token) in [
             (tokens.input, "<|audio|>"),
             (tokens.output, "<|audio_out|>"),

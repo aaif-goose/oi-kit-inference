@@ -30,7 +30,7 @@ oi-kit-inference-runtime.workspace = true
 oi-kit-inference-media.workspace = true
 oi-kit-inference-text = { workspace = true, default-features = false }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 bytemuck = "1"
 half.workspace = true
