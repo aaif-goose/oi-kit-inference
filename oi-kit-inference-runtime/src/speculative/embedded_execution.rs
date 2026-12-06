@@ -954,6 +954,7 @@ where
 
     fn begin_proposal<'context>(
         &mut self,
+        _cache: &Self::Cache,
         state: &Self::TargetState,
         last_token: u32,
         proposal_capacity: usize,

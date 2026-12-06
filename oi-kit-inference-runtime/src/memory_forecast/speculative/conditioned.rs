@@ -36,6 +36,25 @@ pub enum ConditionedContextStorage {
     /// A compact encoded context sequence and a K/V bank per layer.
     #[default]
     WindowedSequence,
+    /// An assistant hidden seed and immutable publications from the target.
+    PublishedAttention {
+        /// Width of the final target row and the private proposal state.
+        target_hidden: u64,
+        /// One K/V channel count per distinct publishing policy.
+        publishers: Vec<(oi_kit_inference_core::AttentionPolicy, u64)>,
+        /// Separate storage domains retain a dense copy during a proposal transaction.
+        #[serde(alias = "cross_device")]
+        copies_attention: bool,
+        /// Selected scalar bytes and physical backing by attention policy.
+        #[serde(default)]
+        storage: Vec<(oi_kit_inference_core::AttentionPolicy, u8, bool)>,
+        /// Native transfer temporaries required for this source/destination pair.
+        #[serde(default)]
+        copy_layout: oi_kit_inference_core::speculative::AttentionCopyLayout,
+        /// Block-addressed sources require staging for a cross-device handoff.
+        #[serde(default)]
+        paged_target: bool,
+    },
     /// Mixed sliding/full-context K/V and a single last-context feature row.
     LayerKvAndAnchor {
         /// Number of layers retaining all committed positions.
@@ -60,6 +79,13 @@ pub struct ConditionedBlockConvolution {
 pub enum ConditionedPredictionScoring {
     /// Every proposal state is projected by the existing target head.
     TargetProjection,
+    /// Private vocabulary projection, optionally using centroid selection.
+    AssistantProjection {
+        /// Vocabulary size of the assistant.
+        vocabulary: u64,
+        /// Ordered-embedding centroid count (zero for a dense head).
+        centroids: u64,
+    },
     /// Dense draft scores and a predecessor transition, scattered by an I64 map.
     MappedVocabulary {
         /// Complete draft and target vocabulary, proven equal at preparation.
@@ -145,6 +171,35 @@ impl ConditionedPredictionTopology {
         {
             return Err(invalid("conditioned assistant dimensions must be positive"));
         }
+        if let ConditionedContextStorage::PublishedAttention {
+            target_hidden,
+            publishers,
+            storage,
+            ..
+        } = &b.context_storage
+        {
+            let policies: std::collections::HashSet<_> =
+                publishers.iter().map(|(policy, _)| policy).collect();
+            if *target_hidden == 0
+                || publishers.is_empty()
+                || policies.len() != publishers.len()
+                || publishers.iter().any(|(_, channels)| *channels == 0)
+            {
+                return Err(invalid(
+                    "conditioned attention requires distinct nonempty publishers",
+                ));
+            }
+            if !storage.is_empty() {
+                let bound: std::collections::HashSet<_> =
+                    storage.iter().map(|(policy, _, _)| policy).collect();
+                if policies != bound
+                    || bound.len() != storage.len()
+                    || storage.iter().any(|(_, bytes, _)| !matches!(bytes, 2 | 4))
+                {
+                    return Err(invalid("conditioned attention storage must cover the selected publishers at a supported width"));
+                }
+            }
+        }
         if let Some(c) = &b.convolution {
             if c.taps == 0 || c.group_size == 0 || !b.hidden.is_multiple_of(c.group_size) {
                 return Err(invalid("invalid conditioned block convolution"));
@@ -158,6 +213,8 @@ impl ConditionedPredictionTopology {
         }
         match self.scoring {
             ConditionedPredictionScoring::TargetProjection => {}
+            ConditionedPredictionScoring::AssistantProjection { vocabulary, .. }
+                if vocabulary > 0 => {}
             ConditionedPredictionScoring::MappedVocabulary { vocabulary, rank }
             | ConditionedPredictionScoring::RecurrentVocabulary { vocabulary, rank }
                 if vocabulary > 0 && rank > 0 => {}
@@ -173,9 +230,31 @@ impl ConditionedPredictionTopology {
 }
 
 impl ConditionedPredictionBody {
+    fn published_bytes(&self, positions: u64) -> Result<u64, CapabilityError> {
+        let ConditionedContextStorage::PublishedAttention {
+            publishers,
+            storage,
+            ..
+        } = &self.context_storage
+        else {
+            return Ok(0);
+        };
+        publishers.iter().try_fold(0, |sum, (policy, channels)| {
+            let rows = policy
+                .window()
+                .map_or(positions, |w| positions.min(u64::from(w.get())));
+            let scalar = storage
+                .iter()
+                .find(|(p, _, _)| p == policy)
+                .map_or(4, |(_, w, _)| u64::from(*w));
+            add(sum, mul(mul(rows, *channels)?, 2 * scalar)?)
+        })
+    }
+
     fn retained_layer_positions(&self, positions: u64) -> Result<u64, CapabilityError> {
         let full = match self.context_storage {
             ConditionedContextStorage::WindowedSequence => 0,
+            ConditionedContextStorage::PublishedAttention { .. } => self.layers,
             ConditionedContextStorage::LayerKvAndAnchor { full_layers, .. } => full_layers,
         };
         add(
@@ -191,11 +270,17 @@ impl ConditionedPredictionBody {
 
     /// Logical payload at the committed frontier, excluding native backing and metadata.
     pub fn committed_bytes(&self, positions: u64) -> Result<u64, CapabilityError> {
+        if let ConditionedContextStorage::PublishedAttention { target_hidden, .. } =
+            &self.context_storage
+        {
+            return mul(*target_hidden, 4);
+        }
         let kv = mul(
             mul(2, self.key_value_width)?,
             self.retained_layer_positions(positions)?,
         )?;
         let (rows, bytes) = match self.context_storage {
+            ConditionedContextStorage::PublishedAttention { .. } => unreachable!("handled above"),
             ConditionedContextStorage::WindowedSequence => (positions.min(self.context_window), 4),
             ConditionedContextStorage::LayerKvAndAnchor { scalar_bytes, .. } => {
                 (u64::from(positions != 0), u64::from(scalar_bytes.get()))
@@ -380,14 +465,84 @@ impl ConditionedAssistantMemoryProfile {
 }
 
 impl ConditionedAssistantMemoryPlan {
+    pub(super) fn handoff_workspace(
+        &self,
+        positions: u64,
+        scalar_bytes: u64,
+        host: bool,
+    ) -> Result<MemoryBytes, CapabilityError> {
+        let ConditionedContextStorage::PublishedAttention {
+            publishers,
+            copies_attention: true,
+            paged_target,
+            storage,
+            copy_layout,
+            ..
+        } = &self.topology.body.context_storage
+        else {
+            return Ok(MemoryBytes::exact(0));
+        };
+        // Each publisher completes its copy before the next publisher realizes K/V.
+        let mut peak = 0;
+        for (policy, channels) in publishers {
+            let rows = policy
+                .window()
+                .map_or(positions, |w| positions.min(u64::from(w.get())));
+            let (scalar, paged) = storage
+                .iter()
+                .find(|(p, _, _)| p == policy)
+                .map_or((scalar_bytes, *paged_target), |(_, w, pg)| {
+                    (u64::from(*w), *pg)
+                });
+            let operand = mul(mul(rows, *channels)?, scalar)?;
+            if host {
+                peak = peak.max(copy_layout.host_bytes(operand));
+                continue;
+            }
+            // Page staging retires before native compaction starts. Dense operands persist through copy.
+            let page_peak = if paged { mul(4, operand)? } else { 0 };
+            let dense = if paged { mul(2, operand)? } else { 0 };
+            peak = peak.max(page_peak.max(add(dense, copy_layout.source_bytes(operand))?));
+        }
+        Ok(MemoryBytes::estimated(
+            0,
+            peak,
+            if host {
+                "largest host bounce operand during attention handoff"
+            } else {
+                "largest simultaneous source page realization and native compaction"
+            },
+        ))
+    }
+
+    pub(super) fn proposal_copy(&self, positions: u64) -> Result<MemoryBytes, CapabilityError> {
+        if matches!(
+            self.topology.body.context_storage,
+            ConditionedContextStorage::PublishedAttention {
+                copies_attention: true,
+                ..
+            }
+        ) {
+            Ok(MemoryBytes::exact(
+                self.topology.body.published_bytes(positions)?,
+            ))
+        } else {
+            Ok(MemoryBytes::exact(0))
+        }
+    }
+
     /// Pending target suffix views can retain complete publication backing.
     /// The same envelope also bounds a transferred copy on the assistant pool.
     pub(super) fn captured_features(&self, positions: u64) -> Result<MemoryBytes, CapabilityError> {
         let b = &self.topology.body;
+        let hidden = match &b.context_storage {
+            ConditionedContextStorage::PublishedAttention { target_hidden, .. } => *target_hidden,
+            _ => b.hidden,
+        };
         Ok(MemoryBytes::estimated(
             0,
-            mul(mul(mul(positions, b.hidden)?, b.captures)?, 4)?,
-            "captured target publications, including full-prefix backing of suffix views",
+            add(mul(mul(mul(positions, hidden)?, b.captures)?, 4)?, b.published_bytes(positions)?)?,
+            "FP32 bound for captured target features and publisher-specific K/V widths, including backing shared with target state",
         ))
     }
 
@@ -440,7 +595,12 @@ impl ConditionedAssistantMemoryPlan {
         let state = b.committed_bytes(positions)?;
         let block = b.block_positions;
         let query_width = mul(b.query_heads, b.head_width)?;
-        let context = mul(context_update_rows, add(mul(4, b.hidden)?, kv)?)?;
+        let context = match b.context_storage {
+            ConditionedContextStorage::PublishedAttention { target_hidden, .. } => {
+                mul(4, target_hidden)?
+            }
+            _ => mul(context_update_rows, add(mul(4, b.hidden)?, kv)?)?,
+        };
         let vectors = mul(
             mul(block, b.layers)?,
             add(
@@ -477,6 +637,22 @@ impl ConditionedAssistantMemoryPlan {
                 ),
                 None => MemoryBytes::unknown("borrowed target vocabulary geometry unavailable"),
             },
+            ConditionedPredictionScoring::AssistantProjection {
+                vocabulary,
+                centroids,
+            } => {
+                let rows = mul(block, add(vocabulary, centroids)?)?;
+                let staging = if centroids > 0 {
+                    mul(vocabulary, add(b.hidden, 2)?)?
+                } else {
+                    0
+                };
+                MemoryBytes::estimated(
+                    0,
+                    mul(add(rows, staging)?, 4)?,
+                    "private vocabulary scores and optional centroid selection and gather",
+                )
+            }
             ConditionedPredictionScoring::MappedVocabulary { vocabulary, rank } => {
                 // Raw block, transition/transform vectors, F32 target scatter,
                 // confidence concatenation, I64 map and I32 draft IDs.

@@ -790,23 +790,6 @@ impl<M: ResidentKeyValueStorage> ResidentKeyValueCache<M> {
         *self = candidate;
         Ok(())
     }
-
-    /// Joins a transient pair with retained history without advancing the cache.
-    fn visible_with_transient(
-        &self,
-        keys: &Storage<M>,
-        values: &Storage<M>,
-        queue: &Queue<M>,
-    ) -> Result<(Storage<M>, Storage<M>), BackendFailure> {
-        if self.length == 0 {
-            return Ok((keys.clone(), values.clone()));
-        }
-        let (retained_keys, retained_values) = self.logical_arrays(queue)?;
-        Ok((
-            M::concatenate_tokens(&[&retained_keys, keys], 2, queue)?,
-            M::concatenate_tokens(&[&retained_values, values], 2, queue)?,
-        ))
-    }
 }
 
 impl<B, M> crate::RuntimeLayerState<B> for ResidentKeyValueCache<M>
@@ -829,6 +812,32 @@ where
 impl<M: ResidentKeyValueStorage> oi_kit_inference_nn::AttentionCache<M::Value>
     for ResidentKeyValueCache<M>
 {
+    fn retain_attention(
+        &self,
+        keys: &M::Value,
+        values: &M::Value,
+        queue: &M::Queue,
+    ) -> Result<oi_kit_inference_nn::RetainedAttention<M::Value>, oi_kit_inference_nn::Error> {
+        use oi_kit_inference_nn::{Error, RetainedAttention};
+        if !self.has_immutable_roots() {
+            return Err(Error::backend(
+                "overwriting cache does not publish immutable attention",
+            ));
+        }
+        let backing = M::bytes(M::storage_ref(keys))
+            .checked_add(M::bytes(M::storage_ref(values)))
+            .and_then(|bytes| bytes.checked_add(self.spare_capacity_bytes()?))
+            .ok_or_else(|| Error::backend("attention publication backing extent overflow"))?;
+        RetainedAttention::from_publication(
+            keys,
+            values,
+            self.offset(),
+            self.max_size(),
+            backing,
+            queue,
+        )
+    }
+
     fn memory_retained_positions(&self) -> Option<u64> {
         u64::try_from(self.length).ok()
     }
@@ -926,30 +935,68 @@ impl<M: ResidentKeyValueStorage> oi_kit_inference_nn::AttentionCache<M::Value>
     }
 }
 
-impl<M: ResidentKeyValueStorage> oi_kit_inference_nn::ReadOnlyAttentionCache<M::Value>
-    for ResidentKeyValueCache<M>
+impl<
+        M: ResidentKeyValueStorage + oi_kit_inference_core::cache::mechanisms::BlockAttentionStorage,
+    > oi_kit_inference_nn::ReadOnlyAttentionCache<M::Value> for ResidentKeyValueCache<M>
 {
     fn attention_with_transient(
-        &mut self,
+        &self,
         request: oi_kit_inference_nn::AttentionRequest<'_, M::Value>,
         context: &Queue<M>,
     ) -> Result<M::Value, oi_kit_inference_nn::Error> {
-        use oi_kit_inference_nn::Error;
+        use oi_kit_inference_core::cache::mechanisms::{
+            CacheAttentionAccumulator, CacheAttentionInput, PagedAttentionGeometry,
+            PagedAttentionOperands,
+        };
         request.validate()?;
-        let (keys, values) = self
-            .visible_with_transient(
-                M::storage_ref(&request.keys),
-                M::storage_ref(&request.values),
-                context,
-            )
-            .map_err(Error::from)?;
-        M::resident_attention(
-            oi_kit_inference_nn::AttentionRequest {
-                keys: M::into_value(keys),
-                values: M::into_value(values),
-                ..request
+        if self.length == 0 {
+            return M::resident_attention(request, context);
+        }
+        let (keys, values) = self.logical_arrays(context)?;
+        let frontier = i64::from(self.offset);
+        let start = frontier - i64::from(self.length);
+        let transient = [
+            M::storage_ref(&request.keys),
+            M::storage_ref(&request.values),
+        ];
+        let end = frontier + i64::from(M::shape(transient[0])[2]);
+        let mut kernel = M::read_only_block_attention(
+            PagedAttentionOperands {
+                queries: M::storage_ref(&request.queries),
+                scale: request.scale,
+                arithmetic: request.arithmetic,
+                mask: request.mask.map(M::storage_ref),
+                softcap: request.softcap,
+                sinks: request.sinks.map(M::storage_ref),
+            },
+            PagedAttentionGeometry {
+                query_start: frontier,
+                context_end: end,
+                window: self.max_size(),
+                prefix: 0,
+                transient_context_start: Some(start),
             },
             context,
-        )
+        )?;
+        for pass in 0..kernel.scan().passes() {
+            if pass != 0 {
+                kernel.begin_pass(pass, context)?;
+            }
+            kernel.accumulate(
+                CacheAttentionInput::RetainedTail,
+                start..frontier,
+                [&keys, &values],
+                context,
+                (),
+            )?;
+            kernel.accumulate(
+                CacheAttentionInput::Transient,
+                frontier..end,
+                transient,
+                context,
+                (),
+            )?;
+        }
+        Ok(M::into_value(kernel.finish(context)?))
     }
 }

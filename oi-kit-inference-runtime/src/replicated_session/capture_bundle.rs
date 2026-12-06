@@ -270,16 +270,6 @@ where
         let planned = prompt
             .and_then(|prompt| {
                 boundaries = self.resident_composite_prefill_boundaries(config, &prompt)?;
-                if !boundaries.is_empty()
-                    && !matches!(
-                        request,
-                        ExternalPredictionCaptureRequest::OrderedLayerOutputs { .. }
-                    )
-                {
-                    return Err(Error::backend(
-                        "spanned external prefill requires ordered decoder features",
-                    ));
-                }
                 let mut hash = Sha256::new();
                 for axis in prompt.1.decoder_shape() {
                     hash.update(axis.to_le_bytes());
@@ -319,9 +309,28 @@ where
             boundaries,
             context,
             |session, spans| {
+                // Intermediate spans need hidden rows but no lasting history owner.
+                let intermediate = match request {
+                    ExternalPredictionCaptureRequest::FinalHiddenWithAttentionReads {
+                        final_hidden_path,
+                        ..
+                    } => Some(
+                        ExternalPredictionCaptureRequest::FinalHiddenWithAttentionReads {
+                            final_hidden_path: final_hidden_path.clone(),
+                            sources: Box::default(),
+                        },
+                    ),
+                    _ => None,
+                };
                 let captures = spans
                     .iter()
-                    .map(|(prepared, admitted)| {
+                    .enumerate()
+                    .map(|(index, (prepared, admitted))| {
+                        let request = if index + 1 == spans.len() {
+                            request
+                        } else {
+                            intermediate.as_ref().unwrap_or(request)
+                        };
                         session.capture_external_target(
                             PreparedCompositeInput::new(prepared, admitted).map_err(Error::backend),
                             ExpertPass::Prefill,
@@ -352,20 +361,33 @@ where
         (B::Tensor, ExternalPredictionTargetCapture<B::Tensor>),
         ReplicatedTextSessionError<Error, M::PolicyError, M::Error>,
     > {
-        let ExternalPredictionCaptureRequest::OrderedLayerOutputs { target_paths, .. } = request
-        else {
-            return Err(ReplicatedTextSessionError::Contract(
-                "spanned external prefill requires ordered decoder features".into(),
-            ));
+        let count = match request {
+            ExternalPredictionCaptureRequest::FinalHiddenWithAttentionReads { .. } => 1,
+            ExternalPredictionCaptureRequest::OrderedLayerOutputs { target_paths, .. } => {
+                target_paths.len()
+            }
         };
         let mut logits = Vec::with_capacity(captures.len());
-        let mut taps = vec![Vec::with_capacity(captures.len()); target_paths.len()];
+        let mut taps = vec![Vec::with_capacity(captures.len()); count];
+        let mut final_reads = None;
         for (scores, capture) in captures {
-            let ExternalPredictionTargetCapture::OrderedLayerOutputs { target_states } = capture
-            else {
-                return Err(ReplicatedTextSessionError::Contract(
-                    "prefill span returned a different capture kind".into(),
-                ));
+            let target_states = match (request, capture) {
+                (
+                    ExternalPredictionCaptureRequest::FinalHiddenWithAttentionReads { .. },
+                    ExternalPredictionTargetCapture::FinalHidden { hidden, reads },
+                ) => {
+                    final_reads = Some(reads);
+                    vec![hidden]
+                }
+                (
+                    ExternalPredictionCaptureRequest::OrderedLayerOutputs { .. },
+                    ExternalPredictionTargetCapture::OrderedLayerOutputs { target_states },
+                ) => target_states,
+                _ => {
+                    return Err(ReplicatedTextSessionError::Contract(
+                        "prefill span returned a different capture kind".into(),
+                    ))
+                }
             };
             let rows = oi_kit_inference_nn::sequence::length(&scores)
                 .map_err(ReplicatedTextSessionError::Architecture)?;
@@ -398,10 +420,14 @@ where
                 .complete(value, &roots, context)
                 .map_err(ReplicatedTextSessionError::Mechanism)?;
         }
-        Ok((
-            logits,
-            ExternalPredictionTargetCapture::OrderedLayerOutputs { target_states },
-        ))
+        let capture = match final_reads {
+            Some(reads) => ExternalPredictionTargetCapture::FinalHidden {
+                hidden: target_states.into_iter().next().expect("single hidden tap"),
+                reads,
+            },
+            None => ExternalPredictionTargetCapture::OrderedLayerOutputs { target_states },
+        };
+        Ok((logits, capture))
     }
 
     /// Advances a target prefill or verification pass and commits its assistant capture
@@ -453,10 +479,13 @@ where
             &mut observer,
             bundle.as_ref(),
             |_| collect_exact_target_capture(&values, bundle.as_ref(), rank, context),
-            |forward, values| {
-                A::external_prediction_capture(request, forward, values)?.ok_or_else(|| {
-                    Error::backend("architecture did not produce its selected assistant capture")
-                })
+            |state, forward, values| {
+                A::external_prediction_capture(request, state, context, forward, values)?
+                    .ok_or_else(|| {
+                        Error::backend(
+                            "architecture did not produce its selected assistant capture",
+                        )
+                    })
             },
         )
     }
@@ -499,7 +528,7 @@ where
     where
         O: ActivationObserver<B::Tensor, A::Error> + ?Sized,
         F: FnOnce(&A::ForwardContext) -> Result<Vec<B::Tensor>, A::Error>,
-        Finish: FnOnce(&A::ForwardContext, Vec<B::Tensor>) -> Result<C, A::Error>,
+        Finish: FnOnce(&mut M::State, &A::ForwardContext, Vec<B::Tensor>) -> Result<C, A::Error>,
     {
         self.ensure_commit_resolved()?;
         if D::PARTITIONED_SESSION && !D::DISTRIBUTED_PHASE_AGREEMENT {
@@ -639,7 +668,8 @@ where
                     plan.validate(&values)
                         .map_err(ReplicatedTextSessionError::Contract)?;
                 }
-                assemble(&forward, values.clone()).map_err(ReplicatedTextSessionError::Architecture)
+                assemble(&mut session.state, &forward, values.clone())
+                    .map_err(ReplicatedTextSessionError::Architecture)
             })();
             let agreement = D::agree_distributed_phase(
                 &mut session.execution,

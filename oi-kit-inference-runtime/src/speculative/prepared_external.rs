@@ -376,11 +376,36 @@ impl<D> BoundAssistant<D> {
         B: ExternalAssistantBinder,
         D: BoundAssistantDispatch<B>,
     {
-        self.dispatch().visit_ref(ObserveAssistantMemory {
+        let mut profile = self.dispatch().visit_ref(ObserveAssistantMemory {
             memory,
             residency: self.residency(),
             scratch,
-        })
+        })?;
+        if let Some(profile) = &mut profile {
+            if let crate::memory_forecast::ConditionedContextStorage::PublishedAttention {
+                copies_attention,
+                paged_target,
+                storage,
+                copy_layout,
+                ..
+            } = &mut profile.topology.body.context_storage
+            {
+                let selected = self.selected();
+                *storage = selected
+                    .requirements()
+                    .capture()
+                    .attention_reads()
+                    .0
+                    .iter()
+                    .zip(selected.state().attention_storage())
+                    .map(|(source, (dtype, paged))| (source.policy, dtype.bytes().get(), *paged))
+                    .collect();
+                *paged_target = selected.state().attention_storage().iter().any(|(_, p)| *p);
+                *copy_layout = selected.placement().copy_layout();
+                *copies_attention = self.selected().placement().copies_attention();
+            }
+        }
+        Ok(profile)
     }
 }
 

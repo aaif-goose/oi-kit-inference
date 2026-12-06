@@ -209,7 +209,11 @@ where
             ));
         }
         let input = Self::composite_attention_input(prompt, feedback, invocation)?;
-        self.sequence_output_with_observer(input, pass, context, observer)
+        if invocation.cache_write == oi_kit_inference_core::decoding::CacheWritePolicy::Transient {
+            self.scoped_attention_output(input, pass, context, observer)
+        } else {
+            self.sequence_output_with_observer(input, pass, context, observer)
+        }
     }
 
     /// Materializes an admitted context and reports its exact decoder extent.

@@ -33,7 +33,7 @@ pub use capture::{
 };
 pub use control::*;
 pub use external_capture::{
-    ExternalPredictionCaptureRequest, ExternalPredictionTargetCapture,
+    CommittedAttentionSource, ExternalPredictionCaptureRequest, ExternalPredictionTargetCapture,
     ExternalPredictionTargetOperation, ExternalPredictionTargetOperationKind,
 };
 pub use external_state::{

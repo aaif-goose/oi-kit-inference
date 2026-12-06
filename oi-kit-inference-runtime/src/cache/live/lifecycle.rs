@@ -226,6 +226,11 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
             .map_err(|_| CacheResidencyError::ManagerPoisoned)
     }
 
+    /// The filtered, immutable reader's tail charge can outlive its catalog.
+    pub(crate) fn tail_membership(&self) -> Arc<super::super::CachePoolMembership> {
+        Arc::clone(&self.inner.pool_membership)
+    }
+
     /// Binds the manager to the transfer device selected by `stream`.
     pub fn bind_transfer_device(&self, stream: &Queue<M>) -> Result<(), CacheResidencyError> {
         let device = M::device(stream)?;

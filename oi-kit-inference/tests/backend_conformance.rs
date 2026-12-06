@@ -1687,6 +1687,7 @@ impl SpeculativeExecutor for MockSpeculativeExecutor {
 
     fn begin_proposal<'a>(
         &mut self,
+        _cache: &Self::Cache,
         _: &Self::TargetState,
         _: u32,
         _: usize,

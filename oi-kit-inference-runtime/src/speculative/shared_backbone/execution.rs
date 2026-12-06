@@ -129,7 +129,7 @@ pub(super) fn decode_observed<'observer, M: SharedBackboneMechanisms>(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::speculative) fn refine<'observer, M: SharedBackboneMechanisms>(
     model: &mut M::Model,
-    prefix: &M::Checkpoint,
+    prefix: &M::State,
     next_logits: &M::Logits,
     committed: &[u32],
     requested: Option<RefinementPolicy>,
@@ -213,12 +213,11 @@ pub(in crate::speculative) fn refine<'observer, M: SharedBackboneMechanisms>(
             .map_err(M::execution_error)?,
         );
     }
-    let mut transient_prefix = M::restore(prefix, context)?;
     let refinement = paused.as_mut().expect("initialized numerical continuation");
     if !refinement.is_finished() {
         advance::<M>(
             model,
-            &mut transient_prefix,
+            prefix,
             refinement,
             geometry,
             AttentionInvocation::DIFFUSION,
@@ -263,7 +262,7 @@ pub(in crate::speculative) fn refine<'observer, M: SharedBackboneMechanisms>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draft<'observer, M: SharedBackboneMechanisms>(
     model: &mut M::Model,
-    prefix: &M::Checkpoint,
+    prefix: &M::State,
     last_token: u32,
     capacity: usize,
     options: &SharedBackboneDraftOptions,
@@ -288,7 +287,6 @@ pub(super) fn draft<'observer, M: SharedBackboneMechanisms>(
     layout
         .validate(geometry.canvas_length.get(), vocabulary)
         .map_err(M::execution_error)?;
-    let mut transient_prefix = M::restore(prefix, context)?;
     let mut refinement = RefinementState::new(
         options.policy(),
         geometry.canvas_length,
@@ -303,7 +301,7 @@ pub(super) fn draft<'observer, M: SharedBackboneMechanisms>(
         let iteration = refinement.completed_steps();
         advance::<M>(
             model,
-            &mut transient_prefix,
+            prefix,
             &mut refinement,
             geometry,
             options.invocation(),
@@ -325,7 +323,7 @@ pub(super) fn draft<'observer, M: SharedBackboneMechanisms>(
 #[allow(clippy::too_many_arguments)]
 fn advance<'observer, M: SharedBackboneMechanisms>(
     model: &mut M::Model,
-    prefix: &mut M::State,
+    prefix: &M::State,
     refinement: &mut SharedRefinementState<M>,
     geometry: crate::generation::refinement::architecture::BlockRefinementGeometry,
     invocation: AttentionInvocation,

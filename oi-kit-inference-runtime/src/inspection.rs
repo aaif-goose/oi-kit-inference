@@ -377,6 +377,12 @@ pub trait ActivationObserver<T, E> {
         false
     }
 
+    /// Whether realizing a tensor at this path can affect observation or intervention.
+    /// Custom observers receive every path unless they declare a narrower selection.
+    fn wants_tensor(&self, _path: &str) -> bool {
+        !self.is_noop()
+    }
+
     /// Whether this observer needs the shared session's transactional lifecycle.
     /// The value must stay fixed throughout one forward. Partitioned sessions
     /// agree participation before invoking callbacks that may communicate.
@@ -505,6 +511,9 @@ impl<T, E, O: ActivationObserver<T, E> + ?Sized> ActivationObserver<T, E>
 {
     fn is_noop(&self) -> bool {
         self.0.is_noop()
+    }
+    fn wants_tensor(&self, path: &str) -> bool {
+        self.0.wants_tensor(path)
     }
 
     fn routed_unit_observer(

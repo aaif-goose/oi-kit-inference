@@ -18,11 +18,54 @@ pub(super) type PredictionState<V> = <PortableTextTypes<V> as TextExecutableType
 
 /// Independent mutable causal state on its installed context.
 pub struct InstalledCausalState<V: NativeTextValues> {
-    pub(super) cache: PredictionState<V>,
+    cache: PredictionState<V>,
     pub(super) queue: V::Context,
 }
 
 impl<V: NativeTextValues> InstalledCausalState<V> {
+    pub(super) fn cache(&self) -> &PredictionState<V> {
+        &self.cache
+    }
+
+    pub(super) fn cache_mut(&mut self) -> &mut PredictionState<V> {
+        &mut self.cache
+    }
+
+    /// The architecture can use mutable operator scratch behind a shared borrow.
+    /// Only a transient invocation may enter through this capability.
+    pub(super) fn attend(
+        &self,
+        model: &mut dyn ErasedTextExecutable<PortableTextTypes<V>>,
+        canvas: &V::InvocationTensor,
+        feedback: Option<&V::InvocationTensor>,
+        invocation: oi_kit_inference_core::decoding::AttentionInvocation,
+        queue: &V::Context,
+        observer: &mut dyn ActivationObserver<V::InvocationTensor, V::Error>,
+    ) -> Result<V::Scores, V::Error> {
+        if invocation.cache_write != oi_kit_inference_core::decoding::CacheWritePolicy::Transient {
+            return Err(BackendFailure::new(
+                BackendFailureKind::InvalidInput,
+                std::io::Error::other("a committed prefix admits only transient attention"),
+            )
+            .into());
+        }
+        crate::state::AttentionReadScope::with_projection(
+            &self.cache,
+            PredictionState::<V>::scoped_attention,
+            |cache| {
+                model.attention_forward_with_observer(
+                    canvas,
+                    feedback,
+                    invocation,
+                    Some(cache),
+                    false,
+                    queue,
+                    observer,
+                )
+            },
+        )?
+    }
+
     pub(super) fn allocate(
         model: &mut dyn ErasedTextExecutable<PortableTextTypes<V>>,
         queue: &V::Context,

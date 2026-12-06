@@ -300,6 +300,9 @@ impl oi_kit_inference_core::cache::mechanisms::LiveCacheAppendBackend for MlxCac
         axis: usize,
         queue: &Stream,
     ) -> Result<Array, BackendFailure> {
+        oi_kit_inference_core::cache::copy_profiling::record_pack(|| {
+            slices.iter().map(|t| Self::bytes(t)).sum()
+        });
         let axis = i32::try_from(axis).map_err(BackendFailure::from_error)?;
         safemlx::ops::concatenate_axis(slices, axis, queue).map_err(BackendFailure::from_error)
     }

@@ -214,6 +214,7 @@ impl<B: TextGenerationBackend, C: TokenFilterController, S: TextExecutionSession
 
     fn begin_proposal<'a>(
         &mut self,
+        _cache: &Self::Cache,
         state: &Self::TargetState,
         last_token: u32,
         proposal_capacity: usize,

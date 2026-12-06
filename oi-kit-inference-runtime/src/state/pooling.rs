@@ -455,7 +455,7 @@ impl<M: PoolingCacheStorage> PoolingAttentionLayer<M> {
         match self.local() {
             KeyValueLayerState::Device(cache) => cache.continuation_capacity_bound(additional),
             KeyValueLayerState::Paged(_) => Some(absolute),
-            KeyValueLayerState::Stateless => None,
+            KeyValueLayerState::Committed(_) | KeyValueLayerState::Stateless => None,
         }
     }
 
@@ -546,7 +546,7 @@ impl<M: PoolingCacheStorage> PoolingAttentionLayer<M> {
         match self.local_mut() {
             KeyValueLayerState::Device(cache) => cache.clear(),
             KeyValueLayerState::Paged(cache) => cache.reset_local_after_manager_clear(),
-            KeyValueLayerState::Stateless => {}
+            KeyValueLayerState::Committed(_) | KeyValueLayerState::Stateless => {}
         }
         match self {
             Self::Local(_) => {}
@@ -899,7 +899,7 @@ impl<M: PoolingCacheStorage> PoolingAttentionCache<M::Value> for PoolingAttentio
             KeyValueLayerState::Paged(cache) => cache
                 .update_and_fetch(keys, values, stream)
                 .map_err(ComputeError::from)?,
-            KeyValueLayerState::Stateless => {
+            KeyValueLayerState::Committed(_) | KeyValueLayerState::Stateless => {
                 return Err(ComputeError::backend("local pooling cache has no state"))
             }
         };

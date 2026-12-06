@@ -95,6 +95,7 @@ pub fn prepare_execution_plan_assistant(
     artifact: ExternalDraftArtifact<ExternalAssistantPreparation>,
     lowering: impl Fn(&WeightLoweringDescriptor, bool) -> Option<WeightLoweringKind>,
     capabilities: &SpeculativeMechanismCapabilities,
+    copy_layout: oi_kit_inference_core::speculative::AttentionCopyLayout,
 ) -> Result<ExternalDraftArtifact<PreparedExternalAssistantExecution>, AutomaticPlanningError> {
     let invalid =
         |error: &dyn std::fmt::Display| AutomaticPlanningError::Invalid(error.to_string());
@@ -193,7 +194,10 @@ pub fn prepare_execution_plan_assistant(
         })?;
     let selected = select_speculative_realization(
         contract.requirements(),
-        &contract.selection_request(placement_request),
+        &contract
+            .selection_request(placement_request)
+            .with_attention_storage(target_selection.text_realization().state(), copy_layout)
+            .map_err(|error| invalid(&error))?,
         capabilities,
     )
     .map_err(|error| invalid(&error))?;

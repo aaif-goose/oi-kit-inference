@@ -32,6 +32,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
         assistant: &mut InstalledAssistantFor<M, Self>,
         capture: ExternalPredictionTargetCapture<M::Tensor>,
         paths: &[&str],
+        _: M::Context<'_>,
     ) -> Result<Self::TargetCapture, M::Error> {
         let ExternalPredictionTargetCapture::OrderedLayerOutputs { mut target_states } = capture
         else {
@@ -106,6 +107,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
         retained: Option<(&Self::TargetCapture, usize)>,
         draft: Option<Self::DraftState>,
         frontier: i32,
+        _traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::TargetState, M::Error> {
         let pending_context = retained
@@ -133,6 +135,8 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
         state: &Self::TargetState,
         last_token: u32,
         proposal_capacity: usize,
+        _placement: oi_kit_inference_runtime::SelectedSpeculativePlacement,
+        _traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::DraftState, M::Error> {
         let maximum = assistant.config.proposal_capacity();

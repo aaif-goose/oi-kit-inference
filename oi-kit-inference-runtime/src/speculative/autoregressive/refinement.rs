@@ -18,7 +18,7 @@ pub trait TargetRefinement<M: AutoregressiveMechanisms> {
     fn advance(
         &mut self,
         target: &mut M::Model,
-        prefix: &M::Checkpoint,
+        prefix: &M::State,
         state: &mut Self::State,
         logits: &M::Logits,
         committed: &[u32],
@@ -43,7 +43,7 @@ impl<M: AutoregressiveMechanisms> TargetRefinement<M> for NoTargetRefinement {
     fn advance(
         &mut self,
         _: &mut M::Model,
-        _: &M::Checkpoint,
+        _: &M::State,
         _: &mut (),
         _: &M::Logits,
         _: &[u32],
@@ -101,7 +101,7 @@ impl<M: SharedBackboneMechanisms> TargetRefinement<M> for SharedTargetRefinement
     fn advance(
         &mut self,
         target: &mut M::Model,
-        prefix: &M::Checkpoint,
+        prefix: &M::State,
         state: &mut Self::State,
         logits: &M::Logits,
         committed: &[u32],

@@ -221,14 +221,17 @@ impl<B: ExternalAssistantBinder, A: ExternalAssistantModel> InstalledExternalAss
         Option<oi_kit_inference_core::speculative::SpeculativeParameterMemoryObservation>,
         BackendFailure,
     > {
-        let Some(policy) = self.unit_policy() else {
-            return Ok(None);
-        };
-        let report = crate::UnitPolicyResidency::residency(policy)?;
-        let parameter_conversions = report.device_parameter_conversions().map(<[_]>::to_vec);
+        let report = self
+            .unit_policy()
+            .map(crate::UnitPolicyResidency::residency)
+            .transpose()?;
+        let parameter_conversions = report
+            .as_ref()
+            .and_then(|r| r.device_parameter_conversions())
+            .map(<[_]>::to_vec);
         let mut parameters =
             crate::text_session_driver::capability::static_memory_from_residency_and_components(
-                Some(report),
+                report,
                 std::iter::empty(),
                 [],
                 memory.native,
@@ -1007,12 +1010,15 @@ pub trait ExternalAssistantExecutionMechanisms: 'static {
         maximum: i32,
         context: Self::Context<'a>,
     ) -> Result<Self::Tensor, Self::Error>;
-    /// Retains a shared-attention prefix.
-    fn shared_prefix<'a>(
-        value: &Self::Tensor,
-        cache_len: i32,
-        context: Self::Context<'a>,
-    ) -> Result<Self::Tensor, Self::Error>;
+    /// Binds an immutable history to the selected draft placement. A block
+    /// reader stays on its bound device unless an explicit transfer is required.
+    fn place_attention(
+        read: &oi_kit_inference_nn::RetainedAttention<Self::Tensor>,
+        placement: crate::SelectedSpeculativePlacement,
+        proposal_pool: Option<&crate::cache::CacheResidencyPool>,
+        traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
+        context: Self::Context<'_>,
+    ) -> Result<oi_kit_inference_nn::RetainedAttention<Self::Tensor>, Self::Error>;
     /// Selects a target-token prefix.
     fn token_prefix<'a>(
         value: &Self::Tensor,
@@ -1238,12 +1244,134 @@ where
         N::sequence_suffix(value, maximum, context.target())
     }
 
-    fn shared_prefix<'a>(
-        value: &N::Tensor,
-        cache_len: i32,
-        context: Self::Context<'a>,
-    ) -> Result<N::Tensor, N::Error> {
-        N::shared_prefix(value, cache_len, context.target())
+    fn place_attention(
+        read: &oi_kit_inference_nn::RetainedAttention<N::Tensor>,
+        placement: crate::SelectedSpeculativePlacement,
+        proposal_pool: Option<&crate::cache::CacheResidencyPool>,
+        traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
+        context: Self::Context<'_>,
+    ) -> Result<oi_kit_inference_nn::RetainedAttention<N::Tensor>, Self::Error> {
+        if !context.is_split() || (!placement.copies_attention() && read.requires_materialization())
+        {
+            return Ok(read.clone());
+        }
+        use oi_kit_inference_nn::AttentionTransferPool;
+        let bytes = read
+            .row()
+            .bytes()
+            .map_err(N::failure)?
+            .checked_mul(read.positions().len() as u64)
+            .ok_or_else(|| Self::error("attention extent overflow".into()))?;
+        let layout = placement.copy_layout();
+        if placement.copies_attention()
+            && (read.row().key_width != read.row().value_width
+                || N::attention_copy_layout(context.target(), context.draft()) != layout)
+        {
+            return Err(Self::error(
+                "native attention handoff differs from its selected layout".into(),
+            ));
+        }
+        let dense = read.materialize(context.target()).map_err(N::failure)?;
+        // Page-slice staging has settled. Only dense operands coexist with the native copier.
+        let reservations = if placement.copies_attention() {
+            let pool = proposal_pool
+                .ok_or_else(|| Self::error("missing proposal transfer admission".into()))?;
+            let destination = pool
+                .reserve(crate::cache::CachePoolUsage {
+                    device_bytes: bytes,
+                    ..Default::default()
+                })
+                .map_err(|error| Self::error(error.to_string()))?;
+            let operand = bytes / 2;
+            let source_pool = read.transfer_pool();
+            let source = source_pool
+                .as_deref()
+                .unwrap_or(pool as &dyn AttentionTransferPool)
+                .reserve_copy(
+                    layout.source_bytes(operand),
+                    layout.host_bytes(operand),
+                    operand,
+                )
+                .map_err(N::failure)?;
+            Some((std::rc::Rc::new(destination), source))
+        } else {
+            None
+        };
+        let (keys, values) = dense.operands();
+        traffic.peak_source_workspace_bytes = traffic
+            .peak_source_workspace_bytes
+            .max(dense.realization_peak_bytes());
+        if read.requires_materialization() {
+            traffic.materialized_bytes = traffic
+                .materialized_bytes
+                .saturating_add(dense.realized_result_bytes());
+        }
+        let mut transfer = |value: &N::Tensor| -> Result<N::Tensor, N::Error> {
+            let bytes = oi_kit_inference_nn::tensor_storage::logical_bytes(
+                value.shape(),
+                value.element_type(),
+            )
+            .map_err(N::failure)?
+            .ok_or_else(|| Self::error("unknown scalar width for attention handoff".into()))?;
+
+            let placed = if let Some((destination, source)) = &reservations {
+                let owner = (dense.clone(), destination.clone(), source.clone());
+                let (placed, copy) =
+                    N::copy_attention_tensor(value, context.target(), context.draft(), owner)?;
+                if copy.destination_bytes != bytes
+                    || copy.source_workspace_bytes > layout.source_bytes(bytes)
+                    || copy.host_workspace_bytes > layout.host_bytes(bytes)
+                    || copy.transport_bytes != bytes.saturating_add(layout.extra_leg_bytes(bytes))
+                {
+                    return Err(Self::error(
+                        "completed native attention copy differs from admission".into(),
+                    ));
+                }
+                traffic.peak_copy_workspace_bytes = traffic
+                    .peak_copy_workspace_bytes
+                    .max(copy.source_workspace_bytes);
+                traffic.peak_host_staging_bytes = traffic
+                    .peak_host_staging_bytes
+                    .max(copy.host_workspace_bytes);
+                traffic.transport_bytes =
+                    traffic.transport_bytes.saturating_add(copy.transport_bytes);
+                traffic.transferred_bytes = traffic
+                    .transferred_bytes
+                    .saturating_add(copy.destination_bytes);
+                placed
+            } else {
+                if !N::can_share_tensor(value, context.draft()) {
+                    return Err(Self::error(
+                        "bound queues cannot borrow the admitted attention storage".into(),
+                    ));
+                }
+                Self::transfer(value, ExternalAssistantTransfer::TargetToDraft, context)?
+            };
+
+            Ok(placed)
+        };
+        let keys = transfer(keys)?;
+        let values = transfer(values)?;
+        let end = read.positions().end;
+        let result = if let Some((destination, _)) = reservations {
+            oi_kit_inference_nn::RetainedAttention::from_dense_operands(
+                oi_kit_inference_nn::DenseAttention::admitted(
+                    keys,
+                    values,
+                    bytes,
+                    0,
+                    destination,
+                    None,
+                ),
+                end,
+            )
+        } else {
+            oi_kit_inference_nn::RetainedAttention::from_dense_operands(
+                dense.with_operands(keys, values),
+                end,
+            )
+        };
+        result.map_err(N::failure)
     }
 
     fn token_prefix<'a>(

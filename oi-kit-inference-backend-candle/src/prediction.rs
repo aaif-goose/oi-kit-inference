@@ -324,33 +324,6 @@ impl oi_kit_inference_core::speculative::assistant::ExternalAssistantOperators
             .map_err(BackendFailure::from_error)
     }
 
-    fn shared_prefix(
-        value: &CandleTensor,
-        length: i32,
-        context: &CandleContext,
-    ) -> Result<CandleTensor, BackendFailure> {
-        use oi_kit_inference_nn::Index;
-        let shape = value.shape();
-        let [_, _, available, _] = shape else {
-            return Err(Self::invalid("shared state must have four axes".into()));
-        };
-        if length < 0 {
-            return Err(Self::invalid(
-                "shared state prefix must be nonnegative".into(),
-            ));
-        }
-        value
-            .index(
-                &[
-                    Index::Full,
-                    Index::Full,
-                    Index::Range(0, length.min(*available)),
-                ],
-                context,
-            )
-            .map_err(BackendFailure::from_error)
-    }
-
     fn token_prefix(
         value: &CandleTensor,
         end: usize,
@@ -374,6 +347,39 @@ impl oi_kit_inference_core::speculative::assistant::ExternalAssistantOperators
 
     fn can_share_tensor(value: &CandleTensor, context: &CandleContext) -> bool {
         value.value.device().same_device(&context.device)
+    }
+
+    fn attention_copy_layout(
+        source: &CandleContext,
+        destination: &CandleContext,
+    ) -> oi_kit_inference_core::speculative::AttentionCopyLayout {
+        source
+            .placement()
+            .attention_copy_to(destination.placement())
+    }
+
+    fn copy_attention_tensor(
+        value: &CandleTensor,
+        source: &CandleContext,
+        destination: &CandleContext,
+        owner: impl std::any::Any,
+    ) -> Result<
+        (
+            CandleTensor,
+            oi_kit_inference_core::input::TensorCopyTraffic,
+        ),
+        BackendFailure,
+    > {
+        let result = crate::input_transfer::copy_tensor_with_traffic(value, destination);
+        if result.is_err() {
+            let owner = std::rc::Rc::new(owner);
+            for queue in [source, destination] {
+                if queue.synchronize().is_err() {
+                    queue.quarantine(owner.clone());
+                }
+            }
+        }
+        result
     }
 
     fn copy_tensor(

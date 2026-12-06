@@ -8,11 +8,16 @@ use oi_kit_inference_core::decoding::{DecodingMode, SpeculationOptionsRequest};
     ignore = "run with --no-default-features --features mlx"
 )]
 fn shared_target_prepared_modes_preserve_output_and_pending_adapter_forecasts() {
+    let (root, adapter) = artifacts();
+    exercise(&root.0, &adapter.0, &MlxBackendFactory::default(), None);
+}
+
+pub(crate) fn artifacts() -> (Fixture, Fixture) {
     let root = fixture(false);
     let config = serde_json::json!({
         "model_type":"nemotron_labs_diffusion", "hidden_size":6, "head_dim":4,
-        "num_attention_heads":2, "num_key_value_heads":1, "num_hidden_layers":2,
-        "intermediate_size":7, "vocab_size":64, "rms_norm_eps":0.00001,
+        "num_attention_heads":2, "num_key_value_heads":2, "num_hidden_layers":2,
+        "intermediate_size":8, "vocab_size":64, "rms_norm_eps":0.00001,
         "block_size":3, "mask_token_id":0, "hidden_act":"silu", "dlm_paradigm":"bidirectional",
         "tie_word_embeddings":false, "attention_bias":false, "mlp_bias":false,
         "max_position_embeddings":64, "sliding_window":null,
@@ -63,16 +68,29 @@ fn shared_target_prepared_modes_preserve_output_and_pending_adapter_forecasts() 
         adapter.0.join("adapter_model.safetensors"),
     )
     .unwrap();
+    (root, adapter)
+}
+
+pub(crate) fn exercise(
+    root: &Path,
+    adapter: &Path,
+    factory: &MlxBackendFactory,
+    parallel: Option<oi_kit_inference_runtime::ParallelLoadRequest>,
+) -> Vec<Vec<f32>> {
     let plan = ExecutionPlan::fully_resident(
         oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap(),
     )
     .with_draft_adapter(oi_kit_inference_core::DraftAdapterSource::new(
-        &adapter.0,
+        adapter,
         "nvidia/Nemotron-Labs-Diffusion-3B",
     ));
-    let mut loaded =
-        LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &root.0, &plan, None)
-            .unwrap();
+    let plan = match &parallel {
+        Some(request) => plan
+            .with_topology(request.rank().topology())
+            .with_paged_state(oi_kit_inference_core::PagedStatePlan::new(2, 4 << 20, 0).unwrap()),
+        None => plan,
+    };
+    let mut loaded = LoadedModel::load_execution_plan(factory, root, &plan, parallel).unwrap();
     let (model, _) = loaded.parts_mut();
     let chat = model
         .prepare_chat(ChatTemplateRequest {
@@ -121,13 +139,49 @@ fn shared_target_prepared_modes_preserve_output_and_pending_adapter_forecasts() 
         .try_into()
         .unwrap(),
     );
+    let limit = CaptureUsage {
+        captures: 128,
+        retained_bytes: 8 << 20,
+        host_bytes: 8 << 20,
+        encoded_bytes: 8 << 20,
+    };
+    let capture = model
+        .prepare_speculative_capture(
+            settings,
+            CapturePlan {
+                schema_version: CAPTURE_SCHEMA_VERSION,
+                provenance: CaptureProvenance::ContentExact,
+                selections: vec![CaptureSelection {
+                    id: "target-scores".into(),
+                    path: oi_kit_inference_core::MODEL_LOGITS_OBSERVATION_PATH.into(),
+                    schedule: Default::default(),
+                    slices: vec![],
+                    transform: CaptureTransform::Preview { max_elements: 64 },
+                }],
+                limits: CaptureLimits {
+                    per_step: limit,
+                    cumulative: limit,
+                    physical_native_bytes: None,
+                    on_limit: CaptureLimitPolicy::Fail,
+                },
+            },
+        )
+        .unwrap();
+    let mut rows = Vec::new();
     let mut returned_to_ar = false;
     let actual = {
         let (drafting, mut request) = request(settings);
         request.output_mode = oi_kit_inference::api::OutputMode::Text;
         model.drafting_session(drafting, None).with_controlled(
             request,
-            Default::default(),
+            GenerationControlOptions {
+                speculative_capture: Some(capture),
+                trace_limits: TraceLimits {
+                    per_record_bytes: 1 << 20,
+                    total_bytes: 8 << 20,
+                },
+                ..Default::default()
+            },
             |session| {
                 let session = session.speculative().expect("speculative executor");
                 assert!(session.step()?.is_some());
@@ -160,17 +214,58 @@ fn shared_target_prepared_modes_preserve_output_and_pending_adapter_forecasts() 
                     .is_some());
                 assert_eq!(session.snapshot_usage(), spent);
                 assert_eq!(session.decoding_state().unwrap().pending, Some(speculation));
-                while session.step()?.is_some() {
+                let mut measured_proposal = false;
+                loop {
+                    let (step, traffic) =
+                        oi_kit_inference_core::cache::copy_profiling::measure_traffic(|| {
+                            session.step()
+                        });
+                    let Some(step) = step? else { break };
+                    for capture in &step.captures {
+                        if capture.role
+                            == oi_kit_inference_core::speculative::SpeculativeCaptureRole::Target
+                        {
+                            for record in &capture.capture.records {
+                                let Some(CapturePayload::Tensor(t)) = &record.payload else {
+                                    panic!("missing target logits")
+                                };
+                                let oi_kit_inference_core::TensorObservationData::F32(values) =
+                                    t.data()
+                                else {
+                                    panic!("expected floating scores")
+                                };
+                                assert_eq!(values.len(), 64);
+                                rows.push(values.clone());
+                            }
+                        }
+                    }
+                    if step.drafted.is_some()
+                        && step.verification.is_none()
+                        && step.committed_token_ids.is_empty()
+                    {
+                        assert!(
+                            traffic.packed.is_empty(),
+                            "proposal packed cache payload {:?}",
+                            traffic.packed
+                        );
+                        assert!(
+                            traffic.copies.is_empty(),
+                            "proposal copied cache payload {:?}",
+                            traffic.copies
+                        );
+                        measured_proposal = true;
+                    }
                     let state = session.decoding_state().unwrap();
                     if !returned_to_ar
                         && state.active == speculation
                         && state.pending.is_none()
-                        && session.token_ids().len() > 1
+                        && step.verification.is_some()
                     {
                         session.request_decoding_mode(DecodingMode::Autoregressive)?;
                         returned_to_ar = true;
                     }
                 }
+                assert!(measured_proposal);
                 Ok(())
             },
         )
@@ -208,4 +303,79 @@ fn shared_target_prepared_modes_preserve_output_and_pending_adapter_forecasts() 
     .unwrap();
     assert_eq!(actual.token_ids(), expected.token_ids());
     assert_eq!(actual.token_ids().len(), 2);
+    assert!(!rows.is_empty());
+    rows
+}
+
+#[test]
+#[cfg_attr(feature = "metal", ignore = "CPU fixture")]
+fn diffusion_gemma_reads_resident_and_paged_history() {
+    let root = fixture(false);
+    let config = serde_json::json!({"model_type":"diffusion_gemma","canvas_length":3,
+        "text_config":{"model_type":"diffusion_gemma_text", "hidden_size":32,
+        "num_hidden_layers":2, "intermediate_size":64, "num_attention_heads":4,
+        "num_key_value_heads":2, "head_dim":8, "rms_norm_eps":0.00001,
+        "vocab_size":64, "max_position_embeddings":128, "sliding_window":5,
+        "layer_types":["sliding_attention","full_attention"]}});
+    std::fs::write(
+        root.0.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let resolved =
+        oi_kit_inference_architectures::configuration::resolve_model_config(&config).unwrap();
+    write_tensor_plan(&root.0, resolved.architecture.checkpoint());
+    let mut outputs = Vec::new();
+    for paged in [false, true] {
+        let device = oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap();
+        let mut plan = ExecutionPlan::fully_resident(device);
+        if paged {
+            plan = plan.with_paged_state(
+                oi_kit_inference_core::PagedStatePlan::new(4, 4 << 20, 4 << 20).unwrap(),
+            );
+        }
+        let mut loaded =
+            LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &root.0, &plan, None)
+                .unwrap();
+        let (model, _) = loaded.parts_mut();
+        let chat = model
+            .prepare_chat(ChatTemplateRequest {
+                messages: vec![serde_json::json!({"role":"user","content":"hello"})],
+                add_generation_prompt: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let request = || GenerationRequest {
+            output_mode: OutputMode::Text,
+            control_handle: None,
+            input: PreparedChatInput::token_ids(&chat, vec![1, 4, 2, 7, 5, 8, 1, 6, 9]),
+            settings: PreparedChatGenerationSettings {
+                seed: 17,
+                decoding_mode: Some(DecodingMode::Diffusion { policy: None }),
+                overrides: GenerationConfigOverrides {
+                    max_new_tokens: Some(5),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            caller_stop_sequences: &[],
+            cancellation: Default::default(),
+            on_event: |_| {},
+        };
+        let mut session =
+            model.drafting_session(oi_kit_inference_core::SpeculativeDraft::Target, None);
+        let ordinary = session.generate(request()).unwrap();
+        let controlled = model
+            .drafting_session(oi_kit_inference_core::SpeculativeDraft::Target, None)
+            .with_controlled(request(), Default::default(), |control| {
+                let control = control.speculative().expect("shared refinement executor");
+                while control.step()?.is_some() {}
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ordinary.token_ids(), controlled.token_ids());
+        assert_eq!(controlled.token_ids().len(), 5);
+        outputs.push(controlled.token_ids().to_vec());
+    }
+    assert_eq!(outputs[0], outputs[1]);
 }

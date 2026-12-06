@@ -84,14 +84,21 @@ impl<B: SpeculativeBatchBackend<S>, S: oi_kit_inference_core::TextExecutionSessi
         plan: oi_kit_inference_core::capture::CapturePlan,
         maximum: std::num::NonZeroUsize,
     ) -> Result<oi_kit_inference_core::capture::AdmittedCapturePlan, super::PreparedChatError> {
-        let (plan, _) = self.admit_capture(
-            plan,
-            oi_kit_inference_core::capture::CaptureRequestShape {
-                batch: 1,
-                prompt_tokens: 1,
-                max_predictions: maximum.get() as u64,
-            },
-        )?;
+        let request = oi_kit_inference_core::capture::CaptureRequestShape {
+            batch: 1,
+            prompt_tokens: 1,
+            max_predictions: maximum.get() as u64,
+        };
+        // Raw speculative logits are delivered one decision row at a time,
+        // including when the shared backbone evaluates a multi-position canvas.
+        let (plan, _) =
+            if plan.selections.iter().all(|selection| {
+                selection.path == oi_kit_inference_core::MODEL_LOGITS_OBSERVATION_PATH
+            }) {
+                self.admit_capture_with_bounds(plan, request, None)?
+            } else {
+                self.admit_capture(plan, request)?
+            };
         B::validate_speculative_capture(&self.runtime, &plan)?;
         Ok(plan)
     }

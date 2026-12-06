@@ -88,7 +88,13 @@ fn represented_payloads<M: CacheTensorStorage>(
 }
 
 fn private_copy<R>(expected_bytes: u64, fork: impl FnOnce() -> R) -> R {
-    let (result, copies) = oi_kit_inference_core::cache::copy_profiling::measure(fork);
+    let (result, traffic) = oi_kit_inference_core::cache::copy_profiling::measure_traffic(fork);
+    assert!(
+        traffic.packed.is_empty(),
+        "unexpected native sequence packing {:?}",
+        traffic.packed
+    );
+    let copies = traffic.copies;
     assert_eq!(
         copies.iter().sum::<u64>(),
         expected_bytes,
@@ -171,6 +177,548 @@ fn verify_native_fork_scaling<M: HybridCacheStorage>(queue: &M::Queue) {
     }
 }
 
+/// Runs the resident masked-block operation against its explicitly joined
+/// softmax domain and accounts for native sequence packing on each path.
+fn resident_transient_attention<B, M>(length: i32, queue: &M::Queue)
+where
+    B: NeuralBackend<Tensor = M::Value>,
+    M: HybridCacheStorage,
+{
+    use oi_kit_inference_core::cache::copy_profiling::measure_traffic;
+    use oi_kit_inference_nn::{AttentionArithmetic, AttentionRequest, ReadOnlyCache};
+    use oi_kit_inference_runtime::cache::ResidentKeyValueCache;
+
+    let mut cache = ResidentKeyValueCache::<M>::new_append_only();
+    let prefix = keys::<M>(0..length, queue);
+    let (keys, values) = cache
+        .update_for_attention(prefix.clone(), prefix, queue)
+        .unwrap();
+    let tail = self::keys::<M>(length..length + 1, queue);
+    let queries = M::Value::from_f32_slice(&[0.01], &[1, 1, 1, 1], queue).unwrap();
+    let read = private_copy(0, || cache.retain_attention(&keys, &values, queue).unwrap());
+    assert_eq!(read.positions(), 0..length);
+    let retained = private_copy(0, || {
+        read.attend::<B>(
+            queries.clone(),
+            1.0,
+            AttentionArithmetic::Fused,
+            None,
+            queue,
+        )
+        .unwrap()
+        .to_f32_vec(queue)
+        .unwrap()
+    });
+    let reference = B::attention(
+        queries.clone(),
+        keys.clone(),
+        values.clone(),
+        1.0,
+        None,
+        queue,
+    )
+    .unwrap()
+    .to_f32_vec(queue)
+    .unwrap();
+    assert!((retained[0] - reference[0]).abs() < 3e-5);
+    let mask: Vec<_> = (0..=length)
+        .map(|p| if p % 3 == 0 { -100.0 } else { 0.0 })
+        .collect();
+    let mask = M::Value::from_f32_slice(&mask, &[1, 1, 1, length + 1], queue).unwrap();
+    let actual = private_copy(0, || {
+        let mut reader = ReadOnlyCache::new(&cache);
+        let (keys, values) = reader
+            .update_for_attention(tail.clone(), tail.clone(), queue)
+            .unwrap();
+        reader
+            .attention(
+                AttentionRequest {
+                    queries: queries.clone(),
+                    keys,
+                    values,
+                    scale: 1.0,
+                    arithmetic: AttentionArithmetic::Fused,
+                    mask: Some(&mask),
+                    sinks: None,
+                    softcap: None,
+                },
+                queue,
+            )
+            .unwrap()
+            .to_f32_vec(queue)
+            .unwrap()
+    });
+    assert_eq!(cache.offset(), length);
+    let (expected, traffic) = measure_traffic(|| {
+        let join = |prefix| {
+            M::into_value(
+                M::concatenate_tokens(&[M::storage_ref(prefix), M::storage_ref(&tail)], 2, queue)
+                    .unwrap(),
+            )
+        };
+        B::attention(queries, join(&keys), join(&values), 1.0, Some(&mask), queue)
+            .unwrap()
+            .to_f32_vec(queue)
+            .unwrap()
+    });
+    let packed = traffic.packed.iter().sum::<u64>();
+    assert_eq!(packed, (length as u64 + 1) * 8);
+    assert!((actual[0] - expected[0]).abs() < 3e-5);
+    println!("resident transient attention at {length}: joined reference packs {packed} bytes, direct query packs and copies zero");
+}
+
+/// A query groups four query heads over two independently populated K/V heads.
+fn grouped_attention<B, M>(length: i32, dtype: TensorElementType, queue: &M::Queue)
+where
+    B: NeuralBackend<Tensor = M::Value>,
+    M: HybridCacheStorage,
+{
+    use oi_kit_inference_core::cache::copy_profiling::measure_traffic;
+    use oi_kit_inference_nn::{AttentionArithmetic, RetainedAttention};
+    let tensor = |data: Vec<f32>, shape: &[i32]| {
+        M::Value::from_f32_slice(&data, shape, queue)
+            .unwrap()
+            .cast_float(dtype, queue)
+            .unwrap()
+    };
+    let data: Vec<_> = (0..2 * length * 4)
+        .map(|p| ((p * 7 % 23) as f32 - 11.) / 13.)
+        .collect();
+    let k = tensor(data.clone(), &[1, 2, length, 4]);
+    let v = tensor(data.into_iter().rev().collect(), &[1, 2, length, 4]);
+    let q = tensor((0..16).map(|p| p as f32 / 10.).collect(), &[1, 4, 1, 4]);
+    let (reference, baseline) = measure_traffic(|| {
+        B::attention(q.clone(), k.clone(), v.clone(), 0.5, None, queue)
+            .unwrap()
+            .to_f32_vec(queue)
+            .unwrap()
+    });
+    let options = PagedCacheOptions::new(4, 1 << 20, 1 << 20, 1)
+        .unwrap()
+        .with_full_attention(true);
+    let mut state = KeyValueState::<M>::paged(
+        layout(LayerCachePolicy::key_value(AttentionPolicy::Full, 2, 4).unwrap()),
+        CacheResidencyManager::new(options).unwrap(),
+        None,
+    )
+    .unwrap();
+    let cache = state.layer(0).unwrap();
+    let (page_k, page_v) = cache
+        .update_for_attention(k.clone(), v.clone(), queue)
+        .unwrap();
+    // A model that keeps the temporary state or attempts an append cannot acquire target write authority.
+    let escaped = oi_kit_inference_runtime::state::RuntimeState::<B>::with_committed_attention(
+        &state,
+        |projection| {
+            let layer = projection.layer(0).unwrap();
+            assert!(layer
+                .update_for_attention(k.clone(), v.clone(), queue)
+                .is_err());
+            layer.clone()
+        },
+    )
+    .unwrap();
+    let transient = tensor(vec![0.; 8], &[1, 2, 1, 4]);
+    assert!(escaped
+        .attention_with_transient(
+            oi_kit_inference_nn::AttentionRequest {
+                queries: q.clone(),
+                keys: transient.clone(),
+                values: transient,
+                scale: 0.5,
+                arithmetic: AttentionArithmetic::Fused,
+                mask: None,
+                softcap: None,
+                sinks: None
+            },
+            queue
+        )
+        .is_err());
+    let cache = state.layer(0).unwrap();
+    assert_eq!(cache.offset(), length);
+    for (storage, read) in [
+        (
+            "paged",
+            private_copy(0, || {
+                cache.retain_attention(&page_k, &page_v, queue).unwrap()
+            }),
+        ),
+        (
+            "resident",
+            private_copy(0, || {
+                RetainedAttention::from_tensors(k.clone(), v.clone(), length).unwrap()
+            }),
+        ),
+    ] {
+        if dtype != TensorElementType::F32 {
+            let query = M::Value::from_f32_slice(
+                &(0..16)
+                    .map(|p| p as f32 * 0.10031 + 0.0015)
+                    .collect::<Vec<_>>(),
+                &[1, 4, 1, 4],
+                queue,
+            )
+            .unwrap();
+            let dense = B::attention(
+                query.clone(),
+                k.cast_float(TensorElementType::F32, queue).unwrap(),
+                v.cast_float(TensorElementType::F32, queue).unwrap(),
+                0.5,
+                None,
+                queue,
+            )
+            .unwrap()
+            .to_f32_vec(queue)
+            .unwrap();
+            let (mixed, activity) = measure_traffic(|| {
+                read.attend::<B>(query, 0.5, AttentionArithmetic::Fused, None, queue)
+                    .unwrap()
+                    .to_f32_vec(queue)
+                    .unwrap()
+            });
+            let err = dense
+                .iter()
+                .zip(mixed)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0., f32::max);
+            assert!(err < 3e-5, "mixed {storage} attention error {err}");
+            assert!(activity.copies.is_empty() && activity.packed.is_empty());
+            println!("mixed F32/{dtype:?} {storage} at {length}: max score error {err}");
+        }
+        let actual = private_copy(0, || {
+            read.attend::<B>(q.clone(), 0.5, AttentionArithmetic::Fused, None, queue)
+                .unwrap()
+                .to_f32_vec(queue)
+                .unwrap()
+        });
+        let error = reference
+            .iter()
+            .zip(actual)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0., f32::max);
+        assert!(
+            error
+                < if dtype != TensorElementType::F32 {
+                    0.008
+                } else {
+                    3e-5
+                },
+            "grouped attention score error {error}"
+        );
+        println!("{storage} {dtype:?} grouped query at {length}: reference packing {} bytes, direct acquisition/consumption 0/0, maximum error {error}", baseline.packed.iter().sum::<u64>());
+    }
+    let tail = tensor(vec![0.4; 8], &[1, 2, 1, 4]);
+    let mask = tensor(
+        (0..4 * (length + 1))
+            .map(|i| if i % 3 == 1 { -100. } else { 0. })
+            .collect(),
+        &[1, 4, 1, length + 1],
+    );
+    let join = |prefix| {
+        M::into_value(
+            M::concatenate_tokens(&[M::storage_ref(prefix), M::storage_ref(&tail)], 2, queue)
+                .unwrap(),
+        )
+    };
+    let expected = B::attention(q.clone(), join(&k), join(&v), 0.5, Some(&mask), queue)
+        .unwrap()
+        .to_f32_vec(queue)
+        .unwrap();
+    let mut resident =
+        oi_kit_inference_runtime::cache::ResidentKeyValueCache::<M>::new_append_only();
+    resident.update_for_attention(k, v, queue).unwrap();
+    let request = || oi_kit_inference_nn::AttentionRequest {
+        queries: q.clone(),
+        keys: tail.clone(),
+        values: tail.clone(),
+        scale: 0.5,
+        arithmetic: AttentionArithmetic::Fused,
+        mask: Some(&mask),
+        sinks: None,
+        softcap: None,
+    };
+    use oi_kit_inference_nn::ReadOnlyAttentionCache;
+    for (name, (output, activity)) in [
+        (
+            "resident",
+            measure_traffic(|| {
+                resident
+                    .attention_with_transient(request(), queue)
+                    .unwrap()
+                    .to_f32_vec(queue)
+                    .unwrap()
+            }),
+        ),
+        (
+            "paged",
+            measure_traffic(|| {
+                cache
+                    .attention_with_transient(request(), queue)
+                    .unwrap()
+                    .to_f32_vec(queue)
+                    .unwrap()
+            }),
+        ),
+    ] {
+        assert!(activity.copies.is_empty() && activity.packed.is_empty());
+        let largest = activity.conversions.iter().copied().max().unwrap_or(0);
+        assert!(
+            largest <= 32 * 2 * 4 * 4,
+            "unbounded K/V conversion: {largest}"
+        );
+        if dtype == TensorElementType::F16 {
+            assert!(largest > 0);
+            println!("{name} F16 at {length}: largest K/V conversion {largest} bytes; {} read completions",activity.read_completions);
+        }
+        if name == "resident" {
+            assert!(activity.read_completions <= 1);
+        }
+        let error = expected
+            .iter()
+            .zip(output)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0., f32::max);
+        assert!(
+            error
+                < if dtype != TensorElementType::F32 {
+                    0.008
+                } else {
+                    3e-5
+                },
+            "masked grouped transient error {error}"
+        );
+    }
+}
+
+/// A dense alias to an unsealed tail retains its original pool membership through its last consumer.
+fn tail_only_admission<M: HybridCacheStorage>(queue: &M::Queue) {
+    use oi_kit_inference_nn::RetainedAttention;
+    let options = PagedCacheOptions::new(4, 1024, 1024, 1)
+        .unwrap()
+        .with_full_attention(true);
+    let manager = CacheResidencyManager::<M>::new(options).unwrap();
+    let pool = manager.pool().clone();
+    let mut state = KeyValueState::paged(
+        layout(LayerCachePolicy::key_value(AttentionPolicy::Full, 1, 1).unwrap()),
+        manager,
+        None,
+    )
+    .unwrap();
+    let prefix = keys::<M>(0..3, queue);
+    let cache = state.layer(0).unwrap();
+    let (k, v) = cache
+        .update_for_attention(prefix.clone(), prefix, queue)
+        .unwrap();
+    let read = cache.retain_attention(&k, &v, queue).unwrap();
+    let dense = private_copy(0, || read.materialize(queue).unwrap());
+    assert_eq!(dense.realized_result_bytes(), 0);
+    let alias = RetainedAttention::from_dense_operands(dense, 3).unwrap();
+    drop((read, k, v, state));
+    assert_eq!(pool.report().unwrap().current_device_bytes, 24);
+    let source = alias.transfer_pool().unwrap();
+    assert!(source
+        .reserve_copy(pool.limits().device_bytes(), 0, 1)
+        .is_err());
+    let copy = source.reserve_copy(12, 12, 12).unwrap();
+    assert_eq!(pool.report().unwrap().current_device_bytes, 36);
+    assert_eq!(pool.report().unwrap().current_host_bytes, 12);
+    assert_eq!(pool.report().unwrap().current_transfer_in_flight_bytes, 12);
+    drop(copy);
+    assert_eq!(pool.report().unwrap().current_host_bytes, 0);
+    assert_eq!(pool.report().unwrap().current_transfer_in_flight_bytes, 0);
+    let dense = alias.materialize(queue).unwrap();
+    drop(alias);
+    assert_eq!(dense.operands().0.to_f32_vec(queue).unwrap(), [0., 1., 2.]);
+    assert_eq!(pool.report().unwrap().current_device_bytes, 24);
+    drop(dense);
+    assert_eq!(pool.report().unwrap().current_device_bytes, 0);
+    println!("tail-only alias: 24 retained bytes after publisher teardown, 12 source + 12 host bytes during copy, 0 at last release");
+}
+
+/// Compares the retained operation with materialized keys from the same
+/// publisher. Each subsequent append or replacement occurs before the query.
+fn retained_attention<B, M>(queue: &M::Queue)
+where
+    B: NeuralBackend<Tensor = M::Value>,
+    M: HybridCacheStorage,
+{
+    tail_only_admission::<M>(queue);
+    for length in [9, 33, 129] {
+        for dtype in [
+            TensorElementType::F32,
+            TensorElementType::Bf16,
+            TensorElementType::F16,
+        ] {
+            grouped_attention::<B, M>(length, dtype, queue);
+        }
+        resident_transient_attention::<B, M>(length, queue);
+        for window in [None, Some(5)] {
+            let options = PagedCacheOptions::new(4, 1 << 20, 1 << 20, 1)
+                .unwrap()
+                .with_full_attention(true);
+            let manager = CacheResidencyManager::<M>::new(options).unwrap();
+            let pool = manager.pool().clone();
+            let policy = window.map_or(AttentionPolicy::Full, |w| {
+                AttentionPolicy::sliding(w).unwrap()
+            });
+            let mut state = KeyValueState::paged(
+                layout(LayerCachePolicy::key_value(policy, 1, 1).unwrap()),
+                manager,
+                None,
+            )
+            .unwrap();
+            let inputs = keys::<M>(0..length, queue);
+            let cache = state.layer(0).unwrap();
+            let (k, v) = cache
+                .update_for_attention(inputs.clone(), inputs, queue)
+                .unwrap();
+            let before = pool.report().unwrap().current_device_bytes;
+            let read = private_copy(0, || cache.retain_attention(&k, &v, queue).unwrap());
+            let extra = pool.report().unwrap().current_device_bytes - before;
+            let start = window.map_or(0, |w| (length - w as i32).max(0));
+            assert_eq!(read.positions(), start..length);
+            // Reuse every absolute address with deliberately different contents.
+            state.clear().unwrap();
+            append(&mut state, 1000..1000 + length, queue);
+            let query = M::Value::from_f32_slice(&[0.01], &[1, 1, 1, 1], queue).unwrap();
+            let actual = private_copy(0, || {
+                read.attend::<B>(
+                    query.clone(),
+                    1.,
+                    oi_kit_inference_nn::AttentionArithmetic::Fused,
+                    None,
+                    queue,
+                )
+                .unwrap()
+                .to_f32_vec(queue)
+                .unwrap()
+            });
+            let live_before = pool.report().unwrap().current_device_bytes;
+            let (dense, traffic) =
+                oi_kit_inference_core::cache::copy_profiling::measure_traffic(|| {
+                    read.materialize(queue).unwrap()
+                });
+            let (dense_keys, dense_values) = dense.operands();
+            let reference_bytes: u64 = traffic.copies.iter().sum();
+            let visible = (length - start) as u64;
+            assert_eq!(traffic.packed.iter().sum::<u64>(), visible * 8);
+            // Each sealed slice is compacted before release; the partial tail aliases.
+            assert_eq!(reference_bytes, (visible - 1) * 8);
+            assert_eq!(
+                dense.realization_peak_bytes(),
+                reference_bytes + visible * 8
+            );
+            assert_eq!(
+                pool.report().unwrap().current_device_bytes - live_before,
+                visible * 8
+            );
+            let explicit = keys::<M>(start..length, queue);
+            assert_eq!(
+                dense_keys.to_f32_vec(queue).unwrap(),
+                explicit.to_f32_vec(queue).unwrap()
+            );
+            assert_eq!(
+                dense_values.to_f32_vec(queue).unwrap(),
+                explicit.to_f32_vec(queue).unwrap()
+            );
+            let expected = B::attention(query, explicit.clone(), explicit, 1., None, queue)
+                .unwrap()
+                .to_f32_vec(queue)
+                .unwrap();
+            assert!(
+                (actual[0] - expected[0]).abs() < 3e-5,
+                "retained {actual:?}, materialized {expected:?}"
+            );
+            let scratch = read.peak_scan_scratch_bytes().unwrap();
+            println!("peak block scratch {scratch}; attention frontier {length}, visible {}, additional admitted device bytes {extra}, acquisition and consumption native cache copies 0; materialized reference compacted {reference_bytes} bytes and packed {} bytes",length-start, visible * 8);
+            drop((dense, read, state));
+            assert_eq!(pool.report().unwrap().current_device_bytes, 0);
+        }
+    }
+}
+
+/// A query keeps its original host and disk pages after the publisher is
+/// destroyed. An explicit dense realization must obtain its own working space.
+fn tiered_attention<B, M>(queue: &M::Queue)
+where
+    B: NeuralBackend<Tensor = M::Value>,
+    M: HybridCacheStorage,
+{
+    use oi_kit_inference_runtime::cache::{CachePoolLimits, CachePoolUsage, CacheResidencyPool};
+    let directory = tempfile::tempdir().unwrap();
+    let host = 4 * M::host_capacity_bound(16).unwrap();
+    let pool = CacheResidencyPool::new(
+        CachePoolLimits::new(1 << 20, host * 8, host * 8, 1 << 20).unwrap(),
+    );
+    let options = PagedCacheOptions::new(4, 80, host, 1)
+        .unwrap()
+        .with_live_disk(directory.path(), 1 << 20, 1)
+        .unwrap()
+        .with_full_attention(true)
+        .with_pool(pool.clone())
+        .unwrap();
+    let mut state = KeyValueState::<M>::paged(
+        layout(LayerCachePolicy::key_value(AttentionPolicy::Full, 1, 1).unwrap()),
+        CacheResidencyManager::new(options).unwrap(),
+        None,
+    )
+    .unwrap();
+    for start in (0..32).step_by(4) {
+        append(&mut state, start..start + 4, queue);
+    }
+    let tail = keys::<M>(32..33, queue);
+    let cache = state.layer(0).unwrap();
+    let (keys, values) = cache
+        .update_for_attention(tail.clone(), tail, queue)
+        .unwrap();
+    let read = cache.retain_attention(&keys, &values, queue).unwrap();
+    let report = manager(&state).report().unwrap();
+    assert!(report.current_disk_bytes > 0 && report.current_host_bytes > 0);
+    drop(state);
+    let occupied = pool.report().unwrap().current_device_bytes;
+    let deny = pool
+        .reserve(CachePoolUsage {
+            device_bytes: pool.limits().device_bytes() - occupied - 264,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        read.materialize(queue).is_err(),
+        "packed operands fit but compacted page staging exceeds admission"
+    );
+    drop(deny);
+    assert_eq!(pool.report().unwrap().current_device_bytes, occupied);
+    let query = M::Value::from_f32_slice(&[0.01], &[1, 1, 1, 1], queue).unwrap();
+    let actual = read
+        .attend::<B>(
+            query.clone(),
+            1.,
+            oi_kit_inference_nn::AttentionArithmetic::Fused,
+            None,
+            queue,
+        )
+        .unwrap();
+    let explicit = self::keys::<M>(0..33, queue);
+    let expected = B::attention(query, explicit.clone(), explicit, 1., None, queue).unwrap();
+    assert!(
+        (actual.to_f32_vec(queue).unwrap()[0] - expected.to_f32_vec(queue).unwrap()[0]).abs()
+            < 3e-5
+    );
+    println!("retained tiered query after publisher teardown: {} host bytes, {} disk bytes at acquisition", report.current_host_bytes, report.current_disk_bytes);
+    drop(read);
+    let final_usage = pool.report().unwrap();
+    assert_eq!(
+        (
+            final_usage.current_device_bytes,
+            final_usage.current_host_bytes,
+            final_usage.current_disk_bytes,
+            final_usage.current_transfer_in_flight_bytes
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+}
+
 fn state_owners<B, M>(queue: M::Queue, synchronize: impl Fn(&M::Queue))
 where
     B: NeuralBackend<Tensor = M::Value> + 'static,
@@ -181,6 +729,8 @@ where
     let options = PagedCacheOptions::new(2, 200, 0, 1)
         .unwrap()
         .with_full_attention(true);
+    retained_attention::<B, M>(&queue);
+    tiered_attention::<B, M>(&queue);
     verify_native_fork_scaling::<M>(&queue);
     verify_atomic_truncation::<B, M>(&queue);
     let kv_layout = layout(LayerCachePolicy::key_value(AttentionPolicy::Full, 1, 1).unwrap());
@@ -587,10 +1137,174 @@ fn mlx_paged_state_ownership() {
     };
     let queue =
         safemlx::Stream::new_with_device(&safemlx::Device::new(safemlx::DeviceType::Cpu, 0));
+    // Keep an unevaluated consumer graph on a second stream across teardown
+    // and reuse of every target address. The graph must own the first read.
+    let other =
+        safemlx::Stream::new_with_device(&safemlx::Device::new(safemlx::DeviceType::Cpu, 0));
+    let mut publisher =
+        oi_kit_inference_runtime::cache::ResidentKeyValueCache::<MlxCacheBackend>::new_append_only(
+        );
+    let prefix = keys::<MlxCacheBackend>(0..9, &queue);
+    let (k, v) = publisher
+        .update_for_attention(prefix.clone(), prefix, &queue)
+        .unwrap();
+    let ready = safemlx::transforms::async_eval_with_event([k.as_ref(), v.as_ref()]).unwrap();
+    ready.wait_on(&other).unwrap();
+    let read = publisher.retain_attention(&k, &v, &queue).unwrap();
+    // A zero query gives the mean over the original nine positions.
+    let query = keys::<MlxCacheBackend>(0..1, &other);
+    let output = read
+        .attend::<MlxNeuralBackend>(
+            query,
+            1.,
+            oi_kit_inference_nn::AttentionArithmetic::Fused,
+            None,
+            &other,
+        )
+        .unwrap();
+    let done = safemlx::transforms::async_eval_with_event([output.as_ref()]).unwrap();
+    // A distinct graph is intentionally evaluated only after all publisher handles are gone.
+    let lazy = read
+        .attend::<MlxNeuralBackend>(
+            keys::<MlxCacheBackend>(1..2, &other),
+            1.,
+            oi_kit_inference_nn::AttentionArithmetic::Fused,
+            None,
+            &other,
+        )
+        .unwrap();
+    drop((read, k, v, ready));
+    publisher.clear();
+    let replacement = keys::<MlxCacheBackend>(100..109, &queue);
+    let (k, v) = publisher
+        .update_for_attention(replacement.clone(), replacement, &queue)
+        .unwrap();
+    safemlx::transforms::async_eval_with_event([k.as_ref(), v.as_ref()])
+        .unwrap()
+        .synchronize()
+        .unwrap();
+    drop((publisher, k, v));
+    done.synchronize().unwrap();
+    assert!((output.to_f32_vec(&other).unwrap()[0] - 4.0).abs() < 1e-5);
+    let weights: Vec<_> = (0..9).map(|p| (p as f32 - 8.).exp()).collect();
+    let expected = weights
+        .iter()
+        .enumerate()
+        .map(|(p, w)| p as f32 * w)
+        .sum::<f32>()
+        / weights.iter().sum::<f32>();
+    assert!((lazy.to_f32_vec(&other).unwrap()[0] - expected).abs() < 1e-5);
     state_owners::<MlxNeuralBackend, MlxCacheBackend>(queue.clone(), |queue| {
         queue.synchronize().unwrap()
     });
     hybrid_streams::<MlxNeuralBackend, MlxCacheBackend>(queue);
+}
+
+#[cfg(all(feature = "mlx", feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires a Metal adapter"]
+fn mlx_metal_reads_grouped_attention() {
+    use oi_kit_inference_backend_mlx::backend::{
+        nn::shared::MlxNeuralBackend, runtime::cache::MlxCacheBackend,
+    };
+    let queue =
+        safemlx::Stream::new_with_device(&safemlx::Device::new(safemlx::DeviceType::Gpu, 0));
+    for length in [9, 33, 129] {
+        for dtype in [
+            TensorElementType::F32,
+            TensorElementType::Bf16,
+            TensorElementType::F16,
+        ] {
+            grouped_attention::<MlxNeuralBackend, MlxCacheBackend>(length, dtype, &queue);
+        }
+    }
+}
+
+#[cfg(all(feature = "candle", feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires a Metal adapter"]
+fn candle_metal_reads_grouped_attention() {
+    use oi_kit_inference_backend_candle::{CandleCacheStorage, CandleContext, CandleNeuralBackend};
+    let device = oi_kit_inference_core::DevicePlan::new("candle", "metal:0").unwrap();
+    let queue = CandleContext::open(&device).unwrap();
+    // Keep an actual retained-tail submission open while a separate Metal FIFO
+    // completes its read. The first FIFO performs a single completion at finish.
+    use oi_kit_inference_backend_candle::CandleTensor;
+    use oi_kit_inference_core::cache::{
+        copy_profiling::measure_traffic,
+        mechanisms::{
+            BlockAttentionStorage, CacheAttentionAccumulator, CacheAttentionInput,
+            PagedAttentionGeometry, PagedAttentionOperands,
+        },
+    };
+    let q = CandleTensor::from_f32_slice(&[0.], &[1, 1, 1, 1], &queue).unwrap();
+    let kv = CandleTensor::from_f32_slice(&[1., 3.], &[1, 1, 2, 1], &queue).unwrap();
+    let mut scan = CandleCacheStorage::read_only_block_attention(
+        PagedAttentionOperands {
+            queries: &q,
+            scale: 1.,
+            mask: None,
+            sinks: None,
+            softcap: None,
+            arithmetic: oi_kit_inference_nn::AttentionArithmetic::Fused,
+        },
+        PagedAttentionGeometry {
+            query_start: 1,
+            context_end: 2,
+            window: None,
+            prefix: 0,
+            transient_context_start: None,
+        },
+        &queue,
+    )
+    .unwrap();
+    let (_, submitted) = measure_traffic(|| {
+        scan.accumulate(
+            CacheAttentionInput::RetainedTail,
+            0..2,
+            [&kv, &kv],
+            &queue,
+            (),
+        )
+        .unwrap()
+    });
+    assert_eq!(submitted.read_completions, 0);
+    std::thread::spawn(move || {
+        let other = CandleContext::open(&device).unwrap();
+        let q = CandleTensor::from_f32_slice(&[0.], &[1, 1, 1, 1], &other).unwrap();
+        let v = CandleTensor::from_f32_slice(&[2., 4.], &[1, 1, 2, 1], &other).unwrap();
+        let read = oi_kit_inference_nn::RetainedAttention::from_tensors(v.clone(), v, 2).unwrap();
+        let (output, activity) = measure_traffic(|| {
+            read.attend::<CandleNeuralBackend>(
+                q,
+                1.,
+                oi_kit_inference_nn::AttentionArithmetic::Fused,
+                None,
+                &other,
+            )
+            .unwrap()
+            .to_f32_vec(&other)
+            .unwrap()
+        });
+        assert_eq!(output, [3.]);
+        assert_eq!(activity.read_completions, 1);
+    })
+    .join()
+    .unwrap();
+    let (output, finished) =
+        measure_traffic(|| scan.finish(&queue).unwrap().to_f32_vec(&queue).unwrap());
+    assert_eq!(output, [2.]);
+    assert_eq!(finished.read_completions, 1);
+    println!("independent Metal FIFO completed while retained read open; source submit/finish markers 0/1");
+    for length in [9, 33, 129] {
+        for dtype in [
+            TensorElementType::F32,
+            TensorElementType::Bf16,
+            TensorElementType::F16,
+        ] {
+            grouped_attention::<CandleNeuralBackend, CandleCacheStorage>(length, dtype, &queue);
+        }
+    }
 }
 
 #[cfg(feature = "candle")]

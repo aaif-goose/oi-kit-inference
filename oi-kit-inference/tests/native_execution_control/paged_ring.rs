@@ -14,6 +14,87 @@ mod workers;
 const ARTIFACT: &str = "OI_KIT_INFERENCE_PAGED_RING_ARTIFACT";
 
 #[test]
+#[ignore = "opens MLX Ring ranks on loopback"]
+fn pipeline_reads_rank_local_attention_during_refinement() {
+    let (target, adapter) = speculative::shared_target::artifacts();
+    let reference = speculative::shared_target::exercise(
+        &target.0,
+        &adapter.0,
+        &MlxBackendFactory::default(),
+        None,
+    );
+    let path = target.0.join("reference-scores.json");
+    std::fs::write(&path, serde_json::to_vec(&reference).unwrap()).unwrap();
+    for (tp, pp) in [(1, 2), (2, 1), (2, 2)] {
+        workers::run_ranks(
+            tp * pp,
+            "paged_ring::shared_read_worker",
+            Duration::from_secs(90),
+            |command, _| {
+                command
+                    .env(ARTIFACT, &target.0)
+                    .env("OI_KIT_SHARED_READ_ADAPTER", &adapter.0)
+                    .env("OI_KIT_SHARED_READ_TP", tp.to_string())
+                    .env("OI_KIT_SHARED_READ_PP", pp.to_string());
+            },
+        );
+        for rank in 0..tp * pp {
+            println!(
+                "{}",
+                std::fs::read_to_string(target.0.join(format!("scores-{tp}-{pp}-{rank}"))).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_read_worker() {
+    let Some(adapter) = std::env::var_os("OI_KIT_SHARED_READ_ADAPTER") else {
+        return;
+    };
+    let target = std::env::var_os(ARTIFACT).unwrap();
+    let rank = std::env::var("MLX_RANK").unwrap().parse().unwrap();
+    let tp = std::env::var("OI_KIT_SHARED_READ_TP")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let pp = std::env::var("OI_KIT_SHARED_READ_PP")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let topology = ParallelTopology::new(tp, pp, 1, 1).unwrap();
+    let parallel = parallel_request(topology, rank);
+    let factory = MlxBackendFactory::default().with_world_backend("ring".parse().unwrap());
+    let actual = speculative::shared_target::exercise(
+        Path::new(&target),
+        Path::new(&adapter),
+        &factory,
+        Some(parallel),
+    );
+    let reference: Vec<Vec<f32>> = serde_json::from_slice(
+        &std::fs::read(Path::new(&target).join("reference-scores.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(actual.len(), reference.len());
+    let mut error = 0f32;
+    for (row, dense) in actual.iter().zip(&reference) {
+        for (&a, &b) in row.iter().zip(dense) {
+            assert!(a.is_finite() && b.is_finite());
+            error = error.max((a - b).abs());
+        }
+    }
+    assert!(error < 2e-5, "TP{tp}/PP{pp} rank {rank}: {error}");
+    std::fs::write(
+        Path::new(&target).join(format!("scores-{tp}-{pp}-{rank}")),
+        format!(
+            "TP{tp}/PP{pp} rank {rank}: {} target scores max error {error}",
+            actual.len() * 64
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
 #[ignore = "opens a two-rank MLX Ring on loopback"]
 fn paged_forks_share_each_ranks_sealed_prefix() {
     let source = fixture(false);
@@ -33,18 +114,7 @@ fn paged_fork_worker() {
     };
     let rank: usize = std::env::var("MLX_RANK").unwrap().parse().unwrap();
     let topology = ParallelTopology::new(2, 1, 1, 1).unwrap();
-    let parallel = ParallelLoadRequest::new(
-        ParallelRankTopology::new(topology, rank).unwrap(),
-        PipelineWireContract::new(PipelineActivationDtype::Float32),
-        1,
-        32,
-        CommunicationCompletionPolicy::new(
-            Duration::from_secs(20),
-            CompletionCancellationMode::QuarantineUntilComplete,
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let parallel = parallel_request(topology, rank);
     let plan = ExecutionPlan::fully_resident(
         oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap(),
     )
@@ -124,4 +194,19 @@ fn paged_fork_worker() {
         run.step(|_| ControlFlow::Continue(())).unwrap();
         assert_eq!(run.token_ids(), [1, 2], "rank {rank}");
     }
+}
+
+fn parallel_request(topology: ParallelTopology, rank: usize) -> ParallelLoadRequest {
+    ParallelLoadRequest::new(
+        ParallelRankTopology::new(topology, rank).unwrap(),
+        PipelineWireContract::new(PipelineActivationDtype::Float32),
+        1,
+        32,
+        CommunicationCompletionPolicy::new(
+            Duration::from_secs(20),
+            CompletionCancellationMode::QuarantineUntilComplete,
+        )
+        .unwrap(),
+    )
+    .unwrap()
 }

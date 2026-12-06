@@ -21,6 +21,22 @@ pub struct KeyValueAttentionBlock {
     pub bytes: u64,
 }
 
+fn convert_operand(
+    value: &Array,
+    dtype: Dtype,
+    workspace: &mut u64,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    let converted = value.as_dtype(dtype, stream)?;
+    if value.dtype() != dtype {
+        *workspace += converted.nbytes() as u64;
+        oi_kit_inference_core::cache::copy_profiling::record_conversion(|| {
+            converted.nbytes() as u64
+        });
+    }
+    Ok(converted)
+}
+
 impl KeyValueAttentionBlock {
     pub fn unleased(start: i64, end: i64, keys: Array, values: Array) -> Self {
         let bytes = keys.nbytes() as u64 + values.nbytes() as u64;
@@ -39,6 +55,7 @@ impl KeyValueAttentionBlock {
 pub struct BlockwiseAttentionAccumulator {
     queries: Array,
     output_dtype: Dtype,
+    tile_conversion_peak: u64,
     scale: f32,
     softcap: Option<f32>,
     arithmetic: oi_kit_inference_nn::AttentionArithmetic,
@@ -94,6 +111,7 @@ impl BlockwiseAttentionAccumulator {
         Ok(Self {
             queries: queries.as_dtype(Dtype::Float32, stream)?,
             output_dtype: queries.dtype(),
+            tile_conversion_peak: 0,
             scale,
             softcap: None,
             arithmetic: oi_kit_inference_nn::AttentionArithmetic::Fused,
@@ -189,6 +207,11 @@ impl BlockwiseAttentionAccumulator {
         } else {
             AttentionScan::Online
         }
+    }
+
+    /// Maximum K/V widening storage for one visible part of the latest block.
+    pub fn tile_conversion_peak(&self) -> u64 {
+        self.tile_conversion_peak
     }
 
     pub fn ordered_workspace_bytes(&self, page_score_bytes: u64) -> u64 {
@@ -296,6 +319,7 @@ impl BlockwiseAttentionAccumulator {
         additive_bias: Option<&Array>,
         stream: &Stream,
     ) -> Result<(), Exception> {
+        self.tile_conversion_peak = 0;
         if let Some(start) = self.retained_start {
             // Physical pages can overlap discarded logical history. Split out
             // only the permanent prefix and retained suffix before interpreting
@@ -327,12 +351,15 @@ impl BlockwiseAttentionAccumulator {
         complete_group: bool,
         stream: &Stream,
     ) -> Result<(), Exception> {
-        let scores = self.page_scores(block, additive_bias, stream)?;
+        let mut conversion_bytes = 0;
+        let scores = self.page_scores(block, additive_bias, &mut conversion_bytes, stream)?;
+        self.tile_conversion_peak = self.tile_conversion_peak.max(conversion_bytes);
         let (scores, mask) = self.mask_page_scores(scores, block, stream)?;
         if self.ordered.is_some() {
             return self.accumulate_ordered(&scores, &block.values, block.start, stream);
         }
-        let values = block.values.as_dtype(Dtype::Float32, stream)?;
+        let values = convert_operand(&block.values, Dtype::Float32, &mut conversion_bytes, stream)?;
+        self.tile_conversion_peak = self.tile_conversion_peak.max(conversion_bytes);
         if self.pass == 1 {
             self.accumulate_page_values(&scores, &mask, &values, complete_group, stream)
         } else {
@@ -344,6 +371,7 @@ impl BlockwiseAttentionAccumulator {
         &self,
         block: &KeyValueAttentionBlock,
         additive_bias: Option<&Array>,
+        conversion_bytes: &mut u64,
         stream: &Stream,
     ) -> Result<Array, Exception> {
         let keys = &block.keys;
@@ -374,8 +402,7 @@ impl BlockwiseAttentionAccumulator {
         } else {
             Dtype::Float32
         };
-        let keys = keys
-            .as_dtype(dot_dtype, stream)?
+        let keys = convert_operand(keys, dot_dtype, conversion_bytes, stream)?
             .swap_axes(-1, -2, stream)?;
         let mut scores = if ordered_scores {
             let query = self.queries.as_dtype(dot_dtype, stream)?;

@@ -106,6 +106,8 @@ impl SpeculativeCaptureEntry {
 pub struct SpeculativeCaptureSchema {
     identity: SpeculativeIdentity,
     entries: Vec<SpeculativeCaptureEntry>,
+    attention_reads: Box<[crate::speculative::CommittedAttentionSource]>,
+    maximum_read_frontier: usize,
 }
 
 impl SpeculativeCaptureSchema {
@@ -114,6 +116,8 @@ impl SpeculativeCaptureSchema {
         Self {
             identity,
             entries: Vec::new(),
+            attention_reads: Box::default(),
+            maximum_read_frontier: 0,
         }
     }
 
@@ -146,7 +150,44 @@ impl SpeculativeCaptureSchema {
                 "speculative capture observation identities must be unique",
             ));
         }
-        Ok(Self { identity, entries })
+        Ok(Self {
+            identity,
+            entries,
+            attention_reads: Box::default(),
+            maximum_read_frontier: 0,
+        })
+    }
+
+    /// Declares target attention reads separately from invocation-local activations.
+    pub fn with_attention_reads(
+        mut self,
+        sources: Box<[crate::speculative::CommittedAttentionSource]>,
+        maximum_frontier: NonZeroUsize,
+    ) -> Result<Self, SpeculativeContractError> {
+        let mut paths = BTreeSet::new();
+        let mut layers = BTreeSet::new();
+        if sources.is_empty()
+            || sources.iter().any(|s| {
+                s.key_value_heads <= 0
+                    || s.head_dim <= 0
+                    || s.key_path.trim().is_empty()
+                    || s.value_path.trim().is_empty()
+                    || !paths.insert(&s.key_path)
+                    || !paths.insert(&s.value_path)
+                    || !layers.insert(s.layer)
+            })
+        {
+            return Err(SpeculativeContractError::new(
+                "invalid or duplicate committed attention publisher",
+            ));
+        }
+        self.attention_reads = sources;
+        self.maximum_read_frontier = maximum_frontier.get();
+        Ok(self)
+    }
+    /// Exact publishers in consumer order, and the maximum admitted input frontier.
+    pub fn attention_reads(&self) -> (&[crate::speculative::CommittedAttentionSource], usize) {
+        (&self.attention_reads, self.maximum_read_frontier)
     }
 
     /// Returns the stable schema identity.
@@ -194,11 +235,15 @@ impl SpeculativeCaptureSchema {
         Ok(Self {
             identity: self.identity.clone(),
             entries,
+            attention_reads: self.attention_reads.clone(),
+            maximum_read_frontier: self.maximum_read_frontier,
         })
     }
 
     fn admits(&self, actual: &Self) -> bool {
         self.identity == actual.identity
+            && self.attention_reads == actual.attention_reads
+            && self.maximum_read_frontier == actual.maximum_read_frontier
             && self.entries.len() == actual.entries.len()
             && self
                 .entries
@@ -510,10 +555,47 @@ impl SpeculativePlacementRequest {
 /// Placement proven against generic backend mechanisms.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct SelectedSpeculativePlacement {
+    copy_layout: oi_kit_inference_core::speculative::AttentionCopyLayout,
+    maximum_copy_bytes: u64,
+    copies_attention: bool,
     topology: SpeculativeExecutionTopology,
 }
 
 impl SelectedSpeculativePlacement {
+    /// Native workspace facts selected for this transfer.
+    pub fn copy_layout(self) -> oi_kit_inference_core::speculative::AttentionCopyLayout {
+        self.copy_layout
+    }
+
+    /// Creates a finite admission domain for one proposal. A paged source also
+    /// reserves its native temporaries in its original cache pool.
+    pub fn proposal_transfer_pool(
+        self,
+    ) -> Result<Option<crate::cache::CacheResidencyPool>, crate::cache::CachePoolError> {
+        if !self.copies_attention || self.maximum_copy_bytes == 0 {
+            return Ok(None);
+        }
+        let payload = self.maximum_copy_bytes;
+        let operand = payload / 2;
+        let device = payload
+            .checked_add(self.copy_layout.source_bytes(operand))
+            .ok_or(crate::cache::CachePoolError::AccountingOverflow {
+                operation: "attention transfer budget",
+            })?;
+        let limits = crate::cache::CachePoolLimits::new(
+            device,
+            self.copy_layout.host_bytes(operand),
+            payload,
+            0,
+        )?;
+        Ok(Some(crate::cache::CacheResidencyPool::new(limits)))
+    }
+
+    /// Maximum simultaneous destination K/V of a newly seeded proposal.
+    pub fn maximum_copy_bytes(self) -> u64 {
+        self.maximum_copy_bytes
+    }
+
     /// Returns the portable selected execution topology.
     pub const fn topology(self) -> SpeculativeExecutionTopology {
         self.topology
@@ -522,6 +604,11 @@ impl SelectedSpeculativePlacement {
     /// Whether two distinct target/draft queues are selected.
     pub const fn is_split(self) -> bool {
         !matches!(self.topology, SpeculativeExecutionTopology::Single)
+    }
+
+    /// Whether distinct native storage domains require a K/V copy for this pair.
+    pub const fn copies_attention(self) -> bool {
+        self.copies_attention
     }
 
     /// Whether selected tensors require physical cross-device transfer.
@@ -744,6 +831,8 @@ impl SpeculativeRealizationRequirements {
 /// Preconstruction proofs and placement requested for one realization.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SpeculativeSelectionRequest {
+    attention_storage: Vec<(crate::StateStorageDtype, bool)>,
+    copy_layout: oi_kit_inference_core::speculative::AttentionCopyLayout,
     placement: SpeculativePlacementRequest,
     architecture: Option<SpeculativeArchitectureCompatibilityProof>,
     tokenizer: Option<TokenizerCompatibilityProof>,
@@ -758,10 +847,55 @@ impl SpeculativeSelectionRequest {
     ) -> Self {
         Self {
             placement,
+            attention_storage: Vec::new(),
+            copy_layout: oi_kit_inference_core::speculative::AttentionCopyLayout::Direct,
             architecture: None,
             tokenizer: None,
             capture,
         }
+    }
+
+    /// Binds the exact state representation and physical backing for every publisher.
+    pub fn with_attention_storage(
+        mut self,
+        state: &crate::SelectedStateRealization,
+        copy_layout: oi_kit_inference_core::speculative::AttentionCopyLayout,
+    ) -> Result<Self, SpeculativeContractError> {
+        use oi_kit_inference_core::cache::StateComponentRole;
+        self.copy_layout = copy_layout;
+        self.attention_storage.clear();
+        for source in self.capture.attention_reads().0 {
+            let component = |role| {
+                state
+                    .components()
+                    .iter()
+                    .find(|c| c.layer() == source.layer && c.component().role() == role)
+                    .map(|c| {
+                        (
+                            c.storage_dtype(),
+                            c.placement() == crate::StateComponentPlacement::Paged,
+                        )
+                    })
+                    .ok_or_else(|| {
+                        SpeculativeContractError::new("target omits a committed attention operand")
+                    })
+            };
+            let keys = component(StateComponentRole::AttentionKeys)?;
+            if keys != component(StateComponentRole::AttentionValues)?
+                || !matches!(
+                    keys.0,
+                    crate::StateStorageDtype::F16
+                        | crate::StateStorageDtype::Bf16
+                        | crate::StateStorageDtype::F32
+                )
+            {
+                return Err(SpeculativeContractError::new(
+                    "query-only attention requires matching floating keys and values",
+                ));
+            }
+            self.attention_storage.push(keys);
+        }
+        Ok(self)
     }
 
     /// Supplies the architecture-owned target/strategy compatibility proof.
@@ -791,6 +925,7 @@ pub struct SelectedSpeculativeCompletion;
 /// State/cache identity paired with selected target/draft placement.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SelectedSpeculativeState {
+    attention_storage: Vec<(crate::StateStorageDtype, bool)>,
     identity: SpeculativeStateCacheIdentityIngredients,
     placement: SpeculativeExecutionTopology,
 }
@@ -826,6 +961,11 @@ impl SpeculativeLaneIdentity {
 }
 
 impl SelectedSpeculativeState {
+    /// Selected scalar and block-addressing flag in declared publisher order.
+    pub fn attention_storage(&self) -> &[(crate::StateStorageDtype, bool)] {
+        &self.attention_storage
+    }
+
     /// Returns exact architecture and artifact identity ingredients.
     pub const fn identity(&self) -> &SpeculativeStateCacheIdentityIngredients {
         &self.identity
@@ -856,6 +996,56 @@ impl SelectedSpeculativeRealization {
     /// Returns the selected target/draft placement.
     pub const fn placement(&self) -> SelectedSpeculativePlacement {
         self.placement
+    }
+
+    /// Projects K/V payload for one new draft transaction, excluding ordinary attention
+    /// loads. A cross-device paged handoff packs the visible interval before copying it.
+    pub fn attention_read_bound(
+        &self,
+        frontier: i32,
+    ) -> Result<oi_kit_inference_core::speculative::AttentionReadTraffic, SpeculativeContractError>
+    {
+        let (sources, maximum) = self.requirements.capture.attention_reads();
+        if frontier < 0 || (!sources.is_empty() && frontier as usize > maximum) {
+            return Err(SpeculativeContractError::new(
+                "attention frontier outside admitted range",
+            ));
+        }
+        let mut traffic = oi_kit_inference_core::speculative::AttentionReadTraffic::default();
+        if self.placement.copies_attention() {
+            for (source, (dtype, paged)) in sources.iter().zip(self.state.attention_storage()) {
+                let overflow = || SpeculativeContractError::new("attention payload overflow");
+                let bytes = source
+                    .payload_bytes(frontier, u64::from(dtype.bytes().get()))
+                    .ok_or_else(overflow)?;
+                traffic.transferred_bytes = traffic
+                    .transferred_bytes
+                    .checked_add(bytes)
+                    .ok_or_else(overflow)?;
+                let layout = self.placement.copy_layout;
+                traffic.peak_copy_workspace_bytes = traffic
+                    .peak_copy_workspace_bytes
+                    .max(layout.source_bytes(bytes / 2));
+                traffic.peak_host_staging_bytes = traffic
+                    .peak_host_staging_bytes
+                    .max(layout.host_bytes(bytes / 2));
+                traffic.transport_bytes = traffic
+                    .transport_bytes
+                    .checked_add(bytes)
+                    .and_then(|n| n.checked_add(layout.extra_leg_bytes(bytes)))
+                    .ok_or_else(overflow)?;
+                if *paged {
+                    traffic.materialized_bytes = traffic
+                        .materialized_bytes
+                        .checked_add(bytes)
+                        .ok_or_else(overflow)?;
+                    traffic.peak_source_workspace_bytes = traffic
+                        .peak_source_workspace_bytes
+                        .max(bytes.checked_mul(2).ok_or_else(overflow)?);
+                }
+            }
+        }
+        Ok(traffic)
     }
 
     /// Returns selected generic sampling facilities.
@@ -964,10 +1154,40 @@ pub fn select_speculative_realization(
             ));
         }
     }
+    let copies_attention = match request.placement {
+        SpeculativePlacementRequest::Single => false,
+        SpeculativePlacementRequest::SameDeviceSplit => {
+            !capabilities.supports(SpeculativeMechanism::SameDeviceAttentionBorrow)
+        }
+        SpeculativePlacementRequest::CrossDeviceSplit => true,
+    };
+    if copies_attention
+        && !requirements.capture.attention_reads().0.is_empty()
+        && !capabilities.supports(SpeculativeMechanism::CrossDeviceTransfer)
+    {
+        issues
+            .push("committed reads across isolated storage domains require tensor transfer".into());
+    }
+    let (sources, maximum) = requirements.capture.attention_reads();
+    let maximum_copy_bytes = sources.iter().zip(&request.attention_storage).try_fold(
+        0u64,
+        |sum, (source, (dtype, _))| {
+            sum.checked_add(
+                source
+                    .payload_bytes(i32::try_from(maximum).ok()?, u64::from(dtype.bytes().get()))?,
+            )
+        },
+    );
+    if sources.len() != request.attention_storage.len() || maximum_copy_bytes.is_none() {
+        issues.push("committed attention has no bounded physical publisher".into());
+    }
     if !issues.is_empty() {
         return Err(SpeculativeSelectionError { issues });
     }
     let placement = SelectedSpeculativePlacement {
+        copy_layout: request.copy_layout,
+        maximum_copy_bytes: maximum_copy_bytes.unwrap_or(0),
+        copies_attention,
         topology: request.placement.topology(),
     };
     Ok(SelectedSpeculativeRealization {
@@ -975,6 +1195,7 @@ pub fn select_speculative_realization(
         placement,
         sampling: SelectedSpeculativeSampling,
         state: SelectedSpeculativeState {
+            attention_storage: request.attention_storage.clone(),
             identity: requirements.state.clone(),
             placement: placement.topology,
         },

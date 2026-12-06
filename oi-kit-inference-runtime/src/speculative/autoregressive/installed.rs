@@ -310,7 +310,7 @@ impl<M: InstalledSpeculationPrimitives> AutoregressiveMechanisms for M {
         BackendFailure,
     > {
         super::memory_observation::model(
-            state.cache.memory_bounds(additional)?,
+            state.cache().memory_bounds(additional)?,
             model
                 .residency_report()
                 .map_err(BackendFailure::from_error)?,
@@ -354,8 +354,9 @@ impl<M: InstalledSpeculationPrimitives> SharedBackboneMechanisms for M {
         model: &mut Self::Model,
         state: &mut Self::State,
     ) -> Result<(), Self::Error> {
+        let queue = state.queue.clone();
         model
-            .exchange_autoregressive_cache(&mut state.cache, &state.queue)
+            .exchange_autoregressive_cache(state.cache_mut(), &queue)
             .map_err(M::execution_error)
     }
     fn activation_prefill_plans(
@@ -374,12 +375,7 @@ impl<M: InstalledSpeculationPrimitives> SharedBackboneMechanisms for M {
         observer: &mut dyn ActivationObserver<Tensor<M>, Self::Error>,
     ) -> Result<(Self::Output, usize), Self::Error> {
         let (scores, count) = observe::<M, _>(Some(observer), |observer| {
-            model.prepared_context_forward(
-                input.borrowed(),
-                &mut state.cache,
-                &state.queue,
-                observer,
-            )
+            state.prefill(model, input.borrowed(), observer)
         })?;
         Ok((
             InstalledCausalScores {
@@ -397,15 +393,7 @@ impl<M: InstalledSpeculationPrimitives> SharedBackboneMechanisms for M {
     ) -> Result<Self::Output, Self::Error> {
         let tokens = M::causal_tokens(tokens)?;
         let scores = observe::<M, _>(Some(observer), |observer| {
-            model.attention_forward_with_observer(
-                &tokens,
-                None,
-                oi_kit_inference_core::decoding::AttentionInvocation::CAUSAL,
-                Some(&mut state.cache),
-                false,
-                &state.queue,
-                observer,
-            )
+            state.append(model, &tokens, observer)
         })?;
         Ok(InstalledCausalScores {
             scores,
@@ -449,7 +437,7 @@ impl<M: InstalledSpeculationPrimitives> SharedBackboneMechanisms for M {
     }
     fn evaluate_refinement(
         model: &mut Self::Model,
-        state: &mut Self::State,
+        state: &Self::State,
         canvas: &Token<M>,
         feedback: Option<&Refined<M>>,
         geometry: BlockRefinementGeometry,
@@ -465,12 +453,11 @@ impl<M: InstalledSpeculationPrimitives> SharedBackboneMechanisms for M {
             queue,
         )?;
         let scores = observe::<M, _>(observer, |observer| {
-            model.attention_forward_with_observer(
+            state.attend(
+                model,
                 &canvas,
                 feedback.as_ref(),
                 invocation,
-                Some(&mut state.cache),
-                false,
                 queue,
                 observer,
             )

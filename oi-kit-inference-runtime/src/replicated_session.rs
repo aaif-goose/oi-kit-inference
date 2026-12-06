@@ -2885,6 +2885,39 @@ where
         })
     }
 
+    fn scoped_attention_output<'a, O>(
+        &mut self,
+        input: A::Input<'a>,
+        pass: ExpertPass,
+        context: &B::Executor,
+        observer: &mut O,
+    ) -> Result<B::Tensor, ReplicatedTextSessionError<A::Error, M::PolicyError, M::Error>>
+    where
+        O: ActivationObserver<B::Tensor, A::Error> + ?Sized,
+    {
+        let mut scope = crate::state::AttentionReadScope::new();
+        let projection = self
+            .state
+            .scoped_attention(&mut scope)
+            .map_err(|error| ReplicatedTextSessionError::Contract(error.to_string()));
+        if D::PARTITIONED_SESSION {
+            let agreed = self.agree_cache_control_phase(
+                crate::DistributedExecutionPhase::PredictionTargetStatePreparation,
+                projection.is_ok(),
+                context,
+            )?;
+            if !agreed && projection.is_ok() {
+                return Err(ReplicatedTextSessionError::Contract(
+                    "a peer could not bind committed attention".into(),
+                ));
+            }
+        }
+        let owner = std::mem::replace(&mut self.state, projection?);
+        let result = self.sequence_output_with_observer(input, pass, context, observer);
+        self.state = owner;
+        result
+    }
+
     /// Encodes authoritative context through the ordinary residency and completion transaction.
     pub fn encode_block_context_with_observer<O>(
         &mut self,
@@ -2920,7 +2953,7 @@ where
         A: crate::generation::refinement::architecture::BlockRefinementArchitecture<B, M::State>,
         O: ActivationObserver<B::Tensor, A::Error> + ?Sized,
     {
-        self.sequence_output_with_observer(
+        self.scoped_attention_output(
             A::refinement_input(canvas, feedback, mask),
             pass,
             context,
@@ -3496,7 +3529,11 @@ where
                 "selected architecture rejects attention invocation".into(),
             )
         })?;
-        self.sequence_output_with_observer(input, pass, context, observer)
+        if invocation.cache_write == oi_kit_inference_core::decoding::CacheWritePolicy::Transient {
+            self.scoped_attention_output(input, pass, context, observer)
+        } else {
+            self.sequence_output_with_observer(input, pass, context, observer)
+        }
     }
 
     /// Runs ordinary unobserved causal prefill with a final-position readout

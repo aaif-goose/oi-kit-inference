@@ -125,7 +125,24 @@ impl LiveCacheReadSubmissionBackend for CandleCacheStorage {
         retention: impl Sized + 'static,
     ) -> Result<impl CacheReadSubmission, BackendFailure> {
         queue.check_healthy()?;
-        Ok(CandleSettlement::new(queue, retention))
+        Ok(CandleSettlement::read(queue, retention))
+    }
+}
+
+impl oi_kit_inference_core::cache::mechanisms::BlockAttentionStorage for CandleCacheStorage {
+    fn block_attention(
+        input: PagedAttentionOperands<'_, CandleTensor>,
+        geometry: PagedAttentionGeometry,
+        queue: &CandleContext,
+    ) -> Result<impl CacheAttentionAccumulator<CandleTensor, CandleContext>, BackendFailure> {
+        CandlePagedAttention::new(input, geometry, queue)
+    }
+    fn read_only_block_attention(
+        input: PagedAttentionOperands<'_, CandleTensor>,
+        geometry: PagedAttentionGeometry,
+        queue: &CandleContext,
+    ) -> Result<impl CacheAttentionAccumulator<CandleTensor, CandleContext>, BackendFailure> {
+        RetainedHeadScan::new(input, geometry, queue)
     }
 }
 
@@ -136,12 +153,278 @@ impl PagedKeyValueStorage for CandleCacheStorage {
         MechanismMemoryContract::unknown(invocation)
     }
 
-    fn paged_attention(
-        input: PagedAttentionOperands<'_, CandleTensor>,
+    fn paged_relative_attention(
+        input: &RelativeAttentionInput<'_, CandleTensor>,
         geometry: PagedAttentionGeometry,
         queue: &CandleContext,
     ) -> Result<impl CacheAttentionAccumulator<CandleTensor, CandleContext>, BackendFailure> {
         Self::device(queue)?;
+        CandlePagedAttention::relative(input, geometry, queue).map_err(BackendFailure::from_error)
+    }
+
+    fn indexed_positions(
+        input: &IndexedAttentionInput<'_, CandleTensor>,
+        batch: i32,
+        query: i32,
+        _: &CandleContext,
+    ) -> Result<Vec<Option<i32>>, BackendFailure> {
+        crate::attention::indexed_positions(input, batch, query).map_err(BackendFailure::from_error)
+    }
+
+    fn attend_indexed_row(
+        input: &IndexedAttentionInput<'_, CandleTensor>,
+        batch: i32,
+        query: i32,
+        slots: &[Option<i32>],
+        gathered: Option<[CandleTensor; 2]>,
+        queue: &CandleContext,
+    ) -> Result<CandleTensor, BackendFailure> {
+        crate::attention::attend_indexed_row(input, batch, query, slots, gathered, queue)
+            .map_err(BackendFailure::from_error)
+    }
+}
+
+/// Each score head borrows its original K/V head. A fixed sequence tile bounds
+/// dtype conversion and native reduction workspace independently of prefix length.
+pub(crate) fn resident_retained_attention(
+    request: oi_kit_inference_nn::AttentionRequest<'_, CandleTensor>,
+    queue: &CandleContext,
+) -> Result<CandleTensor, Error> {
+    request.validate()?;
+    let end = i64::from(request.keys.dim(2));
+    let mut scan = RetainedHeadScan::new(
+        PagedAttentionOperands {
+            queries: &request.queries,
+            scale: request.scale,
+            mask: request.mask,
+            sinks: request.sinks,
+            softcap: request.softcap,
+            arithmetic: request.arithmetic,
+        },
+        PagedAttentionGeometry {
+            query_start: end - 1,
+            context_end: end,
+            window: None,
+            prefix: 0,
+            transient_context_start: None,
+        },
+        queue,
+    )?;
+    for pass in 0..scan.scan().passes() {
+        if pass != 0 {
+            scan.begin_pass(pass, queue)?;
+        }
+        scan.accumulate(
+            CacheAttentionInput::RetainedTail,
+            0..end,
+            [&request.keys, &request.values],
+            queue,
+            (),
+        )?;
+    }
+    scan.finish(queue).map_err(Error::from)
+}
+
+struct RetainedHeadScan {
+    heads: Vec<CandlePagedAttention>,
+    inputs: CandleSettlement<Vec<Box<dyn std::any::Any>>>,
+}
+
+impl RetainedHeadScan {
+    fn new(
+        input: PagedAttentionOperands<'_, CandleTensor>,
+        geometry: PagedAttentionGeometry,
+        queue: &CandleContext,
+    ) -> Result<Self, BackendFailure> {
+        let heads = input.queries.dim(1);
+        if heads <= 0 || input.queries.dim(2) <= 0 {
+            return Err(BackendFailure::invalid_input(
+                "empty retained attention query",
+            ));
+        }
+        let mut scans = Vec::with_capacity(heads as usize);
+        for head in 0..heads {
+            let view = |t: &CandleTensor, axis| {
+                t.wrap_view(t.value.narrow(axis, head as usize, 1))
+                    .map_err(BackendFailure::from_error)
+            };
+            let q = view(input.queries, 1)?;
+            let mask = input
+                .mask
+                .map(|m| match m.shape().len().checked_sub(3) {
+                    Some(axis) if m.shape()[axis] > 1 => view(m, axis),
+                    _ => Ok(m.clone()),
+                })
+                .transpose()?;
+            let sink = input.sinks.map(|s| view(s, 0)).transpose()?;
+            scans.push(CandlePagedAttention::new(
+                PagedAttentionOperands {
+                    queries: &q,
+                    scale: input.scale,
+                    mask: mask.as_ref(),
+                    sinks: sink.as_ref(),
+                    softcap: input.softcap,
+                    arithmetic: input.arithmetic,
+                },
+                geometry,
+                queue,
+            )?);
+        }
+        Ok(Self {
+            heads: scans,
+            inputs: CandleSettlement::read(queue, Vec::new()),
+        })
+    }
+
+    fn tile(
+        &mut self,
+        page: Range<i64>,
+        selected: Range<i64>,
+        tensors: [&CandleTensor; 2],
+        queue: &CandleContext,
+    ) -> Result<u64, Error> {
+        let groups = tensors[0].dim(1) as usize;
+        let heads = self.heads.len();
+        if groups == 0 || !heads.is_multiple_of(groups) || tensors[0].dim(1) != tensors[1].dim(1) {
+            return Err(Error::backend("invalid retained K/V head count"));
+        }
+        let mut workspace = 0u64;
+        for (head, scan) in self.heads.iter_mut().enumerate() {
+            let group = head / (heads / groups);
+            let view = |t: &CandleTensor| t.wrap_view(t.value.narrow(1, group, 1));
+            let (k, v) = (view(tensors[0])?, view(tensors[1])?);
+            workspace = workspace.saturating_add(scan.accumulate_page(
+                page.clone(),
+                selected.clone(),
+                [&k, &v],
+                queue,
+            )?);
+        }
+        Ok(workspace)
+    }
+}
+
+impl CacheAttentionAccumulator<CandleTensor, CandleContext> for RetainedHeadScan {
+    fn scan(&self) -> AttentionScan {
+        self.heads[0].scan()
+    }
+    fn begin_pass(&mut self, pass: usize, queue: &CandleContext) -> Result<(), BackendFailure> {
+        for scan in &mut self.heads {
+            scan.begin_pass(pass, queue)?;
+        }
+        Ok(())
+    }
+    fn accumulate(
+        &mut self,
+        source: CacheAttentionInput,
+        positions: Range<i64>,
+        tensors: [&CandleTensor; 2],
+        queue: &CandleContext,
+        retention: impl Sized + 'static,
+    ) -> Result<u64, BackendFailure> {
+        let geometry = self.heads[0].geometry;
+        let mut scan_range = |range: Range<i64>| {
+            (range.start..range.end)
+                .step_by(32)
+                .try_fold(0u64, |peak, start| {
+                    self.tile(
+                        positions.clone(),
+                        start..(start + 32).min(range.end),
+                        tensors,
+                        queue,
+                    )
+                    .map(|bytes| peak.max(bytes))
+                })
+        };
+        let result = if let Some(start) = geometry.transient_context_start {
+            retained_page_ranges(positions.clone(), geometry.prefix, start)
+                .into_iter()
+                .try_fold(0, |peak, range| {
+                    scan_range(range).map(|bytes| peak.max(bytes))
+                })
+        } else {
+            scan_range(positions.clone())
+        };
+        let owner = (retention, tensors.map(Clone::clone));
+        if source == CacheAttentionInput::SealedPage {
+            // Release a page before admitting its successor. Failure fences the
+            // queue and preserves both the page lease and the partial reduction.
+            if let Err(error) = CandleSettlement::read(queue, owner).finish() {
+                queue.quarantine(std::mem::take(&mut self.heads));
+                return Err(error);
+            }
+        } else {
+            self.inputs.resources_mut().push(Box::new(owner));
+        }
+        result.map_err(BackendFailure::from_error)
+    }
+    fn finish(mut self, queue: &CandleContext) -> Result<CandleTensor, BackendFailure> {
+        let heads = self
+            .heads
+            .into_iter()
+            .map(|scan| Ok(scan.finish(queue)?.value))
+            .collect::<Result<Vec<_>, BackendFailure>>()?;
+        let output =
+            CandleTensor::wrap(NativeTensor::cat(&heads, 1)).map_err(BackendFailure::from_error)?;
+        self.inputs.resources_mut().push(Box::new(output.clone()));
+        self.inputs.finish()?;
+        Ok(output)
+    }
+}
+
+pub(crate) fn resident_relative_attention(
+    input: &RelativeAttentionInput<'_, CandleTensor>,
+    queue: &CandleContext,
+) -> Result<CandleTensor, Error> {
+    let start = i64::from(input.key_offset);
+    let end = start + i64::from(input.keys.dim(2));
+    let geometry = PagedAttentionGeometry {
+        query_start: i64::from(input.query_offset),
+        context_end: end,
+        window: input.window,
+        prefix: 0,
+        transient_context_start: None,
+    };
+    let mut attention = CandlePagedAttention::relative(input, geometry, queue)?;
+    for pass in 0..attention.scan().passes() {
+        if pass > 0 {
+            attention.begin_pass(pass, queue).map_err(Error::from)?;
+        }
+        attention.accumulate_page(start..end, start..end, [input.keys, input.values], queue)?;
+    }
+    attention.finish(queue).map_err(Error::from)
+}
+
+struct CandlePagedAttention {
+    queries: CandleTensor,
+    scale: f32,
+    mask: Option<CandleTensor>,
+    sinks: Option<CandleTensor>,
+    softcap: Option<f32>,
+    relative: Option<crate::attention::RelativeScores>,
+    output_dtype: DType,
+    arithmetic: oi_kit_inference_nn::AttentionArithmetic,
+    geometry: PagedAttentionGeometry,
+    rounded: bool,
+    bf16_scores: bool,
+    ordered: Option<OrderedAttention>,
+    partial: Option<SoftmaxPartial<CandleTensor>>,
+    value_pass: bool,
+    value: Option<NativeTensor>,
+}
+
+fn supports_paged_float(dtype: DType, queue: &CandleContext) -> bool {
+    matches!(dtype, DType::F16 | DType::BF16 | DType::F32)
+        || (dtype == DType::F64 && queue.placement().is_cpu())
+}
+
+impl CandlePagedAttention {
+    fn new(
+        input: PagedAttentionOperands<'_, CandleTensor>,
+        geometry: PagedAttentionGeometry,
+        queue: &CandleContext,
+    ) -> Result<Self, BackendFailure> {
+        CandleCacheStorage::device(queue)?;
         if !input.scale.is_finite()
             || input.scale <= 0.
             || input
@@ -209,85 +492,6 @@ impl PagedKeyValueStorage for CandleCacheStorage {
             value: None,
         })
     }
-
-    fn paged_relative_attention(
-        input: &RelativeAttentionInput<'_, CandleTensor>,
-        geometry: PagedAttentionGeometry,
-        queue: &CandleContext,
-    ) -> Result<impl CacheAttentionAccumulator<CandleTensor, CandleContext>, BackendFailure> {
-        Self::device(queue)?;
-        CandlePagedAttention::relative(input, geometry, queue).map_err(BackendFailure::from_error)
-    }
-
-    fn indexed_positions(
-        input: &IndexedAttentionInput<'_, CandleTensor>,
-        batch: i32,
-        query: i32,
-        _: &CandleContext,
-    ) -> Result<Vec<Option<i32>>, BackendFailure> {
-        crate::attention::indexed_positions(input, batch, query).map_err(BackendFailure::from_error)
-    }
-
-    fn attend_indexed_row(
-        input: &IndexedAttentionInput<'_, CandleTensor>,
-        batch: i32,
-        query: i32,
-        slots: &[Option<i32>],
-        gathered: Option<[CandleTensor; 2]>,
-        queue: &CandleContext,
-    ) -> Result<CandleTensor, BackendFailure> {
-        crate::attention::attend_indexed_row(input, batch, query, slots, gathered, queue)
-            .map_err(BackendFailure::from_error)
-    }
-}
-
-pub(crate) fn resident_relative_attention(
-    input: &RelativeAttentionInput<'_, CandleTensor>,
-    queue: &CandleContext,
-) -> Result<CandleTensor, Error> {
-    let start = i64::from(input.key_offset);
-    let end = start + i64::from(input.keys.dim(2));
-    let geometry = PagedAttentionGeometry {
-        query_start: i64::from(input.query_offset),
-        context_end: end,
-        window: input.window,
-        prefix: 0,
-        transient_context_start: None,
-    };
-    let mut attention = CandlePagedAttention::relative(input, geometry, queue)?;
-    for pass in 0..attention.scan().passes() {
-        if pass > 0 {
-            attention.begin_pass(pass, queue).map_err(Error::from)?;
-        }
-        attention.accumulate_page(start..end, start..end, [input.keys, input.values], queue)?;
-    }
-    attention.finish(queue).map_err(Error::from)
-}
-
-struct CandlePagedAttention {
-    queries: CandleTensor,
-    scale: f32,
-    mask: Option<CandleTensor>,
-    sinks: Option<CandleTensor>,
-    softcap: Option<f32>,
-    relative: Option<crate::attention::RelativeScores>,
-    output_dtype: DType,
-    arithmetic: oi_kit_inference_nn::AttentionArithmetic,
-    geometry: PagedAttentionGeometry,
-    rounded: bool,
-    bf16_scores: bool,
-    ordered: Option<OrderedAttention>,
-    partial: Option<SoftmaxPartial<CandleTensor>>,
-    value_pass: bool,
-    value: Option<NativeTensor>,
-}
-
-fn supports_paged_float(dtype: DType, queue: &CandleContext) -> bool {
-    matches!(dtype, DType::F16 | DType::BF16 | DType::F32)
-        || (dtype == DType::F64 && queue.placement().is_cpu())
-}
-
-impl CandlePagedAttention {
     fn compute_dtype(&self) -> DType {
         if self.queries.value.dtype() == DType::F64
             && self.arithmetic == oi_kit_inference_nn::AttentionArithmetic::Fused
@@ -405,7 +609,13 @@ impl CandlePagedAttention {
         let start = (selected.start - page.start) as usize;
         let offset = selected.start;
         let select = |tensor: &CandleTensor, dtype| {
-            let slice = tensor.value.narrow(2, start, width)?.to_dtype(dtype)?;
+            let slice = tensor.value.narrow(2, start, width)?;
+            if slice.dtype() != dtype {
+                oi_kit_inference_core::cache::copy_profiling::record_conversion(|| {
+                    (slice.elem_count() * dtype.size_in_bytes()) as u64
+                });
+            }
+            let slice = slice.to_dtype(dtype)?;
             crate::tensor::expand_attention_heads(&slice, heads)
         };
         let (scores, visible, values) = (|| -> candle_core::Result<_> {

@@ -324,6 +324,17 @@ where
 }
 
 impl<M: HybridCacheStorage> AttentionCache<M::Value> for HybridLayerState<M> {
+    fn retain_attention(
+        &self,
+        k: &M::Value,
+        v: &M::Value,
+        queue: &M::Queue,
+    ) -> Result<oi_kit_inference_nn::RetainedAttention<M::Value>, ComputeError> {
+        match &self.attention {
+            Some(HybridAttentionState::KeyValue(c)) => c.retain_attention(k, v, queue),
+            _ => Err(ComputeError::backend("layer lacks attention history")),
+        }
+    }
     fn uses_blockwise_attention(&self) -> bool {
         match self.attention.as_ref() {
             Some(HybridAttentionState::KeyValue(cache)) => {
@@ -416,11 +427,11 @@ impl<M: HybridCacheStorage> oi_kit_inference_nn::ReadOnlyAttentionCache<M::Value
     for HybridLayerState<M>
 {
     fn attention_with_transient(
-        &mut self,
+        &self,
         request: AttentionRequest<'_, M::Value>,
         stream: &M::Queue,
     ) -> Result<M::Value, ComputeError> {
-        match self.attention.as_mut() {
+        match self.attention.as_ref() {
             Some(HybridAttentionState::KeyValue(cache)) => {
                 oi_kit_inference_nn::ReadOnlyAttentionCache::attention_with_transient(
                     cache, request, stream,
@@ -631,9 +642,10 @@ impl<M: HybridCacheStorage> HybridState<M> {
         self.layers
             .iter()
             .try_fold(0, |bound, layer| match &layer.attention {
-                None | Some(HybridAttentionState::KeyValue(KeyValueLayerState::Stateless)) => {
-                    Some(bound)
-                }
+                None
+                | Some(HybridAttentionState::KeyValue(
+                    KeyValueLayerState::Committed(_) | KeyValueLayerState::Stateless,
+                )) => Some(bound),
                 Some(HybridAttentionState::KeyValue(KeyValueLayerState::Device(cache))) => {
                     Some(bound.max(cache.continuation_capacity_bound(additional)?))
                 }
@@ -657,7 +669,9 @@ impl<M: HybridCacheStorage> HybridState<M> {
                 && match &layer.attention {
                     None
                     | Some(HybridAttentionState::KeyValue(
-                        KeyValueLayerState::Stateless | KeyValueLayerState::Device(_),
+                        KeyValueLayerState::Committed(_)
+                        | KeyValueLayerState::Stateless
+                        | KeyValueLayerState::Device(_),
                     )) => true,
                     Some(HybridAttentionState::KeyValue(KeyValueLayerState::Paged(cache))) => {
                         self.manager.as_ref().is_some_and(|manager| {
@@ -1358,6 +1372,40 @@ where
     B: NeuralBackend<Tensor = M::Value>,
     M: HybridCacheStorage,
 {
+    fn scoped_attention(&self, scope: &mut super::AttentionReadScope) -> Result<Self, StateError> {
+        let layers = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| {
+                let attention = match &layer.attention {
+                    Some(HybridAttentionState::KeyValue(cache)) => Some(
+                        HybridAttentionState::KeyValue(cache.scoped_attention(scope)),
+                    ),
+                    None => None,
+                    Some(_) => {
+                        return Err(StateError::InvalidAdvance(
+                            "committed attention requires a K/V publisher".into(),
+                        ))
+                    }
+                };
+                Ok(HybridLayerState {
+                    attention,
+                    fixed: Default::default(),
+                    fixed_offset: layer.fixed_offset,
+                    streams: LayerAppendStreams::new(index, &[], None, None)
+                        .map_err(|e| StateError::InvalidAdvance(e.to_string()))?,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            layers,
+            layout: self.layout.clone(),
+            global_layer_start: self.global_layer_start,
+            manager: None,
+        })
+    }
+
     type RetainedValues<'a> = std::vec::IntoIter<&'a M::Value>;
 
     fn layout(&self) -> &StateLayout {

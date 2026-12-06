@@ -348,7 +348,7 @@ pub trait SharedBackboneMechanisms: AutoregressiveMechanisms {
     /// Invokes the selected workspace with already prepared native values.
     fn evaluate_refinement(
         model: &mut Self::Model,
-        prefix: &mut Self::State,
+        prefix: &Self::State,
         canvas: &<Self::Refinement as RefinementBackend>::Token,
         feedback: Option<&<Self::Refinement as RefinementBackend>::Logits>,
         geometry: BlockRefinementGeometry,
@@ -403,9 +403,8 @@ impl<I, O, R> SharedBackboneInput<I, O, R> {
     }
 }
 
-/// Settled causal prefix and the proposal stream at its commitment boundary.
-pub struct SharedBackboneSeed<C, O, R, F> {
-    prefix: C,
+/// Numerical and proposal streams at a settled target boundary.
+pub struct SharedBackboneSeed<O, R, F> {
     options: O,
     randomness: R,
     refinement_randomness: R,
@@ -413,10 +412,9 @@ pub struct SharedBackboneSeed<C, O, R, F> {
     activations: Option<crate::capture::SpeculativeActivationCheckpoint>,
     refinement: Option<F>,
 }
-impl<C: Clone, O: Clone, R: Clone, F: Clone> Clone for SharedBackboneSeed<C, O, R, F> {
+impl<O: Clone, R: Clone, F: Clone> Clone for SharedBackboneSeed<O, R, F> {
     fn clone(&self) -> Self {
         Self {
-            prefix: self.prefix.clone(),
             options: self.options.clone(),
             randomness: self.randomness.clone(),
             refinement_randomness: self.refinement_randomness.clone(),
@@ -478,18 +476,15 @@ impl<'a, M: SharedBackboneMechanisms> SharedBackboneExecutor<'a, M> {
     /// Resumes drafting from the retained canonical prefix without re-encoding context.
     pub fn resume_seed(
         &self,
-        saved: M::Checkpoint,
         options: SharedBackboneDraftOptions,
         randomness: M::ProposalRandomness,
         refinement_randomness: M::ProposalRandomness,
     ) -> SharedBackboneSeed<
-        M::Checkpoint,
         SharedBackboneDraftOptions,
         M::ProposalRandomness,
         SharedRefinementState<M>,
     > {
         SharedBackboneSeed {
-            prefix: saved,
             options,
             randomness,
             refinement_randomness,
@@ -649,6 +644,7 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
     }
     fn refine_block<'a>(
         &mut self,
+        cache: &Self::Cache,
         state: &mut Self::TargetState,
         next_logits: &Self::Logits,
         committed: &[u32],
@@ -668,7 +664,7 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
         }
         execution::refine::<M>(
             self.model,
-            &state.prefix,
+            cache,
             next_logits,
             committed,
             policy,
@@ -692,7 +688,6 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
     type Input = SharedBackboneInput<M::Input, SharedBackboneDraftOptions, M::ProposalRandomness>;
     type Cache = M::State;
     type TargetState = SharedBackboneSeed<
-        M::Checkpoint,
         SharedBackboneDraftOptions,
         M::ProposalRandomness,
         SharedRefinementState<M>,
@@ -746,7 +741,6 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
         Ok(SpeculativePrefill::new(
             M::logits(&output, count - 1, context)?,
             SharedBackboneSeed {
-                prefix: M::checkpoint(cache)?,
                 randomness: input.randomness,
                 refinement_randomness: input.refinement_randomness,
                 options: input.options,
@@ -760,6 +754,7 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
 
     fn begin_proposal<'context>(
         &mut self,
+        cache: &Self::Cache,
         seed: &Self::TargetState,
         last_token: u32,
         capacity: usize,
@@ -781,7 +776,7 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
         } else {
             execution::draft::<M>(
                 self.model,
-                &seed.prefix,
+                cache,
                 last_token,
                 capacity,
                 &seed.options,
@@ -942,7 +937,6 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
         };
         Ok(SpeculativeCommit::new(
             SharedBackboneSeed {
-                prefix: M::checkpoint(cache)?,
                 randomness: draft.randomness,
                 refinement_randomness: draft.refinement_randomness,
                 options: draft.options,
@@ -996,9 +990,8 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
                     draft: None,
                     embedded: None,
                     parameter_conversions: None,
-                    seed_bytes: M::checkpoint_retained_bytes(&seed.prefix).and_then(|bytes| {
-                        bytes
-                            .checked_add(M::proposal_randomness_bytes(&seed.randomness)?)?
+                    seed_bytes: (|| {
+                        M::proposal_randomness_bytes(&seed.randomness)?
                             .checked_add(M::proposal_randomness_bytes(
                                 &seed.refinement_randomness,
                             )?)?
@@ -1007,7 +1000,7 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
                                 M::refinement_state_estimate(state)
                                     .map(|estimate| estimate.retained_bytes)
                             })?)
-                    }),
+                    })(),
                 }
             }),
         )
@@ -1035,18 +1028,15 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
             }),
             M::refinement_state_estimate,
         )?;
-        let seed = M::estimate(&seed.prefix)?;
         Some(oi_kit_inference_core::execution_control::SnapshotEstimate {
             retained_bytes: cache
                 .retained_bytes
-                .checked_add(seed.retained_bytes)?
                 .checked_add(randomness)?
                 .checked_add(options)?
                 .checked_add(authority)?
                 .checked_add(refinement.retained_bytes)?,
             copy_bytes: cache
                 .copy_bytes
-                .checked_add(seed.copy_bytes)?
                 .checked_add(randomness)?
                 .checked_add(options)?
                 .checked_add(authority)?

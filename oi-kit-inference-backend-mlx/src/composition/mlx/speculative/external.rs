@@ -122,18 +122,6 @@ impl ExternalAssistantOperators for MlxExternalAssistantMechanisms {
         }
     }
 
-    fn shared_prefix(
-        value: &Self::Tensor,
-        cache_len: i32,
-        stream: &Stream,
-    ) -> Result<Self::Tensor, Self::Error> {
-        let retained = value.as_array().dim(-2).min(cache_len);
-        value
-            .as_array()
-            .try_index_device((.., .., ..retained, ..), stream)
-            .map(MlxTensor::from_array)
-    }
-
     fn token_prefix(
         value: &Self::Tensor,
         end: usize,
@@ -162,6 +150,37 @@ impl ExternalAssistantOperators for MlxExternalAssistantMechanisms {
 
     fn can_share_tensor(_: &MlxTensor, _: &Stream) -> bool {
         true
+    }
+
+    fn attention_copy_layout(
+        _: &Stream,
+        _: &Stream,
+    ) -> oi_kit_inference_core::speculative::AttentionCopyLayout {
+        oi_kit_inference_core::speculative::AttentionCopyLayout::Direct
+    }
+
+    fn copy_attention_tensor(
+        value: &MlxTensor,
+        _: &Stream,
+        destination: &Stream,
+        owner: impl std::any::Any,
+    ) -> Result<(MlxTensor, oi_kit_inference_core::input::TensorCopyTraffic), Exception> {
+        use oi_kit_inference_core::cache::mechanisms::{
+            CacheReadSubmission, LiveCacheReadSubmissionBackend,
+        };
+        let scope = MlxCacheBackend::begin_cache_read(destination, owner)
+            .map_err(Exception::from_source)?;
+        let result = Self::copy_tensor(value, destination)?;
+        scope.settle().map_err(Exception::from_source)?;
+        let bytes = result.as_array().nbytes() as u64;
+        Ok((
+            result,
+            oi_kit_inference_core::input::TensorCopyTraffic {
+                destination_bytes: bytes,
+                transport_bytes: bytes,
+                ..Default::default()
+            },
+        ))
     }
 
     fn copy_tensor(value: &MlxTensor, destination: &Stream) -> Result<MlxTensor, Exception> {
