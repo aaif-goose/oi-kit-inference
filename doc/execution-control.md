@@ -658,6 +658,33 @@ rotary arrays in a branch-local catalog and copy the mutable tail. These copies
 use the same snapshot and branch machinery as ordinary KV and fixed recurrent state; copying a cache
 does not itself establish support for an embedded prediction executor.
 
+A conditioned proposal is bound to the identity of the target publication at
+the last incorporated input. Each target advancement creates a fresh identity.
+Snapshots retain that identity together with their cache and conditioning.
+Restoring both halves allows resumption, including after a same-length branch
+exchange. The next append on either sibling creates a distinct publication.
+Verification checks both its starting checkpoint and its ending publication
+before committing. A speculative suffix has private state until resolution.
+
+Gemma 4 snapshots retain immutable attention reads and independently copy the
+hidden seed. A split-stream optimistic branch keeps its original publication
+while verification advances. The scheduler settles work and resolves promotion
+against the accepted tokens and bonus before the branch can contribute output.
+Tensor replacements on committed K/V apply to the private seed after accepted
+prefix reconciliation. Only the selected publication is materialized. Changing
+one publisher leaves the other publisher on its selected storage path. Read
+traffic includes work during initial conditioning and reconciliation as well as
+proposal handoff. Simultaneously observed publishers keep their dense results
+charged while the next selected range is packed, including across draft rounds.
+Unsettled reads retain their reservations through queue recovery. Raw speculative
+logit captures admit one decision row even when refinement evaluates a full canvas. A dense tail alias retains the
+original tail charge even after its publisher is destroyed. Transfers acquire
+source, in-flight and destination allowances. An assistant on a shared backbone
+receives only scoped transient-attention operations, including during ordinary
+and controlled refinement. Escaped cursor clones expire when the invocation
+returns. Snapshot and branch accounting retain the normal
+scope-wide cumulative limits.
+
 MLX supports reusable external Gemma 4 and Muse Glimmer/DFlash checkpoints when
 the target storage, sampler and semantic state provide complete isolated-copy
 estimates. Complete embedded V3 and V4 sequential/DSpark snapshots also copy the

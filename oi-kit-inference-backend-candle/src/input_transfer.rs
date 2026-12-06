@@ -96,12 +96,31 @@ pub(crate) fn copy_tensor(
     value: &CandleTensor,
     context: &CandleContext,
 ) -> Result<CandleTensor, BackendFailure> {
+    copy_tensor_with_traffic(value, context).map(|(tensor, _)| tensor)
+}
+
+pub(crate) fn copy_tensor_with_traffic(
+    value: &CandleTensor,
+    context: &CandleContext,
+) -> Result<
+    (
+        CandleTensor,
+        oi_kit_inference_core::input::TensorCopyTraffic,
+    ),
+    BackendFailure,
+> {
     context.check_healthy()?;
     let compacted = value.independent_copy().map_err(BackendFailure::from_error);
     CandleContext::settle_roots(std::iter::once(value).chain(compacted.as_ref().ok()))?;
     let compacted = compacted?;
+    let bytes =
+        |t: &candle_core::Tensor| (t.elem_count() as u64) * t.dtype().size_in_bytes() as u64;
+    let mut traffic = oi_kit_inference_core::input::TensorCopyTraffic {
+        destination_bytes: bytes(&compacted.value),
+        ..Default::default()
+    };
     if compacted.value.device().same_device(&context.device) {
-        return Ok(compacted);
+        return Ok((compacted, traffic));
     }
     // The compact temporary guarantees that a view copies only its own extent.
     let staged = compacted
@@ -110,6 +129,20 @@ pub(crate) fn copy_tensor(
         .map_err(BackendFailure::from_error);
     CandleContext::settle_roots([&compacted])?;
     let staged = staged?;
+    traffic.source_workspace_bytes = bytes(&compacted.value);
+    if !compacted.value.device().is_cpu() {
+        traffic.transport_bytes = bytes(&staged);
+        if compacted.value.device().is_metal() {
+            let capacity = bytes(&staged)
+                .checked_next_power_of_two()
+                .ok_or_else(|| BackendFailure::invalid_input("readback extent overflow"))?;
+            traffic.source_workspace_bytes = capacity;
+            traffic.host_workspace_bytes = capacity;
+        }
+        if !context.device.is_cpu() {
+            traffic.host_workspace_bytes += bytes(&staged);
+        }
+    }
     let mut settlement = crate::device::CandleSettlement::new(context, (compacted, staged, None));
     let (_, staged, _) = settlement.resources();
     let mut copied = CandleTensor::wrap(
@@ -118,8 +151,11 @@ pub(crate) fn copy_tensor(
             .map(|value| value.detach()),
     )
     .map_err(BackendFailure::from_error)?;
+    if !context.device.is_cpu() {
+        traffic.transport_bytes += bytes(&copied.value);
+    }
     copied.boolean = value.boolean;
     settlement.resources_mut().2 = Some(copied);
     let (_, _, copied) = settlement.finish()?;
-    Ok(copied.expect("settled prepared input copy"))
+    Ok((copied.expect("settled prepared input copy"), traffic))
 }

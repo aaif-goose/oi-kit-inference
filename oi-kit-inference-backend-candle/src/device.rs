@@ -62,6 +62,19 @@ impl CandlePlacement {
         matches!(self, Self::Metal(_))
     }
 
+    pub(crate) fn attention_copy_to(
+        self,
+        destination: Self,
+    ) -> oi_kit_inference_core::speculative::AttentionCopyLayout {
+        use oi_kit_inference_core::speculative::AttentionCopyLayout::*;
+        match (self.is_metal(), self.is_cpu(), destination.is_cpu()) {
+            (true, _, true) => CompactReadback,
+            (true, _, false) => CompactReadbackViaHost,
+            (_, true, _) | (_, _, true) => Compact,
+            _ => CompactViaHost,
+        }
+    }
+
     pub(crate) const fn is_cpu(self) -> bool {
         matches!(self, Self::Cpu)
     }
@@ -152,15 +165,39 @@ impl CandleContext {
         })
     }
 
+    /// Settles this read on its own FIFO. Native completion checks all the
+    /// command buffers covered by the read, including earlier failed buffers.
+    fn finish_read(&self) -> Result<(), BackendFailure> {
+        if self.device.is_metal() {
+            oi_kit_inference_core::cache::copy_profiling::record_read_completion();
+        }
+        self.synchronize()
+    }
+
     pub(crate) fn synchronize_device(device: &Device) -> candle_core::Result<()> {
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        if device.is_metal() {
-            // Candle takes the in-flight command buffers out of its queue before
-            // waiting. A second waiter must not mistake that for an idle queue.
-            static METAL_WAIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _wait = METAL_WAIT
-                .lock()
-                .map_err(|_| candle_core::Error::Msg("Candle Metal wait lock poisoned".into()))?;
+        if let Device::Metal(metal) = device {
+            use std::{
+                collections::HashMap,
+                sync::{LazyLock, Mutex, Weak},
+            };
+            // Candle takes the in-flight list from the native queue before it
+            // waits. Serialize consumers of that list only on the same queue.
+            type Waiters = HashMap<candle_core::metal_backend::DeviceId, Weak<Mutex<()>>>;
+            static QUEUES: LazyLock<Mutex<Waiters>> = LazyLock::new(Mutex::default);
+            let poisoned = || candle_core::Error::Msg("Candle Metal wait lock poisoned".into());
+            let queue = {
+                let mut queues = QUEUES.lock().map_err(|_| poisoned())?;
+                queues.retain(|_, wait| wait.strong_count() != 0);
+                if let Some(wait) = queues.get(&metal.id()).and_then(Weak::upgrade) {
+                    wait
+                } else {
+                    let wait = Arc::new(Mutex::new(()));
+                    queues.insert(metal.id(), Arc::downgrade(&wait));
+                    wait
+                }
+            };
+            let _wait = queue.lock().map_err(|_| poisoned())?;
             return device.synchronize();
         }
         device.synchronize()
@@ -261,6 +298,7 @@ impl CandleContext {
 
 /// Keeps resources and their authority alive until the configured device settles.
 pub(crate) struct CandleSettlement<R: 'static> {
+    read: bool,
     pub(crate) queue: CandleContext,
     resources: Option<R>,
 }
@@ -268,11 +306,17 @@ pub(crate) struct CandleSettlement<R: 'static> {
 impl<R: 'static> CandleSettlement<R> {
     pub(crate) fn new(queue: &CandleContext, resources: R) -> Self {
         Self {
+            read: false,
             queue: queue.clone(),
             resources: Some(resources),
         }
     }
 
+    pub(crate) fn read(queue: &CandleContext, resources: R) -> Self {
+        let mut scope = Self::new(queue, resources);
+        scope.read = true;
+        scope
+    }
     pub(crate) fn resources(&self) -> &R {
         self.resources.as_ref().expect("live native scope")
     }
@@ -282,7 +326,12 @@ impl<R: 'static> CandleSettlement<R> {
     }
 
     pub(crate) fn settle(&mut self) -> Result<(), BackendFailure> {
-        if let Err(error) = self.queue.synchronize() {
+        let result = if self.read {
+            self.queue.finish_read()
+        } else {
+            self.queue.synchronize()
+        };
+        if let Err(error) = result {
             if let Some(resources) = self.resources.take() {
                 self.queue.quarantine(resources);
             }

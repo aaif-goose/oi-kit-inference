@@ -64,23 +64,34 @@ pub fn external_assistant_capture_request(
         .checked_sub(1)
         .ok_or_else(|| "Gemma 4 assistant target has no decoder layer".to_owned())?;
     let mut seen = std::collections::BTreeSet::new();
-    let policies = compatibility
+    let sources = compatibility
         .target_publisher_layers()
         .iter()
         .filter(|&&layer| seen.insert(layer))
         .map(|&layer| {
-            target
+            let publisher = target
                 .text
                 .layer_schedule
                 .get(layer)
-                .expect("compatibility proof validated the publisher")
-                .attention
+                .expect("validated publisher");
+            oi_kit_inference_runtime::speculative::CommittedAttentionSource {
+                layer,
+                key_path: format!("model.language_model.layers.{layer}.shared_attention.keys")
+                    .into(),
+                value_path: format!("model.language_model.layers.{layer}.shared_attention.values")
+                    .into(),
+                policy: publisher.attention,
+                key_value_heads: publisher.num_key_value_heads.get() as i32,
+                head_dim: publisher.head_dim.get() as i32,
+            }
         })
         .collect();
-    Ok(ExternalPredictionCaptureRequest::SharedAttention {
-        final_hidden_path: format!("model.language_model.layers.{last}.output"),
-        policies,
-    })
+    Ok(
+        ExternalPredictionCaptureRequest::FinalHiddenWithAttentionReads {
+            final_hidden_path: format!("model.language_model.layers.{last}.output"),
+            sources,
+        },
+    )
 }
 
 /// Pinned text and media resources; selected partitions omit unowned roles.
@@ -513,6 +524,25 @@ where
         self.args.clone()
     }
 
+    fn resident_prefill_boundaries(
+        _config: &Self::AdmissionConfig,
+        input: PreparedCompositeInput<'_, B::Tensor, Self::InputPartPlan>,
+    ) -> Vec<usize> {
+        // Explicit text parts are causal, so each can be submitted directly
+        // at the preceding part's absolute offset. Media visibility spans may
+        // cross part boundaries and retain their whole-input mask.
+        let parts = input.admitted().parts();
+        if parts.len() > 1
+            && parts
+                .iter()
+                .all(|p| matches!(p, Gemma4InputPartPlan::TextTokens { .. }))
+        {
+            (1..=parts.len()).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn supports_external_assistant(_config: &Self::AdmissionConfig) -> bool {
         true
     }
@@ -761,8 +791,9 @@ where
         request: &ExternalPredictionCaptureRequest,
     ) -> Result<Option<Vec<String>>, Self::Error> {
         match request {
-            ExternalPredictionCaptureRequest::SharedAttention {
-                final_hidden_path, ..
+            ExternalPredictionCaptureRequest::FinalHiddenWithAttentionReads {
+                final_hidden_path,
+                ..
             } => Ok(Some(vec![final_hidden_path.clone()])),
             _ => Ok(None),
         }
@@ -770,10 +801,14 @@ where
 
     fn external_prediction_capture(
         request: &ExternalPredictionCaptureRequest,
+        state: &mut S,
+        context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         forward: &Self::ForwardContext,
         observed: Vec<B::Tensor>,
     ) -> Result<Option<ExternalPredictionTargetCapture<B::Tensor>>, Self::Error> {
-        let ExternalPredictionCaptureRequest::SharedAttention { policies, .. } = request else {
+        let ExternalPredictionCaptureRequest::FinalHiddenWithAttentionReads { sources, .. } =
+            request
+        else {
             return Ok(None);
         };
         let [hidden]: [B::Tensor; 1] = observed.try_into().map_err(|observed: Vec<_>| {
@@ -782,24 +817,39 @@ where
                 observed.len()
             ))
         })?;
-        let shared_kv = policies
+        let end = forward
+            .position_offset
+            .checked_add(hidden.dim(1))
+            .ok_or_else(|| Error::backend("attention frontier overflow"))?;
+        let reads = sources
             .iter()
-            .map(|policy| {
-                let (keys, values) =
-                    forward
-                        .shared_attention_states()
-                        .get(policy)
-                        .ok_or_else(|| {
-                            Error::backend(format!(
-                                "missing assistant attention publication {policy:?}"
-                            ))
-                        })?;
-                Ok((*policy, keys.clone(), values.clone()))
+            .map(|source| {
+                let (keys, values) = forward
+                    .shared
+                    .get(&source.policy)
+                    .ok_or_else(|| Error::backend("missing declared attention publisher"))?;
+                let cache = state.layer(source.layer).map_err(Error::backend)?;
+                if cache.offset() != end
+                    || keys.shape().len() != 4
+                    || keys.dim(1) != source.key_value_heads
+                    || keys.dim(3) != source.head_dim
+                    || keys.shape() != values.shape()
+                    || cache.max_size() != source.policy.window().map(|w| w.get() as i32)
+                {
+                    return Err(Error::backend(
+                        "attention publisher differs from declared geometry or input frontier",
+                    ));
+                }
+                Ok((
+                    source.clone(),
+                    cache.retain_attention(keys, values, context)?,
+                ))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Some(
-            ExternalPredictionTargetCapture::HiddenWithSharedAttention { hidden, shared_kv },
-        ))
+        Ok(Some(ExternalPredictionTargetCapture::FinalHidden {
+            hidden,
+            reads,
+        }))
     }
 
     fn external_prediction_target_operation(
@@ -866,12 +916,6 @@ pub struct ForwardContext<T> {
 }
 
 impl<T> ForwardContext<T> {
-    /// Pass-local key/value publications consumed by shared-state layers and
-    /// external assistants.
-    pub fn shared_attention_states(&self) -> &SharedAttentionStates<T> {
-        &self.shared
-    }
-
     /// Returns the decoder-wide per-layer input tensor transported between
     /// pipeline stages, when the checkpoint declares one.
     pub fn pipeline_per_layer_inputs(&self) -> Option<&T> {
@@ -2050,7 +2094,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                         .layer(self.attention_state_ordinal(index, state.layout().len())?)
                         .map_err(Error::backend)?,
                 ),
-                shared: &mut forward.shared,
+                shared: crate::gemma4::AttentionPublications::Invocation(&mut forward.shared),
                 per_layer_input: per_layer_input.as_ref(),
                 rotary_position: Some(RotaryPosition::Offset(forward.position_offset)),
             },
@@ -2090,7 +2134,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                         .layer(self.attention_state_ordinal(index, state.layout().len())?)
                         .map_err(Error::backend)?,
                 ),
-                shared: &mut forward.shared,
+                shared: crate::gemma4::AttentionPublications::Invocation(&mut forward.shared),
                 per_layer_input: per_layer_input.as_ref(),
                 rotary_position: Some(RotaryPosition::Offset(forward.position_offset)),
             },
@@ -2156,7 +2200,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                         .layer(self.attention_state_ordinal(index, state.layout().len())?)
                         .map_err(Error::backend)?,
                 ),
-                shared: &mut forward.shared,
+                shared: crate::gemma4::AttentionPublications::Invocation(&mut forward.shared),
                 per_layer_input: per_layer_input.as_ref(),
                 rotary_position: Some(RotaryPosition::Offset(forward.position_offset)),
             },
@@ -3024,7 +3068,9 @@ where
                                 .layer(self.attention_state_ordinal(index, state.layout().len())?)
                                 .map_err(Error::backend)?,
                         ),
-                        shared: &mut forward.shared,
+                        shared: crate::gemma4::AttentionPublications::Invocation(
+                            &mut forward.shared,
+                        ),
                         per_layer_input: per_layer_input.as_ref(),
                         rotary_position: Some(RotaryPosition::Offset(forward.position_offset)),
                     },

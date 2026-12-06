@@ -11,7 +11,7 @@ pub trait ReadOnlyAttentionCache<T: Tensor>: AttentionCache<T> {
     /// Attends to retained context followed by the request's transient keys and
     /// values. The caller supplies the complete positional visibility mask.
     fn attention_with_transient(
-        &mut self,
+        &self,
         request: AttentionRequest<'_, T>,
         context: &T::Context,
     ) -> Result<T, Error>;
@@ -23,12 +23,12 @@ pub trait ReadOnlyAttentionCache<T: Tensor>: AttentionCache<T> {
 /// following attention invocation reads the owner's context without advancing
 /// it. This view owns no tensors, does not clone a cache, and cannot publish KV.
 pub struct ReadOnlyCache<'a, C> {
-    owner: &'a mut C,
+    owner: &'a C,
 }
 
 impl<'a, C> ReadOnlyCache<'a, C> {
-    /// Borrows a cache exclusively for one read-only invocation.
-    pub fn new(owner: &'a mut C) -> Self {
+    /// Borrows a cache for one read-only invocation.
+    pub fn new(owner: &'a C) -> Self {
         Self { owner }
     }
 }
@@ -47,7 +47,9 @@ impl<T: Tensor, C: ReadOnlyAttentionCache<T>> AttentionCache<T> for ReadOnlyCach
     }
 
     fn uses_blockwise_attention(&self) -> bool {
-        self.owner.uses_blockwise_attention()
+        // The returned operands contain only transient positions. Even a resident
+        // owner scans additional keys, so callers must preserve the full mask.
+        true
     }
 
     fn update_for_attention(

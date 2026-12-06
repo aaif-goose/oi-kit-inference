@@ -97,12 +97,6 @@ pub trait ExternalAssistantOperators: Sized + 'static {
         maximum: i32,
         queue: &Queue<Self>,
     ) -> Result<Self::Tensor, Self::Error>;
-    /// Slices the supplied shared attention tensor.
-    fn shared_prefix(
-        value: &Self::Tensor,
-        length: i32,
-        queue: &Queue<Self>,
-    ) -> Result<Self::Tensor, Self::Error>;
     /// Slices the supplied token tensor.
     fn token_prefix(
         value: &Self::Tensor,
@@ -119,6 +113,18 @@ pub trait ExternalAssistantOperators: Sized + 'static {
     fn tensor_root(value: &Self::Tensor) -> &<<Self::Capture as SpeculativeCapturePrimitives>::Queues as SpeculativeQueueMechanisms>::Root;
     /// Reports whether the destination queue can use the original tensor storage.
     fn can_share_tensor(value: &Self::Tensor, destination: &Queue<Self>) -> bool;
+    /// Exact native temporary layout for this pair of bound contexts.
+    fn attention_copy_layout(
+        source: &Queue<Self>,
+        destination: &Queue<Self>,
+    ) -> crate::speculative::AttentionCopyLayout;
+    /// Keeps physical admission through successful completion or native recovery.
+    fn copy_attention_tensor(
+        value: &Self::Tensor,
+        source: &Queue<Self>,
+        destination: &Queue<Self>,
+        owner: impl std::any::Any,
+    ) -> Result<(Self::Tensor, crate::input::TensorCopyTraffic), Self::Error>;
     /// Settles a copy on the specified destination.
     fn copy_tensor(
         value: &Self::Tensor,

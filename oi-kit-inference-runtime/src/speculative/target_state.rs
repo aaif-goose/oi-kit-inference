@@ -11,6 +11,10 @@ use oi_kit_inference_nn::NeuralBackend;
 use crate::{executable_binding::text_invocation::TextPredictionLane, state::PortableTextState};
 
 trait ErasedPredictionTarget<C: CacheTensorStorage>: Any {
+    fn scoped_attention(
+        &self,
+        scope: &mut crate::state::AttentionReadScope,
+    ) -> Result<Box<dyn ErasedPredictionTarget<C>>, BackendFailure>;
     fn roots(&self) -> Vec<&C::Tensor>;
     fn checkpoint(&self) -> Result<Box<dyn ErasedPredictionTarget<C>>, BackendFailure>;
     fn fork(&self, queue: &C::Queue) -> Result<Box<dyn ErasedPredictionTarget<C>>, BackendFailure>;
@@ -37,6 +41,19 @@ where
     C: CacheTensorStorage,
     S: PortableTextState<B, C> + 'static,
 {
+    fn scoped_attention(
+        &self,
+        scope: &mut crate::state::AttentionReadScope,
+    ) -> Result<Box<dyn ErasedPredictionTarget<C>>, BackendFailure> {
+        Ok(Box::new(Self {
+            state: self
+                .state
+                .scoped_attention(scope)
+                .map_err(BackendFailure::from_error)?,
+            backend: PhantomData,
+        }))
+    }
+
     fn roots(&self) -> Vec<&C::Tensor> {
         self.state.retained_arrays()
     }
@@ -117,6 +134,13 @@ impl<B, C: CacheTensorStorage, E> PortablePredictionTargetState<B, C, E> {
         self.state
             .as_deref()
             .ok_or_else(|| invalid_state("prediction target state is active"))
+    }
+
+    pub(super) fn scoped_attention(
+        &self,
+        scope: &mut crate::state::AttentionReadScope,
+    ) -> Result<Self, BackendFailure> {
+        self.state()?.scoped_attention(scope).map(Self::new)
     }
 
     pub(super) fn retained_tensors(&self) -> Result<Vec<&C::Value>, BackendFailure> {

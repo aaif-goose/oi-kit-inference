@@ -226,7 +226,7 @@ where
         BackendFailure,
     > {
         super::memory_observation::model(
-            state.cache.memory_bounds(additional)?,
+            state.cache().memory_bounds(additional)?,
             model.residency_report()?,
             model.parameter_bank_report()?,
             B::verification_memory(&state.queue)?,
@@ -253,7 +253,7 @@ where
     ) -> Result<Self::Completion, BackendFailure> {
         B::settle_verification(
             &output.scores,
-            &state.cache.retained_tensors()?,
+            &state.cache().retained_tensors()?,
             &output.queue,
         )?;
         Ok(EagerCompletion::completed())
@@ -282,7 +282,8 @@ impl<B: LocalCausalBackend> SharedBackboneMechanisms for LocalCausalMechanisms<B
         model: &mut Self::Model,
         state: &mut Self::State,
     ) -> Result<(), BackendFailure> {
-        model.exchange_autoregressive_cache(&mut state.cache, &state.queue)
+        let queue = state.queue.clone();
+        model.exchange_autoregressive_cache(state.cache_mut(), &queue)
     }
 
     fn activation_prefill_plans(
@@ -386,7 +387,7 @@ impl<B: LocalCausalBackend> SharedBackboneMechanisms for LocalCausalMechanisms<B
 
     fn evaluate_refinement(
         model: &mut Self::Model,
-        prefix: &mut Self::State,
+        prefix: &Self::State,
         canvas: &std::sync::Arc<[u32]>,
         feedback: Option<&ScoreMatrix>,
         geometry: BlockRefinementGeometry,
@@ -418,12 +419,11 @@ impl<B: LocalCausalBackend> SharedBackboneMechanisms for LocalCausalMechanisms<B
             _,
             <B::Values as NativeTextValues>::ObserverMapping,
         >::new(observer.unwrap_or(&mut noop));
-        let scores = model.attention_forward_with_observer(
+        let scores = prefix.attend(
+            model,
             Map::<B::Values>::borrow_tensor(&canvas),
             feedback.as_ref().map(Map::<B::Values>::borrow_tensor),
             invocation,
-            Some(&mut prefix.cache),
-            false,
             queue,
             &mut observer,
         )?;

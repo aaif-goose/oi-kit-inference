@@ -251,6 +251,8 @@ pub trait CompositeComponentKernel<B: NeuralBackend, S: RuntimeState<B>>:
     /// Forms a typed assistant capture from architecture-retained context and exact observed paths.
     fn external_prediction_capture(
         _request: &ExternalPredictionCaptureRequest,
+        _state: &mut S,
+        _context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         _forward: &Self::ForwardContext,
         _observed: Vec<B::Tensor>,
     ) -> Result<Option<ExternalPredictionTargetCapture<B::Tensor>>, Self::Error> {
@@ -534,11 +536,13 @@ where
 
     fn external_prediction_capture(
         request: &ExternalPredictionCaptureRequest,
+        state: &mut S,
+        context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         forward: &Self::ForwardContext,
         observed: Vec<B::Tensor>,
     ) -> Result<Option<ExternalPredictionTargetCapture<B::Tensor>>, Self::Error> {
         <K as CompositeComponentKernel<B, S>>::external_prediction_capture(
-            request, forward, observed,
+            request, state, context, forward, observed,
         )
     }
 

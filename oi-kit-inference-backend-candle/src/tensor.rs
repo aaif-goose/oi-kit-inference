@@ -1589,6 +1589,10 @@ pub(crate) fn expand_attention_heads(
     if heads == 0 || target == 0 || !target.is_multiple_of(heads) {
         candle_core::bail!("invalid grouped-query attention head counts");
     }
+    // Candle materializes the broadcast when reshaping these noncontiguous strides.
+    oi_kit_inference_core::cache::copy_profiling::record_pack(|| {
+        (batch * target * sequence * features * value.dtype().size_in_bytes()) as u64
+    });
     value
         .unsqueeze(2)?
         .broadcast_as((batch, heads, target / heads, sequence, features))?

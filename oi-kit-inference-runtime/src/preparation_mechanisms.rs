@@ -127,6 +127,17 @@ pub trait PreparationMechanismProvider {
     /// as described in [`NativePreparation::speculative_capabilities`].
     fn speculative_capabilities(&self) -> SpeculativeMechanismCapabilities;
 
+    /// Exact workspace used to copy an attention operand from the target onto this preparation.
+    fn attention_copy_layout(
+        &self,
+        _source: &oi_kit_inference_core::DevicePlan,
+    ) -> Result<
+        oi_kit_inference_core::speculative::AttentionCopyLayout,
+        oi_kit_inference_core::AutomaticPlanningError,
+    > {
+        Ok(oi_kit_inference_core::speculative::AttentionCopyLayout::Direct)
+    }
+
     /// Portable communication operations, bounds, framing, and completion support.
     fn communication_capabilities(&self) -> CommunicationCapabilities;
 }
@@ -206,6 +217,16 @@ impl<N: NativePreparation> PreparationMechanismProvider for N {
 
     fn speculative_capabilities(&self) -> SpeculativeMechanismCapabilities {
         NativePreparation::speculative_capabilities(self)
+    }
+
+    fn attention_copy_layout(
+        &self,
+        source: &oi_kit_inference_core::DevicePlan,
+    ) -> Result<
+        oi_kit_inference_core::speculative::AttentionCopyLayout,
+        oi_kit_inference_core::AutomaticPlanningError,
+    > {
+        NativePreparation::attention_copy_layout(self, source)
     }
 
     fn communication_capabilities(&self) -> CommunicationCapabilities {

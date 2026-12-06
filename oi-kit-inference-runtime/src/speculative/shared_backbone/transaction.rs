@@ -86,10 +86,9 @@ impl<M: SharedBackboneMechanisms> SharedBackboneTransaction<M> {
         let baseline = executor.checkpoint(cache).map_err(Backend)?;
         let mut retained_output = None;
         let result = (|| {
-            let seed =
-                executor.resume_seed(baseline.clone(), options, randomness.clone(), randomness);
+            let seed = executor.resume_seed(options, randomness.clone(), randomness);
             let mut proposal = executor
-                .begin_proposal(&seed, last, capacity.get(), context)
+                .begin_proposal(cache, &seed, last, capacity.get(), context)
                 .map_err(Backend)?;
             let mut tokens = vec![last];
             for _ in 0..capacity.get() {

@@ -53,6 +53,32 @@ impl CacheHostBuffer for MemoryCacheBackend {
     }
 }
 
+thread_local! {
+    static FAIL_PACKED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UNSETTLED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HELD_READ: std::cell::RefCell<Option<Box<dyn std::any::Any>>> = const { std::cell::RefCell::new(None) };
+}
+struct MemoryRead<R>(R);
+impl<R: 'static> oi_kit_inference_core::cache::mechanisms::CacheReadSubmission for MemoryRead<R> {
+    fn settle(self) -> Result<(), BackendFailure> {
+        if UNSETTLED_READ.replace(false) {
+            HELD_READ.replace(Some(Box::new(self.0)));
+            return Err(BackendFailure::invalid_input("read completion unavailable"));
+        }
+        Ok(())
+    }
+}
+impl oi_kit_inference_core::cache::mechanisms::LiveCacheReadSubmissionBackend
+    for MemoryCacheBackend
+{
+    fn begin_cache_read(
+        _: &(),
+        owner: impl Sized + 'static,
+    ) -> Result<impl oi_kit_inference_core::cache::mechanisms::CacheReadSubmission, BackendFailure>
+    {
+        Ok(MemoryRead(owner))
+    }
+}
 impl LiveCacheBackend for MemoryCacheBackend {
     type Tensor = Tensor;
     type Host = Tensor;
@@ -76,7 +102,14 @@ impl LiveCacheBackend for MemoryCacheBackend {
             ..tensor.clone()
         })
     }
-    fn settle_tensors(_: &[&Tensor]) -> Result<(), BackendFailure> {
+    fn settle_tensors(roots: &[&Tensor]) -> Result<(), BackendFailure> {
+        if FAIL_PACKED_READ.get() && roots.first().is_some_and(|t| t.shape[2] == 5) {
+            FAIL_PACKED_READ.set(false);
+            UNSETTLED_READ.set(true);
+            return Err(BackendFailure::invalid_input(
+                "injected packed-root evaluation failure",
+            ));
+        }
         Ok(())
     }
     fn device_ready(_: [&Tensor; 2]) -> Result<(), BackendFailure> {

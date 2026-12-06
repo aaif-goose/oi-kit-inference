@@ -162,7 +162,10 @@ impl AttentionSpec {
         declaration.validate_formats(args)?;
         Ok(declaration)
     }
-    fn rotary(args: &ModelArgs, policy: LayerPolicy) -> Result<RotarySpec, Error> {
+    pub(in crate::gemma4) fn rotary(
+        args: &ModelArgs,
+        policy: LayerPolicy,
+    ) -> Result<RotarySpec, Error> {
         let head = policy.head_dim.get() as i32;
         Ok(RotarySpec {
             arithmetic: args.rotary_arithmetic,

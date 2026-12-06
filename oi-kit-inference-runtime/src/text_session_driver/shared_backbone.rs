@@ -45,7 +45,7 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
                     let settled = settle_committed_suffix(
                         &mut executor,
                         &mut cache,
-                        &CausalSeed::new(None, ()),
+                        &CausalSeed::new(()),
                         tokens,
                         wait,
                         None,

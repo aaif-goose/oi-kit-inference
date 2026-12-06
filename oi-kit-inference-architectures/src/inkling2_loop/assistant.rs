@@ -526,6 +526,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
         assistant: &mut InstalledAssistantFor<M, Self>,
         capture: ExternalPredictionTargetCapture<M::Tensor>,
         paths: &[&str],
+        _: M::Context<'_>,
     ) -> Result<Self::TargetCapture, M::Error> {
         let ExternalPredictionTargetCapture::OrderedLayerOutputs { target_states } = capture else {
             return Err(M::error(
@@ -598,6 +599,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
         retained: Option<(&Self::TargetCapture, usize)>,
         draft: Option<Self::DraftState>,
         frontier: i32,
+        _traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::TargetState, M::Error> {
         let prior = draft.map(|draft| draft.seed);
@@ -632,6 +634,8 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
         state: &Self::TargetState,
         anchor: u32,
         capacity: usize,
+        _placement: oi_kit_inference_runtime::SelectedSpeculativePlacement,
+        _traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::DraftState, M::Error> {
         let proposal = if capacity == 0 {

@@ -770,6 +770,13 @@ fn estimate_speculative_inner(
                     None => logical,
                 };
                 p.persistent_state = p.persistent_state.add(&state)?;
+                if !start && !prefill {
+                    p.staging = p.staging.add(&interval(
+                        &assistant.proposal_copy(positions)?,
+                        add(1, lookahead)?,
+                        "destination K/V leases of active and optimistic proposals",
+                    )?)?;
+                }
                 p.retained_input = p.retained_input.add(&features)?;
                 if !start {
                     p.workspace = p.workspace.add(&interval(
@@ -785,6 +792,27 @@ fn estimate_speculative_inner(
                     p.staging = p.staging.add(&interval(&state, copies,
                         "conditioned seed, context replacement, rollback and optimistic context copies")?)?
                         .add(&interval(&features, copies, "conditioned target capture views/copies through commitment and rollback")?)?;
+                }
+            }
+            if stage == MemoryPhase::SpeculativeDraft && t.is_some_and(|p| !p.executions.is_empty())
+            {
+                if let Some(assistant) = &plan.conditioned {
+                    p.staging = p.staging.add(&assistant.handoff_workspace(
+                        positions,
+                        u64::from(target.scalar_bytes.get()),
+                        false,
+                    )?)?;
+                }
+            }
+            if stage == MemoryPhase::SpeculativeDraft
+                && matches!(pool.domain, MemoryDomain::Host | MemoryDomain::Unified)
+            {
+                if let Some(assistant) = &plan.conditioned {
+                    p.staging = p.staging.add(&assistant.handoff_workspace(
+                        positions,
+                        u64::from(target.scalar_bytes.get()),
+                        true,
+                    )?)?;
                 }
             }
             // Pending context belongs to the target state. A separate assistant

@@ -144,6 +144,10 @@ pub(crate) enum MechanismObservation {
         oi_kit_inference_runtime::CacheResidencyPolicy,
         oi_kit_inference_runtime::StateMechanismCapabilities,
     ),
+    AttentionCopy(
+        oi_kit_inference_core::DevicePlan,
+        oi_kit_inference_core::speculative::AttentionCopyLayout,
+    ),
     Speculative(oi_kit_inference_runtime::SpeculativeMechanismCapabilities),
     Communication(oi_kit_inference_core::communication::CommunicationCapabilities),
 }
@@ -181,6 +185,9 @@ impl MechanismObservation {
             Self::State(requirements, policy, facts) => {
                 *facts == provider.state_capabilities(requirements, policy)
             }
+            Self::AttentionCopy(source, layout) => provider
+                .attention_copy_layout(source)
+                .is_ok_and(|found| found == *layout),
             Self::Speculative(facts) => *facts == provider.speculative_capabilities(),
             Self::Communication(facts) => *facts == provider.communication_capabilities(),
         }
@@ -340,6 +347,20 @@ impl<P: crate::PreparationMechanismProvider> crate::PreparationMechanismProvider
             .borrow_mut()
             .push(MechanismObservation::Processor(facts.clone()));
         facts
+    }
+
+    fn attention_copy_layout(
+        &self,
+        source: &oi_kit_inference_core::DevicePlan,
+    ) -> Result<
+        oi_kit_inference_core::speculative::AttentionCopyLayout,
+        oi_kit_inference_core::AutomaticPlanningError,
+    > {
+        let layout = self.provider.attention_copy_layout(source)?;
+        self.observations
+            .borrow_mut()
+            .push(MechanismObservation::AttentionCopy(source.clone(), layout));
+        Ok(layout)
     }
 
     fn speculative_capabilities(

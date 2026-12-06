@@ -185,3 +185,32 @@ fn tiered_fork_retains_exact_resident_resources_and_live_files_until_last_reader
     );
     assert_eq!(directory.path().read_dir().unwrap().count(), 0);
 }
+
+#[test]
+fn failed_packed_read_holds_admission_until_recovery() {
+    let manager = Cache::new(PagedCacheOptions::new(4, 1024, 1024, 1).unwrap()).unwrap();
+    let mut cursor = CacheStreamState::at_offset(0);
+    for value in 0..5 {
+        append(&manager, &mut cursor, value, 1);
+    }
+    let pool = manager.pool().clone();
+    let baseline = pool.report().unwrap().current_device_bytes;
+    let usage = oi_kit_inference_nn::AttentionRealizationUsage::default();
+    FAIL_PACKED_READ.set(true);
+    assert!(manager
+        .realize_attention_range(&stream(), &cursor, 0..5, 8, &usage, &())
+        .is_err());
+    let retained = pool.report().unwrap().current_device_bytes - baseline;
+    assert_eq!(retained, 40 + 32);
+    assert_eq!(usage.live_bytes(), retained);
+    drop(cursor);
+    drop(manager);
+    assert_eq!(
+        pool.report().unwrap().current_device_bytes,
+        baseline + retained
+    );
+    drop(HELD_READ.take().unwrap());
+    assert_eq!(pool.report().unwrap().current_device_bytes, 0);
+    assert_eq!(usage.live_bytes(), 0);
+    println!("failed packed read retained {retained} workspace bytes and {baseline} source bytes until recovery");
+}

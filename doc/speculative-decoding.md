@@ -100,6 +100,59 @@ loading. At execution, the prepared-input identity, exact tensor extents, and
 target-cache generation close the per-lane identity before assistant proposal
 work. Mismatched or stale captures fail transactionally.
 
+### Committed target reads
+
+Gemma 4 pairs each query-only assistant layer with the target publisher for its
+attention policy. Pairing checks the head geometry, visibility window and rotary
+configuration. The retained plan records the distinct publishing layers in
+consumer order. A target invocation also captures the final decoder activation.
+The assistant takes the hidden row at the accepted input boundary as its first
+private hidden state.
+
+Let `f` count inputs incorporated into the target. Full attention exposes
+`[0, f)` and a window of width `w` exposes `[max(0, f-w), f)`. The first
+assistant query uses rotary position `f-1`. Subsequent proposal steps advance
+their own query position and apply the sliding mask to those same absolute keys.
+A bonus or replacement remains the next target input until verification consumes
+it. After partial acceptance the target restores the pre-verification checkpoint
+and replays the accepted inputs before publishing a new read. When the target
+declares multiple prepared prefill spans, capture joins their hidden rows and
+takes the publication from the last span. Gemma 4 submits each explicit
+text-only part at its absolute offset. Inputs containing media use one
+composite invocation to preserve cross-part visibility.
+
+| Consumer | State and operation |
+| --- | --- |
+| Gemma 4 external assistant | Retains read-only post-rotary target K/V. Only target positions contribute to the softmax. Proposal hidden state and sampling are private. |
+| Nemotron shared-backbone proposals and ordinary refinement, DiffusionGemma ordinary refinement | Borrow rank-local read-only cursors for one invocation. The masked block supplies transient K/V and one softmax spans both sets of keys. |
+| Gemma target layers sharing attention inside a forward | Use the publishing layer's current operands and cache. They include the current submission while verification is tentative. |
+| Muse conditioned assistants and Inkling 2 DSpark | Capture ordered features from specific layer invocations. The assistant projects those features and owns its conditioning state. |
+| Independent causal drafting | Advances an independently writable draft cache and reconciles it with the verified prefix. |
+| Embedded prediction | Owns mutable prediction state whose commit participates in the target transaction. |
+
+Resident readers in the same storage domain retain tensor views. A paged read retains the
+publisher's sealed page mapping and aliases its immutable tail. The catalog
+reserves the tail's payload allowance while that mapping is live. Attention scans
+those blocks and the tail with one accumulator. A handoff between isolated
+storage domains realizes the visible interval on the target and copies it once
+per publisher per new proposal transaction. This includes separately opened
+Candle Metal contexts on the same adapter. Snapshot retention charges the
+backing, while copy accounting charges the independently copied hidden seed and
+metadata. `SpeculativeStats::attention_read_traffic` reports materialized and
+transferred K/V bytes, transport payload across all legs, and peak page, copy and
+host workspaces. Planning binds each publisher's selected scalar type and backing.
+Mixed F16, BF16 and F32 operands use F32 attention arithmetic. The assistant casts
+the attended value back to its residual precision. Native readers widen K/V in
+tiles of at most 32 positions when conversion is required. Paged realization reserves the
+compacted sealed slices and packed result together. It releases staging after
+both operands complete and retains admission for the result through its last
+owner. The source workspace peak includes earlier seeds held by a live draft,
+observation or recovery. A failed native settlement retains the range owners,
+packed roots and their reservations until queue recovery or safe teardown. A transfer also holds an in-flight allowance through native copy
+completion. Paged attention reports peak scan scratch separately. Only an
+observer of the specific publisher requests dense operands. A replacement must
+preserve their type and extent and applies to the assistant's private publication.
+
 Embedded and external assistants use one neutral scheduling path. Architecture
 composition constructs each `SpeculativeExecutor`; the selected backend binds
 its generic caches, sampling state, queues, transfers, and completions, then
@@ -299,7 +352,10 @@ prefix during verification. The same transaction retains or rolls back cache
 state before publishing either source's accepted output.
 
 The portable shared-backbone executor uses one ordinary model and one canonical
-cache. Its masked source seeds the last committed token that still awaits cache
+cache. In a masked call the architecture receives only an invocation-scoped
+projection. The cache owner retains each cursor until the call returns. Scoped
+clones can neither append to the target nor resolve against another invocation.
+Its masked source seeds the last committed token that still awaits cache
 append, over the retained causal prefix. That seed is excluded from proposals and
 included once in verification inputs. Full-attention caches transactionally
 truncate rejected K/V; other state mechanisms replay accepted inputs in isolation. Proposal randomness belongs to the request
@@ -342,8 +398,8 @@ labeled calibration rather than claiming measured allocator peaks.
 Independent causal assistants compose ordinary target refinement through
 `TargetRefinement`. Their proposal and verification policy remains causal even
 when the target supports masked diffusion. The prepared input supplies a separate
-refinement stream; the request seed preserves the target's immutable causal
-prefix, aligned assistant prefix and paused numerical state. Refinement advances
+refinement stream; the request seed retains the aligned assistant prefix and paused numerical
+state. Each refinement invocation borrows the current target prefix. Refinement advances
 one numerical invocation at a time, and causal settlement after finalization
 advances both caches before a mode acknowledgement. Model parameters remain with
 the existing target and assistant owners.

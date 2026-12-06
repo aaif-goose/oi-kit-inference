@@ -294,6 +294,7 @@ pub fn prepare_execution_plan_draft(
                     }
                 },
                 &mechanisms.speculative_capabilities(),
+                mechanisms.attention_copy_layout(plan.device())?,
             )?;
             return Ok(ExternalDraftArtifact {
                 preparation: PreparedExternalDraft::Assistant(prepared.preparation),

@@ -671,6 +671,7 @@ pub trait ResidentKeyValueStorage: CacheTensorStorage {
 }
 
 /// Exact geometry of one selected paged attention scan.
+#[derive(Clone, Copy)]
 pub struct PagedAttentionGeometry {
     /// Position of the first query.
     pub query_start: i64,
@@ -700,9 +701,29 @@ pub struct PagedAttentionOperands<'a, T> {
     pub arithmetic: oi_kit_inference_nn::AttentionArithmetic,
 }
 
+/// Native softmax accumulation over caller-supplied K/V spans.
+pub trait BlockAttentionStorage: CacheTensorStorage {
+    /// Prepares a numerical kernel for an already selected scan.
+    fn block_attention(
+        invocation: PagedAttentionOperands<'_, Self::Tensor>,
+        geometry: PagedAttentionGeometry,
+        queue: &Self::Queue,
+    ) -> Result<impl CacheAttentionAccumulator<Self::Tensor, Self::Queue>, BackendFailure>;
+    /// Prepares a read of committed history with optional invocation-local K/V. Implementations can scan grouped heads in place.
+    fn read_only_block_attention(
+        invocation: PagedAttentionOperands<'_, Self::Tensor>,
+        geometry: PagedAttentionGeometry,
+        queue: &Self::Queue,
+    ) -> Result<impl CacheAttentionAccumulator<Self::Tensor, Self::Queue>, BackendFailure> {
+        Self::block_attention(invocation, geometry, queue)
+    }
+}
+
 /// Numerical kernels and tensor operations used by portable paged attention.
 pub trait PagedKeyValueStorage:
-    CacheTensorStorage + LiveCacheSelectedReadBackend + LiveCacheReadSubmissionBackend<Event: 'static>
+    BlockAttentionStorage
+    + LiveCacheSelectedReadBackend
+    + LiveCacheReadSubmissionBackend<Event: 'static>
 {
     /// Describes native memory for the selected paged append.
     fn describe_paged_append(
@@ -711,13 +732,6 @@ pub trait PagedKeyValueStorage:
         oi_kit_inference_nn::mechanism_memory::MechanismMemoryContract,
         oi_kit_inference_nn::Error,
     >;
-
-    /// Prepares a numerical kernel for an already selected scan.
-    fn paged_attention(
-        invocation: PagedAttentionOperands<'_, Self::Tensor>,
-        geometry: PagedAttentionGeometry,
-        queue: &Self::Queue,
-    ) -> Result<impl CacheAttentionAccumulator<Self::Tensor, Self::Queue>, BackendFailure>;
 
     /// Prepares relative attention for an already selected scan. The caller
     /// applies the output gate after all blocks have been reduced.

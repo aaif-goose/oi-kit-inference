@@ -397,6 +397,14 @@ pub trait NativePreparation {
     /// shares the target device.
     fn speculative_capabilities(&self) -> crate::speculative::SpeculativeMechanismCapabilities;
 
+    /// Exact workspace used to copy an attention operand from the target onto this preparation.
+    fn attention_copy_layout(
+        &self,
+        _source: &crate::DevicePlan,
+    ) -> Result<crate::speculative::AttentionCopyLayout, crate::AutomaticPlanningError> {
+        Ok(crate::speculative::AttentionCopyLayout::Direct)
+    }
+
     /// Portable communication operations, bounds, framing, and completion support.
     fn communication_capabilities(&self) -> crate::communication::CommunicationCapabilities;
 }

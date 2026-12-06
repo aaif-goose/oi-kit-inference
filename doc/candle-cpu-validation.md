@@ -1032,7 +1032,7 @@ checks cumulative budgets across restore and fork isolation.
 
 Use the external acceptance project above. Add
 `oi-kit-inference-runtime = { path = "$repo/oi-kit-inference-runtime" }` to its `[dependencies]`,
-enable the `image` feature on both `oi-kit-inference` and `oi-kit-inference-backend-candle`, and
+enable the `image` and `audio` features for the composite target on both crates, and
 replace the `src/main.rs` symlink with the
 [advanced acceptance driver](../validation/candle_advanced_speculation.rs).
 Run with local copies of the pinned artifacts.
@@ -1040,7 +1040,32 @@ Run with local copies of the pinned artifacts.
 ```sh
 cargo run --manifest-path "$probe/Cargo.toml" -- \
   "$QWEN35_BF16_DIR" "$GEMMA4_E2B_Q8_FILE" "$GEMMA4_ASSISTANT_DIR"
+cargo run --manifest-path "$probe/Cargo.toml" -- \
+  - "$GEMMA4_E2B_SAFETENSORS_DIR" "$GEMMA4_ASSISTANT_DIR" --paged
 ```
+
+The pinned E2B Instruct SafeTensors target and assistant pair with their original
+tokenizers. On CPU both resident and four-token paged state accept all four
+proposals in greedy and seeded runs, and snapshot restore reproduces all six
+output IDs. Direct K/V read traffic is zero in both configurations. With the
+same paged SafeTensors target, a CPU-to-Metal handoff and two separately opened
+Metal contexts each realize and transfer 49,152 logical K/V bytes. Peak paged
+realization workspace is 65,536 bytes. Both sampling modes accept four of four
+proposals and replay their snapshots. To select these placements, append
+`--paged cpu:0 metal:0` or `--paged metal:0 metal:0` after the assistant path
+and enable the Candle Metal feature. Append `--compare-reads` to
+`--paged metal:0 metal:0` to run a full-score comparison. The reference materializes
+each publisher before copying it to the second Metal context. A second load uses
+direct paged reads on the target context and compares every assistant logit,
+verification record and committed token at the same frontiers. On an M3 Ultra,
+all four 262,144-score rows matched exactly, as did both verification records
+and all six output IDs.
+
+The Q8_0
+GGUF has a different canonical tokenizer fingerprint from the SafeTensors
+assistant sidecar. The target-tokenizer variant uses the published assistant
+weights and config with the target's tokenizer. Supplying the mismatched
+sidecar rejects the pair during preparation.
 
 For Metal, enable the backend's `metal` feature and append `metal:0`.
 The embedded and conditioned cases match ordinary and controlled generation

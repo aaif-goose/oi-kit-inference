@@ -658,8 +658,56 @@ pub fn replace_fixed_components<'a, T: 'a>(
     Ok(())
 }
 
+/// Keeps immutable cursors reachable only for the duration of a runtime invocation.
+/// Layer handles carry weak references, so a saved handle cannot address a later frontier.
+pub struct AttentionReadScope(Vec<std::sync::Arc<dyn std::any::Any>>);
+
+impl AttentionReadScope {
+    pub(crate) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn with_projection<S, E, R>(
+        source: &S,
+        project: impl FnOnce(&S, &mut Self) -> Result<S, E>,
+        consume: impl FnOnce(&mut S) -> R,
+    ) -> Result<R, E> {
+        let mut scope = Self::new();
+        let mut view = project(source, &mut scope)?;
+        Ok(consume(&mut view))
+    }
+
+    fn keep<T: 'static>(&mut self, value: T) -> std::sync::Weak<T> {
+        let owner = std::sync::Arc::new(value);
+        let read = std::sync::Arc::downgrade(&owner);
+        self.0.push(owner);
+        read
+    }
+}
+
 /// Mutable state realization consumed by generic resident and layerwise engines.
 pub trait RuntimeState<B: NeuralBackend> {
+    /// Projects only committed attention operations for one synchronous invocation.
+    fn scoped_attention(&self, _scope: &mut AttentionReadScope) -> Result<Self, StateError>
+    where
+        Self: Sized,
+    {
+        Err(StateError::InvalidAdvance(
+            "state has no committed attention projection".into(),
+        ))
+    }
+
+    /// Runs a scoped reader while borrowing the canonical state. Escaped cursor clones expire on return.
+    fn with_committed_attention<R>(
+        &self,
+        consume: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StateError>
+    where
+        Self: Sized,
+    {
+        AttentionReadScope::with_projection(self, Self::scoped_attention, consume)
+    }
+
     /// Concrete iterator retaining native values for one execution unit.
     type RetainedValues<'a>: Iterator<Item = &'a B::Tensor>
     where

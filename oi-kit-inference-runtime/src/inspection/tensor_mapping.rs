@@ -33,6 +33,9 @@ where
     M: ObserverTensorMapping,
     O: ActivationObserver<M::ObserverTensor, M::ObserverError> + ?Sized,
 {
+    fn wants_tensor(&self, path: &str) -> bool {
+        self.inner.wants_tensor(path)
+    }
     fn is_noop(&self) -> bool {
         self.inner.is_noop()
     }

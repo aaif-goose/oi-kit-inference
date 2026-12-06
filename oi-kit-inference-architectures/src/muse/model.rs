@@ -634,6 +634,8 @@ where
 
     fn external_prediction_capture(
         request: &ExternalPredictionCaptureRequest,
+        _state: &mut S,
+        _context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         _forward: &Self::ForwardContext,
         observed: Vec<B::Tensor>,
     ) -> Result<Option<ExternalPredictionTargetCapture<B::Tensor>>, Self::Error> {

@@ -2,16 +2,50 @@
 
 use oi_kit_inference_core::AttentionPolicy;
 
+/// A post-rotary key and normalized value publication for retained-only attention.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedAttentionSource {
+    /// Target decoder layer that owns this history.
+    pub layer: usize,
+    /// Architecture observation path for the committed keys.
+    pub key_path: std::sync::Arc<str>,
+    /// Observation path for values from the same publication.
+    pub value_path: std::sync::Arc<str>,
+    /// Full or sliding visibility for a query at the last incorporated input.
+    pub policy: AttentionPolicy,
+    /// Paired grouped-query geometry.
+    pub key_value_heads: i32,
+    /// Width of one projected key or value.
+    pub head_dim: i32,
+}
+impl CommittedAttentionSource {
+    /// Exact single-lane payload for the declared publisher at this frontier.
+    pub fn payload_bytes(&self, frontier: i32, scalar_bytes: u64) -> Option<u64> {
+        let rows = self.positions(frontier).len() as u64;
+        rows.checked_mul(u64::try_from(self.head_dim).ok()?)?
+            .checked_mul(u64::try_from(self.key_value_heads).ok()?)?
+            .checked_mul(2)?
+            .checked_mul(scalar_bytes)
+    }
+
+    /// Absolute half-open interval for a query at the last incorporated input.
+    pub fn positions(&self, frontier: i32) -> std::ops::Range<i32> {
+        let start = self.policy.window().map_or(0, |w| {
+            (i64::from(frontier) - i64::from(w.get())).max(0) as i32
+        });
+        start..frontier
+    }
+}
 /// Exact external-assistant capture requested from one ordinary target pass.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ExternalPredictionCaptureRequest {
     /// Final decoder hidden state and selected shared K/V classes in consumption order.
-    SharedAttention {
+    FinalHiddenWithAttentionReads {
         /// Exact final decoder unit-output observation path.
         final_hidden_path: String,
-        /// Exact attention classes in the capture schema's order.
-        policies: Box<[AttentionPolicy]>,
+        /// Distinct publishers in assistant consumption order.
+        sources: Box<[CommittedAttentionSource]>,
     },
     /// Ordered decoder features consumed by an assistant.
     OrderedLayerOutputs {
@@ -27,11 +61,14 @@ pub enum ExternalPredictionCaptureRequest {
 #[non_exhaustive]
 pub enum ExternalPredictionTargetCapture<T> {
     /// Target hidden state plus shared attention publications.
-    HiddenWithSharedAttention {
+    FinalHidden {
         /// Final decoder activation before vocabulary projection.
         hidden: T,
-        /// Shared K/V values keyed by their exact attention policy.
-        shared_kv: Vec<(AttentionPolicy, T, T)>,
+        /// Immutable operations bound to this same target invocation.
+        reads: Vec<(
+            CommittedAttentionSource,
+            oi_kit_inference_nn::RetainedAttention<T>,
+        )>,
     },
     /// Decoder outputs in the requested target-layer order.
     OrderedLayerOutputs {
