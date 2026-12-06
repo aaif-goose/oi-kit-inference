@@ -169,10 +169,13 @@ pub(super) fn publish_usage<M: LiveCacheBackend>(state: &mut CacheManagerState<M
         state.host_budget_bytes,
         state.disk_budget_bytes,
     );
-    // Host buffers and pending allocations own their pool reservations directly.
+    // Sealed device pages, host buffers and spill files carry their own charges.
+    // Catalog reports include their full logical extent in every namespace.
     let manager_usage = CachePoolUsage {
+        device_bytes: u64::try_from(state.blocks.lifecycle.tail_bytes()).expect("admitted tails"),
         host_bytes: 0,
-        ..charge.pool
+        disk_bytes: 0,
+        transfer_in_flight_bytes: charge.pool.transfer_in_flight_bytes,
     };
     let _ = state
         .pool

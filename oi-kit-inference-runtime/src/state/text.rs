@@ -54,8 +54,8 @@ where
         )))
     }
     /// Retained storage outside the tensor roots, including page catalogs.
-    fn isolated_snapshot_auxiliary_bytes(&self) -> Option<u64> {
-        Some(0)
+    fn snapshot_auxiliary_estimate(&self) -> Option<SnapshotEstimate> {
+        Some(SnapshotEstimate::default())
     }
     /// Additional auxiliary storage through the admitted token span.
     fn isolated_snapshot_auxiliary_growth(&self, _additional: u64) -> Option<u64> {
@@ -81,12 +81,7 @@ where
                 let payload = C::bytes(array);
                 bytes.checked_add(costs.tensor_bytes(payload, C::shape(array).len())?)
             })?;
-        costs.estimate(
-            layout,
-            owner,
-            tensors,
-            self.isolated_snapshot_auxiliary_bytes()?,
-        )
+        costs.estimate(layout, owner, tensors, self.snapshot_auxiliary_estimate()?)
     }
     /// Known retained position capacity through the supplied continuation.
     fn continuation_capacity_bound(&self, _additional: u64) -> Option<u64> {
@@ -206,8 +201,8 @@ where
         self.continuation_capacity_bound(additional)
     }
 
-    fn isolated_snapshot_auxiliary_bytes(&self) -> Option<u64> {
-        self.isolated_snapshot_auxiliary_bytes()
+    fn snapshot_auxiliary_estimate(&self) -> Option<SnapshotEstimate> {
+        self.snapshot_auxiliary_estimate()
     }
 
     fn isolated_snapshot_auxiliary_growth(&self, additional: u64) -> Option<u64> {
@@ -366,8 +361,8 @@ where
         self.continuation_capacity_bound(additional)
     }
 
-    fn isolated_snapshot_auxiliary_bytes(&self) -> Option<u64> {
-        self.isolated_snapshot_auxiliary_bytes()
+    fn snapshot_auxiliary_estimate(&self) -> Option<SnapshotEstimate> {
+        self.snapshot_auxiliary_estimate()
     }
 
     fn isolated_snapshot_auxiliary_growth(&self, additional: u64) -> Option<u64> {
@@ -539,8 +534,8 @@ where
             .map_err(BackendFailure::from_error)
     }
 
-    fn isolated_snapshot_auxiliary_bytes(&self) -> Option<u64> {
-        self.isolated_snapshot_auxiliary_bytes()
+    fn snapshot_auxiliary_estimate(&self) -> Option<SnapshotEstimate> {
+        self.snapshot_auxiliary_estimate()
     }
 
     fn isolated_snapshot_auxiliary_growth(&self, additional: u64) -> Option<u64> {

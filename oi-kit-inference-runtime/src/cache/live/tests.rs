@@ -1,4 +1,10 @@
 use super::*;
+
+mod sharing;
+
+thread_local! {
+    static COPY_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 use oi_kit_inference_core::cache::mechanisms::{CacheHostBuffer, LiveCacheAppendBackend};
 use std::time::Duration;
 
@@ -64,6 +70,7 @@ impl LiveCacheBackend for MemoryCacheBackend {
         tensor.bytes.len() as u64
     }
     fn copy_tensor(tensor: &Tensor, _: &()) -> Result<Tensor, BackendFailure> {
+        COPY_BYTES.set(COPY_BYTES.get() + Self::bytes(tensor));
         Ok(Tensor {
             bytes: Arc::from(tensor.bytes.as_ref()),
             ..tensor.clone()
@@ -136,7 +143,8 @@ impl LiveCacheAppendBackend for MemoryCacheBackend {
         assert_eq!(axis, 2);
         let mut shape = tensor.shape.clone();
         shape[axis] = range.end - range.start;
-        let byte_range = range.start as usize * 4..range.end as usize * 4;
+        let row_bytes = tensor.shape[3] as usize * 4;
+        let byte_range = range.start as usize * row_bytes..range.end as usize * row_bytes;
         Ok(Tensor {
             shape,
             dtype: tensor.dtype.clone(),
@@ -187,15 +195,16 @@ fn disk_test_id(start: i64) -> CacheBlockId {
     }
 }
 
-fn missing_location(root: &Path, name: &str) -> DiskLocation {
-    DiskLocation {
+fn missing_location(root: &Path, name: &str) -> Arc<DiskLocation> {
+    Arc::new(DiskLocation {
+        _charge: None,
         path: root.join(name),
         first_name: "keys".into(),
         second_name: "values".into(),
         persistent: false,
         source: None,
         logical_bytes: 8,
-    }
+    })
 }
 
 fn page(value: i32) -> TestPage {

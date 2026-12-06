@@ -14,8 +14,7 @@ use oi_kit_inference_nn::{
 };
 
 use super::live::{
-    CacheBlockArrays, CacheResidencyError, CacheResidencyManager, CacheStreamCheckpoint,
-    CacheStreamState, LiveCacheStream,
+    CacheBlockArrays, CacheResidencyError, CacheResidencyManager, CacheStreamState, LiveCacheStream,
 };
 use crate::CacheResidencyReport;
 
@@ -49,18 +48,18 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
         Self::new_with_layout(manager, global_layer, sliding_window, 0, None)
     }
 
-    /// Copies every logical tail element, including strided head/token views.
-    /// Immutable sealed blocks still belong to the existing manager; independent
-    /// branches rebind this layer to their copied manager before advancing.
-    pub fn deep_clone_state(&self, stream: &Queue<M>) -> Result<Self, CacheResidencyError> {
-        let mut snapshot = self.clone();
-        if let Some([keys, values]) = &self.cursor.tail {
-            snapshot.cursor.tail = Some([
-                M::copy_tensor(keys, stream)?,
-                M::copy_tensor(values, stream)?,
-            ]);
-        }
-        Ok(snapshot)
+    /// Copies the local tail into a branch whose sealed catalog is already installed.
+    pub(crate) fn fork_into(
+        &self,
+        manager: CacheResidencyManager<M>,
+        copy: impl Fn(&M::Tensor) -> Result<M::Tensor, BackendFailure>,
+    ) -> Result<Self, CacheResidencyError> {
+        Ok(Self {
+            manager,
+            cursor: self.cursor.fork_cursor(copy)?,
+            retained_history: None,
+            ..self.clone()
+        })
     }
 
     /// Snapshots append-only local state while retaining its exact array views.
@@ -80,30 +79,6 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
             }
         }
         Ok(checkpoint)
-    }
-
-    /// Captures the shared-manager frontier required to discard one
-    /// sequential speculative branch.
-    ///
-    /// Sliding paging is excluded because advancing it may irreversibly
-    /// discard immutable blocks before the branch is committed. Full-attention
-    /// paging is append-only, so rollback removes only newly sealed blocks and
-    /// restores the canonical mutable-tail accounting.
-    pub fn transaction_checkpoint(&self) -> Result<CacheStreamCheckpoint, CacheResidencyError> {
-        self.manager.checkpoint_stream_append(
-            &self.live_stream(),
-            &self.cursor,
-            self.sliding_window.is_some(),
-        )
-    }
-
-    /// Discards a sequential append and reinstates its original accounting.
-    pub fn rollback_transaction(
-        &mut self,
-        checkpoint: &CacheStreamCheckpoint,
-    ) -> Result<(), CacheResidencyError> {
-        self.manager
-            .rollback_stream_append(&self.live_stream(), checkpoint)
     }
 
     /// Creates one layer cache with pinned-prefix and rank-local identity.
@@ -176,19 +151,16 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
         &self.manager
     }
 
-    /// Binds the tail to an independently forked page catalog.
-    pub fn rebind_paging_manager(&mut self, manager: CacheResidencyManager<M>) {
-        self.manager = manager;
-        self.retained_history = None;
-    }
-
     /// Returns whether another cache has the same immutable transaction
     /// identity. Speculative branches may advance their tails independently,
     /// but must not switch residency sessions, ranks, layers, or geometry when
     /// they are published back into canonical state.
     pub fn has_same_transaction_identity(&self, other: &Self) -> bool {
-        self.manager.session_id() == other.manager.session_id()
-            && self.global_layer == other.global_layer
+        self.manager.session_id() == other.manager.session_id() && self.has_same_geometry(other)
+    }
+
+    pub(crate) fn has_same_geometry(&self, other: &Self) -> bool {
+        self.global_layer == other.global_layer
             && self.rank == other.rank
             && self.sliding_window == other.sliding_window
             && self.key_only == other.key_only
@@ -230,6 +202,20 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
     pub fn truncate(&mut self, len: i64, stream: &Queue<M>) -> Result<(), CacheResidencyError> {
         self.manager
             .truncate_stream(&self.live_stream(), &mut self.cursor, len, stream)
+    }
+
+    /// Prepares this private cursor for model-wide publication under the existing manager.
+    pub(crate) fn prepare_truncation(
+        &mut self,
+        len: i32,
+        queue: &Queue<M>,
+    ) -> Result<super::live::PreparedTruncation<M>, CacheResidencyError> {
+        self.manager.prepare_truncation(
+            &self.live_stream(),
+            &mut self.cursor,
+            i64::from(len),
+            queue,
+        )
     }
 
     /// Restores an earlier speculative frontier and atomically removes blocks

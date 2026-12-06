@@ -11,9 +11,10 @@ use crate::{
     },
     CacheResidencyReport, DeviceState, RuntimeLayerState, RuntimeState, StateLayout,
 };
+use oi_kit_inference_core::execution_control::SnapshotEstimate;
 use oi_kit_inference_core::{
     cache::{
-        mechanisms::PoolingCacheStorage, CacheRankIdentity, LayerCachePolicy,
+        mechanisms::PoolingCacheStorage, CacheRankIdentity, CacheStreamId, LayerCachePolicy,
         PoolingStateComponent, PromptCacheDescriptor, StateTensorDimension, StateTensorOwner,
         StateTensorPresence, StateTensorRole,
     },
@@ -275,13 +276,20 @@ where
         })
     }
 
+    fn stream_ids(&self) -> impl Iterator<Item = CacheStreamId> + '_ {
+        self.as_ref()
+            .iter()
+            .filter_map(PoolingAttentionLayer::paged_stream)
+            .map(|(_, id)| id)
+    }
+
     /// Reports catalog storage charged to an isolated snapshot.
-    pub fn isolated_snapshot_auxiliary_bytes(&self) -> Option<u64> {
+    pub fn snapshot_auxiliary_estimate(&self) -> Option<SnapshotEstimate> {
         self.as_ref()
             .iter()
             .find_map(PoolingAttentionLayer::residency_manager)
-            .map(CacheResidencyManager::isolated_snapshot_bytes)
-            .unwrap_or(Some(0))
+            .map(|manager| manager.estimate_streams(self.stream_ids()))
+            .unwrap_or(Some(SnapshotEstimate::default()))
     }
 
     /// Bounds retained token capacity after a continuation.
@@ -323,11 +331,7 @@ where
             .as_ref()
             .iter()
             .find_map(PoolingAttentionLayer::residency_manager)
-            .map(|manager| {
-                manager
-                    .isolated_snapshot(stream)
-                    .map_err(|error| invalid(error.to_string()))
-            })
+            .map(|manager| manager.fork_streams(stream, self.stream_ids()))
             .transpose()?;
         DeviceState::create(self.layout().clone(), |layer, _| {
             self.as_ref()[layer].isolated_snapshot_in(manager.as_ref(), stream)
@@ -339,20 +343,7 @@ where
         &self,
         stream: &M::Queue,
     ) -> Result<Self, PoolingStateError> {
-        let manager = self
-            .as_ref()
-            .iter()
-            .find_map(PoolingAttentionLayer::residency_manager);
-        let manager = manager
-            .map(|manager| manager.fork_session(stream))
-            .transpose()?;
-        DeviceState::create(self.layout().clone(), |layer, _| {
-            let mut cache = self.as_ref()[layer].deep_clone_state(stream)?;
-            if let Some(manager) = manager.as_ref() {
-                cache.rebind_paging_manager(manager.clone());
-            }
-            Ok(cache)
-        })
+        self.isolated_snapshot(stream)
     }
 }
 
@@ -369,12 +360,11 @@ impl<M: PoolingCacheStorage> PoolingAttentionLayer<M> {
         }
         Ok(checkpoint)
     }
-    /// Creates resident pooling-attention state from one architecture-declared
+    /// Local owner and mutable payload, excluding the sequence-wide catalog.
     pub(crate) fn prediction_snapshot_estimate(
         &self,
     ) -> Option<oi_kit_inference_core::execution_control::SnapshotEstimate> {
         use crate::replicated_session::StateSnapshotMemoryCosts;
-        use oi_kit_inference_core::execution_control::SnapshotEstimate;
 
         let owner = u64::try_from(std::mem::size_of::<Self>()).ok()?;
         let costs = StateSnapshotMemoryCosts::for_tensors(M::snapshot_tensor_costs()?);
@@ -384,30 +374,23 @@ impl<M: PoolingCacheStorage> PoolingAttentionLayer<M> {
             .try_fold(0u64, |sum, value| {
                 sum.checked_add(costs.tensor_bytes(M::bytes(value), M::shape(value).len())?)
             })?;
-        let auxiliary = self
-            .residency_manager()
-            .map(|manager| manager.isolated_snapshot_bytes())
-            .unwrap_or(Some(0))?;
-        let bytes = owner.checked_add(tensors)?.checked_add(auxiliary)?;
-        Some(SnapshotEstimate {
-            retained_bytes: bytes,
-            copy_bytes: bytes,
-        })
+        SnapshotEstimate::default().with_copied_bytes(owner.checked_add(tensors)?)
     }
 
     pub(crate) fn settled_prediction_snapshot(
         &self,
+        manager: Option<&CacheResidencyManager<M>>,
         queue: &M::Queue,
     ) -> Result<Self, BackendFailure> {
         M::settle_tensors(&self.retained_arrays())?;
         let copy = self
-            .isolated_snapshot(queue)
+            .isolated_snapshot_in(manager, queue)
             .map_err(BackendFailure::from_error)?;
         M::settle_tensors(&copy.retained_arrays())?;
         Ok(copy)
     }
 
-    /// layer policy.
+    /// Creates resident pooling-attention state from one declared layer policy.
     pub fn resident_from_policy(
         layer: usize,
         policy: &LayerCachePolicy,
@@ -421,8 +404,7 @@ impl<M: PoolingCacheStorage> PoolingAttentionLayer<M> {
         )
     }
 
-    /// Creates paged pooling-attention state from one architecture-declared
-    /// layer policy.
+    /// Creates paged pooling-attention state from one declared layer policy.
     pub fn paged_from_policy(
         layer: usize,
         policy: &LayerCachePolicy,
@@ -466,13 +448,6 @@ impl<M: PoolingCacheStorage> PoolingAttentionLayer<M> {
         }
     }
 
-    /// Copies all logical local/pooling views on the supplied stream. The
-    /// existing paging namespace remains retained until an enclosing fork binds
-    /// its independently owned manager.
-    pub fn deep_clone_state(&self, stream: &M::Queue) -> Result<Self, PoolingStateError> {
-        self.isolated_snapshot_in(self.residency_manager(), stream)
-    }
-
     /// Bounds local history capacity after processing the admitted suffix.
     pub fn continuation_capacity_bound(&self, additional: u64) -> Option<u64> {
         let absolute = u64::try_from(self.offset()).ok()?.checked_add(additional)?;
@@ -487,12 +462,8 @@ impl<M: PoolingCacheStorage> PoolingAttentionLayer<M> {
     /// Complete standalone layer copy, including an independent paging namespace.
     pub fn isolated_snapshot(&self, stream: &M::Queue) -> Result<Self, PoolingStateError> {
         let manager = self
-            .residency_manager()
-            .map(|manager| {
-                manager
-                    .isolated_snapshot(stream)
-                    .map_err(|error| invalid(error.to_string()))
-            })
+            .paged_stream()
+            .map(|(manager, id)| manager.fork_streams(stream, [id]))
             .transpose()?;
         self.isolated_snapshot_in(manager.as_ref(), stream)
     }
@@ -516,13 +487,6 @@ impl<M: PoolingCacheStorage> PoolingAttentionLayer<M> {
                 pool: pool.isolated_snapshot(stream)?,
                 index_pool: index_pool.isolated_snapshot(stream)?,
             }),
-        }
-    }
-
-    /// Rebinds a paged local cache to the selected catalog.
-    pub fn rebind_paging_manager(&mut self, manager: CacheResidencyManager<M>) {
-        if let KeyValueLayerState::Paged(cache) = self.local_mut() {
-            cache.rebind_paging_manager(manager);
         }
     }
 
@@ -619,6 +583,10 @@ impl<M: PoolingCacheStorage> PoolingAttentionLayer<M> {
     /// Borrows the shared paging manager when local state is paged.
     pub fn residency_manager(&self) -> Option<&CacheResidencyManager<M>> {
         local_manager(self.local())
+    }
+
+    pub(crate) fn paged_stream(&self) -> Option<(&CacheResidencyManager<M>, CacheStreamId)> {
+        self.local().paged_stream()
     }
 
     /// Finalizes the local paged tail before durable publication.

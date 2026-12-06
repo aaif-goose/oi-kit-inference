@@ -314,6 +314,16 @@ impl CacheResidencyPool {
     pub fn reserve(&self, usage: CachePoolUsage) -> Result<CachePoolReservation, CachePoolError> {
         let mut state = self.state.lock().map_err(|_| CachePoolError::Poisoned)?;
         validate_additional(state.current, usage, self.limits)?;
+        self.record_allocation(&mut state, usage)
+    }
+
+    // Device pages already exist when sealed or promoted. The pager rebalances
+    // or rolls back the publication before returning it to its caller.
+    fn record_allocation(
+        &self,
+        state: &mut CachePoolState,
+        usage: CachePoolUsage,
+    ) -> Result<CachePoolReservation, CachePoolError> {
         let required =
             state
                 .current
@@ -324,11 +334,66 @@ impl CacheResidencyPool {
         let reservation = NEXT_CACHE_POOL_RESERVATION_ID.fetch_add(1, Ordering::Relaxed);
         state.reservations.insert(reservation, usage);
         state.current = required;
-        update_peaks(&mut state, self.limits);
+        update_peaks(state, self.limits);
         Ok(CachePoolReservation {
             reservation,
             pool: self.clone(),
         })
+    }
+
+    fn record_device_page(&self, bytes: u64) -> Result<CachePoolReservation, CachePoolError> {
+        let mut state = self.state.lock().map_err(|_| CachePoolError::Poisoned)?;
+        self.record_allocation(
+            &mut state,
+            CachePoolUsage {
+                device_bytes: bytes,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Replacing a catalog suffix may release exclusively owned allocations and
+    /// a private tail. Publish the entire new allocation while both are live,
+    /// but admit only the net growth of the committed transaction.
+    fn replace_device_pages(
+        &self,
+        sizes: &[u64],
+        released: u64,
+    ) -> Result<Vec<CachePoolReservation>, CachePoolError> {
+        let mut state = self.state.lock().map_err(|_| CachePoolError::Poisoned)?;
+        let overflow = CachePoolError::AccountingOverflow {
+            operation: "truncation replacements",
+        };
+        let total = sizes
+            .iter()
+            .try_fold(0u64, |sum, &bytes| sum.checked_add(bytes))
+            .ok_or_else(|| overflow.clone())?;
+        state
+            .current
+            .device_bytes
+            .checked_add(total)
+            .ok_or(overflow)?;
+        validate_additional(
+            state.current,
+            CachePoolUsage {
+                device_bytes: total.saturating_sub(released),
+                ..Default::default()
+            },
+            self.limits,
+        )?;
+        Ok(sizes
+            .iter()
+            .map(|&bytes| {
+                self.record_allocation(
+                    &mut state,
+                    CachePoolUsage {
+                        device_bytes: bytes,
+                        ..Default::default()
+                    },
+                )
+                .expect("aggregate allocation was validated under the pool lock")
+            })
+            .collect())
     }
 
     /// Atomically admits resources retained by one submitted transfer.
@@ -458,6 +523,29 @@ pub struct CachePoolMembership {
 }
 
 impl CachePoolMembership {
+    /// Admit a new branch's private tails without evicting any shared pages.
+    fn admit_initial_tails(&self, bytes: u64) -> Result<(), CachePoolError> {
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .map_err(|_| CachePoolError::Poisoned)?;
+        let usage = CachePoolUsage {
+            device_bytes: bytes,
+            ..Default::default()
+        };
+        validate_additional(state.current, usage, self.pool.limits)?;
+        let previous = state
+            .managers
+            .get_mut(&self.manager)
+            .expect("registered branch");
+        debug_assert_eq!(*previous, CachePoolUsage::default());
+        *previous = usage;
+        state.current.device_bytes += bytes;
+        update_peaks(&mut state, self.pool.limits);
+        Ok(())
+    }
+
     /// Pool to which this manager is registered.
     pub const fn pool(&self) -> &CacheResidencyPool {
         &self.pool

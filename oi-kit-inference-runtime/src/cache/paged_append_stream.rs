@@ -8,7 +8,7 @@ use oi_kit_inference_core::cache::append_stream::{
 };
 use oi_kit_inference_core::cache::{
     mechanisms::{CacheTensorStorage, LiveCacheSelectedReadBackend},
-    CacheRankIdentity, CacheRepresentation,
+    CacheRankIdentity, CacheRepresentation, CacheStreamId,
 };
 use oi_kit_inference_nn::Tensor;
 use std::ops::Range;
@@ -30,6 +30,10 @@ pub struct PagedAppendStream<M: CacheTensorStorage + LiveCacheSelectedReadBacken
 }
 
 impl<M: CacheTensorStorage + LiveCacheSelectedReadBackend<Event: 'static>> PagedAppendStream<M> {
+    pub(crate) fn stream_id(&self) -> CacheStreamId {
+        CacheStreamId::new(self.stream.global_layer, self.stream.representation)
+    }
+
     /// Binds architecture geometry to already admitted shared residency limits.
     /// Catalog length is bounded by `entries`; reads and tail copies by `scratch_bytes`.
     #[allow(clippy::too_many_arguments)]
@@ -147,14 +151,14 @@ impl<M: CacheTensorStorage + LiveCacheSelectedReadBackend<Event: 'static>> Paged
         manager: CacheResidencyManager<M>,
         queue: &M::Queue,
     ) -> Result<Self, AppendStreamError> {
-        let mut snapshot = self.clone();
-        if let Some([records, reserved]) = &self.cursor.tail {
-            let copy =
-                |tensor| M::copy_tensor(tensor, queue).map_err(oi_kit_inference_nn::Error::from);
-            snapshot.cursor.tail = Some([copy(records)?, copy(reserved)?]);
-        }
-        snapshot.manager = manager;
-        Ok(snapshot)
+        Ok(Self {
+            manager,
+            cursor: self
+                .cursor
+                .fork_cursor(|tensor| M::copy_tensor(tensor, queue))
+                .map_err(oi_kit_inference_nn::Error::from)?,
+            ..self.clone()
+        })
     }
 }
 

@@ -54,7 +54,7 @@ impl StateSnapshotMemoryCosts {
         layout: &StateLayout,
         state_owner_bytes: u64,
         tensor_bytes: u64,
-        auxiliary_bytes: u64,
+        auxiliary: SnapshotEstimate,
     ) -> Option<SnapshotEstimate> {
         let mut bytes = state_owner_bytes
             .checked_add(layout.logical_metadata_bytes()?)?
@@ -63,16 +63,12 @@ impl StateSnapshotMemoryCosts {
                     .ok()?
                     .checked_mul(self.layer_metadata)?,
             )?
-            .checked_add(tensor_bytes)?
-            .checked_add(auxiliary_bytes)?;
+            .checked_add(tensor_bytes)?;
         for layer in 0..layout.len() {
             let slots = u64::try_from(layout.components(layer)?.len()).ok()?;
             bytes = bytes.checked_add(slots.checked_mul(self.slot_metadata)?)?;
         }
-        Some(SnapshotEstimate {
-            retained_bytes: bytes,
-            copy_bytes: bytes,
-        })
+        auxiliary.with_copied_bytes(bytes)
     }
 
     /// Reserves the full future payload of the single-sequence layout, including

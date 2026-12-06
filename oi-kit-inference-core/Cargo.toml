@@ -12,6 +12,7 @@ description = "Backend-neutral contracts and orchestration for oi-kit-inference"
 readme = "README.md"
 
 [features]
+cache-copy-profiling = []
 tensor-capture = []
 
 [lints]

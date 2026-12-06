@@ -653,9 +653,9 @@ with no retained proposal block or in-flight verification.
 
 Ordinary MLX compressed-latent state uses independent latent and rotary storage
 for snapshots. Resident copies retain compact logical arrays, and continuation
-allowances include cache allocation chunks. Paged copies also isolate sealed
-blocks, catalog ownership and mutable tails. These copies use the same snapshot
-and branch machinery as ordinary KV and fixed recurrent state; copying a cache
+allowances include cache allocation chunks. Paged copies retain sealed latent and
+rotary arrays in a branch-local catalog and copy the mutable tail. These copies
+use the same snapshot and branch machinery as ordinary KV and fixed recurrent state; copying a cache
 does not itself establish support for an embedded prediction executor.
 
 MLX supports reusable external Gemma 4 and Muse Glimmer/DFlash checkpoints when
@@ -819,8 +819,9 @@ The MLX state-copy primitive independently copies device KV arrays and fixed
 recurrent/convolution tensors, materializing strided views contiguously first.
 It preserves sliding windows, backing capacity, absolute offsets and typed layout.
 Its estimates include native logical data, possible contiguous-copy storage and
-host layout/role and input-identity metadata. Paged and compressed state are outside this primitive. The portable driver owns
-`NativeTextStateSession`, checks exact executable identity and admits copies
+host layout/role and input-identity metadata. Portable paged-state owners fork
+their catalogs and request native copies for their mutable tails. The portable
+driver owns `NativeTextStateSession`, checks exact executable identity and admits copies
 through the existing submission authority. MLX supplies storage operations and
 native completion. Copy completion failures
 fence the shared engine when safe recovery is not established. An incompatible
@@ -1149,8 +1150,9 @@ K2 Horizon's replicated native tests cover both routing banks, device and paged
 KV snapshots, independent interventions, and exact restored continuations.
 Facade tests cover controlled/uninterrupted sampling with resident/host/disk
 weights, partial-text restore/fork, captures and modified branches. Paged snapshot
-copies retain independent namespaces within the same finite pool; estimates
-include sealed blocks and mutable tails. See [K2 validation](k2-horizon-validation.md)
+estimates include the logical extent of every retained sealed page. Copy
+allowances cover the new catalog, mutable tails and other private state.
+See [K2 validation](k2-horizon-validation.md)
 for commands and speculative validation results. Distributed
 copies complete before preparation agreement, and exchanges leave every installed
 state unchanged on preparation failure. Commit epochs remain monotonic across
@@ -1520,9 +1522,34 @@ component-analysis guide.
 Paged sliding attention must preserve the sealed blocks needed by an outstanding
 verification checkpoint. Advancing a speculative suffix can move the visible
 window beyond those blocks; rewinding only the offset and mutable tail is
-insufficient. Native checkpoint guards retain that catalog history until release,
+insufficient. Runtime checkpoint guards retain that catalog history until release,
 without refunding charges or pinning all blocks to device memory. Ordinary
 retention limits still apply, and incomplete visible history fails explicitly.
+
+Independently advancing paged states own their catalog, tail frontier, leases and
+eviction order. Snapshots, prediction forks and transaction candidates retain the
+current device page, completed host buffers and any disk backing in the same
+rank-local pool. A layer or prediction-lane subset retains only its selected
+stream mappings and charges only the private tails it copies. Forking leaves
+any submitted transfer with its original catalog.
+Each catalog can subsequently promote, spill or discard its own mappings. A
+promotion allocates a new device replica. A private truncation crossing a sealed
+page compacts the visible prefix before publishing its replacement. Verified
+causal truncation prepares all layer cursors and replacements, then checks every
+affected lease and admits the net physical growth under the installed catalog's
+lock. A rejected layer leaves all original frontiers and mappings available.
+
+The pool charges the physical allocation once across all mappings, leases and
+worker references. Live spill files are unlinked when their last reference is
+released. Imported prompt shards retain their durable source. Each catalog's
+residency report describes the pages mapped by that catalog. Snapshot retention
+includes their logical bytes, while the cumulative copy allowance charges catalog
+metadata and private state. Continuation reservations also cover future writes.
+A sequential verification checkpoint retains history in the installed catalog.
+A semantic KV transaction gets a separate catalog. Commit checks the source
+and candidate identities before installing the candidate. Discard releases it.
+Independent autoregressive proposal seeds and their restores use settled
+prediction forks for both the target and the draft.
 
 Prepared composite target sessions use the same native control-state adapter as
 text targets. Snapshots retain the complete neutral runtime metadata, prepared

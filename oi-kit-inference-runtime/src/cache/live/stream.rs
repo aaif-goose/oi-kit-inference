@@ -71,17 +71,19 @@ pub struct CacheStreamState<T> {
     pub offset: i64,
 }
 
-/// Catalog and frontier retained for rollback of a sequential append.
-#[derive(Debug)]
-pub struct CacheStreamCheckpoint {
-    session: u64,
-    stream: LiveCacheStream,
-    offset: i64,
-    tail_bytes: u64,
-    blocks: Vec<CacheBlockId>,
-}
-
 impl<T> CacheStreamState<T> {
+    /// Copies the private tail while retaining the stream's visibility frontier.
+    pub(crate) fn fork_cursor(
+        &self,
+        copy: impl Fn(&T) -> Result<T, BackendFailure>,
+    ) -> Result<Self, BackendFailure> {
+        let tail = match &self.tail {
+            Some([first, second]) => Some([copy(first)?, copy(second)?]),
+            None => None,
+        };
+        Ok(Self { tail, ..*self })
+    }
+
     pub(crate) fn reset(&mut self) {
         *self = Self {
             window: self.window,
@@ -440,6 +442,21 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
         end: i64,
         queue: &Queue<M>,
     ) -> Result<(), CacheResidencyError> {
+        let mut next = previous.clone();
+        let mut change = self.prepare_truncation(stream, &mut next, end, queue)?;
+        self.commit_truncations(std::slice::from_mut(&mut change))?;
+        *previous = next;
+        Ok(())
+    }
+
+    // The caller installs this cursor only after all layers commit.
+    pub(crate) fn prepare_truncation(
+        &self,
+        stream: &LiveCacheStream,
+        previous: &mut CacheStreamState<M::Tensor>,
+        end: i64,
+        queue: &Queue<M>,
+    ) -> Result<PreparedTruncation<M>, CacheResidencyError> {
         if !(0..=previous.offset).contains(&end)
             || !(0..=previous.offset).contains(&previous.tail_start)
         {
@@ -464,10 +481,15 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
                 }
             };
             let bytes = tail.iter().flatten().map(M::bytes).sum();
-            self.set_tail_state(stream.global_layer, stream.representation, bytes, end)?;
+            if let Some(pair) = &tail {
+                M::settle_tensors(&[&pair[0], &pair[1]])?;
+            }
             previous.tail = tail;
             previous.offset = end;
-            return Ok(());
+            return Ok(PreparedTruncation::tail(
+                stream,
+                MutableCacheTail { bytes, end },
+            ));
         }
 
         let crossing = self
@@ -506,18 +528,12 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
         } else {
             None
         };
-        self.truncate_layer_transaction(
-            stream.global_layer,
-            stream.representation,
-            end,
-            replacement,
-            stream.protected_prefix,
-        )?;
+        let change = PreparedTruncation::suffix(stream, end, replacement)?;
         *previous = CacheStreamState {
             window: previous.window,
             ..CacheStreamState::at_offset(end)
         };
-        Ok(())
+        Ok(change)
     }
 }
 
@@ -554,90 +570,9 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         stream: &LiveCacheStream,
         state: &mut CacheStreamState<M::Tensor>,
     ) -> Result<(), CacheResidencyError> {
-        self.truncate_layer_transaction(stream.global_layer, stream.representation, 0, None, 0)?;
+        self.commit_truncations(&mut [PreparedTruncation::suffix(stream, 0, None)?])?;
         state.reset();
         Ok(())
-    }
-
-    /// Records the catalog state of a sequential, append-only transaction.
-    pub fn checkpoint_stream_append(
-        &self,
-        stream: &LiveCacheStream,
-        state: &CacheStreamState<M::Tensor>,
-        sliding: bool,
-    ) -> Result<CacheStreamCheckpoint, CacheResidencyError> {
-        if sliding {
-            return Err(CacheResidencyError::Runtime(
-                "transactional branching is unsupported for paged sliding attention".into(),
-            ));
-        }
-        Ok(CacheStreamCheckpoint {
-            session: self.session_id(),
-            stream: *stream,
-            offset: state.offset,
-            tail_bytes: state.tail.iter().flatten().map(M::bytes).sum(),
-            blocks: self.layer_block_ids(
-                stream.global_layer,
-                stream.representation,
-                0,
-                i64::MAX,
-                0,
-            )?,
-        })
-    }
-
-    /// Rolls back pages published by a discarded append while preserving
-    /// canonical pages and reinstating the original tail accounting.
-    pub fn rollback_stream_append(
-        &self,
-        stream: &LiveCacheStream,
-        checkpoint: &CacheStreamCheckpoint,
-    ) -> Result<(), CacheResidencyError> {
-        if self.session_id() != checkpoint.session || stream != &checkpoint.stream {
-            return Err(CacheResidencyError::Runtime(
-                "paged transaction checkpoint does not belong to this cache layer".into(),
-            ));
-        }
-        let added = {
-            let state = self.lock()?;
-            let mut saved = checkpoint.blocks.as_slice();
-            let mut added = Vec::new();
-            for (id, _) in state.blocks.stream_before(
-                self.session_id(),
-                stream.global_layer,
-                stream.representation,
-                i64::MAX,
-            ) {
-                // Both catalogs have the same ordering. A saved page that sorts
-                // before the current one is missing from this transaction.
-                match saved.split_first() {
-                    Some((first, rest)) if first == id => saved = rest,
-                    Some((first, _)) if first < id => break,
-                    _ => added.push(id.clone()),
-                }
-            }
-            if !saved.is_empty() {
-                return Err(CacheResidencyError::Runtime(
-                    "paged transaction removed canonical immutable blocks".into(),
-                ));
-            }
-            added
-        };
-        let mut failure = None;
-        for id in added.into_iter().rev() {
-            if let Err(error) = self.remove_block(&id) {
-                failure.get_or_insert(error);
-            }
-        }
-        if let Err(error) = self.set_tail_state(
-            stream.global_layer,
-            stream.representation,
-            checkpoint.tail_bytes,
-            checkpoint.offset,
-        ) {
-            failure.get_or_insert(error);
-        }
-        failure.map_or(Ok(()), Err)
     }
 
     /// Discards history no longer needed by subsequent queries.

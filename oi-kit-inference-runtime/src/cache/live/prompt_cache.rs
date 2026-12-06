@@ -46,7 +46,7 @@ pub(super) fn transfer_prompt_block<M: LiveCacheBackend>(
     Ok(HostCacheBlock {
         host_charge: None,
         representation: block.representation,
-        buffers: [M::freeze_host(first), M::freeze_host(second)],
+        buffers: Arc::new([M::freeze_host(first), M::freeze_host(second)]),
     })
 }
 
@@ -209,14 +209,15 @@ impl<M: LiveCacheBackend> PromptCacheBlockRestore for CacheRestore<M> {
                 publication: next_page_publication(),
                 physical: LiveCacheBlockStorage::disk(
                     id.clone(),
-                    DiskLocation {
+                    Arc::new(DiskLocation {
+                        _charge: None,
                         path: shard,
                         first_name: block.first_array.clone(),
                         second_name: block.second_array.clone(),
                         persistent: true,
                         source: Some((source, block.clone())),
                         logical_bytes: block.logical_bytes,
-                    },
+                    }),
                 ),
                 bytes: block.logical_bytes,
                 shapes: [block.first_shape.clone(), block.second_shape.clone()],
@@ -276,7 +277,7 @@ impl<M: LiveCacheBackend> CachePayload<M> {
         Ok(Self(CacheBuffers::Block(HostCacheBlock {
             host_charge: None,
             representation: CacheRepresentation::KeyValue,
-            buffers,
+            buffers: Arc::new(buffers),
         })))
     }
 

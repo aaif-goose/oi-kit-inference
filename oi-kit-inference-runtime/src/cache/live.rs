@@ -233,7 +233,7 @@ fn stored_dtype(name: &str) -> Result<StoredDtype, CacheResidencyError> {
 #[derive(Debug, Clone)]
 struct HostCacheBlock<M: LiveCacheBackend> {
     representation: CacheRepresentation,
-    buffers: [M::Host; 2],
+    buffers: Arc<[M::Host; 2]>,
     // Declared after the native handles so the last clone releases its buffers first.
     host_charge: Option<Arc<CachePoolReservation>>,
 }
@@ -242,7 +242,7 @@ impl<M: LiveCacheBackend> HostCacheBlock<M> {
     fn from_device_arrays(arrays: &Page<M>, queue: &Queue<M>) -> Result<Self, CacheResidencyError> {
         Ok(Self {
             representation: arrays.representation(),
-            buffers: M::copy_to_host(arrays.arrays(), queue)?,
+            buffers: Arc::new(M::copy_to_host(arrays.arrays(), queue)?),
             host_charge: None,
         })
     }
@@ -393,7 +393,7 @@ impl<M: LiveCacheBackend> CacheHostDemotionOperation for HostDemotionTicket<M> {
 
 enum HostDemotionRequest<M: LiveCacheBackend> {
     Demote {
-        arrays: Page<M>,
+        arrays: Arc<DevicePage<M>>,
         device: M::Device,
         completion: Arc<HostDemotionCompletion<M>>,
         host_admission: CachePoolReservation,
@@ -465,7 +465,7 @@ impl<M: LiveCacheBackend> HostDemotionWorker<M> {
     fn submit(
         &self,
         id: &CacheBlockId,
-        arrays: Page<M>,
+        arrays: Arc<DevicePage<M>>,
         device: M::Device,
         reserved_host_bytes: u64,
         host_admission: CachePoolReservation,
@@ -512,6 +512,8 @@ pub(crate) mod prompt_cache;
 mod reporting;
 mod state;
 mod stream;
+mod truncation;
+pub(crate) use truncation::PreparedTruncation;
 mod transitions;
 
 pub use acquisition::{CacheBlockLease, CacheBlockPrefetch};
@@ -524,7 +526,7 @@ pub use prompt_cache::{
 };
 use reporting::publish_usage;
 use state::*;
-pub use stream::{CacheAttentionRead, CacheStreamCheckpoint, CacheStreamState, LiveCacheStream};
+pub use stream::{CacheAttentionRead, CacheStreamState, LiveCacheStream};
 use transitions::{HostDemotionProgress, PendingCacheOperation};
 
 /// Storage that the portable driver can open for an admitted mutable state.

@@ -9,8 +9,9 @@ fn test_host_writing(block: TestHostPage, ticket: TestDiskTicket) -> TestStorage
     physical
 }
 
-fn test_demoting(arrays: TestPage, ticket: TestDemotionTicket) -> TestStorage {
-    let mut physical = TestStorage::device(ticket.id.clone(), arrays, None);
+fn test_demoting(manager: &Cache, arrays: TestPage, ticket: TestDemotionTicket) -> TestStorage {
+    let device = DevicePage::new(manager.pool(), arrays).unwrap();
+    let mut physical = TestStorage::device(ticket.id.clone(), device, None);
     physical.begin_host_demotion(ticket).unwrap();
     physical
 }
@@ -142,7 +143,11 @@ fn disk_backed_device_blocks_bypass_a_zero_host_budget() {
                 &mut state,
                 TestRecord {
                     publication: next_page_publication(),
-                    physical: TestStorage::device(id.clone(), test_device_block(), disk),
+                    physical: TestStorage::device(
+                        id.clone(),
+                        DevicePage::new(manager.pool(), test_device_block()).unwrap(),
+                        disk,
+                    ),
                     bytes: 16,
                     shapes: [vec![1], vec![1]],
                     dtypes: ["Float32".into(), "Float32".into()],
@@ -204,6 +209,9 @@ fn promoted_and_cancelled_writes_retain_host_reservations_until_release() {
                 release: release_rx,
                 staged,
                 commit: DiskWriteCommit {
+                    disk_charge: Arc::new(pool.reserve(CachePoolUsage {
+                        disk_bytes: 16, ..Default::default()
+                    }).unwrap()),
                     state: Arc::downgrade(&manager.inner.state),
                     key: key.clone(),
                     reservation_id: 7,
@@ -265,6 +273,12 @@ fn promoted_and_cancelled_writes_retain_host_reservations_until_release() {
         CacheStoragePhase::HostWriting
     );
 
+    // While the write is paused the child retains its host source and has no
+    // dependency on the parent ticket or the staged file.
+    let child = manager.fork_session(&()).unwrap();
+    let child_id = CacheBlockId { session_id: child.session_id(), ..id.clone() };
+    assert_eq!(child.lock().unwrap().blocks[&child_id].physical.phase(), CacheStoragePhase::HostUnbacked);
+    assert_eq!(pool.report().unwrap().current_host_bytes, host_capacity);
     let clear_manager = manager.clone();
     let (cleared_tx, cleared_rx) = mpsc::channel();
     let clear_thread = thread::spawn(move || {
@@ -296,6 +310,11 @@ fn promoted_and_cancelled_writes_retain_host_reservations_until_release() {
     let report = manager.report().unwrap();
     assert_eq!(report.current_host_bytes, 0);
     assert_eq!(report.in_flight_write_bytes, 0);
+    assert_eq!(pool.report().unwrap().current_host_bytes, host_capacity);
+    let lease = child.lease_block(&child_id, &()).unwrap();
+    assert_eq!(lease.bytes(), host_capacity);
+    drop(lease);
+    drop(child);
     let aggregate = pool.report().unwrap();
     assert_eq!(aggregate.current_host_bytes, 0);
     assert_eq!(aggregate.current_transfer_in_flight_bytes, 0);
@@ -322,7 +341,7 @@ fn failed_asynchronous_host_demotion_restores_the_device_state() {
         &mut manager.lock().unwrap(),
         TestRecord {
             publication: next_page_publication(),
-            physical: test_demoting(test_device_block(), ticket.clone()),
+            physical: test_demoting(&manager, test_device_block(), ticket.clone()),
             bytes: 8,
             shapes: [vec![1], vec![1]],
             dtypes: ["Float32".into(), "Float32".into()],
@@ -363,7 +382,7 @@ fn retiring_host_demotion_remains_charged_during_generation_reset() {
         &mut manager.lock().unwrap(),
         TestRecord {
             publication: next_page_publication(),
-            physical: test_demoting(test_device_block(), ticket),
+            physical: test_demoting(&manager, test_device_block(), ticket),
             bytes: 8,
             shapes: [vec![1], vec![1]],
             dtypes: ["Float32".into(), "Float32".into()],

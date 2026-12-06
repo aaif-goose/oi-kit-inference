@@ -140,6 +140,10 @@ path = "tests/local_memory_policy.rs"
 required-features = ["mlx"]
 
 [[test]]
+name = "native_paged_state"
+path = "tests/native_paged_state.rs"
+
+[[test]]
 name = "native_execution_control"
 path = "tests/native_execution_control.rs"
 required-features = ["mlx", "tensor-capture"]
@@ -366,6 +370,7 @@ jsonschema = { version = "0.52.0", default-features = false }
 anyhow = "1"
 
 [dev-dependencies]
+oi-kit-inference-core = { workspace = true, features = ["cache-copy-profiling"] }
 half.workspace = true
 tempfile.workspace = true
 oi-kit-inference-evaluation.workspace = true

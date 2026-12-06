@@ -6,8 +6,8 @@ use oi_kit_inference_core::{
     cache::{
         append_stream::{AppendStreamBacking, AppendStreamBinding, AppendStreamError},
         mechanisms::{CompressedCacheStorage, PagedKeyValueStorage, ResidentKeyValueStorage},
-        CacheRankIdentity, LayerCachePolicy, PromptCacheDescriptor, StateTensorOwner,
-        StateTensorRole,
+        CacheRankIdentity, CacheStreamId, LayerCachePolicy, PromptCacheDescriptor,
+        StateTensorOwner, StateTensorRole,
     },
     execution_control::{ExecutionControlError, SnapshotEstimate},
     BackendFailure,
@@ -543,8 +543,9 @@ where
         }
         let retained = metadata
             .checked_add(
-                self.isolated_snapshot_auxiliary_bytes()
-                    .ok_or_else(overflow)?,
+                self.snapshot_auxiliary_estimate()
+                    .ok_or_else(overflow)?
+                    .retained_bytes,
             )
             .ok_or_else(overflow)?;
         let retained_bytes =
@@ -674,13 +675,29 @@ impl<M: HybridCacheStorage> HybridState<M> {
         })
     }
 
+    fn stream_ids(&self) -> impl Iterator<Item = CacheStreamId> + '_ {
+        self.layers.iter().flat_map(|layer| {
+            let attention = layer
+                .attention
+                .as_ref()
+                .and_then(|attention| match attention {
+                    HybridAttentionState::KeyValue(cache) => cache.paged_stream(),
+                    HybridAttentionState::Compressed(cache) => cache.paged_stream(),
+                });
+            attention
+                .map(|(_, id)| id)
+                .into_iter()
+                .chain(layer.streams.paged_streams())
+        })
+    }
+
     /// Reports live catalog and spare capacity bytes charged to a snapshot.
-    pub fn isolated_snapshot_auxiliary_bytes(&self) -> Option<u64> {
+    pub fn snapshot_auxiliary_estimate(&self) -> Option<SnapshotEstimate> {
         let manager = self
             .manager
             .as_ref()
-            .map(|manager| manager.isolated_snapshot_bytes())
-            .unwrap_or(Some(0))?;
+            .map(|manager| manager.estimate_streams(self.stream_ids()))
+            .unwrap_or(Some(SnapshotEstimate::default()))?;
         self.layers.iter().try_fold(manager, |bytes, layer| {
             let spare = match &layer.attention {
                 Some(HybridAttentionState::KeyValue(KeyValueLayerState::Device(cache))) => {
@@ -688,9 +705,7 @@ impl<M: HybridCacheStorage> HybridState<M> {
                 }
                 _ => 0,
             };
-            bytes
-                .checked_add(layer.streams.metadata_bytes()?)?
-                .checked_add(spare)
+            bytes.with_copied_bytes(layer.streams.metadata_bytes()?.checked_add(spare)?)
         })
     }
 
@@ -744,8 +759,7 @@ impl<M: HybridCacheStorage> HybridState<M> {
         self.copy_candidate(stream, false)
     }
 
-    /// Deeply copies attention and every architecture-declared fixed tensor.
-    /// Fixed-state handles must not inherit the transaction checkpoint's sharing.
+    /// Retains sealed attention pages and copies mutable attention and fixed tensors.
     pub fn isolated_snapshot(&self, stream: &M::Queue) -> Result<Self, HybridStateError> {
         self.copy_candidate(stream, true)
     }
@@ -759,14 +773,7 @@ impl<M: HybridCacheStorage> HybridState<M> {
         let manager = self
             .manager
             .as_ref()
-            .map(|manager| {
-                (if isolated {
-                    manager.isolated_snapshot(stream)
-                } else {
-                    manager.transaction_candidate(stream)
-                })
-                .map_err(|e| invalid(e.to_string()))
-            })
+            .map(|manager| manager.fork_streams(stream, self.stream_ids()))
             .transpose()?;
         let layers = self
             .layers
@@ -1012,22 +1019,7 @@ impl<M: HybridCacheStorage> HybridState<M> {
         &self,
         stream: &M::Queue,
     ) -> Result<Self, HybridStateError> {
-        let Some(manager) = self.manager.as_ref() else {
-            return self.deep_clone_state();
-        };
-        let manager = manager.fork_session(stream)?;
-        let mut fork = self.deep_clone_state()?;
-        for layer in &mut fork.layers {
-            layer.streams = layer
-                .streams
-                .fork(Some(&manager), stream)
-                .map_err(HybridStateError::from)?;
-            if let Some(attention) = &mut layer.attention {
-                attention.rebind_paging_manager(manager.clone());
-            }
-        }
-        fork.manager = Some(manager);
-        Ok(fork)
+        self.copy_candidate(stream, false)
     }
 
     /// Retains only verified full-attention K/V, without replaying target equations.
@@ -1062,21 +1054,14 @@ impl<M: HybridCacheStorage> HybridState<M> {
         if length < 0 || length > self.offset() {
             return Err(invalid("causal prefix is outside the verified frontier"));
         }
-        let saved = self.deep_clone_state()?;
-        for layer in &mut self.layers {
-            if let Some(HybridAttentionState::KeyValue(cache)) = &mut layer.attention {
-                if let Err(error) = cache.truncate_prefix(length, stream) {
-                    self.restore_checkpoint(&saved, stream)?;
-                    return Err(HybridStateError::from(error));
-                }
-            }
-        }
-        for value in self.retained_arrays() {
-            if let Err(error) = M::settle_tensors(&[value]) {
-                self.restore_checkpoint(&saved, stream)?;
-                return Err(HybridStateError::from(error));
-            }
-        }
+        let layers = self
+            .layers
+            .iter_mut()
+            .filter_map(|layer| match layer.attention.as_mut() {
+                Some(HybridAttentionState::KeyValue(cache)) => Some(cache),
+                _ => None,
+            });
+        KeyValueLayerState::truncate_layers(layers, length, stream)?;
         Ok(true)
     }
 
@@ -1513,12 +1498,7 @@ impl<M: HybridCacheStorage> crate::text_session_driver::TextSnapshotStorage<M::Q
                 layer.retained_values().try_fold(bytes, add_tensor)
             }
         })?;
-        costs.estimate(
-            layout,
-            owner,
-            tensors,
-            self.isolated_snapshot_auxiliary_bytes()?,
-        )
+        costs.estimate(layout, owner, tensors, self.snapshot_auxiliary_estimate()?)
     }
 
     fn snapshot_growth(&self, additional: u64) -> Option<u64> {

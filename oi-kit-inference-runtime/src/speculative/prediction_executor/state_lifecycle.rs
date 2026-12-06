@@ -137,25 +137,29 @@ where
     }
 
     fn snapshot_estimate(state: &Self::State) -> Option<SnapshotEstimate> {
-        snapshot::sequence_estimate(state, |cache| {
-            if cache.is_paged() {
-                return None;
-            }
-            let host = std::mem::size_of::<SequentialPredictionCache<B, M>>() as u64;
-            cache.snapshot_payloads().try_fold(
-                SnapshotEstimate {
-                    retained_bytes: host,
-                    copy_bytes: host,
-                },
-                |sum, (payload, rank)| {
-                    let estimate = M::SequentialStorage::snapshot_tensor_estimate(payload, rank)?;
-                    Some(SnapshotEstimate {
-                        retained_bytes: sum.retained_bytes.checked_add(estimate.retained_bytes)?,
-                        copy_bytes: sum.copy_bytes.checked_add(estimate.copy_bytes)?,
-                    })
-                },
-            )
-        })
+        snapshot::sequence_estimate(
+            state,
+            |cache| cache.paged_stream(),
+            |cache| {
+                let host = std::mem::size_of::<SequentialPredictionCache<B, M>>() as u64;
+                cache.snapshot_payloads().try_fold(
+                    SnapshotEstimate {
+                        retained_bytes: host,
+                        copy_bytes: host,
+                    },
+                    |sum, (payload, rank)| {
+                        let estimate =
+                            M::SequentialStorage::snapshot_tensor_estimate(payload, rank)?;
+                        Some(SnapshotEstimate {
+                            retained_bytes: sum
+                                .retained_bytes
+                                .checked_add(estimate.retained_bytes)?,
+                            copy_bytes: sum.copy_bytes.checked_add(estimate.copy_bytes)?,
+                        })
+                    },
+                )
+            },
+        )
     }
 
     fn memory_observation(
@@ -176,15 +180,17 @@ where
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Option<Self::State>, BackendFailure> {
         use oi_kit_inference_core::cache::mechanisms::LiveCacheBackend;
-        snapshot::sequence_copy(state, |cache| {
-            if cache.is_paged() {
-                return Ok(None);
-            }
-            M::SequentialStorage::settle_tensors(&cache.retained_arrays())?;
-            let copy = cache.isolated_snapshot(context)?;
-            M::SequentialStorage::settle_tensors(&copy.retained_arrays())?;
-            Ok(Some(copy))
-        })
+        snapshot::sequence_copy(
+            state,
+            context,
+            |cache| cache.paged_stream(),
+            |cache, manager| {
+                M::SequentialStorage::settle_tensors(&cache.retained_arrays())?;
+                let copy = cache.fork_into(manager, context)?;
+                M::SequentialStorage::settle_tensors(&copy.retained_arrays())?;
+                Ok(Some(copy))
+            },
+        )
     }
 }
 
@@ -216,7 +222,11 @@ where
     }
 
     fn snapshot_estimate(state: &Self::State) -> Option<SnapshotEstimate> {
-        snapshot::sequence_estimate(state, |layer| layer.prediction_snapshot_estimate())
+        snapshot::sequence_estimate(
+            state,
+            |layer| layer.paged_stream(),
+            |layer| layer.prediction_snapshot_estimate(),
+        )
     }
 
     fn memory_observation(
@@ -239,8 +249,15 @@ where
         state: &Self::State,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Option<Self::State>, BackendFailure> {
-        snapshot::sequence_copy(state, |layer| {
-            layer.settled_prediction_snapshot(context).map(Some)
-        })
+        snapshot::sequence_copy(
+            state,
+            context,
+            |layer| layer.paged_stream(),
+            |layer, manager| {
+                layer
+                    .settled_prediction_snapshot(manager, context)
+                    .map(Some)
+            },
+        )
     }
 }

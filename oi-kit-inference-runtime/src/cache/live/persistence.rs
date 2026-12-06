@@ -39,14 +39,6 @@ pub(super) fn load_host_cache_block_direct<M: LiveCacheBackend>(
     Ok(HostCacheBlock {
         host_charge: None,
         representation,
-        buffers: buffers.map(M::freeze_host),
+        buffers: Arc::new(buffers.map(M::freeze_host)),
     })
-}
-
-pub(super) fn remove_ephemeral_file<M: LiveCacheBackend>(record: &CacheBlockRecord<M>) {
-    if let Some(location) = record.disk() {
-        if !location.persistent {
-            let _ = fs::remove_file(&location.path);
-        }
-    }
 }

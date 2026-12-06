@@ -16,10 +16,38 @@ impl<M: LiveCacheBackend> CacheIoOperation for CacheIoEntry<M> {
     }
 }
 
+/// A device allocation and its single pool charge, also held by leases and workers.
+#[derive(Debug)]
+pub(super) struct DevicePage<M: LiveCacheBackend> {
+    pub(super) arrays: Page<M>,
+    pub(super) _charge: CachePoolReservation,
+}
+
+impl<M: LiveCacheBackend> DevicePage<M> {
+    pub(super) fn new(
+        pool: &CacheResidencyPool,
+        arrays: Page<M>,
+    ) -> Result<Arc<Self>, CacheResidencyError> {
+        let charge = pool.record_device_page(page_bytes::<M>(&arrays))?;
+        Ok(Arc::new(Self {
+            arrays,
+            _charge: charge,
+        }))
+    }
+}
+
+impl<M: LiveCacheBackend> std::ops::Deref for DevicePage<M> {
+    type Target = Page<M>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.arrays
+    }
+}
+
 pub(super) type LiveCacheBlockStorage<M> = CacheBlockStorage<
-    Page<M>,
+    Arc<DevicePage<M>>,
     HostCacheBlock<M>,
-    DiskLocation,
+    Arc<DiskLocation>,
     HostDemotionTicket<M>,
     CacheIoEntry<M>,
 >;
@@ -55,7 +83,7 @@ impl<M: LiveCacheBackend> CacheBlockRecord<M> {
     }
 
     pub(super) fn disk(&self) -> Option<&DiskLocation> {
-        self.physical.backing()
+        self.physical.backing().map(Arc::as_ref)
     }
 
     pub(super) fn pending_disk(&self) -> Option<&CacheIoEntry<M>> {
@@ -310,17 +338,6 @@ impl<M: LiveCacheBackend> CacheManagerState<M> {
         global_layer: usize,
     ) -> &mut CacheLayerResidencyStats {
         self.telemetry.layer_activity_mut(global_layer)
-    }
-}
-
-impl<M: LiveCacheBackend> Drop for CacheManagerState<M> {
-    fn drop(&mut self) {
-        // The final state owner has exclusive access without taking its mutex.
-        // Disk commits hold only a weak reference to avoid an ownership cycle.
-        // A late commit removes its own ephemeral output if this state is gone.
-        for record in self.blocks.values() {
-            remove_ephemeral_file(record);
-        }
     }
 }
 

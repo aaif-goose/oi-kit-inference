@@ -9,7 +9,7 @@ use oi_kit_inference_core::{
             AppendStreamSpec,
         },
         mechanisms::{CacheTensorStorage, LiveCacheSelectedReadBackend},
-        CacheRankIdentity,
+        CacheRankIdentity, CacheStreamId,
     },
     BackendFailure,
 };
@@ -113,6 +113,13 @@ pub struct LayerAppendStreams<M: CacheTensorStorage + LiveCacheSelectedReadBacke
     values: Vec<(u32, u32, LayerAppendStream<M>)>,
 }
 impl<M: CacheTensorStorage + LiveCacheSelectedReadBackend<Event: 'static>> LayerAppendStreams<M> {
+    pub(crate) fn paged_streams(&self) -> impl Iterator<Item = CacheStreamId> + '_ {
+        self.values.iter().filter_map(|(_, _, value)| match value {
+            LayerAppendStream::Paged(stream) => Some(stream.stream_id()),
+            LayerAppendStream::Resident(_) => None,
+        })
+    }
+
     /// Realizes each admitted lane with its selected backing.
     pub fn new(
         layer: usize,

@@ -13,6 +13,7 @@ use crate::{executable_binding::text_invocation::TextPredictionLane, state::Port
 trait ErasedPredictionTarget<C: CacheTensorStorage>: Any {
     fn roots(&self) -> Vec<&C::Tensor>;
     fn checkpoint(&self) -> Result<Box<dyn ErasedPredictionTarget<C>>, BackendFailure>;
+    fn fork(&self, queue: &C::Queue) -> Result<Box<dyn ErasedPredictionTarget<C>>, BackendFailure>;
     fn estimate(&self) -> Option<SnapshotEstimate>;
     fn growth(&self, additional: u64) -> Option<u64>;
     fn copy(&self, queue: &C::Queue) -> Result<Box<dyn ErasedPredictionTarget<C>>, BackendFailure>;
@@ -44,6 +45,13 @@ where
         let state = self.state.deep_checkpoint()?;
         Ok(Box::new(Self {
             state,
+            backend: PhantomData,
+        }))
+    }
+
+    fn fork(&self, queue: &C::Queue) -> Result<Box<dyn ErasedPredictionTarget<C>>, BackendFailure> {
+        Ok(Box::new(Self {
+            state: self.state.fork_prediction_target_state(queue)?,
             backend: PhantomData,
         }))
     }
@@ -120,13 +128,13 @@ impl<B, C: CacheTensorStorage, E> PortablePredictionTargetState<B, C, E> {
             .collect())
     }
 
-    /// Checkpoints the target after settling its roots and the checkpoint's roots.
-    pub fn checkpoint_view(&self) -> Result<Self, BackendFailure> {
+    /// Forks an independently advanceable causal boundary and settles its private roots.
+    pub fn settled_prediction_fork(&self, queue: &C::Queue) -> Result<Self, BackendFailure> {
         let current = self.state()?;
         C::settle_tensors(&current.roots())?;
-        let checkpoint = current.checkpoint()?;
-        C::settle_tensors(&checkpoint.roots())?;
-        Ok(Self::new(checkpoint))
+        let fork = current.fork(queue)?;
+        C::settle_tensors(&fork.roots())?;
+        Ok(Self::new(fork))
     }
 
     /// Captures a rollback checkpoint of the current target state.

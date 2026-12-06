@@ -2,7 +2,7 @@
 
 use super::*;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct DiskLocation {
     pub(super) path: PathBuf,
     pub(super) first_name: String,
@@ -13,17 +13,30 @@ pub(super) struct DiskLocation {
         PromptCacheBlock,
     )>,
     pub(super) logical_bytes: u64,
+    pub(super) _charge: Option<Arc<CachePoolReservation>>,
 }
 
-impl From<crate::cache::PublishedLiveCacheBlock> for DiskLocation {
-    fn from(block: crate::cache::PublishedLiveCacheBlock) -> Self {
-        Self {
+impl DiskLocation {
+    fn published(
+        block: crate::cache::PublishedLiveCacheBlock,
+        charge: Arc<CachePoolReservation>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             path: block.path,
             first_name: block.names.0.into(),
             second_name: block.names.1.into(),
             persistent: false,
             source: None,
             logical_bytes: block.logical_bytes,
+            _charge: Some(charge),
+        })
+    }
+}
+
+impl Drop for DiskLocation {
+    fn drop(&mut self) {
+        if !self.persistent {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -40,7 +53,7 @@ pub(super) enum DiskTask<M: LiveCacheBackend> {
         worker_charge: CacheWorkerCharge,
     },
     Read {
-        location: DiskLocation,
+        location: Arc<DiskLocation>,
         representation: CacheRepresentation,
         bytes: u64,
         shapes: [Vec<i32>; 2],
@@ -59,6 +72,7 @@ pub(super) enum DiskTask<M: LiveCacheBackend> {
 }
 
 pub(super) struct DiskWriteCommit<M: LiveCacheBackend> {
+    pub(super) disk_charge: Arc<CachePoolReservation>,
     pub(super) state: Weak<Mutex<CacheManagerState<M>>>,
     pub(super) key: CacheIoOperationKey,
     pub(super) reservation_id: u64,
@@ -110,7 +124,9 @@ impl<M: LiveCacheBackend> DiskWriteCommit<M> {
             state
                 .blocks
                 .edit(&self.key.id, |record| {
-                    staged.publish(generation, Some(&mut record.physical))
+                    staged.publish(generation, Some(&mut record.physical), |block| {
+                        DiskLocation::published(block, self.disk_charge.clone())
+                    })
                 })
                 .unwrap_or(Ok(false))
                 .map_err(|error| Arc::new(error.into()))
@@ -268,6 +284,7 @@ impl<M: LiveCacheBackend> DiskWorker<M> {
         directory: &Path,
         id: &CacheBlockId,
         block: &HostCacheBlock<M>,
+        disk_charge: CachePoolReservation,
         state: Weak<Mutex<CacheManagerState<M>>>,
         worker_charge: CacheWorkerCharge,
     ) -> Result<DiskSubmission<M>, CacheResidencyError> {
@@ -283,6 +300,7 @@ impl<M: LiveCacheBackend> DiskWorker<M> {
                 block: block.clone(),
                 worker_charge,
                 commit: DiskWriteCommit {
+                    disk_charge: Arc::new(disk_charge),
                     state,
                     key: CacheIoOperationKey {
                         generation,
@@ -301,7 +319,7 @@ impl<M: LiveCacheBackend> DiskWorker<M> {
         &self,
         generation: u64,
         id: &CacheBlockId,
-        location: &DiskLocation,
+        location: &Arc<DiskLocation>,
         record: &CacheBlockRecord<M>,
         host_admission: CachePoolReservation,
         transfer: Arc<CachePoolReservation>,
@@ -372,7 +390,7 @@ pub(super) fn execute_disk_task<M: LiveCacheBackend>(
                             || block.bytes()? != bytes
                         {
                             return Err(CacheResidencyError::MalformedShard {
-                                path: location.path,
+                                path: location.path.clone(),
                                 reason: "array shape or dtype does not match the manifest".into(),
                             });
                         }

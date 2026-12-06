@@ -5,6 +5,7 @@
 
 /// Exact append-stream storage geometry and operations.
 pub mod append_stream;
+pub mod copy_profiling;
 /// Native transfer interfaces for cache storage and restoration.
 pub mod mechanisms;
 mod policy;

@@ -275,12 +275,22 @@ impl GenerationControlHandle {
 /// Logical storage facts supplied without allocating or evaluating native state.
 /// Values include conservative copy-on-write allowances where applicable. They
 /// do not promise a physical allocator/private-workspace ceiling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotEstimate {
     /// Incremental logical state retained for the lifetime of this object.
     pub retained_bytes: u64,
     /// Logical copying/materialization allowance charged cumulatively per attempt.
     pub copy_bytes: u64,
+}
+
+impl SnapshotEstimate {
+    /// Includes independently copied storage in both allowances.
+    pub fn with_copied_bytes(self, bytes: u64) -> Option<Self> {
+        Some(Self {
+            retained_bytes: self.retained_bytes.checked_add(bytes)?,
+            copy_bytes: self.copy_bytes.checked_add(bytes)?,
+        })
+    }
 }
 
 /// Independently bounded snapshot and child-state resources.

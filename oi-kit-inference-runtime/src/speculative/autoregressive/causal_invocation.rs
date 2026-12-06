@@ -39,7 +39,7 @@ impl<V: NativeTextValues> InstalledCausalState<V> {
 
     pub(super) fn copy_boundary(&self) -> Result<Self, BackendFailure> {
         Ok(Self {
-            cache: self.cache.checkpoint_view()?,
+            cache: self.cache.settled_prediction_fork(&self.queue)?,
             queue: self.queue.clone(),
         })
     }

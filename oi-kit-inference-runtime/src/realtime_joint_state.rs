@@ -241,16 +241,21 @@ impl<M: HybridCacheStorage + CacheCopySubmission> JointRealtimeState<M> {
                 )
                 .ok_or(JointStateError::Overflow)?;
         }
-        bytes = bytes
-            .checked_add(
-                left.isolated_snapshot_auxiliary_bytes()
-                    .ok_or(JointStateError::Overflow)?,
-            )
-            .and_then(|n| n.checked_add(right.isolated_snapshot_auxiliary_bytes()?))
+        let left = left
+            .snapshot_auxiliary_estimate()
+            .ok_or(JointStateError::Overflow)?;
+        let right = right
+            .snapshot_auxiliary_estimate()
             .ok_or(JointStateError::Overflow)?;
         Ok(SnapshotEstimate {
-            retained_bytes: bytes,
-            copy_bytes: bytes,
+            retained_bytes: bytes
+                .checked_add(left.retained_bytes)
+                .and_then(|n| n.checked_add(right.retained_bytes))
+                .ok_or(JointStateError::Overflow)?,
+            copy_bytes: bytes
+                .checked_add(left.copy_bytes)
+                .and_then(|n| n.checked_add(right.copy_bytes))
+                .ok_or(JointStateError::Overflow)?,
         })
     }
 

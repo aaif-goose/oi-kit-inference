@@ -67,17 +67,6 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage + CompressedCacheStorage>
         }
     }
 
-    /// Rebinds paged attention after the shared catalog has been forked.
-    pub fn rebind_paging_manager(&mut self, manager: CacheResidencyManager<M>) {
-        match self {
-            Self::KeyValue(KeyValueLayerState::Paged(cache)) => {
-                cache.rebind_paging_manager(manager)
-            }
-            Self::Compressed(cache) => cache.rebind_paging_manager(manager),
-            Self::KeyValue(_) => {}
-        }
-    }
-
     /// Copies a layer into the already forked catalog. A transaction candidate
     /// shares immutable resident key/value roots unless isolation was requested.
     pub fn copy_candidate(
@@ -90,16 +79,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage + CompressedCacheStorage>
             Self::KeyValue(cache) => cache
                 .copy_candidate(manager, queue, isolated)
                 .map(Self::KeyValue),
-            Self::Compressed(cache) => {
-                let mut copy = cache.isolated_snapshot(queue)?;
-                if copy.is_paged() {
-                    let manager = manager.ok_or_else(|| {
-                        invalid_state("copied paged attention requires a paging catalog")
-                    })?;
-                    copy.rebind_paging_manager(manager.clone());
-                }
-                Ok(Self::Compressed(copy))
-            }
+            Self::Compressed(cache) => Ok(Self::Compressed(cache.fork_into(manager, queue)?)),
         }
     }
 

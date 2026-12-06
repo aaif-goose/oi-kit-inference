@@ -82,7 +82,7 @@ impl<M: LiveCacheBackend> CachePrefetchMechanisms for CacheResidencyManager<M> {
 /// The lease orders its events before exposing arrays to a consumer.
 pub struct CacheBlockLease<M: LiveCacheBackend> {
     pub(super) id: CacheBlockId,
-    pub(super) arrays: Page<M>,
+    pub(super) arrays: Arc<DevicePage<M>>,
     pub(super) manager: CacheResidencyManager<M>,
     pub(super) completions: TransferEvents<M>,
     pub(super) _transfer_reservation: Option<CachePoolReservation>,
@@ -355,6 +355,7 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
                     let capacity = block.capacity()?;
                     let transfer_reservation = state.pool.reserve_transfer(capacity)?;
                     let (device_arrays, completions) = block.copy_to_device(transfer_stream)?;
+                    let device_arrays = DevicePage::new(&state.pool, device_arrays)?;
                     drop(physical);
                     if state.generation != generation {
                         return Err(CacheResidencyError::DiskOperationCancelled { generation });

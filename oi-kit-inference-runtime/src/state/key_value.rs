@@ -1,5 +1,6 @@
 //! Model-wide key/value state realization and transactions.
 
+use oi_kit_inference_core::execution_control::SnapshotEstimate;
 use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
@@ -8,7 +9,8 @@ use std::{
 use oi_kit_inference_core::{
     cache::{
         mechanisms::{PagedKeyValueStorage, ResidentKeyValueStorage},
-        CacheRankIdentity, LayerCachePolicy, PromptCacheDescriptor,
+        CacheRankIdentity, CacheRepresentation, CacheStreamId, LayerCachePolicy,
+        PromptCacheDescriptor,
     },
     scheduler::SemanticStateTransaction,
     BackendFailure,
@@ -19,7 +21,7 @@ use oi_kit_inference_nn::{
 
 use crate::{
     cache::{
-        live::{CacheExport, CacheResidencyError, CacheResidencyManager, CacheStreamCheckpoint},
+        live::{CacheExport, CacheResidencyError, CacheResidencyManager},
         PagedKeyValueCache, ResidentKeyValueCache,
     },
     CacheResidencyReport, LayerRuntimeState, ResettableRuntimeLayerState, ResettableRuntimeState,
@@ -104,6 +106,16 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
         .map(Self::Paged)
     }
 
+    pub(crate) fn paged_stream(&self) -> Option<(&CacheResidencyManager<M>, CacheStreamId)> {
+        match self {
+            Self::Paged(cache) => Some((
+                cache.manager(),
+                CacheStreamId::new(cache.global_layer(), CacheRepresentation::KeyValue),
+            )),
+            _ => None,
+        }
+    }
+
     pub(super) fn copy_candidate(
         &self,
         manager: Option<&CacheResidencyManager<M>>,
@@ -118,11 +130,61 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
                 let manager = manager.ok_or_else(|| {
                     invalid_state("copied paged attention requires a paging catalog")
                 })?;
-                let mut copy = cache.deep_clone_state(queue)?;
-                copy.rebind_paging_manager(manager.clone());
-                Ok(Self::Paged(copy))
+                Ok(Self::Paged(cache.fork_into(manager.clone(), |tensor| {
+                    M::copy_tensor(tensor, queue)
+                })?))
             }
         }
+    }
+
+    /// Stages each cursor and resident buffer, then publishes every paged edit
+    /// under the original catalog lock. Sequential checkpoints keep their identity.
+    pub(super) fn truncate_layers<'a>(
+        layers: impl Iterator<Item = &'a mut Self>,
+        length: i32,
+        queue: &M::Queue,
+    ) -> Result<(), KeyValueStateError> {
+        let mut manager: Option<CacheResidencyManager<M>> = None;
+        let mut changes = Vec::new();
+        let mut candidates = Vec::new();
+        for layer in layers {
+            let next = match &*layer {
+                Self::Stateless => continue,
+                Self::Device(cache) => {
+                    let mut candidate = cache.checkpoint_clone_state()?;
+                    candidate.truncate(length, queue)?;
+                    Self::Device(candidate)
+                }
+                Self::Paged(cache) => {
+                    if manager
+                        .get_or_insert_with(|| cache.manager().clone())
+                        .session_id()
+                        != cache.manager().session_id()
+                    {
+                        return Err(invalid_state(
+                            "causal truncation requires a common page catalog",
+                        ));
+                    }
+                    let mut candidate = cache.clone();
+                    changes.push(candidate.prepare_truncation(length, queue)?);
+                    Self::Paged(candidate)
+                }
+            };
+            M::settle_tensors(
+                &next
+                    .retained_values()
+                    .map(M::storage_ref)
+                    .collect::<Vec<_>>(),
+            )?;
+            candidates.push((layer, next));
+        }
+        if let Some(manager) = manager {
+            manager.commit_truncations(&mut changes)?;
+        }
+        for (layer, next) in candidates {
+            *layer = next;
+        }
+        Ok(())
     }
 
     /// Borrows the retained roots of the selected storage.
@@ -237,18 +299,17 @@ pub struct KeyValueState<M: ResidentKeyValueStorage + PagedKeyValueStorage> {
     layout: Arc<StateLayout>,
     global_layer_start: usize,
     layers: Vec<KeyValueLayerState<M>>,
-    paged_transaction_branch: bool,
 }
 
 /// Unpublished branch of a model-wide key/value state.
 ///
 /// The private wrapper prevents callers from satisfying a semantic transaction
-/// with the public shallow [`Clone`] implementation. The branch records the
-/// paged rollback frontier and checkpoints resident state.
+/// with the public shallow [`Clone`] implementation. The branch records its source and candidate catalog
+/// identities for commit and checkpoints resident state.
 #[derive(Debug)]
 pub struct KeyValueTransactionBranch<M: ResidentKeyValueStorage + PagedKeyValueStorage> {
     state: KeyValueState<M>,
-    paged_rollback: Vec<Option<CacheStreamCheckpoint>>,
+    catalogs: Option<(u64, u64)>,
 }
 
 impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> Deref for KeyValueTransactionBranch<M> {
@@ -288,16 +349,6 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
             .ok_or_else(|| StateError::UnknownSegment {
                 segment: segment.clone(),
             })?;
-        if self.paged_transaction_branch
-            && self.layers[range.clone()]
-                .iter()
-                .any(|layer| matches!(layer, KeyValueLayerState::Paged(_)))
-        {
-            return Err(StateError::ResetFailed(
-                "paged state segments cannot be reset inside a transaction branch without copy-on-write page ownership"
-                    .into(),
-            ));
-        }
         for layer in &mut self.layers[range] {
             layer
                 .clear()
@@ -349,7 +400,6 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
             layout: Arc::new(layout),
             global_layer_start,
             layers,
-            paged_transaction_branch: false,
         })
     }
 
@@ -389,7 +439,6 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
             layout: Arc::new(layout),
             global_layer_start,
             layers,
-            paged_transaction_branch: false,
         })
     }
 
@@ -443,7 +492,6 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
             layout: Arc::new(allocation.layout().clone()),
             global_layer_start,
             layers,
-            paged_transaction_branch: false,
         })
     }
 
@@ -472,16 +520,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
                 "causal prefix is outside the verified frontier",
             ));
         }
-        let saved = self.deep_clone_state()?;
-        for layer in &mut self.layers {
-            if let Err(error) = layer.truncate_prefix(length, stream) {
-                self.restore_checkpoint(&saved, stream)?;
-                return Err(error);
-            }
-        }
-        for value in self.retained_arrays() {
-            M::settle_tensors(&[value])?;
-        }
+        KeyValueLayerState::truncate_layers(self.layers.iter_mut(), length, stream)?;
         Ok(true)
     }
 
@@ -502,17 +541,33 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
             .collect()
     }
 
-    /// Creates an independently advanceable speculative fork.
+    /// Captures a sequential rollback checkpoint, including retained sliding history.
     pub fn deep_clone_state(&self) -> Result<Self, KeyValueStateError> {
+        self.copy_layers(KeyValueLayerState::deep_clone_state)
+    }
+
+    fn copy_layers(
+        &self,
+        copy: impl Fn(&KeyValueLayerState<M>) -> Result<KeyValueLayerState<M>, KeyValueStateError>,
+    ) -> Result<Self, KeyValueStateError> {
         Ok(Self {
             layout: self.layout.clone(),
             global_layer_start: self.global_layer_start,
-            layers: self
-                .layers
-                .iter()
-                .map(KeyValueLayerState::deep_clone_state)
-                .collect::<Result<_, _>>()?,
-            paged_transaction_branch: self.paged_transaction_branch,
+            layers: self.layers.iter().map(copy).collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn stream_ids(&self) -> impl Iterator<Item = CacheStreamId> + '_ {
+        self.layers
+            .iter()
+            .filter_map(KeyValueLayerState::paged_stream)
+            .map(|(_, id)| id)
+    }
+
+    fn paging_manager(&self) -> Option<&CacheResidencyManager<M>> {
+        self.layers.iter().find_map(|layer| match layer {
+            KeyValueLayerState::Paged(cache) => Some(cache.manager()),
+            _ => None,
         })
     }
 
@@ -529,20 +584,16 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
     }
 
     /// Reports the bytes charged for backing and catalog metadata.
-    pub fn isolated_snapshot_auxiliary_bytes(&self) -> Option<u64> {
+    pub fn snapshot_auxiliary_estimate(&self) -> Option<SnapshotEstimate> {
         let paged = self
-            .layers
-            .iter()
-            .find_map(|layer| match layer {
-                KeyValueLayerState::Paged(cache) => Some(cache.manager().isolated_snapshot_bytes()),
-                _ => None,
-            })
-            .unwrap_or(Some(0))?;
+            .paging_manager()
+            .map(|manager| manager.estimate_streams(self.stream_ids()))
+            .unwrap_or(Some(SnapshotEstimate::default()))?;
         self.layers
             .iter()
             .try_fold(paged, |bytes, layer| match layer {
                 KeyValueLayerState::Device(cache) => {
-                    bytes.checked_add(cache.spare_capacity_bytes()?)
+                    bytes.with_copied_bytes(cache.spare_capacity_bytes()?)
                 }
                 _ => Some(bytes),
             })
@@ -577,7 +628,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
         self.copy_candidate(stream, false)
     }
 
-    /// Copies device arrays, mutable tails and sealed blocks with independent
+    /// Copies device arrays and mutable tails and retains sealed blocks with independent
     /// namespace ownership. Every paged copy remains in the same finite pool.
     pub fn isolated_snapshot(&self, stream: &M::Queue) -> Result<Self, KeyValueStateError> {
         self.copy_candidate(stream, true)
@@ -594,32 +645,10 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
             ));
         }
         let manager = self
-            .layers
-            .iter()
-            .find_map(|layer| match layer {
-                KeyValueLayerState::Paged(cache) => Some(cache.manager()),
-                _ => None,
-            })
-            .map(|manager| {
-                (if isolated {
-                    manager.isolated_snapshot(stream)
-                } else {
-                    manager.transaction_candidate(stream)
-                })
-                .map_err(KeyValueStateError::from)
-            })
+            .paging_manager()
+            .map(|manager| manager.fork_streams(stream, self.stream_ids()))
             .transpose()?;
-        let layers = self
-            .layers
-            .iter()
-            .map(|layer| layer.copy_candidate(manager.as_ref(), stream, isolated))
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
-            layout: self.layout.clone(),
-            global_layer_start: self.global_layer_start,
-            paged_transaction_branch: self.paged_transaction_branch,
-            layers,
-        })
+        self.copy_layers(|layer| layer.copy_candidate(manager.as_ref(), stream, isolated))
     }
 
     /// Forks the prediction target and its shared paging session.
@@ -627,33 +656,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
         &self,
         stream: &M::Queue,
     ) -> Result<Self, KeyValueStateError> {
-        let manager = self.layers.iter().find_map(|layer| match layer {
-            KeyValueLayerState::Stateless | KeyValueLayerState::Device(_) => None,
-            KeyValueLayerState::Paged(cache) => Some(cache.manager()),
-        });
-        let Some(manager) = manager else {
-            return self.deep_clone_state();
-        };
-        if self.layers.iter().any(|layer| match layer {
-            KeyValueLayerState::Stateless | KeyValueLayerState::Device(_) => false,
-            KeyValueLayerState::Paged(cache) => {
-                cache.manager().session_id() != manager.session_id()
-            }
-        }) {
-            return Err(invalid_state(
-                "key/value state contains more than one paging session",
-            ));
-        }
-        let manager = manager
-            .fork_session(stream)
-            .map_err(|error| invalid_state(error.to_string()))?;
-        let mut fork = self.deep_clone_state()?;
-        for layer in &mut fork.layers {
-            if let KeyValueLayerState::Paged(cache) = layer {
-                cache.rebind_paging_manager(manager.clone());
-            }
-        }
-        Ok(fork)
+        self.copy_candidate(stream, false)
     }
 
     /// Checks that a branch is eligible to publish into this state.
@@ -748,58 +751,57 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> SemanticStateTransaction
     type Error = KeyValueStateError;
 
     fn branch(&self) -> Result<Self::Branch, Self::Error> {
-        let paged_rollback = self
-            .layers
-            .iter()
-            .map(|layer| match layer {
-                KeyValueLayerState::Stateless | KeyValueLayerState::Device(_) => Ok(None),
-                KeyValueLayerState::Paged(cache) => cache
-                    .transaction_checkpoint()
-                    .map(Some)
-                    .map_err(KeyValueStateError::from),
+        if !self.supports_isolated_snapshot() {
+            return Err(invalid_state(
+                "transaction contains inconsistent paging managers",
+            ));
+        }
+        let source = self.paging_manager();
+        let candidate = source
+            .map(|manager| {
+                let streams = self.stream_ids().collect::<std::collections::BTreeSet<_>>();
+                manager.fork_catalog(|id| streams.contains(&id))
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.deep_clone_state().map(|mut state| {
-            state.paged_transaction_branch = paged_rollback.iter().any(Option::is_some);
-            KeyValueTransactionBranch {
-                state,
-                paged_rollback,
-            }
-        })
+            .transpose()?;
+        let catalogs = source
+            .zip(candidate.as_ref())
+            .map(|(parent, child)| (parent.session_id(), child.session_id()));
+        let state = self.copy_layers(|layer| match layer {
+            KeyValueLayerState::Paged(cache) => Ok(KeyValueLayerState::Paged(
+                cache.fork_into(
+                    candidate
+                        .as_ref()
+                        .expect("paged layer owns a catalog")
+                        .clone(),
+                    M::fork_tensor,
+                )?,
+            )),
+            layer => layer.deep_clone_state(),
+        })?;
+        Ok(KeyValueTransactionBranch { state, catalogs })
     }
 
     fn commit_branch(&mut self, branch: Self::Branch) -> Result<(), Self::Error> {
-        if !self.has_same_transaction_identity(&branch.state) {
-            Self::discard_branch(branch)?;
+        if !self.has_same_snapshot_layout(&branch.state)
+            || !self
+                .layers
+                .iter()
+                .zip(&branch.state.layers)
+                .all(|(source, child)| match (source, child) {
+                    (KeyValueLayerState::Paged(a), KeyValueLayerState::Paged(b)) => {
+                        branch.catalogs
+                            == Some((a.manager().session_id(), b.manager().session_id()))
+                            && a.has_same_geometry(b)
+                    }
+                    _ => true,
+                })
+        {
             return Err(invalid_state(
                 "key/value transaction branch identity does not match canonical state",
             ));
         }
-        let mut state = branch.state;
-        state.paged_transaction_branch = false;
-        *self = state;
+        *self = branch.state;
         Ok(())
-    }
-
-    fn discard_branch(mut branch: Self::Branch) -> Result<(), Self::Error> {
-        let mut first_error = None;
-        for (layer, checkpoint) in branch
-            .state
-            .layers
-            .iter_mut()
-            .zip(branch.paged_rollback.iter())
-        {
-            let (KeyValueLayerState::Paged(cache), Some(checkpoint)) = (layer, checkpoint) else {
-                continue;
-            };
-            if let Err(error) = cache.rollback_transaction(checkpoint) {
-                first_error.get_or_insert_with(|| KeyValueStateError::from(error));
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
     }
 
     fn permits_parallel_branches(&self) -> bool {

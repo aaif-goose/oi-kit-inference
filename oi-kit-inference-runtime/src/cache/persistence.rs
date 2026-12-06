@@ -287,9 +287,9 @@ impl StagedLiveCacheBlock {
         self,
         generation: u64,
         storage: Option<&mut super::CacheBlockStorage<D, H, B, HD, IO>>,
+        install: impl FnOnce(PublishedLiveCacheBlock) -> B,
     ) -> Result<bool, LiveCachePublicationError>
     where
-        B: From<PublishedLiveCacheBlock>,
         HD: oi_kit_inference_core::cache::mechanisms::CacheHostDemotionOperation,
         IO: oi_kit_inference_core::cache::mechanisms::CacheIoOperation,
     {
@@ -310,7 +310,7 @@ impl StagedLiveCacheBlock {
             logical_bytes: self.logical_bytes,
         };
         storage
-            .finish_write(&self.key, B::from(backing))
+            .finish_write(&self.key, install(backing))
             .expect("validated write owns its exact catalog transition");
         Ok(true)
     }

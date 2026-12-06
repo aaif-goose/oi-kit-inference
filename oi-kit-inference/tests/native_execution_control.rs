@@ -189,7 +189,7 @@ fn text_model_selection_fits_two_mib_worker() {
     ignore = "run the CPU fixture with --no-default-features --features mlx; Metal-enabled MLX initialization needs an accessible GPU"
 )]
 fn native_cpu_facade_restores_and_forks_sampled_partial_text_without_reopening_artifacts() {
-    native_facade("cpu:0", false);
+    native_facade("cpu:0", false, false);
 }
 
 #[test]
@@ -198,17 +198,31 @@ fn native_cpu_facade_restores_and_forks_sampled_partial_text_without_reopening_a
     ignore = "run with --no-default-features --features mlx for CPU-only native initialization"
 )]
 fn native_cpu_controlled_text_restores_and_forks_without_semantic_support() {
-    native_facade("cpu:0", true);
+    native_facade("cpu:0", true, false);
 }
 
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 #[test]
 #[ignore = "requires an accessible Metal device; run explicitly on a GPU worker"]
 fn native_metal_facade_restores_and_forks_sampled_partial_text() {
-    native_facade("metal:0", false);
+    native_facade("metal:0", false, false);
 }
 
-fn native_facade(device: &str, text: bool) {
+#[test]
+#[cfg_attr(feature = "metal", ignore = "requires accessible Metal initialization")]
+fn native_paged_facade_restores_and_forks_sampled_partial_text() {
+    native_facade(
+        if cfg!(feature = "metal") {
+            "metal:0"
+        } else {
+            "cpu:0"
+        },
+        false,
+        true,
+    );
+}
+
+fn native_facade(device: &str, text: bool, paged: bool) {
     let root = fixture(true);
     if text {
         std::fs::write(
@@ -221,6 +235,13 @@ fn native_facade(device: &str, text: bool) {
         oi_kit_inference_core::DevicePlan::new("mlx", device).unwrap(),
     )
     .with_required_session_capabilities(SessionCapabilities::new(true, true, true));
+    let execution = if paged {
+        execution.with_paged_state(
+            oi_kit_inference_core::PagedStatePlan::new(2, 4 << 20, 4 << 20).unwrap(),
+        )
+    } else {
+        execution
+    };
     let (mut model, _) =
         LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &root.0, &execution, None)
             .unwrap()
@@ -257,6 +278,22 @@ fn native_facade(device: &str, text: bool) {
         total_bytes: 65536,
     };
     let prepared = model.prepare_controlled_chat(&chat, settings).unwrap();
+    // Two full-attention layers, each with two KV heads of four f32 values.
+    let prompt_positions = prepared.prompt_token_ids().len();
+    let check_cache_copies = |copies: Vec<u64>| {
+        if paged {
+            assert!(prompt_positions > 2);
+            let tails = if prompt_positions % 2 == 1 {
+                vec![32; 4]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                copies, tails,
+                "native copies from a {prompt_positions}-position boundary"
+            );
+        }
+    };
     // Every subsequent action must use the resident prepared model and tokenizer.
     std::fs::remove_file(root.0.join("model.safetensors")).unwrap();
     std::fs::remove_file(root.0.join("tokenizer.json")).unwrap();
@@ -293,7 +330,10 @@ fn native_facade(device: &str, text: bool) {
     run.force_next_token(1).unwrap();
     run.step(collect(&mut records)).unwrap();
     run.force_next_token(2).unwrap();
-    let partial = run.snapshot(collect(&mut records)).unwrap();
+    let (partial, copies) = oi_kit_inference_core::cache::copy_profiling::measure(|| {
+        run.snapshot(collect(&mut records)).unwrap()
+    });
+    check_cache_copies(copies);
     assert_eq!(partial.metadata().pending_forced_token, Some(2));
     let before = records.len();
     run.run(collect(&mut records)).unwrap();
@@ -307,8 +347,8 @@ fn native_facade(device: &str, text: bool) {
     run.run(collect(&mut records)).unwrap();
     assert_eq!(run.token_ids(), baseline);
     assert_eq!(semantics(&records[before..]), text);
-    let mut branch = run
-        .fork(
+    let (mut branch, copies) = oi_kit_inference_core::cache::copy_profiling::measure(|| {
+        run.fork(
             &partial,
             GenerationBranchOptions {
                 trace_limits: trace,
@@ -320,7 +360,9 @@ fn native_facade(device: &str, text: bool) {
             },
             collect(&mut records),
         )
-        .unwrap();
+        .unwrap()
+    });
+    check_cache_copies(copies);
     run.exchange(&mut branch, collect(&mut records)).unwrap();
     let before = records.len();
     run.run(collect(&mut records)).unwrap();
@@ -940,3 +982,7 @@ fn prompt_cache_stores_share_generation_identity_cancellation_and_budget_contrac
         generate(&mut cold, tokens, Default::default()).token_ids()
     );
 }
+
+#[cfg(all(unix, feature = "distributed"))]
+#[path = "native_execution_control/paged_ring.rs"]
+mod paged_ring;

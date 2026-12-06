@@ -1,7 +1,9 @@
 //! Contiguous and paged compressed-latent cache storage.
 
 use oi_kit_inference_core::{
-    cache::{mechanisms::CompressedCacheStorage, CacheRankIdentity, CacheRepresentation},
+    cache::{
+        mechanisms::CompressedCacheStorage, CacheRankIdentity, CacheRepresentation, CacheStreamId,
+    },
     BackendFailure,
 };
 use oi_kit_inference_nn::{
@@ -79,14 +81,29 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
     /// Copies logical state into independent compact buffers. Resident padding
     /// is discarded so snapshot storage matches the retained logical arrays;
     /// continuation accounting separately includes future chunk allocation.
-    /// Paged callers must bind the copied tail to an independently copied manager.
+    /// Paged state retains its sealed prefix in a new catalog.
     pub fn isolated_snapshot(&self, stream: &Queue<M>) -> Result<Self, BackendFailure> {
+        let manager = self
+            .paged_stream()
+            .map(|(manager, id)| manager.fork_streams(stream, [id]))
+            .transpose()
+            .map_err(BackendFailure::from_error)?;
+        self.fork_into(manager.as_ref(), stream)
+    }
+
+    pub(crate) fn fork_into(
+        &self,
+        manager: Option<&CacheResidencyManager<M>>,
+        stream: &Queue<M>,
+    ) -> Result<Self, BackendFailure> {
         let mut snapshot = self.clone();
         if let Some(paged) = snapshot.paged.as_deref_mut() {
-            if let Some([latent, rotary]) = &mut paged.cursor.tail {
-                *latent = M::copy_tensor(latent, stream)?;
-                *rotary = M::copy_tensor(rotary, stream)?;
-            }
+            paged.manager = manager
+                .ok_or_else(|| invalid("copied paged latent state requires its forked catalog"))?
+                .clone();
+            paged.cursor = paged
+                .cursor
+                .fork_cursor(|tensor| M::copy_tensor(tensor, stream))?;
         } else if let Some([latent, rotary]) = self.logical_arrays(stream)? {
             snapshot.resident = Some([
                 M::copy_tensor(&latent, stream)?,
@@ -97,7 +114,7 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
         Ok(snapshot)
     }
 
-    /// Forks mutable cache state while retaining the immutable paging catalog.
+    /// Captures a sequential rollback checkpoint in the installed catalog.
     ///
     /// Resident storage and a paged mutable tail receive independent native
     /// buffers. Sealed paged blocks remain shared through the residency
@@ -108,14 +125,7 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
             clone.resident = Some([M::fork_tensor(latent)?, M::fork_tensor(rotary)?]);
         }
         if let (Some(clone), Some(source)) = (clone.paged.as_deref_mut(), self.paged.as_deref()) {
-            clone.cursor.tail = source
-                .cursor
-                .tail
-                .as_ref()
-                .map(|[latent, rotary]| {
-                    Ok::<_, BackendFailure>([M::fork_tensor(latent)?, M::fork_tensor(rotary)?])
-                })
-                .transpose()?;
+            clone.cursor = source.cursor.fork_cursor(M::fork_tensor)?;
         }
         Ok(clone)
     }
@@ -155,16 +165,21 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
         self.paged.is_some()
     }
 
+    pub(crate) fn paged_stream(&self) -> Option<(&CacheResidencyManager<M>, CacheStreamId)> {
+        self.paged.as_ref().map(|paged| {
+            (
+                &paged.manager,
+                CacheStreamId::new(
+                    paged.global_layer,
+                    CacheRepresentation::CompressedLatentRotary,
+                ),
+            )
+        })
+    }
+
     /// Returns the shared manager for a paged compressed cache.
     pub fn residency_manager(&self) -> Option<&CacheResidencyManager<M>> {
         self.paged.as_deref().map(|paged| &paged.manager)
-    }
-
-    /// Attaches copied page storage when publishing an isolated cache.
-    pub fn rebind_paging_manager(&mut self, manager: CacheResidencyManager<M>) {
-        if let Some(paged) = self.paged.as_deref_mut() {
-            paged.manager = manager;
-        }
     }
 
     /// Seals a partial compressed tail for safe persistence.

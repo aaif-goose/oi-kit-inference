@@ -99,6 +99,7 @@ impl LiveCacheBackend for MlxCacheBackend {
     }
 
     fn copy_tensor(tensor: &Array, queue: &Stream) -> Result<Array, BackendFailure> {
+        oi_kit_inference_core::cache::copy_profiling::record_copy(|| Self::bytes(tensor));
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         if safemlx::metal::is_available().map_err(BackendFailure::from_error)? {
             return tensor
@@ -488,6 +489,7 @@ impl oi_kit_inference_core::cache::mechanisms::CacheTensorStorage for MlxCacheBa
     }
 
     fn fork_tensor(tensor: &Array) -> Result<Array, BackendFailure> {
+        oi_kit_inference_core::cache::copy_profiling::record_copy(|| Self::bytes(tensor));
         let copy = tensor
             .clone()
             .deep_clone()

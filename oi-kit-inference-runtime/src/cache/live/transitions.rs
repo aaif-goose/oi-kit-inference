@@ -109,15 +109,19 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         let host_capacity = block.capacity()?;
         let spill_usage = CachePoolUsage {
             transfer_in_flight_bytes: host_capacity,
-            disk_bytes: record.bytes,
             ..CachePoolUsage::default()
         };
         let pool_admission = state.pool.reserve(spill_usage)?;
+        let disk_charge = state.pool.reserve(CachePoolUsage {
+            disk_bytes: record.bytes,
+            ..Default::default()
+        })?;
         let submission = worker.prepare_write(
             state.generation,
             directory,
             id,
             &block,
+            disk_charge,
             Arc::downgrade(&self.inner.state),
             self.inner
                 .pool_membership
@@ -265,7 +269,6 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
             self.inner
                 .pool_membership
                 .retain_worker_usage(CachePoolUsage {
-                    device_bytes: record.bytes,
                     transfer_in_flight_bytes: reserved_host_bytes,
                     ..CachePoolUsage::default()
                 })?,
@@ -409,7 +412,7 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
                     state.blocks[id]
                         .physical
                         .device_resource()
-                        .map(host_cache_capacity_upper_bound::<M>)
+                        .map(|page| host_cache_capacity_upper_bound::<M>(page))
                         .transpose()?
                         .ok_or_else(|| CacheResidencyError::MissingResidentArrays(id.clone()))
                 },

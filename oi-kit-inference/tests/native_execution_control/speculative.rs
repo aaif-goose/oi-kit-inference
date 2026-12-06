@@ -51,7 +51,7 @@ pub(super) fn artifacts() -> (Fixture, Fixture) {
     ignore = "run with --no-default-features --features mlx for CPU-only native initialization"
 )]
 fn native_controlled_speculation_captures_draft_and_target_and_replays_isolated_snapshots() {
-    native_speculative_control(false);
+    native_speculative_control(false, false);
 }
 
 #[test]
@@ -60,15 +60,40 @@ fn native_controlled_speculation_captures_draft_and_target_and_replays_isolated_
     ignore = "run with --no-default-features --features mlx for CPU-only initialization"
 )]
 fn native_speculative_forks_force_tokens_and_apply_independent_target_and_draft_tensor_edits() {
-    native_speculative_control(true);
+    native_speculative_control(true, false);
 }
 
-fn native_speculative_control(experiment: bool) {
+#[test]
+#[cfg_attr(feature = "metal", ignore = "requires accessible Metal initialization")]
+fn native_paged_speculation_replays_isolated_draft_and_target() {
+    native_speculative_control(false, true);
+}
+
+#[test]
+#[cfg_attr(feature = "metal", ignore = "requires accessible Metal initialization")]
+fn native_paged_independent_causal_pair_restores_controlled_state() {
+    let target = fixture(false);
+    let draft = fixture(false);
+    super::candidate_domain::install_vocabulary(&target.0);
+    super::candidate_domain::install_vocabulary(&draft.0);
+    speculative_control_artifacts(
+        target,
+        draft,
+        false,
+        true,
+        oi_kit_inference_core::ResidencyPlan::FullyResident,
+        false,
+        0.8,
+    );
+}
+
+fn native_speculative_control(experiment: bool, paged: bool) {
     let (target, draft) = artifacts();
     speculative_control_artifacts(
         target,
         draft,
         experiment,
+        paged,
         oi_kit_inference_core::ResidencyPlan::FullyResident,
         false,
         0.8,
@@ -79,6 +104,7 @@ pub(super) fn speculative_control_artifacts(
     target: Fixture,
     draft: Fixture,
     experiment: bool,
+    paged: bool,
     residency: oi_kit_inference_core::ResidencyPlan,
     compare: bool,
     temperature: f32,
@@ -107,6 +133,13 @@ pub(super) fn speculative_control_artifacts(
         lookahead: compare,
         adaptive_lookahead: compare,
     });
+    let plan = if paged {
+        plan.with_paged_state(
+            oi_kit_inference_core::PagedStatePlan::new(2, 4 << 20, 4 << 20).unwrap(),
+        )
+    } else {
+        plan
+    };
     let config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(target.0.join("config.json")).unwrap()).unwrap();
     let plan = if compare && config["num_experts"].as_u64().unwrap_or(0) > 0 {
@@ -292,7 +325,19 @@ pub(super) fn speculative_control_artifacts(
                     "native seed and cache must have exact storage costs: {:?}",
                     session.snapshot_support()
                 );
-                let saved = session.snapshot()?;
+                let saved = if paged {
+                    use oi_kit_inference_core::cache::copy_profiling::measure;
+                    let (saved, copies) = measure(|| session.snapshot());
+                    let saved = saved?;
+                    assert!(copies.is_empty(), "paged snapshot cache copies {copies:?}");
+                    let (child, copies) = measure(|| session.fork(&saved));
+                    let child = child?;
+                    assert!(copies.is_empty(), "paged branch cache copies {copies:?}");
+                    session.release_branch(&child)?;
+                    saved
+                } else {
+                    session.snapshot()?
+                };
                 for epoch in 0..3 {
                     let mut tokens = Vec::new();
                     while let Some(step) = session.step()? {

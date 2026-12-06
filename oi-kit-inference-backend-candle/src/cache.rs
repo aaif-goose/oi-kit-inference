@@ -285,6 +285,7 @@ impl LiveCacheAppendBackend for CandleCacheStorage {
         tensor: &CandleTensor,
         queue: &CandleContext,
     ) -> Result<CandleTensor, BackendFailure> {
+        oi_kit_inference_core::cache::copy_profiling::record_copy(|| Self::bytes(tensor));
         queue.validate_tensor_device(tensor)?;
         let result = tensor.compact(queue).map_err(BackendFailure::from_error)?;
         if let Err(error) = queue.synchronize() {
@@ -385,6 +386,7 @@ impl CacheTensorStorage for CandleCacheStorage {
     }
 
     fn fork_tensor(tensor: &CandleTensor) -> Result<CandleTensor, BackendFailure> {
+        oi_kit_inference_core::cache::copy_profiling::record_copy(|| Self::bytes(tensor));
         let result = tensor
             .independent_copy()
             .map_err(BackendFailure::from_error)?;

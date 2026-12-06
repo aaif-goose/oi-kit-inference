@@ -1,6 +1,7 @@
 //! Session lifecycle, block catalog mutation, and manager reset operations.
 
 use super::*;
+use oi_kit_inference_core::execution_control::SnapshotEstimate;
 
 impl<M: LiveCacheBackend> CacheResidencyManager<M> {
     /// Creates an empty manager with globally shared finite limits.
@@ -74,97 +75,138 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         self.session_id
     }
 
-    /// Forks one quiescent cache session into an independent block namespace.
-    ///
-    /// Immutable block arrays may be shared, but lifecycle ownership, mutable-tail accounting,
-    /// budgets, and future block identities belong exclusively to the returned manager.
+    /// Creates an independent mapping and private tail accounting in the same pool.
+    /// Each mapping retains the current immutable resources. A pending transfer
+    /// stays with its submitting namespace; its stable source is sufficient here.
     pub fn fork_session(&self, stream: &Queue<M>) -> Result<Self, CacheResidencyError> {
-        self.copy_session(stream, self.options().clone(), false)
-    }
-
-    /// Shares immutable sealed roots in an independent namespace in the same pool.
-    pub fn transaction_candidate(&self, stream: &Queue<M>) -> Result<Self, CacheResidencyError> {
-        self.copy_session(
-            stream,
-            self.options().clone().with_pool(self.pool().clone())?,
-            false,
-        )
-    }
-
-    /// Copies sealed arrays into a new namespace in the same bounded process pool.
-    pub fn isolated_snapshot(&self, stream: &Queue<M>) -> Result<Self, CacheResidencyError> {
-        self.copy_session(
-            stream,
-            self.options().clone().with_pool(self.pool().clone())?,
-            true,
-        )
-    }
-
-    /// Includes all catalogued blocks, including blocks currently on host or disk.
-    pub fn isolated_snapshot_bytes(&self) -> Option<u64> {
-        let state = self.lock().ok()?;
-        state.blocks.values().try_fold(65536_u64, |total, block| {
-            total
-                .checked_add(block.bytes.checked_mul(2)?)?
-                .checked_add(8192)
-        })
-    }
-
-    fn copy_session(
-        &self,
-        stream: &Queue<M>,
-        options: PagedCacheOptions,
-        copy_arrays: bool,
-    ) -> Result<Self, CacheResidencyError> {
         self.bind_transfer_device(stream)?;
-        let (blocks, tails) = {
-            let state = self.lock()?;
-            let blocks = state
+        self.fork_catalog(|_| true)
+    }
+
+    pub(crate) fn fork_streams(
+        &self,
+        queue: &Queue<M>,
+        streams: impl IntoIterator<Item = CacheStreamId>,
+    ) -> Result<Self, CacheResidencyError> {
+        self.bind_transfer_device(queue)?;
+        let streams = streams
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        self.fork_catalog(|id| streams.contains(&id))
+    }
+
+    /// Forks namespace metadata on the bound device without selecting a queue.
+    pub(crate) fn fork_catalog(
+        &self,
+        includes: impl Fn(CacheStreamId) -> bool,
+    ) -> Result<Self, CacheResidencyError> {
+        let fork = Self::new(self.options().clone().with_pool(self.pool().clone())?)?;
+        {
+            let mut source = self.lock()?;
+            if let Some(error) = source.background_disk_error.take() {
+                return Err(error.into());
+            }
+            let mut child = fork.lock()?;
+            child.transfer_device.clone_from(&source.transfer_device);
+            for (id, record) in source
                 .blocks
                 .iter()
-                .map(|(id, record)| {
-                    state
-                        .blocks
-                        .lifecycle
-                        .is_protected_prefix(id)
-                        .map(|protected| (id.clone(), protected, record.publication))
-                        .map_err(CacheResidencyError::from)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let tails = state.blocks.lifecycle.tails().collect::<Vec<_>>();
-            (blocks, tails)
-        };
-        let fork = Self::new(options)?;
-        fork.bind_transfer_device(stream)?;
-        for (id, protected, publication) in blocks {
-            let lease = self.lease_block(&id, stream)?;
-            let arrays = if copy_arrays {
-                let [first, second] = lease.arrays().arrays();
-                CacheBlockArrays::from_parts(
-                    lease.arrays().representation(),
-                    [
-                        M::copy_tensor(first, stream)?,
-                        M::copy_tensor(second, stream)?,
-                    ],
-                )
-            } else {
-                lease.arrays().clone()
-            };
-            let id = CacheBlockId {
-                session_id: fork.session_id,
-                ..id
-            };
-            fork.publish_block(id, arrays, protected, publication)?;
-        }
-        for (stream, tail) in tails {
-            fork.set_tail_state(
-                stream.global_layer,
-                stream.representation,
-                tail.bytes,
-                tail.end,
-            )?;
+                .filter(|(id, _)| includes(CacheStreamId::from(*id)))
+            {
+                let protected = source.blocks.lifecycle.is_protected_prefix(id)?;
+                let id = CacheBlockId {
+                    session_id: fork.session_id,
+                    ..id.clone()
+                };
+                let backing = record.physical.backing().cloned();
+                let physical = if let Some(device) = record.physical.device_resource() {
+                    LiveCacheBlockStorage::device(id.clone(), device.clone(), backing)
+                } else if let Some(host) = record.host_block() {
+                    LiveCacheBlockStorage::host(id.clone(), host.clone(), backing)
+                } else {
+                    LiveCacheBlockStorage::disk(
+                        id.clone(),
+                        backing.expect("disk page owns backing"),
+                    )
+                };
+                child.blocks.lifecycle.insert(id.clone(), protected)?;
+                child.blocks.insert(
+                    id,
+                    CacheBlockRecord {
+                        physical,
+                        publication: record.publication,
+                        bytes: record.bytes,
+                        shapes: record.shapes.clone(),
+                        dtypes: record.dtypes.clone(),
+                        imported: record.imported,
+                    },
+                );
+            }
+            for (stream, tail) in source
+                .blocks
+                .lifecycle
+                .tails()
+                .filter(|(id, _)| includes(*id))
+            {
+                child.blocks.lifecycle.set_tail(stream, tail);
+            }
+            let bytes = u64::try_from(child.blocks.lifecycle.tail_bytes()).map_err(|_| {
+                CachePoolError::AccountingOverflow {
+                    operation: "forked mutable tails",
+                }
+            })?;
+            child.pool_membership.admit_initial_tails(bytes)?;
+            publish_usage(&mut child);
         }
         Ok(fork)
+    }
+
+    /// Each mapping retains the logical pages and copies only catalog metadata.
+    pub fn snapshot_estimate(&self) -> Option<SnapshotEstimate> {
+        self.estimate_catalog(|_| true)
+    }
+
+    pub(crate) fn estimate_streams(
+        &self,
+        streams: impl IntoIterator<Item = CacheStreamId>,
+    ) -> Option<SnapshotEstimate> {
+        let streams = streams
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        self.estimate_catalog(|id| streams.contains(&id))
+    }
+
+    fn estimate_catalog(
+        &self,
+        includes: impl Fn(CacheStreamId) -> bool,
+    ) -> Option<SnapshotEstimate> {
+        let state = self.lock().ok()?;
+        // Manager and worker bookkeeping, page indices and descriptors, and the
+        // per-stream frontier map (which can be populated even without pages).
+        let (pages, payload) = state
+            .blocks
+            .iter()
+            .filter(|(id, _)| includes(CacheStreamId::from(*id)))
+            .try_fold((0u64, 0u64), |(pages, bytes), (_, record)| {
+                Some((pages.checked_add(1)?, bytes.checked_add(record.bytes)?))
+            })?;
+        let streams = u64::try_from(
+            state
+                .blocks
+                .lifecycle
+                .tails()
+                .filter(|(id, _)| includes(*id))
+                .count(),
+        )
+        .ok()?;
+        let copy_bytes = 65536_u64
+            .checked_add(pages.checked_mul(8192)?)?
+            .checked_add(streams.checked_mul(256)?)?;
+        let retained_bytes = copy_bytes.checked_add(payload)?;
+        Some(SnapshotEstimate {
+            retained_bytes,
+            copy_bytes,
+        })
     }
 
     /// Returns validated paged-cache options.
@@ -255,16 +297,6 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
             end,
             rank,
         };
-        self.publish_block(id, arrays, protected_prefix, next_page_publication())
-    }
-
-    fn publish_block(
-        &self,
-        id: CacheBlockId,
-        arrays: Page<M>,
-        protected_prefix: bool,
-        publication: u64,
-    ) -> Result<CacheBlockId, CacheResidencyError> {
         if id.start < 0 || id.end <= id.start {
             return Err(CacheResidencyError::InvalidTokenRange {
                 start: id.start,
@@ -280,10 +312,14 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         let bytes = page_bytes::<M>(&arrays);
         state.check_device_growth(bytes)?;
         let record = CacheBlockRecord {
-            publication,
+            publication: next_page_publication(),
             shapes: page_shapes::<M>(&arrays),
             dtypes: page_dtypes::<M>(&arrays)?,
-            physical: LiveCacheBlockStorage::device(id.clone(), arrays, None),
+            physical: LiveCacheBlockStorage::device(
+                id.clone(),
+                DevicePage::new(&state.pool, arrays)?,
+                None,
+            ),
             bytes,
             imported: false,
         };
@@ -298,7 +334,6 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
             if let Some(record) = state.blocks.remove(&id) {
                 state.blocks.lifecycle.remove(&id)?;
                 cancel_record_operation(&record, &mut state.telemetry.report);
-                remove_ephemeral_file(&record);
             }
             publish_usage(&mut state);
             return Err(error);
@@ -472,142 +507,12 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         }
         state.blocks.lifecycle.remove(id)?;
         let tickets = advance_generation_locked(&mut state);
-        let record = state
+        state
             .blocks
             .remove(id)
             .expect("validated cache block still present");
-        remove_ephemeral_file(&record);
         publish_usage(&mut state);
         drop(state);
-        self.retire_tickets(&tickets)?;
-        Ok(())
-    }
-
-    /// Atomically truncates a layer while preserving its protected prefix.
-    pub fn truncate_layer_transaction(
-        &self,
-        global_layer: usize,
-        representation: CacheRepresentation,
-        end: i64,
-        replacement: Option<(CacheBlockLease<M>, Page<M>)>,
-        protected_prefix_tokens: i64,
-    ) -> Result<(), CacheResidencyError> {
-        if end < 0 {
-            return Err(CacheResidencyError::InvalidTokenRange { start: 0, end });
-        }
-        if let Some((lease, arrays)) = &replacement {
-            let old_id = lease.id();
-            if old_id.global_layer != global_layer
-                || old_id.representation != representation
-                || old_id.start >= end
-                || old_id.end <= end
-                || arrays.representation() != representation
-            {
-                return Err(CacheResidencyError::ArrayMismatch(
-                    "trailing cache replacement does not match the truncated layer".into(),
-                ));
-            }
-            validate_block_arrays::<M>(arrays, end - old_id.start)?;
-            M::settle_tensors(&arrays.arrays())?;
-        }
-
-        let mut state = self.lock()?;
-        if let Some(error) = state.background_disk_error.take() {
-            return Err(error.into());
-        }
-        let affected = state
-            .blocks
-            .stream_overlapping(self.session_id, global_layer, representation, end, i64::MAX)
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        let crossing = affected.iter().find(|id| id.start < end);
-        match (crossing, replacement.as_ref()) {
-            (Some(crossing), Some((lease, _))) if crossing == lease.id() => {}
-            (None, None) => {}
-            _ => {
-                return Err(CacheResidencyError::ArrayMismatch(
-                    "trailing cache replacement does not match the block crossing the truncation boundary"
-                        .into(),
-                ))
-            }
-        }
-        for id in &affected {
-            let record = state
-                .blocks
-                .get(id)
-                .ok_or_else(|| CacheLifecycleError::MissingBlock(id.clone()))?;
-            let owned_replacement_lease = replacement
-                .as_ref()
-                .is_some_and(|(lease, _)| lease.id() == id);
-            if owned_replacement_lease && record.tier() != CacheTier::Device {
-                return Err(CacheResidencyError::Runtime(
-                    "truncated cache replacement lease is not device resident".into(),
-                ));
-            }
-        }
-
-        let replacement_id = replacement.as_ref().map(|(lease, _)| CacheBlockId {
-            session_id: self.session_id,
-            global_layer,
-            representation,
-            start: lease.id().start,
-            end,
-            rank: lease.id().rank,
-        });
-        if let Some(id) = &replacement_id {
-            if state.blocks.contains_key(id) && !affected.contains(id) {
-                return Err(CacheLifecycleError::DuplicateBlock(id.clone()).into());
-            }
-        }
-
-        let removals = affected
-            .iter()
-            .map(|id| {
-                let owned_replacement_lease = replacement
-                    .as_ref()
-                    .is_some_and(|(lease, _)| lease.id() == id);
-                (id.clone(), usize::from(owned_replacement_lease))
-            })
-            .collect::<Vec<_>>();
-        state.blocks.lifecycle.replace(
-            &removals,
-            replacement_id
-                .clone()
-                .map(|id| (id, end <= protected_prefix_tokens)),
-            CacheStreamId::new(global_layer, representation),
-            MutableCacheTail { bytes: 0, end },
-        )?;
-
-        let tickets = advance_generation_locked(&mut state);
-        let mut removed = Vec::with_capacity(affected.len());
-        for id in &affected {
-            if let Some(record) = state.blocks.remove(id) {
-                removed.push(record);
-            }
-        }
-        if let Some((mut lease, arrays)) = replacement {
-            let old_id = lease.id().clone();
-            lease.released = true;
-            let id = replacement_id.expect("validated replacement id is available");
-            debug_assert_eq!(id.start, old_id.start);
-            let record = CacheBlockRecord {
-                publication: next_page_publication(),
-                shapes: page_shapes::<M>(&arrays),
-                dtypes: page_dtypes::<M>(&arrays)?,
-                bytes: page_bytes::<M>(&arrays),
-                physical: LiveCacheBlockStorage::device(id.clone(), arrays, None),
-                imported: false,
-            };
-            let previous = state.blocks.insert(id, record);
-            debug_assert!(previous.is_none());
-            state.telemetry.report.block_seals += 1;
-        }
-        publish_usage(&mut state);
-        drop(state);
-
-        for record in &removed {
-            remove_ephemeral_file(record);
-        }
         self.retire_tickets(&tickets)?;
         Ok(())
     }
@@ -675,9 +580,8 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
             advance_generation_locked(&mut state)
         };
         for id in ids {
-            if let Some(record) = state.blocks.remove(&id) {
+            if state.blocks.remove(&id).is_some() {
                 state.blocks.lifecycle.remove(&id)?;
-                remove_ephemeral_file(&record);
                 state.telemetry.report.discarded_sliding_blocks += 1;
             }
         }
@@ -692,9 +596,7 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         let mut state = self.lock()?;
         state.blocks.lifecycle.clear()?;
         let tickets = advance_generation_locked(&mut state);
-        for record in state.blocks.values() {
-            remove_ephemeral_file(record);
-        }
+
         state.blocks.clear();
         publish_usage(&mut state);
         drop(state);
@@ -786,7 +688,7 @@ fn cancel_record_operation<M: LiveCacheBackend>(
     }
 }
 
-fn advance_generation_locked<M: LiveCacheBackend>(
+pub(super) fn advance_generation_locked<M: LiveCacheBackend>(
     state: &mut CacheManagerState<M>,
 ) -> Vec<PendingCacheOperation<M>> {
     state.generation = state.generation.wrapping_add(1);

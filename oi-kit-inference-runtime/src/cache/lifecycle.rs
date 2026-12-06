@@ -151,12 +151,26 @@ impl CacheBlockLifecycle {
         tail_stream: CacheStreamId,
         tail: MutableCacheTail,
     ) -> Result<(), CacheLifecycleError> {
+        self.validate_replacement(
+            removals,
+            replacement.as_ref().map(|(id, _)| id),
+            tail_stream,
+        )?;
+        self.validate_access_ticks(u64::from(replacement.is_some()))?;
+        self.install_replacement(removals, replacement, tail_stream, tail);
+        Ok(())
+    }
+
+    pub(super) fn validate_replacement(
+        &self,
+        removals: &[(CacheBlockId, usize)],
+        replacement: Option<&CacheBlockId>,
+        tail_stream: CacheStreamId,
+    ) -> Result<(), CacheLifecycleError> {
         if removals
             .iter()
             .any(|(id, _)| CacheStreamId::from(id) != tail_stream)
-            || replacement
-                .as_ref()
-                .is_some_and(|(id, _)| CacheStreamId::from(id) != tail_stream)
+            || replacement.is_some_and(|id| CacheStreamId::from(id) != tail_stream)
         {
             return Err(CacheLifecycleError::StreamMismatch);
         }
@@ -167,17 +181,31 @@ impl CacheBlockLifecycle {
         for (id, leases) in removals {
             self.require_lease_count(id, *leases)?;
         }
-        if let Some((id, _)) = &replacement {
+        if let Some(id) = replacement {
             if self.blocks.contains_key(id) && !removal_ids.contains(id) {
                 return Err(CacheLifecycleError::DuplicateBlock(id.clone()));
             }
         }
-        let replacement_access = if replacement.is_some() {
-            Some(self.tick()?)
-        } else {
-            None
-        };
+        Ok(())
+    }
 
+    pub(super) fn validate_access_ticks(&self, count: u64) -> Result<(), CacheLifecycleError> {
+        self.access_clock
+            .checked_add(count)
+            .map(|_| ())
+            .ok_or(CacheLifecycleError::AccessClockOverflow)
+    }
+
+    pub(super) fn install_replacement(
+        &mut self,
+        removals: &[(CacheBlockId, usize)],
+        replacement: Option<(CacheBlockId, bool)>,
+        tail_stream: CacheStreamId,
+        tail: MutableCacheTail,
+    ) {
+        let replacement_access = replacement
+            .as_ref()
+            .map(|_| self.tick().expect("replacement ticks were validated"));
         for (id, _) in removals {
             self.remove_indexed_block(id);
         }
@@ -194,7 +222,6 @@ impl CacheBlockLifecycle {
             );
         }
         self.set_tail(tail_stream, tail);
-        Ok(())
     }
 
     /// Acquires one exact logical lease and records demand access.
