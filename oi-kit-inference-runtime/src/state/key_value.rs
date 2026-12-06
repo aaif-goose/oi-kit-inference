@@ -67,6 +67,8 @@ pub(super) fn invalid_state(message: impl Into<String>) -> KeyValueStateError {
 /// Key/value storage for one physical invocation.
 #[derive(Debug, Clone)]
 pub enum KeyValueLayerState<M: ResidentKeyValueStorage + PagedKeyValueStorage> {
+    /// Only the retained-plus-transient operation is available during its invocation.
+    Committed(ScopedLayerAttention<M>),
     /// A physical invocation with no mutable attention state.
     Stateless,
     /// Contiguous execution-device keys and values.
@@ -75,7 +77,28 @@ pub enum KeyValueLayerState<M: ResidentKeyValueStorage + PagedKeyValueStorage> {
     Paged(PagedKeyValueCache<M>),
 }
 
+/// Read capability over an exact layer cursor. Only the runtime scope owns the cursor.
+#[derive(Debug, Clone)]
+pub struct ScopedLayerAttention<M: ResidentKeyValueStorage + PagedKeyValueStorage> {
+    cursor: std::sync::Weak<KeyValueLayerState<M>>,
+    frontier: i32,
+    window: Option<i32>,
+    retained_positions: Option<u64>,
+}
+
 impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
+    pub(super) fn scoped_attention(&self, scope: &mut super::AttentionReadScope) -> Self {
+        match self {
+            Self::Stateless | Self::Committed(_) => self.clone(),
+            _ => Self::Committed(ScopedLayerAttention {
+                cursor: scope.keep(self.clone()),
+                frontier: self.offset(),
+                window: self.max_size(),
+                retained_positions: self.memory_retained_positions(),
+            }),
+        }
+    }
+
     /// Creates append-only key/value storage on the execution device.
     pub fn resident(window: Option<i32>, key_only: bool) -> Self {
         Self::Device(match (window, key_only) {
@@ -123,7 +146,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
         isolated: bool,
     ) -> Result<Self, KeyValueStateError> {
         match self {
-            Self::Stateless => Ok(Self::Stateless),
+            Self::Stateless | Self::Committed(_) => Ok(self.clone()),
             Self::Device(cache) if !isolated => Ok(Self::Device(cache.checkpoint_clone_state()?)),
             Self::Device(cache) => Ok(Self::Device(cache.isolated_snapshot(queue)?)),
             Self::Paged(cache) => {
@@ -149,6 +172,9 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
         let mut candidates = Vec::new();
         for layer in layers {
             let next = match &*layer {
+                Self::Committed(_) => {
+                    return Err(invalid_state("cannot truncate committed attention"))
+                }
                 Self::Stateless => continue,
                 Self::Device(cache) => {
                     let mut candidate = cache.checkpoint_clone_state()?;
@@ -191,7 +217,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
     pub fn retained_values(&self) -> RetainedValues<'_, M> {
         let mut values = [None, None];
         match self {
-            Self::Stateless => {}
+            Self::Committed(_) | Self::Stateless => {}
             Self::Device(cache) => {
                 for (slot, tensor) in values.iter_mut().zip(cache.arrays()) {
                     *slot = Some(M::borrow_value(tensor));
@@ -213,6 +239,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
         stream: &M::Queue,
     ) -> Result<(), KeyValueStateError> {
         match self {
+            Self::Committed(_) => Err(invalid_state("cannot change committed attention")),
             Self::Stateless => Ok(()),
             Self::Device(cache) => cache
                 .truncate(length, stream)
@@ -226,6 +253,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
     /// Clears retained keys and values without changing storage placement.
     pub fn clear(&mut self) -> Result<(), KeyValueStateError> {
         match self {
+            Self::Committed(_) => Err(invalid_state("cannot change committed attention")),
             Self::Stateless => Ok(()),
             Self::Device(cache) => {
                 cache.clear();
@@ -237,7 +265,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
 
     pub(super) fn deep_clone_state(&self) -> Result<Self, KeyValueStateError> {
         match self {
-            Self::Stateless => Ok(Self::Stateless),
+            Self::Stateless | Self::Committed(_) => Ok(self.clone()),
             Self::Device(cache) => cache
                 .checkpoint_clone_state()
                 .map(Self::Device)
@@ -255,6 +283,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
         stream: &M::Queue,
     ) -> Result<(), KeyValueStateError> {
         match (self, checkpoint) {
+            (Self::Committed(a), Self::Committed(b)) if a.cursor.ptr_eq(&b.cursor) => Ok(()),
             (Self::Stateless, Self::Stateless) => Ok(()),
             (Self::Device(current), Self::Device(previous)) => {
                 *current = previous
@@ -360,6 +389,8 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
     /// Bounds token storage after an admitted continuation.
     pub fn continuation_capacity_bound(&self, additional: u64) -> Option<u64> {
         self.layers.iter().try_fold(0, |bound, layer| match layer {
+            // The canonical state owner accounts for backing. This projection has no writable continuation.
+            KeyValueLayerState::Committed(_) => Some(bound),
             KeyValueLayerState::Stateless => Some(bound),
             KeyValueLayerState::Device(cache) => {
                 Some(bound.max(cache.continuation_capacity_bound(additional)?))
@@ -575,7 +606,9 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
     pub fn supports_isolated_snapshot(&self) -> bool {
         let mut manager = None;
         self.layers.iter().all(|layer| match layer {
-            KeyValueLayerState::Stateless | KeyValueLayerState::Device(_) => true,
+            KeyValueLayerState::Committed(_)
+            | KeyValueLayerState::Stateless
+            | KeyValueLayerState::Device(_) => true,
             KeyValueLayerState::Paged(cache) => {
                 let id = cache.manager().session_id();
                 *manager.get_or_insert(id) == id
@@ -617,7 +650,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
     /// Reports whether later operations preserve all current device roots.
     pub fn has_immutable_roots(&self) -> bool {
         self.layers.iter().all(|layer| match layer {
-            KeyValueLayerState::Stateless => true,
+            KeyValueLayerState::Committed(_) | KeyValueLayerState::Stateless => true,
             KeyValueLayerState::Device(cache) => cache.has_immutable_roots(),
             KeyValueLayerState::Paged(_) => false,
         })
@@ -669,6 +702,9 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
                 .iter()
                 .zip(&other.layers)
                 .all(|(canonical, branch)| match (canonical, branch) {
+                    (KeyValueLayerState::Committed(a), KeyValueLayerState::Committed(b)) => {
+                        a.cursor.ptr_eq(&b.cursor)
+                    }
                     (KeyValueLayerState::Stateless, KeyValueLayerState::Stateless) => true,
                     (KeyValueLayerState::Device(_), KeyValueLayerState::Device(_)) => true,
                     (KeyValueLayerState::Paged(canonical), KeyValueLayerState::Paged(branch)) => {
@@ -713,7 +749,9 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
             .iter()
             .find_map(|layer| match layer {
                 KeyValueLayerState::Paged(cache) => Some(cache.report()),
-                KeyValueLayerState::Stateless | KeyValueLayerState::Device(_) => None,
+                KeyValueLayerState::Committed(_)
+                | KeyValueLayerState::Stateless
+                | KeyValueLayerState::Device(_) => None,
             })
             .transpose()
             .map_err(KeyValueStateError::from)
@@ -830,6 +868,30 @@ where
     B: NeuralBackend<Tensor = M::Value>,
     M: ResidentKeyValueStorage + PagedKeyValueStorage,
 {
+    fn scoped_attention(&self, scope: &mut super::AttentionReadScope) -> Result<Self, StateError> {
+        Ok(Self {
+            layout: self.layout.clone(),
+            global_layer_start: self.global_layer_start,
+            layers: self
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(slot, layer)| {
+                    if self
+                        .layout
+                        .retained_with_transient()
+                        .binary_search(&slot)
+                        .is_ok()
+                    {
+                        layer.scoped_attention(scope)
+                    } else {
+                        KeyValueLayerState::Stateless
+                    }
+                })
+                .collect(),
+        })
+    }
+
     type RetainedValues<'a> = RetainedValues<'a, M>;
 
     fn layout(&self) -> &StateLayout {
@@ -911,8 +973,24 @@ fn stateless_attention() -> ComputeError {
 impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> AttentionCache<M::Value>
     for KeyValueLayerState<M>
 {
+    fn retain_attention(
+        &self,
+        k: &M::Value,
+        v: &M::Value,
+        queue: &M::Queue,
+    ) -> Result<oi_kit_inference_nn::RetainedAttention<M::Value>, ComputeError> {
+        match self {
+            Self::Committed(_) => Err(ComputeError::backend(
+                "committed layer admits only transient attention",
+            )),
+            Self::Stateless => Err(stateless_attention()),
+            Self::Device(c) => c.retain_attention(k, v, queue),
+            Self::Paged(c) => c.retain_attention(k, v, queue),
+        }
+    }
     fn memory_retained_positions(&self) -> Option<u64> {
         match self {
+            Self::Committed(read) => read.retained_positions,
             Self::Stateless => None,
             Self::Device(cache) => cache.memory_retained_positions(),
             Self::Paged(cache) => cache.memory_retained_positions(),
@@ -924,6 +1002,9 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> AttentionCache<M::Value>
         invocation: &oi_kit_inference_nn::mechanism_memory::MechanismInvocation,
     ) -> Result<oi_kit_inference_nn::mechanism_memory::MechanismMemoryContract, ComputeError> {
         match self {
+            Self::Committed(_) => Err(ComputeError::backend(
+                "committed layer admits only transient attention",
+            )),
             Self::Stateless => Err(stateless_attention()),
             Self::Device(cache) => cache.update_memory_contract(invocation),
             Self::Paged(cache) => cache.update_memory_contract(invocation),
@@ -936,6 +1017,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> AttentionCache<M::Value>
 
     fn offset(&self) -> i32 {
         match self {
+            Self::Committed(read) => read.frontier,
             Self::Stateless => 0,
             Self::Device(cache) => cache.offset(),
             Self::Paged(cache) => cache.offset(),
@@ -944,6 +1026,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> AttentionCache<M::Value>
 
     fn max_size(&self) -> Option<i32> {
         match self {
+            Self::Committed(read) => read.window,
             Self::Stateless => None,
             Self::Device(cache) => cache.max_size(),
             Self::Paged(cache) => cache.max_size(),
@@ -957,6 +1040,9 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> AttentionCache<M::Value>
         queue: &M::Queue,
     ) -> Result<(M::Value, M::Value), ComputeError> {
         match self {
+            Self::Committed(_) => Err(ComputeError::backend(
+                "committed layer admits only transient attention",
+            )),
             Self::Stateless => Err(stateless_attention()),
             Self::Device(cache) => AttentionCache::update_for_attention(cache, keys, values, queue),
             Self::Paged(cache) => AttentionCache::update_for_attention(cache, keys, values, queue),
@@ -969,6 +1055,9 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> AttentionCache<M::Value>
         queue: &M::Queue,
     ) -> Result<M::Value, ComputeError> {
         match self {
+            Self::Committed(_) => Err(ComputeError::backend(
+                "committed layer admits only transient attention",
+            )),
             Self::Stateless => Err(stateless_attention()),
             Self::Device(cache) => cache.attention(request, queue),
             Self::Paged(cache) => cache.attention(request, queue),
@@ -981,6 +1070,9 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> AttentionCache<M::Value>
         queue: &M::Queue,
     ) -> Result<M::Value, ComputeError> {
         match self {
+            Self::Committed(_) => Err(ComputeError::backend(
+                "committed layer admits only transient attention",
+            )),
             Self::Stateless => Err(stateless_attention()),
             Self::Device(cache) => cache.indexed_attention::<B>(request, queue),
             Self::Paged(cache) => cache.indexed_attention::<B>(request, queue),
@@ -993,6 +1085,9 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> AttentionCache<M::Value>
         queue: &M::Queue,
     ) -> Result<M::Value, ComputeError> {
         match self {
+            Self::Committed(_) => Err(ComputeError::backend(
+                "committed layer admits only transient attention",
+            )),
             Self::Stateless => Err(stateless_attention()),
             Self::Device(cache) => cache.relative_attention::<B>(request, queue),
             Self::Paged(cache) => cache.relative_attention::<B>(request, queue),
@@ -1004,11 +1099,16 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> ReadOnlyAttentionCache<M
     for KeyValueLayerState<M>
 {
     fn attention_with_transient(
-        &mut self,
+        &self,
         request: AttentionRequest<'_, M::Value>,
         queue: &M::Queue,
     ) -> Result<M::Value, ComputeError> {
         match self {
+            Self::Committed(read) => read
+                .cursor
+                .upgrade()
+                .ok_or_else(|| ComputeError::backend("committed attention invocation has ended"))?
+                .attention_with_transient(request, queue),
             Self::Stateless => Err(stateless_attention()),
             Self::Device(cache) => cache.attention_with_transient(request, queue),
             Self::Paged(cache) => cache.attention_with_transient(request, queue),

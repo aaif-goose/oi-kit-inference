@@ -149,6 +149,21 @@ pub struct SoftmaxPartial<T> {
     pub weighted_values: T,
 }
 
+/// Explicit recurrence workspace for the online-softmax operations below. Row
+/// bytes cover one scalar per query row, value bytes one weighted value vector
+/// per row. Native fusion or buffer reuse may use less storage.
+pub fn softmax_partial_workspace(row_bytes: u64, value_bytes: u64, merge: bool) -> u64 {
+    if merge {
+        // Both inputs, the common maximum, two scales and the merged mass
+        // coexist with both scaled value vectors and their sum.
+        row_bytes
+            .saturating_mul(8)
+            .saturating_add(value_bytes.saturating_mul(5))
+    } else {
+        row_bytes.saturating_mul(2).saturating_add(value_bytes)
+    }
+}
+
 /// Merges two partials using native maximum and exponential operations.
 /// Both partials use the arithmetic selected for the same attention request.
 pub fn merge_softmax<T: Tensor>(

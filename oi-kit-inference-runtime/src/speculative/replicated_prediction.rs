@@ -337,6 +337,7 @@ where
             N::TargetState::memory_bounds(target, additional);
         Ok(Some(
             oi_kit_inference_core::speculative::SpeculativeContinuationObservation {
+                publication_backing: Vec::new(),
                 target: oi_kit_inference_core::speculative::SpeculativeModelMemoryObservation {
                     parameter_conversions: parameters.parameter_conversions.clone(),
                     current_positions: N::TargetState::position(target)?,

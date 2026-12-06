@@ -207,12 +207,10 @@ pub(crate) fn ordered_bf16_batched_product(
         lhs.dim(3) as usize,
     );
     let (physical_heads, columns) = (rhs.dim(1) as usize, rhs.dim(3) as usize);
-    let left = lhs.contiguous(false, stream)?;
-    let right = rhs.contiguous(false, stream)?;
-    let left = left.evaluated()?;
-    let right = right.evaluated()?;
-    let left = left.as_slice::<half::bf16>();
-    let right = right.as_slice::<half::bf16>();
+    let left = lhs.evaluated()?;
+    let right = rhs.evaluated()?;
+    let left = left.indexed_reader::<half::bf16, 4>()?;
+    let right = right.indexed_reader::<half::bf16, 4>()?;
     let count = batch
         .checked_mul(heads)
         .and_then(|n| n.checked_mul(rows))
@@ -223,10 +221,9 @@ pub(crate) fn ordered_bf16_batched_product(
         for h in 0..heads {
             for row in 0..rows {
                 for column in 0..columns {
-                    let l = ((b * heads + h) * rows + row) * width;
-                    let r = (b * physical_heads + h / (heads / physical_heads)) * width * columns
-                        + column;
-                    let product = |k: usize| left[l + k].to_f32() * right[r + k * columns].to_f32();
+                    let group = h / (heads / physical_heads);
+                    let product =
+                        |k| left([b, h, row, k]).to_f32() * right([b, group, k, column]).to_f32();
                     let sum = if reduction == BatchedDotReduction::Row32 {
                         row_dot(width, product)
                     } else {

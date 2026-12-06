@@ -16,8 +16,17 @@ pub(crate) fn product(
     interleaved: usize,
     shape: Shape,
 ) -> Result<Tensor> {
-    lhs.contiguous()?.apply_op2_no_bwd(
-        &rhs.contiguous()?,
+    // Attention batches have independent batch, head, token and channel strides.
+    // Higher-rank projection batches use a flattened contiguous batch axis.
+    let prepare = |operand: &Tensor| {
+        if operand.rank() <= 4 {
+            Ok(operand.clone())
+        } else {
+            operand.contiguous()
+        }
+    };
+    prepare(lhs)?.apply_op2_no_bwd(
+        &prepare(rhs)?,
         &Product {
             shape,
             transpose_rhs,
@@ -75,6 +84,13 @@ impl CustomOp2 for Product {
             depth: 1,
         };
         let [row_end, tail_end] = bf16_row_block_ends(*input_width);
+        let [lb, lh, lr, lc] = crate::metal::matrix_strides(left);
+        let [rb, rh, rr, rc] = crate::metal::matrix_strides(right);
+        let heads = if left.dims().len() == 4 {
+            left.dims()[1]
+        } else {
+            1
+        };
         let args = [
             u32::try_from(*rows)?,
             u32::try_from(*input_width)?,
@@ -84,6 +100,15 @@ impl CustomOp2 for Product {
             u32::try_from(self.interleaved)?,
             u32::try_from(row_end)?,
             u32::try_from(tail_end)?,
+            u32::try_from(heads)?,
+            u32::try_from(lb)?,
+            u32::try_from(lh)?,
+            u32::try_from(lr)?,
+            u32::try_from(lc)?,
+            u32::try_from(rb)?,
+            u32::try_from(rh)?,
+            u32::try_from(rr)?,
+            u32::try_from(rc)?,
         ];
         Launch {
             kernel: "bf16_product",

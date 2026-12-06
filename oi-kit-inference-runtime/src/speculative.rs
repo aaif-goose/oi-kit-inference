@@ -33,8 +33,9 @@ pub use capture::{
 };
 pub use control::*;
 pub use external_capture::{
-    ExternalPredictionCaptureRequest, ExternalPredictionTargetCapture,
-    ExternalPredictionTargetOperation, ExternalPredictionTargetOperationKind,
+    CommittedAttentionSource, ExternalPredictionCaptureRequest, ExternalPredictionTargetCapture,
+    ExternalPredictionTargetOperation, ExternalPredictionTargetOperationKind, PublishedAttention,
+    TargetActivationTap,
 };
 pub use external_state::{
     ExternalAssistantCache, ExternalAssistantCacheCheckpoint, ExternalAssistantObservers,
@@ -44,6 +45,8 @@ pub use causal_verification::CausalVerification;
 mod execution_context;
 pub use execution_context::SpeculativeExecutionContext;
 pub mod autoregressive;
+#[cfg(feature = "refinement-conformance")]
+pub mod conformance;
 pub mod shared_backbone;
 
 /// Neutral owner of speculative request registration and fair scheduling.

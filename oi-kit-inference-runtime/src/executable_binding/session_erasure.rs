@@ -774,7 +774,9 @@ where
                             }
                             Err(error) => Err(error),
                         };
-                        session.capture_external_target(input, pass, request, placements, context)
+                        session.capture_external_target(
+                            admission, input, pass, request, placements, context,
+                        )
                     }
                 };
                 captured.map_err(|error| BackendFailure::from(error).into())

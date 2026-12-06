@@ -34,6 +34,84 @@ Mechanisms that pass errors into neural execution supply the kind through `Class
 
 Portable crates build independently of native runtimes. Native implementations depend on neutral contracts and supply mechanisms to the portable driver. `oi-kit-inference-core` (`backend::local`) and `oi-kit-inference-nn` supply the local single-device realizations of the collective, pipeline and distributed-vocabulary traits for a backend whose communication group, route and parallel context are `Infallible`. The default workspace lint forbids unsafe Rust. The exceptions cover the `safemlx` native wrapper, raw `safemlx-sys` bindings and the `oi-kit-inference-ios` example's C ABI. [Repository boundary rules](../AGENTS.md#dependency-direction)
 
+## Committed attention for auxiliary execution
+
+Architectures select the publishing layers and declare rotary and visibility
+compatibility with the consumer. Runtime binds the selected publisher to a
+target cache publication and resolves the accepted input frontier. The neural
+contract `RetainedAttention` exposes a query against that immutable interval.
+For a scoped invocation with transient keys, `ReadOnlyCache` delegates
+`attention_with_transient` to the state owner. Only the latter operation adds
+the supplied positions to the softmax domain.
+
+External consumers can request each retained operation independently of the
+forward activation taps. The producer receives the admitted number of decoder
+inputs when publishing a read. Scoped refinement binds the retained-plus-transient
+operation only for the paired K/V slots selected in the architecture's state
+layout. Rank selection preserves that declaration while localizing head geometry
+and state ordinals. The declaration holds host metadata and acquires no native
+storage until the invocation.
+
+Resident storage supplies tensor views. Paged storage forks the selected
+stream's catalog using the ordinary sealed-backing owner, retains its current
+tail and leases blocks through native scan completion. The native K/V and
+accumulator operations are shared with ordinary attention. A target/draft
+handoff on separate queues uses the selected completion dependencies. Across
+devices the runtime requests the exact K/V interval on the target queue and
+copies it to the draft queue. Separately opened Candle Metal contexts on the
+same adapter also require this handoff because Candle binds storage to the
+native context. Candle CPU and MLX support direct same-device reads. The
+selected realization projects traffic from publisher geometry, scalar width,
+storage, placement and the input frontier.
+Binding verifies the actual row representation and absolute interval. Dense
+realization on paged storage charges the packed operands and compacted page
+slices to the cache pool before submission. A tail-only dense view carries the
+original tail's pool membership until its last alias drops. Snapshot admission
+charges the full tail backing even when the visible window is smaller. A publication
+retains catalog entries only for intersecting sealed pages. The source forecast
+bounds their full extents, the tail and catalog metadata, while the transfer
+forecast uses visible rows. A tail alias materializes zero prefix bytes. Scan scratch includes query, key, and
+value conversions that coexist at the score product. The Candle ARM FP32 value product reads token rows using the
+original value strides and preserves the ordered accumulation lanes.
+Each packed read binds its backing, result roots and both reservations to native
+completion. The source high-water mark includes simultaneously live results across
+publishers and proposal rounds. Failed settlement transfers those resources to recovery. Device copies are serial by operand. The proposal owns destination
+storage through consumption. The source pool covers compaction, host staging and
+in-flight bytes through settled transfer. Dense observations preserve the source pool.
+
+Candle scans resident and paged grouped attention by narrowing each K/V head in place.
+Its ordered CPU reduction reads F32 values from the original storage using the
+batch, head, token and channel strides. The ordered BF16 Metal product binds these
+strides and the native buffer offset for each operand. Its CPU counterpart widens
+both score operands for the bounded tile and returns their allocation sizes with the
+product. Native accumulators report workspace to the submitting lane for retained-only
+and retained-plus-transient reads on resident and paged storage. Each online
+merge charges its old and incoming partials, their scaled values and the result.
+A separate value sweep accounts for the product and its accumulation alongside
+the normalization state. The bounds describe explicit tensors at submission.
+An opaque fused kernel can still have a known caller-owned query promotion.
+MLX groups query heads into matrix rows and presents singleton K/V axes as
+vector views so grouped products can consume the original K/V buffers.
+Candle Metal's F32 product also accepts the original matrix strides for sliced heads.
+MLX CPU passes padded leading dimensions to GEMM and indexes ordered BF16 operands
+in their evaluated storage. The MLX Metal ordered score and value kernels use
+the publisher's strides. The score kernel selects its reduction using the complete
+attention interval, including when a page ends inside that interval.
+Candle and MLX bound retained K/V conversions to 32-position tiles. Mixed
+F16/BF16/F32 operands use F32 attention. Compatible resident MLX reads can use
+native fused attention directly. Candle holds resident inputs through one
+completion on the submitting Metal queue. Sealed pages settle before reusing a
+page slot, and independent Metal queues can progress during the read. The backend reports its
+handoff layout during preparation. A Metal download admits size-classed source
+compaction and readback buffers. A second device leg also admits the exact host tensor, and both legs count
+toward transport. Each native copier returns the byte counts of its completed copy.
+The runtime checks them against admission. Incremental workspace excludes existing allocator pool capacity.
+MLX transfers use the native copy queue and keep its source resources through completion.
+
+Scoped refinement receives a temporary projection of its rank-local attention cursors.
+The canonical state owner stays outside the model invocation. Expired projection
+clones cannot read subsequent cache contents.
+
 ## Paged-cache teardown
 
 The portable execution owner closes admission and joins its disk and host-demotion workers before releasing execution resources. Each manager, fork and restored cache carries the execution owner's registration. Dropping the last manager handle signals its workers and returns while an active transfer can still finish. Standalone callers with their own execution lifetime open catalogs through `CacheExecutionContext::open` and drop the context outside native locks.

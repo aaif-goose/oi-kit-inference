@@ -15,6 +15,39 @@ impl OrderedBf16Attention {
             && stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu)
     }
 
+    /// One score tile over the original K layout with the full context's reduction policy.
+    pub(crate) fn strided_scores(
+        queries: &Array,
+        transposed_keys: &Array,
+        reduction: super::matrix::BatchedDotReduction,
+        stream: &Stream,
+    ) -> Result<Option<Array>, Exception> {
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        {
+            use safemlx::fast::CustomKernelConfig;
+            let sequential = reduction == super::matrix::BatchedDotReduction::Sequential;
+            if Self::supported(stream)? && (sequential || queries.dim(3) % 32 == 0) {
+                let shape = [
+                    queries.dim(0),
+                    queries.dim(1),
+                    queries.dim(2),
+                    transposed_keys.dim(3),
+                ];
+                let rows = i32::try_from(queries.size() / queries.dim(3) as usize)
+                    .map_err(|_| unsupported())?;
+                let config = CustomKernelConfig::new()
+                    .with_template_arg_int("SEQUENTIAL", i32::from(sequential))
+                    .with_grid([32, shape[3], rows])
+                    .with_thread_group([32, 1, 1])
+                    .with_output_arg(shape, safemlx::Dtype::Bfloat16);
+                return scores_kernel::apply([queries, transposed_keys], &config, stream).map(Some);
+            }
+        }
+        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+        let _ = (queries, transposed_keys, reduction, stream);
+        Ok(None)
+    }
+
     pub(crate) fn roots(&self) -> impl Iterator<Item = &Array> {
         self.mass.iter().chain(&self.values)
     }
@@ -172,7 +205,7 @@ fn row_count(scores: &Array) -> Result<i32, Exception> {
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 macro_rules! kernel {
-    ($module:ident, $name:literal, $source:literal, [$($input:literal),+], $output:literal) => {
+    ($module:ident, $name:literal, $source:literal, [$($input:literal),+], $output:literal, $contiguous:literal) => {
         mod $module {
             use super::*;
             use safemlx::fast::{CustomKernelConfig, MetalKernel};
@@ -196,7 +229,7 @@ macro_rules! kernel {
                             [$output],
                             include_str!($source),
                             crate::backend::nn::arithmetic::metal_arithmetic_header(),
-                            true,
+                            $contiguous,
                             false,
                         )?);
                     }
@@ -218,7 +251,8 @@ kernel!(
     "paged_bf16_softmax_mass",
     "paged_bf16_mass.metal",
     ["scores", "maximum", "previous", "geometry"],
-    "mass"
+    "mass",
+    true
 );
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 kernel!(
@@ -226,7 +260,8 @@ kernel!(
     "paged_bf16_weighted_values",
     "paged_bf16_values.metal",
     ["probabilities", "values", "previous", "geometry"],
-    "output"
+    "output",
+    false
 );
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
@@ -235,5 +270,16 @@ kernel!(
     "paged_bf16_probabilities",
     "paged_bf16_probabilities.metal",
     ["scores", "maximum", "mass", "geometry"],
-    "probabilities"
+    "probabilities",
+    true
+);
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+kernel!(
+    scores_kernel,
+    "retained_bf16_scores",
+    "paged_bf16_scores.metal",
+    ["q", "k"],
+    "scores",
+    false
 );

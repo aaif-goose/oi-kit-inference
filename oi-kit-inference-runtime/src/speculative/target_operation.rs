@@ -40,6 +40,9 @@ impl ExternalTargetPlacements {
         paths: &[String],
         decoder_shape: [u64; 2],
     ) -> Result<(Option<ForwardCaptureBundle>, usize), BackendFailure> {
+        if paths.is_empty() {
+            return Ok((None, 0));
+        }
         if !self.captures.contains_key(paths) {
             let placement = self
                 .discovery

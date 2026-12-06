@@ -17,8 +17,7 @@ use oi_kit_inference_runtime::executable_binding::{
     retained_session::{MediaShapePlan, PreparedInputPartPlan},
 };
 use oi_kit_inference_runtime::speculative::{
-    ExternalPredictionCaptureRequest, ExternalPredictionTargetCapture,
-    ExternalPredictionTargetOperation,
+    ExternalPredictionCaptureRequest, ExternalPredictionTargetOperation,
 };
 use oi_kit_inference_runtime::{
     LayerRuntimeState, ModalityProcessorRequirements, ProcessorExecutionRequirements,
@@ -417,50 +416,22 @@ where
     }
 
     fn external_prediction_capture_paths(
+        _: &Self::AdmissionConfig,
         request: &ExternalPredictionCaptureRequest,
     ) -> Result<Option<Vec<String>>, Error> {
         use super::super::assistant::{decoder_input_capture, FINAL_NORMALIZED_CAPTURE};
-        let ExternalPredictionCaptureRequest::OrderedLayerOutputs {
-            target_layers,
-            target_paths,
-        } = request
-        else {
-            return Ok(None);
-        };
-        if target_layers.is_empty()
-            || target_layers.len() != target_paths.len()
-            || !target_layers.windows(2).all(|pair| pair[0] < pair[1])
-            || !target_layers
-                .iter()
-                .zip(target_paths.iter())
-                .enumerate()
-                .all(|(index, (&visit, path))| {
-                    *path == decoder_input_capture(visit)
-                        || (index + 1 == target_layers.len() && path == FINAL_NORMALIZED_CAPTURE)
-                })
+        let taps = &request.taps;
+        if !request.sources.is_empty()
+            || taps.is_empty()
+            || !taps.windows(2).all(|pair| pair[0].layer < pair[1].layer)
+            || !taps.iter().enumerate().all(|(index, tap)| {
+                tap.path == decoder_input_capture(tap.layer)
+                    || (index + 1 == taps.len() && tap.path == FINAL_NORMALIZED_CAPTURE)
+            })
         {
             return Err(Error::backend("invalid Inkling 2 ordered target capture"));
         }
-        Ok(Some(target_paths.to_vec()))
-    }
-
-    fn external_prediction_capture(
-        request: &ExternalPredictionCaptureRequest,
-        _: &Self::ForwardContext,
-        observed: Vec<B::Tensor>,
-    ) -> Result<Option<ExternalPredictionTargetCapture<B::Tensor>>, Error> {
-        let ExternalPredictionCaptureRequest::OrderedLayerOutputs { target_layers, .. } = request
-        else {
-            return Ok(None);
-        };
-        if observed.len() != target_layers.len() {
-            return Err(Error::backend(
-                "Inkling 2 target capture has the wrong tap count",
-            ));
-        }
-        Ok(Some(ExternalPredictionTargetCapture::OrderedLayerOutputs {
-            target_states: observed,
-        }))
+        Ok(Some(taps.iter().map(|tap| tap.path.clone()).collect()))
     }
 
     fn external_prediction_target_contribution(

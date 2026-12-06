@@ -275,6 +275,9 @@ impl LiveCacheAppendBackend for CandleCacheStorage {
         axis: usize,
         _: &CandleContext,
     ) -> Result<CandleTensor, BackendFailure> {
+        oi_kit_inference_core::cache::copy_profiling::record_pack(|| {
+            slices.iter().map(|t| Self::bytes(t)).sum()
+        });
         let values: Vec<_> = slices.iter().map(|tensor| tensor.value.as_ref()).collect();
         let value =
             backing::CandleValue::concatenate(&values, axis).map_err(BackendFailure::from_error)?;

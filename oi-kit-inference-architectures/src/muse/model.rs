@@ -23,8 +23,7 @@ use oi_kit_inference_runtime::{
 
 use crate::{
     composite_execution::{
-        ExternalPredictionCaptureRequest, ExternalPredictionTargetCapture,
-        ExternalPredictionTargetOperation, PreparedCompositeInput,
+        ExternalPredictionCaptureRequest, ExternalPredictionTargetOperation, PreparedCompositeInput,
     },
     media_plan::MuseInputPartPlan,
 };
@@ -142,15 +141,18 @@ pub fn external_assistant_capture_request(
     let proof = assistant
         .prove_compatibility(target)
         .map_err(|error| error.to_string())?;
-    let target_layers = proof.target_layer_ids().to_vec().into_boxed_slice();
-    let target_paths = target_layers
-        .iter()
-        .map(|index| format!("model.layers.{index}.output"))
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
-    Ok(ExternalPredictionCaptureRequest::OrderedLayerOutputs {
-        target_layers,
-        target_paths,
+    Ok(ExternalPredictionCaptureRequest {
+        taps: proof
+            .target_layer_ids()
+            .iter()
+            .map(
+                |&layer| oi_kit_inference_runtime::speculative::TargetActivationTap {
+                    layer,
+                    path: format!("model.layers.{layer}.output"),
+                },
+            )
+            .collect(),
+        sources: Box::default(),
     })
 }
 
@@ -610,47 +612,21 @@ where
     }
 
     fn external_prediction_capture_paths(
+        config: &Self::AdmissionConfig,
         request: &ExternalPredictionCaptureRequest,
     ) -> Result<Option<Vec<String>>, Self::Error> {
-        let ExternalPredictionCaptureRequest::OrderedLayerOutputs {
-            target_layers,
-            target_paths,
-        } = request
-        else {
+        if !request.sources.is_empty()
+            || request.taps.is_empty()
+            || request.taps.iter().any(|tap| {
+                tap.layer >= config.num_hidden_layers as usize
+                    || tap.path != format!("model.layers.{}.output", tap.layer)
+            })
+        {
             return Ok(None);
-        };
-        if target_layers.is_empty() {
-            return Err(Error::backend(
-                "Muse assistant capture has no target layers",
-            ));
         }
-        if target_paths.len() != target_layers.len() {
-            return Err(Error::backend(
-                "Muse assistant capture path count differs from target layers",
-            ));
-        }
-        Ok(Some(target_paths.to_vec()))
-    }
-
-    fn external_prediction_capture(
-        request: &ExternalPredictionCaptureRequest,
-        _forward: &Self::ForwardContext,
-        observed: Vec<B::Tensor>,
-    ) -> Result<Option<ExternalPredictionTargetCapture<B::Tensor>>, Self::Error> {
-        let ExternalPredictionCaptureRequest::OrderedLayerOutputs { target_layers, .. } = request
-        else {
-            return Ok(None);
-        };
-        if observed.len() != target_layers.len() {
-            return Err(Error::backend(format!(
-                "Muse assistant capture expected {} target states, received {}",
-                target_layers.len(),
-                observed.len()
-            )));
-        }
-        Ok(Some(ExternalPredictionTargetCapture::OrderedLayerOutputs {
-            target_states: observed,
-        }))
+        Ok(Some(
+            request.taps.iter().map(|tap| tap.path.clone()).collect(),
+        ))
     }
 
     fn external_prediction_target_contribution(

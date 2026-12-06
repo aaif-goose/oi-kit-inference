@@ -4392,6 +4392,7 @@ mod tests {
             _: &ModelRuntime<Mock, Self>,
         ) -> Result<ModelCapabilities, CapabilityError> {
             Ok(ModelCapabilities {
+                refinement_attention_publishers: Vec::new(),
                 effective_model_type: "mock".into(),
                 native_max_context: crate::Observed::exact(64, "mock configuration"),
                 effective_max_context: crate::Observed::exact(64, "mock configuration"),

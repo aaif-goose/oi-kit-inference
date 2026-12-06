@@ -20,7 +20,7 @@ use oi_kit_inference_core::{
         InterventionOutcome, InterventionPlan, INTERVENTION_SCHEMA_VERSION,
     },
     DevicePlan, DraftPlacementPlan, DraftingPlan, ExecutionPlan, GenerationConfigOverrides,
-    ModelLoadOptions, RealizedDrafting, ResidencyPlan,
+    ModelLoadOptions, PagedStatePlan, RealizedDrafting, ResidencyPlan,
 };
 use oi_kit_inference_runtime::ModelLoadFacts;
 use oi_kit_inference_runtime::{
@@ -87,7 +87,12 @@ fn activation_plan() -> SpeculativeActivationPlan {
     }
 }
 
-fn exercise(target: &mut Target, drafting: &mut Drafting, depth: usize) -> ProbeResult<()> {
+fn exercise(
+    target: &mut Target,
+    drafting: &mut Drafting,
+    depth: usize,
+    handoff: Option<(bool, bool)>,
+) -> ProbeResult<()> {
     use SpeculativeActivationPhase as Phase;
 
     let chat = target.prepare_chat(ChatTemplateRequest {
@@ -238,6 +243,12 @@ fn exercise(target: &mut Target, drafting: &mut Drafting, depth: usize) -> Probe
             assert_eq!(baseline.token_ids, ordinary.token_ids);
             assert!(stats.accepted_tokens() > 0);
         }
+        if let Some((copies, paged)) = handoff {
+            let traffic = stats.attention_read_traffic();
+            assert_eq!(traffic.transferred_bytes > 0, copies);
+            assert_eq!(traffic.materialized_bytes > 0, copies && paged);
+            println!("conditioned K/V traffic {traffic:?}");
+        }
         if instrumented {
             assert!(proposals > 0 && applied > 0);
         }
@@ -251,15 +262,158 @@ fn exercise(target: &mut Target, drafting: &mut Drafting, depth: usize) -> Probe
     Ok(())
 }
 
+/// Captures every raw draft score and decision at the same incorporated frontiers on both placements.
+fn released_score_trace(
+    target: &mut Target,
+    drafting: &mut Drafting,
+) -> ProbeResult<(
+    Vec<Vec<f32>>,
+    Vec<oi_kit_inference_runtime::speculative::SpeculativeVerificationRecord>,
+    Vec<u32>,
+)> {
+    use oi_kit_inference_core::capture::CapturePayload;
+    use oi_kit_inference_core::speculative::SpeculativeCaptureRole;
+    let chat = target.prepare_chat(ChatTemplateRequest {
+        messages: vec![
+            serde_json::json!({"role":"user","content":"What is the capital of France?"}),
+        ],
+        add_generation_prompt: true,
+        ..Default::default()
+    })?;
+    let settings = PreparedChatGenerationSettings {
+        seed: 12,
+        overrides: GenerationConfigOverrides {
+            do_sample: Some(false),
+            max_new_tokens: Some(6),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let limit = CaptureUsage {
+        captures: 32,
+        retained_bytes: 512 << 20,
+        host_bytes: 512 << 20,
+        encoded_bytes: 512 << 20,
+    };
+    let capture = target.prepare_speculative_capture(
+        settings,
+        CapturePlan {
+            schema_version: CAPTURE_SCHEMA_VERSION,
+            provenance: CaptureProvenance::ContentExact,
+            selections: vec![CaptureSelection {
+                id: "scores".into(),
+                path: oi_kit_inference_core::MODEL_LOGITS_OBSERVATION_PATH.into(),
+                schedule: Default::default(),
+                slices: vec![],
+                transform: CaptureTransform::Preview {
+                    max_elements: 262144,
+                },
+            }],
+            limits: CaptureLimits {
+                per_step: limit,
+                cumulative: CaptureUsage {
+                    captures: 128,
+                    retained_bytes: 8 << 30,
+                    host_bytes: 8 << 30,
+                    encoded_bytes: 8 << 30,
+                },
+                physical_native_bytes: None,
+                on_limit: CaptureLimitPolicy::Fail,
+            },
+        },
+    )?;
+    let options = SpeculationOptionsRequest {
+        max_draft_tokens: 2.try_into().unwrap(),
+        scheduler: oi_kit_inference_core::generation::SpeculativeSchedulerOptions::default()
+            .with_lookahead(false),
+        ..Default::default()
+    }
+    .try_into()?;
+    let (mut rows, mut rounds) = (Vec::new(), Vec::new());
+    let output = target
+        .drafting_session(drafting.as_speculative_draft().unwrap(), Some(options))
+        .with_controlled(
+            GenerationRequest {
+                input: PreparedChatInput::RenderedPrompt(&chat),
+                output_mode: OutputMode::Text,
+                settings,
+                caller_stop_sequences: &[],
+                cancellation: Default::default(),
+                control_handle: None,
+                on_event: |_| {},
+            },
+            GenerationControlOptions {
+                speculative_capture: Some(capture),
+                trace_limits: oi_kit_inference::api::TraceLimits {
+                    per_record_bytes: 64 << 20,
+                    total_bytes: 512 << 20,
+                },
+                ..Default::default()
+            },
+            |control| {
+                let session = control.speculative().unwrap();
+                let mut measured_backing = false;
+                while let Some(step) = session.step()? {
+                    if !measured_backing {
+                        let forecast = session.forecast_remaining_generation(2, &Default::default()).unwrap();
+                        let positions = forecast.continuation.target.current_positions;
+                        let backing = &forecast.continuation.publication_backing;
+                        let body = &forecast.speculative.conditioned.as_ref().unwrap().topology.body;
+                        let upper = body.publication_backing_bytes(positions, 2, positions, backing).unwrap().unwrap();
+                        assert!(!backing.is_empty());
+                        assert!(upper >= backing.iter().map(|(_, bytes)| bytes).sum::<u64>());
+                        println!("released publisher backing at {positions}: {backing:?}, forecast {upper} B");
+                        measured_backing = true;
+                    }
+                    rounds.extend(step.verification);
+                    for capture in step
+                        .captures
+                        .into_iter()
+                        .filter(|c| c.role == SpeculativeCaptureRole::Draft)
+                    {
+                        for record in capture.capture.records {
+                            let Some(CapturePayload::Tensor(t)) = record.payload else {
+                                panic!("missing draft score row")
+                            };
+                            let oi_kit_inference_core::TensorObservationData::F32(values) =
+                                t.data()
+                            else {
+                                panic!("expected floating scores")
+                            };
+                            assert_eq!(values.len(), 262144);
+                            rows.push(values.clone());
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+    let traffic = output
+        .stats()
+        .drafting
+        .as_ref()
+        .unwrap()
+        .attention_read_traffic();
+    println!("controlled released assistant traffic {traffic:?}");
+    assert!(traffic
+        .peak_scan_scratch_bytes
+        .is_some_and(|bytes| bytes > 0));
+    Ok((rows, rounds, output.token_ids))
+}
+
 fn run() -> ProbeResult<()> {
     let mut arguments = std::env::args_os().skip(1);
     let embedded_path = arguments.next().expect("embedded checkpoint directory");
-    let target_path = arguments.next().expect("conditioned target GGUF file");
+    let target_path = arguments.next().expect("conditioned target artifact");
     let assistant_path = arguments.next().expect("conditioned assistant directory");
+    let mut arguments = arguments.peekable();
+    let paged = arguments
+        .next_if(|argument| argument == "--paged")
+        .is_some();
     let placement = arguments.next().unwrap_or_else(|| "cpu:0".into());
     let placement = placement.into_string().expect("device placement is UTF-8");
     let device = DevicePlan::new("candle", placement)?;
-    let placement = match arguments.next() {
+    let placement = match arguments.next_if(|arg| arg != "--compare-reads") {
         Some(draft) => DraftPlacementPlan::Device {
             device: DevicePlan::new("candle", draft.into_string().expect("UTF-8 device"))?,
         },
@@ -279,11 +433,16 @@ fn run() -> ProbeResult<()> {
             CandleContext::open(&device)?,
             ModelLoadOptions::new(request),
         )?;
-        exercise(&mut target, &mut RealizedDrafting::Embedded, 1)?;
+        exercise(&mut target, &mut RealizedDrafting::Embedded, 1, None)?;
         drop(target);
     }
 
-    let target = inspect_artifact(&ArtifactSource::new(target_path))?;
+    let compare_reads = arguments
+        .next_if(|argument| argument == "--compare-reads")
+        .is_some();
+    let target = inspect_artifact(&ArtifactSource::new(target_path.clone()))?;
+    let copies = matches!(&placement, DraftPlacementPlan::Device { device: draft }
+        if draft != &device || device.device().starts_with("metal:"));
     let plan = ExecutionPlan::fully_resident(device).with_drafting(DraftingPlan::External {
         model: assistant_path
             .into_string()
@@ -294,12 +453,50 @@ fn run() -> ProbeResult<()> {
         lookahead: false,
         adaptive_lookahead: false,
     });
+    let plan = if paged {
+        plan.with_paged_state(PagedStatePlan::new(4, 512 << 20, 512 << 20)?)
+    } else {
+        plan
+    };
     let factory = CandleBackendFactory::for_device(plan.device())?;
     let mut model = PreparedTextModel::from_artifact(target, TextModelOptions::default())?
         .select_execution_plan(&factory, &plan, None)?
         .load()?;
     let (target, draft) = model.parts_mut();
-    exercise(target, draft, 2)
+    if compare_reads {
+        let (result, copies) =
+            oi_kit_inference_runtime::speculative::conformance::with_dense_publications(|| {
+                released_score_trace(target, draft)
+            });
+        let (reference, rounds, ids) = result?;
+        assert!(copies >= 2, "reference must copy both declared publishers");
+        println!("materialized {copies} independent publisher pairs");
+        drop(model);
+        let target = inspect_artifact(&ArtifactSource::new(target_path))?;
+        let mut model = PreparedTextModel::from_artifact(target, TextModelOptions::default())?
+            .select_execution_plan(&factory, &plan, None)?
+            .load()?;
+        let (target, draft) = model.parts_mut();
+        let (actual, actual_rounds, actual_ids) = released_score_trace(target, draft)?;
+        assert_eq!(actual_rounds, rounds);
+        assert_eq!(actual_ids, ids);
+        assert_eq!(actual.len(), reference.len());
+        assert!(!actual.is_empty());
+        let mut max_error = 0f32;
+        for (row, dense) in actual.iter().zip(reference) {
+            for (&a, b) in row.iter().zip(dense) {
+                if a != b {
+                    assert!(a.is_finite() && b.is_finite());
+                    max_error = max_error.max((a - b).abs());
+                }
+            }
+        }
+        println!("released BF16: {} x 262144 raw draft scores, {} matching rounds, output {ids:?}, maximum absolute difference from reference {max_error}",actual.len(),rounds.len());
+        assert!(max_error <= 0.125);
+        Ok(())
+    } else {
+        exercise(target, draft, 2, Some((copies, paged)))
+    }
 }
 
 fn main() {

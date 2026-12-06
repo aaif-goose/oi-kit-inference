@@ -367,14 +367,18 @@ impl SparkAssistantConfig {
     {
         self.prove_compatibility(target)?;
         Ok(
-            crate::composite_execution::ExternalPredictionCaptureRequest::OrderedLayerOutputs {
-                target_layers: self.capture_layers.clone().into_boxed_slice(),
-                target_paths: self
+            crate::composite_execution::ExternalPredictionCaptureRequest {
+                sources: Box::default(),
+                taps: self
                     .capture_layers
                     .iter()
-                    .map(|layer| format!("model.layers.{layer}.output"))
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
+                    .map(
+                        |&layer| oi_kit_inference_runtime::speculative::TargetActivationTap {
+                            layer,
+                            path: format!("model.layers.{layer}.output"),
+                        },
+                    )
+                    .collect(),
             },
         )
     }

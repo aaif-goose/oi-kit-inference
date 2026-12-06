@@ -169,11 +169,6 @@ impl<'a, T> ExactTargetObserver<'a, T> {
 }
 
 pub(crate) fn validate_target_capture_paths(paths: &[String]) -> Result<(), Error> {
-    if paths.is_empty() {
-        return Err(Error::backend(
-            "external-assistant capture declares no target paths",
-        ));
-    }
     if paths.iter().collect::<BTreeSet<_>>().len() != paths.len() {
         return Err(Error::backend(
             "external-assistant capture paths are not unique",
@@ -183,6 +178,14 @@ pub(crate) fn validate_target_capture_paths(paths: &[String]) -> Result<(), Erro
 }
 
 impl<T: Clone> ActivationObserver<T, Error> for ExactTargetObserver<'_, T> {
+    fn is_noop(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    fn wants_tensor(&self, path: &str) -> bool {
+        self.paths.iter().any(|expected| expected == path)
+    }
+
     fn observe_generated(
         &mut self,
         path: &str,
@@ -190,7 +193,7 @@ impl<T: Clone> ActivationObserver<T, Error> for ExactTargetObserver<'_, T> {
         _: &oi_kit_inference_core::capture::GeneratedCaptureSource,
         generate: &mut dyn FnMut() -> Result<T, Error>,
     ) -> Result<(), Error> {
-        if self.paths.iter().any(|expected| expected == path) {
+        if self.wants_tensor(path) {
             self.observe(path, &generate()?)?;
         }
         Ok(())
@@ -270,16 +273,6 @@ where
         let planned = prompt
             .and_then(|prompt| {
                 boundaries = self.resident_composite_prefill_boundaries(config, &prompt)?;
-                if !boundaries.is_empty()
-                    && !matches!(
-                        request,
-                        ExternalPredictionCaptureRequest::OrderedLayerOutputs { .. }
-                    )
-                {
-                    return Err(Error::backend(
-                        "spanned external prefill requires ordered decoder features",
-                    ));
-                }
                 let mut hash = Sha256::new();
                 for axis in prompt.1.decoder_shape() {
                     hash.update(axis.to_le_bytes());
@@ -306,6 +299,7 @@ where
         )?;
         if boundaries.is_empty() {
             return self.capture_external_target(
+                config,
                 PreparedCompositeInput::new(&prepared, &admitted).map_err(Error::backend),
                 ExpertPass::Prefill,
                 request,
@@ -319,10 +313,22 @@ where
             boundaries,
             context,
             |session, spans| {
+                // Only the last span publishes a retained history.
+                let intermediate = ExternalPredictionCaptureRequest {
+                    taps: request.taps.clone(),
+                    sources: Box::default(),
+                };
                 let captures = spans
                     .iter()
-                    .map(|(prepared, admitted)| {
+                    .enumerate()
+                    .map(|(index, (prepared, admitted))| {
+                        let request = if index + 1 == spans.len() {
+                            request
+                        } else {
+                            &intermediate
+                        };
                         session.capture_external_target(
+                            config,
                             PreparedCompositeInput::new(prepared, admitted).map_err(Error::backend),
                             ExpertPass::Prefill,
                             request,
@@ -352,21 +358,13 @@ where
         (B::Tensor, ExternalPredictionTargetCapture<B::Tensor>),
         ReplicatedTextSessionError<Error, M::PolicyError, M::Error>,
     > {
-        let ExternalPredictionCaptureRequest::OrderedLayerOutputs { target_paths, .. } = request
-        else {
-            return Err(ReplicatedTextSessionError::Contract(
-                "spanned external prefill requires ordered decoder features".into(),
-            ));
-        };
+        let count = request.taps.len();
         let mut logits = Vec::with_capacity(captures.len());
-        let mut taps = vec![Vec::with_capacity(captures.len()); target_paths.len()];
+        let mut taps = vec![Vec::with_capacity(captures.len()); count];
+        let mut reads = Vec::new();
         for (scores, capture) in captures {
-            let ExternalPredictionTargetCapture::OrderedLayerOutputs { target_states } = capture
-            else {
-                return Err(ReplicatedTextSessionError::Contract(
-                    "prefill span returned a different capture kind".into(),
-                ));
-            };
+            let target_states = capture.target_states;
+            reads = capture.reads;
             let rows = oi_kit_inference_nn::sequence::length(&scores)
                 .map_err(ReplicatedTextSessionError::Architecture)?;
             if target_states.len() != taps.len()
@@ -398,16 +396,18 @@ where
                 .complete(value, &roots, context)
                 .map_err(ReplicatedTextSessionError::Mechanism)?;
         }
-        Ok((
-            logits,
-            ExternalPredictionTargetCapture::OrderedLayerOutputs { target_states },
-        ))
+        let capture = ExternalPredictionTargetCapture {
+            target_states,
+            reads,
+        };
+        Ok((logits, capture))
     }
 
     /// Advances a target prefill or verification pass and commits its assistant capture
     /// with the same state transaction. Admission failures participate in rank agreement.
     pub fn capture_external_target<'a>(
         &mut self,
+        config: &A::AdmissionConfig,
         input: Result<PreparedCompositeInput<'a, B::Tensor, A::InputPartPlan>, Error>,
         pass: ExpertPass,
         request: &ExternalPredictionCaptureRequest,
@@ -418,9 +418,10 @@ where
         ReplicatedTextSessionError<Error, M::PolicyError, M::Error>,
     > {
         let prepared = (|| {
-            let paths = A::external_prediction_capture_paths(request)?.ok_or_else(|| {
-                Error::backend("assistant capture request differs from the target architecture")
-            })?;
+            let paths =
+                A::external_prediction_capture_paths(config, request)?.ok_or_else(|| {
+                    Error::backend("assistant capture request differs from the target architecture")
+                })?;
             let input = input?;
             let (bundle, rank) = placements
                 .capture(&paths, input.admitted().decoder_shape())
@@ -438,11 +439,13 @@ where
                     "external-assistant capture bundle differs from the requested paths",
                 ));
             }
-            Ok((A::prepared_input(input), paths, bundle, rank))
+            let input_rows =
+                i32::try_from(input.admitted().decoder_shape()[1]).map_err(Error::backend)?;
+            Ok((A::prepared_input(input), paths, bundle, rank, input_rows))
         })();
-        let (input, paths, bundle, rank) = match prepared {
-            Ok((input, paths, bundle, rank)) => (Ok(input), paths, bundle, rank),
-            Err(error) => (Err(error), Vec::new(), None, 0),
+        let (input, paths, bundle, rank, input_rows) = match prepared {
+            Ok((input, paths, bundle, rank, rows)) => (Ok(input), paths, bundle, rank, rows),
+            Err(error) => (Err(error), Vec::new(), None, 0, 0),
         };
         let values = RefCell::new(vec![None; paths.len()]);
         let mut observer = ExactTargetObserver::new(&paths, &values);
@@ -453,9 +456,18 @@ where
             &mut observer,
             bundle.as_ref(),
             |_| collect_exact_target_capture(&values, bundle.as_ref(), rank, context),
-            |forward, values| {
-                A::external_prediction_capture(request, forward, values)?.ok_or_else(|| {
-                    Error::backend("architecture did not produce its selected assistant capture")
+            |state, forward, target_states| {
+                let reads = A::publish_committed_attention(
+                    &request.sources,
+                    state,
+                    context,
+                    forward,
+                    input_rows,
+                )?
+                .ok_or_else(|| Error::backend("target does not publish the selected attention"))?;
+                Ok(ExternalPredictionTargetCapture {
+                    target_states,
+                    reads,
                 })
             },
         )
@@ -499,7 +511,7 @@ where
     where
         O: ActivationObserver<B::Tensor, A::Error> + ?Sized,
         F: FnOnce(&A::ForwardContext) -> Result<Vec<B::Tensor>, A::Error>,
-        Finish: FnOnce(&A::ForwardContext, Vec<B::Tensor>) -> Result<C, A::Error>,
+        Finish: FnOnce(&mut M::State, &A::ForwardContext, Vec<B::Tensor>) -> Result<C, A::Error>,
     {
         self.ensure_commit_resolved()?;
         if D::PARTITIONED_SESSION && !D::DISTRIBUTED_PHASE_AGREEMENT {
@@ -639,7 +651,8 @@ where
                     plan.validate(&values)
                         .map_err(ReplicatedTextSessionError::Contract)?;
                 }
-                assemble(&forward, values.clone()).map_err(ReplicatedTextSessionError::Architecture)
+                assemble(&mut session.state, &forward, values.clone())
+                    .map_err(ReplicatedTextSessionError::Architecture)
             })();
             let agreement = D::agree_distributed_phase(
                 &mut session.execution,

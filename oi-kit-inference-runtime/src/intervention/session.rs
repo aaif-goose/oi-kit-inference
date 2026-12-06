@@ -143,6 +143,9 @@ where
     B::Error: Send + Sync,
     F: Fn(CaptureExecutionError<B::Error>) -> E,
 {
+    fn wants_tensor(&self, path: &str) -> bool {
+        self.session.wants_tensor(path)
+    }
     fn routed_unit_observer(
         &mut self,
         path: &str,

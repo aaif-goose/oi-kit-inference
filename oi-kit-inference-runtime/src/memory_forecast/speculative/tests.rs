@@ -701,6 +701,7 @@ fn continuation_fixture(
         target,
         plan,
         SpeculativeContinuationMemoryPlan {
+            publication_backing: Vec::new(),
             additional_tokens: tokens,
             settlement_input_tokens: 0,
             target: state(17),
@@ -1211,6 +1212,7 @@ fn embedded_continuation_fixture(
     target.domains[0].retained_input = MemoryBytes::exact(0);
     target.domains[0].loading_peak = MemoryBytes::unknown("completed loading");
     let continuation = SpeculativeContinuationMemoryPlan {
+        publication_backing: Vec::new(),
         settlement_input_tokens: 0,
         additional_tokens: tokens,
         target: ContinuationMemoryPlan {

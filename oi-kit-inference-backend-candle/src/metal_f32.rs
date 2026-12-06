@@ -195,6 +195,41 @@ fn product(lhs: &Tensor, rhs: &Tensor, transpose_rhs: bool, value_product: bool)
     if *width == 0 || *rows == 0 || columns == 0 || lhs.elem_count() == 0 {
         return Tensor::zeros(shape, DType::F32, lhs.device());
     }
+    // A flattened higher-rank projection batch needs contiguous matrix strides.
+    // Rank-four attention keeps the batch, head, token and channel strides.
+    let prepare = |operand: &Tensor| {
+        if operand.rank() <= 4 {
+            Ok(operand.clone())
+        } else {
+            operand.contiguous()
+        }
+    };
+    let lhs = prepare(lhs)?;
+    let rhs = prepare(rhs)?;
+    let [lb, lh, lr, lc] = crate::metal::matrix_strides(lhs.layout());
+    let [rb, rh, rr, rc] = crate::metal::matrix_strides(rhs.layout());
+    let heads = if lhs.rank() == 4 { lhs.dims()[1] } else { 1 };
+    let args = [
+        *rows,
+        *width,
+        columns,
+        usize::from(!transpose_rhs),
+        if value_product && *rows >= 4 { 4 } else { 16 },
+        usize::from(!transpose_rhs),
+        heads,
+        lb,
+        lh,
+        lr,
+        lc,
+        rb,
+        rh,
+        rr,
+        rc,
+    ];
+    let mut native_args = [0; 15];
+    for (out, arg) in native_args.iter_mut().zip(args) {
+        *out = u32::try_from(arg)?;
+    }
     Launch {
         kernel: "f32_dot",
         shape: &shape.into(),
@@ -206,18 +241,7 @@ fn product(lhs: &Tensor, rhs: &Tensor, transpose_rhs: bool, value_product: bool)
         },
         group: 64,
     }
-    .binary(
-        lhs,
-        rhs,
-        [
-            u32::try_from(*rows)?,
-            u32::try_from(*width)?,
-            u32::try_from(columns)?,
-            u32::from(!transpose_rhs),
-            if value_product && *rows >= 4 { 4 } else { 16 },
-            u32::from(!transpose_rhs),
-        ],
-    )
+    .binary_strided(&lhs, &rhs, native_args)
 }
 
 pub(crate) fn gelu_approximate_f16(input: &Tensor) -> Result<Tensor> {

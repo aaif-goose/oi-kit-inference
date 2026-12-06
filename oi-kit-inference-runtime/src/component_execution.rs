@@ -346,6 +346,7 @@ impl ComponentDefinition {
         materialized: &std::collections::BTreeSet<usize>,
     ) -> Result<Self, ComponentDefinitionError> {
         let compatible = state.len() == self.state.len()
+            && state.retained_with_transient() == self.state.retained_with_transient()
             && state.segments() == self.state.segments()
             && (0..state.len()).all(|slot| {
                 if materialized.contains(&slot) {

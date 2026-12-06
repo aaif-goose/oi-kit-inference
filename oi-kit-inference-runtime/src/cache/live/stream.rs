@@ -103,6 +103,12 @@ impl<T> CacheStreamState<T> {
     }
 }
 
+pub(crate) struct AdmittedCacheRange<T> {
+    pub operands: [T; 2],
+    pub costs: oi_kit_inference_nn::DenseAttentionCosts,
+    pub owner: std::rc::Rc<dyn std::any::Any>,
+}
+
 impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
     /// Appends native values, sealing full pages and restoring the original
     /// accounting when the append fails. Publishes the cursor
@@ -299,8 +305,100 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
         Ok(visible)
     }
 
+    /// Exact result allocation and temporary compacted page slices for a dense
+    /// realization. A sole tail slice aliases its existing backing.
+    pub(crate) fn realization_bytes(
+        &self,
+        stream: &LiveCacheStream,
+        state: &CacheStreamState<M::Tensor>,
+        range: Range<i64>,
+        row_bytes: u64,
+    ) -> Result<(u64, u64), CacheResidencyError> {
+        let tail = state.tail.as_ref().map(|_| state.tail_start..state.offset);
+        let read = self.plan_stream_read(stream, tail, range.clone())?;
+        let bytes = |positions: u64| {
+            positions.checked_mul(row_bytes).ok_or_else(|| {
+                CacheResidencyError::Runtime("attention realization extent overflow".into())
+            })
+        };
+        let sealed = bytes(read.pages.iter().map(|(_, r)| r.len() as u64).sum())?;
+        Ok(if read.pages.len() + usize::from(read.tail.is_some()) > 1 {
+            (bytes((range.end - range.start) as u64)?, sealed)
+        } else {
+            (sealed, 0)
+        })
+    }
+
+    pub(crate) fn realize_attention_range(
+        &self,
+        stream: &LiveCacheStream,
+        cursor: &CacheStreamState<M::Tensor>,
+        range: Range<i64>,
+        row_bytes: u64,
+        usage: &oi_kit_inference_nn::AttentionRealizationUsage,
+        queue: &Queue<M>,
+    ) -> Result<AdmittedCacheRange<M::Tensor>, oi_kit_inference_nn::Error>
+    where
+        M: oi_kit_inference_core::cache::mechanisms::LiveCacheReadSubmissionBackend<Event: 'static>,
+    {
+        use oi_kit_inference_core::cache::mechanisms::CacheReadSubmission;
+        use std::{cell::OnceCell, rc::Rc};
+        let (result_bytes, staging_bytes) =
+            self.realization_bytes(stream, cursor, range.clone(), row_bytes)?;
+        let reserve = |bytes| -> Result<_, oi_kit_inference_nn::Error> {
+            let allocation = self
+                .pool()
+                .reserve_attention_workspace(bytes)
+                .map_err(CacheResidencyError::from)?;
+            Ok((allocation, usage.retain(bytes)?))
+        };
+        let (retained_bytes, tail_owner) = if result_bytes == 0 {
+            let [keys, values] = cursor.tail.as_ref().ok_or_else(|| {
+                oi_kit_inference_nn::Error::backend("tail-only realization has no backing")
+            })?;
+            let bytes = M::bytes(keys)
+                .checked_add(M::bytes(values))
+                .ok_or_else(|| {
+                    oi_kit_inference_nn::Error::backend("attention tail backing extent overflow")
+                })?;
+            (bytes, Some(self.tail_membership()))
+        } else {
+            (result_bytes, None)
+        };
+        let result = Rc::new((reserve(result_bytes)?, tail_owner));
+        let staging = reserve(staging_bytes)?;
+        let peak_bytes = usage.live_bytes();
+        let roots = Rc::new(OnceCell::new());
+        // Recovery owns both reservations and the source before the first page
+        // read. It also owns the packed roots before asking the backend to evaluate.
+        let scope = M::begin_cache_read(
+            queue,
+            (
+                self.clone(),
+                cursor.clone(),
+                roots.clone(),
+                result.clone(),
+                staging,
+            ),
+        )?;
+        let pair = self.read_stream_range(stream, cursor, range, queue)?;
+        let pair = roots.get_or_init(|| pair);
+        let evaluated = M::settle_tensors(&[&pair[0], &pair[1]]);
+        scope.settle()?;
+        evaluated?;
+        Ok(AdmittedCacheRange {
+            operands: pair.clone(),
+            costs: oi_kit_inference_nn::DenseAttentionCosts {
+                retained_bytes,
+                materialized_bytes: result_bytes,
+                peak_workspace_bytes: peak_bytes,
+            },
+            owner: result,
+        })
+    }
+
     /// Reads a covered interval from sealed pages and the current tail.
-    fn read_stream_range(
+    pub(crate) fn read_stream_range(
         &self,
         stream: &LiveCacheStream,
         state: &CacheStreamState<M::Tensor>,
@@ -932,6 +1030,7 @@ impl<M: LiveCacheBackend<Event: 'static>> CacheResidencyManager<M> {
         transient: Option<[&M::Tensor; 2]>,
         window: Option<i64>,
         queue: &Queue<M>,
+        reported_scratch: Option<&oi_kit_inference_nn::AttentionScanScratch>,
         mut accumulator: impl oi_kit_inference_core::cache::mechanisms::CacheAttentionAccumulator<
             M::Tensor,
             Queue<M>,
@@ -942,6 +1041,14 @@ impl<M: LiveCacheBackend<Event: 'static>> CacheResidencyManager<M> {
         let mut scanned_blocks = 0u64;
         let mut scanned_bytes = 0u64;
         let mut scratch = 0u64;
+        let mut record = |bytes| {
+            scratch = scratch.max(bytes);
+            if let Some(report) = reported_scratch {
+                report.record(bytes);
+            } else if transient.is_some() {
+                oi_kit_inference_nn::AttentionScanScratch::record_submission(bytes);
+            }
+        };
         for pass in 0..accumulator.scan().passes() {
             if pass > 0 {
                 accumulator.begin_pass(pass, queue)?;
@@ -953,7 +1060,7 @@ impl<M: LiveCacheBackend<Event: 'static>> CacheResidencyManager<M> {
                 let [first, second] = lease.arrays().arrays().map(Clone::clone);
                 scanned_blocks += 1;
                 scanned_bytes += lease.bytes();
-                scratch = scratch.max(accumulator.accumulate(
+                record(accumulator.accumulate(
                     CacheAttentionInput::SealedPage,
                     positions,
                     [&first, &second],
@@ -964,7 +1071,7 @@ impl<M: LiveCacheBackend<Event: 'static>> CacheResidencyManager<M> {
             if let Some([first, second]) = &state.tail {
                 scanned_blocks += 1;
                 scanned_bytes += M::bytes(first) + M::bytes(second);
-                scratch = scratch.max(accumulator.accumulate(
+                record(accumulator.accumulate(
                     CacheAttentionInput::RetainedTail,
                     state.tail_start..state.offset,
                     [first, second],
@@ -975,7 +1082,7 @@ impl<M: LiveCacheBackend<Event: 'static>> CacheResidencyManager<M> {
             if let Some([first, second]) = transient {
                 scanned_blocks += 1;
                 scanned_bytes += M::bytes(first) + M::bytes(second);
-                scratch = scratch.max(accumulator.accumulate(
+                record(accumulator.accumulate(
                     CacheAttentionInput::Transient,
                     state.offset..read.context_end,
                     [first, second],

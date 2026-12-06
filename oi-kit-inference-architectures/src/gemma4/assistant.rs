@@ -22,7 +22,7 @@ use serde::Deserialize;
 
 use crate::{gguf_catalog::supply_embedding_vocabulary, GgufTensorCatalog};
 
-use super::{BlockInput, DenseBlock, ModelArgs, SharedAttentionStates};
+use super::{BlockInput, DenseBlock, ModelArgs};
 
 mod parameters;
 use parameters::{StaticParameters, Vocabulary};
@@ -681,13 +681,15 @@ impl AssistantConfig {
                     attention: draft_policy.attention,
                 });
             };
+            let geometry_error = || AssistantCompatibilityError::PublisherGeometry {
+                assistant_layer,
+                target_layer,
+            };
+            let rotary = super::text::specs::AttentionSpec::rotary;
             if draft_policy.num_key_value_heads != target_policy.num_key_value_heads
                 || draft_policy.head_dim != target_policy.head_dim
-                || self
-                    .text_config
-                    .rope_theta_for(draft_policy.attention)
-                    .to_bits()
-                    != target.rope_theta_for(target_policy.attention).to_bits()
+                || rotary(&self.text_config, *draft_policy).map_err(|_| geometry_error())?
+                    != rotary(target, *target_policy).map_err(|_| geometry_error())?
             {
                 return Err(AssistantCompatibilityError::PublisherGeometry {
                     assistant_layer,
@@ -933,9 +935,10 @@ impl AssistantDefinition {
 /// Forkable assistant progress for one speculative branch.
 #[derive(Debug, Clone)]
 pub struct AssistantState<T> {
-    /// Shared target K/V captures keyed by attention policy.
-    pub shared_kv: SharedAttentionStates<T>,
-    /// Committed target cache length.
+    /// Immutable target publications selected for each attention policy.
+    pub(crate) reads:
+        std::collections::HashMap<AttentionPolicy, oi_kit_inference_nn::RetainedAttention<T>>,
+    /// Position following the current private proposal query.
     pub kv_offset: i32,
     /// Target-width hidden capture from the prior position.
     pub hidden: T,
@@ -1074,20 +1077,6 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> As
         self.config.block_size.saturating_sub(1)
     }
 
-    /// Starts one proposal branch from committed target captures.
-    pub fn begin_round(
-        &self,
-        shared_kv: SharedAttentionStates<B::Tensor>,
-        kv_offset: i32,
-        hidden: B::Tensor,
-    ) -> AssistantState<B::Tensor> {
-        AssistantState {
-            shared_kv,
-            kv_offset,
-            hidden,
-        }
-    }
-
     /// Produces one proposal distribution and advances fork-local hidden state.
     pub fn draft_step<C: AttentionCache<B::Tensor>>(
         &mut self,
@@ -1120,17 +1109,15 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> As
                 .text_config
                 .layer_policy(layer_index)
                 .ok_or_else(|| Error::backend("missing assistant layer policy"))?;
-            let key_length = state
-                .shared_kv
+            let read = state
+                .reads
                 .get(&policy.attention)
-                .ok_or_else(|| Error::backend("missing shared K/V state for assistant layer"))?
-                .0
-                .dim(2);
+                .ok_or_else(|| Error::backend("missing committed attention publisher"))?;
             let mask = drafter_mask::<B::Tensor>(
                 policy.attention,
                 hidden.dim(1),
                 query_offset,
-                key_length,
+                read.positions(),
                 context,
             )?;
             hidden = layer.forward::<C>(
@@ -1138,7 +1125,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> As
                     hidden: &hidden,
                     mask: mask.as_ref(),
                     cache: None,
-                    shared: &mut state.shared_kv,
+                    shared: super::AttentionPublications::Committed(read),
                     per_layer_input: None,
                     rotary_position: Some(RotaryPosition::Offset(query_offset)),
                 },
@@ -1168,18 +1155,22 @@ fn drafter_mask<T: Tensor>(
     policy: oi_kit_inference_core::AttentionPolicy,
     query_length: i32,
     query_offset: i32,
-    key_length: i32,
+    keys: std::ops::Range<i32>,
     context: &T::Context,
 ) -> Result<Option<T>, Error> {
     let Some(window) = policy.window().map(|window| window.get() as i32) else {
         return Ok(None);
     };
-    if key_length <= window && query_offset + query_length <= key_length + window {
+    let key_length = keys.end - keys.start;
+    if i64::from(query_offset) + i64::from(query_length) - 1 - i64::from(keys.start)
+        < i64::from(window)
+        && i64::from(keys.end - 1) - i64::from(query_offset) < i64::from(window)
+    {
         return Ok(None);
     }
     let mut values = Vec::with_capacity((query_length * key_length) as usize);
     for query in query_offset..query_offset + query_length {
-        for key in 0..key_length {
+        for key in keys.clone() {
             let distance = query - key;
             values.push(if distance > -window && distance < window {
                 0.0

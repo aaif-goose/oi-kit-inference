@@ -370,6 +370,7 @@ jsonschema = { version = "0.52.0", default-features = false }
 anyhow = "1"
 
 [dev-dependencies]
+oi-kit-inference-runtime = { workspace = true, features = ["refinement-conformance"] }
 oi-kit-inference-core = { workspace = true, features = ["cache-copy-profiling"] }
 half.workspace = true
 tempfile.workspace = true

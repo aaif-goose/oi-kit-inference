@@ -879,6 +879,42 @@ impl<'a> EvaluatedArray<'a> {
         })
     }
 
+    /// Borrows an evaluated array for indexed host reads without compacting a view.
+    /// The reader returns only logical elements and panics on an out-of-bounds index.
+    pub fn indexed_reader<T: ArrayElement + Copy + 'static, const N: usize>(
+        &self,
+    ) -> crate::error::Result<impl Fn([usize; N]) -> T + '_> {
+        let array = self.as_array();
+        let shape: [i32; N] = array
+            .shape()
+            .try_into()
+            .map_err(|_| crate::error::Exception::custom("indexed read rank mismatch"))?;
+        if array.dtype() != T::DTYPE {
+            return Err(crate::error::Exception::custom(
+                "indexed read dtype mismatch",
+            ));
+        }
+        let data = T::array_data(array);
+        if data.is_null() && array.size() != 0 {
+            return Err(crate::error::Exception::custom(
+                "indexed read has no host data",
+            ));
+        }
+        let strides = array.strides();
+        Ok(move |index: [usize; N]| {
+            let mut element = data;
+            for axis in 0..N {
+                assert!(index[axis] < shape[axis] as usize);
+                element = element
+                    .wrapping_offset((index[axis] as isize).wrapping_mul(strides[axis] as isize));
+            }
+            // Evaluation guarantees a live host-readable element of this dtype at
+            // every logical index. Views can have gaps, negative strides or unaligned
+            // storage. No reference or slice into a gap escapes the evaluated owner.
+            unsafe { element.read_unaligned() }
+        })
+    }
+
     /// Access the value of a scalar array.
     pub fn item<T: ArrayElement>(&self) -> T {
         self.try_item().unwrap()

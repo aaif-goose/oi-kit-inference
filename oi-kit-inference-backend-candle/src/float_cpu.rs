@@ -249,14 +249,33 @@ pub(crate) fn resize_bilinear_f32(
     )
 }
 
+// Key scores reduce aligned groups first, then accumulate the scalar tail.
+// Value products include the final partial group in its original lanes.
+fn strided_attention_dot<const N: usize, const PAD: bool>(
+    weights: &[f32],
+    values: &[f32],
+    strides: [usize; 2],
+    width: usize,
+) -> f32 {
+    if !PAD && strides == [1, 1] {
+        return dot::<N>(&weights[..width], &values[..width], false);
+    }
+    let aligned = if PAD { width } else { width / N * N };
+    let mut lanes = [0.; N];
+    for position in 0..aligned {
+        let lane = &mut lanes[position % N];
+        *lane = weights[position * strides[0]].mul_add(values[position * strides[1]], *lane);
+    }
+    let mut sum = oi_kit_inference_nn::arithmetic::ordered_f32::reduce_dot_lanes(&mut lanes);
+    for position in aligned..width {
+        sum = weights[position * strides[0]].mul_add(values[position * strides[1]], sum);
+    }
+    sum
+}
+
 pub(crate) fn attention_product(lhs: &Tensor, rhs: &Tensor, rhs_rows: bool) -> Result<Tensor> {
     let (batch, heads, rows, width) = lhs.dims4()?;
-    let lhs = lhs.contiguous()?;
-    let rhs = if rhs_rows {
-        rhs.contiguous()?
-    } else {
-        rhs.t()?.contiguous()?
-    };
+    let rhs = if rhs_rows { rhs.clone() } else { rhs.t()? };
     let (rhs_batch, rhs_heads, columns, rhs_width) = rhs.dims4()?;
     if (rhs_batch, rhs_heads, rhs_width) != (batch, heads, width) {
         candle_core::bail!("attention product has incompatible batch or feature dimensions");
@@ -278,24 +297,38 @@ pub(crate) fn attention_product(lhs: &Tensor, rhs: &Tensor, rhs_rows: bool) -> R
     // Query-key scores use a 16-lane dot. The batched value product uses
     // four lanes on DotProd and sixteen on i8mm. Small query batches use
     // sixteen lanes on both targets. Missing value positions contribute zero.
-    let dot = match (
+    let dot: fn(&[f32], &[f32], [usize; 2], usize) -> f32 = match (
         rhs_rows,
         !ARM_I8MM && !scalar_projections() && attention_value_lanes(rows as u64) == 4,
     ) {
-        (true, _) => |a: &[f32], b: &[f32]| dot::<16>(a, b, false),
-        (false, true) => |a: &[f32], b: &[f32]| dot::<4>(a, b, true),
-        (false, false) => |a: &[f32], b: &[f32]| dot::<16>(a, b, true),
+        (true, _) => strided_attention_dot::<16, false>,
+        (false, true) => strided_attention_dot::<4, true>,
+        (false, false) => strided_attention_dot::<16, true>,
     };
+    let left_strides = left_layout.stride();
+    let right_strides = right_layout.stride();
+    if width == 0 {
+        return Tensor::from_vec(result, (batch, heads, rows, columns), lhs.device());
+    }
     result
         .par_iter_mut()
         .with_min_len(256)
         .enumerate()
         .for_each(|(i, out)| {
             let row = i / columns;
-            let right_row = row / rows * columns + i % columns;
-            let a = &left[row * width..][..width];
-            let b = &right[right_row * width..][..width];
-            *out = dot(a, b);
+            let group = row / rows;
+            let batch = group / heads;
+            let head = group % heads;
+            let left_start =
+                batch * left_strides[0] + head * left_strides[1] + row % rows * left_strides[2];
+            let right_start =
+                batch * right_strides[0] + head * right_strides[1] + i % columns * right_strides[2];
+            *out = dot(
+                &left[left_start..],
+                &right[right_start..],
+                [left_strides[3], right_strides[3]],
+                width,
+            );
         });
     Tensor::from_vec(result, (batch, heads, rows, columns), lhs.device())
 }

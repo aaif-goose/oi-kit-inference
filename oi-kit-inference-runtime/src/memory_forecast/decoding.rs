@@ -74,6 +74,7 @@ pub fn estimate_decoding_continuation_memory(
     }
     for speculative in &decoding.speculative {
         let continuation = SpeculativeContinuationMemoryPlan {
+            publication_backing: Vec::new(),
             additional_tokens: request.forecast_output_tokens,
             settlement_input_tokens: 0,
             target: native.clone(),
@@ -96,6 +97,7 @@ pub fn estimate_decoding_continuation_memory(
         let mut target = native.clone();
         target.additional_input_tokens = decoding.settlement_input_tokens;
         let append = SpeculativeContinuationMemoryPlan {
+            publication_backing: Vec::new(),
             additional_tokens: 0,
             settlement_input_tokens: decoding.settlement_input_tokens,
             target,

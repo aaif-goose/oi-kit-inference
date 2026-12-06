@@ -155,6 +155,7 @@ struct FloatProduct {
     uint strided_rhs;
     uint lanes;
     uint pad;
+    uint heads, lb, lh, lr, lc, rb, rh, rr, rc;
 };
 
 kernel void f32_dot(
@@ -167,15 +168,15 @@ kernel void f32_dot(
     const uint row = index.y;
     const uint column = index.x;
     const uint batch = row / shape.rows;
-    left += size_t(row) * shape.width;
-    right += size_t(batch) * shape.width * shape.columns;
-    right += shape.strided_rhs ? column : size_t(column) * shape.width;
-    const uint stride = shape.strided_rhs ? shape.columns : 1;
+    const size_t sample = batch / shape.heads, head = batch % shape.heads;
+    left += sample * shape.lb + head * shape.lh + size_t(row % shape.rows) * shape.lr;
+    right += sample * shape.rb + head * shape.rh + size_t(column) * (shape.strided_rhs ? shape.rc : shape.rr);
+    const uint stride = shape.strided_rhs ? shape.rr : shape.rc;
     const uint end = shape.pad ? shape.width : (shape.width / shape.lanes) * shape.lanes;
     float lanes[16] = {};
     for (uint i = 0; i < end; ++i) {
         const uint lane = i % shape.lanes;
-        lanes[lane] = fma(left[i], right[size_t(i) * stride], lanes[lane]);
+        lanes[lane] = fma(left[size_t(i) * shape.lc], right[size_t(i) * stride], lanes[lane]);
     }
     if (shape.lanes == 16) {
         for (uint i = 0; i < 8; ++i) lanes[i] += lanes[i + 8];
@@ -183,7 +184,7 @@ kernel void f32_dot(
     }
     float result = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
     for (uint i = end; i < shape.width; ++i) {
-        result = fma(left[i], right[size_t(i) * stride], result);
+        result = fma(left[size_t(i) * shape.lc], right[size_t(i) * stride], result);
     }
     output[size_t(row) * shape.columns + column] = result;
 }

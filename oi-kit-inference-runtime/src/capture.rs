@@ -68,6 +68,23 @@ enum CaptureTransactionStatus {
 }
 
 impl CaptureSession {
+    /// Tests the admitted capture and intervention paths before constructing
+    /// optional dense operands for an observation.
+    pub(crate) fn wants_tensor(&self, path: &str) -> bool {
+        self.plan
+            .plan()
+            .selections
+            .iter()
+            .any(|selection| selection.path == path)
+            || self.interventions.as_ref().is_some_and(|run| {
+                run.plan
+                    .plan()
+                    .operations
+                    .iter()
+                    .any(|op| op.target == path)
+            })
+    }
+
     /// Supplies authoritative output cadence for architectures with physical
     /// forwards between commitments. Capture invocation indices remain distinct;
     /// snapshots retain this boundary without refunding capture consumption.

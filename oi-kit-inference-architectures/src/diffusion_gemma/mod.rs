@@ -27,6 +27,30 @@ pub use checkpoint::{
 };
 pub use config::{ConfigError, EncoderAttention, FamilyConfig, FamilyPolicy};
 
+/// Refinement reads the paired K/V of each independent context owner. Shared layers
+/// consume invocation-local projections supplied by the owning decoder block.
+pub(super) fn refinement_layout(
+    config: &FamilyConfig,
+    first_layer: usize,
+    policies: Vec<oi_kit_inference_core::cache::LayerCachePolicy>,
+) -> Result<oi_kit_inference_runtime::StateLayout, oi_kit_inference_runtime::StateError> {
+    let count = policies.len();
+    let publishers = config
+        .text
+        .layer_schedule
+        .iter()
+        .skip(first_layer)
+        .take(count)
+        .enumerate()
+        .filter_map(|(slot, layer)| layer.key_value.owns_state().then_some(slot));
+    oi_kit_inference_runtime::StateLayout::new(
+        oi_kit_inference_core::LayerSchedule::new(count, policies).map_err(|error| {
+            oi_kit_inference_runtime::StateError::InvalidResidency(error.to_string())
+        })?,
+    )?
+    .with_refinement_attention_reads(publishers)
+}
+
 /// Declares one authoritative context history per shared text layer. Refinement
 /// invocations borrow these histories and own no second key/value state.
 pub fn state_layout(
@@ -46,9 +70,5 @@ pub fn state_layout(
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    oi_kit_inference_runtime::StateLayout::new(
-        oi_kit_inference_core::LayerSchedule::new(layers.len(), layers).map_err(|error| {
-            oi_kit_inference_runtime::StateError::InvalidResidency(error.to_string())
-        })?,
-    )
+    refinement_layout(config, 0, layers)
 }

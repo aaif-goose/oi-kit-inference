@@ -3,6 +3,13 @@
 use super::*;
 use oi_kit_inference_core::execution_control::SnapshotEstimate;
 
+/// Retained CPU catalog estimate shared by live snapshots and publication forecasts.
+pub(crate) fn catalog_metadata_bytes(pages: u64, streams: u64) -> Option<u64> {
+    65536_u64
+        .checked_add(pages.checked_mul(8192)?)?
+        .checked_add(streams.checked_mul(256)?)
+}
+
 impl<M: LiveCacheBackend> CacheResidencyManager<M> {
     /// Creates an empty manager with globally shared finite limits.
     pub fn new(options: PagedCacheOptions) -> Result<Self, CacheResidencyError> {
@@ -100,6 +107,25 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         &self,
         includes: impl Fn(CacheStreamId) -> bool,
     ) -> Result<Self, CacheResidencyError> {
+        self.fork_catalog_range(includes, None)
+    }
+
+    /// Retains only sealed pages intersecting this read and its complete append-only tail.
+    pub(crate) fn fork_attention_stream(
+        &self,
+        queue: &Queue<M>,
+        stream: CacheStreamId,
+        range: std::ops::Range<i64>,
+    ) -> Result<Self, CacheResidencyError> {
+        self.bind_transfer_device(queue)?;
+        self.fork_catalog_range(|id| id == stream, Some(range))
+    }
+
+    fn fork_catalog_range(
+        &self,
+        includes: impl Fn(CacheStreamId) -> bool,
+        range: Option<std::ops::Range<i64>>,
+    ) -> Result<Self, CacheResidencyError> {
         let fork = Self::new(self.options().clone().with_pool(self.pool().clone())?)?;
         {
             let mut source = self.lock()?;
@@ -108,11 +134,12 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
             }
             let mut child = fork.lock()?;
             child.transfer_device.clone_from(&source.transfer_device);
-            for (id, record) in source
-                .blocks
-                .iter()
-                .filter(|(id, _)| includes(CacheStreamId::from(*id)))
-            {
+            for (id, record) in source.blocks.iter().filter(|(id, _)| {
+                includes(CacheStreamId::from(*id))
+                    && range
+                        .as_ref()
+                        .is_none_or(|r| id.start < r.end && id.end > r.start)
+            }) {
                 let protected = source.blocks.lifecycle.is_protected_prefix(id)?;
                 let id = CacheBlockId {
                     session_id: fork.session_id,
@@ -199,9 +226,7 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
                 .count(),
         )
         .ok()?;
-        let copy_bytes = 65536_u64
-            .checked_add(pages.checked_mul(8192)?)?
-            .checked_add(streams.checked_mul(256)?)?;
+        let copy_bytes = catalog_metadata_bytes(pages, streams)?;
         let retained_bytes = copy_bytes.checked_add(payload)?;
         Some(SnapshotEstimate {
             retained_bytes,
@@ -224,6 +249,11 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
             .state
             .lock()
             .map_err(|_| CacheResidencyError::ManagerPoisoned)
+    }
+
+    /// The filtered, immutable reader's tail charge can outlive its catalog.
+    pub(crate) fn tail_membership(&self) -> Arc<super::super::CachePoolMembership> {
+        Arc::clone(&self.inner.pool_membership)
     }
 
     /// Binds the manager to the transfer device selected by `stream`.

@@ -26,6 +26,9 @@ where
     P: CaptureBackendProvider,
     F: Fn(&CaptureExecutionError<P::Error>) -> E,
 {
+    fn wants_tensor(&self, path: &str) -> bool {
+        self.session.wants_tensor(path)
+    }
     fn transactional(&self) -> bool {
         true
     }

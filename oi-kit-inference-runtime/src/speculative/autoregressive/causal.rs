@@ -10,16 +10,15 @@ pub struct CausalExecutor<'a, M: AutoregressiveMechanisms, R: TargetRefinement<M
     refinement: R,
 }
 
-/// Immutable prefix and numerical continuation for an ordinary single-model lane.
+/// Numerical continuation for the lane that owns the canonical cache.
 #[derive(Clone)]
-pub struct CausalSeed<C, R> {
-    prefix: Option<C>,
+pub struct CausalSeed<R> {
     refinement: R,
 }
-impl<C, R> CausalSeed<C, R> {
+impl<R> CausalSeed<R> {
     /// Binds an existing canonical boundary without executing another prompt.
-    pub fn new(prefix: Option<C>, refinement: R) -> Self {
-        Self { prefix, refinement }
+    pub fn new(refinement: R) -> Self {
+        Self { refinement }
     }
 }
 impl<'a, M: AutoregressiveMechanisms, R: TargetRefinement<M>> CausalExecutor<'a, M, R> {
@@ -48,7 +47,7 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
 {
     type Input = AutoregressiveInput<M::Input, R::State>;
     type Cache = M::State;
-    type TargetState = CausalSeed<M::Checkpoint, R::State>;
+    type TargetState = CausalSeed<R::State>;
     type DraftState = R::State;
     type CacheCheckpoint = M::Checkpoint;
     type Verification = CausalVerification<M::Output>;
@@ -77,6 +76,7 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
     }
     fn refine_block<'a>(
         &mut self,
+        cache: &Self::Cache,
         state: &mut Self::TargetState,
         logits: &M::Logits,
         committed: &[u32],
@@ -87,12 +87,9 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
     where
         Self: 'a,
     {
-        let Some(prefix) = &state.prefix else {
-            return Ok(None);
-        };
         self.refinement.advance(
             self.model,
-            prefix,
+            cache,
             &mut state.refinement,
             logits,
             committed,
@@ -169,11 +166,6 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
         Ok(SpeculativePrefill::new(
             M::logits(&output, count - 1, context)?,
             CausalSeed {
-                prefix: if self.refinement.capabilities(self.model).diffusion {
-                    Some(M::checkpoint(cache)?)
-                } else {
-                    None
-                },
                 refinement: input.refinement,
             },
             count,
@@ -181,6 +173,7 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
     }
     fn begin_proposal<'context>(
         &mut self,
+        _cache: &Self::Cache,
         state: &Self::TargetState,
         _: u32,
         capacity: usize,
@@ -247,7 +240,7 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
         &mut self,
         output: Self::Verification,
         refinement: Self::DraftState,
-        cache: &mut M::State,
+        _: &mut M::State,
         _: &M::Checkpoint,
         retained: usize,
         _: M::Context<'context>,
@@ -262,17 +255,7 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
                 "causal append must retain its complete committed suffix",
             ));
         }
-        Ok(SpeculativeCommit::new(
-            CausalSeed {
-                prefix: if self.refinement.capabilities(self.model).diffusion {
-                    Some(M::checkpoint(cache)?)
-                } else {
-                    None
-                },
-                refinement,
-            },
-            0,
-        ))
+        Ok(SpeculativeCommit::new(CausalSeed { refinement }, 0))
     }
     fn trim_parameter_conversions(
         &mut self,
@@ -312,19 +295,15 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
         Ok(
             M::memory_observation(self.model, cache, additional)?.map(|target| {
                 oi_kit_inference_core::speculative::SpeculativeContinuationObservation {
+                    publication_backing: Vec::new(),
                     target,
                     draft: None,
                     embedded: None,
                     parameter_conversions: None,
-                    seed_bytes: state
-                        .prefix
-                        .as_ref()
-                        .map_or(Some(0), M::checkpoint_retained_bytes)
-                        .and_then(|bytes| {
-                            bytes.checked_add(
-                                self.refinement.estimate(&state.refinement)?.retained_bytes,
-                            )
-                        }),
+                    seed_bytes: self
+                        .refinement
+                        .estimate(&state.refinement)
+                        .map(|estimate| estimate.retained_bytes),
                 }
             }),
         )
@@ -335,23 +314,10 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
         state: &Self::TargetState,
     ) -> Option<SnapshotEstimate> {
         let cache = M::estimate_state(cache)?;
-        let prefix = state.prefix.as_ref().map_or(
-            Some(SnapshotEstimate {
-                retained_bytes: 0,
-                copy_bytes: 0,
-            }),
-            M::estimate,
-        )?;
         let numerical = self.refinement.estimate(&state.refinement)?;
         Some(SnapshotEstimate {
-            retained_bytes: cache
-                .retained_bytes
-                .checked_add(prefix.retained_bytes)?
-                .checked_add(numerical.retained_bytes)?,
-            copy_bytes: cache
-                .copy_bytes
-                .checked_add(prefix.copy_bytes)?
-                .checked_add(numerical.copy_bytes)?,
+            retained_bytes: cache.retained_bytes.checked_add(numerical.retained_bytes)?,
+            copy_bytes: cache.copy_bytes.checked_add(numerical.copy_bytes)?,
         })
     }
     fn control_snapshot<'context>(

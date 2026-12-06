@@ -373,6 +373,14 @@ impl NeuralBackend for CandleNeuralBackend {
         )
     }
 
+    fn retained_attention(
+        request: oi_kit_inference_nn::AttentionRequest<'_, CandleTensor>,
+        context: &CandleContext,
+        scratch: &oi_kit_inference_nn::AttentionScanScratch,
+    ) -> Result<CandleTensor, Error> {
+        crate::cache::paged::resident_retained_attention(request, context, scratch)
+    }
+
     fn attention_with_sinks(
         request: oi_kit_inference_nn::AttentionRequest<'_, CandleTensor>,
         context: &CandleContext,

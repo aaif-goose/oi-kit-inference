@@ -686,7 +686,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Te
             hidden,
             mask: generated.as_ref(),
             cache: Some(cache),
-            shared: &mut forward.shared,
+            shared: crate::gemma4::AttentionPublications::Invocation(&mut forward.shared),
             per_layer_input: None,
             rotary_position: Some(RotaryPosition::Offset(forward.position)),
         };
@@ -1460,7 +1460,7 @@ impl<
             hidden,
             mask: generated.as_ref(),
             cache: Some(cache),
-            shared: &mut forward.shared,
+            shared: crate::gemma4::AttentionPublications::Invocation(&mut forward.shared),
             per_layer_input: None,
             rotary_position: Some(RotaryPosition::Offset(forward.position)),
         };

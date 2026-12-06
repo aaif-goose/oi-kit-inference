@@ -244,20 +244,24 @@ impl DsparkAssistantGeometry {
             ));
         }
         let visits = schedule.logical_count();
-        let target_layers = self.draft.target_layer_ids.clone().into_boxed_slice();
-        let target_paths = target_layers
+        let taps = self
+            .draft
+            .target_layer_ids
             .iter()
-            .map(|&visit| {
-                if visit == visits {
-                    FINAL_NORMALIZED_CAPTURE.to_owned()
-                } else {
-                    decoder_input_capture(visit)
-                }
-            })
+            .map(
+                |&layer| oi_kit_inference_runtime::speculative::TargetActivationTap {
+                    layer,
+                    path: if layer == visits {
+                        FINAL_NORMALIZED_CAPTURE.to_owned()
+                    } else {
+                        decoder_input_capture(layer)
+                    },
+                },
+            )
             .collect();
-        Ok(ExternalPredictionCaptureRequest::OrderedLayerOutputs {
-            target_layers,
-            target_paths,
+        Ok(ExternalPredictionCaptureRequest {
+            taps,
+            sources: Box::default(),
         })
     }
 }
@@ -526,12 +530,9 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
         assistant: &mut InstalledAssistantFor<M, Self>,
         capture: ExternalPredictionTargetCapture<M::Tensor>,
         paths: &[&str],
+        _: M::Context<'_>,
     ) -> Result<Self::TargetCapture, M::Error> {
-        let ExternalPredictionTargetCapture::OrderedLayerOutputs { target_states } = capture else {
-            return Err(M::error(
-                "Inkling 2 DSpark requires ordered target taps".into(),
-            ));
-        };
+        let target_states = capture.target_states;
         if target_states.len() != assistant.module.tap_count() || target_states.len() != paths.len()
         {
             return Err(M::error(
@@ -598,6 +599,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
         retained: Option<(&Self::TargetCapture, usize)>,
         draft: Option<Self::DraftState>,
         frontier: i32,
+        _traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::TargetState, M::Error> {
         let prior = draft.map(|draft| draft.seed);
@@ -632,6 +634,8 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
         state: &Self::TargetState,
         anchor: u32,
         capacity: usize,
+        _placement: oi_kit_inference_runtime::SelectedSpeculativePlacement,
+        _traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::DraftState, M::Error> {
         let proposal = if capacity == 0 {
@@ -698,6 +702,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
     {
         Some(
             oi_kit_inference_runtime::speculative::ConditionedContextObservation {
+                publication_backing: Vec::new(),
                 positions: u64::try_from(state.committed.end()).ok()?,
                 projected: state.committed.tensors().collect(),
                 pending: Vec::new(),

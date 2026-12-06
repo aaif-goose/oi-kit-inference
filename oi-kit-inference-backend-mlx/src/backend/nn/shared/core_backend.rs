@@ -1139,6 +1139,64 @@ impl NeuralBackend for MlxNeuralBackend {
         compute_tensor(selected.expand_dims(1, context))
     }
 
+    fn retained_attention(
+        request: AttentionRequest<'_, MlxTensor>,
+        context: &Stream,
+        scratch: &oi_kit_inference_nn::AttentionScanScratch,
+    ) -> Result<MlxTensor, ComputeError> {
+        use crate::backend::runtime::cache::MlxCacheBackend;
+        use oi_kit_inference_core::cache::mechanisms::{
+            BlockAttentionStorage, CacheAttentionAccumulator, CacheAttentionInput,
+            PagedAttentionGeometry, PagedAttentionOperands,
+        };
+        if request.arithmetic == oi_kit_inference_nn::AttentionArithmetic::Fused
+            && request.queries.element_type() == request.keys.element_type()
+        {
+            return Self::attention_with_sinks(request, context);
+        }
+        request.validate()?;
+        let end = i64::from(request.keys.dim(2));
+        let geometry = PagedAttentionGeometry {
+            query_start: end - 1,
+            context_end: end,
+            window: None,
+            prefix: 0,
+            transient_context_start: None,
+        };
+        let mut scan = MlxCacheBackend::read_only_block_attention(
+            PagedAttentionOperands {
+                queries: request.queries.as_array(),
+                scale: request.scale,
+                mask: request.mask.map(MlxTensor::as_array),
+                sinks: request.sinks.map(MlxTensor::as_array),
+                softcap: request.softcap,
+                arithmetic: request.arithmetic,
+            },
+            geometry,
+            context,
+        )
+        .map_err(ComputeError::other_source)?;
+        for pass in 0..scan.scan().passes() {
+            if pass > 0 {
+                scan.begin_pass(pass, context)
+                    .map_err(ComputeError::other_source)?;
+            }
+            scratch.record(
+                scan.accumulate(
+                    CacheAttentionInput::RetainedTail,
+                    0..end,
+                    [request.keys.as_array(), request.values.as_array()],
+                    context,
+                    (),
+                )
+                .map_err(ComputeError::other_source)?,
+            );
+        }
+        scan.finish(context)
+            .map(MlxTensor::from_array)
+            .map_err(ComputeError::other_source)
+    }
+
     fn attention_with_sinks(
         request: AttentionRequest<'_, MlxTensor>,
         context: &Stream,

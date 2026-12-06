@@ -143,6 +143,9 @@ pub struct SpeculativeParameterMemoryObservation {
 /// Native observations for a settled speculative transaction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeculativeContinuationObservation {
+    /// Physical bytes held by each installed target attention publisher on its source placement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publication_backing: Vec<(crate::AttentionPolicy, u64)>,
     /// Installed target state and residency.
     pub target: SpeculativeModelMemoryObservation,
     /// Installed separately parameterized draft state and residency, including

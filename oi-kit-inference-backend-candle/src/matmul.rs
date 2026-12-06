@@ -15,7 +15,7 @@ pub(crate) fn project(input: &Tensor, weights: &Tensor) -> Result<Tensor> {
         return crate::metal_f32::project(input, weights);
     }
     if needs_bf16_dot(input, weights) {
-        return bf16_product(input, weights, true, None);
+        return bf16_product(input, weights, true, None).map(|(value, _)| value);
     }
     native_projection(input, weights)
 }
@@ -114,7 +114,7 @@ pub(crate) fn attention_product(lhs: &Tensor, rhs: &Tensor, transpose_rhs: bool)
         } else {
             candle_core::D::Minus1
         })?;
-        return bf16_product(lhs, rhs, transpose_rhs, Some(columns));
+        return bf16_product(lhs, rhs, transpose_rhs, Some(columns)).map(|(value, _)| value);
     }
     if transpose_rhs {
         lhs.matmul(&rhs.t()?)
@@ -134,11 +134,22 @@ pub(crate) fn supports_ordered_metal(value: &Tensor) -> bool {
     cfg!(all(feature = "metal", target_os = "macos")) && value.device().is_metal()
 }
 
+/// The score rounding and dot-product policy shared by dense and block attention.
+pub(crate) fn ordered_bf16_attention(
+    queries: &Tensor,
+    arithmetic: oi_kit_inference_nn::AttentionArithmetic,
+) -> bool {
+    use oi_kit_inference_nn::AttentionArithmetic;
+    queries.dtype() == DType::BF16
+        && ((queries.device().is_cpu() && arithmetic != AttentionArithmetic::Float32)
+            || (supports_ordered_metal(queries) && arithmetic == AttentionArithmetic::InputScores))
+}
+
 pub(crate) fn bf16_attention_page_scores(
     queries: &Tensor,
     keys: &Tensor,
     context: usize,
-) -> Result<Tensor> {
+) -> Result<(Tensor, usize)> {
     bf16_product(queries, keys, true, Some(context))
 }
 
@@ -147,7 +158,7 @@ fn bf16_product(
     rhs: &Tensor,
     rhs_rows: bool,
     batched_columns: Option<usize>,
-) -> Result<Tensor> {
+) -> Result<(Tensor, usize)> {
     let lhs_shape = lhs.dims();
     let rhs_shape = rhs.dims();
     let [lhs_batch @ .., rows, width] = lhs_shape else {
@@ -169,7 +180,8 @@ fn bf16_product(
             lhs.matmul(&rhs.t()?)
         } else {
             lhs.matmul(rhs)
-        };
+        }
+        .map(|value| (value, 0));
     }
     let geometry = Bf16DotGeometry {
         rows: *rows as u64,
@@ -187,7 +199,7 @@ fn bf16_product(
         let mut output_shape = lhs_batch.to_vec();
         output_shape.extend([*rows, columns]);
         if output_len == 0 {
-            return Tensor::zeros(output_shape, DType::BF16, lhs.device());
+            return Tensor::zeros(output_shape, DType::BF16, lhs.device()).map(|value| (value, 0));
         }
         return crate::metal_bf16::product(
             lhs,
@@ -196,11 +208,13 @@ fn bf16_product(
             sequential_dot,
             value_page.interleaved,
             output_shape.into(),
-        );
+        )
+        .map(|value| (value, 0));
     }
     // Widen each operand once and borrow its contiguous CPU storage.
     let left = lhs.to_dtype(DType::F32)?.contiguous()?;
     let right = rhs.to_dtype(DType::F32)?.contiguous()?;
+    let workspace = (left.elem_count() + right.elem_count()) * DType::F32.size_in_bytes();
     let (left_storage, left_layout) = left.storage_and_layout();
     let (right_storage, right_layout) = right.storage_and_layout();
     let (Storage::Cpu(CpuStorage::F32(left)), Storage::Cpu(CpuStorage::F32(right))) =
@@ -236,7 +250,7 @@ fn bf16_product(
         });
     let mut shape = lhs_batch.to_vec();
     shape.extend([*rows, columns]);
-    Tensor::from_vec(output, shape, lhs.device())
+    Ok((Tensor::from_vec(output, shape, lhs.device())?, workspace))
 }
 
 fn sequential(x: &[f32], y: impl Fn(usize) -> f32) -> f32 {

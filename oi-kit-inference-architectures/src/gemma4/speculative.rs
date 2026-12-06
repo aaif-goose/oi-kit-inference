@@ -7,8 +7,11 @@ use oi_kit_inference_runtime::speculative::{
     EXTERNAL_ASSISTANT_PROPOSAL_LOGITS_OBSERVATION_PATH,
 };
 
-use super::{AssistantState, SharedAttentionStates};
+use super::AssistantState;
 use crate::external_assistant::Gemma4AssistantArchitecture;
+use oi_kit_inference_core::AttentionPolicy;
+use oi_kit_inference_nn::{RetainedAttention, Tensor};
+use std::collections::HashMap;
 
 impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
     for Gemma4AssistantArchitecture
@@ -31,40 +34,21 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
         assistant: &mut InstalledAssistantFor<M, Self>,
         capture: ExternalPredictionTargetCapture<M::Tensor>,
         paths: &[&str],
+        _context: M::Context<'_>,
     ) -> Result<Self::TargetCapture, M::Error> {
-        let ExternalPredictionTargetCapture::HiddenWithSharedAttention {
-            hidden,
-            mut shared_kv,
-        } = capture
-        else {
-            return Err(M::error(
-                "Gemma target returned a different assistant capture".into(),
-            ));
+        let reads = capture.reads;
+        let [hidden] = capture.target_states.as_slice() else {
+            return Err(M::error("expected final target hidden state".into()));
         };
-        if paths.len() != 1 + shared_kv.len() * 2 {
-            return Err(M::error(format!(
-                "Gemma target capture path count {} differs from tensor count {}",
-                paths.len(),
-                1 + shared_kv.len() * 2
-            )));
-        }
-        let hidden = assistant.observers.observe_tensor(paths[0], &hidden)?;
-        let (shared_paths, remainder) = paths[1..].as_chunks::<2>();
-        debug_assert!(remainder.is_empty());
-        for ((_, keys, values), paths) in shared_kv.iter_mut().zip(shared_paths) {
-            *keys = assistant.observers.observe_tensor(paths[0], keys)?;
-            *values = assistant.observers.observe_tensor(paths[1], values)?;
-        }
-        Ok(GemmaTargetCapture { hidden, shared_kv })
+        let [path] = paths else {
+            return Err(M::error("expected one final hidden observation".into()));
+        };
+        let hidden = assistant.observers.observe_tensor(path, hidden)?;
+        Ok(GemmaTargetCapture { hidden, reads })
     }
 
     fn capture_tensors(capture: &Self::TargetCapture) -> impl Iterator<Item = &M::Tensor> {
-        std::iter::once(&capture.hidden).chain(
-            capture
-                .shared_kv
-                .iter()
-                .flat_map(|(_, keys, values)| [keys, values]),
-        )
+        std::iter::once(&capture.hidden)
     }
 
     fn validate_output(
@@ -86,12 +70,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
         logits: &'a M::Tensor,
         inputs: &'a M::Tensor,
     ) -> impl Iterator<Item = &'a M::Tensor> {
-        [logits, &capture.hidden, inputs].into_iter().chain(
-            capture
-                .shared_kv
-                .iter()
-                .flat_map(|(_, keys, values)| [keys, values]),
-        )
+        [logits, &capture.hidden, inputs].into_iter()
     }
 
     fn validate_commit(
@@ -109,31 +88,66 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
     }
 
     fn committed_state(
-        _assistant: &mut InstalledAssistantFor<M, Self>,
+        assistant: &mut InstalledAssistantFor<M, Self>,
         retained: Option<(&Self::TargetCapture, usize)>,
         _draft: Option<Self::DraftState>,
         cache_len: i32,
+        traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::TargetState, M::Error> {
         let (output, row) = retained
             .ok_or_else(|| M::error("Gemma committed state requires target capture".into()))?;
         let hidden = hidden_row::<M>(&output.hidden, row, context)?;
-        let shared_kv = output
-            .shared_kv
-            .iter()
-            .map(|(policy, keys, values)| {
-                Ok((
-                    *policy,
-                    (
-                        shared_prefix::<M>(keys, cache_len, context)?,
-                        shared_prefix::<M>(values, cache_len, context)?,
-                    ),
-                ))
-            })
-            .collect::<Result<SharedAttentionStates<_>, M::Error>>()?;
+        let mut reads = HashMap::new();
+        for (source, published) in &output.reads {
+            if published.positions().end != cache_len {
+                return Err(M::error(
+                    "assistant read differs from committed input frontier".into(),
+                ));
+            }
+            // Observers run only after reconciliation. Replacements belong to the
+            // assistant's seed, so the canonical target retains its original state.
+            let read = if assistant.observers.observes_tensor(&source.key_path)
+                || assistant.observers.observes_tensor(&source.value_path)
+            {
+                let queue = M::neural_context(context, ExternalAssistantTensorPlacement::Target);
+                let dense = published.materialize(queue).map_err(M::neural_error)?;
+                let (keys, values) = dense.operands();
+                traffic.peak_source_workspace_bytes = traffic
+                    .peak_source_workspace_bytes
+                    .max(dense.realization_peak_bytes());
+                if published.requires_materialization() {
+                    traffic.materialized_bytes = traffic
+                        .materialized_bytes
+                        .saturating_add(dense.realized_result_bytes());
+                }
+                let mut observe = |path: &str, tensor: &M::Tensor| {
+                    if !assistant.observers.observes_tensor(path) {
+                        return Ok(tensor.clone());
+                    }
+                    let replacement = assistant.observers.observe_tensor(path, tensor)?;
+                    if M::tensor_shape(&replacement)? != M::tensor_shape(tensor)?
+                        || replacement.element_type() != tensor.element_type()
+                    {
+                        return Err(M::error(
+                            "assistant attention intervention changed publisher representation"
+                                .into(),
+                        ));
+                    }
+                    Ok(replacement)
+                };
+                let keys = observe(&source.key_path, keys)?;
+                let values = observe(&source.value_path, values)?;
+                RetainedAttention::from_dense_operands(dense.with_operands(keys, values), cache_len)
+                    .map_err(M::neural_error)?
+            } else {
+                published.clone()
+            };
+            reads.insert(source.policy, read);
+        }
         Ok(ExternalTargetState {
             hidden,
-            shared_kv,
+            reads,
             cache_len,
         })
     }
@@ -143,26 +157,35 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
         _assistant: &mut InstalledAssistantFor<M, Self>,
         state: &Self::TargetState,
         _anchor: u32,
-        _capacity: usize,
+        capacity: usize,
+        placement: oi_kit_inference_runtime::SelectedSpeculativePlacement,
+        traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::DraftState, M::Error> {
+        if capacity == 0 {
+            return Ok(AssistantState {
+                hidden: state.hidden.clone(),
+                reads: HashMap::new(),
+                kv_offset: state.cache_len,
+            });
+        }
         let hidden = target_to_draft::<M>(&state.hidden, context)?;
-        let shared_kv = state
-            .shared_kv
+        let pool = placement
+            .proposal_transfer_pool()
+            .map_err(|error| M::error(error.to_string()))?;
+        let reads = state
+            .reads
             .iter()
-            .map(|(policy, (keys, values))| {
+            .map(|(policy, read)| {
                 Ok((
                     *policy,
-                    (
-                        target_to_draft::<M>(keys, context)?,
-                        target_to_draft::<M>(values, context)?,
-                    ),
+                    M::place_attention(read, placement, pool.as_ref(), traffic, context)?,
                 ))
             })
-            .collect::<Result<SharedAttentionStates<_>, M::Error>>()?;
+            .collect::<Result<_, M::Error>>()?;
         Ok(AssistantState {
             hidden,
-            shared_kv,
+            reads,
             kv_offset: state.cache_len,
         })
     }
@@ -178,56 +201,68 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
         draft_step::<M>(assistant, &embedding, draft, context)
     }
 
+    fn committed_context(
+        state: &Self::TargetState,
+    ) -> Option<oi_kit_inference_runtime::speculative::ConditionedContextObservation<'_, M::Tensor>>
+    {
+        let mut publication_backing = state
+            .reads
+            .iter()
+            .map(|(policy, read)| Some((*policy, read.retained_bytes(M::control_tensor_bytes)?)))
+            .collect::<Option<Vec<_>>>()?;
+        publication_backing.sort_unstable_by_key(|(policy, _)| *policy);
+        Some(
+            oi_kit_inference_runtime::speculative::ConditionedContextObservation {
+                publication_backing,
+                positions: state.cache_len.try_into().ok()?,
+                projected: Vec::new(),
+                pending: vec![&state.hidden],
+                metadata_bytes: Some(std::mem::size_of::<Self::TargetState>() as u64),
+            },
+        )
+    }
+
     fn snapshot_bytes(state: &Self::TargetState) -> Option<u64> {
-        state.tensor_bytes(M::control_tensor_bytes)
+        (std::mem::size_of::<Self::TargetState>() as u64)
+            .checked_add(M::control_tensor_bytes(&state.hidden)?)?
+            .checked_add((state.reads.len() as u64).checked_mul(256)?)
+    }
+    fn snapshot_shared_bytes(state: &Self::TargetState) -> Option<u64> {
+        state.reads.values().try_fold(0u64, |sum, read| {
+            sum.checked_add(read.retained_bytes(M::control_tensor_bytes)?)
+        })
     }
 
     fn snapshot_state(
         state: &Self::TargetState,
         context: M::Context<'_>,
     ) -> Result<Self::TargetState, M::Error> {
-        state.map(|tensor| {
-            M::control_copy_tensor(tensor, ExternalAssistantTensorPlacement::Target, context)
+        Ok(ExternalTargetState {
+            hidden: M::control_copy_tensor(
+                &state.hidden,
+                ExternalAssistantTensorPlacement::Target,
+                context,
+            )?,
+            ..state.clone()
         })
     }
 }
 
-/// Final target hidden states and shared attention captures proven at admission.
+/// Hidden activation and immutable publisher operations for a candidate invocation.
 pub struct GemmaTargetCapture<T> {
     hidden: T,
-    shared_kv: Vec<(oi_kit_inference_core::AttentionPolicy, T, T)>,
+    reads: Vec<(
+        oi_kit_inference_runtime::speculative::CommittedAttentionSource,
+        RetainedAttention<T>,
+    )>,
 }
 
-/// Committed Gemma 4 target state from which one private assistant round starts.
+/// Committed hidden row and the exact history from the same accepted invocation.
 #[derive(Debug, Clone)]
 pub struct ExternalTargetState<T> {
     hidden: T,
-    shared_kv: SharedAttentionStates<T>,
+    reads: HashMap<AttentionPolicy, RetainedAttention<T>>,
     cache_len: i32,
-}
-
-impl<T: Clone> ExternalTargetState<T> {
-    fn map<E>(&self, mut f: impl FnMut(&T) -> Result<T, E>) -> Result<Self, E> {
-        Ok(Self {
-            hidden: f(&self.hidden)?,
-            shared_kv: self
-                .shared_kv
-                .iter()
-                .map(|(key, (k, v))| Ok((*key, (f(k)?, f(v)?))))
-                .collect::<Result<_, E>>()?,
-            cache_len: self.cache_len,
-        })
-    }
-    fn tensor_bytes(&self, mut f: impl FnMut(&T) -> Option<u64>) -> Option<u64> {
-        let mut bytes = (std::mem::size_of::<Self>() as u64).checked_add(f(&self.hidden)?)?;
-        for (k, v) in self.shared_kv.values() {
-            bytes = bytes
-                .checked_add(f(k)?)?
-                .checked_add(f(v)?)?
-                .checked_add(256)?;
-        }
-        Some(bytes)
-    }
 }
 
 fn hidden_row<'a, M: ExternalAssistantExecutionMechanisms>(
@@ -242,14 +277,6 @@ fn hidden_row<'a, M: ExternalAssistantExecutionMechanisms>(
         ExternalAssistantTensorPlacement::Target,
         context,
     )
-}
-
-fn shared_prefix<'a, M: ExternalAssistantExecutionMechanisms>(
-    value: &M::Tensor,
-    cache_len: i32,
-    context: M::Context<'a>,
-) -> Result<M::Tensor, M::Error> {
-    M::shared_prefix(value, cache_len, context)
 }
 
 fn target_to_draft<'a, M: ExternalAssistantExecutionMechanisms>(

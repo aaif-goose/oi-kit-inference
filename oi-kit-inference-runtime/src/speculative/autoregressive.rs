@@ -280,10 +280,9 @@ impl<I, R> AutoregressiveInput<I, R> {
     }
 }
 
-/// Causal target prefix, aligned assistant prefix and request-local refinement.
+/// Independently writable assistant prefix and request-local refinement.
 #[derive(Clone)]
 pub struct AutoregressiveSeed<C, R> {
-    target: Option<C>,
     draft: C,
     refinement: R,
 }
@@ -362,6 +361,7 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
     }
     fn refine_block<'a>(
         &mut self,
+        cache: &Self::Cache,
         state: &mut Self::TargetState,
         logits: &Self::Logits,
         committed: &[u32],
@@ -375,12 +375,9 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
     where
         Self: 'a,
     {
-        let Some(prefix) = &state.target else {
-            return Ok(None);
-        };
         self.refinement.advance(
             self.target,
-            prefix,
+            &cache.target,
             &mut state.refinement,
             logits,
             committed,
@@ -505,11 +502,6 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
         Ok(SpeculativePrefill::new(
             M::logits(&output, count - 1, context)?,
             AutoregressiveSeed {
-                target: if self.refinement.capabilities(self.target).diffusion {
-                    Some(M::checkpoint(&cache.target)?)
-                } else {
-                    None
-                },
                 draft: M::checkpoint(&cache.draft)?,
                 refinement: input.refinement,
             },
@@ -519,6 +511,7 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
 
     fn begin_proposal<'context>(
         &mut self,
+        _cache: &Self::Cache,
         state: &Self::TargetState,
         _: u32,
         capacity: usize,
@@ -665,11 +658,6 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
         cache.draft = draft;
         Ok(SpeculativeCommit::new(
             AutoregressiveSeed {
-                target: if self.refinement.capabilities(self.target).diffusion {
-                    Some(M::checkpoint(&cache.target)?)
-                } else {
-                    None
-                },
                 draft: seed,
                 refinement: proposal.refinement,
             },
@@ -725,24 +713,14 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
         };
         Ok(Some(
             oi_kit_inference_core::speculative::SpeculativeContinuationObservation {
+                publication_backing: Vec::new(),
                 target,
                 draft: Some(draft),
                 embedded: None,
                 parameter_conversions: None,
-                seed_bytes: M::checkpoint_retained_bytes(&state.draft)
-                    .and_then(|bytes| {
-                        bytes.checked_add(
-                            state
-                                .target
-                                .as_ref()
-                                .map_or(Some(0), M::checkpoint_retained_bytes)?,
-                        )
-                    })
-                    .and_then(|bytes| {
-                        bytes.checked_add(
-                            self.refinement.estimate(&state.refinement)?.retained_bytes,
-                        )
-                    }),
+                seed_bytes: M::checkpoint_retained_bytes(&state.draft).and_then(|bytes| {
+                    bytes.checked_add(self.refinement.estimate(&state.refinement)?.retained_bytes)
+                }),
             },
         ))
     }
@@ -756,13 +734,6 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
             M::estimate_state(&cache.target)?,
             M::estimate_state(&cache.draft)?,
             M::estimate(&state.draft)?,
-            state.target.as_ref().map_or(
-                Some(SnapshotEstimate {
-                    retained_bytes: 0,
-                    copy_bytes: 0,
-                }),
-                M::estimate,
-            )?,
             self.refinement.estimate(&state.refinement)?,
         ]
         .into_iter()

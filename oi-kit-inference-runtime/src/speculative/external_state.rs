@@ -2,6 +2,19 @@
 
 use crate::{SpeculativeCaptureEnvelope, SpeculativeCaptureMetadata, SpeculativeIdentity};
 
+/// Content identity of one lane boundary. Replaying a different suffix creates
+/// a fresh publication even if its final input count matches an older one.
+#[derive(Clone, Debug)]
+pub(super) struct InputPublication(std::rc::Rc<()>);
+impl InputPublication {
+    fn new() -> Self {
+        Self(std::rc::Rc::new(()))
+    }
+    pub(super) fn same(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Portable external target-cache envelope.
 ///
 /// The native cache remains opaque. Prepared-input ownership, the selected realization, and the
@@ -11,6 +24,8 @@ pub struct ExternalAssistantCache<C> {
     selected: crate::SelectedSpeculativeRealization,
     prepared_input: Option<SpeculativeIdentity>,
     frontier: u64,
+    lane: InputPublication,
+    publication: InputPublication,
 }
 
 impl<C> ExternalAssistantCache<C> {
@@ -21,6 +36,8 @@ impl<C> ExternalAssistantCache<C> {
             selected,
             prepared_input: None,
             frontier: 0,
+            lane: InputPublication::new(),
+            publication: InputPublication::new(),
         }
     }
 
@@ -30,7 +47,7 @@ impl<C> ExternalAssistantCache<C> {
     }
 
     /// Mutably borrows opaque backend state for one native mechanism call.
-    pub const fn native_mut(&mut self) -> &mut C {
+    pub(super) const fn native_mut(&mut self) -> &mut C {
         &mut self.native
     }
 
@@ -62,7 +79,7 @@ impl<C> ExternalAssistantCache<C> {
     }
 
     /// Advances the portable committed frontier from a backend-reported native offset.
-    pub fn advance_frontier(&mut self, frontier: i32) -> Result<(), String> {
+    pub(super) fn advance_frontier(&mut self, frontier: i32) -> Result<(), String> {
         let frontier = u64::try_from(frontier)
             .map_err(|_| "external target cache frontier is negative".to_owned())?;
         if frontier < self.frontier {
@@ -72,13 +89,72 @@ impl<C> ExternalAssistantCache<C> {
             ));
         }
         self.frontier = frontier;
+        self.publication = InputPublication::new();
         Ok(())
+    }
+
+    pub(super) fn placement(&self) -> crate::SelectedSpeculativePlacement {
+        self.selected.placement()
+    }
+
+    pub(super) fn publication(&self) -> &InputPublication {
+        &self.publication
     }
 
     /// Returns the committed target frontier.
     pub fn frontier(&self) -> Result<i32, String> {
         i32::try_from(self.frontier)
             .map_err(|_| "external target cache frontier exceeds i32".to_owned())
+    }
+
+    pub(super) fn validate_reads<T: oi_kit_inference_nn::Tensor>(
+        &self,
+        capture: &super::ExternalPredictionTargetCapture<T>,
+    ) -> Result<(), String> {
+        let (sources, bound) = self.selected.requirements().capture().attention_reads();
+        let reads = &capture.reads;
+        if (sources.is_empty() || self.frontier <= bound as u64)
+            && self.selected.state().attention_storage().len() == sources.len()
+            && reads.len() == sources.len()
+            && reads
+                .iter()
+                .zip(sources)
+                .zip(self.selected.state().attention_storage())
+                .all(|(((source, read), expected), (dtype, paged))| {
+                    source == expected
+                        && i32::try_from(self.frontier).is_ok_and(|frontier| {
+                            let row = read.row();
+                            read.requires_materialization() == *paged
+                                && row.element == dtype.element_type()
+                                && row.batch == 1
+                                && row.heads == expected.key_value_heads
+                                && row.key_width == expected.head_dim
+                                && row.value_width == expected.head_dim
+                                && matches!(
+                                    row.element,
+                                    oi_kit_inference_nn::TensorElementType::F16
+                                        | oi_kit_inference_nn::TensorElementType::Bf16
+                                        | oi_kit_inference_nn::TensorElementType::F32
+                                )
+                                && expected
+                                    .payload_bytes(
+                                        frontier,
+                                        oi_kit_inference_nn::mechanism_memory::element_bytes(
+                                            row.element,
+                                        ),
+                                    )
+                                    .is_some()
+                                && read.positions() == expected.positions(frontier)
+                        })
+                })
+        {
+            Ok(())
+        } else {
+            Err(
+                "target attention reads differ from the selected publishers or admitted frontier"
+                    .into(),
+            )
+        }
     }
 
     /// Returns architecture-declared capture paths in their validated tensor order.
@@ -131,13 +207,23 @@ impl<C> ExternalAssistantCache<C> {
             native,
             prepared_input: self.prepared_input.clone(),
             frontier: self.frontier,
+            lane: self.lane.clone(),
+            publication: self.publication.clone(),
         }
     }
 
+    pub(super) fn owns_checkpoint<N>(&self, saved: &ExternalAssistantCacheCheckpoint<N>) -> bool {
+        self.lane.same(&saved.lane)
+    }
+
     /// Restores the semantic half after its opaque native checkpoint was restored.
-    pub fn restore_semantics<N>(&mut self, checkpoint: &ExternalAssistantCacheCheckpoint<N>) {
+    pub(super) fn restore_semantics<N>(
+        &mut self,
+        checkpoint: &ExternalAssistantCacheCheckpoint<N>,
+    ) {
         self.prepared_input.clone_from(&checkpoint.prepared_input);
         self.frontier = checkpoint.frontier;
+        self.publication = checkpoint.publication.clone();
     }
 }
 
@@ -146,9 +232,15 @@ pub struct ExternalAssistantCacheCheckpoint<C> {
     native: C,
     prepared_input: Option<SpeculativeIdentity>,
     frontier: u64,
+    lane: InputPublication,
+    publication: InputPublication,
 }
 
 impl<C> ExternalAssistantCacheCheckpoint<C> {
+    pub(super) fn publication(&self) -> &InputPublication {
+        &self.publication
+    }
+
     /// Borrows the opaque backend checkpoint.
     pub const fn native(&self) -> &C {
         &self.native
@@ -192,6 +284,11 @@ impl<T, L, E> ExternalAssistantObservers<T, L, E> {
             tensors: Box::new(tensors),
             logits: Box::new(logits),
         }
+    }
+
+    /// Whether tensor callbacks require an explicit realization of history.
+    pub fn observes_tensor(&self, path: &str) -> bool {
+        self.tensors.wants_tensor(path)
     }
 
     /// Observes and optionally replaces one tensor activation.

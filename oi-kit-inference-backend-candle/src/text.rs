@@ -475,6 +475,16 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
         )
     }
 
+    fn attention_copy_layout(
+        &self,
+        source: &oi_kit_inference_core::DevicePlan,
+    ) -> Result<
+        oi_kit_inference_core::speculative::AttentionCopyLayout,
+        oi_kit_inference_core::AutomaticPlanningError,
+    > {
+        Ok(CandlePlacement::from_plan(source)?.attention_copy_to(self.0))
+    }
+
     fn speculative_capabilities(
         &self,
     ) -> oi_kit_inference_core::speculative::SpeculativeMechanismCapabilities {
@@ -488,6 +498,7 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
             M::Randomness,
             M::StateStorage,
             M::StorageResidency,
+            M::RetainedAttention,
             M::ExactCompletion,
             M::Observation,
             M::QueueBinding,
@@ -499,7 +510,8 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
         oi_kit_inference_core::speculative::SpeculativeMechanismCapabilities::new(
             mechanisms
                 .into_iter()
-                .filter(|_| self.0.supports_local_text_extensions()),
+                .filter(|_| self.0.supports_local_text_extensions())
+                .chain(self.0.is_cpu().then_some(M::SameDeviceAttentionBorrow)),
         )
     }
 

@@ -28,6 +28,8 @@ pub const EXTERNAL_ASSISTANT_VERIFICATION_LOGITS_OBSERVATION_PATH: &str =
 
 /// Borrowed committed context and any unprojected target captures.
 pub struct ConditionedContextObservation<'a, T> {
+    /// Backing retained on the publishing placement, by attention policy.
+    pub publication_backing: Vec<(oi_kit_inference_core::AttentionPolicy, u64)>,
     /// Committed frontier of this context.
     pub positions: u64,
     /// Projected tensors retained on assistant placement.
@@ -62,6 +64,7 @@ pub trait ConditionedAssistant<M: ExternalAssistantExecutionMechanisms>:
         assistant: &mut InstalledAssistantFor<M, Self>,
         capture: ExternalPredictionTargetCapture<M::Tensor>,
         paths: &[&str],
+        context: M::Context<'_>,
     ) -> Result<Self::TargetCapture, M::Error>;
 
     /// Capture tensors in declared observation order.
@@ -98,6 +101,7 @@ pub trait ConditionedAssistant<M: ExternalAssistantExecutionMechanisms>:
         retained: Option<(&Self::TargetCapture, usize)>,
         draft: Option<Self::DraftState>,
         frontier: i32,
+        traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::TargetState, M::Error>;
 
@@ -108,6 +112,8 @@ pub trait ConditionedAssistant<M: ExternalAssistantExecutionMechanisms>:
         state: &Self::TargetState,
         anchor: u32,
         capacity: usize,
+        placement: crate::SelectedSpeculativePlacement,
+        traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::DraftState, M::Error>;
 
@@ -122,6 +128,10 @@ pub trait ConditionedAssistant<M: ExternalAssistantExecutionMechanisms>:
 
     /// Conservative copy allowance for the family's committed state.
     fn snapshot_bytes(state: &Self::TargetState) -> Option<u64>;
+    /// Backing held by reference in addition to the snapshot copy allowance.
+    fn snapshot_shared_bytes(_state: &Self::TargetState) -> Option<u64> {
+        Some(0)
+    }
     /// Copies the committed state on its exact target and draft placements.
     fn snapshot_state(
         state: &Self::TargetState,
@@ -136,10 +146,18 @@ pub trait ConditionedAssistant<M: ExternalAssistantExecutionMechanisms>:
     }
 }
 
+/// Family conditioning coupled to the content identity of its target cache.
+pub struct ConditionedSeed<S> {
+    state: S,
+    publication: super::external_state::InputPublication,
+}
+
 /// Retained logits and capture from one ordinary target invocation.
 pub struct ConditionedTargetOutput<T, C> {
     logits: T,
     capture: C,
+    predecessor: super::external_state::InputPublication,
+    publication: super::external_state::InputPublication,
 }
 
 /// Executes the shared target and draft lifecycle for conditioned external generation.
@@ -151,6 +169,8 @@ where
     target: &'a mut ExternalAssistantTarget<M>,
     assistant: &'a mut InstalledAssistantFor<M, A>,
     capture: ExternalPredictionCaptureRequest,
+    usage: oi_kit_inference_nn::AttentionRealizationUsage,
+    traffic: oi_kit_inference_core::speculative::AttentionReadTraffic,
 }
 
 impl<'a, M, A> ConditionedAssistantExecutor<'a, M, A>
@@ -159,7 +179,7 @@ where
     A: ConditionedAssistant<M>,
 {
     /// Binds the admitted target, installed assistant and capture request.
-    pub const fn new(
+    pub fn new(
         target: &'a mut ExternalAssistantTarget<M>,
         assistant: &'a mut InstalledAssistantFor<M, A>,
         capture: ExternalPredictionCaptureRequest,
@@ -168,6 +188,8 @@ where
             target,
             assistant,
             capture,
+            usage: Default::default(),
+            traffic: Default::default(),
         }
     }
 
@@ -177,14 +199,26 @@ where
         logits: M::Tensor,
         capture: ExternalPredictionTargetCapture<M::Tensor>,
         path: &str,
+        predecessor: super::external_state::InputPublication,
+        context: M::Context<'_>,
     ) -> Result<ConditionedTargetOutput<M::Tensor, A::TargetCapture>, M::Error> {
-        let capture = A::capture(self.assistant, capture, &cache.capture_paths())?;
+        let mut capture = capture;
+        cache.validate_reads(&capture).map_err(M::error)?;
+        for (_, read) in &mut capture.reads {
+            read.bind_usage(&self.usage);
+        }
+        let capture = A::capture(self.assistant, capture, &cache.capture_paths(), context)?;
         let logits = self.assistant.observers.observe_tensor(path, &logits)?;
         let shapes = A::capture_tensors(&capture)
             .map(M::tensor_shape)
             .collect::<Result<Vec<_>, _>>()?;
         cache.validate_capture_shapes(&shapes).map_err(M::error)?;
-        Ok(ConditionedTargetOutput { logits, capture })
+        Ok(ConditionedTargetOutput {
+            logits,
+            capture,
+            predecessor,
+            publication: cache.publication().clone(),
+        })
     }
 
     fn verify(
@@ -194,6 +228,7 @@ where
         cache: &mut ExternalAssistantCache<M::NativeCache>,
         context: M::Context<'_>,
     ) -> Result<ConditionedTargetOutput<M::Tensor, A::TargetCapture>, M::Error> {
+        let predecessor = cache.publication().clone();
         let (logits, capture) = M::verify_target(
             self.target,
             &self.capture,
@@ -209,6 +244,8 @@ where
             logits,
             capture,
             EXTERNAL_ASSISTANT_VERIFICATION_LOGITS_OBSERVATION_PATH,
+            predecessor,
+            context,
         )?;
         A::validate_output(&output.capture, expected, M::sequence_len(&output.logits)?)?;
         Ok(output)
@@ -283,7 +320,7 @@ where
 {
     type Input = ExternalAssistantPrompt<M>;
     type Cache = ExternalAssistantCache<M::NativeCache>;
-    type TargetState = A::TargetState;
+    type TargetState = ConditionedSeed<A::TargetState>;
     type DraftState = A::DraftState;
     type CacheCheckpoint = ExternalAssistantCacheCheckpoint<M::NativeCacheCheckpoint>;
     type Verification =
@@ -382,7 +419,7 @@ where
         state: &Self::TargetState,
         additional_positions: u64,
     ) -> Result<Option<SpeculativeContinuationObservation>, BackendFailure> {
-        let Some(context) = A::committed_context(state) else {
+        let Some(context) = A::committed_context(&state.state) else {
             return Ok(None);
         };
         let Some(target) =
@@ -409,6 +446,7 @@ where
             M::tensor_backing_bytes(&context.pending)?
         };
         Ok(Some(SpeculativeContinuationObservation {
+            publication_backing: context.publication_backing,
             target,
             draft: Some(
                 oi_kit_inference_core::speculative::SpeculativeModelMemoryObservation {
@@ -436,12 +474,13 @@ where
     ) -> Option<SnapshotEstimate> {
         let native = M::control_cache_estimate(cache.native())?;
         let metadata = cache.control_metadata_bytes()?;
-        let seed = A::snapshot_bytes(state)?;
+        let seed = A::snapshot_bytes(&state.state)?;
         Some(SnapshotEstimate {
             retained_bytes: native
                 .retained_bytes
                 .checked_add(metadata)?
-                .checked_add(seed)?,
+                .checked_add(seed)?
+                .checked_add(A::snapshot_shared_bytes(&state.state)?)?,
             copy_bytes: native.copy_bytes.checked_add(metadata)?.checked_add(seed)?,
         })
     }
@@ -455,10 +494,19 @@ where
     where
         Self: 'a,
     {
+        if !cache.publication().same(&state.publication) {
+            return Err(SpeculativeControlError::Invalid(
+                "conditioning and snapshot cache differ",
+            ));
+        }
         if self.control_snapshot_estimate(cache, state).is_none() {
             return Ok(None);
         }
-        let state = A::snapshot_state(state, context).map_err(SpeculativeControlError::backend)?;
+        let state = ConditionedSeed {
+            state: A::snapshot_state(&state.state, context)
+                .map_err(SpeculativeControlError::backend)?,
+            publication: state.publication.clone(),
+        };
         let native = M::control_checkpoint(cache.native(), context)
             .map_err(SpeculativeControlError::backend)?;
         Ok(Some((cache.checkpoint(native), state)))
@@ -474,7 +522,16 @@ where
     where
         Self: 'a,
     {
-        let state = A::snapshot_state(state, context).map_err(SpeculativeControlError::backend)?;
+        if !cache.owns_checkpoint(saved) || !saved.publication().same(&state.publication) {
+            return Err(SpeculativeControlError::Invalid(
+                "conditioning and saved publication differ",
+            ));
+        }
+        let state = ConditionedSeed {
+            state: A::snapshot_state(&state.state, context)
+                .map_err(SpeculativeControlError::backend)?,
+            publication: state.publication.clone(),
+        };
         M::control_restore(cache.native_mut(), saved.native(), context)
             .map_err(SpeculativeControlError::backend)?;
         cache.restore_semantics(saved);
@@ -518,6 +575,8 @@ where
                 logits,
                 capture,
                 oi_kit_inference_core::MODEL_LOGITS_OBSERVATION_PATH,
+                checkpoint.publication().clone(),
+                context,
             )?;
             let sequence = M::sequence_len(&output.logits)?;
             if sequence == 0 {
@@ -531,9 +590,17 @@ where
                 Some((&output.capture, row)),
                 None,
                 cache.frontier().map_err(M::error)?,
+                &mut self.traffic,
                 context,
             )?;
-            Ok(SpeculativePrefill::new(logits, state, sequence))
+            Ok(SpeculativePrefill::new(
+                logits,
+                ConditionedSeed {
+                    state,
+                    publication: cache.publication().clone(),
+                },
+                sequence,
+            ))
         })();
         if result.is_err() {
             self.restore_checkpoint(cache, &checkpoint, context)?;
@@ -541,8 +608,15 @@ where
         result
     }
 
+    fn take_attention_read_traffic(
+        &mut self,
+    ) -> oi_kit_inference_core::speculative::AttentionReadTraffic {
+        std::mem::take(&mut self.traffic)
+    }
+
     fn begin_proposal<'context>(
         &mut self,
+        cache: &Self::Cache,
         state: &Self::TargetState,
         last_token: u32,
         proposal_capacity: usize,
@@ -551,12 +625,19 @@ where
     where
         Self: 'context,
     {
+        if !state.publication.same(cache.publication()) {
+            return Err(M::error(
+                "conditioning belongs to a different target publication".into(),
+            ));
+        }
         A::begin_proposal(
             self.target,
             self.assistant,
-            state,
+            &state.state,
             last_token,
             proposal_capacity,
+            cache.placement(),
+            &mut self.traffic,
             context,
         )
     }
@@ -587,6 +668,9 @@ where
     where
         Self: 'a,
     {
+        if !cache.owns_checkpoint(checkpoint) {
+            return Err(M::error("checkpoint belongs to another target lane".into()));
+        }
         M::restore_checkpoint_native(cache.native_mut(), checkpoint.native(), context)?;
         cache.restore_semantics(checkpoint);
         Ok(())
@@ -639,6 +723,13 @@ where
         Self: 'context,
     {
         let (verified, inputs) = output.into_parts();
+        if !verified.publication.same(cache.publication())
+            || !verified.predecessor.same(checkpoint.publication())
+        {
+            return Err(M::error(
+                "verification belongs to a different target publication".into(),
+            ));
+        }
         let input_len = M::sequence_len(&inputs)?;
         A::validate_commit(&draft_state, checkpoint, verified_inputs, input_len)?;
 
@@ -662,8 +753,15 @@ where
                 .map(|output| (&output.capture, verified_inputs - 1)),
             Some(draft_state),
             cache.frontier().map_err(M::error)?,
+            &mut self.traffic,
             context,
         )?;
-        Ok(SpeculativeCommit::new(state, replayed))
+        Ok(SpeculativeCommit::new(
+            ConditionedSeed {
+                state,
+                publication: cache.publication().clone(),
+            },
+            replayed,
+        ))
     }
 }

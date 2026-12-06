@@ -38,8 +38,8 @@ use crate::{
 };
 
 use super::{
+    batch::{prepare_independent_batch, prepare_target_batch},
     local_causal::{LocalCausalCapture, LocalCausalMechanisms},
-    AutoregressiveExecutor, AutoregressiveInput, CausalExecutor, NoTargetRefinement,
 };
 
 /// Native mechanisms required by the eager causal path.
@@ -324,12 +324,15 @@ where
             DraftPayload::Independent(draft_model) => {
                 let lanes = prepare_independent::<B, C>(lanes)?;
                 target.session_mut().with_model_transaction(|target| {
-                    let mut executor = AutoregressiveExecutor::<LocalCausalMechanisms<B>, _>::new(
-                        target.as_mut(),
-                        draft_model.executable_mut(),
-                        draft.capacity,
-                        NoTargetRefinement,
-                    );
+                    let (mut executor, lanes) =
+                        prepare_independent_batch::<LocalCausalMechanisms<B>, _, _>(
+                            target.as_mut(),
+                            draft_model.executable_mut(),
+                            draft.capacity,
+                            lanes,
+                            context,
+                        )
+                        .map_err(BackendFailure::from_error)?;
                     run_speculative_batch(
                         &mut executor,
                         lanes,
@@ -362,10 +365,12 @@ where
         let lanes = prepare_independent::<B, C>(lanes)?;
         let context = Context::<B>::single(&queue);
         target.session_mut().with_model_transaction(|target| {
-            let mut executor = CausalExecutor::<LocalCausalMechanisms<B>, _>::new(
+            let (mut executor, lanes) = prepare_target_batch::<LocalCausalMechanisms<B>, _, _>(
                 target.as_mut(),
-                NoTargetRefinement,
-            );
+                lanes,
+                context,
+            )
+            .map_err(BackendFailure::from_error)?;
             run_speculative_batch(
                 &mut executor,
                 lanes,
@@ -445,24 +450,13 @@ fn prepare_host_sampling<B: LocalCausalBackend, C: SpeculativeTokenFilterControl
 fn prepare_independent<'a, B: LocalCausalBackend, C: SpeculativeTokenFilterController + 'static>(
     lanes: Vec<SpeculativeGenerationLane<'a, TextPromptFor<B>, C>>,
 ) -> Result<
-    Vec<
-        crate::speculative::SpeculativeBatchLane<
-            'a,
-            AutoregressiveInput<TextPromptFor<B>, ()>,
-            LocalSampler<B, C>,
-            u64,
-        >,
-    >,
+    Vec<crate::speculative::SpeculativeBatchLane<'a, TextPromptFor<B>, LocalSampler<B, C>, u64>>,
     BackendFailure,
 > {
     lanes
         .into_iter()
         .map(|lane| {
-            prepare_batch_lane(
-                lane,
-                |input, _, _| Ok(AutoregressiveInput::new(input, ())),
-                prepare_host_sampling::<B, C>,
-            )
+            prepare_batch_lane(lane, |input, _, _| Ok(input), prepare_host_sampling::<B, C>)
         })
         .collect()
 }

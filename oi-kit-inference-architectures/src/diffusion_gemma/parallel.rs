@@ -105,11 +105,7 @@ impl LocalGeometry {
         {
             schedule[global] = policy.clone();
         }
-        StateLayout::new(
-            oi_kit_inference_core::LayerSchedule::new(schedule.len(), schedule)
-                .map_err(|error| invalid(error.to_string()))?,
-        )
-        .map_err(|error| invalid(error.to_string()))
+        super::refinement_layout(config, 0, schedule).map_err(|error| invalid(error.to_string()))
     }
     /// Exact per-unit head, dense and routed widths.
     pub fn block_args(&self, global_index: usize) -> Option<&ModelArgs> {
@@ -253,11 +249,8 @@ pub fn local_geometry(
         None
     } else {
         Some(
-            StateLayout::new(
-                oi_kit_inference_core::LayerSchedule::new(policies.len(), policies)
-                    .map_err(|error| invalid(error.to_string()))?,
-            )
-            .map_err(|error| invalid(error.to_string()))?,
+            super::refinement_layout(config, units.start, policies)
+                .map_err(|error| invalid(error.to_string()))?,
         )
     };
     let conditioning = config.conditioning();
@@ -344,11 +337,7 @@ pub fn tensor_state_layout(
                 .map_err(|error| invalid(error.to_string()))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    StateLayout::new(
-        oi_kit_inference_core::LayerSchedule::new(policies.len(), policies)
-            .map_err(|error| invalid(error.to_string()))?,
-    )
-    .map_err(|error| invalid(error.to_string()))
+    super::refinement_layout(config, 0, policies).map_err(|error| invalid(error.to_string()))
 }
 
 /// Declares global shared parameters and their semantic owners without a backend.

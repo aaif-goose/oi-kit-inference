@@ -2,7 +2,7 @@ use super::*;
 use oi_kit_inference_core::{DraftPlacementPlan, DraftingPlan};
 
 #[path = "speculative/shared_target.rs"]
-mod shared_target;
+pub(crate) mod shared_target;
 
 pub(super) fn artifacts() -> (Fixture, Fixture) {
     let target = fixture(false);
@@ -10,11 +10,11 @@ pub(super) fn artifacts() -> (Fixture, Fixture) {
     super::candidate_domain::install_vocabulary(&target.0);
     super::candidate_domain::install_vocabulary(&draft.0);
     let text = serde_json::json!({"model_type":"gemma4_text", "hidden_size":32,
-        "num_hidden_layers":2, "intermediate_size":64, "num_attention_heads":4,
+        "num_hidden_layers":4, "intermediate_size":64, "num_attention_heads":4,
         "num_key_value_heads":2, "head_dim":8, "rms_norm_eps":0.00001,
         "vocab_size":64, "max_position_embeddings":128, "tie_word_embeddings":false,
-        "attention_k_eq_v":false, "num_kv_shared_layers":1,
-        "layer_types":["full_attention", "full_attention"]});
+        "attention_k_eq_v":false, "num_kv_shared_layers":2, "sliding_window":5,
+        "layer_types":["sliding_attention","full_attention","sliding_attention","full_attention"]});
     let config = serde_json::json!({"model_type":"gemma4", "text_config":text});
     std::fs::write(
         target.0.join("config.json"),
@@ -25,9 +25,9 @@ pub(super) fn artifacts() -> (Fixture, Fixture) {
         oi_kit_inference_architectures::configuration::resolve_model_config(&config).unwrap();
     write_tensor_plan(&target.0, resolved.architecture.checkpoint());
     let mut draft_text = text;
-    draft_text["num_hidden_layers"] = 1.into();
+    draft_text["num_hidden_layers"] = 2.into();
     draft_text["num_kv_shared_layers"] = 0.into();
-    draft_text["layer_types"] = serde_json::json!(["full_attention"]);
+    draft_text["layer_types"] = serde_json::json!(["sliding_attention", "full_attention"]);
     let config = serde_json::json!({"model_type":"gemma4_assistant", "backbone_hidden_size":32,
         "use_ordered_embeddings":false, "tie_word_embeddings":false,"block_size":3,
         "text_config":draft_text});
@@ -43,6 +43,154 @@ pub(super) fn artifacts() -> (Fixture, Fixture) {
         .unwrap(),
     );
     (target, draft)
+}
+
+#[test]
+#[cfg_attr(feature = "metal", ignore = "requires accessible MLX initialization")]
+fn external_reads_without_activation_taps() {
+    use oi_kit_inference_architectures::gemma4::{
+        model::external_assistant_capture_request, AssistantConfig, FamilyConfig,
+    };
+    use oi_kit_inference_backend_mlx::{
+        backend::{nn::shared::MlxNeuralBackend, MlxBackend},
+        native::MlxSessionMechanisms,
+        MlxTensor,
+    };
+    use oi_kit_inference_nn::{AttentionArithmetic, NeuralBackend, Tensor};
+    use oi_kit_inference_runtime::{
+        speculative::ExternalPredictionCaptureRequest,
+        text_session_driver::{prepare_plain_text_prompt, PreparedTextDriver, TextPromptView},
+        CacheResidencyPolicy, ExpertPass, ModelLoadFacts, NormalizedLoadRequest, PagedCacheOptions,
+    };
+
+    let (target, assistant) = artifacts();
+    let config =
+        FamilyConfig::from_hf_json(&std::fs::read(target.0.join("config.json")).unwrap()).unwrap();
+    let assistant =
+        AssistantConfig::from_json(&std::fs::read(assistant.0.join("config.json")).unwrap())
+            .unwrap();
+    let combined = external_assistant_capture_request(&config, &assistant).unwrap();
+    let stream =
+        safemlx::Stream::new_with_device(&safemlx::Device::new(safemlx::DeviceType::Cpu, 0));
+    for storage in [
+        CacheResidencyPolicy::Device,
+        CacheResidencyPolicy::Paged(
+            PagedCacheOptions::new(2, 4 << 20, 4 << 20, 1)
+                .unwrap()
+                .with_full_attention(true),
+        ),
+    ] {
+        let backend = oi_kit_inference_backend_mlx::native::backend(&stream, &stream);
+        let loaded = oi_kit_inference_core::load_model::<MlxBackend<'_>, _, ModelLoadFacts<_>>(
+            &backend,
+            &target.0,
+            &oi_kit_inference_architectures::configuration::MODEL_CONFIGURATIONS,
+            oi_kit_inference_core::ModelLoadOptions::new(
+                NormalizedLoadRequest::default().with_state_residency(storage),
+            ),
+        )
+        .unwrap();
+        let mut runtime = oi_kit_inference_core::ModelRuntime::<_, _>::install::<
+            PreparedTextDriver<MlxBackend<'_>, MlxSessionMechanisms>,
+        >(backend, loaded)
+        .unwrap();
+        let mut parts = Vec::new();
+        for ids in [vec![2, 11, 3], vec![7, 4, 17, 9]] {
+            prepare_plain_text_prompt(runtime.backend(), ids)
+                .unwrap()
+                .with_borrowed(|p| parts.extend_from_slice(p.parts));
+        }
+        runtime
+            .session_mut()
+            .with_model_transaction(|model| {
+                let target = model.as_mut().external_prediction_mut().unwrap();
+                let mut capture = |request: &ExternalPredictionCaptureRequest| {
+                    let mut lane = target.prepare_external_prediction_target_cache().unwrap();
+                    target
+                        .capture_external_prediction_target(
+                            Ok(TextPromptView::new(&parts)),
+                            ExpertPass::Prefill,
+                            request,
+                            &mut lane,
+                        )
+                        .unwrap()
+                        .1
+                };
+                let control = capture(&combined);
+                assert_eq!(control.target_states.len(), 1);
+                assert_eq!(control.reads.len(), 2);
+                for (source, reference) in &control.reads {
+                    let request = ExternalPredictionCaptureRequest {
+                        sources: Box::new([source.clone()]),
+                        ..Default::default()
+                    };
+                    let observed = capture(&request);
+                    assert!(observed.target_states.is_empty());
+                    let [(publisher, read)] = observed.reads.as_slice() else {
+                        panic!("expected exactly one publisher")
+                    };
+                    assert_eq!(publisher, source);
+                    assert_eq!(read.positions(), source.positions(7));
+                    let q = MlxTensor::from_f32_slice(&[0.25; 32], &[1, 4, 1, 8], &stream).unwrap();
+                    let dense = reference.materialize(&stream).unwrap();
+                    let (k, v) = dense.operands();
+                    let expected = MlxNeuralBackend::attention(
+                        q.clone(),
+                        k.clone(),
+                        v.clone(),
+                        1.,
+                        None,
+                        &stream,
+                    )
+                    .unwrap()
+                    .to_f32_vec(&stream)
+                    .unwrap();
+                    let actual = read
+                        .attend::<MlxNeuralBackend>(
+                            q,
+                            1.,
+                            AttentionArithmetic::Fused,
+                            None,
+                            &stream,
+                        )
+                        .unwrap()
+                        .to_f32_vec(&stream)
+                        .unwrap();
+                    assert_eq!(expected.len(), actual.len());
+                    assert!(expected
+                        .iter()
+                        .chain(&actual)
+                        .all(|score| score.is_finite()));
+                    let error = expected
+                        .iter()
+                        .zip(actual)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0, f32::max);
+                    println!(
+                        "tap-free layer {} {:?}, max attention error {error:.8}",
+                        source.layer,
+                        read.positions()
+                    );
+                    assert!(error < 1e-5);
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+fn assert_direct_scan(mut traffic: oi_kit_inference_core::speculative::AttentionReadTraffic) {
+    let peak = traffic
+        .peak_scan_scratch_bytes
+        .take()
+        .expect("native scan workspace");
+    assert!(peak > 0);
+    assert_eq!(
+        traffic,
+        Default::default(),
+        "direct scan realized or transferred K/V"
+    );
+    println!("session native attention scan peak {peak} bytes");
 }
 
 #[test]
@@ -66,7 +214,71 @@ fn native_speculative_forks_force_tokens_and_apply_independent_target_and_draft_
 #[test]
 #[cfg_attr(feature = "metal", ignore = "requires accessible Metal initialization")]
 fn native_paged_speculation_replays_isolated_draft_and_target() {
-    native_speculative_control(false, true);
+    let dense = native_speculative_control(false, false);
+    let paged = native_speculative_control(false, true);
+    compare_assistant_scores(&dense, &paged);
+    assert!(dense
+        .rounds
+        .iter()
+        .any(|round| round.optimistic_discarded > 0));
+    assert!(dense
+        .rounds
+        .iter()
+        .any(|round| round.committed_token_ids.len() > round.proposals.token_ids.len()));
+    assert!(
+        dense
+            .rounds
+            .iter()
+            .any(|round| round.dispositions.first()
+                == Some(&SpeculativeProposalDisposition::Rejected))
+    );
+}
+
+#[test]
+#[cfg_attr(feature = "metal", ignore = "CPU fixture")]
+fn gemma_greedy_proposals_and_verification_match_materialized_replay() {
+    for edit in [
+        AssistantEdit::None,
+        AssistantEdit::SlidingValues,
+        AssistantEdit::BothPublishers,
+    ] {
+        let (target, draft) = artifacts();
+        let (trace, physical_peak) =
+            oi_kit_inference_core::cache::copy_profiling::measure_source_workspace(|| {
+                speculative_control_artifacts(
+                    target,
+                    draft,
+                    edit,
+                    true,
+                    oi_kit_inference_core::ResidencyPlan::FullyResident,
+                    true,
+                    0.0,
+                    ("cpu:0", "cpu:0"),
+                    5,
+                )
+            });
+        assert_eq!(trace.traffic.peak_source_workspace_bytes, physical_peak);
+        assert!(trace.rounds.len() >= 2);
+        if edit == AssistantEdit::SlidingValues {
+            // Five rows of two F32 K/V heads with eight channels each.
+            let publication = 5 * 2 * 2 * 8 * 4;
+            assert!(trace.traffic.materialized_bytes >= publication);
+            assert_eq!(trace.traffic.materialized_bytes % publication, 0);
+            assert!(physical_peak >= publication);
+        } else if edit == AssistantEdit::BothPublishers {
+            // The sliding publisher stays live while the full publisher is packed.
+            let frontier = (30 + trace.output.len() - 1) as u64;
+            let full = frontier * 128;
+            let expected = 5 * 128 + full + (frontier - frontier % 2) * 128;
+            assert!(
+                physical_peak > expected,
+                "the previous seed overlaps the new realization"
+            );
+            println!("observed K/V at {frontier}: pool peak {physical_peak} bytes; isolated new seed {expected}");
+        } else {
+            assert_direct_scan(trace.traffic);
+        }
+    }
 }
 
 #[test]
@@ -79,43 +291,431 @@ fn native_paged_independent_causal_pair_restores_controlled_state() {
     speculative_control_artifacts(
         target,
         draft,
-        false,
+        AssistantEdit::None,
         true,
         oi_kit_inference_core::ResidencyPlan::FullyResident,
         false,
         0.8,
+        ("cpu:0", "cpu:0"),
+        17,
     );
 }
 
-fn native_speculative_control(experiment: bool, paged: bool) {
+#[derive(Default)]
+struct AssistantTrace {
+    traffic: oi_kit_inference_core::speculative::AttentionReadTraffic,
+    output: Vec<u32>,
+    rounds: Vec<oi_kit_inference_runtime::speculative::SpeculativeVerificationRecord>,
+    scores: Vec<(u64, Vec<(u32, f32)>)>,
+}
+
+#[test]
+#[cfg_attr(feature = "metal", ignore = "CPU fixture")]
+fn gemma_bounded_target_reads_committed_history() {
+    use oi_kit_inference_core::ResidencyPlan;
+    for residency in [
+        ResidencyPlan::LayerwiseHost {
+            device_layer_window: 1,
+            device_budget_bytes: None,
+            host_budget_bytes: None,
+        },
+        ResidencyPlan::DenseDiskStream {
+            device_budget_bytes: 4 << 20,
+            host_budget_bytes: 4 << 20,
+            host_lookahead: 1,
+            background_queue: 1,
+        },
+    ] {
+        let (target, draft) = artifacts();
+        let reference = speculative_control_artifacts(
+            target,
+            draft,
+            AssistantEdit::None,
+            false,
+            residency.clone(),
+            true,
+            0.8,
+            ("cpu:0", "cpu:0"),
+            2,
+        );
+        let (target, draft) = artifacts();
+        let trace = speculative_control_artifacts(
+            target,
+            draft,
+            AssistantEdit::None,
+            true,
+            residency,
+            true,
+            0.8,
+            ("cpu:0", "cpu:0"),
+            2,
+        );
+        assert!(trace.rounds.len() > 1);
+        assert_direct_scan(trace.traffic);
+        assert!(trace.rounds.iter().any(|round| round.dispositions
+            == [
+                SpeculativeProposalDisposition::Accepted,
+                SpeculativeProposalDisposition::Rejected,
+            ]));
+        // The resident reference uses native fused attention without a block scan.
+        assert_eq!(reference.traffic, Default::default());
+        compare_assistant_scores(&reference, &trace);
+    }
+}
+
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+#[test]
+#[ignore = "requires an accessible Metal device"]
+fn gemma_attention_metal_placements() {
+    for devices in [
+        ("cpu:0", "metal:0"),
+        ("metal:0", "cpu:0"),
+        ("metal:0", "metal:0"),
+    ] {
+        let mut traces = Vec::new();
+        for paged in [false, true] {
+            let (target, draft) = artifacts();
+            let trace = speculative_control_artifacts(
+                target,
+                draft,
+                AssistantEdit::None,
+                paged,
+                oi_kit_inference_core::ResidencyPlan::FullyResident,
+                true,
+                0.8,
+                devices,
+                17,
+            );
+            println!(
+                "Gemma {devices:?} paged={paged} traffic {:?}",
+                trace.traffic
+            );
+            assert_eq!(trace.traffic.transferred_bytes > 0, devices.0 != devices.1);
+            assert_eq!(
+                trace.traffic.materialized_bytes,
+                if paged {
+                    trace.traffic.transferred_bytes
+                } else {
+                    0
+                }
+            );
+            traces.push(trace);
+        }
+        compare_assistant_scores(&traces[0], &traces[1]);
+    }
+}
+
+#[derive(Clone, Default)]
+struct BatchProposalScores {
+    rows: std::rc::Rc<std::cell::RefCell<Vec<Vec<u32>>>>,
+    cancel:
+        std::rc::Rc<std::cell::RefCell<Option<oi_kit_inference_core::GenerationCancellationToken>>>,
+}
+impl oi_kit_inference_runtime::ActivationObserver<safemlx::Array, safemlx::error::Exception>
+    for BatchProposalScores
+{
+    fn observe(
+        &mut self,
+        _: &str,
+        value: &safemlx::Array,
+    ) -> Result<(), safemlx::error::Exception> {
+        self.rows.borrow_mut().push(
+            value
+                .evaluated()?
+                .as_slice::<f32>()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect(),
+        );
+        if let Some(signal) = self.cancel.borrow_mut().take() {
+            signal.cancel();
+        }
+        Ok(())
+    }
+}
+impl
+    oi_kit_inference_runtime::speculative::BoundAssistantVisitor<
+        oi_kit_inference_backend_mlx::native::MlxAssistantBinder,
+    > for BatchProposalScores
+{
+    type Output = ();
+    fn visit<A: oi_kit_inference_runtime::speculative::ExternalAssistantConstruction>(
+        self,
+        assistant: &mut oi_kit_inference_runtime::speculative::InstalledExternalAssistant<
+            oi_kit_inference_backend_mlx::native::MlxAssistantBinder,
+            A,
+        >,
+    ) {
+        assistant.observers =
+            oi_kit_inference_runtime::speculative::ExternalAssistantObservers::new(
+                oi_kit_inference_runtime::NoopObserver,
+                self,
+            );
+    }
+}
+#[test]
+#[cfg_attr(feature = "metal", ignore = "CPU fixture")]
+fn gemma_batch_reads_are_lane_local() {
+    let (target, assistant) = artifacts();
+    let device = oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap();
+    let plan = ExecutionPlan::fully_resident(device)
+        .with_paged_state(oi_kit_inference_core::PagedStatePlan::new(4, 4 << 20, 4 << 20).unwrap())
+        .with_drafting(DraftingPlan::External {
+            residency: oi_kit_inference_core::ResidencyPlan::FullyResident,
+            model: assistant.0.display().to_string(),
+            placement: DraftPlacementPlan::Target,
+            max_draft_tokens: 2,
+            lookahead: false,
+            adaptive_lookahead: false,
+        });
+    let mut planned =
+        LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &target.0, &plan, None)
+            .unwrap();
+    let options = planned.drafting_options().unwrap().unwrap();
+    let (model, drafting) = planned.parts_mut();
+    use oi_kit_inference_core::session_authority::RetainedPayloadOperation;
+    use oi_kit_inference_runtime::speculative::{BoundAssistantDispatch, ExternalDraftExecution};
+    let scores = BatchProposalScores::default();
+    {
+        let oi_kit_inference_core::RealizedDrafting::External(installed) = drafting else {
+            unreachable!()
+        };
+        let mut operation = installed.begin_operation().unwrap();
+        let ExternalDraftExecution::Assistant(assistant) = operation.payload_mut().execution_mut()
+        else {
+            unreachable!()
+        };
+        assistant.dispatch_mut().visit(scores.clone());
+        operation.settle(Ok(())).unwrap();
+    }
+    let chat = model
+        .prepare_chat(ChatTemplateRequest {
+            messages: vec![serde_json::json!({"role":"user","content":"hello"})],
+            add_generation_prompt: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let settings = PreparedChatGenerationSettings {
+        seed: 17,
+        overrides: GenerationConfigOverrides {
+            max_new_tokens: Some(7),
+            temperature: Some(0.8),
+            top_k: Some(8),
+            ..Default::default()
+        },
+        decoding_mode: Some(
+            oi_kit_inference_core::decoding::DecodingMode::SelfSpeculation(options),
+        ),
+        ..Default::default()
+    };
+    let mut run = |prompts: &[Vec<u32>], cancel_first: bool| {
+        let lanes = prompts
+            .iter()
+            .enumerate()
+            .map(|(index, ids)| {
+                let signal = oi_kit_inference_core::GenerationCancellationToken::new();
+                if cancel_first && index == 0 {
+                    *scores.cancel.borrow_mut() = Some(signal.clone());
+                }
+                PreparedChatSpeculativeBatchLane {
+                    input: PreparedChatInput::token_ids(&chat, ids.clone()),
+                    settings,
+                    caller_stop_sequences: &[],
+                    cancellation: signal.clone(),
+                    control_handle: None,
+                    on_event: Box::new(|_| {}),
+                }
+            })
+            .collect();
+        model
+            .generate_speculative_batch(PreparedChatSpeculativeBatchRequest {
+                output_mode: OutputMode::Text,
+                drafting: drafting.as_speculative_draft().unwrap(),
+                lanes,
+            })
+            .unwrap()
+            .into_requests()
+            .into_iter()
+            .map(|o| {
+                (
+                    o.token_ids().to_vec(),
+                    o.stats().accept_lens().to_vec(),
+                    o.finish_reason(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let prompts = [vec![1, 4, 2, 8, 2, 4, 7], vec![1, 6, 6, 7, 5, 3, 7]];
+    let mut expected = Vec::new();
+    let mut solo = Vec::new();
+    for prompt in &prompts {
+        expected.extend(run(std::slice::from_ref(prompt), false));
+        solo.push(std::mem::take(&mut *scores.rows.borrow_mut()));
+    }
+    assert_ne!(expected[0], expected[1]);
+    assert_ne!(solo[0][0], solo[1][0]);
+    let check_scores = |order: [usize; 2]| {
+        let rows = std::mem::take(&mut *scores.rows.borrow_mut());
+        assert_eq!(rows.first(), solo[order[0]].first());
+        let mut positions = [0; 2];
+        for row in rows {
+            let matches = order.map(|lane| solo[lane].get(positions[lane]) == Some(&row));
+            let slot = match matches {
+                [true, false] => 0,
+                [false, true] => 1,
+                _ => panic!("expected exactly one lane's next score row"),
+            };
+            positions[order[slot]] += 1;
+        }
+        positions
+    };
+    let cancelled = run(&prompts, true);
+    assert_eq!(
+        cancelled[0].2,
+        oi_kit_inference_core::FinishReason::Cancelled
+    );
+    assert!(!cancelled[0].0.is_empty());
+    assert_eq!(cancelled[1], expected[1]);
+    let positions = check_scores([0, 1]);
+    assert!(positions[0] < solo[0].len());
+    assert_eq!(positions[1], solo[1].len());
+    assert_eq!(run(&prompts, false), expected);
+    let complete = [solo[0].len(), solo[1].len()];
+    assert_eq!(check_scores([0, 1]), complete);
+    let reverse = [prompts[1].clone(), prompts[0].clone()];
+    assert_eq!(
+        run(&reverse, false),
+        [expected[1].clone(), expected[0].clone()]
+    );
+    assert_eq!(check_scores([1, 0]), complete);
+    println!("lane-local score rows {complete:?} in both slot orders, {positions:?} with cancellation after acquisition");
+}
+
+fn compare_assistant_scores(dense: &AssistantTrace, paged: &AssistantTrace) {
+    assert_eq!(dense.rounds, paged.rounds);
+    assert_eq!(dense.output, paged.output);
+    assert!(dense.rounds.len() >= 2);
+    assert_eq!(dense.scores.len(), paged.scores.len());
+    let mut maximum = 0f32;
+    for ((position, expected), (actual_position, actual)) in
+        dense.scores.iter().zip(paged.scores.iter())
+    {
+        assert_eq!(position, actual_position);
+        assert_eq!(actual.len(), 64);
+        for ((token, score), (actual_token, actual_score)) in expected.iter().zip(actual) {
+            assert_eq!(token, actual_token);
+            assert!(score.is_finite() && actual_score.is_finite());
+            maximum = maximum.max((score - actual_score).abs());
+        }
+    }
+    assert!(maximum < 1e-4, "assistant maximum score error {maximum}");
+    println!(
+        "compared {} draft distributions and {} verification rounds, maximum score error {maximum}",
+        dense.scores.len(),
+        dense.rounds.len()
+    );
+}
+
+fn native_speculative_control(experiment: bool, paged: bool) -> AssistantTrace {
     let (target, draft) = artifacts();
     speculative_control_artifacts(
         target,
         draft,
-        experiment,
+        if experiment {
+            AssistantEdit::Logits
+        } else {
+            AssistantEdit::None
+        },
         paged,
         oi_kit_inference_core::ResidencyPlan::FullyResident,
-        false,
+        !experiment,
         0.8,
-    );
+        ("cpu:0", "cpu:0"),
+        17,
+    )
 }
 
-pub(super) fn speculative_control_artifacts(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssistantEdit {
+    None,
+    Logits,
+    SlidingValues,
+    BothPublishers,
+}
+
+struct ZeroCommittedValues {
+    path: std::sync::Arc<str>,
+    additional: Option<std::sync::Arc<str>>,
+    queue: safemlx::Stream,
+}
+
+impl
+    oi_kit_inference_runtime::ActivationObserver<
+        oi_kit_inference_backend_mlx::MlxTensor,
+        safemlx::error::Exception,
+    > for ZeroCommittedValues
+{
+    fn wants_tensor(&self, path: &str) -> bool {
+        path == &*self.path || self.additional.as_deref() == Some(path)
+    }
+    fn observe(
+        &mut self,
+        _: &str,
+        _: &oi_kit_inference_backend_mlx::MlxTensor,
+    ) -> Result<(), safemlx::error::Exception> {
+        Ok(())
+    }
+    fn intervene(
+        &mut self,
+        path: &str,
+        value: &oi_kit_inference_backend_mlx::MlxTensor,
+    ) -> Result<Option<oi_kit_inference_backend_mlx::MlxTensor>, safemlx::error::Exception> {
+        (path == &*self.path)
+            .then(|| safemlx::ops::zeros_like(value, &self.queue).map(Into::into))
+            .transpose()
+    }
+}
+
+impl
+    oi_kit_inference_runtime::speculative::BoundAssistantVisitor<
+        oi_kit_inference_backend_mlx::native::MlxAssistantBinder,
+    > for ZeroCommittedValues
+{
+    type Output = ();
+    fn visit<A: oi_kit_inference_runtime::speculative::ExternalAssistantConstruction>(
+        self,
+        assistant: &mut oi_kit_inference_runtime::speculative::InstalledExternalAssistant<
+            oi_kit_inference_backend_mlx::native::MlxAssistantBinder,
+            A,
+        >,
+    ) {
+        assistant.observers =
+            oi_kit_inference_runtime::speculative::ExternalAssistantObservers::new(
+                self,
+                oi_kit_inference_runtime::NoopObserver,
+            );
+    }
+}
+
+fn speculative_control_artifacts(
     target: Fixture,
     draft: Fixture,
-    experiment: bool,
+    edit: AssistantEdit,
     paged: bool,
     residency: oi_kit_inference_core::ResidencyPlan,
     compare: bool,
     temperature: f32,
-) -> bool {
+    (target_device, draft_device): (&str, &str),
+    seed: u64,
+) -> AssistantTrace {
+    let experiment = edit == AssistantEdit::Logits;
     let split = compare
         && matches!(
             residency,
             oi_kit_inference_core::ResidencyPlan::FullyResident
         );
     let plan = ExecutionPlan::fully_resident(
-        oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap(),
+        oi_kit_inference_core::DevicePlan::new("mlx", target_device).unwrap(),
     )
     .with_required_session_capabilities(SessionCapabilities::new(true, true, true))
     .with_residency(residency)
@@ -124,7 +724,7 @@ pub(super) fn speculative_control_artifacts(
         model: draft.0.display().to_string(),
         placement: if split {
             DraftPlacementPlan::Device {
-                device: oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap(),
+                device: oi_kit_inference_core::DevicePlan::new("mlx", draft_device).unwrap(),
             }
         } else {
             DraftPlacementPlan::Target
@@ -156,8 +756,55 @@ pub(super) fn speculative_control_artifacts(
     let mut loaded =
         LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &target.0, &plan, None)
             .unwrap();
+    let oi_kit_inference_core::RealizedDrafting::External(installed) = loaded.drafting() else {
+        panic!("fixture requires an external assistant")
+    };
+    let selected = installed.selected().clone();
     let generation_options = loaded.drafting_options().unwrap().unwrap();
     let (model, drafting) = loaded.parts_mut();
+    if matches!(
+        edit,
+        AssistantEdit::SlidingValues | AssistantEdit::BothPublishers
+    ) {
+        use oi_kit_inference_core::session_authority::RetainedPayloadOperation;
+        use oi_kit_inference_runtime::speculative::{
+            BoundAssistantDispatch, ExternalDraftExecution,
+        };
+        let oi_kit_inference_core::RealizedDrafting::External(installed) = drafting else {
+            unreachable!()
+        };
+        let publisher = selected
+            .requirements()
+            .capture()
+            .attention_reads()
+            .0
+            .iter()
+            .find(|source| source.policy.window().is_some())
+            .unwrap();
+        let observer = ZeroCommittedValues {
+            path: publisher.value_path.clone(),
+            additional: (edit == AssistantEdit::BothPublishers).then(|| {
+                selected
+                    .requirements()
+                    .capture()
+                    .attention_reads()
+                    .0
+                    .iter()
+                    .find(|source| source.policy.window().is_none())
+                    .unwrap()
+                    .value_path
+                    .clone()
+            }),
+            queue: installed.retain_queue(),
+        };
+        let mut operation = installed.begin_operation().unwrap();
+        let ExternalDraftExecution::Assistant(assistant) = operation.payload_mut().execution_mut()
+        else {
+            unreachable!()
+        };
+        assistant.dispatch_mut().visit(observer);
+        operation.settle(Ok(())).unwrap();
+    }
     let chat = model
         .prepare_chat(ChatTemplateRequest {
             messages: vec![serde_json::json!({"role":"user","content":"hello"})],
@@ -171,10 +818,13 @@ pub(super) fn speculative_control_artifacts(
         overrides: GenerationConfigOverrides {
             max_new_tokens: Some(7),
             temperature: Some(temperature),
+            top_p: Some(1.0),
+            min_p: Some(0.0),
+            repetition_penalty: Some(1.0),
             top_k: Some(8),
             ..Default::default()
         },
-        seed: 17,
+        seed,
         ..Default::default()
     };
     let expected = if compare {
@@ -276,16 +926,53 @@ pub(super) fn speculative_control_artifacts(
         std::fs::remove_file(target.0.join("model.safetensors")).unwrap();
         std::fs::remove_file(draft.0.join("model.safetensors")).unwrap();
     }
-    let mut accepted = false;
+    let prompt_ids = model.encode(chat.rendered_prompt(), false).unwrap();
+    let mut oracle_steps = Vec::new();
+    let mut sibling_steps = Vec::new();
+    let mut trace = AssistantTrace::default();
     let mut replays = Vec::new();
     let mut captures = Vec::new();
+    let controlled_input = if paged && compare && config["model_type"] == "gemma4" {
+        use oi_kit_inference_core::{
+            checkpoint::TensorDtype, InputModality, InputTensorIdentity, PreparedInputPart,
+            PreparedInputPayload,
+        };
+        use oi_kit_inference_runtime::text_session_driver::{PreparedTextPrompt, TextPromptView};
+        let parts = prompt_ids
+            .chunks(7)
+            .map(|ids| {
+                let tokens = safemlx::Array::from_slice(ids, &[1, ids.len() as i32]);
+                PreparedInputPart::new_with_extents(
+                    InputModality::Text,
+                    PreparedInputPayload::TokenIds(tokens),
+                    [],
+                    [],
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let prompt = PreparedTextPrompt::from(TextPromptView::new(&parts))
+            .with_semantic_content_fingerprint(
+                oi_kit_inference_core::cache::prompt_cache_token_fingerprint(&prompt_ids),
+                |t| {
+                    InputTensorIdentity::new(
+                        TensorDtype::U32,
+                        t.shape().iter().map(|&n| n as usize).collect(),
+                    )
+                },
+            )
+            .unwrap();
+        PreparedChatInput::prepared_input(&chat, prompt)
+    } else {
+        PreparedChatInput::rendered_prompt(&chat)
+    };
     let output = model
         .drafting_session(drafting.as_speculative_draft().unwrap(), None)
         .with_controlled(
             GenerationRequest {
                 output_mode: oi_kit_inference::api::OutputMode::Semantic,
                 control_handle: None,
-                input: PreparedChatInput::rendered_prompt(&chat),
+                input: controlled_input,
 
                 settings: oi_kit_inference::api::PreparedChatGenerationSettings {
                     decoding_mode: Some(
@@ -319,6 +1006,18 @@ pub(super) fn speculative_control_artifacts(
                     assert_eq!(first.committed_token_ids, [12]);
                     session.intervene(Vec::new())?;
                 }
+                if config["model_type"] == "gemma4" {
+                    let forecast = session.forecast_remaining_generation(3, &Default::default()).unwrap();
+                    let observed = &forecast.continuation.publication_backing;
+                    assert_eq!(observed.len(), 2);
+                    let body = &forecast.speculative.conditioned.as_ref().unwrap().topology.body;
+                    let positions = forecast.continuation.target.current_positions;
+                    let upper = body.publication_backing_bytes(positions, 3, positions, observed).unwrap().unwrap();
+                    assert!(upper >= observed.iter().map(|(_, bytes)| bytes).sum::<u64>());
+                    println!("Gemma paged={paged} target backing at {positions}: {observed:?}, forecast {upper} B");
+                    assert!(matches!(forecast.speculative.conditioned.unwrap().topology.body.context_storage,
+                        oi_kit_inference_runtime::memory_forecast::ConditionedContextStorage::PublishedAttention { copies_attention, .. } if copies_attention == (draft_device != target_device)));
+                }
                 captures.extend(first.captures);
                 assert!(
                     session.can_snapshot(),
@@ -342,11 +1041,12 @@ pub(super) fn speculative_control_artifacts(
                     let mut tokens = Vec::new();
                     while let Some(step) = session.step()? {
                         assert_eq!(step.epoch, epoch);
-                        accepted |= step.verification.as_ref().is_some_and(|verification| {
-                            verification
-                                .dispositions
-                                .contains(&SpeculativeProposalDisposition::Accepted)
-                        });
+                        if epoch == 0 {
+                            trace.rounds.extend(step.verification.iter().cloned());
+                            if compare && config["model_type"] == "gemma4" {
+                                oracle_steps.push(replay_step(session.token_ids(), &step));
+                            }
+                        }
                         tokens.extend(step.committed_token_ids);
                         captures.extend(step.captures);
                     }
@@ -358,6 +1058,41 @@ pub(super) fn speculative_control_artifacts(
                             session.snapshot_usage().cumulative_copy_bytes
                                 > before.cumulative_copy_bytes
                         );
+                    }
+                }
+                if compare && paged && seed == 17 && target_device == "cpu:0" && draft_device == "cpu:0" && config["model_type"] == "gemma4" {
+                    let mut children = Vec::new();
+                    for choice in [3, 5] {
+                        let child = session.fork(&saved)?;
+                        session.exchange(&child)?;
+                        session.request_decoding_mode(oi_kit_inference_core::decoding::DecodingMode::Autoregressive)?;
+                        for id in [choice, 7] {
+                            session.force_next_token(id)?;
+                            loop {
+                                let step = session.step()?.expect("forced token");
+                                if !step.committed_token_ids.is_empty() {
+                                    assert_eq!(step.committed_token_ids, [id]);
+                                    break;
+                                }
+                            }
+                        }
+                        session.exchange(&child)?;
+                        children.push(child);
+                    }
+                    for child in children {
+                        session.exchange(&child)?;
+                        session.request_decoding_mode(oi_kit_inference_core::decoding::DecodingMode::SelfSpeculation(generation_options))?;
+                        assert_eq!(session.token_ids().len(), 3);
+                        session.force_next_token(9)?;
+                        let step = loop {
+                            let step = session.step()?.expect("first proposal after exchange");
+                            if step.drafted.is_some() { break step; }
+                            if !step.committed_token_ids.is_empty() { assert_eq!(step.committed_token_ids, [9]); }
+                        };
+                        sibling_steps.push(replay_step(session.token_ids(), &step));
+                        while session.step()?.is_some() {}
+                        session.exchange(&child)?;
+                        session.release_branch(&child)?;
                     }
                 }
                 if experiment {
@@ -424,17 +1159,74 @@ pub(super) fn speculative_control_artifacts(
             },
         )
         .unwrap();
+    if !oracle_steps.is_empty() {
+        check_materialized_replay(
+            &target.0,
+            &draft.0,
+            &prompt_ids,
+            &oracle_steps,
+            &sibling_steps,
+            temperature,
+            seed,
+            matches!(
+                edit,
+                AssistantEdit::SlidingValues | AssistantEdit::BothPublishers
+            ),
+        );
+    }
     if !experiment {
         if let Some(expected) = expected {
             assert_eq!(output.token_ids(), expected.token_ids());
         }
     }
     assert!(output.timing().time_to_first_token().is_some());
+    trace.output = output.token_ids().to_vec();
+    trace.traffic = output
+        .stats()
+        .drafting
+        .as_ref()
+        .unwrap()
+        .attention_read_traffic();
+    if draft_device != target_device {
+        let prompt = model.encode(chat.rendered_prompt(), false).unwrap().len();
+        let mut predicted = oi_kit_inference_core::speculative::AttentionReadTraffic::default();
+        for round in &trace.rounds {
+            if !round.proposals.token_ids.is_empty() && round.proposals.assumed_prefix.is_none() {
+                let frontier = (prompt + round.proposals.position - 1) as i32;
+                predicted.accumulate(selected.attention_read_bound(frontier).unwrap());
+            }
+        }
+        assert_eq!(trace.traffic.transferred_bytes, predicted.transferred_bytes);
+        assert_eq!(trace.traffic.transport_bytes, predicted.transport_bytes);
+        assert_eq!(
+            trace.traffic.peak_copy_workspace_bytes,
+            predicted.peak_copy_workspace_bytes
+        );
+        assert_eq!(
+            trace.traffic.peak_host_staging_bytes,
+            predicted.peak_host_staging_bytes
+        );
+        assert_eq!(
+            trace.traffic.materialized_bytes,
+            predicted.materialized_bytes
+        );
+        assert!(trace.traffic.peak_source_workspace_bytes <= predicted.peak_source_workspace_bytes);
+        assert_eq!(trace.traffic.peak_source_workspace_bytes > 0, paged);
+    }
     for capture in &captures {
         for record in &capture.capture.records {
             let Some(CapturePayload::Candidates(candidates)) = &record.payload else {
                 panic!()
             };
+            if capture.role == SpeculativeCaptureRole::Draft {
+                let mut row = candidates
+                    .candidates
+                    .iter()
+                    .map(|candidate| (candidate.token_id, candidate.score))
+                    .collect::<Vec<_>>();
+                row.sort_by_key(|(id, _)| *id);
+                trace.scores.push((capture.position, row));
+            }
             let domain = candidates
                 .domain
                 .expect("speculative sampling exposes the exact domain");
@@ -450,7 +1242,7 @@ pub(super) fn speculative_control_artifacts(
     if replays[0].is_empty() {
         // This greedy fixture terminates at prefill, before any draft block.
         assert!(compare && temperature == 0.0 && output.token_ids().len() == 1);
-        return accepted;
+        return trace;
     }
     assert!(captures
         .iter()
@@ -480,5 +1272,77 @@ pub(super) fn speculative_control_artifacts(
         .windows(2)
         .all(|pair| pair[0].capture.cumulative_usage.captures
             < pair[1].capture.cumulative_usage.captures));
-    accepted
+    trace
+}
+
+fn replay_step(
+    ids: &[u32],
+    step: &oi_kit_inference_runtime::speculative::ControlledSpeculativeStep,
+) -> serde_json::Value {
+    let rows = step
+        .captures
+        .iter()
+        .map(|capture| {
+            let Some(CapturePayload::Candidates(candidates)) = &capture.capture.records[0].payload
+            else {
+                panic!("expected full score row")
+            };
+            let mut scores = vec![None; 64];
+            for candidate in &candidates.candidates {
+                scores[candidate.token_id as usize] = Some(candidate.score);
+            }
+            assert!(scores.iter().all(Option::is_some));
+            serde_json::json!({"position":capture.position,"role":capture.role,"scores":scores})
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({"ids":ids,"drafted":step.drafted,"verification":step.verification,"rows":rows})
+}
+
+fn check_materialized_replay(
+    target: &Path,
+    draft: &Path,
+    prompt: &[u32],
+    steps: &[serde_json::Value],
+    siblings: &[serde_json::Value],
+    temperature: f32,
+    seed: u64,
+    zero_sliding_values: bool,
+) {
+    // Supply raw PRNG variates only. Filtering, acceptance and residual sampling belong to the scalar reference.
+    use safemlx::ops::indexing::TryIndexOp;
+    let queue =
+        safemlx::Stream::new_with_device(&safemlx::Device::new(safemlx::DeviceType::Cpu, 0));
+    let split = |key| safemlx::random::split_n(key, 2, &queue).unwrap();
+    let mut key = split(safemlx::random::key(seed).unwrap())
+        .try_index_device(1, &queue)
+        .unwrap();
+    let draws: Vec<_> = (0..if temperature > 0.0 { 24 } else { 0 })
+        .map(|_| {
+            let children = split(key.clone());
+            key = children.try_index_device(0, &queue).unwrap();
+            let draw = children.try_index_device(1, &queue).unwrap();
+            safemlx::random::uniform::<_, f32>(0.0, 1.0, &[1], &draw, &queue)
+                .unwrap()
+                .try_item::<f32>(&queue)
+                .unwrap()
+        })
+        .collect();
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../oi-kit-inference-evaluation/scripts/gemma4_committed_read_reference.py");
+    let mut process = std::process::Command::new("python3")
+        .arg(runner)
+        .arg(target)
+        .arg(draft)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(
+        process.stdin.take().unwrap(),
+        &serde_json::json!({"prompt":prompt, "steps":steps, "siblings":siblings,"greedy":temperature == 0., "temperature":temperature, "draws":draws,"zero_sliding_values":zero_sliding_values}),
+    )
+    .unwrap();
+    assert!(
+        process.wait().unwrap().success(),
+        "independent Gemma replay"
+    );
 }

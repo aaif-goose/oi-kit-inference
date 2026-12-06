@@ -337,6 +337,7 @@ pub struct StateLayout {
     layers: LayerSchedule<LayerCachePolicy>,
     components: Vec<Vec<StateComponentPolicy>>,
     segments: Vec<StateSegmentSpec>,
+    retained_with_transient: Box<[usize]>,
 }
 
 impl StateLayout {
@@ -426,7 +427,40 @@ impl StateLayout {
             layers,
             components,
             segments,
+            retained_with_transient: Box::default(),
         })
+    }
+
+    /// Declares the K/V slots read by a refinement invocation with private transient K/V.
+    /// Slot identities, attention windows and local head geometry come from this layout.
+    pub fn with_refinement_attention_reads(
+        mut self,
+        publishers: impl IntoIterator<Item = usize>,
+    ) -> Result<Self, StateError> {
+        let mut publishers: Vec<_> = publishers.into_iter().collect();
+        publishers.sort_unstable();
+        if publishers.windows(2).any(|pair| pair[0] == pair[1])
+            || publishers.iter().any(|&slot| {
+                !matches!(
+                    self.layer(slot),
+                    Some(
+                        LayerCachePolicy::KeyValue { .. }
+                            | LayerCachePolicy::KeyValueWithState { .. }
+                    )
+                )
+            })
+        {
+            return Err(StateError::InvalidAdvance(
+                "refinement requires distinct paired K/V publishers in the selected layout".into(),
+            ));
+        }
+        self.retained_with_transient = publishers.into_boxed_slice();
+        Ok(self)
+    }
+
+    /// Layout-local K/V slots authorized for the retained-plus-transient softmax.
+    pub fn retained_with_transient(&self) -> &[usize] {
+        &self.retained_with_transient
     }
 
     /// Returns the number of architecture-global layers represented here.
@@ -443,6 +477,7 @@ impl StateLayout {
             u64::try_from(std::mem::size_of::<T>().checked_mul(count)?).ok()
         }
         let mut total = bytes::<Self>(1)?
+            .checked_add(bytes::<usize>(self.retained_with_transient.len())?)?
             .checked_add(bytes::<LayerCachePolicy>(self.layers.len())?)?
             .checked_add(bytes::<Vec<StateComponentPolicy>>(self.components.len())?)?
             .checked_add(bytes::<StateSegmentSpec>(self.segments.len())?)?;
@@ -577,6 +612,13 @@ impl StateLayout {
             LayerSchedule::new(policies.len(), policies)
                 .map_err(|error| StateError::InvalidResidency(error.to_string()))?,
             segments,
+        )?
+        .with_refinement_attention_reads(
+            self.retained_with_transient
+                .iter()
+                .copied()
+                .filter(|&layer| layers.contains(&layer) && include(layer))
+                .map(|layer| layer - layers.start),
         )
     }
 }
@@ -658,8 +700,56 @@ pub fn replace_fixed_components<'a, T: 'a>(
     Ok(())
 }
 
+/// Keeps immutable cursors reachable only for the duration of a runtime invocation.
+/// Layer handles carry weak references, so a saved handle cannot address a later frontier.
+pub struct AttentionReadScope(Vec<std::sync::Arc<dyn std::any::Any>>);
+
+impl AttentionReadScope {
+    pub(crate) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn with_projection<S, E, R>(
+        source: &S,
+        project: impl FnOnce(&S, &mut Self) -> Result<S, E>,
+        consume: impl FnOnce(&mut S) -> R,
+    ) -> Result<R, E> {
+        let mut scope = Self::new();
+        let mut view = project(source, &mut scope)?;
+        Ok(consume(&mut view))
+    }
+
+    fn keep<T: 'static>(&mut self, value: T) -> std::sync::Weak<T> {
+        let owner = std::sync::Arc::new(value);
+        let read = std::sync::Arc::downgrade(&owner);
+        self.0.push(owner);
+        read
+    }
+}
+
 /// Mutable state realization consumed by generic resident and layerwise engines.
 pub trait RuntimeState<B: NeuralBackend> {
+    /// Projects only committed attention operations for one synchronous invocation.
+    fn scoped_attention(&self, _scope: &mut AttentionReadScope) -> Result<Self, StateError>
+    where
+        Self: Sized,
+    {
+        Err(StateError::InvalidAdvance(
+            "state has no committed attention projection".into(),
+        ))
+    }
+
+    /// Runs a scoped reader while borrowing the canonical state. Escaped cursor clones expire on return.
+    fn with_committed_attention<R>(
+        &self,
+        consume: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StateError>
+    where
+        Self: Sized,
+    {
+        AttentionReadScope::with_projection(self, Self::scoped_attention, consume)
+    }
+
     /// Concrete iterator retaining native values for one execution unit.
     type RetainedValues<'a>: Iterator<Item = &'a B::Tensor>
     where

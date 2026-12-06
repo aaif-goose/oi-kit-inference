@@ -847,18 +847,21 @@ where
     /// The default keeps prediction unavailable. Implementations must reject a request whose
     /// family or geometry does not match this target; callers never infer paths from family names.
     fn external_prediction_capture_paths(
+        _config: &Self::AdmissionConfig,
         _request: &ExternalPredictionCaptureRequest,
     ) -> Result<Option<Vec<String>>, Self::Error> {
         Ok(None)
     }
 
-    /// Forms a typed assistant capture from architecture-retained context and exact observed paths.
-    fn external_prediction_capture(
-        _request: &ExternalPredictionCaptureRequest,
+    /// Binds retained-only operations after the target incorporates the admitted decoder rows.
+    fn publish_committed_attention(
+        sources: &[crate::speculative::CommittedAttentionSource],
+        _state: &mut S,
+        _context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         _forward: &Self::ForwardContext,
-        _observed: Vec<B::Tensor>,
-    ) -> Result<Option<ExternalPredictionTargetCapture<B::Tensor>>, Self::Error> {
-        Ok(None)
+        _input_rows: i32,
+    ) -> Result<Option<Vec<crate::speculative::PublishedAttention<B::Tensor>>>, Self::Error> {
+        Ok(sources.is_empty().then(Vec::new))
     }
 
     /// Applies one complete target-owned static operation. Contributions are

@@ -96,6 +96,7 @@ pub trait ErasedGenerationExecutor<T: GenerationExecutorTypes, P> {
     /// Ordinary complete-canvas refinement, retaining position score semantics.
     fn refine_block<'a>(
         &mut self,
+        cache: &DynGenerationCache,
         state: &mut DynGenerationTargetState,
         logits: &T::Logits,
         committed: &[u32],
@@ -206,6 +207,8 @@ pub trait ErasedGenerationExecutor<T: GenerationExecutorTypes, P> {
     fn take_activation_error(&mut self) -> Option<crate::speculative::SpeculativeControlError>;
     /// Maximum proposals supported by the retained realization.
     fn max_proposals(&self) -> usize;
+    /// Drains committed attention handoffs.
+    fn take_attention_read_traffic(&mut self) -> AttentionReadTraffic;
     /// Enables optional component telemetry.
     fn set_telemetry_enabled(&mut self, enabled: bool);
     /// Whether component telemetry is available.
@@ -234,6 +237,7 @@ pub trait ErasedGenerationExecutor<T: GenerationExecutorTypes, P> {
     /// Forks a proposal branch.
     fn begin_proposal<'a>(
         &mut self,
+        cache: &DynGenerationCache,
         state: &DynGenerationTargetState,
         last_token: u32,
         proposal_capacity: usize,
@@ -351,6 +355,7 @@ where
     }
     fn refine_block<'a>(
         &mut self,
+        cache: &DynGenerationCache,
         state: &mut DynGenerationTargetState,
         logits: &T::Logits,
         committed: &[u32],
@@ -364,6 +369,7 @@ where
         let state = erased_mut::<E::TargetState, T>(&mut state.0, "generation refinement state")?;
         SpeculativeExecutor::refine_block(
             self,
+            erased_ref::<E::Cache, T>(&cache.0, "refinement lane")?,
             state,
             logits,
             committed,
@@ -570,6 +576,10 @@ where
         SpeculativeExecutor::set_telemetry_enabled(self, enabled);
     }
 
+    fn take_attention_read_traffic(&mut self) -> AttentionReadTraffic {
+        SpeculativeExecutor::take_attention_read_traffic(self)
+    }
+
     fn supports_telemetry(&self) -> bool {
         SpeculativeExecutor::supports_telemetry(self)
     }
@@ -617,6 +627,7 @@ where
 
     fn begin_proposal<'a>(
         &mut self,
+        cache: &DynGenerationCache,
         state: &DynGenerationTargetState,
         last_token: u32,
         proposal_capacity: usize,
@@ -627,8 +638,15 @@ where
     {
         let state = erased_ref::<E::TargetState, T>(&state.0, "target state")?;
         let context = <E as GenerationExecutorCacheFactory<T>>::bind_context(context);
-        SpeculativeExecutor::begin_proposal(self, state, last_token, proposal_capacity, context)
-            .map(|state| DynGenerationDraftState(Box::new(state)))
+        SpeculativeExecutor::begin_proposal(
+            self,
+            erased_ref::<E::Cache, T>(&cache.0, "proposal lane")?,
+            state,
+            last_token,
+            proposal_capacity,
+            context,
+        )
+        .map(|state| DynGenerationDraftState(Box::new(state)))
     }
 
     fn proposal_step<'a>(
@@ -784,6 +802,7 @@ impl<T: GenerationExecutorTypes, P> SpeculativeExecutor for DynGenerationExecuto
     }
     fn refine_block<'a>(
         &mut self,
+        cache: &Self::Cache,
         state: &mut Self::TargetState,
         logits: &Self::Logits,
         committed: &[u32],
@@ -794,8 +813,15 @@ impl<T: GenerationExecutorTypes, P> SpeculativeExecutor for DynGenerationExecuto
     where
         Self: 'a,
     {
-        self.inner
-            .refine_block(state, logits, committed, policy, temperature, context)
+        self.inner.refine_block(
+            cache,
+            state,
+            logits,
+            committed,
+            policy,
+            temperature,
+            context,
+        )
     }
     fn decoding_capabilities(&self) -> crate::decoding::DecodingCapabilities {
         self.inner.decoding_capabilities()
@@ -956,6 +982,9 @@ impl<T: GenerationExecutorTypes, P> SpeculativeExecutor for DynGenerationExecuto
     fn set_telemetry_enabled(&mut self, enabled: bool) {
         self.inner.set_telemetry_enabled(enabled);
     }
+    fn take_attention_read_traffic(&mut self) -> AttentionReadTraffic {
+        self.inner.take_attention_read_traffic()
+    }
     fn supports_telemetry(&self) -> bool {
         self.inner.supports_telemetry()
     }
@@ -978,6 +1007,7 @@ impl<T: GenerationExecutorTypes, P> SpeculativeExecutor for DynGenerationExecuto
     }
     fn begin_proposal<'a>(
         &mut self,
+        cache: &Self::Cache,
         state: &Self::TargetState,
         last_token: u32,
         proposal_capacity: usize,
@@ -987,7 +1017,7 @@ impl<T: GenerationExecutorTypes, P> SpeculativeExecutor for DynGenerationExecuto
         Self: 'a,
     {
         self.inner
-            .begin_proposal(state, last_token, proposal_capacity, context)
+            .begin_proposal(cache, state, last_token, proposal_capacity, context)
     }
     fn proposal_step<'a>(
         &mut self,

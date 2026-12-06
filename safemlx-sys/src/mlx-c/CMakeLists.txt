@@ -82,6 +82,7 @@ else()
       mlx-host-transfer-noexcept-move.patch
       mlx-cpu-submission-progress.patch
       mlx-cpu-bf16-row-reduction.patch
+      mlx-cpu-strided-gemm.patch
       mlx-cpu-cascade-sum.patch
       mlx-cpu-softmax-reduction.patch
       mlx-cpu-axis-indexing.patch

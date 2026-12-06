@@ -952,6 +952,7 @@ fn finish(effective_model_type: String, spec: Spec) -> CapabilityEstimate {
     };
     CapabilityEstimate::new(
         ModelCapabilities {
+            refinement_attention_publishers: Vec::new(),
             effective_model_type,
             native_max_context,
             effective_max_context,
@@ -1019,7 +1020,7 @@ pub fn nemotron_labs_diffusion(
             detail: "image input requires an admitted Pixtral tower".into(),
         });
     }
-    let estimate = finish(
+    let mut estimate = finish(
         args.model_identity().to_owned(),
         llama_spec(
             args.dense(),
@@ -1032,6 +1033,11 @@ pub fn nemotron_labs_diffusion(
             )?,
         )?,
     );
+    estimate.capabilities_mut().refinement_attention_publishers = args
+        .text_declaration()
+        .state_layout()
+        .retained_with_transient()
+        .to_vec();
     if args.block_size.get() < 2 {
         return Ok(estimate);
     }
@@ -1212,13 +1218,17 @@ pub fn gpt_oss(
 pub fn diffusion_gemma(
     args: &crate::diffusion_gemma::FamilyConfig,
 ) -> Result<CapabilityEstimate, CapabilityError> {
-    let spec = gemma4_spec(
-        &args.text,
-        args.input_modalities(),
-        crate::diffusion_gemma::state_layout(args),
-    )?;
-    Ok(
-        finish("diffusion_gemma_text".into(), spec).with_ordinary_refinement(
+    let state = crate::diffusion_gemma::state_layout(args).map_err(|error| {
+        CapabilityError::InvalidConfiguration {
+            field: "state_layout",
+            detail: error.to_string(),
+        }
+    })?;
+    let publishers = state.retained_with_transient().to_vec();
+    let spec = gemma4_spec(&args.text, args.input_modalities(), Ok(state))?;
+    let mut estimate = finish("diffusion_gemma_text".into(), spec);
+    estimate.capabilities_mut().refinement_attention_publishers = publishers;
+    Ok(estimate.with_ordinary_refinement(
             oi_kit_inference_runtime::generation::refinement::architecture::RefinementExecutionPolicy {
                 geometry:
                     oi_kit_inference_runtime::generation::refinement::architecture::BlockRefinementGeometry {

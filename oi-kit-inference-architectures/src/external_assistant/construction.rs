@@ -376,22 +376,17 @@ impl CompatibleExternalAssistantPreparation {
             )));
         }
         let descriptor = architecture.architecture_descriptor();
-        let paths = match &self.capture {
-            crate::composite_execution::ExternalPredictionCaptureRequest::OrderedLayerOutputs {
-                target_paths,
-                ..
-            } => target_paths,
-            _ => {
-                return Err(invalid_assistant(
-                    "coordinated invocation has a different capture contract",
-                ));
-            }
-        };
+        let paths: Vec<_> = self
+            .capture
+            .taps
+            .iter()
+            .map(|tap| tap.path.clone())
+            .collect();
         let placement = super::capture_placement::PreparedTargetCapturePlacement::prepare(
             execution,
             &descriptor,
             "cold-target-capture-admission",
-            paths,
+            &paths,
             |maximum_ranks| {
                 execution.component_partition_layouts(&descriptor, &parameters, maximum_ranks)
             },

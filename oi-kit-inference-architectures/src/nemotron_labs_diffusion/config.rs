@@ -554,6 +554,10 @@ impl FamilyPolicy {
 macro_rules! impl_family_config {
     ($ty:ty) => {
         impl Config for $ty {
+            fn refinement_reads_attention(&self, layer: usize) -> bool {
+                layer < self.attention_schedule().len()
+            }
+
             fn model_family(&self) -> &'static str {
                 "nemotron_labs_diffusion"
             }

@@ -57,6 +57,9 @@ where
     ToObserver: FnMut(X) -> E,
     ToExecution: FnMut(&E) -> X,
 {
+    fn wants_tensor(&self, path: &str) -> bool {
+        self.observer.wants_tensor(path)
+    }
     fn transactional(&self) -> bool {
         self.observer.transactional()
     }

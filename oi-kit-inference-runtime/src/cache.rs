@@ -22,6 +22,7 @@ mod resident_key_value;
 pub(crate) mod resident_persistence;
 pub use compressed::CompressedLatentCache;
 pub use resident_key_value::ResidentKeyValueCache;
+pub(crate) use resident_key_value::APPEND_CAPACITY_STEP;
 mod persistence;
 mod policy;
 mod storage;
@@ -241,6 +242,25 @@ impl PartialEq for CacheResidencyPool {
 
 impl Eq for CacheResidencyPool {}
 
+impl oi_kit_inference_nn::AttentionTransferPool for CacheResidencyPool {
+    fn reserve_copy(
+        &self,
+        source: u64,
+        host: u64,
+        payload: u64,
+    ) -> Result<std::rc::Rc<dyn std::any::Any>, oi_kit_inference_nn::Error> {
+        let reservation = self
+            .reserve(CachePoolUsage {
+                device_bytes: source,
+                host_bytes: host,
+                transfer_in_flight_bytes: payload,
+                disk_bytes: 0,
+            })
+            .map_err(oi_kit_inference_nn::Error::other_source)?;
+        Ok(std::rc::Rc::new(reservation))
+    }
+}
+
 impl CacheResidencyPool {
     /// Creates an empty process pool under aggregate finite limits.
     pub fn new(limits: CachePoolLimits) -> Self {
@@ -317,6 +337,19 @@ impl CacheResidencyPool {
         self.record_allocation(&mut state, usage)
     }
 
+    fn reserve_attention_workspace(
+        &self,
+        bytes: u64,
+    ) -> Result<CachePoolReservation, CachePoolError> {
+        let mut allocation = self.reserve(CachePoolUsage {
+            device_bytes: bytes,
+            ..Default::default()
+        })?;
+        allocation.attention_workspace = true;
+        oi_kit_inference_core::cache::copy_profiling::source_workspace(bytes, true);
+        Ok(allocation)
+    }
+
     // Device pages already exist when sealed or promoted. The pager rebalances
     // or rolls back the publication before returning it to its caller.
     fn record_allocation(
@@ -336,6 +369,7 @@ impl CacheResidencyPool {
         state.current = required;
         update_peaks(state, self.limits);
         Ok(CachePoolReservation {
+            attention_workspace: false,
             reservation,
             pool: self.clone(),
         })
@@ -446,6 +480,7 @@ impl CacheResidencyPool {
 /// Exact ownership of a temporary aggregate cache admission.
 #[derive(Debug)]
 pub struct CachePoolReservation {
+    attention_workspace: bool,
     reservation: u64,
     pool: CacheResidencyPool,
 }
@@ -509,6 +544,12 @@ impl Drop for CachePoolReservation {
                 if let Some(current) = state.current.checked_sub(usage) {
                     state.reservations.remove(&self.reservation);
                     state.current = current;
+                    if self.attention_workspace {
+                        oi_kit_inference_core::cache::copy_profiling::source_workspace(
+                            usage.device_bytes,
+                            false,
+                        );
+                    }
                 }
             }
         }

@@ -55,15 +55,29 @@ fn main() -> anyhow::Result<()> {
     );
     println!("{}", greedy.text);
 
-    let mtp = run_speculative(&target_dir, &assistant_dir, &prepared, max_tokens)?;
-    println!("\n=== mtp ===");
+    let assisted = run_speculative(&target_dir, &assistant_dir, &prepared, max_tokens)?;
+    println!("\n=== external assistant ===");
     println!(
         "tokens: {} elapsed: {:.2?}",
-        mtp.token_ids.len(),
-        mtp.elapsed
+        assisted.token_ids.len(),
+        assisted.elapsed
     );
-    println!("accepted per round: {:?}", mtp.accept_lens);
-    println!("{}", mtp.text);
+    println!("accepted per round: {:?}", assisted.accept_lens);
+    let traffic = assisted.attention;
+    println!(
+        "committed K/V bytes: {} materialized, {} delivered, {} across transport legs",
+        traffic.materialized_bytes, traffic.transferred_bytes, traffic.transport_bytes
+    );
+    println!(
+        "peak K/V workspace in bytes: {} page realization, {} source compaction, {} host staging",
+        traffic.peak_source_workspace_bytes,
+        traffic.peak_copy_workspace_bytes,
+        traffic.peak_host_staging_bytes
+    );
+    if let Some(bytes) = traffic.peak_scan_scratch_bytes {
+        println!("peak native attention scan workspace in bytes: {bytes}");
+    }
+    println!("{}", assisted.text);
 
     Ok(())
 }
@@ -73,6 +87,7 @@ struct GenerationResult {
     text: String,
     elapsed: std::time::Duration,
     accept_lens: Vec<usize>,
+    attention: oi_kit_inference_core::speculative::AttentionReadTraffic,
 }
 
 fn prepare_prompt(target_dir: &PathBuf, prompt: &str) -> anyhow::Result<PreparedChat> {
@@ -133,6 +148,7 @@ fn run_greedy(
         text,
         elapsed,
         accept_lens: Vec::new(),
+        attention: Default::default(),
     })
 }
 
@@ -155,6 +171,18 @@ fn run_speculative(
     });
     let mut target =
         LoadedModel::load_execution_plan(&MlxBackendFactory::default(), target_dir, &plan, None)?;
+    if let oi_kit_inference_core::RealizedDrafting::External(installed) = target.drafting() {
+        let schema = installed.selected().requirements().capture();
+        for tap in schema.entries() {
+            println!("target activation {}", tap.path().as_str());
+        }
+        for source in schema.attention_reads().0 {
+            println!(
+                "retained attention from layer {} ({:?})",
+                source.layer, source.policy
+            );
+        }
+    }
     let output = target.generate(GenerationRequest {
         output_mode: oi_kit_inference::api::OutputMode::Semantic,
         control_handle: None,
@@ -189,6 +217,7 @@ fn run_speculative(
         text,
         elapsed: stats.elapsed(),
         accept_lens: stats.accept_lens().to_vec(),
+        attention: stats.attention_read_traffic(),
     })
 }
 

@@ -25,7 +25,7 @@ mod execution_plan;
 pub use execution_plan::{prepare_execution_plan_assistant, PreparedExternalAssistantExecution};
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     marker::PhantomData,
     num::NonZeroUsize,
     path::PathBuf,
@@ -434,6 +434,67 @@ impl ExternalAssistantConstruction for Gemma4AssistantArchitecture {
 }
 
 impl ExternalAssistantArchitecture for Gemma4AssistantArchitecture {
+    fn memory_topology(
+        config: &Self::ModuleConfig,
+    ) -> Result<
+        Option<oi_kit_inference_runtime::memory_forecast::ConditionedPredictionTopology>,
+        oi_kit_inference_nn::Error,
+    > {
+        use oi_kit_inference_runtime::memory_forecast::{
+            ConditionedContextStorage, ConditionedPredictionBody, ConditionedPredictionScoring,
+            ConditionedPredictionTopology,
+        };
+        let text = &config.text_config;
+        let layers = &text.layer_schedule;
+        let publishers: std::collections::BTreeMap<_, _> = layers
+            .iter()
+            .map(|layer| {
+                (
+                    layer.attention,
+                    u64::from(layer.num_key_value_heads.get()) * u64::from(layer.head_dim.get()),
+                )
+            })
+            .collect();
+        Ok(Some(ConditionedPredictionTopology {
+            body: ConditionedPredictionBody {
+                hidden: text.hidden_size as u64,
+                captures: 1,
+                layers: layers.len() as u64,
+                query_heads: text.num_attention_heads as u64,
+                head_width: layers
+                    .iter()
+                    .map(|l| u64::from(l.head_dim.get()))
+                    .max()
+                    .unwrap_or(0),
+                key_value_width: publishers.values().copied().max().unwrap_or(0),
+                intermediate: layers
+                    .iter()
+                    .map(|l| u64::from(l.intermediate_size.get()))
+                    .max()
+                    .unwrap_or(0),
+                context_window: text.max_position_embeddings as u64,
+                context_storage: ConditionedContextStorage::PublishedAttention {
+                    target_hidden: config.backbone_hidden_size as u64,
+                    publishers: publishers.into_iter().collect(),
+                    copies_attention: false,
+                    paged_target: false,
+                    page_tokens: None,
+                    storage: Vec::new(),
+                    copy_layout: Default::default(),
+                },
+                block_positions: (config.block_size - 1) as u64,
+                convolution: None,
+            },
+            scoring: ConditionedPredictionScoring::AssistantProjection {
+                vocabulary: text.vocab_size as u64,
+                centroids: if config.use_ordered_embeddings {
+                    config.num_centroids as u64
+                } else {
+                    0
+                },
+            },
+        }))
+    }
     type ParameterDefinition = gemma4::AssistantDefinition;
     type ModuleConfig = gemma4::AssistantConfig;
     fn module_config(
@@ -2318,9 +2379,8 @@ fn external_speculative_contract(
     // Public speculative lanes are batch-one. Capture cannot exceed either the
     // architecture context or the selected decoder invocation.
     let batch = 1;
-    let sequence = compatible
-        .target
-        .maximum_capture_sequence_length()?
+    let maximum_frontier = compatible.target.maximum_capture_sequence_length()?;
+    let sequence = maximum_frontier
         .get()
         .min(request.maximum_capture_sequence_length.get());
     let target_identity = compatible.target.speculative_identity()?;
@@ -2341,78 +2401,39 @@ fn external_speculative_contract(
         capture,
         mut state,
         grouped,
-    ) = match (
-        &compatible.preparation,
-        &compatible.target,
-        &compatible.capture,
-    ) {
+    ) = match (&compatible.preparation, &compatible.target) {
         (
             DispatchedNormalizedExternalAssistant::Gemma4(prepared),
             ExternalAssistantTargetProfile::Gemma4(target),
-            crate::composite_execution::ExternalPredictionCaptureRequest::SharedAttention {
-                final_hidden_path,
-                ..
-            },
         ) => {
+            let [hidden_tap] = compatible.capture.taps.as_ref() else {
+                return Err(invalid_assistant(
+                    "Gemma assistant requires one final hidden activation",
+                ));
+            };
+            let sources = &compatible.capture.sources;
             let assistant = prepared.selected.config();
-            let proof = assistant
-                .prove_compatibility(&target.text)
-                .map_err(invalid_assistant)?;
             let capacity = NonZeroUsize::new(assistant.block_size.saturating_sub(1))
                 .ok_or_else(|| invalid_assistant("Gemma 4 assistant proposal capacity is zero"))?;
             let hidden = external_positive(target.text.hidden_size, "Gemma target hidden size")?;
-            let mut entries = vec![SpeculativeCaptureEntry::new(
-                external_contract_identity(final_hidden_path.clone())?,
+            let entries = vec![SpeculativeCaptureEntry::new(
+                external_contract_identity(hidden_tap.path.clone())?,
                 vec![batch, sequence, hidden],
                 owner.clone(),
                 external_contract_identity("gemma4.target.final_hidden")?,
             )
             .and_then(|entry| entry.with_bounded_dimension(1))
             .map_err(invalid_assistant)?];
-            let mut state = vec![
+            let state = vec![
                 "target.verification_checkpoint".to_owned(),
                 "assistant.target_hidden".to_owned(),
+                "assistant.proposal_hidden".to_owned(),
             ];
-            let mut publishers = BTreeSet::new();
-            for &layer in proof.target_publisher_layers() {
-                if !publishers.insert(layer) {
-                    continue;
-                }
-                let policy = target.text.layer_schedule.get(layer).ok_or_else(|| {
-                    invalid_assistant("Gemma assistant publisher layer is outside target")
-                })?;
-                let heads =
-                    usize::try_from(policy.num_key_value_heads.get()).map_err(invalid_assistant)?;
-                let head_dim = usize::try_from(policy.head_dim.get()).map_err(invalid_assistant)?;
-                for (component, ordinal) in [("keys", 0usize), ("values", 1usize)] {
-                    entries.push(
-                        SpeculativeCaptureEntry::new(
-                            external_contract_identity(format!(
-                                "model.language_model.layers.{layer}.shared_attention.{component}"
-                            ))?,
-                            vec![batch, heads, sequence, head_dim],
-                            owner.clone(),
-                            external_contract_identity(format!(
-                                "gemma4.target.shared_attention.{layer}.{ordinal}"
-                            ))?,
-                        )
-                        .and_then(|entry| entry.with_bounded_dimension(2))
-                        .map_err(invalid_assistant)?,
-                    );
-                    state.push(format!("assistant.shared_attention.{layer}.{component}"));
-                }
-            }
-            for layer in 0..assistant.text_config.num_hidden_layers() {
-                state.push(format!("assistant.private_kv.{layer}.keys"));
-                state.push(format!("assistant.private_kv.{layer}.values"));
-            }
-            let capture = SpeculativeCaptureSchema::new(
-                    external_contract_identity(format!(
-                        "gemma4-external/capture/batch={batch};sequence={sequence};publishers={publishers:?}"
-                    ))?,
-                    entries,
-                )
-                .map_err(invalid_assistant)?;
+            let capture_id = external_contract_identity(format!(
+                "gemma4-external/final-hidden/batch={batch};sequence={sequence}"
+            ))?;
+            let capture =
+                SpeculativeCaptureSchema::new(capture_id, entries).map_err(invalid_assistant)?;
             let assistant_identity = external_contract_identity(format!(
                 "gemma4-assistant/model={};block={};layers={};hidden={};backbone={}",
                 assistant.model_type,
@@ -2432,7 +2453,7 @@ fn external_speculative_contract(
                 artifact_identity,
                 format_identity,
                 format!(
-                    "block={};publishers={publishers:?};hidden={hidden}",
+                    "block={};reads={sources:?};hidden={hidden}",
                     assistant.block_size
                 ),
                 capture,
@@ -2443,11 +2464,9 @@ fn external_speculative_contract(
         (
             DispatchedNormalizedExternalAssistant::Muse(prepared),
             ExternalAssistantTargetProfile::Muse(target),
-            crate::composite_execution::ExternalPredictionCaptureRequest::OrderedLayerOutputs {
-                target_layers,
-                target_paths,
-            },
         ) => {
+            let taps = &compatible.capture.taps;
+            let target_layers: Vec<_> = taps.iter().map(|tap| tap.layer).collect();
             let assistant = prepared.selected.config();
             assistant
                 .capture_request(target)
@@ -2457,16 +2476,12 @@ fn external_speculative_contract(
                 invalid_assistant("Muse-Glimmer assistant proposal capacity is zero")
             })?;
             let hidden = external_positive(target.hidden_size, "Muse-Glimmer target hidden size")?;
-            if target_layers.len() != target_paths.len() {
-                return Err(invalid_assistant(
-                    "Muse-Glimmer target capture layer/path counts disagree",
-                ));
-            }
-            let entries = target_layers
+            let entries = taps
                 .iter()
-                .zip(target_paths.iter())
                 .enumerate()
-                .map(|(position, (layer, path))| {
+                .map(|(position, tap)| {
+                    let layer = tap.layer;
+                    let path = &tap.path;
                     SpeculativeCaptureEntry::new(
                         external_contract_identity(path.clone())?,
                         vec![batch, sequence, hidden],
@@ -2550,18 +2565,20 @@ fn external_speculative_contract(
         (
             DispatchedNormalizedExternalAssistant::Inkling2(prepared),
             ExternalAssistantTargetProfile::Inkling2(_),
-            crate::composite_execution::ExternalPredictionCaptureRequest::OrderedLayerOutputs {
-                target_paths,
-                ..
-            },
         ) => {
+            let target_paths: Vec<_> = compatible
+                .capture
+                .taps
+                .iter()
+                .map(|tap| &tap.path)
+                .collect();
             let assistant = prepared.selected.config();
             let capacity = NonZeroUsize::new(assistant.capacity())
                 .ok_or_else(|| invalid_assistant("Inkling 2 DSpark proposal capacity is zero"))?;
             let entries = target_paths
                 .iter()
                 .map(|path| {
-                    let path = external_contract_identity(path.clone())?;
+                    let path = external_contract_identity((*path).clone())?;
                     SpeculativeCaptureEntry::new(
                         path.clone(),
                         vec![batch, sequence, assistant.hidden_size()],
@@ -2609,6 +2626,19 @@ fn external_speculative_contract(
         }
     };
 
+    for source in &compatible.capture.sources {
+        state.push(format!(
+            "target.committed_attention.layer={}.policy={:?}.heads={}.width={}",
+            source.layer, source.policy, source.key_value_heads, source.head_dim
+        ));
+    }
+    let capture = if compatible.capture.sources.is_empty() {
+        capture
+    } else {
+        capture
+            .with_attention_reads(compatible.capture.sources.clone(), maximum_frontier)
+            .map_err(invalid_assistant)?
+    };
     if request.maximum_draft_tokens > architecture_capacity {
         return Err(invalid_assistant(format!(
             "requested external draft capacity {} exceeds architecture capacity {}",

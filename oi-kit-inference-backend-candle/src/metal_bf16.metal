@@ -66,6 +66,9 @@ struct ProductShape {
     uint interleaved;
     uint row_end;
     uint tail_end;
+    uint heads;
+    uint lb, lh, lr, lc;
+    uint rb, rh, rr, rc;
 };
 
 kernel void bf16_product(
@@ -81,23 +84,20 @@ kernel void bf16_product(
     const uint col = scalar ? index.x : index.x / 32;
     const size_t item = size_t(row) * shape.columns + col;
     const uint batch = row / shape.rows;
-    left += size_t(row) * shape.width;
-    right += size_t(batch) * shape.width * shape.columns;
-    if (shape.transposed) {
-        right += size_t(col) * shape.width;
-    } else {
-        right += col;
-    }
-    const uint stride = shape.transposed ? 1 : shape.columns;
+    const size_t sample = batch / shape.heads;
+    const size_t head = batch % shape.heads;
+    left += sample * shape.lb + head * shape.lh + size_t(row % shape.rows) * shape.lr;
+    right += sample * shape.rb + head * shape.rh + size_t(col) * (shape.transposed ? shape.rr : shape.rc);
+    const uint stride = shape.transposed ? shape.rc : shape.rr;
 
     if (scalar) {
         float sum[4] = {0.f, 0.f, 0.f, 0.f};
         const uint limit = shape.interleaved;
         for (uint k = 0; k < limit; ++k) {
-            sum[k % 4] += float(left[k]) * float(right[size_t(k) * stride]);
+            sum[k % 4] += float(left[size_t(k) * shape.lc]) * float(right[size_t(k) * stride]);
         }
         for (uint k = limit; k < shape.width; ++k) {
-            sum[0] += float(left[k]) * float(right[size_t(k) * stride]);
+            sum[0] += float(left[size_t(k) * shape.lc]) * float(right[size_t(k) * stride]);
         }
         output[item] = bfloat(((sum[0] + sum[1]) + sum[2]) + sum[3]);
         return;
@@ -106,7 +106,7 @@ kernel void bf16_product(
     float sum = 0.f;
     const uint aligned = shape.row_end;
     for (uint k = lane; k < aligned; k += 32) {
-        sum += float(left[k]) * float(right[k]);
+        sum += float(left[size_t(k) * shape.lc]) * float(right[size_t(k) * stride]);
     }
     sum += simd_shuffle_down(sum, 16);
     sum += simd_shuffle_down(sum, 8);
@@ -121,13 +121,13 @@ kernel void bf16_product(
     float tail[4] = {0.f, 0.f, 0.f, 0.f};
     for (uint k = aligned; k < tail_end; k += 8) {
         for (uint i = 0; i < 4; ++i) {
-            tail[i] += float(left[k + i]) * float(right[k + i]);
-            tail[i] += float(left[k + i + 4]) * float(right[k + i + 4]);
+            tail[i] += float(left[size_t(k + i) * shape.lc]) * float(right[size_t(k + i) * stride]);
+            tail[i] += float(left[size_t(k + i + 4) * shape.lc]) * float(right[size_t(k + i + 4) * stride]);
         }
     }
     result += (tail[0] + tail[1]) + (tail[2] + tail[3]);
     for (uint k = tail_end; k < shape.width; ++k) {
-        result += float(left[k]) * float(right[k]);
+        result += float(left[size_t(k) * shape.lc]) * float(right[size_t(k) * stride]);
     }
     output[item] = bfloat(result);
 }

@@ -445,6 +445,19 @@ pub struct PreparedInputIdentity {
     parts: Vec<InputPartDescriptor>,
 }
 
+/// Native byte counts for a completed tensor handoff.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TensorCopyTraffic {
+    /// Logical payload delivered to its destination.
+    pub destination_bytes: u64,
+    /// Payload moved across all device boundaries.
+    pub transport_bytes: u64,
+    /// Compacted source operand held during transport.
+    pub source_workspace_bytes: u64,
+    /// Incremental host workspace for staging and native readback.
+    pub host_workspace_bytes: u64,
+}
+
 /// Native capacity reporting and completion-owned copy of exact tensor values.
 pub trait InputTensorTransfer: PreparedInputInspector<Self::Tensor> {
     /// Native tensor representation.

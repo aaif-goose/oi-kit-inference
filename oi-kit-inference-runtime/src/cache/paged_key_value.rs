@@ -490,7 +490,25 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
             transient.map(|[keys, _]| i64::from(M::shape(keys)[2])),
         )?;
         let geometry = self.geometry(&read, transient.is_some());
-        let kernel = M::paged_attention(operands, geometry, queue)?;
+        if transient.is_some() {
+            let kernel = M::read_only_block_attention(operands, geometry, queue)?;
+            self.scan(read, transient, queue, kernel)
+        } else {
+            let kernel = M::block_attention(operands, geometry, queue)?;
+            self.scan(read, transient, queue, kernel)
+        }
+    }
+
+    fn scan(
+        &self,
+        read: super::live::CacheAttentionRead,
+        transient: Option<[&Storage<M>; 2]>,
+        queue: &Queue<M>,
+        kernel: impl oi_kit_inference_core::cache::mechanisms::CacheAttentionAccumulator<
+            Storage<M>,
+            Queue<M>,
+        >,
+    ) -> Result<Storage<M>, CacheResidencyError> {
         self.manager.run_attention_scan(
             &self.live_stream(),
             &self.cursor,
@@ -498,6 +516,7 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
             transient,
             self.sliding_window.map(i64::from),
             queue,
+            None,
             kernel,
         )
     }
@@ -529,6 +548,7 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
             None,
             self.sliding_window.map(i64::from),
             queue,
+            None,
             kernel,
         )?;
         input
@@ -648,9 +668,120 @@ where
     }
 }
 
+/// A private cursor and a filtered catalog retain the original mapping when
+/// the target rolls back and publishes different keys at the same positions.
+struct RetainedPagedAttention<M: PagedKeyValueStorage>(PagedKeyValueCache<M>, u64);
+
+impl<M: PagedKeyValueStorage> oi_kit_inference_nn::AttentionHistory<M::Value>
+    for RetainedPagedAttention<M>
+{
+    fn attend(
+        &self,
+        queries: M::Value,
+        scale: f32,
+        arithmetic: oi_kit_inference_nn::AttentionArithmetic,
+        mask: Option<&M::Value>,
+        queue: &Queue<M>,
+        scratch: &oi_kit_inference_nn::AttentionScanScratch,
+    ) -> Result<M::Value, oi_kit_inference_nn::Error> {
+        let read = self.0.plan_read(1, None)?;
+        let kernel = M::read_only_block_attention(
+            PagedAttentionOperands {
+                queries: M::storage_ref(&queries),
+                scale,
+                mask: mask.map(M::storage_ref),
+                sinks: None,
+                softcap: None,
+                arithmetic,
+            },
+            self.0.geometry(&read, true),
+            queue,
+        )?;
+        self.0
+            .manager
+            .run_attention_scan(
+                &self.0.live_stream(),
+                &self.0.cursor,
+                read,
+                None,
+                None,
+                queue,
+                Some(scratch),
+                kernel,
+            )
+            .map(M::into_value)
+            .map_err(Into::into)
+    }
+
+    fn materialize(
+        &self,
+        queue: &Queue<M>,
+        usage: &oi_kit_inference_nn::AttentionRealizationUsage,
+    ) -> Result<oi_kit_inference_nn::DenseAttention<M::Value>, oi_kit_inference_nn::Error> {
+        let dense = self.0.manager.realize_attention_range(
+            &self.0.live_stream(),
+            &self.0.cursor,
+            self.0.history_start()..self.0.frontier(),
+            self.1,
+            usage,
+            queue,
+        )?;
+        let [k, v] = dense.operands;
+        Ok(oi_kit_inference_nn::DenseAttention::admitted(
+            M::into_value(k),
+            M::into_value(v),
+            dense.costs,
+            dense.owner,
+            Some(self.transfer_pool()),
+        ))
+    }
+    fn transfer_pool(&self) -> std::rc::Rc<dyn oi_kit_inference_nn::AttentionTransferPool> {
+        std::rc::Rc::new(self.0.manager.pool().clone())
+    }
+    fn retained_bytes(&self) -> Option<u64> {
+        self.0.arrays().try_fold(
+            self.0.manager.snapshot_estimate()?.retained_bytes,
+            |total, tensor| total.checked_add(M::bytes(tensor)),
+        )
+    }
+}
+impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
+    fn history_start(&self) -> i64 {
+        LiveCacheStream::history_start(self.frontier() - 1, self.sliding_window.map(i64::from))
+    }
+}
 impl<M: PagedKeyValueStorage> oi_kit_inference_nn::AttentionCache<M::Value>
     for PagedKeyValueCache<M>
 {
+    fn retain_attention(
+        &self,
+        keys: &M::Value,
+        values: &M::Value,
+        queue: &Queue<M>,
+    ) -> Result<oi_kit_inference_nn::RetainedAttention<M::Value>, oi_kit_inference_nn::Error> {
+        if self.key_only || self.prefix_tokens != 0 {
+            return Err(oi_kit_inference_nn::Error::backend(
+                "retained attention requires ordinary key/value geometry",
+            ));
+        }
+        let row = oi_kit_inference_nn::AttentionRow::from_tensors(keys, values)?;
+        let stream = oi_kit_inference_core::cache::CacheStreamId::new(
+            self.global_layer,
+            CacheRepresentation::KeyValue,
+        );
+        let manager = self.manager.fork_attention_stream(
+            queue,
+            stream,
+            self.history_start()..self.frontier(),
+        )?;
+        // Appends replace the tail. The read has no append authority.
+        let reader = self.fork_into(manager, |tensor| Ok(tensor.clone()))?;
+        oi_kit_inference_nn::RetainedAttention::from_reader(
+            self.history_start() as i32..self.offset(),
+            row,
+            std::rc::Rc::new(RetainedPagedAttention(reader, row.bytes()?)),
+        )
+    }
     fn update_memory_contract(
         &self,
         invocation: &oi_kit_inference_nn::mechanism_memory::MechanismInvocation,
@@ -721,7 +852,7 @@ impl<M: PagedKeyValueStorage> oi_kit_inference_nn::ReadOnlyAttentionCache<M::Val
     for PagedKeyValueCache<M>
 {
     fn attention_with_transient(
-        &mut self,
+        &self,
         request: AttentionRequest<'_, M::Value>,
         queue: &Queue<M>,
     ) -> Result<M::Value, oi_kit_inference_nn::Error> {

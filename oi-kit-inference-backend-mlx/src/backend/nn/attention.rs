@@ -640,20 +640,27 @@ pub(crate) fn grouped_head_product(
 ) -> Result<Array, Exception> {
     let heads = lhs.dim(1);
     let kv_heads = rhs.dim(1);
+    // A one-position slice can inherit an arbitrary stride along its singleton
+    // axis. Expose it as a vector view before matmul checks vector contiguity.
+    let vector;
+    let rhs = if rhs.dim(3) == 1 || rhs.dim(2) == 1 {
+        vector = rhs
+            .reshape(&[rhs.dim(0), kv_heads, rhs.dim(2) * rhs.dim(3)], stream)?
+            .reshape(rhs.shape(), stream)?;
+        &vector
+    } else {
+        rhs
+    };
     if heads == kv_heads {
         return safemlx::ops::matmul(lhs, rhs, stream);
     }
-    let grouped = lhs.reshape(
-        &[
-            lhs.dim(0),
-            kv_heads,
-            heads / kv_heads,
-            lhs.dim(2),
-            lhs.dim(3),
-        ],
-        stream,
-    )?;
-    safemlx::ops::matmul(&grouped, &rhs.expand_dims(2, stream)?, stream)?
+    // Each K/V head is shared by adjacent query heads. Fold those queries
+    // into the matrix rows so native matmul never expands the K/V batch.
+    let rows = (heads / kv_heads)
+        .checked_mul(lhs.dim(2))
+        .ok_or_else(|| Exception::custom("grouped attention row count overflows"))?;
+    let grouped = lhs.reshape(&[lhs.dim(0), kv_heads, rows, lhs.dim(3)], stream)?;
+    safemlx::ops::matmul(&grouped, rhs, stream)?
         .reshape(&[lhs.dim(0), heads, lhs.dim(2), rhs.dim(3)], stream)
 }
 

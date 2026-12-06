@@ -12,6 +12,8 @@ description = "Backend-neutral model execution runtime for oi-kit-inference"
 readme = "README.md"
 
 [features]
+# Scoped diagnostics used by shared execution conformance.
+refinement-conformance = []
 tensor-capture = ["oi-kit-inference-core/tensor-capture"]
 
 [lints]

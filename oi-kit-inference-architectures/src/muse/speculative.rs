@@ -32,13 +32,9 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
         assistant: &mut InstalledAssistantFor<M, Self>,
         capture: ExternalPredictionTargetCapture<M::Tensor>,
         paths: &[&str],
+        _: M::Context<'_>,
     ) -> Result<Self::TargetCapture, M::Error> {
-        let ExternalPredictionTargetCapture::OrderedLayerOutputs { mut target_states } = capture
-        else {
-            return Err(M::error(
-                "Muse target returned a different assistant capture".into(),
-            ));
-        };
+        let mut target_states = capture.target_states;
         if paths.len() != target_states.len() {
             return Err(M::error(format!(
                 "Muse target capture path count {} differs from state count {}",
@@ -106,6 +102,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
         retained: Option<(&Self::TargetCapture, usize)>,
         draft: Option<Self::DraftState>,
         frontier: i32,
+        _traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::TargetState, M::Error> {
         let pending_context = retained
@@ -133,6 +130,8 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
         state: &Self::TargetState,
         last_token: u32,
         proposal_capacity: usize,
+        _placement: oi_kit_inference_runtime::SelectedSpeculativePlacement,
+        _traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::DraftState, M::Error> {
         let maximum = assistant.config.proposal_capacity();
@@ -236,6 +235,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
     {
         Some(
             oi_kit_inference_runtime::speculative::ConditionedContextObservation {
+                publication_backing: Vec::new(),
                 positions: u64::try_from(state.cache_len).ok()?,
                 projected: state.projected_context_tensors(),
                 pending: state.pending_context.iter().collect(),

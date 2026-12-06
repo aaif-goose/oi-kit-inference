@@ -100,6 +100,102 @@ loading. At execution, the prepared-input identity, exact tensor extents, and
 target-cache generation close the per-lane identity before assistant proposal
 work. Mismatched or stale captures fail transactionally.
 
+### Committed target reads
+
+External assistant preparation declares two independent lists in
+`ExternalPredictionCaptureRequest`. Each activation tap identifies a layer and an
+observation path. Each attention read identifies a publisher and its retained-only
+query geometry. Either list may be empty. A reader with zero taps still requires
+attention compatibility and the selected queue or device handoff. The target
+binds its reads using the admitted decoder input length. During chunked prefill,
+only the final span acquires the requested histories.
+
+Gemma 4 pairs each query-only assistant layer with the target publisher for its
+attention policy. Pairing checks the head geometry, visibility window and rotary
+configuration. The retained plan records the distinct publishing layers in
+consumer order. A target invocation also captures the final decoder activation.
+The assistant takes the hidden row at the accepted input boundary as its first
+private hidden state.
+
+Let `f` count inputs incorporated into the target. Full attention exposes
+`[0, f)` and a window of width `w` exposes `[max(0, f-w), f)`. The first
+assistant query uses rotary position `f-1`. Subsequent proposal steps advance
+their own query position and apply the sliding mask to those same absolute keys.
+A bonus or replacement remains the next target input until verification consumes
+it. After partial acceptance the target restores the pre-verification checkpoint
+and replays the accepted inputs before publishing a new read. When the target
+declares multiple prepared prefill spans, capture joins their hidden rows and
+takes the publication from the last span. Gemma 4 submits each explicit
+text-only part at its absolute offset. Inputs containing media use one
+composite invocation to preserve cross-part visibility.
+
+| Consumer | State and operation |
+| --- | --- |
+| Gemma 4 external assistant | Retains read-only post-rotary target K/V. Only target positions contribute to the softmax. Proposal hidden state and sampling are private. |
+| Nemotron shared-backbone proposals and ordinary refinement, DiffusionGemma ordinary refinement | Borrow rank-local read-only cursors for one invocation. The masked block supplies transient K/V and one softmax spans both sets of keys. |
+| Gemma target layers sharing attention inside a forward | Use the publishing layer's current operands and cache. They include the current submission while verification is tentative. |
+| Muse conditioned assistants and Inkling 2 DSpark | Capture ordered features from specific layer invocations. The assistant projects those features and owns its conditioning state. |
+| Independent causal drafting | Advances an independently writable draft cache and reconciles it with the verified prefix. |
+| Embedded prediction | Owns mutable prediction state whose commit participates in the target transaction. |
+
+For scoped refinement the architecture selects K/V slots in its prepared
+`StateLayout`. Nemotron selects its decoder histories. DiffusionGemma selects
+each independently stored context history. A layer that consumes an earlier
+block's in-forward publication uses that publication. The model capability
+`refinement_attention_publishers` reports global state-slot ordinals. Partition
+selection intersects those slots with rank ownership and reindexes the local
+view. Undeclared slots expose no cursor, even when they store identical K/V
+geometry.
+
+Target-only and independently drafted batches retain the target's declared
+refinement policy in both native-score and host-score execution. Ordinary and
+controlled sessions use the same masked invocation, private refinement randomness
+and scoped read of committed history.
+
+Resident readers in the same storage domain retain tensor views. A paged read retains the
+publisher's sealed page mapping and aliases its immutable tail. The catalog
+reserves the tail's payload allowance while that mapping is live. Attention scans
+those blocks and the tail with one accumulator. A handoff between isolated
+storage domains realizes the visible interval on the target and copies it once
+per publisher per new proposal transaction. This includes separately opened
+Candle Metal contexts on the same adapter. Snapshot retention charges the
+backing, while copy accounting charges the independently copied hidden seed and
+metadata. `SpeculativeStats::attention_read_traffic` reports materialized and
+transferred K/V bytes, transport payload across all legs, and peak page, copy and
+host workspaces. The session reports the peak explicit read workspace while submitting the lane's
+prefill, proposal, refinement, verification or settlement, including discarded work.
+An online scan charges its row maxima, masses and weighted-value vectors, including
+the inputs, scaled terms and result of a merge. The separate value sweep accounts
+for its live normalization state and product accumulation. These are tensor-workspace
+bounds. Native fusion or buffer reuse can reduce physical allocation. A query cast
+outside a fused kernel contributes its promoted bytes even when no block scan runs.
+Kernel-private workspace is opaque. The synchronous reporting scope ends when the
+scheduler action returns. Submitted native work keeps its separate completion owners. Planning binds each publisher's selected scalar type and backing.
+Mixed F16, BF16 and F32 operands use F32 attention arithmetic. The assistant keeps
+the promoted attention result through its output projection. Native readers widen K/V in
+tiles of at most 32 positions when conversion is required. Paged realization reserves the
+compacted sealed slices and packed result together. It releases staging after
+both operands complete and retains admission for the result through its last
+owner. The source workspace peak includes earlier seeds held by a live draft,
+observation or recovery. A failed native settlement retains the range owners,
+packed roots and their reservations until queue recovery or safe teardown. A transfer also holds an in-flight allowance through native copy
+completion. Source backing forecasts include resident append capacity, the entire
+intersecting page or tail, and the per-publisher catalog. Continuation forecasts use
+each installed publisher's observed backing as a floor through its projected growth.
+An older continuation record without those observations has an unknown upper bound.
+Transfers use the visible row count. Only an
+observer of the specific publisher requests dense operands. A replacement must
+preserve their type and extent and applies to the assistant's private publication.
+
+The native Ring conformance test compares each rank's raw refinement scores before
+sampling against a single-rank run that concatenates retained and transient K/V
+and evaluates dense attention. It checks the draft invocation separately from
+ordinary diffusion and verification. Run it on loopback with:
+
+```sh
+cargo test -p oi-kit-inference --no-default-features --features mlx,tensor-capture,distributed --test native_execution_control pipeline_reads_rank_local_attention_during_refinement -- --ignored --nocapture
+```
+
 Embedded and external assistants use one neutral scheduling path. Architecture
 composition constructs each `SpeculativeExecutor`; the selected backend binds
 its generic caches, sampling state, queues, transfers, and completions, then
@@ -299,7 +395,10 @@ prefix during verification. The same transaction retains or rolls back cache
 state before publishing either source's accepted output.
 
 The portable shared-backbone executor uses one ordinary model and one canonical
-cache. Its masked source seeds the last committed token that still awaits cache
+cache. In a masked call the architecture receives only an invocation-scoped
+projection. The cache owner retains each cursor until the call returns. Scoped
+clones can neither append to the target nor resolve against another invocation.
+Its masked source seeds the last committed token that still awaits cache
 append, over the retained causal prefix. That seed is excluded from proposals and
 included once in verification inputs. Full-attention caches transactionally
 truncate rejected K/V; other state mechanisms replay accepted inputs in isolation. Proposal randomness belongs to the request
@@ -342,8 +441,8 @@ labeled calibration rather than claiming measured allocator peaks.
 Independent causal assistants compose ordinary target refinement through
 `TargetRefinement`. Their proposal and verification policy remains causal even
 when the target supports masked diffusion. The prepared input supplies a separate
-refinement stream; the request seed preserves the target's immutable causal
-prefix, aligned assistant prefix and paused numerical state. Refinement advances
+refinement stream; the request seed retains the aligned assistant prefix and paused numerical
+state. Each refinement invocation borrows the current target prefix. Refinement advances
 one numerical invocation at a time, and causal settlement after finalization
 advances both caches before a mode acknowledgement. Model parameters remain with
 the existing target and assistant owners.

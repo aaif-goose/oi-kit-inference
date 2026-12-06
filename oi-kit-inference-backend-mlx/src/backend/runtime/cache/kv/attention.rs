@@ -3,14 +3,14 @@
 use super::*;
 use crate::backend::nn::{
     attention::{grouped_head_product, input_score_product},
-    matrix::{BatchedDotReduction, PreparedBf16BatchedProduct},
+    matrix::BatchedDotReduction,
     ordered_bf16_attention::OrderedBf16Attention,
 };
 use crate::MlxTensor;
 use oi_kit_inference_core::cache::mechanisms::AttentionScan;
 use oi_kit_inference_nn::paged_attention::{
-    mask_columns, merge_softmax, requires_value_pass, retained_page_ranges, CausalPageVisibility,
-    SoftmaxPartial,
+    mask_columns, merge_softmax, requires_value_pass, retained_page_ranges,
+    softmax_partial_workspace, CausalPageVisibility, SoftmaxPartial,
 };
 
 pub struct KeyValueAttentionBlock {
@@ -19,6 +19,22 @@ pub struct KeyValueAttentionBlock {
     pub keys: Array,
     pub values: Array,
     pub bytes: u64,
+}
+
+fn convert_operand(
+    value: &Array,
+    dtype: Dtype,
+    workspace: &mut u64,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    let converted = value.as_dtype(dtype, stream)?;
+    if value.dtype() != dtype {
+        *workspace += converted.nbytes() as u64;
+        oi_kit_inference_core::cache::copy_profiling::record_conversion(|| {
+            converted.nbytes() as u64
+        });
+    }
+    Ok(converted)
 }
 
 impl KeyValueAttentionBlock {
@@ -38,7 +54,9 @@ impl KeyValueAttentionBlock {
 /// backend contract.
 pub struct BlockwiseAttentionAccumulator {
     queries: Array,
+    original_queries: Array,
     output_dtype: Dtype,
+    tile_workspace_peak: u64,
     scale: f32,
     softcap: Option<f32>,
     arithmetic: oi_kit_inference_nn::AttentionArithmetic,
@@ -93,7 +111,9 @@ impl BlockwiseAttentionAccumulator {
         let head_dim = queries.dim(3);
         Ok(Self {
             queries: queries.as_dtype(Dtype::Float32, stream)?,
+            original_queries: queries.clone(),
             output_dtype: queries.dtype(),
+            tile_workspace_peak: 0,
             scale,
             softcap: None,
             arithmetic: oi_kit_inference_nn::AttentionArithmetic::Fused,
@@ -150,6 +170,12 @@ impl BlockwiseAttentionAccumulator {
             ));
         }
         self.arithmetic = arithmetic;
+        let dot_dtype = if requires_value_pass(arithmetic) && self.output_dtype == Dtype::Bfloat16 {
+            Dtype::Bfloat16
+        } else {
+            Dtype::Float32
+        };
+        self.queries = self.original_queries.as_dtype(dot_dtype, stream)?;
         self.ordered = (requires_value_pass(arithmetic)
             && self.output_dtype == Dtype::Bfloat16
             && self
@@ -189,6 +215,16 @@ impl BlockwiseAttentionAccumulator {
         } else {
             AttentionScan::Online
         }
+    }
+
+    /// Peak explicit operand and recurrence workspace for one visible part of the latest block.
+    pub fn tile_workspace_peak(&self) -> u64 {
+        let query_workspace = if self.queries.dtype() == self.original_queries.dtype() {
+            0
+        } else {
+            self.queries.nbytes() as u64
+        };
+        self.tile_workspace_peak.saturating_add(query_workspace)
     }
 
     pub fn ordered_workspace_bytes(&self, page_score_bytes: u64) -> u64 {
@@ -296,6 +332,7 @@ impl BlockwiseAttentionAccumulator {
         additive_bias: Option<&Array>,
         stream: &Stream,
     ) -> Result<(), Exception> {
+        self.tile_workspace_peak = 0;
         if let Some(start) = self.retained_start {
             // Physical pages can overlap discarded logical history. Split out
             // only the permanent prefix and retained suffix before interpreting
@@ -327,23 +364,30 @@ impl BlockwiseAttentionAccumulator {
         complete_group: bool,
         stream: &Stream,
     ) -> Result<(), Exception> {
-        let scores = self.page_scores(block, additive_bias, stream)?;
+        let mut conversion_bytes = 0;
+        let scores = self.page_scores(block, additive_bias, &mut conversion_bytes, stream)?;
+        self.tile_workspace_peak = self.tile_workspace_peak.max(conversion_bytes);
         let (scores, mask) = self.mask_page_scores(scores, block, stream)?;
         if self.ordered.is_some() {
             return self.accumulate_ordered(&scores, &block.values, block.start, stream);
         }
-        let values = block.values.as_dtype(Dtype::Float32, stream)?;
-        if self.pass == 1 {
-            self.accumulate_page_values(&scores, &mask, &values, complete_group, stream)
+        let values = convert_operand(&block.values, Dtype::Float32, &mut conversion_bytes, stream)?;
+        let recurrence_workspace = if self.pass == 1 {
+            self.accumulate_page_values(&scores, &mask, &values, complete_group, stream)?
         } else {
-            self.accumulate_page_softmax(&scores, &mask, &values, complete_group, stream)
-        }
+            self.accumulate_page_softmax(&scores, &mask, &values, complete_group, stream)?
+        };
+        self.tile_workspace_peak = self
+            .tile_workspace_peak
+            .max(conversion_bytes.saturating_add(recurrence_workspace));
+        Ok(())
     }
 
     fn page_scores(
         &self,
         block: &KeyValueAttentionBlock,
         additive_bias: Option<&Array>,
+        conversion_bytes: &mut u64,
         stream: &Stream,
     ) -> Result<Array, Exception> {
         let keys = &block.keys;
@@ -374,20 +418,22 @@ impl BlockwiseAttentionAccumulator {
         } else {
             Dtype::Float32
         };
-        let keys = keys
-            .as_dtype(dot_dtype, stream)?
+        let keys = convert_operand(keys, dot_dtype, conversion_bytes, stream)?
             .swap_axes(-1, -2, stream)?;
         let mut scores = if ordered_scores {
-            let query = self.queries.as_dtype(dot_dtype, stream)?;
+            let query = &self.queries;
             let reduction =
                 BatchedDotReduction::for_scores(oi_kit_inference_nn::arithmetic::Bf16DotGeometry {
                     rows: self.query_len as u64,
                     width: self.head_dim as u64,
                     columns: self.context_end as u64,
                 });
-            let prepared =
-                PreparedBf16BatchedProduct::new(&keys, false, reduction, self.query_len, stream)?;
-            input_score_product(&query, &keys, prepared.as_ref(), reduction, stream)?
+            let scores =
+                match OrderedBf16Attention::strided_scores(query, &keys, reduction, stream)? {
+                    Some(scores) => scores,
+                    None => input_score_product(query, &keys, None, reduction, stream)?,
+                };
+            scores
                 .as_dtype(Dtype::Float32, stream)?
                 .multiply(Array::from_f32(self.scale), stream)?
                 .as_dtype(self.output_dtype, stream)?
@@ -492,7 +538,7 @@ impl BlockwiseAttentionAccumulator {
         values: &Array,
         complete_group: bool,
         stream: &Stream,
-    ) -> Result<(), Exception> {
+    ) -> Result<u64, Exception> {
         let maximum = self
             .running_max
             .as_ref()
@@ -520,6 +566,15 @@ impl BlockwiseAttentionAccumulator {
             values,
             stream,
         )?;
+        let workspace = (maximum.nbytes() as u64)
+            .saturating_add(sum.nbytes() as u64)
+            .saturating_add(
+                (product.nbytes() as u64).saturating_mul(if self.accumulator.is_some() {
+                    3
+                } else {
+                    1
+                }),
+            );
         self.accumulator = Some(match &self.accumulator {
             Some(previous) => previous.add(&product, stream)?,
             None => product,
@@ -527,7 +582,7 @@ impl BlockwiseAttentionAccumulator {
         if complete_group {
             safemlx::transforms::eval(self.accumulator.iter())?;
         }
-        Ok(())
+        Ok(workspace)
     }
 
     fn accumulate_page_softmax(
@@ -537,7 +592,7 @@ impl BlockwiseAttentionAccumulator {
         values: &Array,
         complete_group: bool,
         stream: &Stream,
-    ) -> Result<(), Exception> {
+    ) -> Result<u64, Exception> {
         let block_max = scores.max_axis(-1, true, stream)?;
         let mut weights = scores.subtract(&block_max, stream)?.exp(stream)?;
         weights = weights.multiply(effective_mask.as_dtype(Dtype::Float32, stream)?, stream)?;
@@ -550,6 +605,11 @@ impl BlockwiseAttentionAccumulator {
         } else {
             grouped_head_product(&weights, values, stream)?
         };
+        let workspace = softmax_partial_workspace(
+            block_max.nbytes() as u64,
+            block_accumulator.nbytes() as u64,
+            self.accumulator.is_some() || self.sinks.is_some(),
+        );
         match (&self.running_max, &self.running_sum, &self.accumulator) {
             (Some(old_max), Some(old_sum), Some(old_accumulator)) => {
                 let retained = SoftmaxPartial {
@@ -618,7 +678,7 @@ impl BlockwiseAttentionAccumulator {
                     .expect("blockwise attention initialized accumulator"),
             ])?;
         }
-        Ok(())
+        Ok(workspace)
     }
 
     fn accumulate_ordered(

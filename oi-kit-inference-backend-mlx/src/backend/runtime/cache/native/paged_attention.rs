@@ -18,6 +18,7 @@ struct MlxCacheAttention {
     accumulator: BlockwiseAttentionAccumulator,
     relative: Option<crate::backend::nn::relative_attention::RelativeAttentionKernel>,
     score_bytes_per_position: u64,
+    retained_read: bool,
 }
 
 impl oi_kit_inference_core::cache::mechanisms::CacheAttentionAccumulator<Array, Stream>
@@ -42,25 +43,47 @@ impl oi_kit_inference_core::cache::mechanisms::CacheAttentionAccumulator<Array, 
         retention: impl Sized + 'static,
     ) -> Result<u64, oi_kit_inference_core::BackendFailure> {
         use oi_kit_inference_core::cache::mechanisms::CacheAttentionInput;
-        let block = KeyValueAttentionBlock::unleased(
-            positions.start,
-            positions.end,
-            keys.clone(),
-            values.clone(),
-        );
-        let score_bytes = self.score_bytes_per_position * (positions.end - positions.start) as u64;
+        use safemlx::ops::indexing::TryIndexOp;
+        let length = positions.end - positions.start;
+        let tile = if self.retained_read {
+            length.min(32)
+        } else {
+            length
+        };
+        if tile <= 0 {
+            return Err(BackendFailure::invalid_input("empty attention block"));
+        }
+        let score_bytes = self.score_bytes_per_position * tile as u64;
         let mut scratch = score_bytes;
+        let mut workspace_peak = 0;
         let mut accumulate = || {
-            let bias = match (source, self.relative.as_ref()) {
-                (CacheAttentionInput::Transient, _) | (_, None) => None,
-                (_, Some(relative)) => {
-                    let bias = relative.bias(block.start, block.end, stream)?;
-                    scratch = scratch.max(relative.prepared_bytes() + 3 * bias.nbytes() as u64);
-                    Some(bias)
-                }
-            };
-            self.accumulator
-                .accumulate_with_bias(&block, bias.as_ref(), stream)?;
+            for offset in (0..length).step_by(tile as usize) {
+                let end = (offset + tile).min(length);
+                let select = |tensor: &Array| {
+                    if tile == length {
+                        Ok(tensor.clone())
+                    } else {
+                        tensor.try_index_device((.., .., offset as i32..end as i32, ..), stream)
+                    }
+                };
+                let block = KeyValueAttentionBlock::unleased(
+                    positions.start + offset,
+                    positions.start + end,
+                    select(keys)?,
+                    select(values)?,
+                );
+                let bias = match (source, self.relative.as_ref()) {
+                    (CacheAttentionInput::Transient, _) | (_, None) => None,
+                    (_, Some(relative)) => {
+                        let bias = relative.bias(block.start, block.end, stream)?;
+                        scratch = scratch.max(relative.prepared_bytes() + 3 * bias.nbytes() as u64);
+                        Some(bias)
+                    }
+                };
+                self.accumulator
+                    .accumulate_with_bias(&block, bias.as_ref(), stream)?;
+                workspace_peak = workspace_peak.max(self.accumulator.tile_workspace_peak());
+            }
             if source == CacheAttentionInput::SealedPage {
                 self.accumulator.submit()?;
             }
@@ -71,7 +94,9 @@ impl oi_kit_inference_core::cache::mechanisms::CacheAttentionAccumulator<Array, 
         } else {
             accumulate().map_err(oi_kit_inference_core::BackendFailure::from_error)?;
         }
-        Ok(scratch.saturating_add(self.accumulator.ordered_workspace_bytes(score_bytes)))
+        Ok(scratch
+            .saturating_add(workspace_peak)
+            .saturating_add(self.accumulator.ordered_workspace_bytes(score_bytes)))
     }
 
     fn finish(self, stream: &Stream) -> Result<Array, oi_kit_inference_core::BackendFailure> {
@@ -111,11 +136,32 @@ impl MlxCacheAttention {
         Ok(Self {
             accumulator,
             relative: None,
+            retained_read: false,
             score_bytes_per_position: queries.dim(0) as u64
                 * queries.dim(1) as u64
                 * queries.dim(2) as u64
                 * 4,
         })
+    }
+}
+
+impl oi_kit_inference_core::cache::mechanisms::BlockAttentionStorage for MlxCacheBackend {
+    fn block_attention(
+        operands: PagedAttentionOperands<'_, Array>,
+        geometry: PagedAttentionGeometry,
+        stream: &Stream,
+    ) -> Result<impl CacheAttentionAccumulator<Array, Stream>, BackendFailure> {
+        MlxCacheAttention::new(operands, geometry, stream).map_err(BackendFailure::from_error)
+    }
+    fn read_only_block_attention(
+        operands: PagedAttentionOperands<'_, Array>,
+        geometry: PagedAttentionGeometry,
+        stream: &Stream,
+    ) -> Result<impl CacheAttentionAccumulator<Array, Stream>, BackendFailure> {
+        let mut kernel = MlxCacheAttention::new(operands, geometry, stream)
+            .map_err(BackendFailure::from_error)?;
+        kernel.retained_read = true;
+        Ok(kernel)
     }
 }
 
@@ -127,14 +173,6 @@ impl PagedKeyValueStorage for MlxCacheBackend {
         oi_kit_inference_nn::Error,
     > {
         crate::backend::nn::memory::describe(invocation)
-    }
-
-    fn paged_attention(
-        operands: PagedAttentionOperands<'_, Array>,
-        geometry: PagedAttentionGeometry,
-        stream: &Stream,
-    ) -> Result<impl CacheAttentionAccumulator<Array, Stream>, BackendFailure> {
-        MlxCacheAttention::new(operands, geometry, stream).map_err(BackendFailure::from_error)
     }
 
     fn paged_relative_attention(

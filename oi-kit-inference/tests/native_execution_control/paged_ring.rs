@@ -11,7 +11,125 @@ use std::time::Duration;
 #[path = "../native_ring/workers.rs"]
 mod workers;
 
+use oi_kit_inference_core::decoding::AttentionInvocation;
+use oi_kit_inference_runtime::speculative::conformance;
+
+type ScoreTrace = (Vec<Vec<f32>>, Vec<(AttentionInvocation, Vec<f32>)>);
+
 const ARTIFACT: &str = "OI_KIT_INFERENCE_PAGED_RING_ARTIFACT";
+
+#[test]
+#[ignore = "opens MLX Ring ranks on loopback"]
+fn pipeline_reads_rank_local_attention_during_refinement() {
+    let (target, adapter) = speculative::shared_target::artifacts();
+    let reference = conformance::record(true, || {
+        speculative::shared_target::exercise(
+            &target.0,
+            &adapter.0,
+            &MlxBackendFactory::default(),
+            None,
+        )
+    });
+    let path = target.0.join("reference-scores.json");
+    std::fs::write(&path, serde_json::to_vec(&reference).unwrap()).unwrap();
+    for (tp, pp) in [(1, 2), (2, 1), (2, 2)] {
+        workers::run_ranks(
+            tp * pp,
+            "paged_ring::shared_read_worker",
+            Duration::from_secs(90),
+            |command, _| {
+                command
+                    .env(ARTIFACT, &target.0)
+                    .env("OI_KIT_SHARED_READ_ADAPTER", &adapter.0)
+                    .env("OI_KIT_SHARED_READ_TP", tp.to_string())
+                    .env("OI_KIT_SHARED_READ_PP", pp.to_string());
+            },
+        );
+        for rank in 0..tp * pp {
+            println!(
+                "{}",
+                std::fs::read_to_string(target.0.join(format!("scores-{tp}-{pp}-{rank}"))).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_read_worker() {
+    let Some(adapter) = std::env::var_os("OI_KIT_SHARED_READ_ADAPTER") else {
+        return;
+    };
+    let target = std::env::var_os(ARTIFACT).unwrap();
+    let rank = std::env::var("MLX_RANK").unwrap().parse().unwrap();
+    let tp = std::env::var("OI_KIT_SHARED_READ_TP")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let pp = std::env::var("OI_KIT_SHARED_READ_PP")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let topology = ParallelTopology::new(tp, pp, 1, 1).unwrap();
+    let parallel = parallel_request(topology, rank);
+    let factory = MlxBackendFactory::default().with_world_backend("ring".parse().unwrap());
+    let (targets, canvases) = conformance::record(false, || {
+        speculative::shared_target::exercise(
+            Path::new(&target),
+            Path::new(&adapter),
+            &factory,
+            Some(parallel),
+        )
+    });
+    let (reference_targets, reference_canvases): ScoreTrace = serde_json::from_slice(
+        &std::fs::read(Path::new(&target).join("reference-scores.json")).unwrap(),
+    )
+    .unwrap();
+    let max_error = |actual: &[f32], expected: &[f32]| {
+        assert_eq!(actual.len(), expected.len());
+        actual
+            .iter()
+            .zip(expected)
+            .map(|(&a, &b)| {
+                assert!(a.is_finite() && b.is_finite());
+                (a - b).abs()
+            })
+            .fold(0., f32::max)
+    };
+    assert_eq!(targets.len(), 6);
+    assert_eq!(targets.len(), reference_targets.len());
+    let mut target_error = 0f32;
+    for (row, reference) in targets.iter().zip(&reference_targets) {
+        assert_eq!(row.len(), 64);
+        target_error = target_error.max(max_error(row, reference));
+    }
+    assert_eq!(canvases.len(), 5);
+    assert_eq!(canvases.len(), reference_canvases.len());
+    let mut proposal_scores = 0;
+    let mut proposal_error = 0f32;
+    let mut canvas_error = 0f32;
+    for ((invocation, scores), (expected_invocation, dense)) in
+        canvases.iter().zip(&reference_canvases)
+    {
+        assert_eq!(invocation, expected_invocation);
+        assert_eq!(scores.len(), 3 * 64);
+        let error = max_error(scores, dense);
+        if *invocation == AttentionInvocation::DRAFT {
+            proposal_scores += scores.len();
+            proposal_error = proposal_error.max(error);
+        }
+        canvas_error = canvas_error.max(error);
+    }
+    assert_eq!(proposal_scores, 192);
+    let summary = format!(
+        "TP{tp}/PP{pp} rank {rank}: 384 target scores max error {target_error}, {proposal_scores} raw draft scores max error {proposal_error}, 960 refinement scores max error {canvas_error}"
+    );
+    assert!(target_error < 2e-5 && canvas_error < 2e-5, "{summary}");
+    std::fs::write(
+        Path::new(&target).join(format!("scores-{tp}-{pp}-{rank}")),
+        summary,
+    )
+    .unwrap();
+}
 
 #[test]
 #[ignore = "opens a two-rank MLX Ring on loopback"]
@@ -33,18 +151,7 @@ fn paged_fork_worker() {
     };
     let rank: usize = std::env::var("MLX_RANK").unwrap().parse().unwrap();
     let topology = ParallelTopology::new(2, 1, 1, 1).unwrap();
-    let parallel = ParallelLoadRequest::new(
-        ParallelRankTopology::new(topology, rank).unwrap(),
-        PipelineWireContract::new(PipelineActivationDtype::Float32),
-        1,
-        32,
-        CommunicationCompletionPolicy::new(
-            Duration::from_secs(20),
-            CompletionCancellationMode::QuarantineUntilComplete,
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let parallel = parallel_request(topology, rank);
     let plan = ExecutionPlan::fully_resident(
         oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap(),
     )
@@ -124,4 +231,19 @@ fn paged_fork_worker() {
         run.step(|_| ControlFlow::Continue(())).unwrap();
         assert_eq!(run.token_ids(), [1, 2], "rank {rank}");
     }
+}
+
+fn parallel_request(topology: ParallelTopology, rank: usize) -> ParallelLoadRequest {
+    ParallelLoadRequest::new(
+        ParallelRankTopology::new(topology, rank).unwrap(),
+        PipelineWireContract::new(PipelineActivationDtype::Float32),
+        1,
+        32,
+        CommunicationCompletionPolicy::new(
+            Duration::from_secs(20),
+            CompletionCancellationMode::QuarantineUntilComplete,
+        )
+        .unwrap(),
+    )
+    .unwrap()
 }

@@ -1589,6 +1589,10 @@ pub(crate) fn expand_attention_heads(
     if heads == 0 || target == 0 || !target.is_multiple_of(heads) {
         candle_core::bail!("invalid grouped-query attention head counts");
     }
+    // Candle materializes the broadcast when reshaping these noncontiguous strides.
+    oi_kit_inference_core::cache::copy_profiling::record_pack(|| {
+        (batch * target * sequence * features * value.dtype().size_in_bytes()) as u64
+    });
     value
         .unsqueeze(2)?
         .broadcast_as((batch, heads, target / heads, sequence, features))?
@@ -1717,13 +1721,7 @@ fn attend_expanded(
     } else {
         dtype
     };
-    let bf16_cpu = dtype == DType::BF16
-        && queries.device().is_cpu()
-        && arithmetic != AttentionArithmetic::Float32;
-    let ordered_bf16 = bf16_cpu
-        || (dtype == DType::BF16
-            && arithmetic == AttentionArithmetic::InputScores
-            && crate::matmul::supports_ordered_metal(queries));
+    let ordered_bf16 = crate::matmul::ordered_bf16_attention(queries, arithmetic);
     let input_scores = ordered_bf16 || arithmetic == AttentionArithmetic::InputScores;
     let arm_f32 = crate::float_cpu::applies(queries);
     let product: fn(&NativeTensor, &NativeTensor, bool) -> candle_core::Result<NativeTensor> =

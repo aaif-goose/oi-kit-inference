@@ -63,8 +63,11 @@ impl DecoderDeclaration {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let state = StateLayout::new(cache_layout_with_attention_geometry(config, geometry)?)
-            .map_err(Error::backend)?;
+        let state = declared_state_layout(
+            config,
+            cache_layout_with_attention_geometry(config, geometry)?,
+        )
+        .map_err(Error::backend)?;
         let declaration = Self {
             identity: config.architecture_fingerprint(),
             statics,
@@ -199,8 +202,9 @@ impl DecoderDeclaration {
                     .ok_or_else(|| Error::backend("local decoder state has an undeclared owner"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let state = StateLayout::new(cache_layout_with_attention_geometry(config, heads)?)
-            .map_err(Error::backend)?;
+        let state =
+            declared_state_layout(config, cache_layout_with_attention_geometry(config, heads)?)
+                .map_err(Error::backend)?;
         let projection = DecoderLocalProjection { blocks, state };
         // Shared invocations must retain compatible projected parameter geometry.
         oi_kit_inference_nn::validate_logical_parameter_scope(&projection.logical_parameters()?)

@@ -308,6 +308,7 @@ where
             .as_ref()
             .map_or(seed.clone(), |state| seed.maximum(&state.current_state));
         let continuation = SpeculativeContinuationMemoryPlan {
+            publication_backing: native.publication_backing,
             additional_tokens,
             settlement_input_tokens: request.forecast_mode_settlement_positions(),
             target: target_state,

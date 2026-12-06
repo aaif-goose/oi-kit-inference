@@ -507,6 +507,7 @@ pub(crate) use execution_context::CacheWorkerRegistration;
 mod acquisition;
 mod io;
 mod lifecycle;
+pub(crate) use lifecycle::catalog_metadata_bytes;
 mod persistence;
 pub(crate) mod prompt_cache;
 mod reporting;

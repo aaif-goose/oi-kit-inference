@@ -378,9 +378,109 @@ impl SpeculativeCapability {
     }
 }
 
+/// Temporary operands required by a settled copy between two native storage domains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionCopyLayout {
+    /// The native copy writes its destination directly.
+    #[default]
+    Direct,
+    /// The source must first compact the selected operand.
+    Compact,
+    /// Source compaction and a separate host bounce buffer coexist during transfer.
+    CompactViaHost,
+    /// Compaction followed by a download through a size-classed native readback buffer.
+    CompactReadback,
+    /// The native readback buffer and host tensor coexist before the second transport leg.
+    CompactReadbackViaHost,
+}
+impl AttentionCopyLayout {
+    /// Additional source allocation for one operand.
+    pub fn source_bytes(self, bytes: u64) -> u64 {
+        match self {
+            Self::Direct => 0,
+            Self::CompactReadback | Self::CompactReadbackViaHost if bytes > 0 => {
+                bytes.checked_next_power_of_two().unwrap_or(u64::MAX)
+            }
+            _ => bytes,
+        }
+    }
+    /// New host workspace admitted for one operand. The backend allocator owns previously pooled capacity.
+    pub fn host_bytes(self, bytes: u64) -> u64 {
+        let readback =
+            if bytes > 0 && matches!(self, Self::CompactReadback | Self::CompactReadbackViaHost) {
+                bytes.checked_next_power_of_two().unwrap_or(u64::MAX)
+            } else {
+                0
+            };
+        readback.saturating_add(self.extra_leg_bytes(bytes))
+    }
+
+    /// Payload that crosses the additional leg when a host tensor bridges two devices.
+    pub fn extra_leg_bytes(self, bytes: u64) -> u64 {
+        if matches!(self, Self::CompactViaHost | Self::CompactReadbackViaHost) {
+            bytes
+        } else {
+            0
+        }
+    }
+}
+
+/// Native scan scratch and K/V payload realized by the target-to-assistant handoff.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttentionReadTraffic {
+    /// Peak reported read workspace, including block scans and explicit query promotions.
+    /// Opaque kernel internals are excluded. Absent when neither a scan nor a
+    /// promotion reports bytes, and in handoff projections.
+    pub peak_scan_scratch_bytes: Option<u64>,
+    /// Largest simultaneous source allocation for compacted slices and dense operands.
+    pub peak_source_workspace_bytes: u64,
+    /// Largest source compaction allocation during a native transfer.
+    pub peak_copy_workspace_bytes: u64,
+    /// Largest admitted incremental host workspace during a native transfer.
+    pub peak_host_staging_bytes: u64,
+    /// Logical bytes submitted to the transfer legs, including both legs of a host bounce.
+    pub transport_bytes: u64,
+    /// Logical bytes realized from block-addressed storage for a dense handoff.
+    pub materialized_bytes: u64,
+    /// Logical K/V payload copied into a distinct native storage domain.
+    pub transferred_bytes: u64,
+}
+
+impl AttentionReadTraffic {
+    fn record_submission(&mut self, traffic: Self, peak: Option<u64>) {
+        self.accumulate(traffic);
+        self.peak_scan_scratch_bytes = self.peak_scan_scratch_bytes.max(peak);
+    }
+
+    /// Adds completed handoffs, including discarded draft work.
+    pub fn accumulate(&mut self, other: Self) {
+        self.peak_scan_scratch_bytes = self
+            .peak_scan_scratch_bytes
+            .max(other.peak_scan_scratch_bytes);
+        self.peak_source_workspace_bytes = self
+            .peak_source_workspace_bytes
+            .max(other.peak_source_workspace_bytes);
+        self.peak_copy_workspace_bytes = self
+            .peak_copy_workspace_bytes
+            .max(other.peak_copy_workspace_bytes);
+        self.peak_host_staging_bytes = self
+            .peak_host_staging_bytes
+            .max(other.peak_host_staging_bytes);
+        self.transport_bytes = self.transport_bytes.saturating_add(other.transport_bytes);
+        self.materialized_bytes = self
+            .materialized_bytes
+            .saturating_add(other.materialized_bytes);
+        self.transferred_bytes = self
+            .transferred_bytes
+            .saturating_add(other.transferred_bytes);
+    }
+}
+
 /// Statistics collected from one speculative sequence.
 #[derive(Debug, Clone, Default)]
 pub struct SpeculativeStats {
+    attention_read_traffic: AttentionReadTraffic,
     /// Relationship between the request's target and draft execution placements.
     execution_topology: SpeculativeExecutionTopology,
     /// Target tokens evaluated during prefill and verification.
@@ -444,6 +544,11 @@ pub struct SpeculativeStats {
 }
 
 impl SpeculativeStats {
+    /// K/V materialization and transfer charged when acquiring committed reads.
+    pub const fn attention_read_traffic(&self) -> AttentionReadTraffic {
+        self.attention_read_traffic
+    }
+
     // Candidate counters include prior rounds. Only newly accepted lengths are
     // staged, so a failed verification leaves the request's history intact.
     fn stage_round(&self) -> Self {
@@ -942,6 +1047,7 @@ pub trait SpeculativeExecutor {
     /// in `state`; neither canonical cache nor target sampling may advance.
     fn refine_block<'a>(
         &mut self,
+        _cache: &Self::Cache,
         _state: &mut Self::TargetState,
         _next_logits: &Self::Logits,
         _committed: &[u32],
@@ -1149,6 +1255,11 @@ pub trait SpeculativeExecutor {
         usize::MAX
     }
 
+    /// Drains completed attention handoffs for the current scheduler action.
+    fn take_attention_read_traffic(&mut self) -> AttentionReadTraffic {
+        AttentionReadTraffic::default()
+    }
+
     /// Enables optional component telemetry.
     fn set_telemetry_enabled(&mut self, _enabled: bool) {}
 
@@ -1182,6 +1293,7 @@ pub trait SpeculativeExecutor {
     /// executing drafting or advancing proposal randomness.
     fn begin_proposal<'a>(
         &mut self,
+        _cache: &Self::Cache,
         state: &Self::TargetState,
         last_token: u32,
         proposal_capacity: usize,
@@ -2925,7 +3037,7 @@ pub fn settle_committed_suffix<'a, E: SpeculativeExecutor + 'a>(
             .map_err(SpeculativeDriverError::Output);
         coordination::ready_result(executor, observed, context)?;
         let draft = executor
-            .begin_proposal(state, first, 0, context)
+            .begin_proposal(cache, state, first, 0, context)
             .map_err(SpeculativeDriverError::Backend);
         let draft = coordination::ready_result(executor, draft, context)?;
         let submitted = executor
@@ -3918,6 +4030,7 @@ where
             let origin = self.activation_origin(executor, false);
             let refined = with_activation_origin(executor, origin, |executor| {
                 executor.refine_block(
+                    &mut self.cache,
                     self.target_state.as_mut().expect("ready target seed"),
                     self.next_logits.as_ref().expect("settled causal row"),
                     pinned,
@@ -4200,7 +4313,7 @@ where
                 .as_ref()
                 .expect("ready request has target state");
             let state = with_activation_origin(executor, origin, |executor| {
-                executor.begin_proposal(target_state, last, target_count, context)
+                executor.begin_proposal(&self.cache, target_state, last, target_count, context)
             })
             .map_err(SpeculativeDriverError::Backend);
             SpeculativeDraftBlock {
@@ -4868,10 +4981,15 @@ where
                 let origin = executor
                     .requires_activation_origin()
                     .then(|| SpeculativeActivationOrigin::new(id, &[], false));
-                let prefilling = with_activation_origin(executor, origin, |executor| {
-                    executor.prefill(input, cache, context)
-                })
-                .map_err(SpeculativeDriverError::Backend);
+                let (prefilling, peak) = oi_kit_inference_nn::AttentionScanScratch::measure(|| {
+                    with_activation_origin(executor, origin, |executor| {
+                        executor.prefill(input, cache, context)
+                    })
+                    .map_err(SpeculativeDriverError::Backend)
+                });
+                stats
+                    .attention_read_traffic
+                    .record_submission(executor.take_attention_read_traffic(), peak);
                 let telemetry = executor.take_telemetry();
                 let prefill = match coordination::ready_result(executor, prefilling, context) {
                     Ok(prefill) => prefill,
@@ -4908,7 +5026,7 @@ where
                 });
                 return Ok(id);
             }
-            let attempt = (|| {
+            let (attempt, peak) = oi_kit_inference_nn::AttentionScanScratch::measure(|| {
                 let computed = (|| {
                     let origin = executor
                         .requires_activation_origin()
@@ -4992,7 +5110,10 @@ where
                     cancelled,
                     submission_to_first_token,
                 ))
-            })();
+            });
+            stats
+                .attention_read_traffic
+                .record_submission(executor.take_attention_read_traffic(), peak);
             let telemetry = executor.take_telemetry();
             let (
                 evaluated_tokens,
@@ -5212,7 +5333,13 @@ where
                 request.runtime.cancellation().cancel();
                 request.request_cancellation()?;
             }
-            let changed = request.settle_requested_mode(executor, self.schedule.options(), context);
+            let (changed, peak) = oi_kit_inference_nn::AttentionScanScratch::measure(|| {
+                request.settle_requested_mode(executor, self.schedule.options(), context)
+            });
+            request
+                .stats
+                .attention_read_traffic
+                .record_submission(executor.take_attention_read_traffic(), peak);
             let telemetry = executor.take_telemetry();
             if changed.is_ok() {
                 telemetry.record(&mut request.stats);
@@ -5326,7 +5453,7 @@ where
         };
         self.stats.turns += 1;
         self.requests[index].stats.scheduler_turns += 1;
-        let completed = (|| {
+        let (completed, peak) = oi_kit_inference_nn::AttentionScanScratch::measure(|| {
             match action {
                 SpeculativeAction::SubmitVerification(index) => {
                     self.requests[index].submit_verification(executor, context)?;
@@ -5375,7 +5502,11 @@ where
                 }
             }
             Ok(true)
-        })();
+        });
+        self.requests[index]
+            .stats
+            .attention_read_traffic
+            .record_submission(executor.take_attention_read_traffic(), peak);
         let telemetry = executor.take_telemetry();
         let result = crate::run_preparation::finish_preparation(
             stage,
@@ -5886,6 +6017,7 @@ mod tests {
         }
         fn refine_block<'a>(
             &mut self,
+            _cache: &Self::Cache,
             _: &mut usize,
             _: &Vec<f32>,
             committed: &[u32],
@@ -5965,6 +6097,7 @@ mod tests {
 
         fn begin_proposal<'a>(
             &mut self,
+            _cache: &Self::Cache,
             _: &Self::TargetState,
             last_token: u32,
             _: usize,
@@ -7262,7 +7395,9 @@ mod tests {
                 trace: Some(trace.clone()),
                 ..Default::default()
             };
-            let mut draft = executor.begin_proposal(&2, 5, 2, ()).unwrap();
+            let mut draft = executor
+                .begin_proposal(&mut vec![4, 5], &2, 5, 2, ())
+                .unwrap();
             let proposals = propose_block(
                 &mut executor,
                 &sampler,
@@ -7339,7 +7474,9 @@ mod tests {
             ..Default::default()
         };
         let mut cache = vec![4, 5];
-        let mut draft = executor.begin_proposal(&2, 5, 2, ()).unwrap();
+        let mut draft = executor
+            .begin_proposal(&mut vec![4, 5], &2, 5, 2, ())
+            .unwrap();
         let proposals = propose_block(
             &mut executor,
             &MockSampling::default(),
@@ -7475,7 +7612,9 @@ mod tests {
     fn portable_driver_proposes_and_resolves_acceptance_and_replacement() {
         let mut executor = MockExecutor::default();
         let sampler = MockSampling::default();
-        let mut draft = executor.begin_proposal(&2, 5, 2, ()).unwrap();
+        let mut draft = executor
+            .begin_proposal(&mut vec![4, 5], &2, 5, 2, ())
+            .unwrap();
         let proposals = propose_block(
             &mut executor,
             &sampler,
@@ -7893,7 +8032,7 @@ mod tests {
                 ..MockExecutor::default()
             };
             let mut cache = vec![4, 5];
-            let state = executor.begin_proposal(&0, 5, 0, ()).unwrap();
+            let state = executor.begin_proposal(&mut cache, &0, 5, 0, ()).unwrap();
             let pending = submit_verification_transaction(
                 &mut executor,
                 &mut cache,
@@ -8170,6 +8309,7 @@ mod tests {
 
         fn begin_proposal<'a>(
             &mut self,
+            _cache: &Self::Cache,
             _: &Self::TargetState,
             last_token: u32,
             _: usize,
@@ -9511,6 +9651,8 @@ pub enum SpeculativeMechanism {
     Randomness,
     /// Architecture-shaped prediction or assistant state storage.
     StateStorage,
+    /// Attention over a retained publication of committed target keys and values.
+    RetainedAttention,
     /// Placement and residency of materialized payload and mutable speculative state.
     StorageResidency,
     /// Exact completion retaining submitted resources.
@@ -9529,6 +9671,8 @@ pub enum SpeculativeMechanism {
     Publication,
     /// Ordered handoff between distinct queues on one device.
     SameDeviceHandoff,
+    /// Tensor storage can be queried from a separately opened context on the same device.
+    SameDeviceAttentionBorrow,
     /// Shape- and dtype-preserving transfer between devices.
     CrossDeviceTransfer,
 }

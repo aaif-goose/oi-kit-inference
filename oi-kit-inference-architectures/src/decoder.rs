@@ -531,6 +531,11 @@ impl BlockParameterFields<'_> {
 
 /// Geometry and policy required by the shared decoder mechanics.
 pub trait Config: 'static {
+    /// Decoder slots read by a refinement canvas alongside its transient keys and values.
+    fn refinement_reads_attention(&self, _layer: usize) -> bool {
+        false
+    }
+
     /// Stable architecture family used by persistence identity.
     fn model_family(&self) -> &'static str;
     /// Stable normalized model identity.
@@ -1119,7 +1124,15 @@ pub fn cache_layout<C: Config>(config: &C) -> Result<LayerSchedule<LayerCachePol
 /// Declares the complete mutable-state geometry consumed by either resident
 /// or bounded-residency execution.
 pub fn state_layout<C: Config>(config: &C) -> Result<StateLayout, Error> {
-    StateLayout::new(cache_layout(config)?).map_err(Error::backend)
+    declared_state_layout(config, cache_layout(config)?).map_err(Error::backend)
+}
+
+pub(crate) fn declared_state_layout<C: Config>(
+    config: &C,
+    cache: LayerSchedule<LayerCachePolicy>,
+) -> Result<StateLayout, oi_kit_inference_runtime::StateError> {
+    let publishers = (0..cache.len()).filter(|&layer| config.refinement_reads_attention(layer));
+    StateLayout::new(cache)?.with_refinement_attention_reads(publishers)
 }
 
 /// Complete planner-derived construction geometry for one shared decoder rank.
@@ -1174,7 +1187,8 @@ impl<C: Config> LocalGeometry<C> {
             config.vocabulary_size(),
             config.tie_word_embeddings(),
         )?;
-        let expected = StateLayout::new(
+        let expected = declared_state_layout(
+            config,
             cache_layout_with_attention_geometry(
                 config,
                 self.blocks
@@ -1337,7 +1351,8 @@ where
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| ParallelPlanError::InvalidGroup(error.to_string()))?;
-    let state_layout = StateLayout::new(
+    let state_layout = declared_state_layout(
+        config,
         cache_layout_with_attention_geometry(config, geometry)
             .map_err(|error| ParallelPlanError::InvalidGroup(error.to_string()))?,
     )
@@ -6274,7 +6289,8 @@ where
             physical.remove(&owner).expect("localized physical owner"),
         );
     }
-    let complete_state_layout = StateLayout::new(
+    let complete_state_layout = declared_state_layout(
+        config,
         cache_layout_with_attention_geometry(config, attention_geometry)
             .map_err(|error| ParallelPlanError::InvalidGroup(error.to_string()))?,
     )

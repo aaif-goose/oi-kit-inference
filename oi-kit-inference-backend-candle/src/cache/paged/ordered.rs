@@ -164,10 +164,15 @@ impl OrderedCpuAttention {
                         .map_err(Error::from)?;
                     self.value_lanes.resize(length, 0.);
                 }
-                let values = values
-                    .flatten_all()
-                    .and_then(|array| array.to_vec1::<f32>())
-                    .map_err(Error::other_source)?;
+                let (storage, layout) = values.storage_and_layout();
+                let candle_core::Storage::Cpu(candle_core::CpuStorage::F32(values)) = &*storage
+                else {
+                    return Err(Error::backend(
+                        "ordered value reduction requires F32 CPU storage",
+                    ));
+                };
+                let strides = layout.stride();
+                let base = layout.start_offset();
                 self.value_lanes
                     .par_chunks_exact_mut(stride)
                     .zip(&self.maxima)
@@ -189,18 +194,21 @@ impl OrderedCpuAttention {
                         if !inverse.is_finite() {
                             return;
                         }
-                        let values = &values[row / queries * width * features..];
-                        for (column, (&score, values)) in
-                            scores.iter().zip(values.chunks_exact(features)).enumerate()
-                        {
+                        let head = row / queries;
+                        let head_base =
+                            base + (head / heads) * strides[0] + (head % heads) * strides[1];
+                        for (column, &score) in scores.iter().enumerate() {
+                            let token = head_base + column * strides[2];
                             let probability = mode.exp(score - max) * inverse;
                             let position = start + column;
                             match mode {
                                 OrderedCpuMode::ArmFloat => {
                                     let lane = position % lanes;
                                     let accumulators = &mut output[lane * features..][..features];
-                                    for (accumulator, &value) in accumulators.iter_mut().zip(values)
+                                    for (feature, accumulator) in
+                                        accumulators.iter_mut().enumerate()
                                     {
+                                        let value = values[token + feature * strides[3]];
                                         *accumulator = probability.mul_add(value, *accumulator);
                                     }
                                 }
@@ -208,8 +216,10 @@ impl OrderedCpuAttention {
                                     let probability = half::bf16::from_f32(probability).to_f32();
                                     let lane = value_page.lane(column);
                                     let accumulators = &mut output[lane * features..][..features];
-                                    for (accumulator, &value) in accumulators.iter_mut().zip(values)
+                                    for (feature, accumulator) in
+                                        accumulators.iter_mut().enumerate()
                                     {
+                                        let value = values[token + feature * strides[3]];
                                         *accumulator += probability * value;
                                     }
                                 }

@@ -19,10 +19,15 @@ pub mod codebooks;
 
 mod indexed_attention;
 mod read_only_attention;
+mod retained_attention;
 pub use indexed_attention::{
     compact_indexed_positions, decode_indexed_positions, IndexedAttentionInput, LocalAttentionInput,
 };
 pub use read_only_attention::{ReadOnlyAttentionCache, ReadOnlyCache};
+pub use retained_attention::{
+    AttentionHistory, AttentionRealizationUsage, AttentionRow, AttentionScanScratch,
+    AttentionTransferPool, DenseAttention, DenseAttentionCosts, RetainedAttention,
+};
 
 mod clipped_linear;
 pub use clipped_linear::{ClippedLinearSpec, LinearClippingSpec};
@@ -4763,6 +4768,20 @@ impl<T: Tensor> AttentionRequest<'_, T> {
 
 /// Backend-native key/value cache operations required by attention.
 pub trait AttentionCache<T: Tensor> {
+    /// Binds the exact immutable history visible at the last submitted input.
+    /// Contiguous publishers supply the completed append's operands, including
+    /// the first key still visible to a query at offset minus one.
+    fn retain_attention(
+        &self,
+        _keys: &T,
+        _values: &T,
+        _context: &T::Context,
+    ) -> Result<RetainedAttention<T>, Error> {
+        Err(Error::backend(
+            "cache lacks immutable attention publications",
+        ))
+    }
+
     /// Installed retained history length, when the storage owner can observe it.
     /// An absolute offset is not a retained length for sliding/paged caches.
     fn memory_retained_positions(&self) -> Option<u64> {
@@ -5761,6 +5780,16 @@ pub trait NeuralBackend: Sized + 'static {
             "pooled-mask gathering is not implemented by this backend",
         ))
     }
+    /// One projected query over immutable resident K/V. Backends can consume grouped
+    /// heads and strided cache views directly without packing the published prefix.
+    fn retained_attention(
+        request: AttentionRequest<'_, Self::Tensor>,
+        context: &<Self::Tensor as Tensor>::Context,
+        _scratch: &AttentionScanScratch,
+    ) -> Result<Self::Tensor, Error> {
+        Self::attention_with_sinks(request, context)
+    }
+
     /// Runs dense attention with optional learned per-head sink logits.
     fn attention_with_sinks(
         request: AttentionRequest<'_, Self::Tensor>,

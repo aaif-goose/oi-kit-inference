@@ -190,6 +190,9 @@ pub struct EmbeddedContinuationMemoryPlan {
 /// Settled, horizon-specific observations for a speculative lane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeculativeContinuationMemoryPlan {
+    /// Physical bytes held by each installed target attention publisher on its source placement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publication_backing: Vec<(oi_kit_inference_core::AttentionPolicy, u64)>,
     /// Requested additional committed decisions; this does not change the run limit.
     pub additional_tokens: u64,
     /// Already committed input awaiting append for an admitted mode change.
@@ -737,6 +740,19 @@ fn estimate_speculative_inner(
             let execution_pool = t.is_some_and(|p| !p.executions.is_empty())
                 || d.is_some_and(|(_, p)| !p.executions.is_empty())
                 || conditioned_pool.is_some();
+            let source_backing = |assistant: &ConditionedAssistantMemoryPlan, frontier| {
+                let installed = continuation.map_or(0, |c| c.target.current_positions);
+                let bytes = assistant.topology.body.publication_backing_bytes(
+                    if start { installed } else { frontier },
+                    target.prefill_chunk_tokens.max(width),
+                    installed,
+                    continuation.map_or(&[][..], |c| c.publication_backing.as_slice()),
+                )?;
+                Ok::<_, CapabilityError>(bytes.map_or_else(
+                    || MemoryBytes::unknown("installed publisher backing is unavailable"),
+                    |bytes| MemoryBytes::estimated(0, bytes, "immutable publication backing, append capacity and retained publisher catalogs"),
+                ))
+            };
             if let Some(assistant) = conditioned_pool {
                 if assistant.native_workspace.upper_bytes.is_none() {
                     result
@@ -764,12 +780,24 @@ fn estimate_speculative_inner(
                     if prefill { positions } else { width },
                     vocabulary,
                 )?;
+                let features = if t.is_some_and(|p| !p.executions.is_empty()) {
+                    features.add(&source_backing(assistant, context_positions)?)?
+                } else {
+                    features
+                };
                 let state = match installed {
                     Some(state) if start => state.current_state.maximum(&logical),
                     Some(state) => state.peak_state.add(&logical)?,
                     None => logical,
                 };
                 p.persistent_state = p.persistent_state.add(&state)?;
+                if !start && !prefill {
+                    p.staging = p.staging.add(&interval(
+                        &assistant.proposal_copy(positions)?,
+                        add(1, lookahead)?,
+                        "destination K/V leases of active and optimistic proposals",
+                    )?)?;
+                }
                 p.retained_input = p.retained_input.add(&features)?;
                 if !start {
                     p.workspace = p.workspace.add(&interval(
@@ -787,6 +815,27 @@ fn estimate_speculative_inner(
                         .add(&interval(&features, copies, "conditioned target capture views/copies through commitment and rollback")?)?;
                 }
             }
+            if stage == MemoryPhase::SpeculativeDraft && t.is_some_and(|p| !p.executions.is_empty())
+            {
+                if let Some(assistant) = &plan.conditioned {
+                    p.staging = p.staging.add(&assistant.handoff_workspace(
+                        positions,
+                        u64::from(target.scalar_bytes.get()),
+                        false,
+                    )?)?;
+                }
+            }
+            if stage == MemoryPhase::SpeculativeDraft
+                && matches!(pool.domain, MemoryDomain::Host | MemoryDomain::Unified)
+            {
+                if let Some(assistant) = &plan.conditioned {
+                    p.staging = p.staging.add(&assistant.handoff_workspace(
+                        positions,
+                        u64::from(target.scalar_bytes.get()),
+                        true,
+                    )?)?;
+                }
+            }
             // Pending context belongs to the target state. A separate assistant
             // pool's transfer envelope cannot pay for the source backing or its
             // rollback copies. Shared pools already include these charges above.
@@ -798,7 +847,9 @@ fn estimate_speculative_inner(
                 } else {
                     positions
                 };
-                let features = assistant.captured_features(capture_positions)?;
+                let features = assistant
+                    .captured_features(capture_positions)?
+                    .add(&source_backing(assistant, capture_positions)?)?;
                 p.retained_input = p.retained_input.add(&features)?;
                 if !start {
                     let copies = if prefill {

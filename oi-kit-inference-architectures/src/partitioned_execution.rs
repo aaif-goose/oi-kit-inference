@@ -1056,7 +1056,7 @@ where
         .collect::<Result<Vec<_>, String>>()?;
     let cache = crate::decoder::cache_layout_with_attention_geometry(args, geometry)
         .map_err(|error| error.to_string())?;
-    oi_kit_inference_runtime::StateLayout::new(cache).map_err(|error| error.to_string())
+    crate::decoder::declared_state_layout(args, cache).map_err(|error| error.to_string())
 }
 
 fn dense_decoder_partitioned_state_layout<C>(

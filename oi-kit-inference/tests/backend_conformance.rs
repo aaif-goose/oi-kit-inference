@@ -907,6 +907,7 @@ impl ModelCapabilitySession<MockBackend> for MockSession {
         runtime: &ModelRuntime<MockBackend, Self>,
     ) -> Result<ModelCapabilities, CapabilityError> {
         Ok(ModelCapabilities {
+            refinement_attention_publishers: Vec::new(),
             effective_model_type: "mistral".into(),
             native_max_context: Observed::exact(1024, "mock configuration"),
             effective_max_context: runtime.session().effective_context.clone(),
@@ -1574,6 +1575,7 @@ impl SpeculativeExecutor for MockSpeculativeExecutor {
         };
         Ok(Some(
             oi_kit_inference_core::speculative::SpeculativeContinuationObservation {
+                publication_backing: Vec::new(),
                 target: state.clone(),
                 draft: (!self.embedded).then_some(state),
                 embedded: self.embedded.then(|| {
@@ -1687,6 +1689,7 @@ impl SpeculativeExecutor for MockSpeculativeExecutor {
 
     fn begin_proposal<'a>(
         &mut self,
+        _cache: &Self::Cache,
         _: &Self::TargetState,
         _: u32,
         _: usize,

@@ -425,6 +425,16 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
             .runtime
             .session()
             .text_capture_invocation_bounds(request)?;
+        self.admit_capture_with_bounds(plan, request, bounds)
+    }
+
+    #[cfg(feature = "tensor-capture")]
+    pub(super) fn admit_capture_with_bounds(
+        &self,
+        plan: CapturePlan,
+        request: CaptureRequestShape,
+        bounds: Option<oi_kit_inference_core::capture::CaptureInvocationBounds>,
+    ) -> Result<(AdmittedCapturePlan, Option<String>), PreparedChatError> {
         let provenance = plan.provenance;
         let declarations = if plan.selections.is_empty() {
             oi_kit_inference_core::capture::CaptureDeclarations {

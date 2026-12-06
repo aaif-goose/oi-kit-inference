@@ -128,6 +128,9 @@ pub struct ModelCapabilities {
     pub effective_max_context: Observed<u64>,
     /// Persistent cache or recurrent-state model.
     pub state_strategy: CacheStateStrategy,
+    /// Global K/V slots read alongside transient keys and values during refinement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refinement_attention_publishers: Vec<usize>,
     /// Accepted input modalities.
     pub modalities: InputModalities,
     /// Runtime-state estimator coverage.
@@ -1210,6 +1213,7 @@ mod tests {
         assert_eq!(state.assumptions.requested_positions, 7);
         assert_eq!(state.context_state_bytes, 512);
         let capabilities = ModelCapabilities {
+            refinement_attention_publishers: Vec::new(),
             effective_model_type: "mock".into(),
             native_max_context: Observed::exact(16, "mock"),
             effective_max_context: Observed::exact(16, "mock"),
@@ -1242,6 +1246,7 @@ mod tests {
     #[test]
     fn admission_rejections_are_portable_and_fail_closed() {
         let capabilities = ModelCapabilities {
+            refinement_attention_publishers: Vec::new(),
             effective_model_type: "mock".into(),
             native_max_context: Observed::exact(8, "mock"),
             effective_max_context: Observed::exact(8, "mock"),

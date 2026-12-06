@@ -37,7 +37,7 @@ type RefinedInput<M> = AutoregressiveInput<
 type RefinedLanes<'a, M, S, Seed> = Vec<SpeculativeBatchLane<'a, RefinedInput<M>, S, Seed>>;
 
 /// Composes the selected ordinary target and initializes its refinement randomness.
-fn prepare_target_batch<'model, 'lane, M, S, Seed>(
+pub(super) fn prepare_target_batch<'model, 'lane, M, S, Seed>(
     target: &'model mut M::Model,
     lanes: Vec<SpeculativeBatchLane<'lane, M::Input, S, Seed>>,
     context: M::Context<'_>,

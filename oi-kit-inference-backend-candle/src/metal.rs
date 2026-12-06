@@ -64,6 +64,21 @@ fn pipeline(device: &MetalDevice, name: &'static str) -> Result<ComputePipeline>
     })
 }
 
+/// Maps two trailing matrix dimensions and their batch axes to shader strides.
+/// Callers make higher-rank flattened projection batches contiguous first.
+pub(crate) fn matrix_strides(layout: &Layout) -> [usize; 4] {
+    match layout.stride() {
+        [batch, head, row, channel] => [*batch, *head, *row, *channel],
+        [batch, row, channel] => [*batch, 0, *row, *channel],
+        [row, channel] => [0, 0, *row, *channel],
+        _ => {
+            let dims = layout.dims();
+            let columns = dims[dims.len() - 1];
+            [dims[dims.len() - 2] * columns, 0, columns, 1]
+        }
+    }
+}
+
 pub(crate) fn size(width: usize) -> MTLSize {
     MTLSize {
         width,
@@ -104,6 +119,15 @@ impl Launch<'_> {
     ) -> Result<Tensor> {
         lhs.contiguous()?
             .apply_op2_no_bwd(&rhs.contiguous()?, &Operator { launch: self, args })
+    }
+
+    pub(crate) fn binary_strided<const N: usize>(
+        self,
+        lhs: &Tensor,
+        rhs: &Tensor,
+        args: [u32; N],
+    ) -> Result<Tensor> {
+        lhs.apply_op2_no_bwd(rhs, &Operator { launch: self, args })
     }
 
     pub(crate) fn run<const N: usize>(

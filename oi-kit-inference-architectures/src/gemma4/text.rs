@@ -27,6 +27,14 @@ use super::ModelArgs;
 /// Shared normalized key/value states keyed by exact attention policy.
 pub type SharedAttentionStates<T> = HashMap<AttentionPolicy, (T, T)>;
 
+/// Source of shared keys for this invocation.
+pub enum AttentionPublications<'a, T> {
+    /// Earlier layers may publish projections for later layers of this forward.
+    Invocation(&'a mut SharedAttentionStates<T>),
+    /// An assistant queries a fixed target interval without transient positions.
+    Committed(&'a oi_kit_inference_nn::RetainedAttention<T>),
+}
+
 /// Stateful attention request for one Gemma 4 block.
 pub struct AttentionInput<'a, T, C> {
     /// Pre-normalized hidden states.
@@ -37,7 +45,7 @@ pub struct AttentionInput<'a, T, C> {
     /// publisher/receiver cache for a shared-state consumer.
     pub cache: Option<&'a mut C>,
     /// Shared publications from earlier compatible layers.
-    pub shared: &'a mut SharedAttentionStates<T>,
+    pub shared: AttentionPublications<'a, T>,
     /// Optional caller-provided explicit rotary positions.
     pub rotary_position: Option<RotaryPosition<'a, T>>,
 }
@@ -157,77 +165,105 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Attention
             position,
             context,
         )?;
-        let (keys, values) = if self.state_source == AttentionStateSource::Shared {
-            input.shared.get(&self.policy).cloned().ok_or_else(|| {
-                Error::backend(format!(
-                    "missing shared attention state for {:?}",
-                    self.policy
-                ))
-            })?
-        } else {
-            let key_projection = self
-                .key
-                .as_mut()
-                .ok_or_else(|| Error::backend("state-owning attention has no key projection"))?
-                .forward(input.hidden, context)?;
-            let value_projection = match self.state_source.value() {
-                Some(AttentionValueSource::ReuseKey) => key_projection.clone(),
-                Some(AttentionValueSource::Projected) => self
-                    .value
-                    .as_mut()
-                    .ok_or_else(|| {
-                        Error::backend("projected-value attention has no value projection")
-                    })?
-                    .forward(input.hidden, context)?,
-                None => return Err(Error::backend("invalid shared state owner")),
-            };
-            let keys = reshape(key_projection, self.key_value_heads)?;
-            let keys = self
-                .key_norm
-                .as_mut()
-                .ok_or_else(|| Error::backend("state-owning attention has no key norm"))?
-                .forward(&keys, context)?;
-            let keys = self.rotary.forward_subspace(
-                &keys,
-                RotarySubspace::Range {
-                    start: 0,
-                    dimensions: self.rotary_dimensions,
-                },
-                position,
-                context,
-            )?;
-            let values =
-                value_projection.reshape(&[batch, sequence, self.key_value_heads, -1], context)?;
-            let values = B::rms_norm_without_weight(&values, 1e-6, context)?
-                .transpose_axes(&[0, 2, 1, 3], context)?;
-            let (keys, values) = match cache.as_deref_mut() {
-                Some(cache) => cache.update_for_attention(keys, values, context)?,
-                None => (keys, values),
-            };
-            if self.state_source.publishes_state() {
-                input
-                    .shared
-                    .insert(self.policy, (keys.clone(), values.clone()));
+        let attended = match input.shared {
+            AttentionPublications::Committed(read) => {
+                if self.state_source != AttentionStateSource::Shared || cache.is_some() {
+                    return Err(Error::backend(
+                        "committed attention requires a query-only layer",
+                    ));
+                }
+                read.attend::<B>(queries, 1.0, self.arithmetic, input.mask, context)?
             }
-            (keys, values)
-        };
-        // A paged publication contains only this submission's tensors. Its
-        // older history remains owned by the publisher or pipeline receiver.
-        let attended = match cache {
-            Some(cache) => cache.attention(
-                AttentionRequest {
-                    arithmetic: self.arithmetic,
-                    queries,
-                    keys,
-                    values,
-                    scale: 1.0,
-                    mask: input.mask,
-                    softcap: None,
-                    sinks: None,
-                },
-                context,
-            )?,
-            _ => B::attention(queries, keys, values, 1.0, input.mask, context)?,
+            AttentionPublications::Invocation(shared) => {
+                let (keys, values) = if self.state_source == AttentionStateSource::Shared {
+                    shared.get(&self.policy).cloned().ok_or_else(|| {
+                        Error::backend(format!(
+                            "missing shared attention state for {:?}",
+                            self.policy
+                        ))
+                    })?
+                } else {
+                    let key_projection = self
+                        .key
+                        .as_mut()
+                        .ok_or_else(|| {
+                            Error::backend("state-owning attention has no key projection")
+                        })?
+                        .forward(input.hidden, context)?;
+                    let value_projection = match self.state_source.value() {
+                        Some(AttentionValueSource::ReuseKey) => key_projection.clone(),
+                        Some(AttentionValueSource::Projected) => self
+                            .value
+                            .as_mut()
+                            .ok_or_else(|| {
+                                Error::backend("projected-value attention has no value projection")
+                            })?
+                            .forward(input.hidden, context)?,
+                        None => return Err(Error::backend("invalid shared state owner")),
+                    };
+                    let keys = reshape(key_projection, self.key_value_heads)?;
+                    let keys = self
+                        .key_norm
+                        .as_mut()
+                        .ok_or_else(|| Error::backend("state-owning attention has no key norm"))?
+                        .forward(&keys, context)?;
+                    let keys = self.rotary.forward_subspace(
+                        &keys,
+                        RotarySubspace::Range {
+                            start: 0,
+                            dimensions: self.rotary_dimensions,
+                        },
+                        position,
+                        context,
+                    )?;
+                    let values = value_projection
+                        .reshape(&[batch, sequence, self.key_value_heads, -1], context)?;
+                    let values = B::rms_norm_without_weight(&values, 1e-6, context)?
+                        .transpose_axes(&[0, 2, 1, 3], context)?;
+                    let (keys, values) = match cache.as_deref_mut() {
+                        Some(cache) => cache.update_for_attention(keys, values, context)?,
+                        None => (keys, values),
+                    };
+                    if self.state_source.publishes_state() {
+                        shared.insert(self.policy, (keys.clone(), values.clone()));
+                    }
+                    (keys, values)
+                };
+                // A paged publication contains only this submission's tensors. Its
+                // older history remains owned by the publisher or pipeline receiver.
+                // Dense sliding caches omit evicted columns from their operands.
+                // Paged kernels select the absolute mask columns during each scan.
+                let dense = !cache.as_ref().is_some_and(|c| c.uses_blockwise_attention());
+                let mask = if let Some(mask) = input
+                    .mask
+                    .filter(|m| dense && m.shape().last().is_some_and(|&n| n > keys.dim(2)))
+                {
+                    let mut axes = vec![oi_kit_inference_nn::Index::Full; mask.shape().len()];
+                    let size = *mask.shape().last().unwrap();
+                    *axes.last_mut().unwrap() =
+                        oi_kit_inference_nn::Index::Range(size - keys.dim(2), size);
+                    Some(mask.index(&axes, context)?)
+                } else {
+                    None
+                };
+                let mask = mask.as_ref().or(input.mask);
+                match cache {
+                    Some(cache) => cache.attention(
+                        AttentionRequest {
+                            arithmetic: self.arithmetic,
+                            queries,
+                            keys,
+                            values,
+                            scale: 1.0,
+                            mask,
+                            softcap: None,
+                            sinks: None,
+                        },
+                        context,
+                    )?,
+                    _ => B::attention(queries, keys, values, 1.0, mask, context)?,
+                }
+            }
         };
         let attended = attended
             .transpose_axes(&[0, 2, 1, 3], context)?
@@ -418,7 +454,7 @@ pub struct BlockInput<'a, T, C> {
     /// Optional state-owner cache.
     pub cache: Option<&'a mut C>,
     /// Pass-local shared KV publications.
-    pub shared: &'a mut SharedAttentionStates<T>,
+    pub shared: AttentionPublications<'a, T>,
     /// Optional per-layer prepared media embedding.
     pub per_layer_input: Option<&'a T>,
     /// Optional explicit rotary positions.

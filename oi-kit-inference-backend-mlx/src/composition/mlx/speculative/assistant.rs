@@ -32,6 +32,7 @@ pub(crate) fn speculative_mechanism_capabilities() -> SpeculativeMechanismCapabi
         SpeculativeMechanism::Randomness,
         SpeculativeMechanism::StateStorage,
         SpeculativeMechanism::StorageResidency,
+        SpeculativeMechanism::RetainedAttention,
         SpeculativeMechanism::ExactCompletion,
         SpeculativeMechanism::Observation,
         SpeculativeMechanism::Timing,
@@ -40,6 +41,7 @@ pub(crate) fn speculative_mechanism_capabilities() -> SpeculativeMechanismCapabi
         SpeculativeMechanism::Agreement,
         SpeculativeMechanism::Publication,
         SpeculativeMechanism::SameDeviceHandoff,
+        SpeculativeMechanism::SameDeviceAttentionBorrow,
         SpeculativeMechanism::CrossDeviceTransfer,
     ])
 }
