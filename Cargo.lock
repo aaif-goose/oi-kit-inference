@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-architectures"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "bytemuck",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-backend-candle"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "candle-core",
  "candle-metal-kernels",
@@ -2599,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-backend-mlx"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -2621,7 +2621,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-backend-mlx-macros"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2630,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-checkpoint"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "half",
  "oi-kit-inference-failure",
@@ -2646,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2674,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-codec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "oi-kit-inference-checkpoint",
  "oi-kit-inference-core",
@@ -2689,7 +2689,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "oi-kit-inference-checkpoint",
  "oi-kit-inference-gguf",
@@ -2706,7 +2706,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-evaluation"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "half",
@@ -2732,7 +2732,7 @@ version = "0.1.0"
 
 [[package]]
 name = "oi-kit-inference-gguf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "tempfile",
@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-media"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "image",
@@ -2766,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-nn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "libm",
@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-nn-macros"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2789,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-recommendation"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "oi-kit-inference-checkpoint",
  "oi-kit-inference-core",
@@ -2829,7 +2829,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-text"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3569,7 +3569,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "safemlx"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "float_eq",
@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "safemlx-internal-macros"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "itertools 0.15.0",
  "proc-macro2",
@@ -3603,7 +3603,7 @@ dependencies = [
 
 [[package]]
 name = "safemlx-sys"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bindgen 0.73.2",
  "cmake",

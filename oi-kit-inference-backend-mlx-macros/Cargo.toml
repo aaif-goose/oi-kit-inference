@@ -2,7 +2,7 @@
 publish = ["crates-io"]
 documentation = "https://docs.rs/oi-kit-inference-backend-mlx-macros"
 name = "oi-kit-inference-backend-mlx-macros"
-version = "0.1.0"
+version = "0.1.1"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true

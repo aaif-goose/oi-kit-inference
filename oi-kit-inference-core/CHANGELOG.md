@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+Planning, scheduling, and residency reports carry draft budgets, adaptive fallback, and copy accounting. Callers constructing these records must supply the new fields.
+
 ## 0.2.0
 
 Planning reports expose separate loading and generation peaks for each memory pool. Migrate users of `execution_bytes` and `separate_host_bytes` to `execution` and `separate_host`. The core contracts also describe decision planning, gated-delta scan workspace and periodic state copies.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+Public model, planning and execution APIs use the revised core contracts. Model loading supports shared prompt caches and retained artifact inspection.
+
 ## 0.2.0
 
 The facade exposes workload-aware decision planning and reusable loaded decision models. Generation reads embedded GGUF sampling defaults when the generation sidecar is absent. Public planning and backend interfaces use the 0.2 contracts.

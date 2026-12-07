@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+Video validation uses the core 0.3 media types. RGB8 inputs can be normalized directly into packed vision patches.
+
 ## 0.2.0
 
 Public media validation APIs accept media types from oi-kit-inference-core 0.2.

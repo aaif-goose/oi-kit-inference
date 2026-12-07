@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+Family construction uses the revised operator and planning contracts. Assistant admission supports architecture-declared committed target state.
+
 ## 0.2.0
 
 Decision planning derives residency requirements from the requested workload. Memory estimates include selected parameter staging and Inkling 2 Mini routing. Public architecture APIs use core and runtime 0.2 types.
