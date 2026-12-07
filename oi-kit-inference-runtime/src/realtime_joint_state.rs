@@ -259,10 +259,6 @@ impl<M: HybridCacheStorage + CacheCopySubmission> JointRealtimeState<M> {
         })
     }
 
-    #[allow(
-        deprecated,
-        reason = "The replacement for fetch_update is unavailable on Rust 1.89"
-    )]
     fn admit(&self, estimate: SnapshotEstimate) -> Result<CopyPermit, JointStateError> {
         if estimate.retained_bytes > self.admission.accounting.limits.max_branch_bytes {
             return Err(JointStateError::Budget);
@@ -274,7 +270,7 @@ impl<M: HybridCacheStorage + CacheCopySubmission> JointRealtimeState<M> {
         self.admission
             .accounting
             .consumed
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(estimate.copy_bytes)
                     .filter(|total| *total <= self.admission.accounting.limits.max_total_copy_bytes)
             })

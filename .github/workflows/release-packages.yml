@@ -18,13 +18,13 @@ permissions:
 
 jobs:
   package:
-    name: Package publishable crates (${{ matrix.rust == '1.89.0' && 'package MSRVs' || matrix.rust }})
+    name: Package publishable crates (${{ matrix.rust == '1.95.0' && 'package MSRVs' || matrix.rust }})
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        rust: ["1.89.0", stable]
+        rust: ["1.95.0", stable]
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
       CARGO_INCREMENTAL: "0"
@@ -32,10 +32,10 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      - if: matrix.rust == '1.89.0'
-        uses: dtolnay/rust-toolchain@1.89.0
+      - if: matrix.rust == '1.95.0'
+        uses: dtolnay/rust-toolchain@1.95.0
       - name: Install each public package's minimum Rust toolchain
-        if: matrix.rust == '1.89.0'
+        if: matrix.rust == '1.95.0'
         run: |
           cargo metadata --format-version 1 --no-deps --locked |
             jq -r '[.packages[] | select(.publish != []) | .rust_version] | unique[]' |

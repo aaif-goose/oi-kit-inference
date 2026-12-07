@@ -37,7 +37,7 @@ from any directory. For MLX CUDA on Windows, use the same procedure with the
 
 Candle CPU on macOS, Linux and Windows installs with
 `cargo install --locked oi-kit-inference-cli --no-default-features --features candle`.
-It requires Rust 1.94 or newer and runs independently of the MLX DLLs.
+It requires Rust 1.95.0 or newer and runs independently of the MLX DLLs.
 For Candle Metal on macOS or Candle CUDA on a supported NVIDIA host, select
 `candle-metal` or `candle-cuda`, respectively.
 
@@ -82,8 +82,7 @@ On supported CUDA hosts, disabling the default features and enabling `cuda`
 replaces the default Metal/Accelerate backend selection instead of combining
 native backends.
 
-The executable requires the `mlx` or `candle` feature. MLX builds support Rust
-1.89 or newer. Any build that enables Candle requires Rust 1.94 or newer.
+The executable requires the `mlx` or `candle` feature. Both backends require Rust 1.95.0 or newer.
 To run a model on Candle CPU:
 
 ```sh

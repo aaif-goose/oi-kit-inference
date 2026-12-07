@@ -37,12 +37,10 @@ python3 validation/validate_release_packages.py
 The validator creates archives with the repository's pinned Cargo. By default
 it compiles extracted archives and external consumers using the invoking
 toolchain. The `--package-msrv` option selects each package's declared minimum
-for these builds. The portable facade and MLX support Rust 1.89. The optional
-Candle backend requires Rust 1.94. To exercise both minima locally:
+for these builds. All workspace packages declare Rust 1.95.0. To check that minimum locally:
 
 ```bash
-rustup toolchain install 1.89.0 --profile minimal --component llvm-tools-preview
-rustup toolchain install 1.94.0 --profile minimal --component llvm-tools-preview
+rustup toolchain install 1.95.0 --profile minimal --component llvm-tools-preview
 python3 validation/validate_release_packages.py --package-msrv
 ```
 

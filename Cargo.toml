@@ -40,7 +40,7 @@ repository = "https://github.com/aaif-goose/oi-kit-inference"
 keywords = ["mlx", "deep-learning", "machine-learning"]
 categories = ["science"]
 license = "MIT OR Apache-2.0"
-rust-version = "1.89.0"
+rust-version = "1.95.0"
 
 [workspace.dependencies]
 oi-kit-inference-failure = { version = "0.1.0", path = "oi-kit-inference-failure" }

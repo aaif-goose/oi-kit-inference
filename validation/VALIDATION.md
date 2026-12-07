@@ -47,7 +47,7 @@ compiles the installed CUDA, CuTe, and CUTLASS headers with NVRTC. At runtime,
 on the executable's installed location.
 
 ```text
-ghcr.io/aaif-goose/oi-kit-inference-validation:cuda12.9.1-rust1.89.0-torch2.8.0-v1
+ghcr.io/aaif-goose/oi-kit-inference-validation:cuda12.9.1-rust1.95.0-torch2.8.0-v1
 ```
 
 After publication, run it on a host with the NVIDIA Container Toolkit, mounting checkpoints and
@@ -57,7 +57,7 @@ results separately so downloaded weights do not become container layers:
 docker run --rm --gpus all \
   -v "$PWD/models:/models:ro" \
   -v "$PWD/validation/results:/data/results" \
-  ghcr.io/aaif-goose/oi-kit-inference-validation:cuda12.9.1-rust1.89.0-torch2.8.0-v1 \
+  ghcr.io/aaif-goose/oi-kit-inference-validation:cuda12.9.1-rust1.95.0-torch2.8.0-v1 \
   checkpoint_probe --help
 ```
 

@@ -228,6 +228,7 @@ pub fn inspect(
     input.seek(SeekFrom::Start(0))?;
     let mut output = tempfile::tempfile()?;
     let diagnostics = tempfile::tempfile()?;
+    let mut system = sysinfo::System::new()?;
     let mut child = Command::new(executable)
         .arg("--worker")
         .stdin(Stdio::from(input))
@@ -236,7 +237,6 @@ pub fn inspect(
         .spawn()?;
     let started = Instant::now();
     let pid = sysinfo::Pid::from_u32(child.id());
-    let mut system = sysinfo::System::new();
     let outcome = (|| -> Result<()> {
         loop {
             if let Some(status) = child.try_wait()? {

@@ -71,7 +71,7 @@ prerequisites and platform packaging details are documented in the MLX
 backend's [platform setup
 guide](https://github.com/aaif-goose/oi-kit-inference/blob/main/oi-kit-inference-backend-mlx/doc/platforms.md).
 
-The minimum supported Rust version is 1.89.
+The minimum supported Rust version is 1.95.0.
 
 ## License
 

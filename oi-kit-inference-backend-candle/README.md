@@ -1,7 +1,7 @@
 # oi-kit-inference Candle backend
 
 Candle is an unoptimised backend primarily intended to validate the shared
-backend contract. This crate requires Rust 1.94 or newer on all targets.
+backend contract. This crate requires Rust 1.95.0 or newer on all targets.
 Use the direct context API below when the application owns
 device binding. For factory-based
 loading, see the [facade example](../oi-kit-inference/README.md).

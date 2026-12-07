@@ -179,8 +179,7 @@ same scheduler. Completed transitions commit before host output is delivered.
 
 ## Cargo features
 
-The portable facade and MLX support Rust 1.89 or newer. The `candle`,
-`candle-metal` and `candle-cuda` features require Rust 1.94 or newer.
+The facade and all backends require Rust 1.95.0 or newer.
 
 - `mlx`: the MLX execution backend; enabled by default.
 - `candle`: the unoptimised CPU backend for validating the shared backend contract.

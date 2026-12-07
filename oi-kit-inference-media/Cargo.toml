@@ -28,8 +28,8 @@ thiserror.workspace = true
 image = { version = "=0.25.10", default-features = false, optional = true }
 rustfft = { version = "6", optional = true }
 cpal = { version = "0.18.2", optional = true }
-rtrb = { version = "0.3", optional = true }
-rubato = { version = "0.16.2", default-features = false, optional = true }
+rtrb = { version = "0.4", optional = true }
+rubato = { version = "5.1", default-features = false, optional = true }
 webrtc-audio-processing = { version = "~2.1", features = ["bundled"], optional = true }
 
 [dev-dependencies]

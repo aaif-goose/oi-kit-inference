@@ -168,7 +168,7 @@ The CLI initializes independent retained host streams with `seed` for
 acknowledgements and `seed XOR 0x52454d494e444552` for initial reminders. Both
 selections commit at SOTC. Discarded transitions consume no canonical draw, and
 snapshots/forks preserve complete generator state. The streams use ChaCha8 with
-the Rand 0.9 uniform distribution, not Python's random sequence or neural RNG.
+the Rand 0.10 uniform distribution.
 `VoiceChatStartOptions::{acknowledgement, initial_reminder}` expose these choices
 through `VoiceChatPhrasePolicy::{Disabled, Fixed, Streaming}`.
 

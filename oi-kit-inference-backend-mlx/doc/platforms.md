@@ -3,7 +3,7 @@
 oi-kit-inference's default MLX backend builds a native MLX C library through its
 `safemlx-sys` implementation crate. The first build can take longer because
 CMake configures and compiles the native dependency. The minimum supported
-Rust version is 1.89.
+Rust version is 1.95.0.
 
 ## macOS on Apple silicon
 

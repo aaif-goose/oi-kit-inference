@@ -13,7 +13,7 @@ Python-compatible Hugging Face cache layout.
 ## Prerequisites
 
 - Xcode 26 or newer with the Metal Toolchain component
-- Rust 1.89 or newer
+- Rust 1.95.0 or newer
 - CMake
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen)
 

@@ -15,15 +15,11 @@ pub(super) struct DraftJournal {
 }
 
 impl DraftJournal {
-    #[allow(
-        deprecated,
-        reason = "The replacement for fetch_update requires Rust 1.99"
-    )]
     pub(super) fn new(enabled: bool) -> Self {
         Self {
             enabled,
             branch: NEXT_BRANCH
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                     value.checked_add(1)
                 })
                 .expect("draft branch identity exhausted"),

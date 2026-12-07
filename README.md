@@ -32,8 +32,7 @@ format, modality, and execution matrix.
 
 ## Quick start
 
-The portable facade and its default MLX backend require Rust 1.89 or newer.
-Enabling Candle requires Rust 1.94 or newer, including for CPU-only builds.
+The workspace requires Rust 1.95.0 or newer.
 
 The registry dependency for the initial release is:
 

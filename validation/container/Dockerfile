@@ -3,7 +3,7 @@
 ARG TARGETPLATFORM=linux/amd64
 
 # Rust is mounted into the build step and is not retained in the final image.
-FROM --platform=${TARGETPLATFORM} docker.io/library/rust:1.89.0-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff AS rust-toolchain
+FROM --platform=${TARGETPLATFORM} docker.io/library/rust:1.95.0-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb AS rust-toolchain
 
 # linux/amd64 manifest for nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04.
 FROM --platform=${TARGETPLATFORM} docker.io/nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04@sha256:0447c3b139d17436d399cc9d5070062c5013bb1b1a35187c5020a644f642a1ef AS checkpoint-probe-builder
@@ -38,11 +38,11 @@ RUN --mount=type=bind,from=rust-toolchain,source=/usr/local/cargo/bin,target=/op
     set -eux; \
     export PATH="/opt/rust/bin:${PATH}"; \
     export RUSTUP_HOME=/opt/rustup; \
-    export RUSTUP_TOOLCHAIN=1.89.0-x86_64-unknown-linux-gnu; \
+    export RUSTUP_TOOLCHAIN=1.95.0-x86_64-unknown-linux-gnu; \
     export CARGO_HOME=/tmp/oi-kit-inference-cargo; \
     export CARGO_TARGET_DIR=/tmp/oi-kit-inference-target; \
     cd /src; \
-    rustc --version | grep -F 'rustc 1.89.0'; \
+    rustc --version | grep -F 'rustc 1.95.0'; \
     cargo build --locked --release \
         -p oi-kit-inference \
         --no-default-features \
@@ -90,7 +90,7 @@ FROM --platform=${TARGETPLATFORM} docker.io/pytorch/pytorch:2.8.0-cuda12.9-cudnn
 
 ARG BUILD_DATE=unknown
 ARG VCS_REF=unknown
-ARG IMAGE_VERSION=cuda12.9.1-rust1.89.0-torch2.8.0-v1
+ARG IMAGE_VERSION=cuda12.9.1-rust1.95.0-torch2.8.0-v1
 
 LABEL org.opencontainers.image.title="oi-kit-inference CUDA checkpoint validation" \
       org.opencontainers.image.description="Pinned CUDA environment for oi-kit-inference checkpoint correctness and performance probes" \

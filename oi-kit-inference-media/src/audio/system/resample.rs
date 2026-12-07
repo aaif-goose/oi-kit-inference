@@ -1,6 +1,7 @@
 use super::SystemAudioError;
 use rubato::{
-    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+    audioadapter_buffers::direct::SequentialSlice, Async, FixedAsync, Resampler,
+    SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 
 /// Bounded mono band-limited conversion with phase retained across host chunks.
@@ -9,9 +10,9 @@ use rubato::{
 pub struct PcmResampler {
     from: u32,
     to: u32,
-    sinc: Option<SincFixedIn<f32>>,
+    sinc: Option<Async<f32>>,
     input: Vec<f32>,
-    output: Vec<Vec<f32>>,
+    output: Vec<f32>,
     received: u64,
     emitted: u64,
     finished: bool,
@@ -28,25 +29,24 @@ impl PcmResampler {
             None
         } else {
             Some(
-                SincFixedIn::new(
+                Async::new_sinc(
                     to as f64 / from as f64,
                     1.0,
-                    SincInterpolationParameters {
+                    &SincInterpolationParameters {
                         sinc_len: 128,
-                        f_cutoff: 0.94,
+                        f_cutoff: Some(0.94),
                         interpolation: SincInterpolationType::Linear,
                         oversampling_factor: 128,
                         window: WindowFunction::BlackmanHarris2,
                     },
                     256,
                     1,
+                    FixedAsync::Input,
                 )
                 .map_err(|e| SystemAudioError::Resample(e.to_string()))?,
             )
         };
-        let output = sinc
-            .as_ref()
-            .map_or_else(|| vec![Vec::new()], |s| s.output_buffer_allocate(true));
+        let output = vec![0.0; sinc.as_ref().map_or(0, Resampler::output_frames_max)];
         Ok(Self {
             from,
             to,
@@ -83,13 +83,17 @@ impl PcmResampler {
         Ok(result)
     }
     fn convert(&mut self, result: &mut Vec<f32>) -> Result<(), SystemAudioError> {
+        let input = SequentialSlice::new(&self.input, 1, self.input.len()).expect("mono input");
+        let output_frames = self.output.len();
+        let mut output =
+            SequentialSlice::new_mut(&mut self.output, 1, output_frames).expect("mono output");
         let (_, count) = self
             .sinc
             .as_mut()
             .unwrap()
-            .process_into_buffer(&[self.input.as_slice()], &mut self.output, None)
+            .process_into_buffer(&input, &mut output, None)
             .map_err(|e| SystemAudioError::Resample(e.to_string()))?;
-        result.extend_from_slice(&self.output[0][..count]);
+        result.extend_from_slice(&self.output[..count]);
         self.emitted += count as u64;
         self.input.clear();
         Ok(())

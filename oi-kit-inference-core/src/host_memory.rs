@@ -4,7 +4,19 @@ use crate::{AvailableMemory, ObservationKind, Observed, PhysicalMemorySemantics}
 
 /// Measures installed RAM and advisory allocation headroom with a safe OS probe.
 pub fn observe(semantics: PhysicalMemorySemantics) -> AvailableMemory {
-    let mut system = sysinfo::System::new();
+    let mut system = match sysinfo::System::new() {
+        Ok(system) => system,
+        Err(error) => {
+            let unavailable =
+                Observed::unavailable(format!("host memory probe unavailable: {error}"));
+            return AvailableMemory {
+                physical_memory_bytes: unavailable.clone(),
+                available_memory_bytes: unavailable,
+                device: None,
+                physical_semantics: semantics,
+            };
+        }
+    };
     system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
     let total = system.total_memory();
     #[cfg(target_os = "macos")]
@@ -40,7 +52,7 @@ pub fn observe(semantics: PhysicalMemorySemantics) -> AvailableMemory {
 /// Observes current process RSS. This includes allocations outside any backend.
 pub fn process_rss_bytes() -> Option<u64> {
     let pid = sysinfo::get_current_pid().ok()?;
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,

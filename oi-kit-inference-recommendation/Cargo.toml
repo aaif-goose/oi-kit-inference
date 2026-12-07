@@ -33,7 +33,7 @@ required-features = ["cli"]
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 anyhow.workspace = true
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 clap = { workspace = true, optional = true }
 oi-kit-inference.workspace = true
 oi-kit-inference-architectures.workspace = true
@@ -45,7 +45,7 @@ regex = { version = "1", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sysinfo = { version = "0.37", default-features = false, features = ["system"], optional = true }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"], optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"], optional = true }

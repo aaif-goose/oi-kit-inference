@@ -16,12 +16,12 @@ permissions:
 jobs:
   msrv:
     if: inputs.full
-    name: Rust 1.89 portable and MLX compatibility
+    name: Rust 1.95.0 portable and MLX compatibility
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@1.95.0
         id: msrv-toolchain
       - name: Select the installed MSRV
         shell: bash
@@ -54,15 +54,15 @@ jobs:
 
   candle-msrv:
     if: inputs.full
-    name: Rust 1.94 Candle compatibility
+    name: Rust 1.95.0 Candle compatibility
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.95.0
       - name: Check the Candle backend, facade and CLI
         run: >-
-          cargo +1.94.0 check --locked --all-targets --no-default-features
+          cargo +1.95.0 check --locked --all-targets --no-default-features
           -p oi-kit-inference-backend-candle -p oi-kit-inference -p oi-kit-inference-cli
           --features oi-kit-inference/candle,oi-kit-inference-cli/candle
 
@@ -115,7 +115,7 @@ jobs:
 
   cuda-build:
     if: inputs.full
-    name: Rust 1.89 CUDA and NCCL compatibility
+    name: Rust 1.95.0 CUDA and NCCL compatibility
     runs-on: ubuntu-22.04
     # Keep memory-heavy CUDA compilation serialized, with room for a cold build.
     timeout-minutes: 120
@@ -124,7 +124,7 @@ jobs:
       SAFEMLX_CUDA_ARCHITECTURES: "80"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@1.95.0
         id: msrv-toolchain
       - name: Select the installed MSRV
         shell: bash

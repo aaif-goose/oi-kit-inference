@@ -2,7 +2,7 @@
 
 use std::num::NonZeroUsize;
 
-use rand::{distr::Distribution, distr::Open01, distr::Uniform, Rng, SeedableRng};
+use rand::{distr::Distribution, distr::Open01, distr::Uniform, RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 /// An explicitly seeded host random stream, stored entirely inline.
@@ -12,7 +12,7 @@ use rand_chacha::ChaCha8Rng;
 /// transition commits; discarding that clone leaves the retained stream intact.
 /// No clock or operating-system entropy participates in construction or draws.
 ///
-/// Replay uses ChaCha8 and the `rand` 0.9 uniform distribution. Reproducibility
+/// Replay uses ChaCha8 and the `rand` 0.10 uniform distribution. Reproducibility
 /// is scoped to this algorithm and dependency version; this type is not a
 /// version-independent serialized random-state format.
 #[derive(Debug, Clone)]
