@@ -1180,8 +1180,7 @@ fn row_kernel() -> Result<MetalKernel, Exception> {
         if (SILU) {
             uint column = index % width;
             float x = input[index];
-            float e = column < (width/4)*4 ? vector_exp_f32(-x) : stable_exp_f32(-x);
-            out[index] = metal::precise::divide(x, 1.0f+e);
+            out[index] = ordered_silu_f32(x, column, width);
         } else {
             size_t base = size_t(index) * width;
             float peak = ZERO_SINK ? 0.0f : -INFINITY;

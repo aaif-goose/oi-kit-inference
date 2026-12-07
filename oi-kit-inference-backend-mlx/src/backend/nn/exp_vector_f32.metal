@@ -20,3 +20,9 @@ inline float vector_exp_f32(float x) {
     const float adjustment = fma(fma(hi, b2, lo), b2, as_type<float>(0x3f7ffff6u) * b);
     return fma(scale, adjustment, scale);
 }
+
+// Complete four-lane groups and the scalar row tail use distinct exponentials.
+inline float ordered_silu_f32(float x, uint column, uint width) {
+    float e = column < (width / 4u) * 4u ? vector_exp_f32(-x) : stable_exp_f32(-x);
+    return metal::precise::divide(x, 1.0f + e);
+}

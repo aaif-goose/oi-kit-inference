@@ -136,20 +136,20 @@ pub(crate) fn f32_pointwise(
     }
 }
 
-pub(super) enum NarrowActivation<'a> {
+pub(super) enum ProjectionActivation<'a> {
     Sigmoid,
     Silu,
     SwiGlu(&'a Array),
 }
 
-/// Reads narrow activations in their projection layout and rounds at the declared boundaries.
-pub(super) fn narrow_activation(
+/// Reads activations in their projection layout and rounds at the declared boundaries.
+pub(super) fn projection_activation(
     input: &Array,
-    activation: NarrowActivation<'_>,
+    activation: ProjectionActivation<'_>,
     stream: &Stream,
 ) -> Result<Option<Array>, Exception> {
     let up = match activation {
-        NarrowActivation::SwiGlu(up) => Some(up),
+        ProjectionActivation::SwiGlu(up) => Some(up),
         _ => None,
     };
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
@@ -160,7 +160,9 @@ pub(super) fn narrow_activation(
         };
         use std::cell::RefCell;
         thread_local! { static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) }; }
-        if !matches!(input.dtype(), Dtype::Bfloat16 | Dtype::Float16)
+        let supported = matches!(input.dtype(), Dtype::Bfloat16 | Dtype::Float16)
+            || (up.is_some() && input.dtype() == Dtype::Float32);
+        if !supported
             || input.ndim() == 0
             || input.size() == 0
             || up.is_some_and(|up| up.shape() != input.shape() || up.dtype() != input.dtype())
@@ -176,7 +178,10 @@ pub(super) fn narrow_activation(
         let columns = width.min(256);
         let config = CustomKernelConfig::new()
             .with_template_arg_dtype("T", input.dtype())
-            .with_template_arg_bool("SIGMOID", matches!(activation, NarrowActivation::Sigmoid))
+            .with_template_arg_bool(
+                "SIGMOID",
+                matches!(activation, ProjectionActivation::Sigmoid),
+            )
             .with_template_arg_bool("GATED", up.is_some())
             .with_grid([width, height, planes])
             .with_thread_group([columns, height.min(256 / columns), 1])
@@ -184,18 +189,22 @@ pub(super) fn narrow_activation(
         KERNEL.with_borrow_mut(|kernel| {
             if kernel.is_none() {
                 *kernel = Some(MetalKernel::new(
-                    "narrow_activation",
+                    "projection_activation",
                     ["input", "up"],
                     ["output"],
-                    include_str!("narrow_activation.metal"),
-                    metal_arithmetic_header(),
+                    include_str!("projection_activation.metal"),
+                    [
+                        metal_arithmetic_header(),
+                        include_str!("exp_vector_f32.metal"),
+                    ]
+                    .concat(),
                     false,
                     false,
                 )?);
             }
             kernel
                 .as_ref()
-                .expect("narrow activation kernel initialized")
+                .expect("projection activation kernel initialized")
                 .apply_one_device([input, up.unwrap_or(input)], &config, stream)
                 .map(Some)
         })

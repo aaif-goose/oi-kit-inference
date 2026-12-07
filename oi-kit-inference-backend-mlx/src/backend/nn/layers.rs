@@ -7,7 +7,7 @@ use safemlx::{
     Array, Stream,
 };
 
-use super::arithmetic::{narrow_activation, NarrowActivation};
+use super::arithmetic::{projection_activation, ProjectionActivation};
 
 /// Applies the SiLU activation function.
 pub fn silu(x: Array, stream: &Stream) -> Result<Array, Exception> {
@@ -15,7 +15,7 @@ pub fn silu(x: Array, stream: &Stream) -> Result<Array, Exception> {
     if dtype == safemlx::Dtype::Float32 && x.ndim() > 0 && super::ordered_f32::supported(stream)? {
         return super::ordered_f32::silu(&x, stream);
     }
-    if let Some(output) = narrow_activation(&x, NarrowActivation::Silu, stream)? {
+    if let Some(output) = projection_activation(&x, ProjectionActivation::Silu, stream)? {
         return Ok(output);
     }
     // SiLU is one pointwise operation. Keep its intermediate sigmoid in FP32
@@ -42,7 +42,7 @@ pub fn silu(x: Array, stream: &Stream) -> Result<Array, Exception> {
 
 /// Applies sigmoid with FP32 exponential and quotient rounding.
 pub fn sigmoid(input: Array, stream: &Stream) -> Result<Array, Exception> {
-    if let Some(output) = narrow_activation(&input, NarrowActivation::Sigmoid, stream)? {
+    if let Some(output) = projection_activation(&input, ProjectionActivation::Sigmoid, stream)? {
         return Ok(output);
     }
     let dtype = input.dtype();
@@ -99,7 +99,9 @@ pub(crate) fn gated_product(
             .map_err(|error| Exception::custom(error.to_string()));
     }
     if policy == oi_kit_inference_nn::GatedProductPolicy::ordinary_silu() {
-        if let Some(output) = narrow_activation(&gate, NarrowActivation::SwiGlu(&up), stream)? {
+        if let Some(output) =
+            projection_activation(&gate, ProjectionActivation::SwiGlu(&up), stream)?
+        {
             return Ok(output);
         }
     }

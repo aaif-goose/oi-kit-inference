@@ -12,8 +12,7 @@ if (lane == 0u && projection == 0u) {
   if (out_col >= OUT_DIM) continue;
   float gate = products[local_group * ROWS_PER_SIMD + row];
   float up = products[(local_group + 1u) * ROWS_PER_SIMD + row];
-  float e = out_col < (OUT_DIM / 4u) * 4u ? vector_exp_f32(-gate) : stable_exp_f32(-gate);
-  float activated = metal::precise::divide(gate, 1.0f + e);
+  float activated = ordered_silu_f32(gate, out_col, OUT_DIM);
   out[out_col] = activated * up;
  }
 }

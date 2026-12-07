@@ -6,13 +6,15 @@ auto offset = [&](auto strides) -> size_t {
     return base + col * strides[last];
 };
 float x = float(input[offset(input_strides)]);
-float denominator = 1.0f + stable_exp_f32(-x);
 size_t i = (size_t(plane) * threads_per_grid.y + row) * threads_per_grid.x + col;
-if constexpr (SIGMOID) {
+if constexpr (metal::is_same_v<T, float>) {
+    output[i] = ordered_silu_f32(x, col, threads_per_grid.x) * up[offset(up_strides)];
+} else if constexpr (SIGMOID) {
+    float denominator = 1.0f + stable_exp_f32(-x);
     output[i] = T(metal::precise::divide(1.0f, denominator));
 } else {
     // SwiGLU multiplies the rounded SiLU value by the up projection.
-    T activated = T(x / denominator);
+    T activated = T(x / (1.0f + stable_exp_f32(-x)));
     if constexpr (GATED) {
         float factor = float(up[offset(up_strides)]);
         output[i] = T(float(activated) * factor);
