@@ -133,6 +133,49 @@ fn q5_decode(
     })
 }
 
+/// Tiles a dense paired Q8 projection directly from the signed-byte activation
+/// blocks. Both operands expand into matrix registers as the tile consumes them.
+fn paired_q8_tiles(
+    activation: &[Array],
+    view: &NativeQuantizedTensor,
+    blocks: i32,
+    rows: i32,
+    shape: &[i32],
+    dtype: Dtype,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    thread_local! { static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) }; }
+    let config = CustomKernelConfig::new()
+        .with_template_arg_int("ROWS", rows)
+        .with_template_arg_int("OUTPUTS", view.rows)
+        .with_template_arg_int("BLOCKS", blocks)
+        .with_template_arg_int("ROW_START", view.row_start)
+        .with_grid([128, (view.rows - 1) / 32 + 1, (rows - 1) / 8 + 1])
+        .with_thread_group([128, 1, 1])
+        .with_output_arg(shape, dtype);
+    KERNEL.with(|cell| {
+        if cell.borrow().is_none() {
+            *cell.borrow_mut() = Some(MetalKernel::new(
+                "paired_q8_matrix_tiles",
+                ["codes", "scales", "weights"],
+                ["out"],
+                include_str!("paired_q8_tiles.metal"),
+                "#include <metal_simdgroup_matrix>\n",
+                true,
+                false,
+            )?);
+        }
+        cell.borrow()
+            .as_ref()
+            .expect("initialized paired Q8 kernel")
+            .apply_one_device(
+                [&activation[0], &activation[1], view.storage.bytes()],
+                &config,
+                stream,
+            )
+    })
+}
+
 pub(super) fn grouped(
     input: &Array,
     view: &storage::NativeQuantizedTensor,
@@ -359,6 +402,9 @@ fn project(
         // Retain the prefill activation boundary after producing packed codes,
         // so large routed batches cannot accumulate intermediates across visits.
         safemlx::transforms::eval(&inputs)?;
+    }
+    if q8_block_pairs && group_ids.is_none() && rows >= 32 && view.rows >= 32 {
+        return paired_q8_tiles(&inputs, view, blocks, rows, &shape, dtype, stream);
     }
     let row_indices = indexed_rows.unwrap_or(&inputs[2]);
     if matrix_tile {
