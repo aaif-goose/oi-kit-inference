@@ -623,7 +623,7 @@ fn grouped_k_tiles(
         .with_template_arg_int("ROW_BYTES", view.columns / width * bytes)
         .with_template_arg_int("TILE_ROWS", GROUPED_K_TILE_ROWS)
         .with_template_arg_bool("INDEXED", source_rows.is_some())
-        .with_grid([128, (view.rows - 1) / 4 + 1, tiles.dim(0) - 1])
+        .with_grid([128, (view.rows - 1) / 8 + 1, tiles.dim(0) - 1])
         .with_thread_group([128, 1, 1])
         .with_output_arg([rows, view.rows], dtype);
     KERNELS.with_borrow_mut(|kernels| {
