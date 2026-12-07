@@ -3097,10 +3097,7 @@ fn derive_routed_text_requirements(
     if let Family::NemotronH(args) = family {
         let text =
             crate::replicated_text::nemotron_h_replicated_text_requirements(inspection, args)
-                .map_err(|error| RoutedTextRequirementsError::Invalid(error.to_string()))?
-                .with_grouped_operations([
-                    oi_kit_inference_runtime::GroupedOperationRequirement::Relu2,
-                ]);
+                .map_err(|error| RoutedTextRequirementsError::Invalid(error.to_string()))?;
         let declaration = inspection
             .architecture_plan()
             .nemotron_declaration(args)
@@ -3118,13 +3115,6 @@ fn derive_routed_text_requirements(
         let (owner_group, expected_routed_units) =
             declared_routed_schedule(&text, &declared_routed_units)?;
         validate_expected_routed_schedule(&expected_routed_units, &plan, &catalog)?;
-        validate_plan_catalog::<Relu2Operation>(&owner_group, &plan, &catalog)?;
-        validate_catalog_parameter_topology::<Relu2Operation>(
-            &text,
-            &plan,
-            &catalog,
-            recipe_source.as_ref(),
-        )?;
         let routes_by_unit = uniform_routes_by_unit(&plan, routes_per_token);
         return RoutedTextRequirements::new(
             text,
@@ -3266,23 +3256,12 @@ fn derive_routed_text_requirements(
             unreachable!("Nemotron-H returned through ReLU-squared requirements")
         }
     };
-    let text = text
-        .map_err(|error| RoutedTextRequirementsError::Invalid(error.to_string()))?
-        .with_grouped_operations([
-            oi_kit_inference_runtime::GroupedOperationRequirement::GatedProduct,
-        ]);
+    let text = text.map_err(|error| RoutedTextRequirementsError::Invalid(error.to_string()))?;
     let plan = plan?;
     let catalog = catalog?;
     let (owner_group, expected_routed_units) =
         declared_routed_schedule(&text, &declared_routed_units)?;
     validate_expected_routed_schedule(&expected_routed_units, &plan, &catalog)?;
-    validate_plan_catalog::<GatedProductOperation>(&owner_group, &plan, &catalog)?;
-    validate_catalog_parameter_topology::<GatedProductOperation>(
-        &text,
-        &plan,
-        &catalog,
-        recipe_source.as_ref(),
-    )?;
     let routes_by_unit = uniform_routes_by_unit(&plan, routes_per_token);
     RoutedTextRequirements::new(
         text,
