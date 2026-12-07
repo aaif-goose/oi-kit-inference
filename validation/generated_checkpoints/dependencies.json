@@ -45,6 +45,22 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-checkpoint/src/gguf_store/decoded_view.rs",
+      "tags": ["qwen4-exp-packed-recurrent-output"]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/gated_delta/checkpoint.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared.rs",
+      "tags": ["qwen4-exp-checkpoint"]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/qwen4_exp/prepared/",
+      "tags": ["qwen4-exp-checkpoint"]
+    },
+    {
       "path": "oi-kit-inference-checkpoint/src/gguf_store.rs",
       "all": true
     },
@@ -720,24 +736,6 @@
       ]
     },
     {
-      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/conditional.rs",
-      "tags": [
-        "qwen4-exp-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/vision.rs",
-      "tags": [
-        "qwen4-exp-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/vision_plan.rs",
-      "tags": [
-        "qwen4-exp-checkpoint"
-      ]
-    },
-    {
       "path": "oi-kit-inference-architectures/src/qwen4_exp/target.rs",
       "tags": [
         "qwen4-exp-checkpoint"
@@ -1387,31 +1385,7 @@
       ]
     },
     {
-      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/requirements.rs",
-      "tags": [
-        "qwen4-exp-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/gguf_prediction.rs",
-      "tags": [
-        "qwen4-exp-checkpoint"
-      ]
-    },
-    {
       "path": "oi-kit-inference-architectures/src/qwen4_exp/config/gguf.rs",
-      "tags": [
-        "qwen4-exp-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/prediction_source.rs",
-      "tags": [
-        "qwen4-exp-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/prediction_plan.rs",
       "tags": [
         "qwen4-exp-checkpoint"
       ]
@@ -1452,18 +1426,6 @@
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/flash_next.rs",
-      "tags": [
-        "qwen4-exp-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/safetensors_target.rs",
-      "tags": [
-        "qwen4-exp-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/mlx_safetensors.rs",
       "tags": [
         "qwen4-exp-checkpoint"
       ]

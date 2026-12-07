@@ -72,7 +72,12 @@ impl TargetPreparationPlan {
         self,
         request: PartitionedSelectionRequest,
     ) -> Result<TargetPartitionExecutionPlan, PreparationError> {
-        TargetPartitionExecutionPlan::new(Arc::new(self), request)
+        // An invalid rank is reported by the partition itself.
+        let header = match ParallelRankTopology::new(request.topology(), request.global_rank()) {
+            Ok(rank) => self.for_tensor_rank(rank)?,
+            Err(_) => self,
+        };
+        TargetPartitionExecutionPlan::new(Arc::new(header), request)
     }
 }
 

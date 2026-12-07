@@ -164,6 +164,26 @@ isolation and consumed budgets use the shared conformance drivers described in
 model and an independent pinned reference. Native distributed released-checkpoint
 parity is unvalidated unless explicitly recorded below.
 
+### Packed GGUF recurrent output projection
+
+The [generated checkpoint suite](../validation/VALIDATION.md#generated-checkpoint-coverage)
+compares prefill and cached decode scores and greedy IDs against the publisher
+model in eager FP32. Two [Flash Next layouts](../oi-kit-inference/examples/support/generated_checkpoints/flash_next_gguf_layouts.json)
+exercise 256-value blocks that span multiple value heads in `blk.N.ssm_out.weight`.
+
+| Generated case | Recurrent output encoding |
+| --- | --- |
+| `flash-next-gguf-unsloth-ud-iq1-s` | Q5_K |
+| `flash-next-gguf-unsloth-ud-iq3-xxs` | Q6_K |
+
+The mixer permutes channels into stored column order for these projections.
+A tensor rank that splits a native block reads a dense F32 view through the
+bound source. Weights with converted scale or bias companions use dense
+preparation when regrouping would split a stored block. The
+[Q4_K_M forecast](#q4_k_m-automatic-residency-forecast) checks residency
+for Q4_K recurrent outputs. Released whole-model FP32 parity for that file
+remains unverified.
+
 ## Prediction head acceptance
 
 The generated cases use Transformers 5.27.0 on CPU in eager F32 mode.
@@ -346,7 +366,9 @@ execution plan with an explicit `DraftingPlan::Embedded`.
 
 ## Candle CPU GGUF embedding precision
 
-The released Q4_K_M control is the single-file checkpoint identified under
+These llama.cpp interoperability measurements use a dense F32 recurrent output
+control unless the table specifies packed output. The Q4_K_M control is the
+single-file checkpoint identified under
 [Q4_K_M automatic residency forecast](#q4_k_m-automatic-residency-forecast).
 The BF16 and F16 variants replace only `token_embd.weight`. The conversion decodes
 the Q4_K blocks with `dequantize_row_q4_K` and rounds the resulting F32 values
@@ -531,14 +553,15 @@ The single-file `ggml-org/Qwen4-35B-A3B-GGUF-old` checkpoint at revision
 Its published SHA-256 is
 `064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea`.
 Cold planning uses the 11,005,056-byte header and the container length. The
-following command creates a sparse metadata fixture in a new temporary directory.
+following command uses a mirror with the same published file hash and verifies
+the header before creating a sparse metadata fixture.
 
 ```sh
 dir=$(mktemp -d)
 file="$dir/Qwen4-35B-A3B-Q4_K_M.gguf"
 curl --fail --location --range 0-11005055 --max-filesize 11005056 \
   --output "$file" \
-  'https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF-old/resolve/139730111990ae9f6dee8c4660d15a3b7a127c95/Qwen4-35B-A3B-Q4_K_M.gguf'
+  'https://huggingface.co/mazrba/Qwen4-35B-A3B-GGUF-old-Duplicate/resolve/d8baf4765f3037c4e54a7fdf0045e207959ea21d/Qwen4-35B-A3B-Q4_K_M.gguf'
 python3 - "$file" <<'PY'
 import hashlib, sys
 with open(sys.argv[1], "r+b") as checkpoint:
@@ -555,11 +578,13 @@ OI_KIT_INFERENCE_METADATA_GGUF="$file" cargo test -p oi-kit-inference \
 The check uses Candle CPU mechanism facts with separate host and accelerator
 capacities. For one sequence with 2,048 prompt tokens and a 256-token output
 allowance, the planner selects full residency without an expert cache. It sees
-22,781,669,888 bytes of materialized parameters, 33,065,795,584 bytes of free
+21,916,594,688 bytes of materialized parameters, 33,065,795,584 bytes of free
 device memory, and a 29,759,216,025-byte device budget after headroom. The
-automatic forecast has device upper bounds of 25,076,211,488 bytes during loading
-and 25,264,075,448 bytes during generation. It allows
-38,291,451,680 bytes for host loading against a 61,847,529,062-byte host budget.
+automatic forecast has device upper bounds of 24,023,965,472 bytes during loading
+and 24,455,037,624 bytes during generation. The public forecast with backend
+overhead set to zero gives a generation upper bound of 23,435,719,352 bytes.
+The planner allows 38,104,280,864 bytes for host loading against a
+61,847,529,062-byte host budget.
 The host owns the checkpoint source pages. Device loading includes the parameter
 destinations and conversion workspace. On shared memory the combined scratch
 allowance is counted once. With 27,000,000,000 device bytes free, the resulting

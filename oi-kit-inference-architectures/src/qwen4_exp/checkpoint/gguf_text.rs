@@ -159,6 +159,90 @@ pub(in crate::qwen4_exp) fn prediction_block_entries(
         .collect())
 }
 
+/// Keep native blocks in tiled order when grouping would split a block.
+/// Converted weights and companions cannot supply raw blocks to a later
+/// tensor rank. In that case select the dense representation before binding.
+fn prepare_output_columns(
+    parameters: &mut TargetParameters,
+    checkpoint: &Checkpoint,
+    decoded: &mut Vec<String>,
+) -> Result<(), String> {
+    for unit in &mut parameters.units {
+        let UnitParameters::Decoder {
+            layer,
+            mixer: MixerParameters::Recurrent(sublayer),
+            ..
+        } = unit
+        else {
+            continue;
+        };
+        let name = format!("blk.{layer}.ssm_out.weight");
+        let Some(tensor) = checkpoint.tensors().find(|t| t.descriptor().name == name) else {
+            continue;
+        };
+        let (block, _) = tensor
+            .descriptor()
+            .ggml_type
+            .block_and_bytes()
+            .map_err(|e| e.to_string())?;
+        let mixer = &mut sublayer.mixer;
+        if crate::gated_delta::checkpoint::grouping_splits_block(mixer.geometry, block) {
+            if tensor.is_encoded() {
+                mixer.tiled_output_heads = true;
+            } else if !tensor.is_decoded_f32() {
+                decoded.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recurrent output projections whose columns on this tensor rank do not start
+/// and end on stored block boundaries. The rank reads them decoded to F32; every
+/// other rank and placement keeps the packed tensor.
+fn recurrent_output_shard_cuts(
+    parameters: &TargetParameters,
+    checkpoint: &Checkpoint,
+    rank: oi_kit_inference_core::ParallelRankTopology,
+) -> Result<Vec<String>, String> {
+    let ranks = rank.tensor_parallel_size();
+    if ranks <= 1 {
+        return Ok(Vec::new());
+    }
+    let index = rank.tensor_parallel_rank();
+    let mut cuts = Vec::new();
+    for unit in &parameters.units {
+        let UnitParameters::Decoder {
+            layer,
+            mixer: MixerParameters::Recurrent(sublayer),
+            ..
+        } = unit
+        else {
+            continue;
+        };
+        let name = format!("blk.{layer}.ssm_out.weight");
+        let Some(tensor) = checkpoint.tensors().find(|t| t.descriptor().name == name) else {
+            continue;
+        };
+        let (block, _) = tensor
+            .descriptor()
+            .ggml_type
+            .block_and_bytes()
+            .map_err(|e| e.to_string())?;
+        if !tensor.is_encoded() {
+            continue;
+        }
+        let cuts_block = sublayer.mixer.output_column_segments().any(|segment| {
+            let width = segment.len() / ranks;
+            let start = segment.start + index * width;
+            !(start as u64).is_multiple_of(block) || !((start + width) as u64).is_multiple_of(block)
+        });
+        if cuts_block {
+            cuts.push(name);
+        }
+    }
+    Ok(cuts)
+}
 fn entries(parameters: &TargetParameters) -> Result<Vec<Entry>, String> {
     use oi_kit_inference_nn::DeclareLogicalParameters;
     parameters.logical_parameters().map_err(|e| e.to_string())?;
@@ -325,15 +409,17 @@ pub(super) fn block_entries(
                 ("ssm_out", &spec.output, 1, 0),
             ] {
                 for parameter in projection.logical_parameters().map_err(|e| e.to_string())? {
-                    e.push(
-                        Entry::new(
-                            format!("{p}.{physical}.weight"),
-                            parameter.parameter.id.to_string(),
-                            parameter.shape,
-                            scope,
-                        )
-                        .heads(axis, prefix),
+                    let entry = Entry::new(
+                        format!("{p}.{physical}.weight"),
+                        parameter.parameter.id.to_string(),
+                        parameter.shape,
+                        scope,
                     );
+                    e.push(if axis == 1 && spec.tiled_output_heads {
+                        entry
+                    } else {
+                        entry.heads(axis, prefix)
+                    });
                 }
             }
             for parameter in spec
@@ -562,6 +648,7 @@ pub struct GgufTextPlan {
     config: Config,
     pub(in crate::qwen4_exp) table: super::GgufTableSourcePlan,
     checkpoint: Checkpoint,
+    admitted: Checkpoint,
     checkpoint_plan: GgufCheckpointPlan,
     mapping: Vec<oi_kit_inference_gguf::TranslatedTensorLayout>,
     resolution: ResolvedCheckpointPlan,
@@ -576,10 +663,29 @@ impl GgufTextPlan {
     pub fn prepare(checkpoint: &Checkpoint) -> Result<Self, PreparationError> {
         let config =
             Config::from_gguf(checkpoint).map_err(|e| PreparationError::Contract(e.to_string()))?;
-        Self::with_config(checkpoint, config)
+        Self::with_config(checkpoint, config, Vec::new())
     }
-    fn with_config(checkpoint: &Checkpoint, config: Config) -> Result<Self, PreparationError> {
+    /// The same header prepared for one tensor rank whose column ranges cut stored
+    /// recurrent output blocks: those projections are decoded to F32 for this rank.
+    /// `None` when the rank keeps every admitted representation.
+    pub(crate) fn for_tensor_rank(
+        &self,
+        rank: oi_kit_inference_core::ParallelRankTopology,
+    ) -> Result<Option<Self>, PreparationError> {
+        let cuts = recurrent_output_shard_cuts(&self.parameters, &self.checkpoint, rank)
+            .map_err(PreparationError::Contract)?;
+        if cuts.is_empty() {
+            return Ok(None);
+        }
+        Self::with_config(&self.admitted, self.config.clone(), cuts).map(Some)
+    }
+    fn with_config(
+        checkpoint: &Checkpoint,
+        config: Config,
+        mut decoded: Vec<String>,
+    ) -> Result<Self, PreparationError> {
         let fail = |e: String| PreparationError::Contract(e);
+        let admitted = checkpoint.clone();
         let table = super::GgufTableSourcePlan::prepare(checkpoint, &config)?;
         let checkpoint = table.checkpoint();
         // Reject oversized geometry before forming projection dimensions. Header
@@ -606,12 +712,12 @@ impl GgufTextPlan {
         if products.iter().any(Option::is_none) {
             return Err(fail("GGUF projection geometry exceeds i32".into()));
         }
-        let parameters = super::schema::target_parameters(&config).map_err(fail)?;
+        let mut parameters = super::schema::target_parameters(&config).map_err(fail)?;
+        prepare_output_columns(&mut parameters, checkpoint, &mut decoded).map_err(fail)?;
         let parameters = Arc::new(parameters);
         let mut entries = entries(&parameters).map_err(fail)?;
         use_merged_rows(&mut entries, checkpoint).map_err(fail)?;
         squeeze_shared_gates(&mut entries, checkpoint);
-        let mut decoded = Vec::new();
         let mut expert_scales = BTreeMap::new();
         let mut scaled_constraints = Vec::new();
         for entry in entries.iter().filter(|entry| entry.expert) {
@@ -655,27 +761,6 @@ impl GgufTextPlan {
                 scaled_constraints.push(constraint);
             }
         }
-        // A head permutation across a GGML block requires scalar decoding before
-        // reordering. Whole-block permutations keep encoded weights/companions.
-        for entry in &entries {
-            if entry.transform.heads == Some((1, 0))
-                && config.recurrent.key_heads != config.recurrent.value_heads
-            {
-                if let Some(t) = checkpoint
-                    .tensors()
-                    .find(|t| t.descriptor().name == entry.physical)
-                {
-                    let (block, _) = t
-                        .descriptor()
-                        .ggml_type
-                        .block_and_bytes()
-                        .map_err(|e| fail(e.to_string()))?;
-                    if !(config.recurrent.value_dim as u64).is_multiple_of(block) {
-                        decoded.push(entry.physical.clone());
-                    }
-                }
-            }
-        }
         decoded.extend(mixed_pairs(
             checkpoint,
             parameters.units.iter().filter_map(|unit| match unit {
@@ -717,6 +802,7 @@ impl GgufTextPlan {
             config,
             table,
             checkpoint,
+            admitted,
             checkpoint_plan: plan,
             mapping,
             resolution,
@@ -801,7 +887,8 @@ impl GgufTextPlan {
     pub(crate) fn parameter_declaration(&self) -> &TargetParameters {
         &self.parameters
     }
-    /// Actual selected format, including scalar fallback for unaligned head blocks.
+    /// Actual selected format, including F32 views of differently encoded pairs
+    /// and of recurrent output projections whose blocks a tensor rank cuts.
     pub fn format(&self, name: &str) -> Option<LinearFormat> {
         self.formats.get(name).copied()
     }

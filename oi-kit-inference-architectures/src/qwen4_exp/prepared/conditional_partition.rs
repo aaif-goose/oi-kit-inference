@@ -59,6 +59,22 @@ impl ConditionalHeaderExecutionPlan {
         inspection: &ArtifactInspection<crate::processor_plan::ArtifactArchitecturePlan>,
         request: PartitionedSelectionRequest,
     ) -> Result<ConditionalPartitionExecutionPlan, PreparationError> {
+        // An invalid rank is reported by the target partition itself.
+        let header = match oi_kit_inference_core::ParallelRankTopology::new(
+            request.topology(),
+            request.global_rank(),
+        ) {
+            Ok(rank) => self.for_tensor_rank(rank)?,
+            Err(_) => self,
+        };
+        header.partition_rank(inspection, request)
+    }
+
+    fn partition_rank(
+        self,
+        inspection: &ArtifactInspection<crate::processor_plan::ArtifactArchitecturePlan>,
+        request: PartitionedSelectionRequest,
+    ) -> Result<ConditionalPartitionExecutionPlan, PreparationError> {
         let target = TargetPartitionExecutionPlan::new(Arc::clone(&self.target), request.clone())?;
         let spec = self.target_header().target_spec()?;
         let vision = self.vision_plan().config();

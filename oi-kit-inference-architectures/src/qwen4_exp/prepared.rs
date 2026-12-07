@@ -117,6 +117,8 @@ pub struct PreparedTarget {
     tables: BTreeMap<usize, PreparedNGramTable>,
     static_parameters: PreparedParameterRecipes,
     units: Vec<PreparedParameterRecipes>,
+    /// GGUF header this target was bound from, for tensor ranks chosen later.
+    gguf_source: Option<checkpoint::gguf_text::GgufTextPlan>,
 }
 impl PreparedTarget {
     /// Validates the complete official SafeTensors catalog and prepares exact target
