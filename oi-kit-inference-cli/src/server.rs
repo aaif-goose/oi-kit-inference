@@ -11,7 +11,7 @@ use super::{
 };
 use anyhow::{Context, Result};
 use axum::{
-    extract::{rejection::JsonRejection, State},
+    extract::{rejection::JsonRejection, Path, State},
     http::StatusCode,
     response::{sse::Event, IntoResponse, Response, Sse},
     routing::{get, post},
@@ -262,6 +262,13 @@ struct Job {
 
 struct ApiError(StatusCode, &'static str, String);
 impl ApiError {
+    fn unknown_model() -> Self {
+        Self(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "Unknown model".into(),
+        )
+    }
     fn invalid(message: impl ToString) -> Self {
         Self(
             StatusCode::BAD_REQUEST,
@@ -301,17 +308,28 @@ fn timestamp() -> u64 {
         .as_secs()
 }
 
+fn model_object(id: &str, created: u64) -> Value {
+    json!({"id":id, "object":"model", "created":created, "owned_by":"local"})
+}
+
 async fn list_models(State(server): State<Server>) -> Json<Value> {
     let data: Vec<_> = server
         .models
         .keys()
-        .map(|id| {
-            json!({
-                "id":id, "object":"model", "created":server.created, "owned_by":"local"
-            })
-        })
+        .map(|id| model_object(id, server.created))
         .collect();
     Json(json!({"object":"list","data":data}))
+}
+
+async fn retrieve_model(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (id, _) = server
+        .models
+        .get_key_value(&id)
+        .ok_or_else(ApiError::unknown_model)?;
+    Ok(Json(model_object(id, server.created)))
 }
 
 struct CancelOnDrop(GenerationCancellationToken);
@@ -328,11 +346,7 @@ async fn completion(
     let Json(chat) =
         body.map_err(|e| ApiError(e.status(), "invalid_request_error", e.body_text()))?;
     let Some(artifact) = server.models.get(&chat.model) else {
-        return Err(ApiError(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            "Unknown model".into(),
-        ));
+        return Err(ApiError::unknown_model());
     };
     if chat.store == Some(true) {
         return Err(ApiError::invalid(
@@ -460,6 +474,7 @@ fn serve<
                     .with_context(|| format!("binding {listen}"))?;
                 let app = Router::new()
                     .route("/v1/models", get(list_models))
+                    .route("/v1/models/{*id}", get(retrieve_model))
                     .route("/v1/chat/completions", post(completion))
                     .with_state(server);
                 eprintln!(

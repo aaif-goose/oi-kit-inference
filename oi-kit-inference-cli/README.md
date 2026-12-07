@@ -87,7 +87,9 @@ cargo run --release -p oi-kit-inference-cli --no-default-features \
 Point an OpenAI client at `http://127.0.0.1:8000/v1`. Clients that require an
 API key can use any placeholder. The server binds to loopback by default and
 accepts unauthenticated requests. Use `--listen IP:PORT` to change the address.
-List the served models with `GET /v1/models` or send a chat request:
+List models with `GET /v1/models` or retrieve one with `GET /v1/models/{id}`.
+Both return catalog metadata without loading weights. Encode reserved URL characters
+such as `#` in subfolder IDs. To send a chat request:
 
 ```sh
 curl http://127.0.0.1:8000/v1/chat/completions \
