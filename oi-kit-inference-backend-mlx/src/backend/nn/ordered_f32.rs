@@ -521,7 +521,7 @@ fn metal_decode_values(
                 ["attention_rows", "values", "shape", "gate_logits"],
                 ["out"],
                 include_str!("ordered_f32_decode_values.metal"),
-                scalar_tail_softmax_header(),
+                attention_row_header(),
                 false,
                 false,
             )?);
@@ -1274,6 +1274,12 @@ fn softmax_kernel() -> Result<MetalKernel, Exception> {
         true,
         false,
     )
+}
+
+pub(super) fn attention_row_header() -> String {
+    let mut header = scalar_tail_softmax_header();
+    header.push_str(include_str!("ordered_f32_attention_row.metal"));
+    header
 }
 
 fn scalar_tail_softmax_header() -> String {

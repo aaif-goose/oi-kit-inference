@@ -15,7 +15,9 @@ use super::rope::table;
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 mod score_softmax;
 pub use indexed::indexed_sparse_attention;
-pub(crate) use indexed::{attend_indexed_row, positions as indexed_positions};
+pub(crate) use indexed::{
+    attend_indexed_row, positions as indexed_positions, MAX_METAL_PREFILL_SLOTS,
+};
 
 /// Selected ordinary attention lowering; shared by execution and memory facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

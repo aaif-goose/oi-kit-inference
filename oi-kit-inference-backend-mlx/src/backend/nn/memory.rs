@@ -353,7 +353,29 @@ fn describe_selected(
             let slots = selected
                 .checked_add(local)
                 .ok_or_else(|| Error::backend("selected attention extent overflowed"))?;
-            // Only one batch/query's selection and score graph is live. The
+            // Direct resident Metal prefill reports one validation flag per query.
+            // Source placement, masks, and position dtype are unknown here.
+            let direct_possible = cfg!(all(feature = "metal", not(feature = "cuda")))
+                && device != Some(safemlx::DeviceType::Cpu)
+                && queries > 1
+                && (1..=super::attention::MAX_METAL_PREFILL_SLOTS).contains(&selected)
+                && element == TensorElementType::F32
+                && arithmetic != oi_kit_inference_nn::AttentionArithmetic::Fused
+                && local == 0
+                && !sinks;
+            if direct_possible {
+                let mut flags = allocation(
+                    "indexed_position_validation",
+                    bytes(&[batch, queries], 1)?,
+                    MechanismStorageRole::Scratch,
+                    StorageRetention::Evaluation,
+                );
+                flags.payload.lower = 0;
+                flags.capacity.lower = 0;
+                result.storage.push(flags);
+            }
+            let gathered_start = result.storage.len();
+            // The gathered path retains one batch/query's selection and scores. The
             // concatenation of completed outputs is separately returned.
             for (name, width) in [
                 ("selected_keys", key_width),
@@ -422,6 +444,12 @@ fn describe_selected(
                     result.storage.push(storage);
                 }
                 result.missing.extend(nested.missing);
+            }
+            if direct_possible {
+                for storage in &mut result.storage[gathered_start..] {
+                    storage.payload.lower = 0;
+                    storage.capacity.lower = 0;
+                }
             }
             result.missing.push("source cache pages, transfer buffers and metadata capacity remain owned by cache residency; native allocator capacity and fused-kernel private workspace are not exposed".into());
         }

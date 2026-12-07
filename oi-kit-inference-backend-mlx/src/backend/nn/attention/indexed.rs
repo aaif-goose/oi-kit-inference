@@ -1,5 +1,5 @@
-//! Bounded selected-position attention. One query's selected rows are live at a
-//! time; gathering never broadcasts or copies the full history per query.
+//! Selected-position attention over retained K/V. Metal can read resident
+//! rows in place. The gathered path materializes one query's selection at a time.
 use crate::MlxTensor;
 use oi_kit_inference_nn::IndexedAttentionInput;
 use safemlx::{
@@ -11,6 +11,12 @@ use safemlx::{
     },
     Array, Dtype, Stream,
 };
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+mod metal;
+
+// A workgroup stores one index and score per slot, plus one mass per quartet.
+pub(crate) const MAX_METAL_PREFILL_SLOTS: u64 = 2048;
 
 pub(crate) fn positions(
     input: &IndexedAttentionInput<'_, MlxTensor>,
@@ -94,10 +100,17 @@ pub fn indexed_sparse_attention(
     input: &IndexedAttentionInput<'_, MlxTensor>,
     stream: &Stream,
 ) -> Result<Array, Exception> {
-    if input.queries.as_array().shape().get(2) == Some(&1)
-        && stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu
-    {
-        return resident_decode(input, stream);
+    input
+        .validate()
+        .map_err(|e| Exception::custom(e.to_string()))?;
+    if stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu {
+        if input.queries.as_array().dim(2) == 1 {
+            return resident_decode(input, stream);
+        }
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        if let Some(output) = metal::prefill(input, stream)? {
+            return Ok(output);
+        }
     }
     resident_selected_attention(input, stream)
 }
@@ -156,9 +169,6 @@ fn resident_decode(
     input: &IndexedAttentionInput<'_, MlxTensor>,
     stream: &Stream,
 ) -> Result<Array, Exception> {
-    input
-        .validate()
-        .map_err(|e| Exception::custom(e.to_string()))?;
     let q = input.queries.as_array();
     let source_keys = input.keys.as_array();
     let source_values = input.values.as_array();
@@ -303,9 +313,6 @@ fn resident_selected_attention(
     input: &IndexedAttentionInput<'_, MlxTensor>,
     stream: &Stream,
 ) -> Result<Array, Exception> {
-    input
-        .validate()
-        .map_err(|e| Exception::custom(e.to_string()))?;
     let q = input.queries.as_array();
     // CPU grouped attention consumes contiguous [head, slot, channel] rows.
     // Index both axes to produce them in that order directly.
