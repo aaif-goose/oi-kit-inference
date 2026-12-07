@@ -91,6 +91,13 @@ single-choice text chat with system, user and assistant messages,
 `max_tokens`). The default JSON response includes token usage and the finish
 reason. Unsupported request fields receive a client error.
 
+Eligible chat requests share a bounded in-memory prompt cache (256 MiB by
+default). The server restores the longest compatible token prefix it has
+retained and prefills the suffix. Interleaved conversations can retain separate
+prefixes. Set `--prompt-cache-bytes` to change the budget or use zero to
+disable caching. Usage includes `prompt_tokens_details.cached_tokens` in JSON
+responses and in the final usage chunk when streaming.
+
 Set `stream` to `true` for incremental server-sent events. For example:
 
 ```sh

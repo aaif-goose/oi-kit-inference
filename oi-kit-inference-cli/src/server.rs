@@ -46,6 +46,9 @@ pub(super) struct Args {
     /// Model identifier advertised to clients (defaults to --model).
     #[arg(long, requires = "model")]
     served_model_name: Option<String>,
+    /// Shared in-memory prompt cache budget in bytes. Zero disables prefix reuse.
+    #[arg(long, default_value_t = 256 << 20)]
+    prompt_cache_bytes: u64,
     /// Address and port for the unauthenticated HTTP listener.
     #[arg(long, default_value = "127.0.0.1:8000")]
     listen: SocketAddr,
@@ -79,9 +82,44 @@ pub(super) fn run(args: Args) -> Result<()> {
             let device = resolve_device(&discover_devices(&factory)?, args.device)?;
             let plan = ExecutionPlan::fully_resident(device)
                 .with_prepared_checkpoint_cache(args.cache.policy());
+            let store = (args.prompt_cache_bytes > 0).then(|| {
+                Arc::new(oi_kit_inference::api::MemoryPromptCacheStore::multi_entry(
+                    args.prompt_cache_bytes,
+                ))
+            });
             serve(models, preload, args.listen, |path| {
-                let session =
-                    LoadedModel::load_execution_plan(&factory, path, &plan, Default::default())?;
+                let ordinary =
+                    || LoadedModel::load_execution_plan(&factory, path, &plan, Default::default());
+                let session = if let Some(store) = &store {
+                    use oi_kit_inference::api::{LoadedModelLoadError, PlannedModelLoadError};
+                    match LoadedModel::load_execution_plan_with_prompt_cache(
+                        &factory,
+                        path,
+                        &plan,
+                        Default::default(),
+                        store.clone(),
+                    ) {
+                        Ok(session) => session,
+                        Err(
+                            error @ (PlannedModelLoadError::PromptCache(_)
+                            | PlannedModelLoadError::Loading(
+                                LoadedModelLoadError::Selection(_)
+                                | LoadedModelLoadError::SessionCapability(_),
+                            )
+                            | PlannedModelLoadError::Planning(
+                                oi_kit_inference_core::AutomaticPlanningError::Unsupported {
+                                    ..
+                                },
+                            )),
+                        ) => {
+                            eprintln!("Loading {} without prompt caching: {error}", path.display());
+                            ordinary()?
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    ordinary()?
+                };
                 anyhow::ensure!(
                     session.model().has_chat_template(),
                     "chat completions require a model with a chat template"
@@ -547,8 +585,13 @@ fn generate<
         }
     }
     let completion_tokens = output.token_ids().len();
+    let cached_tokens = output
+        .stats()
+        .prompt_cache
+        .as_ref()
+        .map_or(0, |cache| cache.reused_tokens);
     let usage = json!({"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,
-        "total_tokens":prompt_tokens+completion_tokens});
+        "prompt_tokens_details":{"cached_tokens":cached_tokens},"total_tokens":prompt_tokens+completion_tokens});
     let finish_reason = if output.finish_reason() == FinishReason::MaxTokens {
         "length"
     } else if call_ids.len() != completed_calls || (required && completed_calls == 0) {
