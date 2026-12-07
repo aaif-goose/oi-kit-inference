@@ -5,6 +5,8 @@ use std::io::{self, IoSliceMut};
 
 const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 const MAX_READ_BUFFERS: usize = 1024;
+#[cfg(unix)]
+const MAX_READ_TASKS: usize = 8;
 
 struct ReadSpan {
     file: Range<u64>,
@@ -19,9 +21,9 @@ struct ReadShard {
 /// An admitted, metadata-only batch of full encoded tensor reads.
 ///
 /// Tensor bytes follow the requested layout in the destination. File reads
-/// are ordered by shard and offset, and adjacent file ranges are read together
-/// even when their destinations are disjoint. This owns no payload buffer and
-/// pins no shard-cache entry.
+/// are grouped by shard and offset. Large contiguous ranges can be read in
+/// parallel, and adjacent small ranges can share a vectored read across
+/// destinations. This owns no payload buffer and pins no shard-cache entry.
 pub struct EncodedReadBatch {
     tensors: Vec<TensorMetadata>,
     shards: BTreeMap<PathBuf, ReadShard>,
@@ -136,9 +138,9 @@ impl EncodedReadBatch {
         self.read_into_with_hook(destination, || {})
     }
 
-    /// Fills several independent final allocations in shard/offset order.
-    /// Adjacent file ranges use vectored reads even when their destinations
-    /// belong to different tensors or occur in a different memory order.
+    /// Fills several independent final allocations from exact shard ranges.
+    /// Large ranges can be read concurrently. Vectored reads gather adjacent
+    /// small ranges even across tensors or out-of-order destinations.
     /// No payload staging is allocated. All destination lengths are checked
     /// before the first read; callers must discard every output on failure.
     pub fn read_many_into(
@@ -253,11 +255,27 @@ fn read_shard_parts(
     telemetry: &EncodedReadTelemetry,
 ) -> io::Result<()> {
     parts.sort_unstable_by_key(|(_, spans)| spans.first().map(|s| s.file.start));
+    // Large, coarse spans can be copied into disjoint final buffers concurrently.
+    // Keep fine-grained layouts on the vectored path to coalesce adjacent rows.
+    #[cfg(unix)]
+    let parallel_chunk = {
+        const MIB: usize = 1024 * 1024;
+        let (bytes, spans) = parts
+            .iter()
+            .flat_map(|(_, spans)| spans)
+            .fold((0usize, 0usize), |(bytes, count), span| {
+                (bytes.saturating_add(span.destination.len()), count + 1)
+            });
+        (bytes >= 16 * MIB && bytes / spans.max(1) >= MIB / 4 && rayon::current_num_threads() > 1)
+            .then(|| bytes.div_ceil(MAX_READ_TASKS).min(MAX_READ_BYTES))
+    };
+    #[cfg(not(unix))]
+    let parallel_chunk: Option<usize> = None;
     let separated = parts
         .iter()
         .flat_map(|(_, spans)| spans)
         .is_sorted_by(|previous, next| previous.file.end < next.file.start);
-    if separated {
+    if separated && parallel_chunk.is_none() {
         for (index, spans) in parts {
             let output = &mut destinations[index];
             for span in spans {
@@ -272,8 +290,7 @@ fn read_shard_parts(
         return Ok(());
     }
 
-    // Borrow non-overlapping slices in destination order, then gather adjacent
-    // file ranges with vectored I/O, including across independent allocations.
+    // Borrow disjoint slices in destination order, then schedule them by file offset.
     parts.sort_unstable_by_key(|(index, _)| *index);
     let mut buffers = Vec::new();
     let mut outputs = destinations.iter_mut();
@@ -292,7 +309,7 @@ fn read_shard_parts(
             remaining = tail;
             position = span.destination.end;
             let mut offset = span.file.start;
-            for bytes in bytes.chunks_mut(MAX_READ_BYTES) {
+            for bytes in bytes.chunks_mut(parallel_chunk.unwrap_or(MAX_READ_BYTES)) {
                 let end = offset + bytes.len() as u64;
                 buffers.push(DestinationSpan {
                     file: offset..end,
@@ -303,11 +320,22 @@ fn read_shard_parts(
         }
     }
     buffers.sort_unstable_by_key(|span| span.file.start);
+    #[cfg(unix)]
+    if parallel_chunk.is_some() {
+        use rayon::prelude::*;
+        let per_worker = buffers.len().div_ceil(MAX_READ_TASKS);
+        return buffers.par_chunks_mut(per_worker).try_for_each(|spans| {
+            for span in spans {
+                read_positioned(file, span.file.start, span.bytes, telemetry)?;
+            }
+            Ok(())
+        });
+    }
     read_destination_spans(file, buffers, telemetry)
 }
 
 fn read_positioned(
-    file: &mut File,
+    file: &File,
     mut offset: u64,
     mut destination: &mut [u8],
     telemetry: &EncodedReadTelemetry,
@@ -320,9 +348,12 @@ fn read_positioned(
         let result =
             std::os::windows::fs::FileExt::seek_read(file, &mut destination[..length], offset);
         #[cfg(not(any(unix, windows)))]
-        let result = file
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| file.read(&mut destination[..length]));
+        let result = {
+            let mut reader = file;
+            reader
+                .seek(SeekFrom::Start(offset))
+                .and_then(|_| reader.read(&mut destination[..length]))
+        };
         let count = match result {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(count) => count,
