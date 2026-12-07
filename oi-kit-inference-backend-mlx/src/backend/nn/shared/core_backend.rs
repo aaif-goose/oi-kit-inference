@@ -777,6 +777,15 @@ impl NeuralBackend for MlxNeuralBackend {
         scale: f32,
         context: &Stream,
     ) -> Result<MlxTensor, ComputeError> {
+        if let Some(output) = compute(crate::backend::nn::ordered_f32::unmasked_self_attention(
+            query.as_array(),
+            key.as_array(),
+            value.as_array(),
+            scale,
+            context,
+        ))? {
+            return Ok(MlxTensor::from_array(output));
+        }
         if compute(crate::backend::nn::ordered_f32::supported(context))? {
             let host = compute(crate::backend::nn::matrix::host_compute_stream(context))?;
             return compute_tensor(safemlx::transforms::host_arithmetic::unmasked_attention(

@@ -269,6 +269,7 @@ pub(super) fn fused_attention(
         mask_mode,
         ordered_f32::attention_value_lanes(query_rows) as i32,
         AttentionTile {
+            ordered_self: false,
             queries: 1,
             capacity: (positions as u32).next_power_of_two() as i32,
         },
@@ -277,7 +278,53 @@ pub(super) fn fused_attention(
     .map(Some)
 }
 
+/// Ordered self-attention uses scalar tails for incomplete softmax and value groups.
+pub(super) fn unmasked_self_attention(
+    query: &Array,
+    key: &Array,
+    value: &Array,
+    scale: f32,
+    stream: &Stream,
+) -> Result<Option<Array>, Exception> {
+    let [_, heads, rows, width] = *query.shape() else {
+        return Ok(None);
+    };
+    // Score each query against every key. Small banks finish sooner on the host.
+    if !(128..=INLINE_ATTENTION_MAX_POSITIONS).contains(&rows)
+        || query.size().saturating_mul(rows as usize) < 8 * 1024 * 1024
+        || ![query, key, value]
+            .iter()
+            .all(|a| a.dtype() == Dtype::Float32 && a.shape() == query.shape())
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !metal(stream)?
+    {
+        return Ok(None);
+    }
+    let capacity = (rows as u32).next_power_of_two() as i32;
+    let dimensions = Array::from_slice(&[heads, rows, width, heads, rows, width], &[6]);
+    let scale = Array::from_slice(&[scale], &[1]);
+    let values = value.swap_axes(-1, -2, stream)?;
+    inline_attention(
+        [query, key, &values, query, query, &dimensions, &scale],
+        0,
+        if rows % 4 == 0 && width % 4 == 0 {
+            4
+        } else {
+            16
+        },
+        AttentionTile {
+            queries: (INLINE_ATTENTION_MAX_POSITIONS / capacity).min(4),
+            capacity,
+            ordered_self: true,
+        },
+        stream,
+    )
+    .map(Some)
+}
+
 struct AttentionTile {
+    ordered_self: bool,
     queries: i32,
     capacity: i32,
 }
@@ -301,6 +348,7 @@ fn inline_attention(
         .and_then(|n| n.checked_mul(1 + (rows - 1) / tile.queries))
         .ok_or_else(|| Exception::custom("ordered attention tile count overflows"))?;
     let config = CustomKernelConfig::new()
+        .with_template_arg_bool("ORDERED_SELF", tile.ordered_self)
         .with_template_arg_int("CAPACITY", tile.capacity)
         .with_template_arg_int("MASK_MODE", mask_mode)
         .with_template_arg_int("QUERY_TILE", tile.queries)
@@ -309,9 +357,16 @@ fn inline_attention(
         .with_grid([FUSED_ATTENTION_THREADS, tiles, 1])
         .with_thread_group([FUSED_ATTENTION_THREADS, 1, 1])
         .with_output_arg([batch, heads, rows, output_width], Dtype::Float32);
-    let query = query.contiguous(false, stream)?;
-    let keys = keys.contiguous(false, stream)?;
-    let values = transposed_values.contiguous(false, stream)?;
+    let layout = |a: &Array| {
+        if tile.ordered_self {
+            Ok(a.clone())
+        } else {
+            a.contiguous(false, stream)
+        }
+    };
+    let query = layout(query)?;
+    let keys = layout(keys)?;
+    let values = layout(transposed_values)?;
     FUSED_ATTENTION.with(|cell| {
         if cell.borrow().is_none() {
             *cell.borrow_mut() = Some(MetalKernel::new(
@@ -399,6 +454,7 @@ pub(super) fn relative_prefill(
         3,
         VALUE_LANES,
         AttentionTile {
+            ordered_self: false,
             queries: queries_per_tile,
             capacity,
         },

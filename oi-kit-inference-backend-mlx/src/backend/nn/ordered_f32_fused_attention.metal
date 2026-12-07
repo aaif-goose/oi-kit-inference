@@ -12,7 +12,20 @@ uint head_row = tile / tiles;
 uint head = head_row % heads, batch = head_row / heads;
 uint kv_row = batch * kv_heads + head / (heads / kv_heads);
 size_t first_row = size_t(head_row) * rows + first;
-size_t key_base = size_t(kv_row) * positions * width;
+// Self-attention receives head and token views of the original projection.
+size_t query_base = ORDERED_SELF
+    ? batch * query_strides[0] + head * query_strides[1] + first * query_strides[2]
+    : first_row * width;
+size_t key_base = ORDERED_SELF
+    ? batch * keys_strides[0] + head * keys_strides[1]
+    : size_t(kv_row) * positions * width;
+size_t query_row_stride = ORDERED_SELF ? query_strides[2] : width;
+size_t query_col_stride = ORDERED_SELF ? query_strides[3] : 1;
+size_t key_row_stride = ORDERED_SELF ? keys_strides[2] : width;
+size_t key_col_stride = ORDERED_SELF ? keys_strides[3] : 1;
+auto read_query = [&](uint row, uint col) {
+    return query[query_base + row * query_row_stride + col * query_col_stride];
+};
 threadgroup float probabilities[QUERY_TILE][CAPACITY];
 threadgroup float masses[QUERY_TILE][CAPACITY / 4];
 threadgroup float group_maxima[QUERY_TILE][THREADS / 32];
@@ -59,12 +72,12 @@ for (uint slot = tid / 16; slot < span; slot += THREADS / 16) {
         if (lane == 0 && !valid[r]) probabilities[r][slot] = -INFINITY;
     }
     if (!any_valid) continue;
-    size_t key = key_base + size_t(position) * width;
+    size_t key = key_base + size_t(position) * key_row_stride;
     float sums[QUERY_TILE] = {};
     for (uint i = lane; i < end; i += 16) {
-        float k = keys[key + i];
+        float k = keys[key + i * key_col_stride];
         for (uint r = 0; r < QUERY_TILE; ++r)
-            sums[r] = fma(query[(first_row + r) * width + i], k, sums[r]);
+            sums[r] = fma(read_query(r, i), k, sums[r]);
     }
     for (uint r = 0; r < QUERY_TILE; ++r) {
         float sum = sums[r];
@@ -75,7 +88,7 @@ for (uint slot = tid / 16; slot < span; slot += THREADS / 16) {
         if (lane == 0 && valid[r]) {
             float score = (sum + pair) + (third + fourth);
             for (uint i = end; i < width; ++i)
-                score = fma(query[(first_row + r) * width + i], keys[key + i], score);
+                score = fma(read_query(r, i), keys[key + i * key_col_stride], score);
             score *= scale[0];
             if (MASK_MODE == 2) score += float(mask[mask_index[r]]);
             if (MASK_MODE == 3) {
@@ -96,7 +109,7 @@ for (uint r = 0; r < QUERY_TILE; ++r) {
     if (tid % 32 == 0) group_maxima[r][tid / 32] = peak;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-uint groups = (span + 3) / 4;
+uint groups = ORDERED_SELF ? span / 4 : (span + 3) / 4;
 for (uint r = 0; r < QUERY_TILE; ++r) {
     float peak = group_maxima[r][0];
     for (uint g = 1; g < THREADS / 32; ++g) peak = max(peak, group_maxima[r][g]);
@@ -108,12 +121,18 @@ for (uint r = 0; r < QUERY_TILE; ++r) {
         }
         masses[r][g] = softmax_mass(exps);
     }
+    if (ORDERED_SELF && groups * 4 + tid < span) {
+        uint i = groups * 4 + tid;
+        probabilities[r][i] = ordered_exp_f32(probabilities[r][i] - peak);
+    }
     if (MASK_MODE == 3 && tid == r) inverse[r] = ordered_exp_f32(-peak);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (tid < QUERY_TILE) {
     float high = 0.0f, low = 0.0f;
     for (uint g = 0; g < groups; ++g) add_softmax_mass(masses[tid][g], high, low);
+    if (ORDERED_SELF)
+        for (uint i = groups * 4; i < span; ++i) add_softmax_mass(probabilities[tid][i], high, low);
     if (MASK_MODE == 3) add_softmax_mass(inverse[tid], high, low);
     inverse[tid] = softmax_inverse(high, low);
 }
@@ -124,11 +143,16 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 
 uint value_lane = tid % VALUE_LANES;
 for (uint column = tid / VALUE_LANES; column < outputs; column += THREADS / VALUE_LANES) {
-    size_t value = (size_t(kv_row) * outputs + column) * positions;
+    size_t value = ORDERED_SELF
+        ? batch * values_strides[0] + head * values_strides[1] + column * values_strides[2]
+        : (size_t(kv_row) * outputs + column) * positions;
+    size_t stride = ORDERED_SELF ? values_strides[3] : 1;
+    auto read_value = [&](uint i) { return values[value + uint(key_begin + int(i)) * stride]; };
+    uint aligned = ORDERED_SELF ? span / VALUE_LANES * VALUE_LANES : span;
     float sums[QUERY_TILE] = {};
     uint first_slot = key_begin + int(value_lane) < 0 ? value_lane + VALUE_LANES : value_lane;
-    for (uint i = first_slot; i < span; i += VALUE_LANES) {
-        float v = values[value + uint(key_begin + int(i))];
+    for (uint i = first_slot; i < aligned; i += VALUE_LANES) {
+        float v = read_value(i);
         for (uint r = 0; r < QUERY_TILE; ++r) sums[r] = fma(probabilities[r][i], v, sums[r]);
     }
     for (uint r = 0; r < QUERY_TILE; ++r) {
@@ -139,6 +163,14 @@ for (uint column = tid / VALUE_LANES; column < outputs; column += THREADS / VALU
         }
         float pair = simd_shuffle_down(sum, 1);
         float third = simd_shuffle_down(sum, 2), fourth = simd_shuffle_down(sum, 3);
-        if (value_lane == 0 && first + r >= first_output) out[(first_row + r) * outputs + column] = (sum + pair) + (third + fourth);
+        if (value_lane == 0 && first + r >= first_output) {
+            float result = (sum + pair) + (third + fourth);
+            if (ORDERED_SELF) {
+                uint rounded = span / 4 * 4;
+                for (uint i = aligned; i < rounded; ++i) result += read_value(i) * probabilities[r][i];
+                for (uint i = rounded; i < span; ++i) result = fma(read_value(i), probabilities[r][i], result);
+            }
+            out[(first_row + r) * outputs + column] = result;
+        }
     }
 }
