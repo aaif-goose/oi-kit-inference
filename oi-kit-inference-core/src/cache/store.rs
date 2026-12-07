@@ -32,11 +32,24 @@ pub trait PromptCacheWrite {
         -> Result<(), PromptCacheStoreError>;
 }
 
-/// Store for one reusable prompt-cache generation. Memory and directory stores
+/// Store for reusable prompt-cache generations. Memory and directory stores
 /// use identical shard encoding, identity checks and publication semantics.
 pub trait PromptCacheStore: Send + Sync {
     /// Opens and pins the currently published generation, if any.
     fn open(&self) -> Result<Option<Box<dyn PromptCacheRead>>, PromptCacheStoreError>;
+    /// Pins the longest published prefix accepted by the caller's compatibility check.
+    /// Single-entry stores check their current generation.
+    fn open_longest(
+        &self,
+        accepts: &mut dyn FnMut(&PromptCacheManifest) -> Result<bool, PromptCacheStoreError>,
+    ) -> Result<Option<Box<dyn PromptCacheRead>>, PromptCacheStoreError> {
+        if let Some(read) = self.open()? {
+            if accepts(read.manifest())? {
+                return Ok(Some(read));
+            }
+        }
+        Ok(None)
+    }
     /// Reserves a conservative complete capture allowance before copying state.
     fn begin(
         &self,
@@ -109,6 +122,12 @@ impl PromptCacheStoreError {
 impl<T: PromptCacheStore + ?Sized> PromptCacheStore for std::sync::Arc<T> {
     fn open(&self) -> Result<Option<Box<dyn PromptCacheRead>>, PromptCacheStoreError> {
         (**self).open()
+    }
+    fn open_longest(
+        &self,
+        accepts: &mut dyn FnMut(&PromptCacheManifest) -> Result<bool, PromptCacheStoreError>,
+    ) -> Result<Option<Box<dyn PromptCacheRead>>, PromptCacheStoreError> {
+        (**self).open_longest(accepts)
     }
     fn begin(
         &self,

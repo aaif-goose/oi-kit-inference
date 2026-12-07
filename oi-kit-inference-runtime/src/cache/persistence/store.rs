@@ -97,8 +97,13 @@ fn validate_publication(
 /// the immutable generation. Readers survive replacement and eviction.
 pub struct MemoryPromptCacheStore {
     max_bytes: u64,
-    current: Mutex<Option<Arc<MemoryGeneration>>>,
+    multiple: bool,
+    entries: Mutex<Vec<MemoryEntry>>,
     budget: Arc<Mutex<u64>>,
+}
+struct MemoryEntry {
+    generation: Arc<MemoryGeneration>,
+    last_used: std::time::Instant,
 }
 struct MemoryGeneration {
     manifest: PromptCacheManifest,
@@ -121,9 +126,23 @@ impl MemoryPromptCacheStore {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             max_bytes,
-            current: Mutex::new(None),
+            multiple: false,
+            entries: Mutex::new(Vec::new()),
             budget: Arc::new(Mutex::new(0)),
         }
+    }
+    /// Retains multiple compatible prefixes, evicting least recently used unpinned
+    /// entries to accommodate staging. The budget includes readers and writers.
+    pub fn multi_entry(max_bytes: u64) -> Self {
+        Self {
+            multiple: true,
+            ..Self::new(max_bytes)
+        }
+    }
+    fn entries(&self) -> Result<std::sync::MutexGuard<'_, Vec<MemoryEntry>>, Error> {
+        self.entries
+            .lock()
+            .map_err(|_| invalid("prompt-cache store lock poisoned"))
     }
 }
 struct MemoryRead(Arc<MemoryGeneration>);
@@ -155,12 +174,37 @@ impl AsRef<[u8]> for PinnedMemoryShard {
 }
 impl PromptCacheStore for MemoryPromptCacheStore {
     fn open(&self) -> Result<Option<Box<dyn PromptCacheRead>>, Error> {
-        let current = self
-            .current
-            .lock()
-            .map_err(|_| invalid("prompt-cache store lock poisoned"))?
-            .clone();
-        Ok(current.map(|r| Box::new(MemoryRead(r)) as Box<dyn PromptCacheRead>))
+        let mut entries = self.entries()?;
+        Ok(entries.last_mut().map(|entry| {
+            entry.last_used = std::time::Instant::now();
+            Box::new(MemoryRead(entry.generation.clone())) as Box<dyn PromptCacheRead>
+        }))
+    }
+    fn open_longest(
+        &self,
+        accepts: &mut dyn FnMut(&PromptCacheManifest) -> Result<bool, Error>,
+    ) -> Result<Option<Box<dyn PromptCacheRead>>, Error> {
+        // Pin a consistent snapshot while calling application code outside the store lock.
+        let mut candidates: Vec<_> = self
+            .entries()?
+            .iter()
+            .rev()
+            .map(|e| e.generation.clone())
+            .collect();
+        candidates.sort_by_key(|g| std::cmp::Reverse(g.manifest.total_prefix_tokens));
+        for generation in candidates {
+            if accepts(&generation.manifest)? {
+                if let Some(entry) = self
+                    .entries()?
+                    .iter_mut()
+                    .find(|e| Arc::ptr_eq(&e.generation, &generation))
+                {
+                    entry.last_used = std::time::Instant::now();
+                }
+                return Ok(Some(Box::new(MemoryRead(generation))));
+            }
+        }
+        Ok(None)
     }
     fn begin(
         &self,
@@ -175,21 +219,45 @@ impl PromptCacheStore for MemoryPromptCacheStore {
                 });
             }
         }
-        if self
-            .current
-            .lock()
-            .map_err(|_| invalid("prompt-cache store lock poisoned"))?
-            .is_some()
-            && !options.replace_existing()
-        {
+        let mut entries = self.entries()?;
+        if !entries.is_empty() && !options.replace_existing() {
             return Err(invalid("prompt cache already exists"));
+        }
+        if self.multiple && reserved_bytes <= self.max_bytes {
+            let needed = self
+                .retained_bytes()
+                .saturating_sub(self.max_bytes - reserved_bytes);
+            if needed > 0 {
+                let mut victims: Vec<_> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| Arc::strong_count(&e.generation) == 1)
+                    .map(|(i, e)| (e.last_used, i, e.generation._reservation.bytes))
+                    .collect();
+                victims.sort_by_key(|v| v.0);
+                let mut freed = 0;
+                let mut indices = Vec::new();
+                for (_, i, bytes) in victims {
+                    indices.push(i);
+                    freed += bytes;
+                    if freed >= needed {
+                        break;
+                    }
+                }
+                if freed >= needed {
+                    indices.sort_unstable();
+                    for i in indices.into_iter().rev() {
+                        entries.remove(i);
+                    }
+                }
+            }
         }
         let mut used = self
             .budget
             .lock()
             .map_err(|_| invalid("prompt-cache budget lock poisoned"))?;
         let requested = reserved_bytes.saturating_add(*used);
-        if requested > self.max_bytes {
+        if reserved_bytes > self.max_bytes - *used {
             return Err(Error::Budget {
                 requested,
                 limit: self.max_bytes,
@@ -212,10 +280,7 @@ impl PromptCacheStore for MemoryPromptCacheStore {
         }))
     }
     fn clear(&self) -> Result<(), Error> {
-        *self
-            .current
-            .lock()
-            .map_err(|_| invalid("prompt-cache store lock poisoned"))? = None;
+        self.entries()?.clear();
         Ok(())
     }
     fn retained_bytes(&self) -> u64 {
@@ -283,15 +348,19 @@ impl PromptCacheWrite for MemoryWrite<'_> {
             _reservation: reservation,
         });
         validate_artifact(&MemoryRead(generation.clone()))?;
-        let mut current = self
-            .store
-            .current
-            .lock()
-            .map_err(|_| invalid("prompt-cache store lock poisoned"))?;
-        if current.is_some() && !self.replace_existing {
+        let mut entries = self.store.entries()?;
+        if !entries.is_empty() && !self.replace_existing {
             return Err(invalid("prompt cache already exists"));
         }
-        *current = Some(generation);
+        if self.store.multiple {
+            entries.retain(|entry| entry.generation.manifest != *manifest);
+        } else {
+            entries.clear();
+        }
+        entries.push(MemoryEntry {
+            generation,
+            last_used: std::time::Instant::now(),
+        });
         Ok(())
     }
 }

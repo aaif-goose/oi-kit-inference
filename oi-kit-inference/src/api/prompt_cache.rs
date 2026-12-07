@@ -137,24 +137,27 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         identity: PromptCacheModelIdentity,
         tokens: &[u32],
     ) -> Result<usize, PreparedChatError> {
-        let Some(read) = self.store.open()? else {
+        let Some(read) = self.store.open_longest(&mut |manifest| {
+            let n = manifest.total_prefix_tokens;
+            if manifest.checkpoint_fingerprint != self.checkpoint
+                || n == 0
+                || n >= tokens.len()
+                || manifest.prefix_sha256 != prompt_cache_token_fingerprint(&tokens[..n])
+            {
+                return Ok(false);
+            }
+            let descriptor = self
+                .descriptor(runtime, identity.clone(), &tokens[..n])
+                .map_err(PromptCacheStoreError::from_error)?;
+            Ok(manifest
+                .validate_compatibility(&descriptor, &tokens[..n])
+                .is_ok())
+        })?
+        else {
             return Ok(0);
         };
-        let manifest = read.manifest();
-        let n = manifest.total_prefix_tokens;
-        if n == 0
-            || n >= tokens.len()
-            || manifest.prefix_sha256 != prompt_cache_token_fingerprint(&tokens[..n])
-        {
-            return Ok(0);
-        }
+        let n = read.manifest().total_prefix_tokens;
         let descriptor = self.descriptor(runtime, identity, &tokens[..n])?;
-        if manifest
-            .validate_compatibility(&descriptor, &tokens[..n])
-            .is_err()
-        {
-            return Ok(0);
-        }
         (self.restore)(runtime, &*read, &descriptor, &tokens[..n])
             .map_err(PreparedChatError::Backend)?;
         Ok(n)
