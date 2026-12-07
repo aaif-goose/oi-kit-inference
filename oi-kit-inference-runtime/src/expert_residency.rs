@@ -5,6 +5,7 @@ use oi_kit_inference_core::communication::{
     VariableAllToAllBackend,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::{
     AddressableExpertRouteProvider, AddressableExpertRouteRequest, AddressableGatedProductBank,
@@ -1951,8 +1952,8 @@ impl ExpertResidencyUnit {
 /// Complete architecture-owned schedule for independent expert residency.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ExpertResidencyCatalog {
-    units: Vec<ExpertResidencyUnit>,
-    unit_indices: BTreeMap<ParameterBankKey, usize>,
+    units: Arc<Vec<ExpertResidencyUnit>>,
+    unit_indices: Arc<BTreeMap<ParameterBankKey, usize>>,
 }
 
 impl ExpertResidencyCatalog {
@@ -1973,8 +1974,8 @@ impl ExpertResidencyCatalog {
             }
         }
         Ok(Self {
-            units,
-            unit_indices,
+            units: Arc::new(units),
+            unit_indices: Arc::new(unit_indices),
         })
     }
 
@@ -2004,7 +2005,7 @@ impl ExpertResidencyCatalog {
         mut self,
         catalog: &C,
     ) -> Result<Self, ExpertResidencyCatalogError> {
-        for unit in &mut self.units {
+        for unit in Arc::make_mut(&mut self.units) {
             let bytes = unit
                 .parameters
                 .iter_mut()
@@ -2037,7 +2038,7 @@ impl ExpertResidencyCatalog {
 
     /// Consumes the catalog into its deterministic architecture order.
     pub fn into_units(self) -> Vec<ExpertResidencyUnit> {
-        self.units
+        Arc::unwrap_or_clone(self.units)
     }
 
     /// Consumes the catalog and retains units owned by a caller's execution partition.
@@ -2049,8 +2050,7 @@ impl ExpertResidencyCatalog {
         self,
         mut owns_unit: impl FnMut(&ExecutionGroupId, usize) -> bool,
     ) -> impl Iterator<Item = ExpertResidencyUnit> {
-        self.units
-            .into_iter()
+        self.into_iter()
             .filter(move |unit| owns_unit(unit.owner_group(), unit.owner_unit()))
     }
 }
@@ -2060,7 +2060,7 @@ impl IntoIterator for ExpertResidencyCatalog {
     type IntoIter = std::vec::IntoIter<ExpertResidencyUnit>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.units.into_iter()
+        self.into_units().into_iter()
     }
 }
 
