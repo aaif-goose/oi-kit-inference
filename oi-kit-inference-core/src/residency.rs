@@ -9,7 +9,7 @@
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
+    collections::{BTreeMap, BTreeSet},
     fmt,
     time::Duration,
 };
@@ -1368,7 +1368,31 @@ struct LedgerUnit {
     device: Option<LedgerCopy>,
 }
 
+/// Position of an evictable copy in its tier's eviction order: windowed
+/// before cacheable units, then lower demand (least-frequently-used policy
+/// only), then older last use, then unit identity.
+type EvictionKey = (u8, u64, u64, OffloadUnitId);
+
 impl LedgerUnit {
+    /// Eviction position of the published copy in `tier`, unless lifetime
+    /// policy or the copy's lifecycle excludes it from eviction.
+    fn eviction_key(&self, tier: MemoryTier, policy: CacheEvictionPolicy) -> Option<EvictionKey> {
+        let copy = self.copy(tier)?;
+        if copy.lifecycle != CopyLifecycle::Resident {
+            return None;
+        }
+        let priority = match self.spec.policy() {
+            ResidencyPolicy::Windowed => 0u8,
+            ResidencyPolicy::Cacheable => 1u8,
+            ResidencyPolicy::Pinned => return None,
+        };
+        let frequency = match policy {
+            CacheEvictionPolicy::LeastRecentlyUsed => 0,
+            CacheEvictionPolicy::LeastFrequentlyUsed => copy.frequency,
+        };
+        Some((priority, frequency, copy.last_used, self.spec.id().clone()))
+    }
+
     fn copy(&self, tier: MemoryTier) -> Option<&LedgerCopy> {
         match tier {
             MemoryTier::Host => self.host.as_ref(),
@@ -1405,6 +1429,7 @@ pub struct ResidencyLedger {
     units: BTreeMap<OffloadUnitId, LedgerUnit>,
     group_windows: BTreeMap<(String, MemoryTier), BTreeSet<OffloadUnitId>>,
     active_windows: BTreeMap<MemoryTier, BTreeSet<OffloadUnitId>>,
+    eviction_order: BTreeMap<MemoryTier, BTreeSet<EvictionKey>>,
     telemetry: OffloadTelemetry,
     tick: u64,
     next_transfer_generation: u64,
@@ -1435,6 +1460,7 @@ impl ResidencyLedger {
             units,
             group_windows: BTreeMap::new(),
             active_windows: BTreeMap::new(),
+            eviction_order: BTreeMap::new(),
             telemetry,
             tick: 0,
             next_transfer_generation: 1,
@@ -1690,19 +1716,22 @@ impl ResidencyLedger {
             .and_then(|bytes| bytes.checked_add(actual_bytes))
             .ok_or_else(|| inconsistent(id, tier, "publication accounting"))?;
         let tick = self.next_tick();
-        let copy = self
-            .units
-            .get_mut(id)
-            .and_then(|unit| unit.copy_mut(tier))
-            .ok_or_else(|| inconsistent(id, tier, "publication mutation"))?;
-        *copy = LedgerCopy {
-            lifecycle: CopyLifecycle::Resident,
-            bytes: actual_bytes,
-            pins: 0,
-            last_used: tick,
-            frequency: 0,
-            in_flight,
-        };
+        self.reorder(id, tier, |ledger| {
+            let copy = ledger
+                .units
+                .get_mut(id)
+                .and_then(|unit| unit.copy_mut(tier))
+                .ok_or_else(|| inconsistent(id, tier, "publication mutation"))?;
+            *copy = LedgerCopy {
+                lifecycle: CopyLifecycle::Resident,
+                bytes: actual_bytes,
+                pins: 0,
+                last_used: tick,
+                frequency: 0,
+                in_flight,
+            };
+            Ok(())
+        })?;
         self.telemetry.set_resident_bytes(tier, adjusted);
         let count = self.telemetry.resident_units.get(tier);
         self.telemetry.set_resident_units(tier, count + 1);
@@ -1782,22 +1811,24 @@ impl ResidencyLedger {
     ) -> Result<ResidentCopyStatus, ResidencyLedgerError> {
         validate_ledger_tier(tier, "pin")?;
         let tick = self.next_tick();
-        let copy = self
-            .units
-            .get_mut(id)
-            .ok_or_else(|| ResidencyLedgerError::UnknownUnit { id: id.clone() })?
-            .copy_mut(tier)
-            .filter(|copy| copy.lifecycle == CopyLifecycle::Resident)
-            .ok_or_else(|| inconsistent(id, tier, "pin"))?;
-        copy.pins = copy
-            .pins
-            .checked_add(1)
-            .ok_or(ResidencyLedgerError::ArithmeticOverflow {
-                context: "resident lease count",
-            })?;
-        copy.last_used = tick;
-        copy.frequency = copy.frequency.saturating_add(demand);
-        Ok(copy.status().expect("resident copy has status"))
+        self.reorder(id, tier, |ledger| {
+            let copy = ledger
+                .units
+                .get_mut(id)
+                .ok_or_else(|| ResidencyLedgerError::UnknownUnit { id: id.clone() })?
+                .copy_mut(tier)
+                .filter(|copy| copy.lifecycle == CopyLifecycle::Resident)
+                .ok_or_else(|| inconsistent(id, tier, "pin"))?;
+            copy.pins =
+                copy.pins
+                    .checked_add(1)
+                    .ok_or(ResidencyLedgerError::ArithmeticOverflow {
+                        context: "resident lease count",
+                    })?;
+            copy.last_used = tick;
+            copy.frequency = copy.frequency.saturating_add(demand);
+            Ok(copy.status().expect("resident copy has status"))
+        })
     }
 
     /// Pins a whole resident batch together, or leaves all pins and demand unchanged.
@@ -1842,14 +1873,17 @@ impl ResidencyLedger {
     ) -> Result<(), ResidencyLedgerError> {
         validate_ledger_tier(tier, "touch")?;
         let tick = self.next_tick();
-        self.units
-            .get_mut(id)
-            .ok_or_else(|| ResidencyLedgerError::UnknownUnit { id: id.clone() })?
-            .copy_mut(tier)
-            .filter(|copy| copy.lifecycle == CopyLifecycle::Resident)
-            .ok_or_else(|| inconsistent(id, tier, "touch"))?
-            .last_used = tick;
-        Ok(())
+        self.reorder(id, tier, |ledger| {
+            ledger
+                .units
+                .get_mut(id)
+                .ok_or_else(|| ResidencyLedgerError::UnknownUnit { id: id.clone() })?
+                .copy_mut(tier)
+                .filter(|copy| copy.lifecycle == CopyLifecycle::Resident)
+                .ok_or_else(|| inconsistent(id, tier, "touch"))?
+                .last_used = tick;
+            Ok(())
+        })
     }
 
     /// Replaces one named protected window.
@@ -2010,59 +2044,100 @@ impl ResidencyLedger {
         self.telemetry.resident_bytes.get(tier)
     }
 
+    /// The shortest prefix of the eviction order of `tier` whose copies free
+    /// at least `required` bytes, skipping copies that are leased, protected
+    /// by the request or in an active window; `None` if all of them together
+    /// free less.
     fn eviction_victims(
         &self,
         tier: MemoryTier,
         protected: &BTreeSet<OffloadUnitId>,
         required: u64,
     ) -> Option<Vec<OffloadUnitId>> {
-        let active = self.active_windows.get(&tier);
-        let mut victims = BinaryHeap::new();
+        let mut victims = Vec::new();
         let mut bytes = 0;
-        for unit in self.units.values() {
-            let Some(copy) = unit.copy(tier) else {
-                continue;
-            };
-            let id = unit.spec.id();
-            if copy.lifecycle != CopyLifecycle::Resident
-                || copy.pins != 0
-                || protected.contains(id)
-                || active.is_some_and(|window| window.contains(id))
-            {
-                continue;
-            }
-            let priority = match unit.spec.policy() {
-                ResidencyPolicy::Windowed => 0u8,
-                ResidencyPolicy::Cacheable => 1,
-                ResidencyPolicy::Pinned => continue,
-            };
-            let frequency = match self.plan.config().eviction_policy() {
-                CacheEvictionPolicy::LeastRecentlyUsed => 0,
-                CacheEvictionPolicy::LeastFrequentlyUsed => copy.frequency,
-            };
-            let candidate = (priority, frequency, copy.last_used, id, copy.bytes);
-            // Keep the shortest prefix of eviction order that covers the deficit.
-            // The heap exposes the least preferred victim for pruning.
-            if bytes >= required && victims.peek().is_some_and(|last| candidate >= *last) {
-                continue;
-            }
-            victims.push(candidate);
+        for (id, copy) in self.eviction_candidates(tier, protected) {
+            victims.push(id.clone());
             bytes += copy.bytes;
-            while let Some(&(_, _, _, _, last_bytes)) = victims.peek() {
-                if bytes - last_bytes < required {
-                    break;
-                }
-                victims.pop();
-                bytes -= last_bytes;
+            if bytes >= required {
+                return Some(victims);
             }
         }
-        (bytes >= required).then(|| {
-            victims
-                .into_sorted_vec()
-                .into_iter()
-                .map(|(_, _, _, id, _)| id.clone())
-                .collect()
-        })
+        None
+    }
+
+    /// Evictable copies of `tier` in eviction order (see [`EvictionKey`]),
+    /// without copies that are leased, protected by the request, or in an
+    /// active window.
+    fn eviction_candidates<'a>(
+        &'a self,
+        tier: MemoryTier,
+        protected: &'a BTreeSet<OffloadUnitId>,
+    ) -> impl Iterator<Item = (&'a OffloadUnitId, &'a LedgerCopy)> + 'a {
+        let window = self.active_windows.get(&tier);
+        self.eviction_order
+            .get(&tier)
+            .into_iter()
+            .flatten()
+            .filter_map(move |(_, _, _, id)| {
+                let copy = self.units.get(id).and_then(|unit| unit.copy(tier))?;
+                (copy.pins == 0
+                    && !protected.contains(id)
+                    && !window.is_some_and(|window| window.contains(id)))
+                .then_some((id, copy))
+            })
+    }
+
+    /// Runs `change` on the ledger and moves the copy of `id` in `tier` to its
+    /// new eviction position. Every change of a copy's lifecycle, demand or
+    /// recency goes through this, except the recency halving in `next_tick`,
+    /// which rebuilds the whole order. A tier without a byte budget never
+    /// evicts, so no order is kept for it.
+    fn reorder<T>(
+        &mut self,
+        id: &OffloadUnitId,
+        tier: MemoryTier,
+        change: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if self.budget(tier).is_none() {
+            return change(self);
+        }
+        let policy = self.plan.config().eviction_policy();
+        let key = |ledger: &Self| {
+            ledger
+                .units
+                .get(id)
+                .and_then(|unit| unit.eviction_key(tier, policy))
+        };
+        let before = key(self);
+        let result = change(self);
+        let after = key(self);
+        if before != after {
+            let order = self.eviction_order.entry(tier).or_default();
+            if let Some(before) = before {
+                order.remove(&before);
+            }
+            if let Some(after) = after {
+                order.insert(after);
+            }
+        }
+        result
+    }
+
+    fn eviction_order_from_units(&self) -> BTreeMap<MemoryTier, BTreeSet<EvictionKey>> {
+        let policy = self.plan.config().eviction_policy();
+        let mut order = BTreeMap::<_, BTreeSet<_>>::new();
+        for tier in [MemoryTier::Device, MemoryTier::Host] {
+            if self.budget(tier).is_none() {
+                continue;
+            }
+            for unit in self.units.values() {
+                if let Some(key) = unit.eviction_key(tier, policy) {
+                    order.entry(tier).or_default().insert(key);
+                }
+            }
+        }
+        order
     }
 
     fn blockers(
@@ -2097,6 +2172,17 @@ impl ResidencyLedger {
     }
 
     fn remove_copy(
+        &mut self,
+        id: &OffloadUnitId,
+        tier: MemoryTier,
+        record_eviction: bool,
+    ) -> Result<EvictedResidencyCopy, ResidencyLedgerError> {
+        self.reorder(id, tier, |ledger| {
+            ledger.remove_unordered(id, tier, record_eviction)
+        })
+    }
+
+    fn remove_unordered(
         &mut self,
         id: &OffloadUnitId,
         tier: MemoryTier,
@@ -2146,6 +2232,7 @@ impl ResidencyLedger {
                 }
             }
             self.tick /= 2;
+            self.eviction_order = self.eviction_order_from_units();
         }
         self.tick += 1;
         self.tick
@@ -2923,6 +3010,7 @@ mod tests {
                 .unwrap()
                 .last_used = 10;
         }
+        ledger.eviction_order = ledger.eviction_order_from_units();
 
         let evicted = ledger
             .reserve_copy(&id("c"), MemoryTier::Device, 8, &BTreeSet::new())
