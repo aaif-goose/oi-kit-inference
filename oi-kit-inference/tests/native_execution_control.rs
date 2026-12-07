@@ -598,7 +598,7 @@ fn prompt_cache_stores_share_generation_identity_cancellation_and_budget_contrac
     assert!(uncached.stats().prompt_cache.is_none());
 
     let stores: Vec<std::sync::Arc<dyn PromptCacheStore>> = vec![
-        std::sync::Arc::new(MemoryPromptCacheStore::new(4 << 20)),
+        std::sync::Arc::new(MemoryPromptCacheStore::multi_entry(4 << 20)),
         std::sync::Arc::new(DirectoryPromptCacheStore::new(
             root.0.join("cache"),
             4 << 20,
@@ -763,6 +763,15 @@ fn prompt_cache_stores_share_generation_identity_cancellation_and_budget_contrac
         );
         assert_eq!(output.stats().prefill_chunk_tokens, Some(1));
         assert_eq!(output.token_ids(), expected.token_ids());
+        assert!(
+            store
+                .open()
+                .unwrap()
+                .unwrap()
+                .manifest()
+                .total_prefix_tokens
+                > reused
+        );
         let trace = TraceLimits {
             per_record_bytes: 16 << 10,
             total_bytes: 128 << 10,
@@ -803,9 +812,19 @@ fn prompt_cache_stores_share_generation_identity_cancellation_and_budget_contrac
                     .prompt_cache
                     .as_ref()
                     .map(|stats| stats.reused_tokens),
-                reuse.then_some(saved_manifest.total_prefix_tokens),
+                reuse.then_some(if store.directory().is_none() {
+                    reused
+                } else {
+                    0
+                }),
             );
-            assert_eq!(store.open().unwrap().unwrap().manifest(), &saved_manifest);
+            let original = store
+                .open_longest(&mut |manifest| {
+                    Ok(manifest.prefix_sha256 == saved_manifest.prefix_sha256)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(original.manifest().blocks, saved_manifest.blocks);
         }
         // The existing checkpoint identity permits reuse across model loads.
         cold.set_prompt_cache_store("fixture-checkpoint", Box::new(store.clone()))

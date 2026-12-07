@@ -29,18 +29,19 @@ ceiling when estimating request memory.
 Ordinary, controlled, and observed generation share automatic prompt-cache
 reuse for admitted resident or paged state with local plain text and bounded
 autoregressive prefill. Startup
-validates and restores the same pinned generation before executing the
+selects the longest compatible stored prefix and pins it before executing the
 remaining suffix. Automatic sizing observes memory at that restored boundary
 and applies the caller's reserve. Traces and snapshots retain the full input
 IDs, and restored state counts toward the ordinary snapshot budget.
 
-On a miss, publication begins after the last nonfinal prefill chunk has
-settled and its records have been delivered. The store reserves staging
-against its own allowance and replaces the current entry only on commit.
+On hits and misses, the last nonfinal chunk of the uncached suffix can
+publish a longer prefix once its records have been delivered. The store
+reserves staging against its own allowance and publishes only on commit.
 Directory stores admit one staging generation against their allowance.
 Memory stores also account for existing bytes, including generations pinned
-by readers. Budget rejection, ineligible input, and cancellation before
-commit leave the current entry intact. A fork never publishes, and restore
+by readers. Multi-entry memory stores can evict unpinned prefixes in
+least-recently-used order to reserve staging space. Budget rejection or
+cancellation prevents publication. A fork never publishes, and restore
 does not repeat an attempted publication. Media, activation capture and
 intervention, active overlays, and partitioned execution bypass automatic
 reuse. Resident restoration assembles one layer's pages at a time.

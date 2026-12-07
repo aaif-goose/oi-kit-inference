@@ -188,18 +188,30 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         let started = Instant::now();
         runtime.reset().map_err(PreparedChatError::Backend)?;
         let reused = self.restore_prefix(runtime, identity, tokens)?;
+        let remaining = tokens.len() - reused;
         if let Some(reserve) = config.prefill_chunk_policy().automatic_reserve_bytes() {
-            let limit = S::automatic_prefill_chunk(runtime, tokens.len() - reused, reused, reserve);
+            let mut limit = S::automatic_prefill_chunk(runtime, remaining, reused, reserve);
+            // Keep the final score-producing token in the suffix. Align larger
+            // captures so a re-rendered chat trailer can still match the prefix.
+            let boundary = remaining.saturating_sub(1) / 64 * 64;
+            let boundary = if reused == 0 && boundary == 0 {
+                remaining / 2
+            } else {
+                boundary
+            };
+            if let Some(boundary) = std::num::NonZeroUsize::new(boundary) {
+                limit = limit.min(boundary);
+            }
             *config = config
                 .clone()
                 .with_prefill_chunk_policy(PrefillChunkPolicy::Bounded(limit));
         }
         let chunk = config.prefill_chunk_policy().unresolved_limit().get();
-        let chunks = tokens.len().saturating_sub(1) / chunk;
+        let chunks = remaining.saturating_sub(1) / chunk;
         Ok(Some(PromptCacheRun {
             attached: self,
-            publication: (reused == 0 && chunks != 0)
-                .then(|| (chunks as u64, tokens[..chunks * chunk].to_vec())),
+            publication: (chunks != 0)
+                .then(|| (chunks as u64, tokens[..reused + chunks * chunk].to_vec())),
             stats: PromptCacheStats {
                 input_tokens: tokens.len(),
                 reused_tokens: reused,
