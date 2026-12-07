@@ -130,6 +130,17 @@ where
         Prompt = crate::text_session_driver::TextPromptFor<B>,
     >,
 {
+    fn prompt_cache_source_identity(
+        runtime: &oi_kit_inference_core::ModelRuntime<B, Self>,
+    ) -> Option<&oi_kit_inference_core::artifact::DeferredArtifactIdentity> {
+        runtime
+            .session()
+            .capture
+            .discovery
+            .as_ref()?
+            .source_identity()
+    }
+
     fn require_prompt_cache_persistence(
         runtime: &oi_kit_inference_core::ModelRuntime<B, Self>,
     ) -> Result<(), PromptCacheError> {

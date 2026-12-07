@@ -282,6 +282,11 @@ and bounded SafeTensors shards atomically. Restore validates the manifest and
 owned layer layout. It assembles fresh resident storage one layer at a time or
 attaches compatible directory-backed paged shards for on-demand promotion.
 
+`LoadedModel::load_execution_plan_with_prompt_cache` selects persistence and
+attaches a shared store at load time. When the session retains a source graph,
+its content digest and the execution plan identify the checkpoint for reuse
+across loads. Otherwise the cache namespace is unique to the loaded session.
+
 `LoadedModel::set_prompt_cache_store` attaches a memory or directory store to a
 session with admitted prompt-cache persistence. Request that support with
 `with_prompt_cache_persistence(true)` on the execution plan or normalized load

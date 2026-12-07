@@ -42,6 +42,13 @@ pub trait ExternalTargetStaticPlacement {
 
 /// Portable projections exposed by a fully checked executable.
 pub trait LoadedModelDiscovery: SpeculativePartitionCaptureDiscovery {
+    /// Exact identity of the admitted source graph, when supplied by the family.
+    fn source_identity(
+        &self,
+    ) -> Option<&oi_kit_inference_core::artifact::DeferredArtifactIdentity> {
+        None
+    }
+
     /// Cold capture declaration without resolving artifact content identity.
     fn capture_declarations(&self) -> CaptureDeclarations;
 

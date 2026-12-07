@@ -988,6 +988,23 @@ fn prompt_cache_stores_share_generation_identity_cancellation_and_budget_contrac
         );
         assert_eq!(store.open().unwrap().unwrap().manifest(), &preserved);
     }
+    let shared = std::sync::Arc::new(MemoryPromptCacheStore::multi_entry(4 << 20));
+    for reload in [false, true] {
+        let mut loaded = LoadedModel::load_execution_plan_with_prompt_cache(
+            &MlxBackendFactory::default(),
+            &root.0,
+            &resident,
+            None,
+            shared.clone(),
+        )
+        .unwrap()
+        .into_parts()
+        .0;
+        let output = generate(&mut loaded, tokens.clone(), Default::default());
+        let stats = output.stats().prompt_cache.as_ref().unwrap();
+        assert_eq!(stats.reused_tokens > 0, reload);
+        assert_eq!(output.token_ids(), uncached.token_ids());
+    }
     model
         .set_prompt_cache_store(
             "fixture-checkpoint",

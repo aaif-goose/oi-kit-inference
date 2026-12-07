@@ -2523,6 +2523,13 @@ pub trait TextOperationDriver<B: TextGenerationBackend>: BackendSession<B> + Siz
 
 /// Automatic prefix reuse through the installed session's cache operations.
 pub trait AutomaticPromptCacheSession<B: TextGenerationBackend>: BackendSession<B> + Sized {
+    /// Exact checkpoint source identity, if the installed session retains one.
+    fn prompt_cache_source_identity(
+        _runtime: &ModelRuntime<B, Self>,
+    ) -> Option<&crate::artifact::DeferredArtifactIdentity> {
+        None
+    }
+
     /// Validates any load-time selection required for store attachment. Sessions
     /// with unconditional persistence need only provide their cache operations.
     fn require_prompt_cache_persistence(

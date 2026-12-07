@@ -291,6 +291,10 @@ impl oi_kit_inference_runtime::capture::partition::PartitionCaptureDiscovery
 impl oi_kit_inference_runtime::executable_binding::discovery::LoadedModelDiscovery
     for PreparedModelDiscovery
 {
+    fn source_identity(&self) -> Option<&DeferredArtifactIdentity> {
+        Some(&self.identity)
+    }
+
     fn capture_declarations(&self) -> oi_kit_inference_core::capture::CaptureDeclarations {
         self.capture_declarations()
     }

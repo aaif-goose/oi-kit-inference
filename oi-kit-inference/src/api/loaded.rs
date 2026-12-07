@@ -78,6 +78,9 @@ pub enum LoadedModelLoadError {
 /// Failure while planning, realizing, or loading a model through a backend factory.
 #[derive(Debug, thiserror::Error)]
 pub enum PlannedModelLoadError {
+    /// Attaching the requested store to the selected session failed.
+    #[error(transparent)]
+    PromptCache(Box<PreparedChatError>),
     /// Portable planning or backend/device realization failed.
     #[error(transparent)]
     Planning(#[from] oi_kit_inference_core::AutomaticPlanningError),
@@ -914,6 +917,66 @@ where
             parallel,
             TextModelOptions::default(),
         )
+    }
+
+    /// Selects persistence and attaches a shared store using the admitted source
+    /// identity and execution plan. Sessions without source identity reuse only
+    /// within this model load.
+    pub fn load_execution_plan_with_prompt_cache<F>(
+        factory: &F,
+        artifact: impl AsRef<Path>,
+        plan: &oi_kit_inference_core::ExecutionPlan,
+        parallel: F::TargetOptions,
+        store: std::sync::Arc<dyn oi_kit_inference_core::cache::PromptCacheStore>,
+    ) -> Result<
+        PlannedModel<B, B::Installed, oi_kit_inference_core::RealizedDrafting<F::Drafter>>,
+        PlannedModelLoadError,
+    >
+    where
+        B::Installed: oi_kit_inference_core::AutomaticPromptCacheSession<B>,
+        F: oi_kit_inference_core::ExecutionPlanBackendFactory<
+            oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+            Backend = B,
+            SourcePreparation: oi_kit_inference_core::ModelSourcePreparation<
+                oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+                Prepared: oi_kit_inference_core::BindModelSources<B, Model = B::Model>,
+            >,
+            DraftFacts: oi_kit_inference_core::ExecutionPlanDraftAdmission<
+                oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+                F::Backend,
+                Inspection = oi_kit_inference_architectures::ExternalDraftPreparation,
+            >,
+        >,
+    {
+        use oi_kit_inference_core::AutomaticPromptCacheSession;
+        use sha2::{Digest, Sha256};
+        let plan = plan.clone().with_prompt_cache_persistence(true);
+        let mut loaded = Self::load_execution_plan(factory, artifact, &plan, parallel)?;
+        let model = loaded.model_mut();
+        let checkpoint = match B::Installed::prompt_cache_source_identity(model.runtime()) {
+            Some(source) => {
+                let identity = source.resolve().map_err(|error| {
+                    LoadedModelLoadError::Backend(
+                        oi_kit_inference_core::BackendFailure::from_error(error),
+                    )
+                })?;
+                let encoded = serde_json::to_vec(&plan).map_err(|error| {
+                    LoadedModelLoadError::Backend(
+                        oi_kit_inference_core::BackendFailure::from_error(error),
+                    )
+                })?;
+                let digest: String = Sha256::digest(encoded)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                format!("source-{identity}-plan-{digest}")
+            }
+            None => model.session_identity.clone(),
+        };
+        model
+            .set_prompt_cache_store(checkpoint, Box::new(store))
+            .map_err(|error| PlannedModelLoadError::PromptCache(Box::new(error)))?;
+        Ok(loaded)
     }
 
     /// Realizes a complete execution plan with facade-owned text overrides.
