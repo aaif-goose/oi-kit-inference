@@ -251,7 +251,7 @@ impl RelativeAttentionKernel {
             (
                 &VECTOR,
                 "bf16_relative_attention",
-                include_str!("bf16_relative_attention.metal"),
+                include_str!("bf16_vector_attention.metal"),
                 super::arithmetic::metal_arithmetic_header(),
             )
         };

@@ -245,6 +245,8 @@ pub(super) fn record(
             .checked_add(u64::from(sinks))
             .ok_or_else(|| Error::backend("attention sink column overflowed"))?;
         let score_count = bytes(&[batch, query_heads, tile.0, score_columns], 1)?;
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        let tile_storage = result.storage.len();
         result.storage.push(allocation(
             "score_tile",
             bytes(&[score_count], score_bytes)?,
@@ -293,6 +295,25 @@ pub(super) fn record(
             storage.backing = MechanismBacking::Unknown;
             storage.detail = format!("selected {path:?} shared physical K/V heads; native layout/dtype conversion may alias input");
             result.storage.push(storage);
+        }
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        if device != Some(safemlx::DeviceType::Cpu)
+            && !softcap
+            && !sinks
+            && arithmetic == oi_kit_inference_nn::AttentionArithmetic::InputScores
+            && element == TensorElementType::Bf16
+            && attention::unmasked_bf16::eligible(queries, keys, key_width, value_width)
+        {
+            // Mask presence is a bound input. The unmasked kernel reads the
+            // original strides and keeps its score and probability rows local.
+            for storage in &mut result.storage[tile_storage..] {
+                storage.payload.lower = 0;
+                storage.capacity.lower = 0;
+                storage.backing = MechanismBacking::Unknown;
+                storage.detail.push_str(
+                    ". Unmasked Metal attention keeps this storage out of device buffers",
+                );
+            }
         }
         if path == attention::AttentionMemoryPath::KeyTiles
             && arithmetic == oi_kit_inference_nn::AttentionArithmetic::InputScores

@@ -14,6 +14,8 @@ mod indexed;
 use super::rope::table;
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 mod score_softmax;
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+pub(super) mod unmasked_bf16;
 pub use indexed::indexed_sparse_attention;
 pub(crate) use indexed::{
     attend_indexed_row, positions as indexed_positions, MAX_METAL_PREFILL_SLOTS,
@@ -516,6 +518,16 @@ pub fn attention_with_softcap(
         return Err(Exception::custom(
             "incompatible soft-capped attention geometry",
         ));
+    }
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    if arithmetic == oi_kit_inference_nn::AttentionArithmetic::InputScores
+        && mask.is_none()
+        && sinks.is_none()
+        && softcap.is_none()
+    {
+        if let Some(output) = unmasked_bf16::apply(queries, keys, values, scale, stream)? {
+            return Ok(output);
+        }
     }
     if matches!(
         memory_path(
