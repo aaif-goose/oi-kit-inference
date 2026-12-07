@@ -7,7 +7,7 @@ use crate::{
         RetainedPrefillAdvance, RetainedPrefillCursor,
     },
     PartitionOutputAuthority, PartitionOutputPublication, PreparedInputCacheIdentity,
-    ResidencyReport,
+    ReplicatedTextOutputSelection, ResidencyReport,
 };
 use oi_kit_inference_core::input::PreparedInputInspector;
 use oi_kit_inference_core::PreparedModelInput;
@@ -173,6 +173,9 @@ pub trait PreparedRetainedTextSession<T: Tensor, S> {
     /// Typed prefill continuation held by the portable erased cursor.
     type Cursor: RetainedPrefillCursor<Tensor = T> + 'static;
 
+    /// Output rows required by the retained decoder for unobserved causal prefill.
+    const CAUSAL_PREFILL_OUTPUT: ReplicatedTextOutputSelection;
+
     /// Retained capability and memory facts.
     fn capabilities(&self) -> &CapabilityEstimate;
     /// Realized optional session capabilities.
@@ -236,6 +239,7 @@ pub trait PreparedRetainedTextSession<T: Tensor, S> {
         &mut self,
         cursor: &mut Self::Cursor,
         context: &T::Context,
+        output: ReplicatedTextOutputSelection,
         observer: &mut dyn crate::ActivationObserver<T, oi_kit_inference_nn::Error>,
     ) -> Result<Option<RetainedPrefillAdvance<T>>, BackendFailure>;
     /// Advances erased ingress without committing decoder positions.
@@ -249,7 +253,12 @@ pub trait PreparedRetainedTextSession<T: Tensor, S> {
         if step != PrefillStep::PrepareInput {
             return Err(BackendFailure::from_error(RetainedStepError::Ingress));
         }
-        match self.advance_prefill(cursor, context, observer)? {
+        match self.advance_prefill(
+            cursor,
+            context,
+            ReplicatedTextOutputSelection::AllSequencePositions,
+            observer,
+        )? {
             Some(RetainedPrefillAdvance::Ingress) => Ok(()),
             _ => Err(BackendFailure::from_error(RetainedStepError::Result)),
         }
@@ -266,7 +275,12 @@ pub trait PreparedRetainedTextSession<T: Tensor, S> {
         if !matches!(step, PrefillStep::Decoder(_)) {
             return Err(BackendFailure::from_error(RetainedStepError::Decoder));
         }
-        match self.advance_prefill(cursor, context, observer)? {
+        let output = if observer.is_noop() {
+            Self::CAUSAL_PREFILL_OUTPUT
+        } else {
+            ReplicatedTextOutputSelection::AllSequencePositions
+        };
+        match self.advance_prefill(cursor, context, output, observer)? {
             Some(RetainedPrefillAdvance::Decoder(scores)) => Ok(scores),
             _ => Err(BackendFailure::from_error(RetainedStepError::Result)),
         }
@@ -277,6 +291,7 @@ pub trait PreparedRetainedTextSession<T: Tensor, S> {
         &mut self,
         cursor: &mut Self::Cursor,
         context: &T::Context,
+        output: ReplicatedTextOutputSelection,
         observer: &mut dyn crate::ActivationObserver<T, oi_kit_inference_nn::Error>,
     ) -> Result<T, BackendFailure> {
         drain_retained_prefill(|| {
@@ -284,7 +299,7 @@ pub trait PreparedRetainedTextSession<T: Tensor, S> {
             if step == PrefillStep::Complete {
                 return Ok(None);
             }
-            match (step, self.advance_prefill(cursor, context, observer)?) {
+            match (step, self.advance_prefill(cursor, context, output, observer)?) {
                 (PrefillStep::PrepareInput, progress @ Some(RetainedPrefillAdvance::Ingress))
                 | (PrefillStep::Decoder(_), progress @ Some(RetainedPrefillAdvance::Decoder(_))) => {
                     Ok(progress)

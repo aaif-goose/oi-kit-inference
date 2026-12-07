@@ -10,8 +10,8 @@ use oi_kit_inference_nn::{
 };
 use oi_kit_inference_runtime::{
     execution_control::SessionState, prefill::RetainedPrefillAdvance, BoundComponentPipeline,
-    DecoderPipelineState, LayerwisePolicy, PreparedInputCacheIdentity, RuntimeStateComponents,
-    UnitPolicyResidency,
+    DecoderPipelineState, LayerwisePolicy, PreparedInputCacheIdentity,
+    ReplicatedTextOutputSelection, RuntimeStateComponents, UnitPolicyResidency,
 };
 
 use super::{
@@ -62,6 +62,8 @@ where
     D: BoundComponentPipeline<PartitionedLayeredModel<B>, B, S>,
 {
     type Cursor = VlPrefill<B::Tensor>;
+    const CAUSAL_PREFILL_OUTPUT: ReplicatedTextOutputSelection =
+        ReplicatedTextOutputSelection::AllSequencePositions;
 
     fn capabilities(&self) -> &crate::capability::CapabilityEstimate {
         &self.capabilities
@@ -131,6 +133,7 @@ where
         &mut self,
         cursor: &mut Self::Cursor,
         context: &<B::Tensor as Tensor>::Context,
+        _: ReplicatedTextOutputSelection,
         _: &mut dyn oi_kit_inference_runtime::ActivationObserver<
             B::Tensor,
             oi_kit_inference_nn::Error,

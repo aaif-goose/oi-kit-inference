@@ -404,6 +404,9 @@ transaction.
 The ordinary loader selects an MLX VL session for the shared text
 generation drivers, including controlled requests. Each advance projects one
 media part or prefills one contiguous range of expanded token positions.
+During local causal generation, the decoder normalizes and projects only the
+last hidden row of each range into vocabulary scores. Observed prefill
+retains scores for every position in the range.
 At a settled boundary, snapshots retain the immutable media tensors and
 copy the mutable decoder and sampling state. Forks budget remaining decoder
 positions from the prepared prompt before ingress and from the retained cursor

@@ -13,8 +13,8 @@ use oi_kit_inference_nn::{
 use oi_kit_inference_runtime::{
     execution_control::SessionState, prefill::RetainedPrefillAdvance, ActivationObserver,
     BoundLocalComponent, DenseDiskStreamReport, LayerRuntimeState, LayerWeightResidency,
-    PreparedInputCacheIdentity, ResidencyReport, RuntimeStateComponents,
-    SelectedProcessorExecution,
+    PreparedInputCacheIdentity, ReplicatedTextOutputSelection, ResidencyReport,
+    RuntimeStateComponents, SelectedProcessorExecution,
 };
 
 use super::{
@@ -67,6 +67,8 @@ where
     G: BoundLocalComponent<VlLayeredModel<B>, B, S>,
 {
     type Cursor = VlPrefill<B::Tensor>;
+    const CAUSAL_PREFILL_OUTPUT: ReplicatedTextOutputSelection =
+        ReplicatedTextOutputSelection::LastSequencePosition;
 
     fn capabilities(&self) -> &CapabilityEstimate {
         &self.capabilities
@@ -127,12 +129,19 @@ where
         &mut self,
         cursor: &mut Self::Cursor,
         context: &<B::Tensor as Tensor>::Context,
+        output: ReplicatedTextOutputSelection,
         observer: &mut dyn ActivationObserver<B::Tensor, Error>,
     ) -> Result<Option<RetainedPrefillAdvance<B::Tensor>>, BackendFailure> {
         let progress = cursor
             .advance_input(context, |input| {
-                self.graph
-                    .execute(input, self.driver.state_mut().get_mut(), observer)
+                let state = self.driver.state_mut().get_mut();
+                if output == ReplicatedTextOutputSelection::LastSequencePosition
+                    && matches!(input, VlInput::Projected(_))
+                {
+                    self.graph.execute_final_text(input, state)
+                } else {
+                    self.graph.execute(input, state, observer)
+                }
             })
             .map_err(BackendFailure::from_error)?;
         if let Err(error) = G::settle(cursor.retained_values()) {

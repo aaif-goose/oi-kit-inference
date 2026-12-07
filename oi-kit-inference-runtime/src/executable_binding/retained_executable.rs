@@ -18,7 +18,7 @@ use crate::{
     prefill::ErasedPrefillCursor,
     text_session_driver::{TextExecutable, TextPromptView, TextSnapshotStorage},
     ActivationObserver, CacheResidencyReport, CapabilityEstimate, DenseDiskStreamReport,
-    ResidencyReport,
+    ReplicatedTextOutputSelection, ResidencyReport,
 };
 use oi_kit_inference_core::PreparedModelInput;
 
@@ -375,6 +375,31 @@ where
             .map_err(M::Error::from)
     }
 
+    fn accepts_final_position_prefill(&self) -> bool {
+        R::CAUSAL_PREFILL_OUTPUT == ReplicatedTextOutputSelection::LastSequencePosition
+    }
+
+    fn projects_final_prefill_position(&self) -> bool {
+        self.accepts_final_position_prefill()
+    }
+
+    fn prefill_final_position(
+        &mut self,
+        input: TextPromptView<'_, M::InputTensor>,
+        stream: &M::Context,
+    ) -> Result<M::Scores, M::Error> {
+        let mut cursor = self.start_retained_prefill(Ok(input), usize::MAX, None, stream)?;
+        self.session
+            .complete_prefill(
+                &mut cursor,
+                stream,
+                R::CAUSAL_PREFILL_OUTPUT,
+                &mut crate::NoopObserver,
+            )
+            .map(M::scores)
+            .map_err(M::Error::from)
+    }
+
     fn prefill_result_with_observer(
         &mut self,
         input: Result<TextPromptView<'_, M::InputTensor>, M::Error>,
@@ -393,6 +418,7 @@ where
             .complete_prefill(
                 &mut cursor,
                 stream,
+                ReplicatedTextOutputSelection::AllSequencePositions,
                 &mut crate::inspection::MappedActivationObserver::<_, M::TensorObserver>::new(
                     observer,
                 ),

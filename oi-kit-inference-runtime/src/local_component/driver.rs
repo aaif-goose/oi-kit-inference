@@ -91,6 +91,17 @@ where
             .map_err(oi_kit_inference_nn::Error::from)
     }
 
+    fn execute_final_text(
+        &mut self,
+        input: A::Input<'_>,
+        state: &mut S,
+    ) -> Result<B::Tensor, oi_kit_inference_nn::Error> {
+        self.runtime.set_last_text_output_only(true);
+        let result = self.runtime.forward(input, state, self.executor.borrow());
+        self.runtime.set_last_text_output_only(false);
+        result.map_err(oi_kit_inference_nn::Error::from)
+    }
+
     fn execute_routed_with_capture<F>(
         &mut self,
         input: A::Input<'_>,

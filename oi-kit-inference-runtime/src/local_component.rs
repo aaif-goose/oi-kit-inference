@@ -127,6 +127,13 @@ where
         observer: &mut dyn ActivationObserver<B::Tensor, A::Error>,
     ) -> Result<B::Tensor, A::Error>;
 
+    /// Runs an unobserved decoder input using the architecture's final-position readout.
+    fn execute_final_text(
+        &mut self,
+        input: A::Input<'_>,
+        state: &mut S,
+    ) -> Result<B::Tensor, A::Error>;
+
     /// Advances a local input through an independently bound expert provider.
     fn execute_routed<P>(
         &mut self,
