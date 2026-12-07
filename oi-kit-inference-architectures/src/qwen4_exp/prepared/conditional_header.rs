@@ -92,6 +92,21 @@ impl ConditionalHeaderExecutionPlan {
         })
     }
 
+    /// The same joint plan with its target authored for one tensor rank of its
+    /// GGUF header, and the joint requirements rebuilt from that target. The
+    /// vision role and the retained processor request are kept.
+    pub(super) fn for_tensor_rank(
+        self,
+        rank: oi_kit_inference_core::ParallelRankTopology,
+    ) -> Result<Self, PreparationError> {
+        let target = Arc::unwrap_or_clone(self.target).for_tensor_rank(rank)?;
+        Ok(Self {
+            load_processor: self.load_processor,
+            processor_budget: self.processor_budget,
+            ..Self::new(target, self.vision)?
+        })
+    }
+
     pub(crate) fn with_load_processor(
         mut self,
         processor: oi_kit_inference_runtime::ProcessorSelectionRequest,

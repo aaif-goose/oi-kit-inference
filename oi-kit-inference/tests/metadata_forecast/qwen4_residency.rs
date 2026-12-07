@@ -70,7 +70,7 @@ fn released_q4_k_m_resident_plan() {
     let report = planner.plan(&backend, &request).unwrap();
     assert_eq!(
         report.resources.materialized_parameter_bytes.value(),
-        Some(&22_781_669_888)
+        Some(&21_916_594_688)
     );
     assert_eq!(report.plan.residency(), &ResidencyPlan::FullyResident);
     assert!(report.plan.expert_cache().is_none());

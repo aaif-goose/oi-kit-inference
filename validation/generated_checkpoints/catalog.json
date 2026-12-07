@@ -5165,6 +5165,7 @@
       "recipe": "flash-next-gguf-unsloth-ud-iq1-s",
       "reference_inputs": ["text"],
       "tags": [
+        "qwen4-exp-packed-recurrent-output",
         "qwen4-exp-checkpoint"
       ],
       "sources": [
@@ -5213,6 +5214,7 @@
       "recipe": "flash-next-gguf-unsloth-ud-iq3-xxs",
       "reference_inputs": ["text"],
       "tags": [
+        "qwen4-exp-packed-recurrent-output",
         "qwen4-exp-checkpoint"
       ],
       "sources": [

@@ -50,12 +50,42 @@ impl GgufTargetPlan {
     pub fn prepare(
         checkpoint: &oi_kit_inference_gguf::Checkpoint,
     ) -> Result<Self, PreparationError> {
-        let text = GgufTextPlan::prepare(checkpoint)?;
+        Self::from_text(GgufTextPlan::prepare(checkpoint)?)
+    }
+
+    fn from_text(text: GgufTextPlan) -> Result<Self, PreparationError> {
         let parameters = Arc::new(super::execution::target_parameters_from_formats(
             &text.parameters,
             &ParameterFormats(text.formats.clone(), BTreeMap::new()),
         )?);
         Ok(Self { text, parameters })
+    }
+
+    /// The normalized header of `text` for one tensor rank, if that rank reads
+    /// different representations (see `for_recurrent_output_shard`).
+    pub(super) fn tensor_rank_declaration(
+        text: &GgufTextPlan,
+        rank: oi_kit_inference_core::ParallelRankTopology,
+    ) -> Result<Option<TargetArtifactDeclaration>, PreparationError> {
+        text.for_tensor_rank(rank)?
+            .map(|text| Self::from_text(text)?.normalize())
+            .transpose()
+    }
+
+    /// Selects this header's representations for one tensor rank. A rank whose
+    /// column ranges cut stored recurrent output blocks reads those projections
+    /// decoded to F32; `None` keeps the admitted plan.
+    pub(crate) fn for_recurrent_output_shard(
+        &self,
+        rank: Option<oi_kit_inference_core::ParallelRankTopology>,
+    ) -> Result<Option<Self>, PreparationError> {
+        let Some(rank) = rank else {
+            return Ok(None);
+        };
+        self.text
+            .for_tensor_rank(rank)?
+            .map(Self::from_text)
+            .transpose()
     }
 
     /// Normalizes published physical encodings and family recipes before selection.
@@ -212,17 +242,23 @@ impl GgufTargetPlan {
 
     /// Projects bounded normalized load policy using headers alone, selecting row
     /// mechanisms before any source is bound. The exact request remains authoritative
-    /// through subsequent ordinary mechanism selection and source binding.
+    /// through subsequent ordinary mechanism selection and source binding. A
+    /// tensor-parallel request uses the representations selected for its rank.
     pub fn execution_plan_for_load(
         &self,
         request: &oi_kit_inference_runtime::NormalizedLoadRequest,
         support: &impl oi_kit_inference_runtime::RowLookupMechanismSupport,
     ) -> Result<TargetPreparationPlan, TargetLoadError> {
-        self.normalize()?.execution_plan_for_load(
-            request,
-            oi_kit_inference_nn::TensorElementType::F32,
-            support,
-        )
+        let projected = self.for_recurrent_output_shard(request.parallel_topology())?;
+        projected
+            .as_ref()
+            .unwrap_or(self)
+            .normalize()?
+            .execution_plan_for_load(
+                request,
+                oi_kit_inference_nn::TensorElementType::F32,
+                support,
+            )
     }
 
     /// Retains a normalized TP/PP request through source-free mechanism selection.
