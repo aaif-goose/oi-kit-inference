@@ -25,6 +25,7 @@ struct PrefillWindow {
     separate_tail: i32,
     column_span: Option<i32>,
     funded_panel: bool,
+    settle_routes: bool,
 }
 
 impl PrefillWindow {
@@ -34,6 +35,7 @@ impl PrefillWindow {
             separate_tail: 0,
             column_span: None,
             funded_panel: false,
+            settle_routes: false,
         }
     }
 }
@@ -811,6 +813,7 @@ impl PackedGatedProductGroups {
             let tokens =
                 ordinary / GROUPED_PROJECTION_CHUNK_TOKENS * GROUPED_PROJECTION_CHUNK_TOKENS;
             return Ok(PrefillWindow {
+                settle_routes: combined,
                 separate_tail: if tail.saturating_mul(slots) <= Q4K_GROUPED_DECODE_MAX_ROUTES {
                     tail
                 } else {
@@ -945,10 +948,15 @@ impl PackedGatedProductGroups {
         )?;
         let chunk_tokens = prefill.tokens;
         let column_span = prefill.column_span;
-        let submit_funded_panel = |output: Array| -> Result<Array, Exception> {
+        let finish_window = |output: Array| -> Result<Array, Exception> {
             #[cfg(all(feature = "metal", not(feature = "cuda")))]
             if prefill.funded_panel {
                 super::super::prefill_workspace::submit_panel(&output, stream)?;
+            }
+            if prefill.settle_routes {
+                // Release the expanded expert activations once their weighted sum
+                // is available, before the next window or layer allocates its routes.
+                safemlx::transforms::eval([&output])?;
             }
             Ok(output)
         };
@@ -967,7 +975,7 @@ impl PackedGatedProductGroups {
                     &mut observer,
                     stream,
                 )
-                .and_then(submit_funded_panel);
+                .and_then(finish_window);
         }
         let window = if column_span.is_some() {
             // Balance the domains so the final one retains expert reuse.
@@ -1011,7 +1019,7 @@ impl PackedGatedProductGroups {
                         &mut observer,
                         stream,
                     )
-                    .and_then(submit_funded_panel)?,
+                    .and_then(finish_window)?,
                 );
                 start = end;
             }
