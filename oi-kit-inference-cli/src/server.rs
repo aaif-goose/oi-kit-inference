@@ -414,7 +414,7 @@ fn generate<
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut calls = std::collections::BTreeMap::new();
-    let mut started_calls = 0;
+    let mut call_ids = std::collections::HashSet::new();
     let mut completed_calls = 0;
     let mut rejection = None;
     let cancel_on_rejection = cancellation.clone();
@@ -454,7 +454,11 @@ fn generate<
                 }
                 SemanticEvent::ReasoningDelta(text) => reasoning.push_str(&text),
                 SemanticEvent::ToolCallStart { index, id, name } => {
-                    started_calls += 1;
+                    if !call_ids.insert(id.clone()) {
+                        rejection = Some("Model generated a duplicate tool call ID".to_owned());
+                        cancel_on_rejection.cancel();
+                        return;
+                    }
                     if streaming {
                         let call = json!({
                             "index": index, "id": id, "type": "function",
@@ -510,7 +514,7 @@ fn generate<
         "total_tokens":prompt_tokens+completion_tokens});
     let finish_reason = if output.finish_reason() == FinishReason::MaxTokens {
         "length"
-    } else if started_calls != completed_calls || (required && completed_calls == 0) {
+    } else if call_ids.len() != completed_calls || (required && completed_calls == 0) {
         return Err(ApiError::internal(
             "Generation ended before completing the requested tool call",
         ));

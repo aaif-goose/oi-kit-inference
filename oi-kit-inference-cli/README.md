@@ -150,7 +150,11 @@ definitions in `tools`. For example, this request requires a call to `lookup`:
 
 With tools supplied, `tool_choice` defaults to `"auto"`. Use `"required"` to
 require a call, `"none"` to disable calls, or name a declared function as above.
-Set `parallel_tool_calls` to `false` to limit the turn to one call.
+Parallel calls are enabled by default. On models whose tool format supports
+multiple calls, one assistant turn can request several functions or the same
+function with different arguments. For example, ask `lookup` for orders 42 and
+73 to allow two calls in the same response. Set `parallel_tool_calls` to `false`
+to limit the turn to one call.
 
 A completed tool turn ends with `finish_reason: "tool_calls"`. In a JSON
 response, read `message.tool_calls`. In a stream, group `delta.tool_calls` by
@@ -158,7 +162,9 @@ response, read `message.tool_calls`. In a stream, group `delta.tool_calls` by
 `function.arguments` fragments before parsing the JSON. Wait for the tool-call
 finish reason before invoking functions. To continue, append the assistant
 message and one `{"role":"tool","tool_call_id":"…","content":"…"}` result for
-each call, then send the updated history.
+each call, then send the updated history. Clients can run the functions
+concurrently and return their results in any order. The server matches results
+by ID and renders them in call order for the model.
 
 ## Basic use
 

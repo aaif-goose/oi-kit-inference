@@ -9,7 +9,7 @@ use oi_kit_inference::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase", deny_unknown_fields)]
@@ -95,6 +95,7 @@ pub(super) enum Choice {
 
 fn messages(history: Vec<Message>) -> Result<Vec<ChatMessage>, ApiError> {
     let mut pending = HashMap::new();
+    let mut results = BTreeMap::new();
     let mut messages = Vec::with_capacity(history.len());
     for message in history {
         if !pending.is_empty() && !matches!(message, Message::Tool { .. }) {
@@ -102,7 +103,7 @@ fn messages(history: Vec<Message>) -> Result<Vec<ChatMessage>, ApiError> {
                 "Expected tool results for the preceding assistant calls",
             ));
         }
-        messages.push(match message {
+        let message = match message {
             Message::System { content } => ChatMessage::System(vec![ChatPart::Text(content)]),
             Message::User { content } => ChatMessage::User(vec![ChatPart::Text(content)]),
             Message::Assistant {
@@ -120,7 +121,7 @@ fn messages(history: Vec<Message>) -> Result<Vec<ChatMessage>, ApiError> {
                     if call.id.is_empty()
                         || call.function.name.is_empty()
                         || pending
-                            .insert(call.id.clone(), call.function.name.clone())
+                            .insert(call.id.clone(), (calls.len(), call.function.name.clone()))
                             .is_some()
                     {
                         return Err(ApiError::invalid(
@@ -147,7 +148,7 @@ fn messages(history: Vec<Message>) -> Result<Vec<ChatMessage>, ApiError> {
                 content,
                 name,
             } => {
-                let function = pending
+                let (index, function) = pending
                     .remove(&tool_call_id)
                     .ok_or_else(|| ApiError::invalid("Unknown or already answered tool_call_id"))?;
                 if name.is_some_and(|name| name != function) {
@@ -155,13 +156,22 @@ fn messages(history: Vec<Message>) -> Result<Vec<ChatMessage>, ApiError> {
                         "Tool result name differs from the assistant call",
                     ));
                 }
-                ChatMessage::Tool {
-                    tool_call_id,
-                    name: Some(function),
-                    content: vec![ChatPart::Text(content)],
+                results.insert(
+                    index,
+                    ChatMessage::Tool {
+                        tool_call_id,
+                        name: Some(function),
+                        content: vec![ChatPart::Text(content)],
+                    },
+                );
+                // Some native templates associate results with calls by position.
+                if pending.is_empty() {
+                    messages.extend(std::mem::take(&mut results).into_values());
                 }
+                continue;
             }
-        });
+        };
+        messages.push(message);
     }
     if !pending.is_empty() {
         return Err(ApiError::invalid(
