@@ -280,7 +280,7 @@ impl EncodedRecipeRead {
         &self.output
     }
 
-    /// Exact source encodings in destination order.
+    /// Exact source encodings in recipe operand order.
     pub fn sources(&self) -> &[TensorMetadata] {
         self.batch.tensors()
     }
@@ -881,11 +881,11 @@ impl DerivedWeightRecipe {
         fixed.into_iter().flatten().chain(variadic)
     }
 
-    /// Compiles byte-preserving, leading-axis joins into one bounded read batch.
+    /// Compiles byte-preserving joins into a bounded read batch in final storage order.
     ///
     /// Unsupported transformations or sources return `None` without payload
-    /// reads. Supported recipes are inferred once against the admitted batch's
-    /// in-memory metadata, so large expert joins do not re-open every source.
+    /// reads. Shape inference uses the admitted catalog or the batch metadata
+    /// so large joins do not re-open each source.
     pub fn prepare_encoded_read(
         &self,
         source: &dyn CheckpointSource,
@@ -911,11 +911,25 @@ impl DerivedWeightRecipe {
                 _ => false,
             }
         }
+        let mut join = self;
+        while let Self::Reshape { input, .. } = join {
+            join = input;
+        }
+        let interleave = match join {
+            Self::Concatenate { axis, inputs } | Self::Stack { axis, inputs } if *axis != 0 => {
+                Some((*axis, inputs.as_slice()))
+            }
+            _ => None,
+        };
         let mut keys = Vec::new();
-        if !collect(self, &mut keys) {
+        let supported = match interleave {
+            Some((_, inputs)) => inputs.iter().all(|input| collect(input, &mut keys)),
+            None => collect(self, &mut keys),
+        };
+        if !supported {
             return Ok(None);
         }
-        let Some(batch) = source.prepare_encoded_read(&keys)? else {
+        let Some(mut batch) = source.prepare_encoded_read(&keys)? else {
             return Ok(None);
         };
         struct Catalog<'a>(BTreeMap<&'a str, &'a TensorMetadata>);
@@ -927,23 +941,47 @@ impl DerivedWeightRecipe {
                     .ok_or_else(|| StoreError::UnknownTensor { key: key.into() })
             }
         }
-        let output = if source.recipe_cache().is_some() {
-            // Immutable sources bind read batches to the same admitted catalog.
-            self.infer(source)?
+        let source_catalog = CatalogRef(source);
+        let batch_catalog;
+        let catalog: &dyn RecipeCatalog = if source.recipe_cache().is_some() {
+            &source_catalog
         } else {
-            let catalog = Catalog(
+            batch_catalog = Catalog(
                 batch
                     .tensors()
                     .iter()
                     .map(|value| (value.name.as_str(), value))
                     .collect(),
             );
-            self.infer(&catalog)?
+            &batch_catalog
         };
+        let output = self.infer_erased(catalog)?;
         if output.byte_len != batch.byte_len() as u64 {
             // Packed sub-byte tensors may have padding that cannot be joined
             // as bytes. Leave those transformations to the ordinary path.
             return Ok(None);
+        }
+        if let Some((axis, inputs)) = interleave {
+            // Each outer coordinate contributes a contiguous suffix from each
+            // operand. Sub-byte joins can split a byte at a suffix boundary.
+            if output.dtype == RecipeDtype::F4 {
+                return Ok(None);
+            }
+            let mut widths = Vec::with_capacity(inputs.len());
+            let item_bytes = output.dtype.bit_width()? / 8;
+            for input in inputs {
+                let meta = input.infer_erased(catalog)?;
+                let elements = element_count(&meta.shape[axis..], "encoded join row")?;
+                widths.push((elements * item_bytes) as usize);
+            }
+            let rows = batch.byte_len() / widths.iter().sum::<usize>();
+            if rows > 1 && inputs.len() > 1 {
+                // Very short runs would need an I/O descriptor per few bytes.
+                if widths.iter().any(|&width| width < 4096) {
+                    return Ok(None);
+                }
+                batch.interleave_rows(rows, &widths);
+            }
         }
         Ok(Some(EncodedRecipeRead { output, batch }))
     }

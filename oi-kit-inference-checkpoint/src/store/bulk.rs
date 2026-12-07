@@ -18,7 +18,7 @@ struct ReadShard {
 
 /// An admitted, metadata-only batch of full encoded tensor reads.
 ///
-/// Tensor bytes are placed consecutively in the requested order. File reads
+/// Tensor bytes follow the requested layout in the destination. File reads
 /// are ordered by shard and offset, and adjacent file ranges are read together
 /// even when their destinations are disjoint. This owns no payload buffer and
 /// pins no shard-cache entry.
@@ -75,7 +75,46 @@ impl EncodedReadBatch {
         Ok(())
     }
 
-    /// Metadata in destination order, including repeated source occurrences.
+    /// Reorders a batch of consecutive operands into row-major joined storage.
+    /// A physical read span can cross both row and operand boundaries.
+    pub(crate) fn interleave_rows(&mut self, rows: usize, widths: &[usize]) {
+        let row_bytes = widths.iter().sum::<usize>();
+        debug_assert_eq!(row_bytes * rows, self.byte_len);
+        let mut column = 0;
+        let offsets: Vec<_> = widths
+            .iter()
+            .map(|&width| {
+                let start = column;
+                column += width;
+                (start * rows, start)
+            })
+            .collect();
+
+        for shard in self.shards.values_mut() {
+            let mut interleaved = Vec::new();
+            for span in shard.spans.drain(..) {
+                let mut pos = span.destination.start;
+                let mut file = span.file.start;
+                while pos < span.destination.end {
+                    let index = offsets.partition_point(|&(base, _)| base <= pos) - 1;
+                    let (base, column) = offsets[index];
+                    let width = widths[index];
+                    let offset = (pos - base) % width;
+                    let len = (span.destination.end - pos).min(width - offset);
+                    let dest = (pos - base) / width * row_bytes + column + offset;
+                    interleaved.push(ReadSpan {
+                        file: file..file + len as u64,
+                        destination: dest..dest + len,
+                    });
+                    pos += len;
+                    file += len as u64;
+                }
+            }
+            shard.spans = interleaved;
+        }
+    }
+
+    /// Metadata in requested operand order, including repeated source occurrences.
     pub fn tensors(&self) -> &[TensorMetadata] {
         &self.tensors
     }
