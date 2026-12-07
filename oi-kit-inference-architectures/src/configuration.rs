@@ -1224,6 +1224,19 @@ impl GgufArchitecturePlan {
         admitted: &GgufCheckpoint,
         rank: Option<oi_kit_inference_core::ParallelRankTopology>,
     ) -> Result<Option<Self>, String> {
+        if let GgufModelConfig::Qwen4Exp(plan) = &self.model {
+            let Some(plan) = plan
+                .for_recurrent_output_shard(admitted, rank)
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some(Self {
+                tensor_mapping: plan.text_plan().mapping().to_vec(),
+                model: GgufModelConfig::Qwen4Exp(std::sync::Arc::new(plan)),
+                ..self.clone()
+            }));
+        }
         let GgufModelConfig::QwenHybrid(args) = &self.model else {
             return Ok(None);
         };

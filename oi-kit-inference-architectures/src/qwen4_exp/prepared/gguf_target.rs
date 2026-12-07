@@ -50,12 +50,32 @@ impl GgufTargetPlan {
     pub fn prepare(
         checkpoint: &oi_kit_inference_gguf::Checkpoint,
     ) -> Result<Self, PreparationError> {
-        let text = GgufTextPlan::prepare(checkpoint)?;
+        Self::from_text(GgufTextPlan::prepare(checkpoint)?)
+    }
+
+    fn from_text(text: GgufTextPlan) -> Result<Self, PreparationError> {
         let parameters = Arc::new(super::execution::target_parameters_from_formats(
             &text.parameters,
             &ParameterFormats(text.formats.clone(), BTreeMap::new()),
         )?);
         Ok(Self { text, parameters })
+    }
+
+    /// Selects this header's representations for one tensor rank of `admitted`.
+    /// A rank whose column ranges cut stored recurrent output blocks reads those
+    /// projections decoded to F32; `None` keeps the admitted plan.
+    pub(crate) fn for_recurrent_output_shard(
+        &self,
+        admitted: &oi_kit_inference_gguf::Checkpoint,
+        rank: Option<oi_kit_inference_core::ParallelRankTopology>,
+    ) -> Result<Option<Self>, PreparationError> {
+        let Some(rank) = rank else {
+            return Ok(None);
+        };
+        self.text
+            .for_tensor_rank(admitted, rank)?
+            .map(Self::from_text)
+            .transpose()
     }
 
     /// Normalizes published physical encodings and family recipes before selection.
