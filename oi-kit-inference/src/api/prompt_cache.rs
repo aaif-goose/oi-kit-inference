@@ -33,6 +33,7 @@ pub struct PromptCacheStats {
 /// Retains the exact operations proved when the application attaches a store.
 pub(super) struct AttachedPromptCache<B: TextGenerationBackend, S: TextExecutionSession<B>> {
     checkpoint: String,
+    prefix_boundaries: bool,
     pub(super) store: Box<dyn PromptCacheStore>,
     identity: fn(&ModelRuntime<B, S>) -> Result<PromptCacheModelIdentity, BackendFailure>,
     fingerprint: fn(&ModelRuntime<B, S>, &[u32]) -> Result<String, BackendFailure>,
@@ -184,7 +185,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         tokens: &[u32],
         cancel: &GenerationCancellationToken,
     ) -> Result<Option<PromptCacheRun<'_, B, S>>, PreparedChatError> {
-        if !Self::eligible(runtime, config) {
+        if !self.prefix_boundaries || !Self::eligible(runtime, config) {
             return Ok(None);
         }
         if cancel.is_cancelled() {
@@ -270,6 +271,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B> + AutomaticPromptCache
         S::prompt_cache_model_identity(&self.runtime).map_err(PreparedChatError::Backend)?;
         self.prompt_cache_store = Some(AttachedPromptCache {
             checkpoint,
+            prefix_boundaries: self.runtime.session().has_prompt_cache_prefix_boundaries(),
             store,
             identity: S::prompt_cache_model_identity,
             fingerprint: S::prompt_cache_prefix_fingerprint,

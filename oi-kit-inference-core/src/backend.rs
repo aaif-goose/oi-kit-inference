@@ -2523,6 +2523,11 @@ pub trait TextOperationDriver<B: TextGenerationBackend>: BackendSession<B> + Siz
 
 /// Automatic prefix reuse through the installed session's cache operations.
 pub trait AutomaticPromptCacheSession<B: TextGenerationBackend>: BackendSession<B> + Sized {
+    /// Whether a nonfinal plain-text prefill step commits an independently reusable prefix.
+    fn has_prompt_cache_prefix_boundaries(&self) -> bool {
+        true
+    }
+
     /// Exact checkpoint source identity, if the installed session retains one.
     fn prompt_cache_source_identity(
         _runtime: &ModelRuntime<B, Self>,

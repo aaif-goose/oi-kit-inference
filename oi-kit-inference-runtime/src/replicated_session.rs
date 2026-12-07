@@ -1182,7 +1182,7 @@ where
     partition_parameters: Option<std::sync::Arc<crate::ArchitectureParameterDescription>>,
     prompt_cache_identity: Option<PromptCacheModelIdentity>,
     committed_prompt_input_identity: Option<PreparedInputCacheIdentity>,
-    local_token_prefix: Option<oi_kit_inference_core::cache::PromptCacheTokenDigest>,
+    pub(crate) local_token_prefix: Option<oi_kit_inference_core::cache::PromptCacheTokenDigest>,
     next_commit_epoch: DistributedCommitEpoch,
     complete_text_prefill: bool,
     active_commit_epoch: Option<DistributedCommitEpoch>,

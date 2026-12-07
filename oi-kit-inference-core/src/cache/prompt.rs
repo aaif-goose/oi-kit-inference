@@ -1466,19 +1466,28 @@ pub fn prompt_cache_token_fingerprint(tokens: &[u32]) -> String {
 
 /// Incremental identity of the exact committed token prefix.
 #[derive(Clone, Default)]
-pub struct PromptCacheTokenDigest(Sha256);
+pub struct PromptCacheTokenDigest {
+    hash: Sha256,
+    token_count: usize,
+}
 
 impl PromptCacheTokenDigest {
     /// Extends the digest with successfully committed decoder token IDs.
     pub fn append(&mut self, tokens: &[u32]) {
+        self.token_count += tokens.len();
         for token in tokens {
-            self.0.update(token.to_le_bytes());
+            self.hash.update(token.to_le_bytes());
         }
+    }
+
+    /// Number of token IDs covered by the digest.
+    pub fn token_count(&self) -> usize {
+        self.token_count
     }
 
     /// Produces the canonical prefix fingerprint without consuming the digest.
     pub fn fingerprint(&self) -> String {
-        hex(self.0.clone().finalize())
+        hex(self.hash.clone().finalize())
     }
 }
 

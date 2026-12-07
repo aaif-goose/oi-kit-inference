@@ -44,7 +44,9 @@ least-recently-used order to reserve staging space. Budget rejection or
 cancellation prevents publication. A fork never publishes, and restore
 does not repeat an attempted publication. Media, activation capture and
 intervention, active overlays, and partitioned execution bypass automatic
-reuse. Resident restoration assembles one layer's pages at a time.
+reuse. Sessions that retain an architecture-specific prefill cursor also bypass
+automatic reuse because intermediate steps can retain ingress state outside
+the persisted decoder cache. Resident restoration assembles one layer's pages at a time.
 
 ## Candle local execution
 

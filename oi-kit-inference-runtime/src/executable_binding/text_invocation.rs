@@ -212,6 +212,47 @@ where
     Ok((prepared, admitted, identity))
 }
 
+/// A split plain-text invocation can commit its cumulative, single-part
+/// identity independently of the remaining prompt. Media retains the normal
+/// whole-request identity and cannot enter this path.
+fn composite_fragment_digest<M: TextInvocationMechanisms, P>(
+    previous: Option<&oi_kit_inference_core::cache::PromptCacheTokenDigest>,
+    prompt: &mut CompositePrompt<M::Tensor, P>,
+) -> Option<oi_kit_inference_core::cache::PromptCacheTokenDigest> {
+    use oi_kit_inference_core::{
+        InputModality, InputPartDescriptor, InputPayloadKind, InputTensorIdentity,
+        PreparedInputIdentity, PreparedInputPayload,
+    };
+    let mut digest = previous?.clone();
+    let [part] = prompt.0.parts() else {
+        return None;
+    };
+    let PreparedInputPayload::TokenIds(tensor) = part.payload() else {
+        return None;
+    };
+    let descriptor = &prompt.0.identity().parts()[0];
+    let tokens = M::decoder_token_ids(tensor).ok()?;
+    if part.modality() != InputModality::Text
+        || !part.metadata().is_empty()
+        || !part.extents().is_empty()
+        || descriptor.payload().shape() != [1, tokens.len()]
+    {
+        return None;
+    }
+    digest.append(&tokens);
+    let tensor = InputTensorIdentity::new(
+        descriptor.payload().dtype().clone(),
+        vec![1, digest.token_count()],
+    )
+    .ok()?;
+    let part =
+        InputPartDescriptor::new(InputModality::Text, InputPayloadKind::TokenIds, tensor, [])
+            .ok()?;
+    let identity = PreparedInputIdentity::new(vec![part]).ok()?;
+    prompt.2 = Some(crate::PreparedInputCacheIdentity::new(identity, digest.fingerprint()).ok()?);
+    Some(digest)
+}
+
 /// Projects composite geometry without requiring a cache fingerprint or executing the prompt.
 pub fn composite_input_plans<A, B, S, M>(
     ingress: &CompositeSessionIngress<A::AdmissionConfig>,
@@ -704,16 +745,20 @@ where
         input: TextPromptView<'_, M::InputTensor>,
         stream: &M::Context,
     ) -> Result<M::Scores, M::Error> {
-        // Internal fragments carry whole-request identity separately from the
-        // suffix tensor geometry. Ordinary caller-supplied identities still go
-        // through exact prepared-input validation.
-        let prepared = prepare_composite_prompt::<A, B, S, M>(
+        let mut prepared = prepare_composite_prompt::<A, B, S, M>(
             &self.ingress.admission,
             &self.ingress.processor,
             input,
             true,
         )
         .map_err(Into::into);
+        let digest = if input.is_prefill_fragment() && self.session.tracks_local_tokens() {
+            prepared.as_mut().ok().and_then(|prompt| {
+                composite_fragment_digest::<M, _>(self.session.local_token_prefix.as_ref(), prompt)
+            })
+        } else {
+            None
+        };
         let output = self
             .execute_composite_text(
                 CompositeTextInvocation::FinalPositionPrefill {
@@ -724,6 +769,7 @@ where
                 &mut crate::NoopObserver,
             )
             .map_err(BackendFailure::from)?;
+        self.session.local_token_prefix = digest;
         Ok(publish::<M>(output))
     }
 
@@ -938,7 +984,10 @@ where
         stream: &M::Context,
         observer: &mut dyn crate::ActivationObserver<M::InvocationTensor, M::Error>,
     ) -> Result<M::Scores, M::Error> {
-        let prepared = input.and_then(|input| {
+        let fragment = input
+            .as_ref()
+            .is_ok_and(|input| input.is_prefill_fragment());
+        let mut prepared = input.and_then(|input| {
             if mask.is_some() {
                 return Err(BackendFailure::new(
                     BackendFailureKind::InvalidInput,
@@ -955,6 +1004,13 @@ where
                 true,
             )
         });
+        let digest = if fragment && self.session.tracks_local_tokens() {
+            prepared.as_mut().ok().and_then(|prompt| {
+                composite_fragment_digest::<M, _>(self.session.local_token_prefix.as_ref(), prompt)
+            })
+        } else {
+            None
+        };
         let mut observer =
             crate::inspection::MappedActivationObserver::<_, M::TensorObserver>::new(observer);
         let output = self
@@ -968,6 +1024,7 @@ where
                 &mut observer,
             )
             .map_err(BackendFailure::from)?;
+        self.session.local_token_prefix = digest;
         Ok(publish::<M>(output))
     }
 
@@ -994,6 +1051,7 @@ where
                 &mut observer,
             )
             .map_err(BackendFailure::from)?;
+        self.session.local_token_prefix = None;
         Ok(publish::<M>(output))
     }
 }

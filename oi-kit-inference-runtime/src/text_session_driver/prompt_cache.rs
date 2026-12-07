@@ -130,6 +130,10 @@ where
         Prompt = crate::text_session_driver::TextPromptFor<B>,
     >,
 {
+    fn has_prompt_cache_prefix_boundaries(&self) -> bool {
+        !self.payload.model.as_ref().retains_prefill_cursor()
+    }
+
     fn prompt_cache_source_identity(
         runtime: &oi_kit_inference_core::ModelRuntime<B, Self>,
     ) -> Option<&oi_kit_inference_core::artifact::DeferredArtifactIdentity> {
