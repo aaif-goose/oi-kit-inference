@@ -3441,14 +3441,12 @@ fn resolve_model(
                     );
                 }
                 build
-            } else if gguf_role == CachedGgufRole::SpeculativeDraft
-                && !revision.files.iter().any(|file| {
-                    file.snapshot_path
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case("safetensors"))
-                })
-            {
+            } else if !revision.files.iter().any(|file| {
+                file.snapshot_path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("safetensors"))
+            }) {
                 select_unique_cached_gguf(revision, gguf_role)?
                     .unwrap_or_else(|| revision.snapshot_path.clone())
             } else {
@@ -3632,10 +3630,14 @@ fn select_unique_cached_gguf(
     match candidates.as_slice() {
         [] => Ok(None),
         [path] => Ok(Some(path.clone())),
-        _ => bail!(
-            "cached repository contains multiple draft GGUF files: {}; append :QUANT to --draft-model",
-            format_cached_paths(&candidates.iter().map(PathBuf::as_path).collect::<Vec<_>>())
-        ),
+        _ => {
+            let (kind, option) = match role {
+                CachedGgufRole::Target => ("target", "--model"),
+                CachedGgufRole::SpeculativeDraft => ("draft", "--draft-model"),
+            };
+            bail!("cached repository contains multiple {kind} GGUF files: {}; append :QUANT to {option}",
+                format_cached_paths(&candidates.iter().map(PathBuf::as_path).collect::<Vec<_>>()))
+        }
     }
 }
 
