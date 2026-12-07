@@ -289,6 +289,11 @@ maintain. Test count and passing-result volume are not measures of completeness.
 
 ### Durable acceptance and conformance
 
+- For each checkpoint format, use an official upstream checkpoint for acceptance
+  comparisons when available. If upstream does not publish that format, use a
+  major unofficial conversion, such as one from ggml-org, Unsloth, or
+  mlx-community. A checkpoint's existence alone neither requires
+  oi-kit-inference to load it nor establishes it as a correctness target.
 - Each supported checkpoint layout has a reproducible acceptance route against a
   pinned independent reference, covering prefill scores and several cached decode
   steps. Matching a few token IDs alone is insufficient numerical evidence.
