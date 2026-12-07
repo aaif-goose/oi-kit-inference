@@ -1,4 +1,5 @@
-//! OpenAI-compatible text chat over a single retained local model.
+//! OpenAI-compatible text chat over local checkpoints.
+mod catalog;
 mod response_format;
 mod tools;
 
@@ -25,22 +26,25 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
+    path::{Path, PathBuf},
     sync::mpsc::{sync_channel, SyncSender, TrySendError},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
 
 #[derive(Debug, clap::Args)]
 pub(super) struct Args {
-    /// Local model path or cached Hugging Face model identifier.
+    /// Serve one local path or cached HF identifier. Defaults to all cached chat models.
     #[arg(short, long)]
-    model: String,
+    model: Option<String>,
     /// Cached Hugging Face revision.
-    #[arg(long)]
+    #[arg(long, requires = "model")]
     revision: Option<String>,
     /// Model identifier advertised to clients (defaults to --model).
-    #[arg(long)]
+    #[arg(long, requires = "model")]
     served_model_name: Option<String>,
     /// Address and port for the unauthenticated HTTP listener.
     #[arg(long, default_value = "127.0.0.1:8000")]
@@ -55,17 +59,19 @@ pub(super) struct Args {
 }
 
 pub(super) fn run(args: Args) -> Result<()> {
-    anyhow::ensure!(
-        args.revision.is_none() || !std::path::Path::new(&args.model).exists(),
-        "--revision requires a cached Hugging Face identifier"
-    );
-    let artifact = resolve_model(
-        &args.model,
-        args.revision.as_deref(),
-        CachedGgufRole::Target,
-    )?;
-    let name = args.served_model_name.unwrap_or(args.model);
-    anyhow::ensure!(!name.is_empty(), "served model name must be nonempty");
+    let preload = args.model.is_some();
+    let models = if let Some(spec) = args.model {
+        anyhow::ensure!(
+            args.revision.is_none() || !Path::new(&spec).exists(),
+            "--revision requires a cached Hugging Face identifier"
+        );
+        let artifact = resolve_model(&spec, args.revision.as_deref(), CachedGgufRole::Target)?;
+        let name = args.served_model_name.unwrap_or(spec);
+        anyhow::ensure!(!name.is_empty(), "served model name must be nonempty");
+        BTreeMap::from([(name, artifact.path)])
+    } else {
+        catalog::cached_models()?
+    };
     // Each factory produces a distinct native session type.
     macro_rules! load_and_serve {
         ($factory:expr) => {{
@@ -73,13 +79,15 @@ pub(super) fn run(args: Args) -> Result<()> {
             let device = resolve_device(&discover_devices(&factory)?, args.device)?;
             let plan = ExecutionPlan::fully_resident(device)
                 .with_prepared_checkpoint_cache(args.cache.policy());
-            let mut session = LoadedModel::load_execution_plan(
-                &factory,
-                &artifact.path,
-                &plan,
-                Default::default(),
-            )?;
-            serve(session.model_mut(), name, args.listen)
+            serve(models, preload, args.listen, |path| {
+                let session =
+                    LoadedModel::load_execution_plan(&factory, path, &plan, Default::default())?;
+                anyhow::ensure!(
+                    session.model().has_chat_template(),
+                    "chat completions require a model with a chat template"
+                );
+                Ok(session.into_parts().0)
+            })
         }};
     }
     match args.backend.unwrap_or_else(CliBackend::default_available) {
@@ -145,6 +153,7 @@ struct Chat {
 
 type Reply = Result<Value, ApiError>;
 struct Job {
+    path: PathBuf,
     chat: Chat,
     reply: mpsc::Sender<Reply>,
     cancellation: GenerationCancellationToken,
@@ -179,7 +188,7 @@ impl IntoResponse for ApiError {
 
 #[derive(Clone)]
 struct Server {
-    model: String,
+    models: Arc<BTreeMap<String, PathBuf>>,
     created: u64,
     jobs: SyncSender<Job>,
 }
@@ -191,10 +200,17 @@ fn timestamp() -> u64 {
         .as_secs()
 }
 
-async fn models(State(server): State<Server>) -> Json<Value> {
-    Json(json!({"object":"list","data":[{
-        "id":server.model, "object":"model", "created":server.created, "owned_by":"local"
-    }]}))
+async fn list_models(State(server): State<Server>) -> Json<Value> {
+    let data: Vec<_> = server
+        .models
+        .keys()
+        .map(|id| {
+            json!({
+                "id":id, "object":"model", "created":server.created, "owned_by":"local"
+            })
+        })
+        .collect();
+    Json(json!({"object":"list","data":data}))
 }
 
 struct CancelOnDrop(GenerationCancellationToken);
@@ -210,13 +226,13 @@ async fn completion(
 ) -> Result<Response, ApiError> {
     let Json(chat) =
         body.map_err(|e| ApiError(e.status(), "invalid_request_error", e.body_text()))?;
-    if chat.model != server.model {
+    let Some(path) = server.models.get(&chat.model) else {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "Unknown model".into(),
         ));
-    }
+    };
     if chat.messages.is_empty() {
         return Err(ApiError::invalid(
             "messages must contain at least one message",
@@ -250,6 +266,7 @@ async fn completion(
     server
         .jobs
         .try_send(Job {
+            path: path.clone(),
             chat,
             reply,
             cancellation: guard.0.clone(),
@@ -291,17 +308,22 @@ fn sse_event(data: Value) -> Result<Event, Infallible> {
 }
 
 fn serve<B: TextGenerationBackend, S: TextExecutionSession<B> + AutomaticPromptCacheSession<B>>(
-    model: &mut LoadedModel<B, S>,
-    name: String,
+    models: BTreeMap<String, PathBuf>,
+    preload: bool,
     listen: SocketAddr,
+    mut load: impl FnMut(&Path) -> Result<LoadedModel<B, S>>,
 ) -> Result<()> {
-    anyhow::ensure!(
-        model.has_chat_template(),
-        "chat completions require a model with a chat template"
-    );
+    let mut active = None;
+    if preload {
+        let path = models
+            .values()
+            .next()
+            .context("missing explicit checkpoint")?;
+        active = Some((path.clone(), load(path)?));
+    }
     let (jobs, receiver) = sync_channel::<Job>(8);
     let server = Server {
-        model: name,
+        models: Arc::new(models),
         created: timestamp(),
         jobs,
     };
@@ -314,7 +336,7 @@ fn serve<B: TextGenerationBackend, S: TextExecutionSession<B> + AutomaticPromptC
                     .await
                     .with_context(|| format!("binding {listen}"))?;
                 let app = Router::new()
-                    .route("/v1/models", get(models))
+                    .route("/v1/models", get(list_models))
                     .route("/v1/chat/completions", post(completion))
                     .with_state(server);
                 eprintln!(
@@ -326,6 +348,21 @@ fn serve<B: TextGenerationBackend, S: TextExecutionSession<B> + AutomaticPromptC
             })
     });
     for job in receiver {
+        if job.reply.is_closed() {
+            continue;
+        }
+        if active.as_ref().is_none_or(|(path, _)| path != &job.path) {
+            // Release the previous checkpoint before allocating the next one's weights.
+            drop(active.take());
+            match load(&job.path) {
+                Ok(model) => active = Some((job.path, model)),
+                Err(error) => {
+                    let _ = job.reply.blocking_send(Err(ApiError::internal(error)));
+                    continue;
+                }
+            }
+        }
+        let (_, model) = active.as_mut().expect("requested checkpoint is loaded");
         if !job.reply.is_closed() {
             if let Err(error) = generate(model, job.chat, job.cancellation, &job.reply) {
                 let _ = job.reply.blocking_send(Err(error));

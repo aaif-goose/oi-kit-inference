@@ -43,8 +43,30 @@ For Candle Metal on macOS or Candle CUDA on a supported NVIDIA host, select
 
 ## OpenAI-compatible chat server
 
-Enable the optional `openai-server` feature alongside your backend. For example,
-to serve a local chat model with Candle on CPU:
+Enable the optional `openai-server` feature alongside your backend. Run
+`oi-kit-inference serve` to serve chat checkpoints from the local Hugging Face
+cache. For example, with Candle on CPU:
+
+```sh
+cargo run --release -p oi-kit-inference-cli --no-default-features \
+  --features candle,openai-server -- serve
+curl http://127.0.0.1:8000/v1/models
+```
+
+Discovery runs at startup. Copy an `id` from the model list into the request’s
+`model` field. Root SafeTensors checkpoints and single-GGUF repositories use
+the repository ID. SafeTensors subfolders use `REPO#SUBFOLDER`. When a
+repository has multiple chat checkpoints, its GGUF variants use
+`REPO:relative/filename.gguf`. For each variant, discovery prefers a usable
+`main` snapshot, then the most recently modified usable snapshot. Restart the
+server to pick up cache changes.
+
+The server checks artifact metadata and chat templates during discovery. It
+loads weights on the first request for a model, reuses them for subsequent
+requests, and releases them before switching models. Device capacity and
+backend support are checked at load time.
+
+To serve a single model under an explicit name and load it before listening:
 
 ```sh
 cargo run --release -p oi-kit-inference-cli --no-default-features \
@@ -55,7 +77,7 @@ cargo run --release -p oi-kit-inference-cli --no-default-features \
 Point an OpenAI client at `http://127.0.0.1:8000/v1`. Clients that require an
 API key can use any placeholder. The server binds to loopback by default and
 accepts unauthenticated requests. Use `--listen IP:PORT` to change the address.
-List the served model with `GET /v1/models` or send a chat request:
+List the served models with `GET /v1/models` or send a chat request:
 
 ```sh
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -63,8 +85,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"local-chat","messages":[{"role":"user","content":"Hello!"}],"max_completion_tokens":64}'
 ```
 
-The server loads one model with a chat template and processes one conversation
-at a time. Send the full message history with each request. The endpoint supports
+The server processes one conversation at a time. Send the full message history with each request. The endpoint supports
 single-choice text chat with system, user and assistant messages,
 `temperature`, `top_p`, `seed`, `stop`, and `max_completion_tokens` (also accepted as
 `max_tokens`). The default JSON response includes token usage and the finish
