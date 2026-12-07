@@ -1,6 +1,7 @@
 //! Architecture-owned routed execution over generic grouped-bank mechanisms.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     marker::PhantomData,
 };
@@ -3371,6 +3372,28 @@ fn validate_expected_routed_schedule<S>(
     Ok(())
 }
 
+type MemberParameterShapes = BTreeMap<String, Vec<usize>>;
+
+fn validated_member_shapes<'a, O: RoutedGroupedOperationValidation>(
+    spec: &O::Spec,
+    member: usize,
+    shared: &'a mut Option<MemberParameterShapes>,
+) -> Result<Cow<'a, MemberParameterShapes>, RoutedTextRequirementsError> {
+    let shapes = || {
+        O::member_parameter_shapes(spec, member)
+            .map_err(|error| RoutedTextRequirementsError::Invalid(error.to_string()))
+    };
+    if !O::has_uniform_member_parameters(spec)
+        || member >= usize::try_from(O::group_count(spec)).unwrap_or_default()
+    {
+        return shapes().map(Cow::Owned);
+    }
+    Ok(Cow::Borrowed(match shared {
+        Some(shapes) => shapes,
+        None => shared.insert(shapes()?),
+    }))
+}
+
 fn validate_catalog_parameter_topology<O: RoutedGroupedOperationValidation>(
     text: &oi_kit_inference_runtime::ReplicatedTextRequirements,
     plan: &ExpertRealizationPlan<O::Spec>,
@@ -3389,6 +3412,7 @@ fn validate_catalog_parameter_topology<O: RoutedGroupedOperationValidation>(
     }
     let mut allowed_sources = BTreeMap::new();
     let mut member_recipes = BTreeMap::new();
+    let mut shared_shapes = BTreeMap::new();
     for unit in catalog.units() {
         let spec = plan
             .unit_spec(unit.owner_group().as_str(), unit.identity().unit())
@@ -3398,8 +3422,10 @@ fn validate_catalog_parameter_topology<O: RoutedGroupedOperationValidation>(
                     unit.identity()
                 ))
             })?;
-        let expected_shapes = O::member_parameter_shapes(spec, unit.identity().member())
-            .map_err(|error| RoutedTextRequirementsError::Invalid(error.to_string()))?;
+        let shared = shared_shapes
+            .entry((unit.owner_group(), unit.identity().unit()))
+            .or_default();
+        let expected_shapes = validated_member_shapes::<O>(spec, unit.identity().member(), shared)?;
         for parameter in unit.parameters() {
             let requirement = requirements
                 .get(parameter.logical_target())
@@ -4339,6 +4365,12 @@ pub trait RoutedGroupedOperationValidation {
     /// Returns the output width after the selected grouped equation.
     fn output_dimensions(spec: &Self::Spec) -> i32;
 
+    /// Whether all valid members have identical parameter names and singleton shapes,
+    /// including biases and encoding companions.
+    fn has_uniform_member_parameters(_spec: &Self::Spec) -> bool {
+        false
+    }
+
     /// Returns every exact primary, bias and encoding companion of one member.
     fn member_parameter_shapes(
         spec: &Self::Spec,
@@ -4468,6 +4500,13 @@ where
 impl RoutedGroupedOperationValidation for GatedProductOperation {
     type Spec = oi_kit_inference_nn::GroupedGatedProductSpec;
 
+    fn has_uniform_member_parameters(spec: &Self::Spec) -> bool {
+        matches!(
+            spec.layout(),
+            oi_kit_inference_nn::GatedProductGroupLayout::Packed { .. }
+        )
+    }
+
     fn group_count(spec: &Self::Spec) -> i32 {
         spec.group_count()
     }
@@ -4594,6 +4633,10 @@ where
 
 impl RoutedGroupedOperationValidation for Relu2Operation {
     type Spec = oi_kit_inference_nn::GroupedRelu2Spec;
+
+    fn has_uniform_member_parameters(_spec: &Self::Spec) -> bool {
+        true
+    }
 
     fn group_count(spec: &Self::Spec) -> i32 {
         spec.group_count()
@@ -5942,6 +5985,7 @@ where
                 O::group_count(spec)
             ))
         })?;
+        let mut shared_shapes = None;
         for member in 0..member_count {
             let key = (group, *request_unit, member);
             let matches = by_request.get(&key).or_else(|| by_owner.get(&key));
@@ -5958,10 +6002,7 @@ where
                     unit.identity()
                 )));
             }
-            let expected = O::member_parameter_shapes(spec, member)
-                .map_err(|error| RoutedTextRequirementsError::Invalid(error.to_string()))?
-                .into_keys()
-                .collect::<std::collections::BTreeSet<_>>();
+            let expected = validated_member_shapes::<O>(spec, member, &mut shared_shapes)?;
             let mut actual = std::collections::BTreeSet::new();
             for parameter in unit.parameters() {
                 let target = parameter.logical_target();
@@ -5971,7 +6012,7 @@ where
                         "bank binding {binding:?} does not name the suffix of logical target {target:?}"
                     ))
                 })?;
-                actual.insert(target.to_owned());
+                actual.insert(target);
                 if let crate::ExpertParameterRole::QuantizableProjection {
                     scales_binding,
                     biases_binding,
@@ -5979,13 +6020,18 @@ where
                 {
                     for companion in [scales_binding, biases_binding] {
                         let target = format!("{prefix}{companion}");
-                        if expected.contains(&target) {
-                            actual.insert(target);
+                        if let Some((name, _)) = expected.get_key_value(&target) {
+                            actual.insert(name.as_str());
                         }
                     }
                 }
             }
-            if actual != expected {
+            if !actual
+                .iter()
+                .copied()
+                .eq(expected.keys().map(String::as_str))
+            {
+                let expected = expected.keys().collect::<Vec<_>>();
                 return Err(RoutedTextRequirementsError::Invalid(format!(
                     "bank catalog member {:?} targets {actual:?}, expected grouped targets {expected:?}",
                     unit.identity()
@@ -6036,6 +6082,10 @@ pub struct LinearOperation;
 
 impl RoutedGroupedOperationValidation for LinearOperation {
     type Spec = oi_kit_inference_nn::GroupedLinearSpec;
+    fn has_uniform_member_parameters(_spec: &Self::Spec) -> bool {
+        true
+    }
+
     fn group_count(spec: &Self::Spec) -> i32 {
         spec.group_count()
     }
