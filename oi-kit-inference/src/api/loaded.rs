@@ -948,10 +948,46 @@ where
             >,
         >,
     {
+        let inspection = crate::runtime::model_loading::inspect_path(artifact.as_ref())
+            .map_err(LoadedModelLoadError::Artifact)?;
+        Self::load_inspected_execution_plan_with_prompt_cache(
+            factory, inspection, plan, parallel, store,
+        )
+    }
+
+    /// Attaches a shared store using the exact artifact inspection retained by the planner.
+    pub fn load_inspected_execution_plan_with_prompt_cache<F>(
+        factory: &F,
+        inspection: oi_kit_inference_core::ArtifactInspection<
+            oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+        >,
+        plan: &oi_kit_inference_core::ExecutionPlan,
+        parallel: F::TargetOptions,
+        store: std::sync::Arc<dyn oi_kit_inference_core::cache::PromptCacheStore>,
+    ) -> Result<
+        PlannedModel<B, B::Installed, oi_kit_inference_core::RealizedDrafting<F::Drafter>>,
+        PlannedModelLoadError,
+    >
+    where
+        B::Installed: oi_kit_inference_core::AutomaticPromptCacheSession<B>,
+        F: oi_kit_inference_core::ExecutionPlanBackendFactory<
+            oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+            Backend = B,
+            SourcePreparation: oi_kit_inference_core::ModelSourcePreparation<
+                oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+                Prepared: oi_kit_inference_core::BindModelSources<B, Model = B::Model>,
+            >,
+            DraftFacts: oi_kit_inference_core::ExecutionPlanDraftAdmission<
+                oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+                F::Backend,
+                Inspection = oi_kit_inference_architectures::ExternalDraftPreparation,
+            >,
+        >,
+    {
         use oi_kit_inference_core::AutomaticPromptCacheSession;
         use sha2::{Digest, Sha256};
         let plan = plan.clone().with_prompt_cache_persistence(true);
-        let mut loaded = Self::load_execution_plan(factory, artifact, &plan, parallel)?;
+        let mut loaded = Self::load_inspected_execution_plan(factory, inspection, &plan, parallel)?;
         let model = loaded.model_mut();
         let checkpoint = match B::Installed::prompt_cache_source_identity(model.runtime()) {
             Some(source) => {
