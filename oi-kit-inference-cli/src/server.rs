@@ -239,6 +239,10 @@ struct Chat {
     parallel_tool_calls: Option<bool>,
     #[serde(alias = "max_tokens")]
     max_completion_tokens: Option<usize>,
+    store: Option<bool>,
+    reasoning_effort: Option<String>,
+    frequency_penalty: Option<f32>,
+    presence_penalty: Option<f32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
     seed: Option<u64>,
@@ -330,6 +334,21 @@ async fn completion(
             "Unknown model".into(),
         ));
     };
+    if chat.store == Some(true) {
+        return Err(ApiError::invalid(
+            "Stored chat completions are unavailable; use store: false",
+        ));
+    }
+    for (name, value) in [
+        ("frequency_penalty", chat.frequency_penalty),
+        ("presence_penalty", chat.presence_penalty),
+    ] {
+        if value.is_some_and(|p| !(-2.0..=2.0).contains(&p)) {
+            return Err(ApiError::invalid(format!(
+                "{name} must be between -2 and 2"
+            )));
+        }
+    }
     if chat.messages.is_empty() {
         return Err(ApiError::invalid(
             "messages must contain at least one message",
@@ -498,6 +517,7 @@ fn generate<
         chat.tool_choice,
         chat.parallel_tool_calls,
     )?;
+    input.options.reasoning_effort = chat.reasoning_effort;
     let schema = chat
         .response_format
         .map(response_format::ResponseFormat::schema)
@@ -577,6 +597,8 @@ fn generate<
                     temperature: chat.temperature.or(defaults.temperature),
                     top_p: chat.top_p.or(defaults.top_p),
                     repetition_penalty: defaults.repeat_penalty,
+                    frequency_penalty: chat.frequency_penalty,
+                    presence_penalty: chat.presence_penalty,
                     max_new_tokens: chat.max_completion_tokens,
                     ..Default::default()
                 },

@@ -101,7 +101,10 @@ Message content accepts strings or ordered arrays of `{"type":"text","text":"…
 Developer instructions use the checkpoint template’s developer role. Requests accept
 `temperature`, `top_p`, `seed`, `stop`, and `max_completion_tokens` (also accepted as
 `max_tokens`). The default JSON response includes token usage and the finish
-reason. Unsupported request fields receive a client error.
+reason. Both `presence_penalty` and `frequency_penalty` accept values from −2 to 2.
+Use `reasoning_effort` with checkpoints whose templates support the requested level.
+Omit `store` or send `store: false`. Requesting stored completions or an unsupported
+reasoning effort returns a client error.
 
 When a plan selects speculative drafting, the server uses the selected drafter.
 Use `--speculative-draft-tokens 0` for target-only generation with prefix reuse.
