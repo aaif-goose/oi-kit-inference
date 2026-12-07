@@ -64,7 +64,17 @@ server to pick up cache changes.
 The server checks artifact metadata and chat templates during discovery. It
 loads weights on the first request for a model, reuses them for subsequent
 requests, and releases them before switching models. Device capacity and
-backend support are checked at load time.
+backend support are checked at load time. By default, `serve` uses the CLI's
+quick automatic planner each time it loads a model. An explicit `--model`
+is planned at startup. In discovery mode, each requested checkpoint is
+planned against its own requirements and the device's available memory.
+
+The same execution flags apply in both modes. For example,
+`oi-kit-inference serve --layerwise-host --device-layer-window 2` overrides
+residency while leaving the other choices automatic. Use `--no-auto` for
+manual planning. To inspect one model’s plan without starting the listener,
+run `oi-kit-inference serve --model MODEL --auto plan`. With no model,
+`--auto plan` and `--auto benchmark` report on each discovered model and exit.
 
 To serve a single model under an explicit name and load it before listening:
 
@@ -91,6 +101,8 @@ single-choice text chat with system, user and assistant messages,
 `max_tokens`). The default JSON response includes token usage and the finish
 reason. Unsupported request fields receive a client error.
 
+When a plan selects speculative drafting, the server uses the selected drafter.
+Use `--speculative-draft-tokens 0` for target-only generation with prefix reuse.
 Eligible chat requests share a bounded in-memory prompt cache (256 MiB by
 default). The server restores the longest compatible token prefix it has
 retained and prefills the suffix. Interleaved conversations can retain separate

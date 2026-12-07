@@ -3,11 +3,11 @@ mod catalog;
 mod response_format;
 mod tools;
 
+use super::ResolvedModel;
 use super::{
-    common::PreparedCacheArgs, discover_devices, resolve_device, resolve_model, CachedGgufRole,
-    CliBackend, CliDevice, ExecutionPlan, FinishReason, GenerationCancellationToken,
-    GenerationConfigOverrides, GenerationRequest, LoadedModel, PreparedChatGenerationSettings,
-    PreparedChatInput, SemanticEvent,
+    discover_devices, resolve_device, AutomaticCliOverrides, CliBackend, FinishReason,
+    GenerationCancellationToken, GenerationConfigOverrides, GenerationRequest, LoadedModel,
+    PlanningArgs, PreparedChatGenerationSettings, PreparedChatInput, SemanticEvent,
 };
 use anyhow::{Context, Result};
 use axum::{
@@ -18,17 +18,19 @@ use axum::{
     Json, Router,
 };
 use futures_util::{stream, StreamExt};
-use oi_kit_inference::api::PreparedChatError;
-use oi_kit_inference_core::{
-    AutomaticPromptCacheSession, GenerationError, TextExecutionSession, TextGenerationBackend,
+use oi_kit_inference::{
+    api::{PlannedModel, PreparedChatError},
+    runtime::speculative::SpeculativeBatchBackend,
 };
+use oi_kit_inference_core::RealizedDrafting;
+use oi_kit_inference_core::{AutomaticPromptCacheSession, GenerationError, TextExecutionSession};
+use oi_kit_inference_runtime::speculative::autoregressive::SpeculativeGenerationBackend;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    path::{Path, PathBuf},
     sync::mpsc::{sync_channel, SyncSender, TrySendError},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -37,12 +39,8 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, clap::Args)]
 pub(super) struct Args {
-    /// Serve one local path or cached HF identifier. Defaults to all cached chat models.
-    #[arg(short, long)]
-    model: Option<String>,
-    /// Cached Hugging Face revision.
-    #[arg(long, requires = "model")]
-    revision: Option<String>,
+    #[command(flatten)]
+    planning: PlanningArgs,
     /// Model identifier advertised to clients (defaults to --model).
     #[arg(long, requires = "model")]
     served_model_name: Option<String>,
@@ -52,49 +50,103 @@ pub(super) struct Args {
     /// Address and port for the unauthenticated HTTP listener.
     #[arg(long, default_value = "127.0.0.1:8000")]
     listen: SocketAddr,
-    #[arg(long, value_enum)]
-    backend: Option<CliBackend>,
-    /// Model execution device (cpu, gpu:N, metal:N or cuda:N).
-    #[arg(long)]
-    device: Option<CliDevice>,
-    #[command(flatten)]
-    cache: PreparedCacheArgs,
 }
 
-pub(super) fn run(args: Args) -> Result<()> {
-    let preload = args.model.is_some();
-    let models = if let Some(spec) = args.model {
-        anyhow::ensure!(
-            args.revision.is_none() || !Path::new(&spec).exists(),
-            "--revision requires a cached Hugging Face identifier"
-        );
-        let artifact = resolve_model(&spec, args.revision.as_deref(), CachedGgufRole::Target)?;
-        let name = args.served_model_name.unwrap_or(spec);
+pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
+    let mut planning = args.planning;
+    if planning.no_auto {
+        planning.auto = None;
+    }
+    planning.validate()?;
+    let trial_plan = planning
+        .auto_trial_plan
+        .as_deref()
+        .map(super::read_trial_plan)
+        .transpose()?;
+    let preload = planning.common.model.is_some();
+    let (models, draft) = if let Some(spec) = &planning.common.model {
+        let (target, draft) = super::resolve_model_pair(
+            spec,
+            planning.draft_model.as_deref(),
+            planning.common.revision.as_deref(),
+        )?;
+        let name = args.served_model_name.unwrap_or_else(|| spec.clone());
         anyhow::ensure!(!name.is_empty(), "served model name must be nonempty");
-        BTreeMap::from([(name, artifact.path)])
+        (BTreeMap::from([(name, target)]), draft)
     } else {
-        catalog::cached_models()?
+        let draft = planning
+            .draft_model
+            .as_deref()
+            .map(|spec| super::resolve_model(spec, None, super::CachedGgufRole::SpeculativeDraft))
+            .transpose()?;
+        (catalog::cached_models()?, draft)
     };
     // Each factory produces a distinct native session type.
     macro_rules! load_and_serve {
         ($factory:expr) => {{
             let factory = $factory;
-            let device = resolve_device(&discover_devices(&factory)?, args.device)?;
-            let plan = ExecutionPlan::fully_resident(device)
-                .with_prepared_checkpoint_cache(args.cache.policy());
+            let devices = discover_devices(&factory)?;
+            let device = if trial_plan.is_some() && planning.common.device.is_none() {
+                None
+            } else {
+                Some(resolve_device(&devices, planning.common.device)?)
+            };
+            let select = |model: &ResolvedModel| {
+                if let Some(draft) = &draft {
+                    super::validate_artifact_pair(model, draft, planning.require_same_revision)?;
+                }
+                super::select_text_plan(
+                    &factory,
+                    &mut planning.clone(),
+                    &overrides,
+                    &model.path,
+                    draft.as_ref().map(|draft| draft.path.as_path()),
+                    device.as_ref(),
+                    &devices,
+                    trial_plan.clone(),
+                    None,
+                )
+            };
+            if matches!(
+                planning.auto,
+                Some(super::AutoMode::Plan | super::AutoMode::Benchmark)
+            ) {
+                for (id, path) in &models {
+                    eprintln!("Planning {id}");
+                    select(path)?;
+                }
+                return Ok(());
+            }
+            planning.common.apply_allocator_cache_limit(&factory)?;
             let store = (args.prompt_cache_bytes > 0).then(|| {
                 Arc::new(oi_kit_inference::api::MemoryPromptCacheStore::multi_entry(
                     args.prompt_cache_bytes,
                 ))
             });
-            serve(models, preload, args.listen, |path| {
-                let ordinary =
-                    || LoadedModel::load_execution_plan(&factory, path, &plan, Default::default());
-                let session = if let Some(store) = &store {
-                    use oi_kit_inference::api::{LoadedModelLoadError, PlannedModelLoadError};
-                    match LoadedModel::load_execution_plan_with_prompt_cache(
+            serve(models, preload, args.listen, &planning.common, |model| {
+                let path = &model.path;
+                let selected = select(model)?.context("planning did not select a serving plan")?;
+                let plan = selected.execution_plan;
+                let inspection = match selected.inspection {
+                    Some(inspection) => inspection,
+                    None => oi_kit_inference_architectures::configuration::inspect_artifact(path)?,
+                };
+                let ordinary = || {
+                    LoadedModel::load_inspected_execution_plan(
                         &factory,
-                        path,
+                        inspection.clone(),
+                        &plan,
+                        Default::default(),
+                    )
+                };
+                let session = if let Some(store) = store
+                    .as_ref()
+                    .filter(|_| matches!(plan.drafting(), super::DraftingPlan::Disabled))
+                {
+                    use oi_kit_inference::api::{LoadedModelLoadError, PlannedModelLoadError};
+                    match LoadedModel::load_inspected_execution_plan_with_prompt_cache(
+                        &factory,
+                        inspection.clone(),
                         &plan,
                         Default::default(),
                         store.clone(),
@@ -124,11 +176,14 @@ pub(super) fn run(args: Args) -> Result<()> {
                     session.model().has_chat_template(),
                     "chat completions require a model with a chat template"
                 );
-                Ok(session.into_parts().0)
+                Ok(session)
             })
         }};
     }
-    match args.backend.unwrap_or_else(CliBackend::default_available) {
+    match planning
+        .backend
+        .unwrap_or_else(CliBackend::default_available)
+    {
         #[cfg(feature = "mlx")]
         CliBackend::Mlx => {
             load_and_serve!(oi_kit_inference::backends::MlxBackendFactory::default())
@@ -137,9 +192,13 @@ pub(super) fn run(args: Args) -> Result<()> {
         CliBackend::Mlx => anyhow::bail!("this build does not enable the MLX backend"),
         #[cfg(feature = "candle")]
         CliBackend::Candle => load_and_serve!(
-            oi_kit_inference::backends::CandleBackendFactory::for_device(&super::candle_device(
-                args.device
-            )?)?
+            oi_kit_inference::backends::CandleBackendFactory::for_device(&match (
+                &trial_plan,
+                planning.common.device
+            ) {
+                (Some(plan), None) => plan.device().clone(),
+                (_, requested) => super::candle_device(requested)?,
+            })?
         ),
         #[cfg(not(feature = "candle"))]
         CliBackend::Candle => anyhow::bail!("this build does not enable the Candle backend"),
@@ -191,7 +250,7 @@ struct Chat {
 
 type Reply = Result<Value, ApiError>;
 struct Job {
-    path: PathBuf,
+    artifact: ResolvedModel,
     chat: Chat,
     reply: mpsc::Sender<Reply>,
     cancellation: GenerationCancellationToken,
@@ -226,7 +285,7 @@ impl IntoResponse for ApiError {
 
 #[derive(Clone)]
 struct Server {
-    models: Arc<BTreeMap<String, PathBuf>>,
+    models: Arc<BTreeMap<String, ResolvedModel>>,
     created: u64,
     jobs: SyncSender<Job>,
 }
@@ -264,7 +323,7 @@ async fn completion(
 ) -> Result<Response, ApiError> {
     let Json(chat) =
         body.map_err(|e| ApiError(e.status(), "invalid_request_error", e.body_text()))?;
-    let Some(path) = server.models.get(&chat.model) else {
+    let Some(artifact) = server.models.get(&chat.model) else {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
@@ -304,7 +363,7 @@ async fn completion(
     server
         .jobs
         .try_send(Job {
-            path: path.clone(),
+            artifact: artifact.clone(),
             chat,
             reply,
             cancellation: guard.0.clone(),
@@ -345,19 +404,26 @@ fn sse_event(data: Value) -> Result<Event, Infallible> {
     Ok(Event::default().data(data.to_string()))
 }
 
-fn serve<B: TextGenerationBackend, S: TextExecutionSession<B> + AutomaticPromptCacheSession<B>>(
-    models: BTreeMap<String, PathBuf>,
+type ServingModel<B, S> =
+    PlannedModel<B, S, RealizedDrafting<<B as SpeculativeGenerationBackend<S>>::Drafter>>;
+
+fn serve<
+    B: SpeculativeBatchBackend<S>,
+    S: TextExecutionSession<B> + AutomaticPromptCacheSession<B>,
+>(
+    models: BTreeMap<String, ResolvedModel>,
     preload: bool,
     listen: SocketAddr,
-    mut load: impl FnMut(&Path) -> Result<LoadedModel<B, S>>,
+    defaults: &super::common::CommonOptions,
+    mut load: impl FnMut(&ResolvedModel) -> Result<ServingModel<B, S>>,
 ) -> Result<()> {
     let mut active = None;
     if preload {
-        let path = models
+        let artifact = models
             .values()
             .next()
             .context("missing explicit checkpoint")?;
-        active = Some((path.clone(), load(path)?));
+        active = Some((artifact.path.clone(), load(artifact)?));
     }
     let (jobs, receiver) = sync_channel::<Job>(8);
     let server = Server {
@@ -389,11 +455,14 @@ fn serve<B: TextGenerationBackend, S: TextExecutionSession<B> + AutomaticPromptC
         if job.reply.is_closed() {
             continue;
         }
-        if active.as_ref().is_none_or(|(path, _)| path != &job.path) {
+        if active
+            .as_ref()
+            .is_none_or(|(path, _)| path != &job.artifact.path)
+        {
             // Release the previous checkpoint before allocating the next one's weights.
             drop(active.take());
-            match load(&job.path) {
-                Ok(model) => active = Some((job.path, model)),
+            match load(&job.artifact) {
+                Ok(model) => active = Some((job.artifact.path, model)),
                 Err(error) => {
                     let _ = job.reply.blocking_send(Err(ApiError::internal(error)));
                     continue;
@@ -402,7 +471,7 @@ fn serve<B: TextGenerationBackend, S: TextExecutionSession<B> + AutomaticPromptC
         }
         let (_, model) = active.as_mut().expect("requested checkpoint is loaded");
         if !job.reply.is_closed() {
-            if let Err(error) = generate(model, job.chat, job.cancellation, &job.reply) {
+            if let Err(error) = generate(model, defaults, job.chat, job.cancellation, &job.reply) {
                 let _ = job.reply.blocking_send(Err(error));
             }
         }
@@ -412,14 +481,16 @@ fn serve<B: TextGenerationBackend, S: TextExecutionSession<B> + AutomaticPromptC
 }
 
 fn generate<
-    B: TextGenerationBackend,
+    B: SpeculativeBatchBackend<S>,
     S: TextExecutionSession<B> + AutomaticPromptCacheSession<B>,
 >(
-    model: &mut LoadedModel<B, S>,
+    session: &mut ServingModel<B, S>,
+    defaults: &super::common::CommonOptions,
     chat: Chat,
     cancellation: GenerationCancellationToken,
     reply: &mpsc::Sender<Reply>,
 ) -> Result<(), ApiError> {
+    let model = session.model_mut();
     model.reset().map_err(ApiError::internal)?;
     let mut input = tools::input(
         chat.messages,
@@ -493,8 +564,7 @@ fn generate<
     let mut completed_calls = 0;
     let mut rejection = None;
     let cancel_on_rejection = cancellation.clone();
-    let output = model
-        .session()
+    let output = session
         .generate(GenerationRequest {
             input: PreparedChatInput::token_ids(prepared, tokens),
             output_mode: if semantic {
@@ -504,12 +574,13 @@ fn generate<
             },
             settings: PreparedChatGenerationSettings {
                 overrides: GenerationConfigOverrides {
-                    temperature: chat.temperature,
-                    top_p: chat.top_p,
+                    temperature: chat.temperature.or(defaults.temperature),
+                    top_p: chat.top_p.or(defaults.top_p),
+                    repetition_penalty: defaults.repeat_penalty,
                     max_new_tokens: chat.max_completion_tokens,
                     ..Default::default()
                 },
-                seed: chat.seed.unwrap_or_else(rand::random),
+                seed: chat.seed.or(defaults.seed).unwrap_or_else(rand::random),
                 ..Default::default()
             },
             caller_stop_sequences: chat.stop.as_ref().map_or(&[], Stop::sequences),

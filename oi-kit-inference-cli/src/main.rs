@@ -258,6 +258,138 @@ impl From<CacheEvictionPolicy> for ExpertCacheEviction {
     group(clap::ArgGroup::new("text_model").args(["model"]).required(true)))]
 struct Cli {
     #[command(flatten)]
+    planning: PlanningArgs,
+
+    /// Prompt text. Reads the prompt from stdin when omitted and stdin is piped.
+    #[arg(value_name = "PROMPT")]
+    prompt: Option<String>,
+
+    /// Maximum generated tokens. Defaults to the checkpoint value, then 256.
+    #[arg(short = 'n', long, value_name = "TOKENS")]
+    max_tokens: Option<usize>,
+
+    /// Inspect memory for this many model input positions and exit before loading.
+    /// Includes any positions inserted by a chat template; no tokenization is performed.
+    #[arg(long, value_name = "POSITIONS")]
+    estimate_memory_tokens: Option<u64>,
+
+    /// Write the request memory forecast as JSON before generation.
+    #[arg(long, value_name = "PATH")]
+    memory_report: Option<PathBuf>,
+
+    /// Total model-plus-request application budget, distinct from parameter cache budgets.
+    #[arg(long, value_name = "BYTES")]
+    memory_budget_bytes: Option<u64>,
+
+    /// Extra headroom for uncertainty and other work, in addition to estimated payloads.
+    #[arg(long, default_value_t = 268_435_456, value_name = "BYTES")]
+    memory_reserve_bytes: u64,
+
+    /// Continue with a warning, or refuse a predicted memory shortfall.
+    #[arg(long, value_enum, default_value_t = MemoryPolicy::Warn)]
+    memory_policy: MemoryPolicy,
+
+    /// Keep only the K most likely tokens. Defaults to the checkpoint; zero disables it.
+    #[arg(long, value_name = "K")]
+    top_k: Option<i32>,
+
+    /// Minimum-probability fraction. Defaults to the checkpoint's declared value.
+    #[arg(long, value_name = "FLOAT")]
+    min_p: Option<f32>,
+
+    /// Use adaptive Mirostat V2 sampling instead of top-k, top-p, and min-p.
+    /// Supports ordinary constrained chat; unavailable with speculative drafting.
+    #[arg(long)]
+    mirostat_v2: bool,
+
+    /// Target Mirostat V2 surprise in bits.
+    #[arg(long, default_value_t = 5.0, value_name = "FLOAT")]
+    mirostat_tau: f32,
+
+    /// Mirostat V2 adaptation rate.
+    #[arg(long, default_value_t = 0.1, value_name = "FLOAT")]
+    mirostat_eta: f32,
+
+    /// Penalty history length. Defaults to the checkpoint, then 64; -1 means all.
+    #[arg(long, value_name = "TOKENS")]
+    repeat_last_n: Option<i32>,
+
+    /// Penalty per token occurrence. Defaults to the checkpoint, then 0 (disabled).
+    #[arg(long, value_name = "FLOAT")]
+    frequency_penalty: Option<f32>,
+
+    /// Penalty applied once per generated token type. Defaults to the checkpoint, then 0 (disabled).
+    #[arg(long, value_name = "FLOAT")]
+    presence_penalty: Option<f32>,
+
+    /// Maximum tokens per eligible prefill pass. Omit for automatic sizing.
+    /// Zero disables caller-imposed chunking.
+    #[arg(long, value_name = "TOKENS")]
+    prefill_chunk_size: Option<usize>,
+
+    /// Evaluate typed questions and evidence from JSON; '-' reads stdin.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["prompt", "auto", "auto_feedback", "auto_trial_plan", "raw", "tools", "draft_model", "mirostat_v2", "temperature", "top_p", "top_k", "min_p", "repeat_penalty", "repeat_last_n", "frequency_penalty", "presence_penalty", "max_tokens", "stop_sequences", "thinking", "reasoning_effort", "memory_report", "estimate_memory_tokens", "telemetry_json", "memory_budget_bytes", "memory_policy", "memory_reserve_bytes", "speculative_draft_tokens"])]
+    decisions: Option<PathBuf>,
+
+    #[cfg(feature = "vision")]
+    #[command(flatten)]
+    media: media::MediaArgs,
+
+    /// Pass the prompt directly instead of applying the model's chat template.
+    #[arg(long)]
+    raw: bool,
+
+    /// JSON file containing an array of OpenAI-shaped function tools.
+    #[arg(long, value_name = "PATH")]
+    tools: Option<PathBuf>,
+
+    /// Native tool selection policy used with `--tools`.
+    #[arg(long, value_enum, default_value_t = CliToolChoice::Auto)]
+    tool_choice: CliToolChoice,
+
+    /// Enable parallel native calls, optionally bounded to this many calls.
+    #[arg(long, value_name = "CALLS")]
+    max_parallel_tool_calls: Option<NonZeroUsize>,
+
+    /// Additional decoded stop sequence for prepared native-tool generation.
+    #[arg(long = "stop", value_name = "TEXT")]
+    stop_sequences: Vec<String>,
+
+    /// Control thinking/reasoning in chat templates that support `enable_thinking`.
+    ///
+    /// `auto` preserves the model's default. Explicit `on` or `off` fails when
+    /// the model's chat template does not expose a compatible switch.
+    #[arg(long, value_enum, default_value_t = ThinkingMode::Auto)]
+    thinking: ThinkingMode,
+
+    /// Select a template-defined reasoning effort such as low, medium, high, or xhigh.
+    #[arg(long, value_name = "EFFORT")]
+    reasoning_effort: Option<String>,
+
+    /// Suppress reasoning content while retaining generated answers and diagnostics.
+    #[arg(long)]
+    hide_reasoning: bool,
+
+    /// Allow `--thinking on` to fall back to unparsed raw response text.
+    #[arg(long)]
+    allow_unparsed_reasoning: bool,
+
+    /// Print labeled reasoning content, model resolution, and generation statistics to stderr.
+    #[arg(short, long)]
+    verbose: bool,
+
+    /// Report load completion immediately and print generation timing statistics to stderr.
+    #[arg(long)]
+    timing: bool,
+
+    /// Write stable structured execution telemetry to this JSON file.
+    #[arg(long, value_name = "PATH")]
+    telemetry_json: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct PlanningArgs {
+    #[command(flatten)]
     common: common::CommonOptions,
 
     /// Text execution backend. Defaults to MLX when enabled, otherwise Candle.
@@ -344,76 +476,9 @@ struct Cli {
     #[arg(long, value_name = "DIRECTORY")]
     audio_companion: Option<PathBuf>,
 
-    /// Prompt text. Reads the prompt from stdin when omitted and stdin is piped.
-    #[arg(value_name = "PROMPT")]
-    prompt: Option<String>,
-
     /// Require target and draft GGUFs from one cached repository commit.
     #[arg(long)]
     require_same_revision: bool,
-
-    /// Maximum generated tokens. Defaults to the checkpoint value, then 256.
-    #[arg(short = 'n', long, value_name = "TOKENS")]
-    max_tokens: Option<usize>,
-
-    /// Inspect memory for this many model input positions and exit before loading.
-    /// Includes any positions inserted by a chat template; no tokenization is performed.
-    #[arg(long, value_name = "POSITIONS")]
-    estimate_memory_tokens: Option<u64>,
-
-    /// Write the request memory forecast as JSON before generation.
-    #[arg(long, value_name = "PATH")]
-    memory_report: Option<PathBuf>,
-
-    /// Total model-plus-request application budget, distinct from parameter cache budgets.
-    #[arg(long, value_name = "BYTES")]
-    memory_budget_bytes: Option<u64>,
-
-    /// Extra headroom for uncertainty and other work, in addition to estimated payloads.
-    #[arg(long, default_value_t = 268_435_456, value_name = "BYTES")]
-    memory_reserve_bytes: u64,
-
-    /// Continue with a warning, or refuse a predicted memory shortfall.
-    #[arg(long, value_enum, default_value_t = MemoryPolicy::Warn)]
-    memory_policy: MemoryPolicy,
-
-    /// Keep only the K most likely tokens. Defaults to the checkpoint; zero disables it.
-    #[arg(long, value_name = "K")]
-    top_k: Option<i32>,
-
-    /// Minimum-probability fraction. Defaults to the checkpoint's declared value.
-    #[arg(long, value_name = "FLOAT")]
-    min_p: Option<f32>,
-
-    /// Use adaptive Mirostat V2 sampling instead of top-k, top-p, and min-p.
-    /// Supports ordinary constrained chat; unavailable with speculative drafting.
-    #[arg(long)]
-    mirostat_v2: bool,
-
-    /// Target Mirostat V2 surprise in bits.
-    #[arg(long, default_value_t = 5.0, value_name = "FLOAT")]
-    mirostat_tau: f32,
-
-    /// Mirostat V2 adaptation rate.
-    #[arg(long, default_value_t = 0.1, value_name = "FLOAT")]
-    mirostat_eta: f32,
-
-    /// Penalty history length. Defaults to the checkpoint, then 64; -1 means all.
-    #[arg(long, value_name = "TOKENS")]
-    repeat_last_n: Option<i32>,
-
-    /// Penalty per token occurrence. Defaults to the checkpoint, then 0 (disabled).
-    #[arg(long, value_name = "FLOAT")]
-    frequency_penalty: Option<f32>,
-
-    /// Penalty applied once per generated token type. Defaults to the checkpoint, then 0 (disabled).
-    #[arg(long, value_name = "FLOAT")]
-    presence_penalty: Option<f32>,
-
-    /// Maximum tokens per eligible prefill pass. Omit for automatic sizing.
-    /// Zero disables caller-imposed chunking.
-    #[arg(long, value_name = "TOKENS")]
-    prefill_chunk_size: Option<usize>,
 
     /// Dense-stream host lookahead; use zero with a zero host budget.
     #[arg(long, default_value_t = 2, value_name = "LAYERS")]
@@ -446,68 +511,57 @@ struct Cli {
     /// Deterministic expert cache eviction ordering.
     #[arg(long, value_enum, default_value_t = ExpertCacheEviction::Lru)]
     expert_cache_eviction: ExpertCacheEviction,
-
-    /// Evaluate typed questions and evidence from JSON; '-' reads stdin.
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["prompt", "auto", "auto_feedback", "auto_trial_plan", "raw", "tools", "draft_model", "mirostat_v2", "temperature", "top_p", "top_k", "min_p", "repeat_penalty", "repeat_last_n", "frequency_penalty", "presence_penalty", "max_tokens", "stop_sequences", "thinking", "reasoning_effort", "memory_report", "estimate_memory_tokens", "telemetry_json", "memory_budget_bytes", "memory_policy", "memory_reserve_bytes", "speculative_draft_tokens"])]
-    decisions: Option<PathBuf>,
-
-    #[cfg(feature = "vision")]
-    #[command(flatten)]
-    media: media::MediaArgs,
-
-    /// Pass the prompt directly instead of applying the model's chat template.
-    #[arg(long)]
-    raw: bool,
-
-    /// JSON file containing an array of OpenAI-shaped function tools.
-    #[arg(long, value_name = "PATH")]
-    tools: Option<PathBuf>,
-
-    /// Native tool selection policy used with `--tools`.
-    #[arg(long, value_enum, default_value_t = CliToolChoice::Auto)]
-    tool_choice: CliToolChoice,
-
-    /// Enable parallel native calls, optionally bounded to this many calls.
-    #[arg(long, value_name = "CALLS")]
-    max_parallel_tool_calls: Option<NonZeroUsize>,
-
-    /// Additional decoded stop sequence for prepared native-tool generation.
-    #[arg(long = "stop", value_name = "TEXT")]
-    stop_sequences: Vec<String>,
-
-    /// Control thinking/reasoning in chat templates that support `enable_thinking`.
-    ///
-    /// `auto` preserves the model's default. Explicit `on` or `off` fails when
-    /// the model's chat template does not expose a compatible switch.
-    #[arg(long, value_enum, default_value_t = ThinkingMode::Auto)]
-    thinking: ThinkingMode,
-
-    /// Select a template-defined reasoning effort such as low, medium, high, or xhigh.
-    #[arg(long, value_name = "EFFORT")]
-    reasoning_effort: Option<String>,
-
-    /// Suppress reasoning content while retaining generated answers and diagnostics.
-    #[arg(long)]
-    hide_reasoning: bool,
-
-    /// Allow `--thinking on` to fall back to unparsed raw response text.
-    #[arg(long)]
-    allow_unparsed_reasoning: bool,
-
-    /// Print labeled reasoning content, model resolution, and generation statistics to stderr.
-    #[arg(short, long)]
-    verbose: bool,
-
-    /// Report load completion immediately and print generation timing statistics to stderr.
-    #[arg(long)]
-    timing: bool,
-
-    /// Write stable structured execution telemetry to this JSON file.
-    #[arg(long, value_name = "PATH")]
-    telemetry_json: Option<PathBuf>,
 }
 
-impl Cli {
+impl std::ops::Deref for Cli {
+    type Target = PlanningArgs;
+    fn deref(&self) -> &PlanningArgs {
+        &self.planning
+    }
+}
+
+impl std::ops::DerefMut for Cli {
+    fn deref_mut(&mut self) -> &mut PlanningArgs {
+        &mut self.planning
+    }
+}
+
+impl PlanningArgs {
+    fn validate(&self) -> Result<()> {
+        if self.auto_benchmark_tokens == 0 {
+            bail!("--auto-benchmark-tokens must be greater than zero");
+        }
+        if self.auto_benchmark_runs == 0 {
+            bail!("--auto-benchmark-runs must be greater than zero");
+        }
+        if self.auto_benchmark_timeout_seconds == 0 {
+            bail!("--auto-benchmark-timeout-seconds must be greater than zero");
+        }
+        if self.draft_model.is_some() && self.speculative_draft_tokens == 0 {
+            bail!(
+                "--speculative-draft-tokens must be greater than zero when --draft-model is used"
+            );
+        }
+        if self.speculative_draft_device != SpeculativeDraftDevice::Target
+            && self.draft_model.is_none()
+        {
+            bail!(
+                "--speculative-draft-device {} requires an external --draft-model",
+                self.speculative_draft_device,
+            );
+        }
+        self.common.validate()?;
+        if self.expert_cache_scratch_bytes == 0 {
+            bail!("--expert-cache-scratch-bytes must be greater than zero");
+        }
+        if self.expert_cache_prefill_bank_bytes == 0 {
+            bail!("--expert-cache-prefill-bank-bytes must be greater than zero");
+        }
+        if self.expert_cache_prefill_bank_bytes > self.expert_cache_scratch_bytes {
+            bail!("--expert-cache-prefill-bank-bytes cannot exceed --expert-cache-scratch-bytes");
+        }
+        Ok(())
+    }
     fn media_companions(&self) -> oi_kit_inference_core::MediaCompanionSources {
         let mut sources = oi_kit_inference_core::MediaCompanionSources::default();
         if let Some(path) = &self.vision_companion {
@@ -518,7 +572,9 @@ impl Cli {
         }
         sources
     }
+}
 
+impl Cli {
     fn generation_overrides(&self) -> GenerationConfigOverrides {
         GenerationConfigOverrides {
             temperature: self.common.temperature,
@@ -592,7 +648,7 @@ impl AutomaticCliOverrides {
     fn apply_to_plan(
         &self,
         plan: &ExecutionPlan,
-        original: &Cli,
+        original: &PlanningArgs,
         draft_model_path: Option<&Path>,
         resources: &ModelResourceProfile,
         devices: &HardwareBackendProfile,
@@ -648,7 +704,7 @@ impl AutomaticCliOverrides {
         Ok(result)
     }
 
-    fn restore(&self, args: &mut Cli, original: &Cli) {
+    fn restore(&self, args: &mut PlanningArgs, original: &PlanningArgs) {
         if self.contains("prepared_cache_dir") {
             args.common.prepared_cache = original.common.prepared_cache.clone();
         }
@@ -1546,7 +1602,7 @@ struct AutomaticPlanInputs<'a> {
     model_path: &'a Path,
     device: &'a DevicePlan,
     devices: &'a HardwareBackendProfile,
-    args: &'a Cli,
+    args: &'a PlanningArgs,
     overrides: &'a AutomaticCliOverrides,
     draft_model_path: Option<&'a Path>,
     prior_telemetry: &'a [ExecutionTelemetry],
@@ -1930,7 +1986,7 @@ fn exact_automatic_report(
     })
 }
 
-fn apply_automatic_plan(args: &mut Cli, plan: &ExecutionPlan) -> Result<()> {
+fn apply_automatic_plan(args: &mut PlanningArgs, plan: &ExecutionPlan) -> Result<()> {
     args.common.prepared_cache =
         crate::common::PreparedCacheArgs::from_policy(plan.prepared_checkpoint_cache());
     args.vision_companion = plan.media_companions().vision().map(Path::to_path_buf);
@@ -2076,14 +2132,14 @@ fn automatic_report_with_cache(
 }
 
 fn apply_automatic_report(
-    args: &mut Cli,
-    original: &Cli,
+    args: &mut PlanningArgs,
+    original: &PlanningArgs,
     overrides: &AutomaticCliOverrides,
     mut report: ExecutionPlanReport,
 ) -> Result<ExecutionPlanReport> {
     apply_automatic_plan(args, &report.plan)?;
     overrides.restore(args, original);
-    validate_args(args)?;
+    args.validate()?;
     if !overrides.is_empty() {
         report.explanation.entries.push(PlanExplanationEntry {
             level: PlanExplanationLevel::Decision,
@@ -2113,7 +2169,12 @@ fn main() -> Result<()> {
     if matches.subcommand_name().is_some() {
         return match CliCommand::from_arg_matches(&matches)? {
             #[cfg(feature = "openai-server")]
-            CliCommand::Serve(args) => server::run(args),
+            CliCommand::Serve(args) => server::run(
+                args,
+                AutomaticCliOverrides::from_matches(
+                    matches.subcommand_matches("serve").expect("matched serve"),
+                ),
+            ),
             #[cfg(feature = "realtime")]
             CliCommand::Audio(args) => audio::run(args, total_started),
         };
@@ -2170,6 +2231,191 @@ fn candle_device(request: Option<CliDevice>) -> Result<DevicePlan> {
     Ok(DevicePlan::new("candle", device)?)
 }
 
+struct SelectedTextPlan {
+    execution_plan: ExecutionPlan,
+    automatic_report: Option<ExecutionPlanReport>,
+    inspection: Option<TextArtifactInspection>,
+}
+
+fn select_text_plan(
+    factory: &(impl BackendInspection
+          + AutomaticPlanningBackend<
+        oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+        Inspection = TextArtifactInspection,
+    >),
+    args: &mut PlanningArgs,
+    automatic_overrides: &AutomaticCliOverrides,
+    model_path: &Path,
+    draft_model_path: Option<&Path>,
+    device: Option<&DevicePlan>,
+    devices: &HardwareBackendProfile,
+    trial_plan: Option<ExecutionPlan>,
+    benchmark_prompt: Option<&str>,
+) -> Result<Option<SelectedTextPlan>> {
+    let original_args = args.clone();
+    let automatic_feedback = read_automatic_feedback(&args.auto_feedback)?;
+    let mut retained_automatic_inspection = None;
+    let exact_trial_report = trial_plan
+        .map(|plan| {
+            if plan.device().backend() != &devices.backend {
+                bail!(
+                    "exact trial plan targets backend {}, selected backend is {}",
+                    plan.device().backend(),
+                    devices.backend
+                );
+            }
+            if device.is_some_and(|device| device != plan.device()) {
+                bail!(
+                    "exact trial plan device {} does not match --device",
+                    plan.device().device()
+                );
+            }
+            let plan = if automatic_overrides.is_empty() {
+                if plan.prepared_checkpoint_cache().is_some() {
+                    plan
+                } else {
+                    plan.with_prepared_checkpoint_cache(args.common.prepared_cache.policy())
+                }
+            } else {
+                let observations = automatic_observations(factory, model_path, plan.device())?;
+                automatic_overrides.apply_to_plan(
+                    &plan,
+                    &original_args,
+                    draft_model_path,
+                    &observations.resources,
+                    devices,
+                )?
+            };
+            exact_automatic_report(factory, model_path, plan)
+        })
+        .transpose()?;
+    let automatic_report = if let Some(report) = exact_trial_report {
+        Some(apply_automatic_report(
+            args,
+            &original_args,
+            automatic_overrides,
+            report,
+        )?)
+    } else {
+        let device = device.context("no execution device selected")?;
+        let planning_input = AutomaticPlanInputs {
+            model_path,
+            device,
+            devices,
+            args: &original_args,
+            overrides: automatic_overrides,
+            draft_model_path,
+            prior_telemetry: &automatic_feedback,
+        };
+        match args.auto {
+            Some(mode) => match mode {
+                AutoMode::Benchmark => {
+                    if automatic_overrides
+                        .explicit
+                        .iter()
+                        .any(|id| !matches!(*id, "prepared_cache_dir" | "prepared_cache_bytes"))
+                    {
+                        bail!(
+                            "performance overrides are supported by automatic quick execution and plan reporting, not --auto benchmark"
+                        );
+                    }
+                    let mut heuristic =
+                        automatic_plan(factory, model_path, device, &automatic_feedback)?;
+                    heuristic.plan = heuristic
+                        .plan
+                        .with_prepared_checkpoint_cache(args.common.prepared_cache.policy());
+                    let benchmark = benchmark_automatic_plans(
+                        factory,
+                        model_path,
+                        heuristic,
+                        args.auto_benchmark_tokens,
+                        args.auto_benchmark_runs,
+                        args.auto_benchmark_timeout_seconds,
+                        benchmark_prompt.unwrap_or(AUTO_BENCHMARK_PROMPT),
+                    )?;
+                    if let Some(path) = &args.auto_cache {
+                        write_auto_plan_cache(
+                            path,
+                            benchmark.cache_key.clone(),
+                            benchmark.selected.clone(),
+                            benchmark.candidates.iter().find_map(|candidate| {
+                                (candidate.plan == benchmark.selected.plan)
+                                    .then_some(candidate.median_token_rate)
+                                    .flatten()
+                            }),
+                        )?;
+                    }
+                    serde_json::to_writer_pretty(io::stdout().lock(), &benchmark)
+                        .context("failed to serialize automatic benchmark report")?;
+                    println!();
+                    return Ok(None);
+                }
+                AutoMode::Plan => {
+                    let report = automatic_report_with_cache(
+                        factory,
+                        planning_input,
+                        args.auto_cache.as_deref(),
+                    )?;
+                    let report =
+                        apply_automatic_report(args, &original_args, automatic_overrides, report)?;
+                    serde_json::to_writer_pretty(io::stdout().lock(), &report)
+                        .context("failed to serialize automatic execution plan")?;
+                    println!();
+                    return Ok(None);
+                }
+                AutoMode::Quick => {
+                    let (report, inspection) =
+                        automatic_plan_with_overrides(factory, planning_input)?;
+                    retained_automatic_inspection = Some(inspection);
+                    if let Some(path) = &args.auto_cache {
+                        let observations = automatic_observations(factory, model_path, device)?;
+                        let key = automatic_cache_key(model_path, &observations)?;
+                        write_auto_plan_cache(path, key, report.clone(), None)?;
+                    }
+                    let report =
+                        apply_automatic_report(args, &original_args, automatic_overrides, report)?;
+                    eprintln!("automatic plan: {}", report.explanation.summary);
+                    Some(report)
+                }
+            },
+            None => None,
+        }
+    };
+    let configured_embedded_mtp = if automatic_report.is_none()
+        && draft_model_path.is_none()
+        && args.speculative_draft_tokens > 0
+    {
+        let inspection = match retained_automatic_inspection.take() {
+            Some(inspection) => inspection,
+            None => oi_kit_inference_architectures::configuration::inspect_artifact(model_path)?,
+        };
+        let available = inspection
+            .architecture_plan()
+            .prediction_target_projection()?
+            .is_some();
+        retained_automatic_inspection = Some(inspection);
+        available
+    } else {
+        false
+    };
+    let execution_plan = match automatic_report.as_ref() {
+        Some(report) => report.plan.clone(),
+        None => cli_execution_plan(
+            args,
+            device.context("no execution device selected")?,
+            devices,
+            draft_model_path,
+            configured_embedded_mtp,
+        )?,
+    };
+
+    Ok(Some(SelectedTextPlan {
+        execution_plan,
+        automatic_report,
+        inspection: retained_automatic_inspection,
+    }))
+}
+
 fn run_text<F>(
     factory: &F,
     mut args: Cli,
@@ -2210,7 +2456,6 @@ where
     if args.decisions.is_some() {
         args.speculative_draft_tokens = 0;
     }
-    let original_args = args.clone();
     validate_args(&args)?;
     let devices = discover_devices(factory)?;
     let device = if trial_plan.is_some() && args.common.device.is_none() {
@@ -2265,144 +2510,24 @@ where
         println!();
         return Ok(());
     }
-    let automatic_feedback = read_automatic_feedback(&args.auto_feedback)?;
-    let mut retained_automatic_inspection = None;
-    let exact_trial_report = trial_plan
-        .map(|plan| {
-            if plan.device().backend() != &devices.backend {
-                bail!(
-                    "exact trial plan targets backend {}, selected backend is {}",
-                    plan.device().backend(),
-                    devices.backend
-                );
-            }
-            if device
-                .as_ref()
-                .is_some_and(|device| device != plan.device())
-            {
-                bail!(
-                    "exact trial plan device {} does not match --device",
-                    plan.device().device()
-                );
-            }
-            let plan = if automatic_overrides.is_empty() {
-                if plan.prepared_checkpoint_cache().is_some() {
-                    plan
-                } else {
-                    plan.with_prepared_checkpoint_cache(args.common.prepared_cache.policy())
-                }
-            } else {
-                let observations = automatic_observations(factory, &model_path, plan.device())?;
-                automatic_overrides.apply_to_plan(
-                    &plan,
-                    &original_args,
-                    draft_model_path.as_deref(),
-                    &observations.resources,
-                    &devices,
-                )?
-            };
-            exact_automatic_report(factory, &model_path, plan)
-        })
-        .transpose()?;
-    let automatic_report = if let Some(report) = exact_trial_report {
-        Some(apply_automatic_report(
-            &mut args,
-            &original_args,
-            &automatic_overrides,
-            report,
-        )?)
-    } else {
-        let device = device.as_ref().context("no execution device selected")?;
-        let planning_input = AutomaticPlanInputs {
-            model_path: &model_path,
-            device,
-            devices: &devices,
-            args: &original_args,
-            overrides: &automatic_overrides,
-            draft_model_path: draft_model_path.as_deref(),
-            prior_telemetry: &automatic_feedback,
-        };
-        match args.auto {
-            Some(mode) => match mode {
-                AutoMode::Benchmark => {
-                    if automatic_overrides
-                        .explicit
-                        .iter()
-                        .any(|id| !matches!(*id, "prepared_cache_dir" | "prepared_cache_bytes"))
-                    {
-                        bail!(
-                            "performance overrides are supported by automatic quick execution and plan reporting, not --auto benchmark"
-                        );
-                    }
-                    let mut heuristic =
-                        automatic_plan(factory, &model_path, device, &automatic_feedback)?;
-                    heuristic.plan = heuristic
-                        .plan
-                        .with_prepared_checkpoint_cache(args.common.prepared_cache.policy());
-                    let benchmark = benchmark_automatic_plans(
-                        factory,
-                        &model_path,
-                        heuristic,
-                        args.auto_benchmark_tokens,
-                        args.auto_benchmark_runs,
-                        args.auto_benchmark_timeout_seconds,
-                        args.prompt.as_deref().unwrap_or(AUTO_BENCHMARK_PROMPT),
-                    )?;
-                    if let Some(path) = &args.auto_cache {
-                        write_auto_plan_cache(
-                            path,
-                            benchmark.cache_key.clone(),
-                            benchmark.selected.clone(),
-                            benchmark.candidates.iter().find_map(|candidate| {
-                                (candidate.plan == benchmark.selected.plan)
-                                    .then_some(candidate.median_token_rate)
-                                    .flatten()
-                            }),
-                        )?;
-                    }
-                    serde_json::to_writer_pretty(io::stdout().lock(), &benchmark)
-                        .context("failed to serialize automatic benchmark report")?;
-                    println!();
-                    return Ok(());
-                }
-                AutoMode::Plan => {
-                    let report = automatic_report_with_cache(
-                        factory,
-                        planning_input,
-                        args.auto_cache.as_deref(),
-                    )?;
-                    let report = apply_automatic_report(
-                        &mut args,
-                        &original_args,
-                        &automatic_overrides,
-                        report,
-                    )?;
-                    serde_json::to_writer_pretty(io::stdout().lock(), &report)
-                        .context("failed to serialize automatic execution plan")?;
-                    println!();
-                    return Ok(());
-                }
-                AutoMode::Quick => {
-                    let (report, inspection) =
-                        automatic_plan_with_overrides(factory, planning_input)?;
-                    retained_automatic_inspection = Some(inspection);
-                    if let Some(path) = &args.auto_cache {
-                        let observations = automatic_observations(factory, &model_path, device)?;
-                        let key = automatic_cache_key(&model_path, &observations)?;
-                        write_auto_plan_cache(path, key, report.clone(), None)?;
-                    }
-                    let report = apply_automatic_report(
-                        &mut args,
-                        &original_args,
-                        &automatic_overrides,
-                        report,
-                    )?;
-                    eprintln!("automatic plan: {}", report.explanation.summary);
-                    Some(report)
-                }
-            },
-            None => None,
-        }
+    let benchmark_prompt = args.prompt.as_deref();
+    let Some(SelectedTextPlan {
+        execution_plan,
+        automatic_report,
+        inspection: retained_automatic_inspection,
+    }) = select_text_plan(
+        factory,
+        &mut args.planning,
+        &automatic_overrides,
+        &model_path,
+        draft_model_path.as_deref(),
+        device.as_ref(),
+        &devices,
+        trial_plan,
+        benchmark_prompt,
+    )?
+    else {
+        return Ok(());
     };
     validate_args(&args)?;
     let hardware_profile = match &automatic_report {
@@ -2414,34 +2539,6 @@ where
         String::new()
     } else {
         read_prompt(args.prompt.as_deref())?
-    };
-
-    let configured_embedded_mtp = if automatic_report.is_none()
-        && draft_model_path.is_none()
-        && args.speculative_draft_tokens > 0
-    {
-        let inspection = match retained_automatic_inspection.take() {
-            Some(inspection) => inspection,
-            None => oi_kit_inference_architectures::configuration::inspect_artifact(&model_path)?,
-        };
-        let available = inspection
-            .architecture_plan()
-            .prediction_target_projection()?
-            .is_some();
-        retained_automatic_inspection = Some(inspection);
-        available
-    } else {
-        false
-    };
-    let execution_plan = match automatic_report.as_ref() {
-        Some(report) => report.plan.clone(),
-        None => cli_execution_plan(
-            &args,
-            device.as_ref().context("no execution device selected")?,
-            &devices,
-            draft_model_path.as_deref(),
-            configured_embedded_mtp,
-        )?,
     };
 
     if let Some(tokens) = args.estimate_memory_tokens {
@@ -3091,7 +3188,7 @@ fn resolve_draft_device(profile: &HardwareBackendProfile, device: CliDevice) -> 
 }
 
 fn cli_execution_plan(
-    args: &Cli,
+    args: &PlanningArgs,
     device: &DevicePlan,
     devices: &HardwareBackendProfile,
     draft_model: Option<&Path>,
@@ -3207,27 +3304,9 @@ fn validate_args(args: &Cli) -> Result<()> {
     if args.max_tokens == Some(0) {
         bail!("--max-tokens must be greater than zero");
     }
-    if args.auto_benchmark_tokens == 0 {
-        bail!("--auto-benchmark-tokens must be greater than zero");
-    }
-    if args.auto_benchmark_runs == 0 {
-        bail!("--auto-benchmark-runs must be greater than zero");
-    }
-    if args.auto_benchmark_timeout_seconds == 0 {
-        bail!("--auto-benchmark-timeout-seconds must be greater than zero");
-    }
-    if args.draft_model.is_some() && args.speculative_draft_tokens == 0 {
-        bail!("--speculative-draft-tokens must be greater than zero when --draft-model is used");
-    }
+    args.planning.validate()?;
     if args.raw && args.draft_model.is_some() {
         bail!("--draft-model requires prepared-chat generation and cannot be used with --raw");
-    }
-    if args.speculative_draft_device != SpeculativeDraftDevice::Target && args.draft_model.is_none()
-    {
-        bail!(
-            "--speculative-draft-device {} requires an external --draft-model",
-            args.speculative_draft_device,
-        );
     }
     if args
         .common
@@ -3279,16 +3358,6 @@ fn validate_args(args: &Cli) -> Result<()> {
             .is_some_and(|value| !value.is_finite())
     {
         bail!("frequency and presence penalties must be finite numbers");
-    }
-    args.common.validate()?;
-    if args.expert_cache_scratch_bytes == 0 {
-        bail!("--expert-cache-scratch-bytes must be greater than zero");
-    }
-    if args.expert_cache_prefill_bank_bytes == 0 {
-        bail!("--expert-cache-prefill-bank-bytes must be greater than zero");
-    }
-    if args.expert_cache_prefill_bank_bytes > args.expert_cache_scratch_bytes {
-        bail!("--expert-cache-prefill-bank-bytes cannot exceed --expert-cache-scratch-bytes");
     }
     if args.raw && args.thinking != ThinkingMode::Auto {
         bail!(
@@ -5305,10 +5374,8 @@ mod tests {
         assert_eq!(args.expert_cache_prefill_bank_bytes, 1024);
         validate_args(&args).unwrap();
 
-        let invalid = Cli {
-            expert_cache_prefill_bank_bytes: 4097,
-            ..args
-        };
+        let mut invalid = args;
+        invalid.expert_cache_prefill_bank_bytes = 4097;
         assert!(validate_args(&invalid).is_err());
     }
 

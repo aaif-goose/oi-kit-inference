@@ -7,9 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{gguf_role_matches, strip_gguf_shard_suffix, CachedGgufRole};
+use crate::{gguf_role_matches, strip_gguf_shard_suffix, CachedGgufRole, ResolvedModel};
 
-pub(super) fn cached_models() -> Result<BTreeMap<String, PathBuf>> {
+pub(super) fn cached_models() -> Result<BTreeMap<String, ResolvedModel>> {
     let root = resolve_cache_dir();
     let cache = scan_cache(&root).with_context(|| format!("scanning {}", root.display()))?;
     for warning in cache.warnings {
@@ -40,14 +40,26 @@ pub(super) fn cached_models() -> Result<BTreeMap<String, PathBuf>> {
                 }
                 match has_chat_template(&path) {
                     Ok(true) => {
-                        variants.insert(id, path);
+                        variants.insert(
+                            id,
+                            ResolvedModel {
+                                path,
+                                repository: Some(repo.repo_id.clone()),
+                                commit_hash: Some(revision.commit_hash.clone()),
+                            },
+                        );
                     }
                     Ok(_) => {}
                     Err(error) => eprintln!("Skipping {}: {error}", path.display()),
                 }
             }
         }
-        if variants.len() == 1 && variants.values().next().is_some_and(|path| path.is_file()) {
+        if variants.len() == 1
+            && variants
+                .values()
+                .next()
+                .is_some_and(|model| model.path.is_file())
+        {
             let (_, path) = variants.pop_first().expect("single GGUF checkpoint");
             models.insert(repo.repo_id, path);
         } else {
