@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+Planned models can retain settled speculative prompt prefixes and report reused tokens in controlled and uninterrupted generation. Public inspection, planning and execution interfaces use architecture and runtime 0.4 types.
+
 ## 0.3.0
 
 Public model, planning and execution APIs use the revised core contracts. Model loading supports shared prompt caches and retained artifact inspection.

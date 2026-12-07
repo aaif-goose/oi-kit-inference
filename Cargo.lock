@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-architectures"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "bytemuck",
@@ -2646,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2674,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-codec"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "oi-kit-inference-checkpoint",
  "oi-kit-inference-core",
@@ -2689,7 +2689,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "oi-kit-inference-checkpoint",
  "oi-kit-inference-gguf",
@@ -2706,7 +2706,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-evaluation"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "half",
@@ -2789,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-recommendation"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "oi-kit-inference-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "oi-kit-inference-checkpoint",
  "oi-kit-inference-core",

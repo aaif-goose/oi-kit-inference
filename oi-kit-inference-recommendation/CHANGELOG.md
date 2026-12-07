@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+Assessment and inspection APIs use facade, architecture and runtime 0.4 types. Update those dependencies when passing inspections, forecasts or memory budgets.
+
 ## 0.3.0
 
 Catalogue and assessment interfaces use the 0.3 planning, architecture, and facade types.

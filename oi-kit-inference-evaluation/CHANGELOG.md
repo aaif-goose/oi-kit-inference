@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+Evaluation drivers accept runtime, architecture and codec 0.4 types. Use matching versions for execution-control fixtures and codec inputs.
+
 ## 0.3.0
 
 Evaluation drivers use the new architecture, runtime, and neural types. Reference tooling covers Gemma 4 committed-state reads.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+Speculative prefill can retain and restore settled target and draft prefixes. Implementations of `AutoregressiveMechanisms` must supply a `Clone + 'static` checkpoint. Store owned data or shared ownership in checkpoints that previously borrowed request state.
+
 ## 0.3.0
 
 Execution and cache interfaces use the 0.3 core contracts. Prefix reuse supports bounded multi-entry storage and incremental prefill checkpoints.

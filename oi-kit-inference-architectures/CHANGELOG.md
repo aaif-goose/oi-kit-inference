@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+Family execution and construction use runtime and codec 0.4. Update runtime and codec dependencies used alongside architecture plans and speculative execution traits.
+
 ## 0.3.0
 
 Family construction uses the revised operator and planning contracts. Assistant admission supports architecture-declared committed target state.

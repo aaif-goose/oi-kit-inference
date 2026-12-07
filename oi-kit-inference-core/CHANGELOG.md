@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+Speculative prefill and generation statistics report the number of prompt tokens restored from a settled prefix. Existing constructors and decomposition methods retain their signatures.
+
 ## 0.3.0
 
 Planning, scheduling, and residency reports carry draft budgets, adaptive fallback, and copy accounting. Callers constructing these records must supply the new fields.
