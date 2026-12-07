@@ -126,6 +126,21 @@ Set `--prompt-cache-bytes BYTES` to override the ceiling, or zero to disable
 reuse. Manual planning uses a 256 MiB fallback. Use
 `--speculative-draft-tokens 0` to select target-only generation.
 
+Use `serve --verbose` (or `-v`) to log one JSON record to stderr for each
+generation that returns token statistics, including streaming requests. The
+record includes the completion ID, model, finish reason, and generation time.
+Effective prefill throughput divides uncached prompt tokens by time to first
+committed token, including generation setup and cache restoration. Decode
+throughput counts subsequent committed tokens over the remaining generation
+time, including time spent delivering streaming chunks. Rates are null when
+there are no tokens or no measurable interval for that phase.
+
+Each record includes the reused prefix length and, for the target-only prompt
+store, retained bytes when available. Memory counters are sampled after
+generation and reported in bytes. Process RSS covers the whole server, and the
+allocator peak is its high-water mark across requests. Backend-specific
+counters appear when available or are null.
+
 Set `stream` to `true` for incremental server-sent events. For example:
 
 ```sh

@@ -19,7 +19,7 @@ use axum::{
 };
 use futures_util::{stream, StreamExt};
 use oi_kit_inference::{
-    api::{PlannedModel, PreparedChatError},
+    api::{BackendInspection, GenerationOutput, PlannedModel, PreparedChatError},
     runtime::speculative::SpeculativeBatchBackend,
 };
 use oi_kit_inference_core::{
@@ -35,7 +35,7 @@ use std::{
     net::SocketAddr,
     sync::mpsc::{sync_channel, SyncSender, TrySendError},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
 
@@ -49,6 +49,9 @@ pub(super) struct Args {
     /// Override the per-model automatic prompt cache budget in bytes. Zero disables reuse.
     #[arg(long)]
     prompt_cache_bytes: Option<u64>,
+    /// Log per-generation token rates, prompt cache usage, and memory to stderr.
+    #[arg(short, long)]
+    verbose: bool,
     /// Address and port for the unauthenticated HTTP listener.
     #[arg(long, default_value = "127.0.0.1:8000")]
     listen: SocketAddr,
@@ -215,7 +218,7 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
             let mut store = Arc::new(oi_kit_inference::api::MemoryPromptCacheStore::multi_entry(
                 0,
             ));
-            serve(models, preload, args.listen, &planning.common, |model| {
+            let load = |model: &ResolvedModel| {
                 let path = &model.path;
                 let (selected, inspection, (bytes, reason)) =
                     select(model)?.context("planning did not select a serving plan")?;
@@ -277,7 +280,15 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                     "chat completions require a model with a chat template"
                 );
                 Ok(session)
-            })
+            };
+            serve(
+                models,
+                preload,
+                args.listen,
+                &planning.common,
+                args.verbose.then_some(&factory),
+                load,
+            )
         }};
     }
     match planning
@@ -548,6 +559,7 @@ fn serve<
     preload: bool,
     listen: SocketAddr,
     defaults: &super::common::CommonOptions,
+    diagnostics: Option<&impl BackendInspection>,
     mut load: impl FnMut(&ResolvedModel) -> Result<ServingModel<B, S>>,
 ) -> Result<()> {
     let mut active = None;
@@ -605,7 +617,14 @@ fn serve<
         }
         let (_, model) = active.as_mut().expect("requested checkpoint is loaded");
         if !job.reply.is_closed() {
-            if let Err(error) = generate(model, defaults, job.chat, job.cancellation, &job.reply) {
+            if let Err(error) = generate(
+                model,
+                defaults,
+                diagnostics,
+                job.chat,
+                job.cancellation,
+                &job.reply,
+            ) {
                 let _ = job.reply.blocking_send(Err(error));
             }
         }
@@ -620,6 +639,7 @@ fn generate<
 >(
     session: &mut ServingModel<B, S>,
     defaults: &super::common::CommonOptions,
+    diagnostics: Option<&impl BackendInspection>,
     chat: Chat,
     cancellation: GenerationCancellationToken,
     reply: &mpsc::Sender<Reply>,
@@ -699,6 +719,7 @@ fn generate<
     let mut completed_calls = 0;
     let mut rejection = None;
     let cancel_on_rejection = cancellation.clone();
+    let started_at = diagnostics.map(|_| Instant::now());
     let output = session
         .generate(GenerationRequest {
             input: PreparedChatInput::token_ids(prepared, tokens),
@@ -778,6 +799,16 @@ fn generate<
             ) => ApiError::invalid(error),
             _ => ApiError::internal(error),
         })?;
+    if let (Some(factory), Some(started_at)) = (diagnostics, started_at) {
+        log_generation(
+            factory,
+            &id,
+            &chat.model,
+            prompt_tokens,
+            &output,
+            started_at.elapsed(),
+        );
+    }
     if let Some(error) = rejection {
         return Err(ApiError::internal(error));
     }
@@ -830,4 +861,48 @@ fn generate<
         })));
     }
     Ok(())
+}
+
+fn log_generation(
+    factory: &impl BackendInspection,
+    id: &str,
+    model: &str,
+    prompt_tokens: usize,
+    output: &GenerationOutput,
+    elapsed: Duration,
+) {
+    let stats = output.stats();
+    let cached = stats.cached_prompt_tokens();
+    let first = output.timing().time_to_first_token();
+    let prefill = first.map(|_| prompt_tokens.saturating_sub(cached));
+    let generated = output.token_ids().len();
+    let decode = generated.saturating_sub(1);
+    let rate = |tokens: usize, duration: Duration| {
+        (tokens > 0 && !duration.is_zero()).then(|| tokens as f64 / duration.as_secs_f64())
+    };
+    let mut memory = factory
+        .allocator_observation()
+        .ok()
+        .flatten()
+        .map(|observation| observation.telemetry)
+        .unwrap_or_default();
+    memory.process_rss_bytes = oi_kit_inference_core::host_memory::process_rss_bytes();
+    let record = json!({
+        "event": "generation",
+        "id": id,
+        "model": model,
+        "finish_reason": output.finish_reason(),
+        "generation_seconds": elapsed.as_secs_f64(),
+        "time_to_first_token_seconds": first.map(|d| d.as_secs_f64()),
+        "prompt_tokens": prompt_tokens,
+        "cached_prompt_tokens": cached,
+        "prefill_tokens": prefill,
+        "effective_prefill_tokens_per_second": prefill.zip(first).and_then(|(n, d)| rate(n, d)),
+        "generated_tokens": generated,
+        "decode_tokens": decode,
+        "decode_tokens_per_second": first.and_then(|d| rate(decode, elapsed.saturating_sub(d))),
+        "prompt_cache_retained_bytes": stats.prompt_cache.as_ref().map(|cache| cache.retained_bytes),
+        "memory": memory,
+    });
+    eprintln!("{record}");
 }
