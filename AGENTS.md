@@ -345,6 +345,13 @@ maintain. Test count and passing-result volume are not measures of completeness.
   limits and missing access remain explicit; do not fabricate passing evidence or
   silently weaken tolerances.
 
+## Crates.io releases
+
+Use the maintainer release procedure in `doc/releasing.md`. Review each public
+crate against its own published baseline and explain each version bump in the
+release PR. Ordinary CI and the selected package archive build cover routine
+publication. Select extra compatibility checks for the specific change.
+
 ## Documentation
 
 Documentation and code comments describe the repository as it exists, in present tense.

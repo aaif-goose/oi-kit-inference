@@ -16,6 +16,16 @@ use the next patch. Leave unchanged crates at their published version and
 start new crates at `0.1.0`. A binary-only crate can take a patch for internal
 dependency updates when its command-line interface remains compatible.
 
+In the release PR, give the published version, proposed version and compatibility
+reason for each crate. Compare the packaged sources and effective manifest,
+including inherited workspace dependencies, features and minimum Rust version.
+Review public signatures, trait bounds, re-exports, CLI defaults and observable
+behavior. A breaking dependency upgrade propagates to a consumer that exposes
+the changed types. A private implementation dependency can remain a compatible
+update. Cargo SemVer checks supply evidence for the feature sets they cover.
+For skipped checks, review the affected public surface directly. Record the
+change and any migration in the package changelog before merging.
+
 ## Git lineage notices
 
 When retiring an API experiment or rewriting a branch used by consumers, preserve
@@ -36,31 +46,25 @@ through its temporary registry.
 
 ```bash
 python3 validation/release_receipts.py prepare "$RECEIPTS" --verify-build
-python3 validation/release_receipts.py check "$RECEIPTS"
 jq -r '.packages[] | [.name, .version] | @tsv' "$RECEIPTS/receipts.json"
 ```
 
-Confirm the commit and package list. On a first attempt, pass those exact
-packages to one Cargo invocation. Cargo handles upload order and indexing.
-The archives already passed Cargo's build verification in the prepare step.
+Confirm the SHA and package list, then publish from the same checkout.
 
 ```bash
-packages=()
-while IFS= read -r name; do packages+=(-p "$name"); done < <(
-  jq -r '.packages[].name' "$RECEIPTS/receipts.json"
-)
-cargo publish --locked --no-verify --target-dir "$RECEIPTS-upload" "${packages[@]}"
-python3 validation/release_receipts.py confirm "$RECEIPTS"
+python3 validation/release_receipts.py publish "$RECEIPTS"
 ```
 
-Keep the original receipts and archives for recovery. For an interrupted upload, follow the
-recovery procedure and select only the pending packages. Create each package
-tag and GitHub release at the verified SHA as described below.
+The command checks registry state and compares freshly packaged bytes against
+the build receipts. One Cargo invocation uploads pending versions in dependency
+order. After the registry and downloaded archives match the expected checksums,
+the command creates the per-package tags and GitHub releases. Keep the receipt
+directory for retries. Repeating the publish command verifies completed uploads
+and finishes any missing releases.
 
-Ordinary CI covers portable execution, Candle CPU and native Metal. Run
-additional platform checks when a release depends on their results. The
-scheduled compatibility matrix and the protected automated publication route
-also exercise cross-platform and minimum-Rust builds.
+Ordinary CI covers portable execution, Candle CPU and native Metal. Run a
+focused platform or minimum-Rust check when a change depends on it. The
+scheduled compatibility matrix provides broader coverage.
 
 ## Archive validation
 
@@ -121,13 +125,13 @@ matrix, package archives, ignored Ring smoke tests, or native integration/doctes
 sweeps.
 
 The **Native release gate** runs weekly and by manual dispatch or reusable-workflow
-call. The protected automated publication route checks the exact release commit. Its `full` input
+call. Its `full` input
 is enabled by default and selects workspace tests, all six Apple cross targets
 (including tvOS and visionOS device/simulator pairs), Linux CPU/MSRV/CUDA/NCCL,
 Windows CPU and CUDA 12.9.1/13.0.2, and package validation on stable and at each declared minimum.
 These compatibility jobs have no PR, main-push, or nightly triggers. The weekly
 sweep retains active-platform coverage, including iOS, but excludes tvOS and
-visionOS: those four device/simulator builds run only for releases. The separate
+visionOS: manual full audits include those four device/simulator builds. The separate
 Windows CUDA compatibility workflow is manual, for focused checks without
 repeating the weekly or release gate. Self-hosted GPU execution remains opt-in
 through `run_windows_gpu` and `run_linux_gpu`.
@@ -167,8 +171,7 @@ python3 validation/run_native_ring_tests.py \
   --filter ring_two_process_partition_load --results-dir /tmp/oi-kit-inference-ring-results
 ```
 
-For a platform audit, inspect the release plan and reuse a successful run for the exact commit. The protected publisher requires a successful full manual dispatch. These are
-verification workflows; they never publish crates or create release tags.
+For a platform audit, inspect the release plan and reuse a successful run for the exact commit.
 
 For a bounded release, validate just its release roots and unpublished workspace
 dependencies (normal, build, development, optional and target-specific):
@@ -226,18 +229,14 @@ pull-request write access. Set up a protected `crates-io` environment with
 maintainer reviewers and deployment restricted to `main`.
 
 After bootstrap, enable the repository variable `RELEASE_AUTOMATION_ENABLED=true`.
-Squash-merge the reviewed release PR, then dispatch **Native release gate** on
-`main` at that SHA. The publish job runs after a successful manual gate for a
-merged release PR, checks out the tested SHA, and serializes publication across
-packages. Squashing makes the SHA selected by release-plz match the SHA used by
-the gate. Confirm the SHA, package set, gate coverage and recovery receipts
-before approving the protected environment. The workflow verifies the gate's
-retained SHA and complete package set, then saves the approved archives and
-checksums before uploading. It checks every available candidate against the
-registry before release and every candidate after release. Release-plz publishes in dependency
-order, waits for indexing, and creates per-package tags and GitHub releases.
-The package releases leave the project's latest-release marker available for a
-project announcement. [Release command](https://release-plz.dev/docs/usage/release)
+Squash-merge the reviewed release-plz PR after ordinary PR CI passes.
+On the merge push, CI builds the selected archives alongside the portable
+and native tests. It retains the receipts and archives together. Successful
+CI for that exact SHA makes the release eligible for protected publication.
+Review the receipt package list and SHA before approving the environment.
+The publisher downloads the verified archives from that CI run and uses the
+same batch publish command as a maintainer. The protected environment and
+the crates.io publication concurrency group serialize approved uploads.
 
 The workflow requests an OIDC token for publication. Each public crate needs a
 crates.io trusted publisher for `aaif-goose/oi-kit-inference`, filename
@@ -339,9 +338,8 @@ and the sparse index entry. Download the registry archive and compare its
 SHA-256 with the retained approved archive. Confirm its embedded
 `.cargo_vcs_info.json` commit when present. A matching version string alone
 cannot identify the release. Retain the verified evidence for each completed
-upload before proceeding to the next package or retrying release-plz. Download
-the original workflow's `release-receipts-<attempt>` artifact after a failed
-automated release. At its frozen SHA, run `python3 validation/release_receipts.py
+upload before resuming the batch. Download the original main CI run's
+`release-receipts-<sha>` artifact after an interrupted automated release. At its frozen SHA, run `python3 validation/release_receipts.py
 check DIRECTORY` on those original receipts before authorizing a rerun. The
 `check` command allows pending versions. The `confirm` command requires
 every candidate to be published.
@@ -355,9 +353,7 @@ every candidate to be published.
 | Version visible and checksum differs | Stop and establish ownership and provenance. Preserve all artifacts. Obtain review for the corrective version and affected dependency requirements. |
 | Archive fails before upload | Fix the defect, freeze a newly reviewed commit, and repeat affected package and consumer acceptance. Plan around any versions already uploaded. |
 
-Release-plz can skip an existing tag or an already indexed version. Check for
-missing tags and GitHub releases as well as missing registry artifacts before
-resuming. A published version is immutable. A verified defect in a published
+A published version is immutable. A verified defect in a published
 crate requires a separately approved corrective release; record its affected
 versions and the downstream action. Legacy releases retain their original
 availability.

@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   workflow_run:
-    workflows: [Native release gate]
+    workflows: [CI]
     types: [completed]
     branches: [main]
 
@@ -42,16 +42,39 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.app.outputs.token }}
 
-  publish:
+  release-scope:
     if: >-
       github.event_name == 'workflow_run' &&
       github.repository == 'aaif-goose/oi-kit-inference' &&
       vars.RELEASE_AUTOMATION_ENABLED == 'true' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    outputs:
+      release: ${{ steps.scope.outputs.release }}
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Identify the release PR for the tested commit
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(bash validation/is_release_pr.sh)
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: release-scope
+    if: needs.release-scope.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     environment: crates-io
     concurrency:
       group: crates-io-publication
@@ -59,7 +82,6 @@ jobs:
     permissions:
       actions: read
       contents: write
-      pull-requests: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,68 +89,16 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Identify the release PR for the tested commit
-        id: scope
+      - name: Download the verified archives
         env:
           GH_TOKEN: ${{ github.token }}
-          GATE_RUN: ${{ github.event.workflow_run.id }}
-        run: |
-          sha=$(git rev-parse HEAD)
-          eligible=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" --paginate |
-            jq -s --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" 'any(.[][]; .merged_at and .merge_commit_sha == $sha and .base.ref == "main" and .head.repo.full_name == $repo and (.head.ref | startswith("release-plz-")))')
-          if [[ "$eligible" == true && $(git rev-list --parents -n1 HEAD | wc -w) -ne 2 ]]; then
-            echo "::error::Squash-merge release PRs so release-plz publishes the exact tested commit."
-            exit 1
-          fi
-          if [[ "$eligible" == true ]]; then
-            gh run download "$GATE_RUN" --name release-plan --dir "$RUNNER_TEMP/gate"
-            cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json"
-            jq -e --arg sha "$sha" --slurpfile metadata "$RUNNER_TEMP/metadata.json" '
-              .full == true and .head == $sha and
-              ((.packages | sort) == ([$metadata[0].packages[] | select(.publish != []) | .name] | sort))
-            ' "$RUNNER_TEMP/gate/release-plan.json"
-          fi
-          echo "eligible=$eligible" >> "$GITHUB_OUTPUT"
-      - name: Install native CPU build dependencies
-        if: steps.scope.outputs.eligible == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake meson ninja-build libblas-dev liblapack-dev liblapacke-dev libasound2-dev libclang-dev
-          rustup component add llvm-tools-preview
-      - name: Record and check the intended archives
-        if: steps.scope.outputs.eligible == 'true'
-        run: |
-          python3 validation/release_receipts.py prepare "$RUNNER_TEMP/receipts"
-          python3 validation/release_receipts.py check "$RUNNER_TEMP/receipts"
-      - name: Retain the archives before publication
-        if: steps.scope.outputs.eligible == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-receipts-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/receipts/receipts.json
-            ${{ runner.temp }}/receipts/package/*.crate
-          if-no-files-found: error
-      - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
-        if: steps.scope.outputs.eligible == 'true'
-        with:
-          command: release
-          version: 0.4.3
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: gh run download "$RUN_ID" --name "release-receipts-$(git rev-parse HEAD)" --dir "$RUNNER_TEMP/receipts"
+      - name: Authenticate to crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish the reviewed package versions
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - name: Verify published bytes
-        if: steps.scope.outputs.eligible == 'true'
-        run: python3 validation/release_receipts.py confirm "$RUNNER_TEMP/receipts"
-      - name: Confirm package tags and GitHub releases
-        if: steps.scope.outputs.eligible == 'true'
-        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          git fetch origin --tags
-          jq -r '.packages[] | [.name, .version] | @tsv' "$RUNNER_TEMP/receipts/receipts.json" |
-          while read -r name version; do
-            tag="$name-v$version"
-            if [[ "$name" == oi-kit-inference* ]]; then tag="crate-$tag"; fi
-            test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$(git rev-parse HEAD)"
-            gh release view "$tag" --json isDraft --jq '.isDraft' | grep -Fx false
-          done
+        run: python3 validation/release_receipts.py publish "$RUNNER_TEMP/receipts"
