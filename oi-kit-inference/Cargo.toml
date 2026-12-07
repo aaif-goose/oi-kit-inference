@@ -123,6 +123,11 @@ name = "backend_conformance"
 path = "tests/backend_conformance.rs"
 
 [[test]]
+name = "block_selection"
+path = "tests/block_selection.rs"
+required-features = ["candle"]
+
+[[test]]
 name = "metadata_forecast"
 path = "tests/metadata_forecast.rs"
 
