@@ -13,6 +13,7 @@ use oi_kit_inference_core::{
     BackendHardware, BackendId, DevicePlan, HardwareProfile, MediaFeatureAvailability, Observed,
 };
 
+use crate::error::runtime_failure;
 use crate::{RocmContext, RocmPlacement, RocmPreparation};
 
 /// Opens the exact configured ROCm device (`rocm` backend, device `gpu:N`)
@@ -60,6 +61,28 @@ impl RocmBackendFactory {
     /// Opens a new execution timeline on the configured device.
     pub fn open(self) -> Result<RocmContext, BackendFailure> {
         RocmContext::open_placement(self.placement)
+    }
+
+    /// Checks, without opening a device, that the configured device can be
+    /// used: the HIP runtime and hipRTC load and the device is visible with
+    /// readable properties. No device state, stream, kernel or library
+    /// handle is created, so the check is cheap and leaves the process as
+    /// it was apart from the loaded libraries.
+    pub fn probe(&self) -> Result<(), BackendFailure> {
+        const OPERATION: &str = "probe the ROCm runtime";
+        let versions = saferocm::versions().map_err(|error| runtime_failure(error, OPERATION))?;
+        if versions.hiprtc.is_none() {
+            return Err(BackendFailure::new(
+                BackendFailureKind::Unsupported,
+                std::io::Error::other("the ROCm runtime loads but hipRTC does not"),
+            )
+            .with_operation(OPERATION)
+            .with_model_state_preserved(true));
+        }
+        self.placement.check_present(OPERATION)?;
+        saferocm::device_info(self.placement.ordinal())
+            .map(drop)
+            .map_err(|error| runtime_failure(error, OPERATION))
     }
 
     fn device(&self, operation: &'static str) -> Result<saferocm::Device, BackendFailure> {

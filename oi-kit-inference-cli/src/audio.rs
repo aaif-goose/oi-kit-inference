@@ -1,4 +1,6 @@
 //! CLI entry point for turn-based audio tasks and full-duplex conversation.
+// A build whose only backend is ROCm has no realtime backend to run them on.
+#![cfg_attr(not(any(feature = "mlx", feature = "candle")), allow(dead_code))]
 
 pub(crate) mod pcm;
 
@@ -199,6 +201,13 @@ pub fn run(args: Args, total_started: Instant) -> Result<()> {
         ),
         #[cfg(not(feature = "candle"))]
         CliBackend::Candle => bail!("this build does not enable the Candle backend"),
+        #[cfg(feature = "rocm")]
+        CliBackend::Rocm => {
+            let _ = (command, timing, total_started);
+            bail!("the ROCm backend does not support audio commands")
+        }
+        #[cfg(not(feature = "rocm"))]
+        CliBackend::Rocm => bail!("this build does not enable the ROCm backend"),
     }
 }
 

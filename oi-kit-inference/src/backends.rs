@@ -4,3 +4,5 @@
 pub use oi_kit_inference_backend_candle::CandleBackendFactory;
 #[cfg(feature = "mlx")]
 pub use oi_kit_inference_backend_mlx::MlxBackendFactory;
+#[cfg(feature = "rocm")]
+pub use oi_kit_inference_backend_rocm::RocmBackendFactory;

@@ -57,6 +57,12 @@ For Candle, enable the `candle` Cargo feature and pass
 `ExecutionPlan::fully_resident(device)`. On supported hosts,
 `candle-metal` and `candle-cuda` enable indexed `metal:N` and `cuda:N` plans.
 
+For AMD GPUs, enable the `rocm` feature and pass
+`oi_kit_inference::backends::RocmBackendFactory::for_device(&device)?` with
+`device = DevicePlan::new("rocm", "gpu:0")?`. The ROCm libraries are loaded at
+run time, so the feature builds without a ROCm installation; see
+`oi-kit-inference-backend-rocm/README.md` for the runtime it needs.
+
 Model-family architecture modules are owned by `oi-kit-inference-architectures`.
 Reusable MLX tensors, operators, cache storage, and streams live in
 `oi-kit-inference-backend-mlx`. The portable facade composes model families with the
@@ -208,6 +214,9 @@ The facade and all backends require Rust 1.95.0 or newer.
 - `mlx`: the MLX execution backend; enabled by default.
 - `candle`: the unoptimised CPU backend for validating the shared backend contract.
 - `candle-metal` and `candle-cuda`: Metal or CUDA execution for Candle.
+- `rocm`: text execution on AMD GPUs through ROCm, loaded at run time. Media
+  inputs, speculative decoding, block-refinement decoding, grouped expert
+  models and distributed placement are rejected as unsupported.
 - `metal`: Metal execution with Accelerate on Apple platforms; enabled by
   default and effective only with `mlx`.
 - `cuda`: CUDA execution on supported Linux and Windows hosts; effective only
