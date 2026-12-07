@@ -1,9 +1,18 @@
 uint channel = thread_position_in_grid.x;
 uint row = thread_position_in_grid.y;
-uint width = geometry[0], height = geometry[1];
-uint area = width * height;
+uint frame = 0;
+if constexpr (!UNIFORM) {
+    uint end = geometry_shape[0];
+    while (end - frame > 1) {
+        uint mid = frame + (end - frame) / 2;
+        if (row < uint(geometry[size_t(mid) * 3 + 2])) end = mid;
+        else frame = mid;
+    }
+}
+auto descriptor = geometry + size_t(frame) * 3;
+uint width = descriptor[0], height = descriptor[1];
 // Tiles and the patches within each tile are both in raster order.
-uint local_row = row % area;
+uint local_row = UNIFORM ? row % (width * height) : row - uint(descriptor[2]);
 uint tile_index = local_row / (TILE * TILE);
 uint tiles_per_row = width / TILE;
 int y = int(tile_index / tiles_per_row * TILE + local_row / TILE % TILE);
