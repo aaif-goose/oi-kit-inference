@@ -110,11 +110,21 @@ reasoning effort returns a client error.
 
 When a plan selects speculative drafting, the server uses the selected drafter.
 Use `--speculative-draft-tokens 0` for target-only generation with prefix reuse.
-Eligible chat requests share a bounded in-memory prompt cache (256 MiB by
-default). The server restores the longest compatible token prefix it has
-retained and prefills the suffix. Interleaved conversations can retain separate
-prefixes. Set `--prompt-cache-bytes` to change the budget or use zero to
-disable caching. Usage includes `prompt_tokens_details.cached_tokens` in JSON
+For eligible target-only requests, the automatic planner sizes the shared
+in-memory prompt cache each time it selects a model. After reserving the
+planner’s memory headroom and the larger of the selected model’s forecast
+loading and generation peaks, the cache can use one quarter of the remaining
+host memory. CPU and unified-memory execution share the model’s memory pool;
+on discrete accelerators, the cache uses the separate host pool. The budget
+is a ceiling and memory is allocated as prefixes are saved.
+
+The server prints the budget when it loads a model. Preview it without loading
+weights with `serve --model MODEL --auto plan` (see `prompt_cache_bytes`).
+A model switch resizes the shared store and can evict older prefixes.
+Manual planning or missing memory observations use a 256 MiB fallback.
+Set `--prompt-cache-bytes BYTES` to override the automatic ceiling, or zero to
+disable caching. Clients continue sending the full history. The server restores
+the longest compatible retained prefix and prefills the suffix. Usage includes `prompt_tokens_details.cached_tokens` in JSON
 responses and in the final usage chunk when streaming.
 
 Set `stream` to `true` for incremental server-sent events. For example:

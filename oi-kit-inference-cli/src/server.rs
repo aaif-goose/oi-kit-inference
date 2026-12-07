@@ -22,7 +22,9 @@ use oi_kit_inference::{
     api::{PlannedModel, PreparedChatError},
     runtime::speculative::SpeculativeBatchBackend,
 };
-use oi_kit_inference_core::RealizedDrafting;
+use oi_kit_inference_core::{
+    AutomaticModelPlanning, AutomaticPlanningBackend, HardwareMemorySemantics, RealizedDrafting,
+};
 use oi_kit_inference_core::{AutomaticPromptCacheSession, GenerationError, TextExecutionSession};
 use oi_kit_inference_runtime::speculative::autoregressive::SpeculativeGenerationBackend;
 use serde::Deserialize;
@@ -44,12 +46,66 @@ pub(super) struct Args {
     /// Model identifier advertised to clients (defaults to --model).
     #[arg(long, requires = "model")]
     served_model_name: Option<String>,
-    /// Shared in-memory prompt cache budget in bytes. Zero disables prefix reuse.
-    #[arg(long, default_value_t = 256 << 20)]
-    prompt_cache_bytes: u64,
+    /// Override the per-model automatic prompt cache budget in bytes. Zero disables reuse.
+    #[arg(long)]
+    prompt_cache_bytes: Option<u64>,
     /// Address and port for the unauthenticated HTTP listener.
     #[arg(long, default_value = "127.0.0.1:8000")]
     listen: SocketAddr,
+}
+
+const FALLBACK_CACHE_BYTES: u64 = 256 << 20;
+
+fn prompt_cache_budget(
+    factory: &impl AutomaticPlanningBackend<
+        oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+        Inspection = super::TextArtifactInspection,
+    >,
+    plan: &super::ExecutionPlan,
+    report: Option<&super::ExecutionPlanReport>,
+    inspection: &super::TextArtifactInspection,
+    requested: Option<u64>,
+) -> (u64, &'static str) {
+    if !matches!(plan.drafting(), super::DraftingPlan::Disabled) {
+        return (0, "speculative decoding");
+    }
+    if let Some(bytes) = requested {
+        return (bytes, "explicit override");
+    }
+    let Some(report) = report else {
+        return (FALLBACK_CACHE_BYTES, "manual planning");
+    };
+    let hardware = &report.hardware;
+    let host = hardware.available_memory_bytes.value().copied();
+    let device = super::selected_device_available_memory(hardware, plan.device());
+    let available = if hardware.physical_memory_semantics == HardwareMemorySemantics::Unified {
+        host.into_iter().chain(device).min()
+    } else {
+        host
+    };
+    let Some(available) = available else {
+        return (FALLBACK_CACHE_BYTES, "available host memory unknown");
+    };
+    let budget = super::automatic_budget(Some(available), 0);
+    let peaks = factory
+        .model_facts(Some(plan))
+        .ok()
+        .and_then(|facts| facts.memory_peaks(inspection, plan, hardware, Default::default()));
+    let Some(peaks) = peaks else {
+        return (
+            FALLBACK_CACHE_BYTES.min(budget / 4),
+            "model memory forecast unavailable",
+        );
+    };
+    // Serialized checkpoints reside in host RAM. The forecast combines host and device
+    // allocations into the execution pool for CPU and unified-memory accelerators.
+    let pool = peaks.separate_host.unwrap_or(peaks.execution);
+    let required = |range: oi_kit_inference_core::PlanningMemoryRange| {
+        range.upper_bytes.unwrap_or(range.lower_bytes)
+    };
+    let peak = required(pool.loading).max(required(pool.generation));
+    // Keep room for longer requests, uncertain native workspace and other applications.
+    (budget.saturating_sub(peak) / 4, "automatic memory headroom")
 }
 
 pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
@@ -95,7 +151,7 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                 if let Some(draft) = &draft {
                     super::validate_artifact_pair(model, draft, planning.require_same_revision)?;
                 }
-                super::select_text_plan(
+                let Some(mut selected) = super::select_text_plan(
                     &factory,
                     &mut planning.clone(),
                     &overrides,
@@ -107,7 +163,24 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                     None,
                     true,
                     None,
-                )
+                )?
+                else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                let inspection = match selected.inspection.take() {
+                    Some(inspection) => inspection,
+                    None => oi_kit_inference_architectures::configuration::inspect_artifact(
+                        &model.path,
+                    )?,
+                };
+                let budget = prompt_cache_budget(
+                    &factory,
+                    &selected.execution_plan,
+                    selected.automatic_report.as_ref(),
+                    &inspection,
+                    args.prompt_cache_bytes,
+                );
+                Ok(Some((selected, inspection, budget)))
             };
             if matches!(
                 planning.auto,
@@ -115,24 +188,33 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
             ) {
                 for (id, path) in &models {
                     eprintln!("Planning {id}");
-                    select(path)?;
+                    if let Some((selected, _, (bytes, reason))) = select(path)? {
+                        let mut report = serde_json::to_value(selected.automatic_report)?;
+                        report["prompt_cache_bytes"] = json!(bytes);
+                        report["prompt_cache_budget_reason"] = json!(reason);
+                        serde_json::to_writer_pretty(std::io::stdout().lock(), &report)?;
+                        println!();
+                    }
                 }
                 return Ok(());
             }
             planning.common.apply_allocator_cache_limit(&factory)?;
-            let store = (args.prompt_cache_bytes > 0).then(|| {
-                Arc::new(oi_kit_inference::api::MemoryPromptCacheStore::multi_entry(
-                    args.prompt_cache_bytes,
-                ))
-            });
+            let mut store = Arc::new(oi_kit_inference::api::MemoryPromptCacheStore::multi_entry(
+                0,
+            ));
             serve(models, preload, args.listen, &planning.common, |model| {
                 let path = &model.path;
-                let selected = select(model)?.context("planning did not select a serving plan")?;
+                let (selected, inspection, (bytes, reason)) =
+                    select(model)?.context("planning did not select a serving plan")?;
+                eprintln!(
+                    "{}: prompt cache budget {bytes} bytes ({reason})",
+                    path.display()
+                );
+                // serve drops the previous session before invoking this loader.
+                Arc::get_mut(&mut store)
+                    .context("previous prompt cache still attached")?
+                    .set_max_bytes(args.prompt_cache_bytes.unwrap_or(bytes))?;
                 let plan = selected.execution_plan;
-                let inspection = match selected.inspection {
-                    Some(inspection) => inspection,
-                    None => oi_kit_inference_architectures::configuration::inspect_artifact(path)?,
-                };
                 let ordinary = || {
                     LoadedModel::load_inspected_execution_plan(
                         &factory,
@@ -143,10 +225,7 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                 };
                 let session = if let Some(sidecar) = selected.selected_sidecar {
                     sidecar.load()?
-                } else if let Some(store) = store
-                    .as_ref()
-                    .filter(|_| matches!(plan.drafting(), super::DraftingPlan::Disabled))
-                {
+                } else if bytes > 0 {
                     use oi_kit_inference::api::{LoadedModelLoadError, PlannedModelLoadError};
                     match LoadedModel::load_inspected_execution_plan_with_prompt_cache(
                         &factory,

@@ -139,6 +139,53 @@ impl MemoryPromptCacheStore {
             ..Self::new(max_bytes)
         }
     }
+    /// Changes the total allowance and evicts the oldest unpinned entries to fit.
+    /// A shrink below the bytes pinned by outstanding readers fails without changing the store.
+    pub fn set_max_bytes(&mut self, max_bytes: u64) -> Result<(), Error> {
+        if max_bytes < self.max_bytes {
+            let mut entries = self.entries()?;
+            self.evict_to(&mut entries, max_bytes);
+            let used = self.retained_bytes();
+            if used > max_bytes {
+                return Err(Error::Budget {
+                    requested: used,
+                    limit: max_bytes,
+                });
+            }
+        }
+        self.max_bytes = max_bytes;
+        Ok(())
+    }
+
+    fn evict_to(&self, entries: &mut Vec<MemoryEntry>, limit: u64) {
+        let needed = self.retained_bytes().saturating_sub(limit);
+        if needed == 0 {
+            return;
+        }
+        let mut victims: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| Arc::strong_count(&entry.generation) == 1)
+            .map(|(i, entry)| (entry.last_used, i, entry.generation._reservation.bytes))
+            .collect();
+        victims.sort_unstable_by_key(|victim| victim.0);
+        let mut freed = 0;
+        let mut indices = Vec::new();
+        for (_, i, bytes) in victims {
+            indices.push(i);
+            freed += bytes;
+            if freed >= needed {
+                break;
+            }
+        }
+        if freed >= needed {
+            indices.sort_unstable();
+            for i in indices.into_iter().rev() {
+                entries.remove(i);
+            }
+        }
+    }
+
     fn entries(&self) -> Result<std::sync::MutexGuard<'_, Vec<MemoryEntry>>, Error> {
         self.entries
             .lock()
@@ -224,33 +271,7 @@ impl PromptCacheStore for MemoryPromptCacheStore {
             return Err(invalid("prompt cache already exists"));
         }
         if self.multiple && reserved_bytes <= self.max_bytes {
-            let needed = self
-                .retained_bytes()
-                .saturating_sub(self.max_bytes - reserved_bytes);
-            if needed > 0 {
-                let mut victims: Vec<_> = entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| Arc::strong_count(&e.generation) == 1)
-                    .map(|(i, e)| (e.last_used, i, e.generation._reservation.bytes))
-                    .collect();
-                victims.sort_by_key(|v| v.0);
-                let mut freed = 0;
-                let mut indices = Vec::new();
-                for (_, i, bytes) in victims {
-                    indices.push(i);
-                    freed += bytes;
-                    if freed >= needed {
-                        break;
-                    }
-                }
-                if freed >= needed {
-                    indices.sort_unstable();
-                    for i in indices.into_iter().rev() {
-                        entries.remove(i);
-                    }
-                }
-            }
+            self.evict_to(&mut entries, self.max_bytes - reserved_bytes);
         }
         let mut used = self
             .budget

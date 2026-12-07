@@ -2135,6 +2135,8 @@ fn automatic_report_with_cache(
                             ),
                         },
                     );
+                    cached.hardware = heuristic.hardware;
+                    cached.resources = heuristic.resources;
                     return Ok((cached, inspection));
                 }
             }
@@ -2418,20 +2420,7 @@ where
                     println!();
                     return Ok(None);
                 }
-                AutoMode::Plan => {
-                    let (report, _) = automatic_report_with_cache(
-                        factory,
-                        planning_input,
-                        args.auto_cache.as_deref(),
-                    )?;
-                    let report =
-                        apply_automatic_report(args, &original_args, automatic_overrides, report)?;
-                    serde_json::to_writer_pretty(io::stdout().lock(), &report)
-                        .context("failed to serialize automatic execution plan")?;
-                    println!();
-                    return Ok(None);
-                }
-                AutoMode::Quick => {
+                AutoMode::Plan | AutoMode::Quick => {
                     let (report, inspection) = automatic_report_with_cache(
                         factory,
                         planning_input,
@@ -2440,7 +2429,9 @@ where
                     retained_automatic_inspection = Some(inspection);
                     let report =
                         apply_automatic_report(args, &original_args, automatic_overrides, report)?;
-                    eprintln!("automatic plan: {}", report.explanation.summary);
+                    if mode == AutoMode::Quick {
+                        eprintln!("automatic plan: {}", report.explanation.summary);
+                    }
                     Some(report)
                 }
             },
@@ -2605,6 +2596,11 @@ where
     else {
         return Ok(());
     };
+    if args.auto == Some(AutoMode::Plan) {
+        serde_json::to_writer_pretty(io::stdout().lock(), &automatic_report)?;
+        println!();
+        return Ok(());
+    }
     validate_args(&args)?;
     let hardware_profile = match &automatic_report {
         Some(report) => Some(report.hardware.clone()),

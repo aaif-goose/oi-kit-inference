@@ -10746,22 +10746,33 @@ fn portable_prompt_cache_drives_native_transfers_publication_and_restore() {
         fail: Cell::new(false),
     };
     let options = PromptCacheOptions::new(None, true).unwrap();
-    assert!(publish_prompt_cache(
-        &source,
-        &MemoryPromptCacheStore::new(1),
-        descriptor.clone(),
-        &[7, 8],
-        &options
-    )
-    .is_err());
+    let mut memory = MemoryPromptCacheStore::multi_entry(1);
+    assert!(publish_prompt_cache(&source, &memory, descriptor.clone(), &[7, 8], &options).is_err());
     assert_eq!(
         source.copies.get(),
         0,
         "budget rejection precedes native copying"
     );
+    memory.set_max_bytes(1 << 20).unwrap();
+    publish_prompt_cache(&source, &memory, descriptor.clone(), &[7, 8], &options).unwrap();
+    let pinned = memory.open().unwrap().unwrap();
+    assert!(matches!(
+        memory.set_max_bytes(0),
+        Err(PromptCacheStoreError::Budget { .. })
+    ));
+    assert_eq!(memory.max_bytes(), 1 << 20);
+    assert_eq!(
+        pinned.manifest(),
+        memory.open().unwrap().unwrap().manifest()
+    );
+    drop(pinned);
+    memory.set_max_bytes(0).unwrap();
+    assert_eq!(memory.retained_bytes(), 0);
+    assert!(memory.open().unwrap().is_none());
+    memory.set_max_bytes(1 << 20).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let stores: Vec<Box<dyn PromptCacheStore>> = vec![
-        Box::new(MemoryPromptCacheStore::new(1 << 20)),
+        Box::new(memory),
         Box::new(DirectoryPromptCacheStore::new(
             directory.path().join("cache"),
             1 << 20,
