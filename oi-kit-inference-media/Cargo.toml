@@ -24,8 +24,7 @@ workspace = true
 [dependencies]
 oi-kit-inference-core.workspace = true
 thiserror.workspace = true
-# The resize-buffer bound in image.rs tracks this exact implementation.
-image = { version = "=0.25.10", default-features = false, optional = true }
+image = { version = "0.25.10", default-features = false, optional = true }
 rustfft = { version = "6", optional = true }
 cpal = { version = "0.18.2", optional = true }
 rtrb = { version = "0.4", optional = true }

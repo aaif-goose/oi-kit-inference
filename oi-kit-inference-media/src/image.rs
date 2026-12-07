@@ -300,18 +300,18 @@ impl NormalizedImage {
     }
 }
 
-/// Additional live data-buffer bound for resize followed by F32 normalization.
+/// Estimated additional live buffer usage for resize followed by F32 normalization.
 /// Excludes the borrowed input, allocator bookkeeping and fixed object headers.
-/// The separable resize implementation is pinned in this crate's manifest.
+/// Resize scratch allocations may vary across compatible `image` releases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgbPreparationBuffers {
     /// Final channel-first normalized data.
     pub normalized_bytes: u64,
-    /// Maximum simultaneous additional data buffers, including the final result.
+    /// Estimated peak bytes in additional data buffers, including the final result.
     pub peak_bytes: u64,
 }
 
-/// Bounds RGB8 bicubic/Lanczos resize and normalization without allocating pixels.
+/// Estimates peak buffer usage for RGB8 bicubic/Lanczos resize and normalization without allocating pixels.
 /// Includes the packed source copy, RGBA32F vertical intermediate, resized RGB8,
 /// normalized F32 output, and a conservative interpolation-weight growth allowance.
 pub fn rgb_preparation_buffers(

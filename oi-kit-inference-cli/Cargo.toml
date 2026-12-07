@@ -38,7 +38,7 @@ workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rand = "0.10"
-hf-cache-reader = "=0.1.0"
+hf-cache-reader = "0.1.0"
 oi-kit-inference = { workspace = true, default-features = false }
 oi-kit-inference-architectures.workspace = true
 oi-kit-inference-checkpoint.workspace = true
@@ -47,7 +47,7 @@ oi-kit-inference-runtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 oi-kit-inference-media = { workspace = true, features = ["audio"], optional = true }
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"], optional = true }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"], optional = true }
 ctrlc = { version = "3.5", optional = true }
 crossterm = { version = "0.29", optional = true }
 
