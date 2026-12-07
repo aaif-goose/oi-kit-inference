@@ -195,25 +195,23 @@ fn build_gpt(
             )?),
             PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)),
         ])));
-    } else if pre_tokenizer == "qwen4" {
-        // The Qwen4 reference tokenizer is tiktoken-based and does not normalize.
-        const QWEN4_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-        tokenizer.with_pre_tokenizer(Some(PreTokenizerSequence::new(vec![
-            PreTokenizerWrapper::Split(Split::new(
-                SplitPattern::Regex(QWEN4_PATTERN.into()),
-                SplitDelimiterBehavior::Isolated,
-                false,
-            )?),
-            PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)),
-        ])));
-    } else if matches!(pre_tokenizer, "qwen2" | "qwen35")
+    } else if matches!(pre_tokenizer, "qwen2" | "qwen35" | "qwen4")
         || matches!(architecture, "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe")
     {
-        const QWEN_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-        tokenizer.with_normalizer(Some(NFC))?;
+        const QWEN2_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+        const QWEN_MARK_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+        let pattern = match pre_tokenizer {
+            "qwen35" | "qwen4" => QWEN_MARK_PATTERN,
+            "" if matches!(architecture, "qwen35" | "qwen35moe") => QWEN_MARK_PATTERN,
+            _ => QWEN2_PATTERN,
+        };
+        // Qwen3.5 and Qwen4 share the word split, but only Qwen4 omits NFC.
+        if pre_tokenizer != "qwen4" {
+            tokenizer.with_normalizer(Some(NFC))?;
+        }
         tokenizer.with_pre_tokenizer(Some(PreTokenizerSequence::new(vec![
             PreTokenizerWrapper::Split(Split::new(
-                SplitPattern::Regex(QWEN_PATTERN.into()),
+                SplitPattern::Regex(pattern.into()),
                 SplitDelimiterBehavior::Isolated,
                 false,
             )?),
