@@ -40,13 +40,16 @@ extern "C" int mlx_array_new_host(
     mlx_array_output_preparation_ publication(*result);
     auto cpp_shape = dim ? Shape(shape, shape + dim) : Shape{};
     array value(allocator::Buffer{nullptr}, std::move(cpp_shape), cpp_dtype);
-    value.set_data(allocator::malloc(bytes));
+    bool zeroed;
+    value.set_data(allocator::allocator().malloc_with_zero_status(bytes, zeroed));
     auto pointer = value.data<void>();
     if (bytes) {
       if (!pointer) {
         throw std::runtime_error("Unable to allocate host array storage.");
       }
-      std::memset(pointer, 0, bytes);
+      if (!zeroed) {
+        std::memset(pointer, 0, bytes);
+      }
     }
     publication.publish(std::move(value));
     *data = pointer;
