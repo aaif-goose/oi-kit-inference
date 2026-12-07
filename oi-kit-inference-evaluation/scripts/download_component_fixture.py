@@ -8,6 +8,9 @@ from pathlib import Path
 from huggingface_hub import HfApi, snapshot_download
 
 FIXTURES = {
+    'qwen3-moe-mixed': ('tiny-random/qwen3-moe',
+                        '10a349dcb488b10c27aa4a3c1dbefb74c41565c3',
+                        'f4ebcb506f998924e941303c414712f533a371f9040b0210225978c1eaefad6e'),
     'lfm3': ('LiquidAI/LFM3-1.7B',
              '1da06bec6a819da10b54c67e5c90972b46d81871',
              '135922caef64e81e52af88ede8b7c3ddaa9d6da220a9737fb3065275dbfb4330'),

@@ -23,9 +23,7 @@ impl Declaration {
             .is_moe()
             .then(|| {
                 ProjectionDeclarations::new(&args, |layer| {
-                    Ok(FeedForwardParameters::Routed(super::moe::routed_spec(
-                        &args, layer,
-                    )?))
+                    FeedForwardParameters::declare(&args, layer)
                 })
             })
             .transpose()?;
@@ -50,7 +48,9 @@ impl Declaration {
         if let Some(scopes) = &projections {
             scopes.validate_for(&args)?;
             for owner in scopes.owner_layers() {
-                if !matches!(scopes.parameters(owner)?, FeedForwardParameters::Routed(_)) {
+                if matches!(scopes.parameters(owner)?, FeedForwardParameters::Routed(_))
+                    != args.is_routed_layer(owner)
+                {
                     return Err(Error::backend("Qwen routed scope changes its equation"));
                 }
             }
@@ -109,6 +109,25 @@ impl Declaration {
     pub fn projections(&self) -> Option<&ProjectionDeclarations<FeedForwardParameters>> {
         self.projections.as_ref()
     }
+    /// Common decoder view including dense projections for placement and discovery.
+    pub(crate) fn common_with_dense(
+        &self,
+    ) -> Result<std::borrow::Cow<'_, DecoderDeclaration>, Error> {
+        let Some(scopes) = &self.projections else {
+            return Ok(std::borrow::Cow::Borrowed(&self.common));
+        };
+        if self.args.routed_layers.len() == self.args.num_hidden_layers as usize {
+            return Ok(std::borrow::Cow::Borrowed(&self.common));
+        }
+        self.common
+            .with_feed_forward_parameters(&self.args, |layer| {
+                Ok(match scopes.parameters(layer)? {
+                    FeedForwardParameters::Dense(spec) => Some(spec.clone()),
+                    FeedForwardParameters::Routed(_) => None,
+                })
+            })
+            .map(std::borrow::Cow::Owned)
+    }
     pub(crate) fn routed(
         &self,
         layer: usize,
@@ -139,11 +158,10 @@ impl Declaration {
         std::collections::BTreeMap<usize, oi_kit_inference_nn::GroupedGatedProductSpec>,
         Error,
     > {
-        let Some(scopes) = &self.projections else {
-            return Ok(Default::default());
-        };
-        scopes
-            .owner_layers()
+        self.args
+            .routed_layers
+            .iter()
+            .copied()
             .map(|layer| Ok((layer, self.expert_bank(layer)?.clone())))
             .collect()
     }
@@ -169,6 +187,10 @@ impl Declaration {
             .as_ref()
             .map(|_| {
                 ProjectionDeclarations::new(&args, |layer| {
+                    if !args.is_routed_layer(layer) {
+                        return crate::decoder::topology::gated_parameters(&args, layer)
+                            .map(FeedForwardParameters::Dense);
+                    }
                     let mut spec = self.routed(layer)?.clone();
                     let name = spec.selector.weight().id.as_str();
                     spec.selector = spec.selector.clone().with_format(

@@ -103,17 +103,23 @@ pub(super) fn text_from_declaration(
             .feed_forward
             .as_ref()
             .ok_or_else(|| Error::backend("dense topology has no gated declaration"))?;
-        let intermediate_size = u64::try_from(parameters.down().input)
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| Error::backend("gated intermediate width must be positive"))?;
-        Ok(FeedForwardTopology::Gated {
-            intermediate_size,
-            projections: parameters
-                .projections()
-                .map(ProjectionTopology::from_spec)
-                .collect::<Result<_, _>>()?,
-        })
+        gated_topology(parameters)
+    })
+}
+
+pub(crate) fn gated_topology(
+    parameters: &oi_kit_inference_nn::GatedProductSpec,
+) -> Result<FeedForwardTopology, Error> {
+    let intermediate_size = u64::try_from(parameters.down().input)
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| Error::backend("gated intermediate width must be positive"))?;
+    Ok(FeedForwardTopology::Gated {
+        intermediate_size,
+        projections: parameters
+            .projections()
+            .map(ProjectionTopology::from_spec)
+            .collect::<Result<_, _>>()?,
     })
 }
 

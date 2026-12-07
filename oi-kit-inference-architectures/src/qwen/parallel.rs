@@ -13,13 +13,19 @@ pub fn parameter_description(
     if !args.is_moe() {
         return declaration.common().parameter_description(args, encoding);
     }
-    crate::decoder::routed_parameter_description(args, encoding, declaration.common(), |layer| {
+    let common = declaration
+        .common_with_dense()
+        .map_err(|e| ParallelPlanError::InvalidGroup(e.to_string()))?;
+    crate::decoder::routed_parameter_description(args, encoding, &common, |layer| {
+        if !args.is_routed_layer(layer) {
+            return Ok(None);
+        }
         let root = format!("{}.layers.{layer}.mlp", args.parameter_root);
-        Ok(crate::decoder::RoutedBlockParameters {
+        Ok(Some(crate::decoder::RoutedBlockParameters {
             selector_name: format!("{root}.gate"),
             bank_name: format!("{root}.experts.intermediate"),
             parameters: declaration.routed(layer)?.clone(),
-        })
+        }))
     })
 }
 
@@ -64,7 +70,7 @@ pub fn local_block_args(
     let mut local = args.clone();
     local.num_attention_heads = query_width / args.head_dim;
     local.num_key_value_heads = key_width / args.head_dim;
-    if args.is_moe() {
+    if args.is_routed_layer(layer) {
         let bank = bank
             .ok_or_else(|| ParallelPlanError::InvalidGroup("missing declared Qwen bank".into()))?;
         let declared = bank
@@ -124,7 +130,7 @@ pub fn local_geometry(
         declaration.common(),
         layout,
         |args, layer, layout| {
-            let bank = if args.is_moe() {
+            let bank = if args.is_routed_layer(layer) {
                 Some(
                     declaration
                         .expert_bank(layer)
@@ -161,9 +167,15 @@ pub fn partition_local_routed_geometry(
         layout,
         owned_units,
         |args, layer, layout| {
-            let mut local =
-                local_block_args(args, Some(declaration.expert_bank(layer)?), layer, layout)
-                    .map_err(|error| oi_kit_inference_nn::Error::backend(error.to_string()))?;
+            let mut local = local_block_args(
+                args,
+                args.is_routed_layer(layer)
+                    .then(|| declaration.expert_bank(layer))
+                    .transpose()?,
+                layer,
+                layout,
+            )
+            .map_err(|error| oi_kit_inference_nn::Error::backend(error.to_string()))?;
             let local_experts = i32::try_from(realization.local_global_group_indices().len())
                 .map_err(oi_kit_inference_nn::Error::backend)?;
             local.num_experts = local_experts;

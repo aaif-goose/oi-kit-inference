@@ -393,9 +393,9 @@ fn qwen_with_deepstack(
     dense_with_deepstack(
         g,
         c,
-        (c.num_experts > 0).then(|| {
+        c.routed_layers.first().map(|&layer| {
             let spec = declaration
-                .routed(0)
+                .routed(layer)
                 .expect("admitted Qwen routed declaration");
             let selection = spec.selector.selection();
             moe(
@@ -407,7 +407,9 @@ fn qwen_with_deepstack(
             )
         }),
         deepstack_count,
-        declaration.common(),
+        &declaration
+            .common_with_dense()
+            .expect("admitted Qwen dense projections"),
     );
     routed_units::decoder(g, c, |layer| declaration.expert_bank(layer).cloned());
     if let Ok(spec) = c.routing_spec() {

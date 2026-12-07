@@ -236,13 +236,7 @@ pub fn new_routed_block<B: GroupedNeuralBackend>(
     layer: usize,
     context: &<B::Tensor as Tensor>::Context,
 ) -> Result<RoutedTransformerBlock<B>, Error> {
-    RoutedTransformerBlock::from_factory::<_, RoutedQwenBlockFactory>(
-        args,
-        args,
-        layer,
-        &crate::decoder::topology::BlockParameters::with_feed_forward(args, layer, None)?,
-        context,
-    )
+    new_partitioned_routed_block(args, args, layer, context)
 }
 
 /// Builds one partition-local routed block with a global router and the exact
@@ -253,11 +247,14 @@ pub fn new_partitioned_routed_block<B: GroupedNeuralBackend>(
     layer: usize,
     context: &<B::Tensor as Tensor>::Context,
 ) -> Result<RoutedTransformerBlock<B>, Error> {
-    RoutedTransformerBlock::from_factory::<_, RoutedQwenBlockFactory>(
+    let declared = FeedForwardParameters::declare(global, layer)?;
+    let parameters = FeedForwardParameters::prepare(global, local, layer, None, Some(&declared))?;
+    RoutedTransformerBlock::from_prepared::<_, RoutedQwenBlockFactory>(
         global,
         local,
         layer,
         &crate::decoder::topology::BlockParameters::with_feed_forward(local, layer, None)?,
+        &parameters,
         context,
     )
 }

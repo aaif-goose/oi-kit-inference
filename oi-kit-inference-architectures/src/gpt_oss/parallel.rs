@@ -13,11 +13,11 @@ pub fn parameter_description(
     crate::decoder::routed_parameter_description(args, encoding, declaration.common(), |layer| {
         let root = format!("{}.layers.{layer}.mlp", args.parameter_root);
         let spec = declaration.projections().parameters(layer)?.clone();
-        Ok(crate::decoder::RoutedBlockParameters {
+        Ok(Some(crate::decoder::RoutedBlockParameters {
             selector_name: format!("{root}.router"),
             bank_name: format!("{root}.experts.intermediate"),
             parameters: spec,
-        })
+        }))
     })
 }
 

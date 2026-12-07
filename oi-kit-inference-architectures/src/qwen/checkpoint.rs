@@ -43,29 +43,27 @@ pub fn with_checkpoint_formats(
     mut formats: HashMap<String, WeightQuantization>,
 ) -> Result<ModelArgs, String> {
     let source = super::Declaration::new(args.clone()).map_err(|error| error.to_string())?;
-    if let Some(projections) = source.projections() {
-        for layer in projections.owner_layers() {
-            let bank = source
-                .expert_bank(layer)
-                .map_err(|error| error.to_string())?;
-            let packed = bank
-                .packed_parameters()
-                .map_err(|error| error.to_string())?;
-            let prefix = expert_source_root(&packed)?;
-            crate::format_references::rehome_split_matrix_format(
-                &mut formats,
-                &packed.gate_up().parameter.id,
-                [
-                    format!("{prefix}.gate_proj.weight"),
-                    format!("{prefix}.up_proj.weight"),
-                ],
-            )?;
-            crate::format_references::rehome_matrix_format(
-                &mut formats,
-                &packed.down().parameter.id,
-                &format!("{prefix}.down_proj.weight"),
-            )?;
-        }
+    for &layer in &args.routed_layers {
+        let bank = source
+            .expert_bank(layer)
+            .map_err(|error| error.to_string())?;
+        let packed = bank
+            .packed_parameters()
+            .map_err(|error| error.to_string())?;
+        let prefix = expert_source_root(&packed)?;
+        crate::format_references::rehome_split_matrix_format(
+            &mut formats,
+            &packed.gate_up().parameter.id,
+            [
+                format!("{prefix}.gate_proj.weight"),
+                format!("{prefix}.up_proj.weight"),
+            ],
+        )?;
+        crate::format_references::rehome_matrix_format(
+            &mut formats,
+            &packed.down().parameter.id,
+            &format!("{prefix}.down_proj.weight"),
+        )?;
     }
     let mut target = args.clone();
     target.quantized_weights = Some(formats.keys().cloned().collect());
@@ -89,17 +87,15 @@ pub fn safetensors_plan(
     let mut common = Vec::new();
     let mut groups = Vec::new();
     let mut routers = std::collections::BTreeSet::new();
-    if args.is_moe() {
-        for layer in 0..dimension(args.num_hidden_layers, "num_hidden_layers")? {
-            let spec = declaration
-                .routed(layer)
-                .map_err(|error| error.to_string())?;
-            routers.insert(spec.selector.weight().id.as_str().to_owned());
-            groups.push(expert_layout_group(
-                &spec.experts,
-                allow_derived_expert_layouts,
-            )?);
-        }
+    for &layer in &args.routed_layers {
+        let spec = declaration
+            .routed(layer)
+            .map_err(|error| error.to_string())?;
+        routers.insert(spec.selector.weight().id.as_str().to_owned());
+        groups.push(expert_layout_group(
+            &spec.experts,
+            allow_derived_expert_layouts,
+        )?);
     }
     for group in declarations.groups() {
         if group.role() == oi_kit_inference_runtime::ParameterRole::ExpertIntermediate {
@@ -738,26 +734,24 @@ pub fn gguf_plan(declaration: &super::Declaration) -> Result<GgufCheckpointPlan,
             ));
         }
     }
-    if args.is_moe() {
-        for layer in 0..dimension(args.num_hidden_layers, "num_hidden_layers")? {
-            let bank = declaration
-                .expert_bank(layer)
-                .map_err(|error| error.to_string())?;
-            let source = bank
-                .packed_parameters()
-                .map_err(|error| error.to_string())?;
-            let block = format!("blk.{layer}");
-            for (field, shape) in [
-                ("ffn_gate_exps.weight", source.unfused_shape()),
-                ("ffn_up_exps.weight", source.unfused_shape()),
-                ("ffn_down_exps.weight", source.down().shape.clone()),
-            ] {
-                tensors.push(gguf_tensor(
-                    format!("{block}.{field}"),
-                    shape,
-                    TensorOperation::Matrix,
-                ));
-            }
+    for &layer in &args.routed_layers {
+        let bank = declaration
+            .expert_bank(layer)
+            .map_err(|error| error.to_string())?;
+        let source = bank
+            .packed_parameters()
+            .map_err(|error| error.to_string())?;
+        let block = format!("blk.{layer}");
+        for (field, shape) in [
+            ("ffn_gate_exps.weight", source.unfused_shape()),
+            ("ffn_up_exps.weight", source.unfused_shape()),
+            ("ffn_down_exps.weight", source.down().shape.clone()),
+        ] {
+            tensors.push(gguf_tensor(
+                format!("{block}.{field}"),
+                shape,
+                TensorOperation::Matrix,
+            ));
         }
     }
     let mut policy = CatalogPolicy::non_strict();

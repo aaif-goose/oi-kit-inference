@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 
 use oi_kit_inference_checkpoint::WeightQuantization;
@@ -108,6 +108,8 @@ pub struct ModelArgs {
     pub rope_scaling: Option<HashMap<String, RopeValue>>,
     /// Exact ordered attention policy for every layer.
     pub attention_schedule: LayerSchedule<AttentionPolicy>,
+    /// Global decoder layers whose feed-forward equation uses routed experts.
+    pub routed_layers: BTreeSet<usize>,
     /// Routed-expert intermediate width.
     pub moe_intermediate_size: i32,
     /// Total routed expert count.
@@ -172,17 +174,22 @@ impl ModelArgs {
     }
 
     /// Returns whether decoder blocks use routed experts.
-    pub const fn is_moe(&self) -> bool {
-        matches!(self.variant, QwenVariant::Qwen3Moe)
+    pub fn is_moe(&self) -> bool {
+        !self.routed_layers.is_empty()
+    }
+
+    /// Whether this global decoder layer uses the routed expert bank.
+    pub fn is_routed_layer(&self, layer: usize) -> bool {
+        self.routed_layers.contains(&layer)
     }
 
     /// Returns the canonical routed observation point for one decoder layer.
     pub fn routed_observation_points(
         &self,
         unit_path: &str,
-        _layer: usize,
+        layer: usize,
     ) -> Option<oi_kit_inference_runtime::RoutedObservationPoints> {
-        self.is_moe().then(|| {
+        self.is_routed_layer(layer).then(|| {
             oi_kit_inference_runtime::RoutedObservationPoints::new(
                 oi_kit_inference_runtime::RoutedBankId::new(0),
                 format!("{unit_path}.mlp"),
@@ -243,7 +250,7 @@ impl Config for ModelArgs {
         self.num_hidden_layers
     }
     fn intermediate_size(&self) -> i32 {
-        if self.is_moe() {
+        if self.routed_layers.len() == self.num_hidden_layers as usize {
             self.moe_intermediate_size
         } else {
             self.intermediate_size
@@ -359,7 +366,39 @@ pub fn model_args_from_text_config_value(
         (Some(value), _) | (_, Some(value)) => Some(value),
         (None, None) => None,
     };
+    let layers = attention_schedule.len();
+    let routed_layers = match (variant, context) {
+        (QwenVariant::Qwen3Moe, TextConfigContext::Standalone) => {
+            #[derive(Deserialize)]
+            struct MoeSchedule {
+                decoder_sparse_step: Option<std::num::NonZeroUsize>,
+                #[serde(default)]
+                mlp_only_layers: BTreeSet<usize>,
+            }
+            let schedule = MoeSchedule::deserialize(value)?;
+            if schedule
+                .mlp_only_layers
+                .last()
+                .is_some_and(|&layer| layer >= layers)
+            {
+                return Err(invalid(
+                    "mlp_only_layers contains an index outside the decoder",
+                ));
+            }
+            let step = schedule.decoder_sparse_step.map_or(1, |step| step.get());
+            (0..layers)
+                .filter(|&layer| {
+                    source.num_experts > 0
+                        && (layer + 1).is_multiple_of(step)
+                        && !schedule.mlp_only_layers.contains(&layer)
+                })
+                .collect()
+        }
+        (QwenVariant::Qwen3Moe, _) => (0..layers).collect(),
+        _ => BTreeSet::new(),
+    };
     let args = ModelArgs {
+        routed_layers,
         variant,
         model_type: canonical_model_type.into(),
         parameter_root: match context {
@@ -641,6 +680,11 @@ pub fn model_args_from_gguf_catalog_with_context(
         } else {
             0
         },
+        routed_layers: if is_moe {
+            (0..layers).collect()
+        } else {
+            BTreeSet::new()
+        },
         norm_topk_prob: is_moe,
         quantization: None,
         quantized_weights: None,
@@ -722,7 +766,13 @@ pub fn prompt_cache_architecture_fingerprint(args: &ModelArgs) -> String {
                 "quantized_weight_configs",
                 quantized_weight_configs.join(";"),
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(
+            (args.variant == QwenVariant::Qwen3Moe
+                && args.routed_layers.len() != args.num_hidden_layers as usize)
+                .then(|| ("routed_layers", format!("{:?}", args.routed_layers))),
+        ),
     )
 }
 
@@ -826,6 +876,17 @@ fn validate_model_args(args: &ModelArgs) -> Result<(), ConfigError> {
         return Err(invalid("Qwen3 requires full attention in every layer"));
     }
     validate_rope_scaling(args.rope_scaling.as_ref())?;
+    if args.num_experts < 0
+        || (args.variant != QwenVariant::Qwen3Moe && args.is_moe())
+        || args
+            .routed_layers
+            .last()
+            .is_some_and(|&i| i >= args.num_hidden_layers as usize)
+    {
+        return Err(invalid(
+            "invalid Qwen routed layer schedule or expert count",
+        ));
+    }
     if args.is_moe() {
         for (name, value) in [
             ("moe_intermediate_size", args.moe_intermediate_size),
@@ -839,7 +900,8 @@ fn validate_model_args(args: &ModelArgs) -> Result<(), ConfigError> {
         if args.num_experts_per_tok > args.num_experts {
             return Err(invalid("num_experts_per_tok exceeds num_experts"));
         }
-    } else if args.intermediate_size <= 0 {
+    }
+    if args.routed_layers.len() < args.num_hidden_layers as usize && args.intermediate_size <= 0 {
         return Err(invalid(format!(
             "intermediate_size must be positive, got {}",
             args.intermediate_size

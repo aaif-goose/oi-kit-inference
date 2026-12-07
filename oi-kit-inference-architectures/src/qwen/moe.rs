@@ -115,17 +115,20 @@ pub(crate) fn execution_topology(
     declaration: &super::Declaration,
 ) -> Result<oi_kit_inference_runtime::execution_topology::TextExecutionTopology, Error> {
     let args = declaration.args();
-    if args.is_moe() {
-        crate::decoder::topology::text_with_scopes(args, declaration.common(), |layer| {
-            let spec = declaration.routed(layer)?;
-            oi_kit_inference_runtime::execution_topology::FeedForwardTopology::from_grouped_specs(
-                &spec.selector,
-                &spec.experts,
-            )
-        })
-    } else {
-        declaration.common().execution_topology(args)
-    }
+    let Some(projections) = declaration.projections() else {
+        return declaration.common().execution_topology(args);
+    };
+    crate::decoder::topology::text_with_scopes(
+        args,
+        declaration.common(),
+        |layer| {
+            match projections.parameters(layer)? {
+            FeedForwardParameters::Dense(spec) => crate::decoder::topology::gated_topology(spec),
+            FeedForwardParameters::Routed(spec) =>
+                oi_kit_inference_runtime::execution_topology::FeedForwardTopology::from_grouped_specs(&spec.selector, &spec.experts),
+        }
+        },
+    )
 }
 
 /// Declares the complete learned selector and packed bank for one routed invocation.
@@ -133,7 +136,7 @@ pub(crate) fn routed_spec(
     args: &ModelArgs,
     layer: usize,
 ) -> Result<oi_kit_inference_nn::RoutedGatedProductSpec, Error> {
-    if !args.is_moe() {
+    if !args.is_routed_layer(layer) {
         return Err(Error::backend(
             "routed Qwen declaration requires Qwen3-MoE args",
         ));
@@ -316,7 +319,7 @@ impl<B: GroupedNeuralBackend> FeedForward<B> {
         layer: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
-        if args.is_moe() {
+        if args.is_routed_layer(layer) {
             RoutedGatedProduct::new(args, layer, context).map(Self::Routed)
         } else {
             Mlp::new(args, layer, context).map(Self::Dense)
@@ -330,7 +333,11 @@ impl<B: GroupedNeuralBackend> FeedForward<B> {
         layer: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
-        RoutedGatedProduct::new_partitioned(global, local, layer, context).map(Self::Routed)
+        if global.is_routed_layer(layer) {
+            RoutedGatedProduct::new_partitioned(global, local, layer, context).map(Self::Routed)
+        } else {
+            Mlp::new(local, layer, context).map(Self::Dense)
+        }
     }
 
     /// Executes through a runtime-owned routed-expert provider.
@@ -616,15 +623,23 @@ impl ModelArgs {
 }
 
 impl FeedForwardParameters {
+    pub(crate) fn declare(args: &ModelArgs, layer: usize) -> Result<Self, Error> {
+        if args.is_routed_layer(layer) {
+            routed_spec(args, layer).map(Self::Routed)
+        } else {
+            crate::decoder::topology::gated_parameters(args, layer).map(Self::Dense)
+        }
+    }
+
     pub(crate) fn prepare(
         global: &ModelArgs,
         local: &ModelArgs,
-        _layer: usize,
+        layer: usize,
         dense: Option<&oi_kit_inference_nn::GatedProductSpec>,
         retained: Option<&Self>,
     ) -> Result<Self, Error> {
         if let Some(parameters) = retained {
-            return match (global.is_moe(), parameters) {
+            return match (global.is_routed_layer(layer), parameters) {
                 (true, Self::Routed(spec)) => Ok(Self::Routed(
                     spec.clone()
                         .with_group_geometry(local.num_experts, local.moe_intermediate_size)?,
@@ -637,7 +652,7 @@ impl FeedForwardParameters {
                 )),
             };
         }
-        if global.is_moe() {
+        if global.is_routed_layer(layer) {
             return Err(Error::backend(
                 "routed Qwen requires retained projection declarations",
             ));

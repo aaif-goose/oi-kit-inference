@@ -3582,7 +3582,7 @@ pub(crate) fn routed_parameter_description(
     config: &impl Config,
     encoding: ParameterEncoding,
     declaration: &DecoderDeclaration,
-    block: impl Fn(usize) -> Result<RoutedBlockParameters, Error>,
+    block: impl Fn(usize) -> Result<Option<RoutedBlockParameters>, Error>,
 ) -> Result<ArchitectureParameterDescription, ParallelPlanError> {
     let invalid = |error: Error| ParallelPlanError::InvalidGroup(error.to_string());
     config.validate_config().map_err(invalid)?;
@@ -3591,7 +3591,10 @@ pub(crate) fn routed_parameter_description(
         .map_err(|error| ParallelPlanError::InvalidGroup(error.to_string()))?;
     let mut groups = Vec::with_capacity(layers);
     for layer in 0..layers {
-        let block = block(layer).map_err(invalid)?;
+        let Some(block) = block(layer).map_err(invalid)? else {
+            groups.push(None);
+            continue;
+        };
         block.parameters.validate().map_err(invalid)?;
         let selector = &block.parameters.selector;
         let bank = &block.parameters.experts;
@@ -3618,7 +3621,7 @@ pub(crate) fn routed_parameter_description(
             ) as usize,
         )?;
         let intermediate = bank.intermediate_dimensions() as usize;
-        groups.push(vec![
+        groups.push(Some(vec![
             encoding.parameter_group(
                 block.selector_name,
                 ParameterRole::Replicated,
@@ -3649,11 +3652,11 @@ pub(crate) fn routed_parameter_description(
                     }
                 },
             )?,
-        ]);
+        ]));
     }
     parameter_description_with_encoding(
         config,
-        &|layer| Ok(Some(groups[layer].clone())),
+        &|layer| Ok(groups[layer].clone()),
         true,
         ParameterConstruction::Decoder(declaration),
         encoding,

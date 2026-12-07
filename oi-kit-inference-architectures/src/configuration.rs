@@ -1101,7 +1101,7 @@ impl SafetensorsModelConfig {
             Self::Lfm2(args) => args.num_experts > 0,
             Self::Lfm3(_) | Self::Lfm3Vl(_) => false,
             Self::NemotronH(args) => args.n_routed_experts > 0,
-            Self::Qwen(args) => args.num_experts > 0,
+            Self::Qwen(args) => args.is_moe(),
             Self::QwenHybrid(args) => args.text.num_experts > 0,
             Self::QwenVl(args) => args.text.num_experts > 0,
             Self::Qwen4Exp(config, _) => config.experts.count > 0,
@@ -1128,7 +1128,7 @@ impl GgufModelConfig {
             Self::Gemma2(_) | Self::Llama(_) | Self::Nanbeige(_) | Self::VoiceChat(_) => false,
             Self::Muse(args) => args.num_experts > 0,
             Self::NemotronH(args) => args.n_routed_experts > 0,
-            Self::Qwen(args) => args.num_experts > 0,
+            Self::Qwen(args) => args.is_moe(),
             Self::QwenHybrid(args) => args.text.num_experts > 0,
             Self::Qwen4Exp(plan) => plan.text_plan().config().experts.count > 0,
         }

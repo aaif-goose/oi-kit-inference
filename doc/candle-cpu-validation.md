@@ -71,6 +71,46 @@ into `ModelRuntime` using `PreparedTextDriver`, and observe the completed `prefi
 outputs at `MODEL_LOGITS_OBSERVATION_PATH`. Compare the prefill tensor to
 `all_prefill_logits` and the decode rows to `logits[1:]` in the reference output.
 
+## Qwen3-MoE mixed feed-forward layers
+
+The BF16 SafeTensors fixture `tiny-random/qwen3-moe` at revision
+`10a349dcb488b10c27aa4a3c1dbefb74c41565c3` has two decoder layers and
+`decoder_sparse_step = 2`. Layer 0 uses dense SwiGLU, and layer 1 routes each
+token to two of eight experts. The shared fixture downloader verifies the
+weight digest before comparison.
+
+Candle CPU and Transformers 4.57.6 with PyTorch 2.8.0, BF16 and eager CPU
+attention produce greedy IDs `[34199, 3563, 2330, 64674, 103809]`. The
+comparison covers all 151,936 logits at nine prefill positions and four
+cached decode positions. Fully resident, one-layer host-windowed and
+disk-streamed execution meet the BF16 thresholds above.
+
+| Rows | Maximum relative L2 | Minimum cosine | Minimum top-five overlap |
+| --- | ---: | ---: | ---: |
+| Prefill | 0.005185 | 0.999987 | 4/5 |
+| Cached decode | 0.006817 | 0.999977 | 5/5 |
+
+Generate the reference outside the repository with the pinned Python packages.
+
+```sh
+ROOT=/private/tmp/qwen3-moe-mixed
+python oi-kit-inference-evaluation/scripts/download_component_fixture.py "$ROOT" --model qwen3-moe-mixed
+python oi-kit-inference-evaluation/scripts/prefill_reference.py \
+  "$ROOT/provenance.json" "$ROOT/reference.json" --dtype bfloat16 \
+  --all-prefill-positions --tokens 1,3,2,5,8,13,21,34,55 --decode 34199,3563,2330,64674
+```
+
+For the Candle comparison, load the verified directory with
+`PreparedTextModel` and `CandleBackendFactory` on `cpu:0`. Use the prompt
+IDs above and request five greedy tokens. Capture `FullTensor` at
+`MODEL_LOGITS_OBSERVATION_PATH` with `generate_observed`, comparing the
+first tensor to `all_prefill_logits` and the following tensors to
+`logits[1:]`. The fixture supplies no chat template. For the chat session,
+set a caller template such as `{{ messages[0].content }}` and pass
+`PreparedChatInput::TokenIds`. The two bounded placements use 128 MiB
+each for device and host weights, with one unit of lookahead and a queue
+of one for disk streaming.
+
 ## Metal placement
 
 Use the [Candle backend example](../oi-kit-inference-backend-candle/README.md) with

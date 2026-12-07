@@ -3168,7 +3168,7 @@ impl EligibleConfig<'_> {
                 }
             }
             Self::Qwen(args, declaration) if args.is_moe() => {
-                for layer in 0..self.unit_count()? {
+                for &layer in &args.routed_layers {
                     let expert = crate::qwen::expert_recipes(source, declaration, layer)?;
                     extend(
                         oi_kit_inference_checkpoint::expert::gated_product_materialization_recipes(
@@ -3764,7 +3764,13 @@ impl EligibleConfig<'_> {
             }
             Self::Qwen(_, declaration) => {
                 let mut shapes = BTreeMap::new();
-                insert_declared_linear_shapes(&mut shapes, declaration.common().as_ref())?;
+                insert_declared_linear_shapes(
+                    &mut shapes,
+                    declaration
+                        .common_with_dense()
+                        .map_err(|e| e.to_string())?
+                        .as_ref(),
+                )?;
                 for bank in declaration
                     .expert_banks()
                     .map_err(|e| e.to_string())?
