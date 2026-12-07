@@ -506,6 +506,9 @@ pub(super) fn qk_matmul_metal(
         (Dtype::Float32, NativeQuantizationFormat::GgufQ4K) => {
             Some((&Q4K_F32_MATMUL_KERNEL, &Q4K_STEEL_MATMUL_KERNEL))
         }
+        (Dtype::Float32, NativeQuantizationFormat::GgufQ5K) => {
+            Some((&Q5K_F32_MATMUL_KERNEL, &Q5K_STEEL_MATMUL_KERNEL))
+        }
         (Dtype::Float32, NativeQuantizationFormat::GgufQ6K) => {
             Some((&Q6K_F32_MATMUL_KERNEL, &Q6K_STEEL_MATMUL_KERNEL))
         }

@@ -59,6 +59,8 @@ thread_local! {
     static Q5K_LINEAR_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q5K_BATCH_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q5K_MATMUL_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    static Q5K_F32_MATMUL_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    static Q5K_STEEL_MATMUL_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q6K_WIDE_OUTPUT_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q6K_LINEAR_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q6K_BATCH_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };

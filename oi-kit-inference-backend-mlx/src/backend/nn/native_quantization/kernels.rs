@@ -498,6 +498,7 @@ pub(super) fn qk_f32_matmul_kernel(
 ) -> Result<MetalKernel, Exception> {
     let prefix = match format {
         NativeQuantizationFormat::GgufQ4K => "native_q4k_f32_matmul",
+        NativeQuantizationFormat::GgufQ5K => "native_q5k_f32_matmul",
         NativeQuantizationFormat::GgufQ6K => "native_q6k_f32_matmul",
         _ => {
             return Err(Exception::custom(format!(
@@ -552,25 +553,7 @@ fn qk_matmul_header(
         ),
         NativeQuantizationFormat::GgufQ5K => (
             Q5_K_BLOCK_BYTES,
-            concat!(
-                "uint group = chunk_in_block >> 1u;",
-                "uint scale; uint minv;",
-                "if (group < 4u) {",
-                " scale = uint(weight[base + 4u + group]) & 63u;",
-                " minv = uint(weight[base + 8u + group]) & 63u;",
-                "} else {",
-                " scale = (uint(weight[base + 8u + group]) & 15u) | ((uint(weight[base + group]) >> 6u) << 4u);",
-                " minv = (uint(weight[base + 8u + group]) >> 4u) | ((uint(weight[base + 4u + group]) >> 6u) << 4u);",
-                "}",
-                "float d = qk_half(weight, base); float dm = qk_half(weight, base + 2u);",
-                "for (uint j = 0u; j < 16u; ++j) {",
-                " uint i = (chunk_in_block * 16u + j) & 31u;",
-                " uint packed = uint(weight[base + 48u + (group >> 1u) * 32u + i]);",
-                " uint q = (group & 1u) == 0u ? (packed & 15u) : (packed >> 4u);",
-                " q |= ((uint(weight[base + 16u + i]) >> group) & 1u) << 4u;",
-                " values[j] = half(d * float(scale) * float(q) - dm * float(minv));",
-                "}"
-            ),
+            include_str!("q5k_dequantize.metal"),
         ),
         NativeQuantizationFormat::GgufQ6K if vectorized => (
             Q6_K_BLOCK_BYTES,
