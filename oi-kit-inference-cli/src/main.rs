@@ -3887,13 +3887,21 @@ mod tests {
         let text_matches = super::cli_command()
             .try_get_matches_from(["oi-kit-inference"].into_iter().chain(controls))
             .unwrap();
-        let audio_matches = super::cli_command()
-            .try_get_matches_from(
-                ["oi-kit-inference", "audio", "realtime"]
-                    .into_iter()
-                    .chain(controls),
+        let parse_file_realtime = |args: &[&str]| {
+            super::cli_command().try_get_matches_from(
+                [
+                    "oi-kit-inference",
+                    "audio",
+                    "realtime",
+                    "--input",
+                    "input.wav",
+                    "--no-playback",
+                ]
+                .into_iter()
+                .chain(args.iter().copied()),
             )
-            .unwrap();
+        };
+        let audio_matches = parse_file_realtime(&controls).unwrap();
         let text_common = super::common::CommonOptions::from_arg_matches(&text_matches).unwrap();
         let audio_common = super::common::CommonOptions::from_arg_matches(
             audio_matches
@@ -3908,34 +3916,25 @@ mod tests {
             text_common.weight_transformation().unwrap(),
             audio_common.weight_transformation().unwrap()
         );
-        let audio = super::cli_command()
-            .try_get_matches_from([
-                "oi-kit-inference",
-                "audio",
-                "realtime",
-                "--list-audio-devices",
-            ])
-            .unwrap();
-        assert_eq!(
-            audio.subcommand_matches("audio").unwrap().subcommand_name(),
-            Some("realtime")
-        );
-        assert!(<super::CliCommand as clap::FromArgMatches>::from_arg_matches(&audio).is_ok());
-        let audio = super::cli_command()
-            .try_get_matches_from([
-                "oi-kit-inference",
-                "audio",
-                "realtime",
-                "--config",
-                "voicechat.json",
-                "--input",
-                "input.wav",
-                "--offline",
-                "--no-playback",
-                "--quantize",
-                "8",
-            ])
-            .unwrap();
+        #[cfg(feature = "system-audio")]
+        {
+            let audio = super::cli_command()
+                .try_get_matches_from([
+                    "oi-kit-inference",
+                    "audio",
+                    "realtime",
+                    "--list-audio-devices",
+                ])
+                .unwrap();
+            assert_eq!(
+                audio.subcommand_matches("audio").unwrap().subcommand_name(),
+                Some("realtime")
+            );
+            assert!(<super::CliCommand as clap::FromArgMatches>::from_arg_matches(&audio).is_ok());
+        }
+        let audio =
+            parse_file_realtime(&["--config", "voicechat.json", "--offline", "--quantize", "8"])
+                .unwrap();
         assert_eq!(
             audio.subcommand_matches("audio").unwrap().subcommand_name(),
             Some("realtime")
@@ -3943,36 +3942,23 @@ mod tests {
         assert!(super::cli_command()
             .try_get_matches_from(["oi-kit-inference", "audio", "realtime", "--offline"])
             .is_err());
-        assert!(super::cli_command()
-            .try_get_matches_from([
-                "oi-kit-inference",
-                "audio",
-                "realtime",
-                "--config",
-                "voicechat.json",
-                "--layerwise-host",
-            ])
-            .is_err());
-        assert!(super::cli_command()
-            .try_get_matches_from([
-                "oi-kit-inference",
-                "audio",
-                "realtime",
-                "--config",
-                "voicechat.json",
-                "--layerwise-host",
-                "--backbone-device-bytes",
-                "1048576",
-                "--backbone-host-bytes",
-                "1048576",
-                "--speech-device-bytes",
-                "1048576",
-                "--speech-host-bytes",
-                "1048576",
-                "--quantize",
-                "8",
-            ])
-            .is_ok());
+        assert!(parse_file_realtime(&["--config", "voicechat.json", "--layerwise-host"]).is_err());
+        assert!(parse_file_realtime(&[
+            "--config",
+            "voicechat.json",
+            "--layerwise-host",
+            "--backbone-device-bytes",
+            "1048576",
+            "--backbone-host-bytes",
+            "1048576",
+            "--speech-device-bytes",
+            "1048576",
+            "--speech-host-bytes",
+            "1048576",
+            "--quantize",
+            "8",
+        ])
+        .is_ok());
         assert!(super::cli_command()
             .try_get_matches_from(["oi-kit-inference", "hello"])
             .is_err());

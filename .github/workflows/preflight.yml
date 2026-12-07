@@ -23,7 +23,7 @@ jobs:
       - name: Check the Candle CPU facade
         run: cargo check --locked -p oi-kit-inference --no-default-features --features candle,image,audio,tensor-capture
       - name: Test Candle CPU through the CLI and facade
-        run: cargo test --locked -p oi-kit-inference-cli --no-default-features --features candle,vision,realtime --test decisions
+        run: cargo test --locked -p oi-kit-inference-cli --no-default-features --features candle,vision,realtime --bin oi-kit-inference --test decisions
 
   native:
     name: ${{ matrix.suite == 'portable' && 'Portable workspace' || format('Native {0}', matrix.suite) }}
