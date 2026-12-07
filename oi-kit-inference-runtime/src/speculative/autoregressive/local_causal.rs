@@ -79,6 +79,16 @@ where
         })
     }
 
+    fn prefix_spans(
+        input: &mut Self::Input,
+        context: Self::Context<'_>,
+    ) -> Option<Box<crate::speculative::prompt_cache::PrefixPrefill<Self::Input>>> {
+        if context.target_observer().is_some() {
+            return None;
+        }
+        input.speculative_prefix.take()
+    }
+
     fn empty(
         model: &mut Self::Model,
         pass: AutoregressivePass,

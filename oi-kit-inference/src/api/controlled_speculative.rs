@@ -209,6 +209,14 @@ where
                     .flatten()
                     .map(|draft| (target, draft))
             });
+        #[cfg(feature = "tensor-capture")]
+        let request = {
+            let mut request = request;
+            if options.activations.is_some() || options.capture.is_some() {
+                request.prefix_cache = None;
+            }
+            request
+        };
         let mut failure = None;
         let driver = oi_kit_inference_runtime::speculative::DriveControlledSpeculation::new(
             super::loaded::source_request_scheduler(&request),

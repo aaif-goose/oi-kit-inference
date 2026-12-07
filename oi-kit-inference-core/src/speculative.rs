@@ -482,6 +482,8 @@ impl AttentionReadTraffic {
 /// Statistics collected from one speculative sequence.
 #[derive(Debug, Clone, Default)]
 pub struct SpeculativeStats {
+    /// Prompt tokens restored from a settled target and draft prefix.
+    cached_prompt_tokens: usize,
     attention_read_traffic: AttentionReadTraffic,
     /// Relationship between the request's target and draft execution placements.
     execution_topology: SpeculativeExecutionTopology,
@@ -587,6 +589,11 @@ impl SpeculativeStats {
     pub const fn execution_topology(&self) -> SpeculativeExecutionTopology {
         self.execution_topology
     }
+    /// Prompt tokens restored from a settled prefix without target evaluation.
+    pub const fn cached_prompt_tokens(&self) -> usize {
+        self.cached_prompt_tokens
+    }
+
     /// Target tokens evaluated.
     pub const fn target_tokens(&self) -> usize {
         self.target_tokens
@@ -811,6 +818,8 @@ impl SpeculativeTelemetry for () {
 /// Backend-owned first-token output and assistant seed state.
 #[derive(Debug)]
 pub struct SpeculativePrefill<State, Logits> {
+    cached_tokens: usize,
+
     /// Opaque logits used by the selected backend sampler.
     logits: Logits,
     /// Backend state from which the first proposal round begins.
@@ -823,10 +832,22 @@ impl<State, Logits> SpeculativePrefill<State, Logits> {
     /// Creates a backend-owned prefill result.
     pub const fn new(logits: Logits, state: State, evaluated_tokens: usize) -> Self {
         Self {
+            cached_tokens: 0,
             logits,
             state,
             evaluated_tokens,
         }
+    }
+
+    /// Records prompt tokens restored without evaluation.
+    pub fn with_cached_tokens(mut self, count: usize) -> Self {
+        self.cached_tokens = count;
+        self
+    }
+
+    /// Prompt tokens restored without evaluation.
+    pub fn cached_tokens(&self) -> usize {
+        self.cached_tokens
     }
 
     /// Decomposes the prefill into logits, proposal seed state, and evaluated-token count.
@@ -5115,6 +5136,7 @@ where
                     }
                 };
                 telemetry.record(&mut stats);
+                stats.cached_prompt_tokens = prefill.cached_tokens;
                 stats.target_tokens = prefill.evaluated_tokens;
                 let mut lifecycle = SpeculativeRequestLifecycle::new();
                 lifecycle
@@ -5223,7 +5245,7 @@ where
                 )?;
                 runtime.install_committed_state(sampler, constraint, sequence);
                 Ok::<_, SpeculativeDriverError<E::Error>>((
-                    prefill.evaluated_tokens,
+                    (prefill.evaluated_tokens, prefill.cached_tokens),
                     prefill.state,
                     target_randomness,
                     reason,
@@ -5251,7 +5273,8 @@ where
             };
             stats.submission_to_first_token = Some(submission_to_first_token);
             telemetry.record(&mut stats);
-            stats.target_tokens = evaluated_tokens;
+            stats.cached_prompt_tokens = evaluated_tokens.1;
+            stats.target_tokens = evaluated_tokens.0;
             stats.scheduler_turns = 1;
             stats.emitted_tokens = 1;
             let lifecycle = if cancelled {
@@ -6286,11 +6309,11 @@ mod tests {
         {
             self.activations.push(("prefill", self.origin));
             cache.extend_from_slice(&input);
-            Ok(SpeculativePrefill {
-                logits: vec![0.0, 1.0],
-                state: cache.len(),
-                evaluated_tokens: input.len(),
-            })
+            Ok(SpeculativePrefill::new(
+                vec![0.0, 1.0],
+                cache.len(),
+                input.len(),
+            ))
         }
 
         fn begin_proposal<'a>(

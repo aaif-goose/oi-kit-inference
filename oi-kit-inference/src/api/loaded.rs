@@ -546,10 +546,11 @@ impl<
         if self.prompt_cache_store.is_some() {
             return Err(PreparedChatError::Backend(oi_kit_inference_core::BackendFailure::from_error(
                 std::io::Error::new(std::io::ErrorKind::Unsupported,
-                    "automatic prompt-cache publication is not admitted by speculative execution; remove the store first"))));
+                    "the attached target-only prompt store cannot restore draft state; configure the planned model’s speculative prompt cache instead"))));
         }
         let scheduler = source_request_scheduler(&request);
         let SourceRequest {
+            prefix_cache,
             drafting,
             limits,
             started: _,
@@ -582,6 +583,10 @@ impl<
                 && self.runtime.session().decoding_capabilities().speculation,
             matches!(drafting, oi_kit_inference_core::SpeculativeDraft::Target),
             mode,
+            prefix_cache.as_ref().filter(|_| {
+                self.runtime.session().generation_score_kind()
+                    == oi_kit_inference_core::refinement::PredictionScoreKind::CausalConditional
+            }),
         )?;
         let output = crate::runtime::speculative::execute_speculative_batch(
             &mut self.runtime,
@@ -635,6 +640,7 @@ impl<
             shared,
             matches!(drafting, oi_kit_inference_core::SpeculativeDraft::Target),
             mode,
+            None,
         )?;
         crate::runtime::speculative::execute_speculative_batch(
             &mut self.runtime,
@@ -653,10 +659,16 @@ impl<
         shared_backbone: bool,
         target_only: bool,
         mode: OutputMode,
+        prefix_cache: Option<
+            &oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache,
+        >,
     ) -> Result<
         Vec<SpeculativeGenerationLane<'a, S::Prompt, PreparedChatSpeculativeConstraint>>,
         PreparedChatError,
-    > {
+    >
+    where
+        B: SpeculativeBatchBackend<S>,
+    {
         use oi_kit_inference_core::run_preparation::TextPreparationStage as Stage;
         // One vote for the entire batch: a failure in a later lane must not leave
         // peers waiting for a per-lane vote or executing an earlier lane.
@@ -715,15 +727,20 @@ impl<
                     control_handle,
                 )| {
                     let prompt = match input {
-                        PreparedChatInput::TokenIds { token_ids, .. } => {
-                            S::prepare_text_prompt(self.runtime.backend(), token_ids).map_err(
-                                |error| {
-                                    PreparedChatError::Backend(
-                                        oi_kit_inference_core::BackendFailure::from_error(error),
-                                    )
-                                },
-                            )?
+                        PreparedChatInput::TokenIds { token_ids, .. } => match prefix_cache {
+                            Some(cache) => B::prepare_prefix_prompt(
+                                self.runtime.backend(),
+                                &self.session_identity,
+                                cache,
+                                token_ids,
+                            ),
+                            None => S::prepare_text_prompt(self.runtime.backend(), token_ids),
                         }
+                        .map_err(|error| {
+                            PreparedChatError::Backend(
+                                oi_kit_inference_core::BackendFailure::from_error(error),
+                            )
+                        })?,
                         PreparedChatInput::PreparedInput { prompt, .. } => prompt,
                         PreparedChatInput::RenderedPrompt(_) => {
                             unreachable!("host preparation tokenized the prompt")

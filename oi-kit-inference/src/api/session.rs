@@ -12,6 +12,7 @@ use oi_kit_inference_core::{
     DraftingPlan, GenerationOutput, RealizedDrafting, SemanticEvent, SpeculativeDraft,
     SpeculativeStats,
 };
+use oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache;
 use std::{
     borrow::{Borrow, BorrowMut},
     marker::PhantomData,
@@ -22,10 +23,24 @@ use std::{
 pub struct GenerationStats {
     /// Present when a retained speculative executor ran, including an early cancellation.
     pub drafting: Option<SpeculativeStats>,
-    /// Present for bounded plain-text prefix reuse.
+    /// Diagnostics from the target-only serialized prompt store.
     pub prompt_cache: Option<super::PromptCacheStats>,
     /// Largest completed plain-text prefill chunk, if its size is known.
     pub prefill_chunk_tokens: Option<usize>,
+}
+
+impl GenerationStats {
+    /// Number of exact input tokens restored across either generation path.
+    pub fn cached_prompt_tokens(&self) -> usize {
+        self.drafting.as_ref().map_or_else(
+            || {
+                self.prompt_cache
+                    .as_ref()
+                    .map_or(0, |cache| cache.reused_tokens)
+            },
+            |draft| draft.cached_prompt_tokens(),
+        )
+    }
 }
 
 /// A target-only source, requiring no speculative backend implementation.
@@ -43,6 +58,7 @@ pub struct PlannedModel<
     M = LoadedModel<B, I>,
 > {
     model: M,
+    prefix_cache: Option<SpeculativePromptCache>,
     drafting: S,
     drafting_plan: Option<DraftingPlan>,
     options: Option<SpeculationOptions>,
@@ -65,6 +81,7 @@ impl<
             drafting,
             drafting_plan: Some(plan),
             options: None,
+            prefix_cache: None,
             backend: PhantomData,
         }
     }
@@ -151,8 +168,15 @@ impl<
     pub fn model_mut(&mut self) -> &mut LoadedModel<B, I> {
         self.model.borrow_mut()
     }
+    /// Sets the byte ceiling for settled native speculative prefix snapshots.
+    pub fn set_speculative_prompt_cache_bytes(&mut self, bytes: u64) {
+        self.prefix_cache = (bytes > 0).then(|| SpeculativePromptCache::new(bytes));
+    }
     /// Borrows target and source for resource inspection.
     pub fn parts_mut(&mut self) -> (&mut LoadedModel<B, I>, &mut S) {
+        if let Some(cache) = &self.prefix_cache {
+            cache.clear();
+        }
         (self.model.borrow_mut(), &mut self.drafting)
     }
     /// Releases drafting resources and keeps a target-only owner. This projection
@@ -163,6 +187,7 @@ impl<
             drafting: NoDrafting,
             drafting_plan: Some(DraftingPlan::Disabled),
             options: None,
+            prefix_cache: None,
             backend: PhantomData,
         }
     }
@@ -203,8 +228,13 @@ where
             }
         };
         let limits = self.drafting_options()?;
-        self.drafting
-            .generate(self.model.borrow_mut(), request, limits, started)
+        self.drafting.generate(
+            self.model.borrow_mut(),
+            request,
+            limits,
+            started,
+            self.prefix_cache.clone(),
+        )
     }
 }
 
@@ -242,6 +272,7 @@ impl<
             drafting: NoDrafting,
             drafting_plan: None,
             options: None,
+            prefix_cache: None,
             backend: PhantomData,
         }
     }
@@ -252,6 +283,7 @@ impl<
             drafting: NoDrafting,
             drafting_plan: None,
             options: None,
+            prefix_cache: None,
             backend: PhantomData,
         }
     }
@@ -280,6 +312,7 @@ impl<
             drafting,
             drafting_plan: None,
             options,
+            prefix_cache: None,
             backend: PhantomData,
         }
     }
@@ -299,8 +332,10 @@ fn with_source<'a, P, D, F>(
     drafting: SpeculativeDraft<'a, D>,
     limits: Option<SpeculationOptions>,
     started: std::time::Instant,
+    prefix_cache: Option<SpeculativePromptCache>,
 ) -> SourceRequest<'a, P, D, F> {
     SourceRequest {
+        prefix_cache,
         request,
         drafting,
         limits,
@@ -319,6 +354,7 @@ trait Source<
         request: GenerationRequest<'_, I::Prompt, F>,
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
+        prefix_cache: Option<SpeculativePromptCache>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError>;
 }
 impl<B, I> Source<B, I> for NoDrafting
@@ -333,6 +369,7 @@ where
         request: GenerationRequest<'_, I::Prompt, F>,
         _limits: Option<SpeculationOptions>,
         started: std::time::Instant,
+        _prefix_cache: Option<SpeculativePromptCache>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
         model.generate_request(request, started)
     }
@@ -348,9 +385,16 @@ where
         request: GenerationRequest<'_, I::Prompt, F>,
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
+        prefix_cache: Option<SpeculativePromptCache>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
         model
-            .generate_speculative_request(with_source(request, self.reborrow(), limits, started))
+            .generate_speculative_request(with_source(
+                request,
+                self.reborrow(),
+                limits,
+                started,
+                prefix_cache,
+            ))
             .map(speculative_output)
     }
 }
@@ -366,10 +410,17 @@ where
         request: GenerationRequest<'_, I::Prompt, F>,
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
+        prefix_cache: Option<SpeculativePromptCache>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
         match self.as_speculative_draft() {
             Some(drafting) => model
-                .generate_speculative_request(with_source(request, drafting, limits, started))
+                .generate_speculative_request(with_source(
+                    request,
+                    drafting,
+                    limits,
+                    started,
+                    prefix_cache,
+                ))
                 .map(speculative_output),
             None => model.generate_request(request, started),
         }
@@ -652,6 +703,7 @@ where
             options,
             limits,
             started,
+            self.prefix_cache.clone(),
             drive,
         )
     }
@@ -706,6 +758,7 @@ trait ControlSource<
         options: GenerationControlOptions,
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
+        prefix_cache: Option<SpeculativePromptCache>,
         drive: D,
     ) -> Result<GenerationOutput<GenerationStats>, SessionControlError>
     where
@@ -728,6 +781,7 @@ where
         options: GenerationControlOptions,
         _limits: Option<SpeculationOptions>,
         started: std::time::Instant,
+        _prefix_cache: Option<SpeculativePromptCache>,
         drive: D,
     ) -> Result<GenerationOutput<GenerationStats>, SessionControlError>
     where
@@ -882,6 +936,7 @@ where
         options: GenerationControlOptions,
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
+        prefix_cache: Option<SpeculativePromptCache>,
         drive: D,
     ) -> Result<GenerationOutput<GenerationStats>, SessionControlError>
     where
@@ -916,7 +971,7 @@ where
         }
         let mut caller_failure = None;
         let result = model.with_controlled_speculative(
-            with_source(request, self.reborrow(), limits, started),
+            with_source(request, self.reborrow(), limits, started, prefix_cache),
             oi_kit_inference_runtime::speculative::ControlledSpeculativeOptions {
                 trace_limits: options.trace_limits,
                 #[cfg(feature = "tensor-capture")]
@@ -963,6 +1018,7 @@ where
         options: GenerationControlOptions,
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
+        prefix_cache: Option<SpeculativePromptCache>,
         drive: D,
     ) -> Result<GenerationOutput<GenerationStats>, SessionControlError>
     where
@@ -970,8 +1026,24 @@ where
         D: FnOnce(&mut GenerationControl<'_, '_, B, I>) -> Result<(), SessionControlError>,
     {
         match self.as_speculative_draft() {
-            Some(mut draft) => draft.controlled(model, request, options, limits, started, drive),
-            None => NoDrafting.controlled(model, request, options, limits, started, drive),
+            Some(mut draft) => draft.controlled(
+                model,
+                request,
+                options,
+                limits,
+                started,
+                prefix_cache,
+                drive,
+            ),
+            None => NoDrafting.controlled(
+                model,
+                request,
+                options,
+                limits,
+                started,
+                prefix_cache,
+                drive,
+            ),
         }
     }
 }

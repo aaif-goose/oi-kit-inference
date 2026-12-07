@@ -198,6 +198,17 @@ impl<M: InstalledSpeculationPrimitives> AutoregressiveMechanisms for M {
     fn logits_snapshot_estimate(logits: &Self::Logits) -> Option<SnapshotEstimate> {
         M::logits_estimate(logits)
     }
+    fn prefix_spans(
+        input: &mut Self::Input,
+        context: Self::Context<'_>,
+    ) -> Option<Box<crate::speculative::prompt_cache::PrefixPrefill<Self::Input>>> {
+        if context.target_observer().is_some() || M::Capture::partition_binding(&context).is_some()
+        {
+            return None;
+        }
+        input.speculative_prefix.take()
+    }
+
     fn empty(
         model: &mut Self::Model,
         pass: AutoregressivePass,

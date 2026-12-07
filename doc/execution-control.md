@@ -3157,3 +3157,13 @@ serves ordinary and controlled generation; retained events account for the
 rejected arguments and diagnostic. Cancellation and incomplete or malformed
 framing remain distinct from a schema rejection. Voice-chat tool batches retain
 their existing all-valid-calls publication contract and reject invalid batches.
+
+### Speculative prompt reuse
+
+A planned model can retain settled plain-text prefix snapshots across independent
+requests with `set_speculative_prompt_cache_bytes`. Controlled and uninterrupted
+generation restore the same target and draft frontier before evaluating the
+suffix. Sampling, constraints and request budgets start fresh. The cache retains
+only model state with a known byte bound. Requests with activation instrumentation
+execute the full prefill to deliver their observations. Partitioned execution
+also uses full prefill because prefix admission and eviction are local.

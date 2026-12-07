@@ -108,24 +108,23 @@ Use `reasoning_effort` with checkpoints whose templates support the requested le
 Omit `store` or send `store: false`. Requesting stored completions or an unsupported
 reasoning effort returns a client error.
 
-When a plan selects speculative drafting, the server uses the selected drafter.
-Use `--speculative-draft-tokens 0` for target-only generation with prefix reuse.
-For eligible target-only requests, the automatic planner sizes the shared
-in-memory prompt cache each time it selects a model. After reserving the
-planner’s memory headroom and the larger of the selected model’s forecast
-loading and generation peaks, the cache can use one quarter of the remaining
-host memory. CPU and unified-memory execution share the model’s memory pool;
-on discrete accelerators, the cache uses the separate host pool. The budget
-is a ceiling and memory is allocated as prefixes are saved.
+When a plan selects speculative drafting, follow-up requests can reuse plain-text
+prefixes with the drafter enabled. The server retains settled target and draft
+state together. Clients send the full message history on every request. Usage
+reports the number of input tokens actually restored in
+`prompt_tokens_details.cached_tokens`, including in the final streaming usage
+chunk when requested.
 
-The server prints the budget when it loads a model. Preview it without loading
-weights with `serve --model MODEL --auto plan` (see `prompt_cache_bytes`).
-A model switch resizes the shared store and can evict older prefixes.
-Manual planning or missing memory observations use a 256 MiB fallback.
-Set `--prompt-cache-bytes BYTES` to override the automatic ceiling, or zero to
-disable caching. Clients continue sending the full history. The server restores
-the longest compatible retained prefix and prefills the suffix. Usage includes `prompt_tokens_details.cached_tokens` in JSON
-responses and in the final usage chunk when streaming.
+The automatic planner sets a per-model byte ceiling after reserving memory for
+loading and generation. Target-only snapshots use host memory. Speculative
+snapshots also need room on their execution devices and are released when the
+server unloads the model. The cache allocates storage as prefixes are saved.
+
+The server prints its budget on load. Preview it with
+`serve --model MODEL --auto plan` and inspect `prompt_cache_bytes`.
+Set `--prompt-cache-bytes BYTES` to override the ceiling, or zero to disable
+reuse. Manual planning uses a 256 MiB fallback. Use
+`--speculative-draft-tokens 0` to select target-only generation.
 
 Set `stream` to `true` for incremental server-sent events. For example:
 

@@ -18,6 +18,7 @@ pub use host_sampling::HostSpeculativeSampling;
 mod sampling;
 pub use sampling::{InstalledSpeculativeSampling, SamplingContext};
 mod conditioned;
+pub mod prompt_cache;
 pub use conditioned::{
     ConditionedAssistant, ConditionedAssistantExecutor, ConditionedContextObservation,
     ConditionedTargetOutput, EXTERNAL_ASSISTANT_PROPOSAL_LOGITS_OBSERVATION_PATH,

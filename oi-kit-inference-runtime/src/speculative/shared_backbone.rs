@@ -721,25 +721,44 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
         {
             self.execution_started = true;
         }
-        let (output, count) = execution::prefill_observed::<M>(
-            self.model,
-            &input.input,
+        let mut prompt = input.input;
+        let fragments = M::prefix_spans(&mut prompt, context);
+        #[cfg(feature = "tensor-capture")]
+        let fragments = fragments.filter(|_| self.observer.is_none());
+        let (logits, count, reused) = super::prompt_cache::prefill_causal(
+            prompt,
+            fragments,
             cache,
-            context,
-            #[cfg(feature = "tensor-capture")]
-            self.observer.as_mut().map(|observer| {
-                &mut **observer as &mut dyn crate::inspection::SpeculativeActivationObserver<_, _>
-            }),
-            #[cfg(not(feature = "tensor-capture"))]
-            None,
+            |span, cache| {
+                let (output, count) = execution::prefill_observed::<M>(
+                    self.model,
+                    span,
+                    cache,
+                    context,
+                    #[cfg(feature = "tensor-capture")]
+                    self.observer.as_mut().map(|observer| {
+                        &mut **observer
+                            as &mut dyn crate::inspection::SpeculativeActivationObserver<_, _>
+                    }),
+                    #[cfg(not(feature = "tensor-capture"))]
+                    None,
+                )?;
+                if count == 0 {
+                    return Err(M::invalid(
+                        "shared-backbone drafting requires a nonempty prompt",
+                    ));
+                }
+                Ok((M::logits(&output, count - 1, context)?, count))
+            },
+            |saved, cache| {
+                *cache = M::restore(saved, context)?;
+                Ok(())
+            },
+            |cache| Some(M::estimate_state(cache)?.retained_bytes),
+            M::checkpoint,
         )?;
-        if count == 0 {
-            return Err(M::invalid(
-                "shared-backbone drafting requires a nonempty prompt",
-            ));
-        }
         Ok(SpeculativePrefill::new(
-            M::logits(&output, count - 1, context)?,
+            logits,
             SharedBackboneSeed {
                 randomness: input.randomness,
                 refinement_randomness: input.refinement_randomness,
@@ -749,7 +768,8 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
                 refinement: None,
             },
             count,
-        ))
+        )
+        .with_cached_tokens(reused))
     }
 
     fn begin_proposal<'context>(

@@ -666,12 +666,14 @@ where
             SpeculativeExecutor::prefill(self, input, cache, context)
         };
         prefill.map(|prefill| {
+            let cached_tokens = prefill.cached_tokens();
             let (logits, state, target_tokens) = prefill.into_parts();
             SpeculativePrefill::new(
                 logits,
                 DynGenerationTargetState(Box::new(state)),
                 target_tokens,
             )
+            .with_cached_tokens(cached_tokens)
         })
     }
 

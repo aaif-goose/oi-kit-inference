@@ -169,6 +169,7 @@ pub const EMBEDDED_VERIFICATION_LOGITS_PATH: &str = "embedded_prediction.verific
 
 /// Production-carried observers for architecture-owned embedded prediction boundaries.
 pub struct EmbeddedPredictionObservers<T, L, E> {
+    explicit: bool,
     tensors: Box<dyn crate::ActivationObserver<T, E>>,
     logits: Box<dyn crate::ActivationObserver<L, E>>,
     internal: Option<Box<dyn SpeculativeActivationObserver<T, E>>>,
@@ -181,10 +182,15 @@ impl<T, L, E> EmbeddedPredictionObservers<T, L, E> {
         logits: impl crate::ActivationObserver<L, E> + 'static,
     ) -> Self {
         Self {
+            explicit: true,
             tensors: Box::new(tensors),
             logits: Box::new(logits),
             internal: None,
         }
+    }
+
+    pub(crate) fn is_observed(&self) -> bool {
+        self.explicit || self.internal.is_some()
     }
 
     /// Adds explicitly admitted internal phase instrumentation. Existing outer
@@ -258,6 +264,9 @@ impl<T, L, E> EmbeddedPredictionObservers<T, L, E> {
 
 impl<T, L, E> Default for EmbeddedPredictionObservers<T, L, E> {
     fn default() -> Self {
-        Self::new(crate::NoopObserver, crate::NoopObserver)
+        Self {
+            explicit: false,
+            ..Self::new(crate::NoopObserver, crate::NoopObserver)
+        }
     }
 }

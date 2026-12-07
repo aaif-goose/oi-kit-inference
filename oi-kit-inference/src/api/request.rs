@@ -282,6 +282,8 @@ pub(super) enum PreparedChatSetupError {
 }
 
 pub(super) struct SourceRequest<'a, P, D, F> {
+    pub prefix_cache:
+        Option<oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache>,
     pub request: GenerationRequest<'a, P, F>,
     pub drafting: SpeculativeDraft<'a, D>,
     pub limits: Option<super::SpeculationOptions>,

@@ -17,6 +17,17 @@ use oi_kit_inference_runtime::speculative::autoregressive::{
 pub trait SpeculativeBatchBackend<S: oi_kit_inference_core::TextExecutionSession<Self>>:
     SpeculativeGenerationBackend<S>
 {
+    /// Prepares a plain prompt with reusable speculative prefix spans when supported.
+    fn prepare_prefix_prompt(
+        backend: &Self,
+        session: &str,
+        cache: &oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache,
+        ids: Vec<u32>,
+    ) -> Result<S::Prompt, Self::Error> {
+        let _ = (session, cache);
+        S::prepare_text_prompt(backend, ids)
+    }
+
     /// Runs the selected resident route with the facade's prepared request and visitor.
     fn execute_resident_batch<C, V>(
         runtime: &mut ModelRuntime<Self, S>,
@@ -65,6 +76,17 @@ where
         + From<<M as AutoregressiveMechanisms>::Error>
         + From<SpeculativeDriverError<<M as AutoregressiveMechanisms>::Error>>,
 {
+    fn prepare_prefix_prompt(
+        backend: &Self,
+        session: &str,
+        cache: &oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache,
+        ids: Vec<u32>,
+    ) -> Result<TextPromptFor<B>, Self::Error> {
+        use oi_kit_inference_core::backend::TextOperationDriver;
+        cache.prepare_text_prompt(session, ids, |tokens| {
+            <BatchSession<B, M> as TextOperationDriver<B>>::prepare_text_prompt(backend, tokens)
+        })
+    }
     fn execute_resident_batch<C, V>(
         runtime: &mut ModelRuntime<Self, BatchSession<B, M>>,
         route: ResidentBatchRoute,
@@ -189,6 +211,17 @@ impl<B> SpeculativeBatchBackend<LocalCausalSession<B>> for B
 where
     B: LocalCausalBackend,
 {
+    fn prepare_prefix_prompt(
+        backend: &Self,
+        session: &str,
+        cache: &oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache,
+        ids: Vec<u32>,
+    ) -> Result<TextPromptFor<B>, Self::Error> {
+        use oi_kit_inference_core::backend::TextOperationDriver;
+        cache.prepare_text_prompt(session, ids, |tokens| {
+            <LocalCausalSession<B> as TextOperationDriver<B>>::prepare_text_prompt(backend, tokens)
+        })
+    }
     fn execute_resident_batch<C, V>(
         runtime: &mut ModelRuntime<B, LocalCausalSession<B>>,
         route: ResidentBatchRoute,

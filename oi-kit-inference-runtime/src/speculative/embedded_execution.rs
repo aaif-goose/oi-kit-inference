@@ -91,6 +91,13 @@ impl<T, L> EmbeddedPredictionCache<T, L> {
         }
     }
 
+    /// Installs an isolated prefix snapshot into a fresh request while preserving its input binding.
+    pub(super) fn restore_prefix(&mut self, snapshot: Self) {
+        self.target = snapshot.target;
+        self.prediction = snapshot.prediction;
+        self.capture_generation = snapshot.capture_generation;
+    }
+
     /// Binds the lane to the exact prepared description and semantic content.
     pub fn bind_prepared_input(
         &mut self,
@@ -404,6 +411,18 @@ pub trait EmbeddedPredictionStrategy<M: SpeculativeTensorMechanisms + 'static> {
         context: M::Context<'a>,
         observers: &mut EmbeddedPredictionObservers<M::Tensor, M::Logits, M::Error>,
     ) -> Result<(EmbeddedPredictionOutput<M::Tensor>, usize), M::Error>;
+
+    /// Executes prefill and reports evaluated and restored prompt positions.
+    fn prefill_with_prefix<'a>(
+        &mut self,
+        input: Self::Input,
+        cache: &mut Self::TargetCache,
+        context: M::Context<'a>,
+        observers: &mut EmbeddedPredictionObservers<M::Tensor, M::Logits, M::Error>,
+    ) -> Result<(EmbeddedPredictionOutput<M::Tensor>, usize, usize), M::Error> {
+        let (output, count) = self.prefill_with_prediction(input, cache, context, observers)?;
+        Ok((output, count, 0))
+    }
 
     /// Runs ordinary-target verification and returns its exact selected capture.
     fn verify_target<'a>(
@@ -930,9 +949,9 @@ where
         }
         let checkpoint = S::checkpoint_target(cache)?;
         let result = (|| {
-            let (output, total_tokens) =
+            let (output, total_tokens, cached_tokens) =
                 self.strategy
-                    .prefill_with_prediction(input, cache, context, self.observers)?;
+                    .prefill_with_prefix(input, cache, context, self.observers)?;
             let sequence = Self::validate_output(&output, None)?;
             if sequence == 0 {
                 return Err(M::empty_prediction_input());
@@ -941,7 +960,8 @@ where
             let logits = M::logits_row(output.logits(), row, context)?;
             let state =
                 Self::state_at(&output, row, self.strategy.prediction_cache(cache), context)?;
-            Ok(SpeculativePrefill::new(logits, state, total_tokens))
+            Ok(SpeculativePrefill::new(logits, state, total_tokens)
+                .with_cached_tokens(cached_tokens))
         })();
         match result {
             Ok(prefill) => Ok(prefill),

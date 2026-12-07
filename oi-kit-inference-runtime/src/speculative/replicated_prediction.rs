@@ -182,6 +182,149 @@ where
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_prediction_span(
+        &mut self,
+        input: I::Input,
+        cache: &mut EmbeddedPredictionCache<S, P::LaneState>,
+        context: M::Context<'_>,
+        observers: &mut EmbeddedPredictionObservers<B::Tensor, M::Logits, M::Error>,
+        full_identity: Option<&crate::PreparedInputCacheIdentity>,
+        tail: &mut Option<B::Tensor>,
+        retain_tail: bool,
+    ) -> Result<(EmbeddedPredictionOutput<B::Tensor>, usize), M::Error>
+    where
+        A: crate::LayeredArchitecture<B, S, Error = oi_kit_inference_nn::Error>,
+        N: ReplicatedPredictionNative<B, S, M>,
+        I: ReplicatedPredictionInput<A, B, S, M::Error>,
+    {
+        let tensor_context = N::target_context(context);
+        let Self {
+            session,
+            extension,
+            selected,
+            input: lowerer,
+            ..
+        } = self;
+        let maximum_chunk_tokens = extension
+            .maximum_prefill_chunk_tokens(selected)
+            .unwrap_or(usize::MAX);
+        let mut last = None;
+
+        let mut total_tokens = 0usize;
+        lowerer.with_prefill_chunks(
+            input,
+            maximum_chunk_tokens,
+            tensor_context,
+            |prepared, tokens, identity| {
+                let sequence = M::sequence_len(&tokens)?;
+                cache
+                    .bind_prepared_input(full_identity.or(identity))
+                    .map_err(N::session_error)?;
+                let mut lane = cache.take_target().ok_or_else(|| {
+                    N::session_error(EmbeddedPredictionCacheError::TargetStateActive)
+                })?;
+                let result = session.with_prediction_target_state_using(
+                    &mut lane,
+                    tensor_context,
+                    |session| {
+                        observation::neural(
+                            observers.internal(),
+                            SpeculativeActivationPhase::TargetPrefill,
+                            sequence,
+                            N::target_failure,
+                            |observer| {
+                                N::validate(|| {
+                                    let (logits, capture, forward) = match observer {
+                                        Some(observer) => session
+                                            .prefill_input_prediction_target_observed(
+                                                prepared,
+                                                tensor_context,
+                                                observer,
+                                            ),
+                                        None => session.prefill_input_prediction_target(
+                                            prepared,
+                                            tensor_context,
+                                        ),
+                                    }
+                                    .map_err(N::target_failure)?;
+                                    Ok((
+                                        EmbeddedPredictionOutput::new(logits, capture, tokens),
+                                        forward,
+                                    ))
+                                })
+                            },
+                        )
+                    },
+                    N::target_failure,
+                    N::session_failure,
+                );
+                cache.restore_target(lane);
+                let (mut output, forward) = result?;
+                let lane = cache
+                    .lane_identity(selected, N::TargetState::position)
+                    .map_err(N::session_error)?;
+                extension
+                    .validate_capture(selected, &lane, N::shape(output.capture()))
+                    .map_err(N::session_error)?;
+                cache
+                    .retain_capture_generation(N::TargetState::position)
+                    .map_err(N::session_error)?;
+                output.capture = observers.target_capture(output.capture())?;
+                extension
+                    .validate_capture(selected, &lane, N::shape(output.capture()))
+                    .map_err(N::session_error)?;
+                validate_prediction_output::<M>(&output, Some(sequence))?;
+                if sequence == 0 {
+                    return Err(M::empty_prediction_input());
+                }
+                // Sequential prediction pairs hidden[t] with original token[t + 1].
+                // Keep only the previous chunk's final row to bridge that shifted pair.
+                if let Some(previous) = tail.take() {
+                    let first = M::token_range(output.tokens(), 0, 1, context)?;
+                    Self::prefill_prediction_rows(
+                        session,
+                        extension,
+                        &previous,
+                        &previous,
+                        &first,
+                        cache.prediction_mut(),
+                        1,
+                        tensor_context,
+                        observers.internal(),
+                    )?;
+                }
+                let prediction_sequence = extension.prefill_sequence_len(sequence);
+                if prediction_sequence != 0 {
+                    let hidden = M::tensor_prefix(output.capture(), sequence - 1, context)?;
+                    let next = M::token_range(output.tokens(), 1, sequence, context)?;
+                    Self::prefill_prediction_rows(
+                        session,
+                        extension,
+                        output.capture(),
+                        &hidden,
+                        &next,
+                        cache.prediction_mut(),
+                        prediction_sequence,
+                        tensor_context,
+                        observers.internal(),
+                    )?;
+                }
+                if (maximum_chunk_tokens != usize::MAX || retain_tail)
+                    && extension.prefill_sequence_len(sequence) < sequence
+                {
+                    *tail = Some(M::tensor_row(output.capture(), sequence - 1, context)?);
+                }
+                total_tokens = total_tokens
+                    .checked_add(sequence)
+                    .ok_or_else(|| N::session_error("prediction prefill token count overflow"))?;
+                last = Some(output);
+                Ok(forward)
+            },
+        )?;
+        Ok((last.ok_or_else(M::empty_prediction_input)?, total_tokens))
+    }
+
     /// Realizes one typed target/prediction lane before final executor erasure.
     pub fn new_cache(&mut self) -> Result<EmbeddedPredictionCache<S, P::LaneState>, M::Error>
     where
@@ -439,94 +582,101 @@ where
         context: M::Context<'a>,
         observers: &mut EmbeddedPredictionObservers<B::Tensor, M::Logits, M::Error>,
     ) -> Result<(EmbeddedPredictionOutput<B::Tensor>, usize), M::Error> {
-        let tensor_context = N::target_context(context);
-        let Self {
-            session,
-            extension,
-            selected,
-            input: lowerer,
-            ..
-        } = self;
-        let maximum_chunk_tokens = extension
-            .maximum_prefill_chunk_tokens(selected)
-            .unwrap_or(usize::MAX);
-        let mut last = None;
+        self.prefill_prediction_span(input, cache, context, observers, None, &mut None, false)
+    }
+
+    fn prefill_with_prefix<'a>(
+        &mut self,
+        mut input: Self::Input,
+        cache: &mut Self::TargetCache,
+        context: M::Context<'a>,
+        observers: &mut EmbeddedPredictionObservers<B::Tensor, M::Logits, M::Error>,
+    ) -> Result<(EmbeddedPredictionOutput<B::Tensor>, usize, usize), M::Error> {
+        use crate::capture::SpeculativeCaptureMechanisms;
+        let spans = (!observers.is_observed() && M::Capture::partition_binding(&context).is_none())
+            .then(|| I::prefix_spans(&mut input))
+            .flatten();
         let mut tail = None;
-        let mut total_tokens = 0usize;
-        lowerer.with_prefill_chunks(input, maximum_chunk_tokens, tensor_context, |prepared, tokens, identity| {
-            let sequence = M::sequence_len(&tokens)?;
-            cache
-                .bind_prepared_input(identity)
-                .map_err(N::session_error)?;
-            let mut lane = cache
-                .take_target()
-                .ok_or_else(|| N::session_error(EmbeddedPredictionCacheError::TargetStateActive))?;
-            let result = session.with_prediction_target_state_using(
-                &mut lane,
-                tensor_context,
-                |session| {
-                    observation::neural(
-                        observers.internal(),
-                        SpeculativeActivationPhase::TargetPrefill,
-                        sequence,
-                        N::target_failure,
-                        |observer| N::validate(|| {
-                            let (logits, capture, forward) = match observer {
-                                Some(observer) => session.prefill_input_prediction_target_observed(
-                                    prepared, tensor_context, observer,
-                                ),
-                                None => session.prefill_input_prediction_target(prepared, tensor_context),
-                            }.map_err(N::target_failure)?;
-                            Ok((EmbeddedPredictionOutput::new(logits, capture, tokens), forward))
-                        }),
-                    )
-                },
-                N::target_failure,
-                N::session_failure,
-            );
-            cache.restore_target(lane);
-            let (mut output, forward) = result?;
-            let lane = cache
-                .lane_identity(selected, N::TargetState::position)
-                .map_err(N::session_error)?;
-            extension
-                .validate_capture(selected, &lane, N::shape(output.capture()))
-                .map_err(N::session_error)?;
-            cache
-                .retain_capture_generation(N::TargetState::position)
-                .map_err(N::session_error)?;
-            output.capture = observers.target_capture(output.capture())?;
-            extension
-                .validate_capture(selected, &lane, N::shape(output.capture()))
-                .map_err(N::session_error)?;
-            validate_prediction_output::<M>(&output, Some(sequence))?;
-            if sequence == 0 {
-                return Err(M::empty_prediction_input());
-            }
-            // Sequential prediction pairs hidden[t] with original token[t + 1].
-            // Keep only the previous chunk's final row to bridge that shifted pair.
-            if let Some(previous) = tail.take() {
-                let first = M::token_range(output.tokens(), 0, 1, context)?;
-                Self::prefill_prediction_rows(session, extension, &previous, &previous,
-                    &first, cache.prediction_mut(), 1, tensor_context, observers.internal())?;
-            }
-            let prediction_sequence = extension.prefill_sequence_len(sequence);
-            if prediction_sequence != 0 {
-                let hidden = M::tensor_prefix(output.capture(), sequence - 1, context)?;
-                let next = M::token_range(output.tokens(), 1, sequence, context)?;
-                Self::prefill_prediction_rows(session, extension, output.capture(), &hidden,
-                    &next, cache.prediction_mut(), prediction_sequence, tensor_context,
-                    observers.internal())?;
-            }
-            if maximum_chunk_tokens != usize::MAX {
-                tail = Some(M::tensor_row(output.capture(), sequence - 1, context)?);
-            }
-            total_tokens = total_tokens.checked_add(sequence)
-                .ok_or_else(|| N::session_error("prediction prefill token count overflow"))?;
-            last = Some(output);
-            Ok(forward)
-        })?;
-        Ok((last.ok_or_else(M::empty_prediction_input)?, total_tokens))
+        let Some((mut spans, identity)) = spans else {
+            let (output, count) = self.prefill_prediction_span(
+                input, cache, context, observers, None, &mut tail, false,
+            )?;
+            return Ok((output, count, 0));
+        };
+        cache
+            .bind_prepared_input(Some(&identity))
+            .map_err(N::session_error)?;
+        if let Some(saved) = spans.saved.take() {
+            let saved = saved.upgrade().and_then(|state| {
+                state
+                    .downcast::<(Self::TargetCache, Option<B::Tensor>)>()
+                    .ok()
+            });
+            let copy = match saved.as_deref() {
+                Some((snapshot, previous)) => self
+                    .control_target_snapshot(snapshot, context)
+                    .map_err(N::session_error)?
+                    .map(|copy| (copy, previous.clone())),
+                None => None,
+            };
+            let Some((copy, previous)) = copy else {
+                let (output, count) = self.prefill_prediction_span(
+                    input, cache, context, observers, None, &mut tail, false,
+                )?;
+                return Ok((output, count, 0));
+            };
+            cache.restore_prefix(copy);
+            tail = previous;
+        }
+        let mut evaluated = 0;
+        if let Some(prefix) = spans.prefix.take() {
+            evaluated = self
+                .prefill_prediction_span(
+                    prefix,
+                    cache,
+                    context,
+                    observers,
+                    Some(&identity),
+                    &mut tail,
+                    true,
+                )?
+                .1;
+            let estimate = self.control_target_estimate(cache).and_then(|e| {
+                e.retained_bytes.checked_add(match &tail {
+                    Some(tensor) => M::control_tensor_estimate(tensor)?.retained_bytes,
+                    None => 0,
+                })
+            });
+            spans.publish_optional(estimate, || {
+                let Some(snapshot) = self
+                    .control_target_snapshot(cache, context)
+                    .map_err(N::session_error)?
+                else {
+                    return Ok(None);
+                };
+                let previous = if let Some(tensor) = &tail {
+                    let Some(copy) =
+                        M::control_tensor_snapshot(tensor, context).map_err(N::session_error)?
+                    else {
+                        return Ok(None);
+                    };
+                    Some(copy)
+                } else {
+                    None
+                };
+                Ok::<_, M::Error>(Some((snapshot, previous)))
+            })?;
+        }
+        let (output, count) = self.prefill_prediction_span(
+            spans.suffix,
+            cache,
+            context,
+            observers,
+            Some(&identity),
+            &mut tail,
+            false,
+        )?;
+        Ok((output, evaluated + count, spans.offset))
     }
 
     fn verify_target<'a>(

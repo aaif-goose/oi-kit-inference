@@ -27,3 +27,13 @@ npm install --prefix "$sdk_dir" openai@7.71.0 zod@4.6.7
 cp javascript_sdk.mjs weather.json "$sdk_dir/"
 node "$sdk_dir/javascript_sdk.mjs"
 ```
+
+With prefix caching enabled, run `"$sdk_dir/venv/bin/python" prompt_cache.py`
+to check the second turn in JSON and streaming usage. To exercise speculative
+reuse with Inkling, cache the SafeTensors checkpoint before starting the GGUF
+server. DSpark uses its assistant weights and the target readout from the same
+revision. Confirm that the automatic plan selects the discovered assistant.
+
+```sh
+hf download thinkingmachines/Inkling-2-Mini --revision ed40e7da625f594fc9c4990f5f66be24873c22d7
+```

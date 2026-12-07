@@ -60,6 +60,21 @@ where
 {
     type Input = crate::text_session_driver::PreparedTextPrompt<M::InputTensor>;
 
+    fn prefix_spans(
+        input: &mut Self::Input,
+    ) -> Option<(
+        Box<crate::speculative::prompt_cache::PrefixPrefill<Self::Input>>,
+        PreparedInputCacheIdentity,
+    )> {
+        if !A::supports_chunked_prefill() {
+            return None;
+        }
+        Some((
+            input.speculative_prefix.take()?,
+            input.cache_identity()?.clone(),
+        ))
+    }
+
     fn with_prefill_chunks(
         &mut self,
         input: Self::Input,
@@ -120,6 +135,21 @@ where
     M: EmbeddedTextBinding<Tensor = B::Tensor, Context = <B::Tensor as Tensor>::Context>,
 {
     type Input = crate::text_session_driver::PreparedTextPrompt<M::InputTensor>;
+
+    fn prefix_spans(
+        input: &mut Self::Input,
+    ) -> Option<(
+        Box<crate::speculative::prompt_cache::PrefixPrefill<Self::Input>>,
+        PreparedInputCacheIdentity,
+    )> {
+        if !A::supports_chunked_text_prefill() {
+            return None;
+        }
+        Some((
+            input.speculative_prefix.take()?,
+            input.cache_identity()?.clone(),
+        ))
+    }
 
     fn with_prefill_chunks(
         &mut self,

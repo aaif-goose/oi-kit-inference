@@ -123,7 +123,7 @@ pub trait AutoregressiveMechanisms {
     /// Complete ordinary mutable state.
     type State;
     /// Immutable reusable state checkpoint.
-    type Checkpoint: Clone;
+    type Checkpoint: Clone + 'static;
     /// Complete sequence logits.
     type Output;
     /// One sampling distribution.
@@ -156,6 +156,13 @@ pub trait AutoregressiveMechanisms {
         pass: AutoregressivePass,
         context: Self::Context<'_>,
     ) -> Result<Self::State, Self::Error>;
+    /// Takes request-local prefix spans for an unobserved, unpartitioned invocation.
+    fn prefix_spans(
+        _input: &mut Self::Input,
+        _context: Self::Context<'_>,
+    ) -> Option<Box<super::prompt_cache::PrefixPrefill<Self::Input>>> {
+        None
+    }
     /// Executes a prepared prompt and returns logits and evaluated token count.
     fn prefill(
         model: &mut Self::Model,
@@ -473,40 +480,67 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
     where
         Self: 'context,
     {
-        let (output, count) = M::prefill(
-            self.target,
-            &input.input,
-            &mut cache.target,
-            AutoregressivePass::TargetPrefill,
-            context,
+        let mut prompt = input.input;
+        let fragments = M::prefix_spans(&mut prompt, context);
+        let (logits, count, reused) = super::prompt_cache::prefill_causal(
+            prompt,
+            fragments,
+            cache,
+            |span, cache| {
+                let (output, count) = M::prefill(
+                    self.target,
+                    span,
+                    &mut cache.target,
+                    AutoregressivePass::TargetPrefill,
+                    context,
+                )?;
+                if count == 0 {
+                    return Err(M::invalid(
+                        "independent drafting requires a nonempty prompt",
+                    ));
+                }
+                let started = self.timing_enabled.then(std::time::Instant::now);
+                let (_, draft_count) = M::prefill(
+                    self.draft,
+                    span,
+                    &mut cache.draft,
+                    AutoregressivePass::DraftPrefill,
+                    context,
+                )?;
+                if let Some(started) = started {
+                    self.timings.draft_context += started.elapsed();
+                }
+                if draft_count != count {
+                    return Err(M::invalid("draft and target prompt lengths differ"));
+                }
+                Ok((M::logits(&output, count - 1, context)?, count))
+            },
+            |saved: &AutoregressiveCheckpoint<M::Checkpoint>, cache| {
+                cache.target = M::restore(&saved.target, context)?;
+                cache.draft = M::restore(&saved.draft, context)?;
+                Ok(())
+            },
+            |cache| {
+                M::estimate_state(&cache.target)?
+                    .retained_bytes
+                    .checked_add(M::estimate_state(&cache.draft)?.retained_bytes)
+            },
+            |cache| {
+                Ok(AutoregressiveCheckpoint {
+                    target: M::checkpoint(&cache.target)?,
+                    draft: M::checkpoint(&cache.draft)?,
+                })
+            },
         )?;
-        if count == 0 {
-            return Err(M::invalid(
-                "independent drafting requires a nonempty prompt",
-            ));
-        }
-        let started = self.timing_enabled.then(std::time::Instant::now);
-        let (_, draft_count) = M::prefill(
-            self.draft,
-            &input.input,
-            &mut cache.draft,
-            AutoregressivePass::DraftPrefill,
-            context,
-        )?;
-        if let Some(started) = started {
-            self.timings.draft_context += started.elapsed();
-        }
-        if draft_count != count {
-            return Err(M::invalid("draft and target prompt lengths differ"));
-        }
         Ok(SpeculativePrefill::new(
-            M::logits(&output, count - 1, context)?,
+            logits,
             AutoregressiveSeed {
                 draft: M::checkpoint(&cache.draft)?,
                 refinement: input.refinement,
             },
             count,
-        ))
+        )
+        .with_cached_tokens(reused))
     }
 
     fn begin_proposal<'context>(

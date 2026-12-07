@@ -63,6 +63,9 @@ impl<'a, T> TextPromptView<'a, T> {
 /// Ordered prepared tensors and the portable state of a prefill invocation.
 #[derive(Clone)]
 pub struct PreparedTextPrompt<T> {
+    /// Optional plain-text spans for speculative prefix reuse.
+    pub(crate) speculative_prefix:
+        Option<Box<crate::speculative::prompt_cache::PrefixPrefill<Self>>>,
     parts: Vec<PreparedInputPart<T>>,
     cache_identity: Option<PreparedInputCacheIdentity>,
     fragment: bool,
@@ -90,6 +93,7 @@ impl<T: Clone> From<TextPromptView<'_, T>> for PreparedTextPrompt<T> {
             cache_identity: input.cache_identity.cloned(),
             fragment: input.prefill_fragment,
             cursor: None,
+            speculative_prefix: None,
         }
     }
 }
@@ -109,6 +113,7 @@ impl<T> PreparedTextPrompt<T> {
             cache_identity: None,
             fragment: false,
             cursor: None,
+            speculative_prefix: None,
         })
     }
 
@@ -121,6 +126,7 @@ impl<T> PreparedTextPrompt<T> {
             cache_identity: Some(identity),
             fragment: false,
             cursor: None,
+            speculative_prefix: None,
         }
     }
 
@@ -161,6 +167,7 @@ impl<T> PreparedTextPrompt<T> {
             cache_identity,
             fragment: false,
             cursor: None,
+            speculative_prefix: None,
         })
     }
 
@@ -305,12 +312,14 @@ where
                 cache_identity: None,
                 fragment: true,
                 cursor: None,
+                speculative_prefix: None,
             },
             Self {
                 parts: vec![part(suffix)?],
                 cache_identity: self.cache_identity.clone(),
                 fragment: true,
                 cursor: None,
+                speculative_prefix: None,
             },
         ))
     }

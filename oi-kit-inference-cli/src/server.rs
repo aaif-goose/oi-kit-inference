@@ -66,9 +66,6 @@ fn prompt_cache_budget(
     inspection: &super::TextArtifactInspection,
     requested: Option<u64>,
 ) -> (u64, &'static str) {
-    if !matches!(plan.drafting(), super::DraftingPlan::Disabled) {
-        return (0, "speculative decoding");
-    }
     if let Some(bytes) = requested {
         return (bytes, "explicit override");
     }
@@ -78,13 +75,22 @@ fn prompt_cache_budget(
     let hardware = &report.hardware;
     let host = hardware.available_memory_bytes.value().copied();
     let device = super::selected_device_available_memory(hardware, plan.device());
-    let available = if hardware.physical_memory_semantics == HardwareMemorySemantics::Unified {
-        host.into_iter().chain(device).min()
-    } else {
-        host
+    let speculative = plan.drafting().max_draft_tokens().is_some();
+    let draft_device = match plan.drafting() {
+        super::DraftingPlan::External { placement, .. } => super::selected_device_available_memory(
+            hardware,
+            placement.execution_device(plan.device()),
+        ),
+        _ => None,
     };
+    let available =
+        if speculative || hardware.physical_memory_semantics == HardwareMemorySemantics::Unified {
+            host.into_iter().chain(device).chain(draft_device).min()
+        } else {
+            host
+        };
     let Some(available) = available else {
-        return (FALLBACK_CACHE_BYTES, "available host memory unknown");
+        return (FALLBACK_CACHE_BYTES, "available memory unknown");
     };
     let budget = super::automatic_budget(Some(available), 0);
     let peaks = factory
@@ -97,13 +103,20 @@ fn prompt_cache_budget(
             "model memory forecast unavailable",
         );
     };
-    // Serialized checkpoints reside in host RAM. The forecast combines host and device
-    // allocations into the execution pool for CPU and unified-memory accelerators.
+    // Ordinary snapshots reside in host RAM. Speculative snapshots retain native
+    // state, so their ceiling must also fit the selected execution placement.
     let pool = peaks.separate_host.unwrap_or(peaks.execution);
     let required = |range: oi_kit_inference_core::PlanningMemoryRange| {
         range.upper_bytes.unwrap_or(range.lower_bytes)
     };
-    let peak = required(pool.loading).max(required(pool.generation));
+    let peak = |pool: oi_kit_inference_core::PlanningPoolPeaks| {
+        required(pool.loading).max(required(pool.generation))
+    };
+    let peak = if speculative {
+        peak(pool).max(peak(peaks.execution))
+    } else {
+        peak(pool)
+    };
     // Keep room for longer requests, uncertain native workspace and other applications.
     (budget.saturating_sub(peak) / 4, "automatic memory headroom")
 }
@@ -210,10 +223,6 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                     "{}: prompt cache budget {bytes} bytes ({reason})",
                     path.display()
                 );
-                // serve drops the previous session before invoking this loader.
-                Arc::get_mut(&mut store)
-                    .context("previous prompt cache still attached")?
-                    .set_max_bytes(args.prompt_cache_bytes.unwrap_or(bytes))?;
                 let plan = selected.execution_plan;
                 let ordinary = || {
                     LoadedModel::load_inspected_execution_plan(
@@ -223,9 +232,14 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                         Default::default(),
                     )
                 };
-                let session = if let Some(sidecar) = selected.selected_sidecar {
+                let speculative = !matches!(plan.drafting(), super::DraftingPlan::Disabled);
+                // serve drops the previous session before invoking this loader.
+                Arc::get_mut(&mut store)
+                    .context("previous prompt cache still attached")?
+                    .set_max_bytes(if speculative { 0 } else { bytes })?;
+                let mut session = if let Some(sidecar) = selected.selected_sidecar {
                     sidecar.load()?
-                } else if bytes > 0 {
+                } else if bytes > 0 && !speculative {
                     use oi_kit_inference::api::{LoadedModelLoadError, PlannedModelLoadError};
                     match LoadedModel::load_inspected_execution_plan_with_prompt_cache(
                         &factory,
@@ -255,6 +269,9 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                 } else {
                     ordinary()?
                 };
+                if speculative {
+                    session.set_speculative_prompt_cache_bytes(bytes);
+                }
                 anyhow::ensure!(
                     session.model().has_chat_template(),
                     "chat completions require a model with a chat template"
@@ -776,11 +793,7 @@ fn generate<
         }
     }
     let completion_tokens = output.token_ids().len();
-    let cached_tokens = output
-        .stats()
-        .prompt_cache
-        .as_ref()
-        .map_or(0, |cache| cache.reused_tokens);
+    let cached_tokens = output.stats().cached_prompt_tokens();
     let usage = json!({"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,
         "prompt_tokens_details":{"cached_tokens":cached_tokens},"total_tokens":prompt_tokens+completion_tokens});
     let finish_reason = if output.finish_reason() == FinishReason::MaxTokens {

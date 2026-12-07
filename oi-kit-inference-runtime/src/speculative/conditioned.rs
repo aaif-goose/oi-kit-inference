@@ -117,8 +117,9 @@ pub trait ConditionedAssistant<M: ExternalAssistantExecutionMechanisms>:
 
     /// Derives the next committed state from a prefill or the retained verification prefix.
     ///
-    /// A zero-token commit has a draft state and no retained capture. A prefill has
-    /// a capture and no draft state. The frontier is the restored or advanced cache length.
+    /// Initial prefill supplies a capture. Subsequent prefill spans also supply the
+    /// proposal-free state at the preceding frontier. A zero-token commit supplies
+    /// only the draft state. The frontier is the restored or advanced cache length.
     fn committed_state(
         assistant: &mut InstalledAssistantFor<M, Self>,
         retained: Option<(&Self::TargetCapture, usize)>,
@@ -218,7 +219,7 @@ where
 
     fn prefill_lane<'context>(
         &mut self,
-        input: ExternalAssistantPrompt<M>,
+        mut input: ExternalAssistantPrompt<M>,
         cache: &mut ExternalAssistantCache<M::NativeCache>,
         context: M::Context<'context>,
         drafting: bool,
@@ -238,47 +239,65 @@ where
             None
         };
         let result = (|| {
-            let (logits, capture) = M::prefill_target(
-                self.target,
-                &self.capture,
-                input,
-                cache.native_mut(),
-                context,
-            )?;
-            cache
-                .advance_frontier(M::native_cache_len(cache.native())?)
-                .map_err(M::error)?;
-            let output = self.observe_target(
-                cache,
-                logits,
-                capture,
-                oi_kit_inference_core::MODEL_LOGITS_OBSERVATION_PATH,
-                checkpoint.publication().clone(),
-                context,
-            )?;
-            let sequence = M::sequence_len(&output.logits)?;
-            if sequence == 0 {
-                return Err(A::empty_input());
-            }
-            A::validate_output(&output.capture, sequence, sequence)?;
-            let row = sequence - 1;
-            let logits = Self::logits_row(&output.logits, row, context)?;
-            let state = A::committed_state(
-                self.assistant,
-                Some((&output.capture, row)),
-                None,
-                cache.frontier().map_err(M::error)?,
-                &mut self.traffic,
-                context,
-            )?;
-            Ok(SpeculativePrefill::new(
-                logits,
-                ConditionedSeed {
+            let fragments = input.speculative_prefix.take().filter(|_| {
+                !self.assistant.observers.has_observers()
+                    && M::Capture::partition_binding(&context).is_none()
+            });
+            let Some(mut fragments) = fragments else {
+                return self.prefill_span(input, cache, None, context);
+            };
+            let mut prior = None;
+            if let Some(saved) = fragments.saved.take() {
+                let saved = saved.upgrade();
+                let Some((native, state)) = saved
+                    .as_deref()
+                    .and_then(|s| s.downcast_ref::<(M::NativeCacheCheckpoint, A::TargetState)>())
+                else {
+                    return self.prefill_span(input, cache, None, context);
+                };
+                M::control_restore(cache.native_mut(), native, context)?;
+                cache
+                    .advance_frontier(M::native_cache_len(cache.native())?)
+                    .map_err(M::error)?;
+                prior = Some(A::begin_proposal(
+                    self.target,
+                    self.assistant,
                     state,
-                    publication: cache.publication().clone(),
-                },
-                sequence,
-            ))
+                    fragments.tokens[fragments.offset - 1],
+                    0,
+                    cache.placement(),
+                    &mut self.traffic,
+                    context,
+                )?);
+            }
+            let mut evaluated = 0;
+            if let Some(prefix) = fragments.prefix.take() {
+                let (_, seed, count) = self
+                    .prefill_span(prefix, cache, prior, context)?
+                    .into_parts();
+                evaluated += count;
+                let estimate = self
+                    .control_snapshot_estimate(cache, &seed)
+                    .map(|estimate| estimate.retained_bytes);
+                fragments.publish(estimate, || {
+                    Ok::<_, M::Error>((
+                        M::control_checkpoint(cache.native(), context)?,
+                        A::snapshot_state(&seed.state, context)?,
+                    ))
+                })?;
+                prior = Some(self.begin_proposal(
+                    cache,
+                    &seed,
+                    *fragments.tokens.last().unwrap(),
+                    0,
+                    context,
+                )?);
+            }
+            let (logits, state, count) = self
+                .prefill_span(fragments.suffix, cache, prior, context)?
+                .into_parts();
+            Ok(SpeculativePrefill::new(logits, state, evaluated + count)
+                .with_cached_tokens(fragments.offset))
         })();
         let result = match preparation {
             Some(submission) => submission
@@ -294,6 +313,60 @@ where
             self.restore_checkpoint(cache, &checkpoint, context)?;
         }
         result
+    }
+
+    fn prefill_span<'context>(
+        &mut self,
+        input: ExternalAssistantPrompt<M>,
+        cache: &mut ExternalAssistantCache<M::NativeCache>,
+        prior: Option<A::DraftState>,
+        context: M::Context<'context>,
+    ) -> Result<SpeculativePrefill<ConditionedSeed<A::TargetState>, M::Logits>, M::Error>
+    where
+        Self: 'context,
+    {
+        let predecessor = cache.publication().clone();
+        let (logits, capture) = M::prefill_target(
+            self.target,
+            &self.capture,
+            input,
+            cache.native_mut(),
+            context,
+        )?;
+        cache
+            .advance_frontier(M::native_cache_len(cache.native())?)
+            .map_err(M::error)?;
+        let output = self.observe_target(
+            cache,
+            logits,
+            capture,
+            oi_kit_inference_core::MODEL_LOGITS_OBSERVATION_PATH,
+            predecessor,
+            context,
+        )?;
+        let sequence = M::sequence_len(&output.logits)?;
+        if sequence == 0 {
+            return Err(A::empty_input());
+        }
+        A::validate_output(&output.capture, sequence, sequence)?;
+        let row = sequence - 1;
+        let logits = Self::logits_row(&output.logits, row, context)?;
+        let state = A::committed_state(
+            self.assistant,
+            Some((&output.capture, row)),
+            prior,
+            cache.frontier().map_err(M::error)?,
+            &mut self.traffic,
+            context,
+        )?;
+        Ok(SpeculativePrefill::new(
+            logits,
+            ConditionedSeed {
+                state,
+                publication: cache.publication().clone(),
+            },
+            sequence,
+        ))
     }
 
     fn observe_target(

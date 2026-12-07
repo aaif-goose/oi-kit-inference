@@ -218,6 +218,16 @@ where
     /// Owned request input accepted by the public backend.
     type Input;
 
+    /// Takes spans only for plain inputs admitting independent causal chunks.
+    fn prefix_spans(
+        _input: &mut Self::Input,
+    ) -> Option<(
+        Box<super::prompt_cache::PrefixPrefill<Self::Input>>,
+        crate::PreparedInputCacheIdentity,
+    )> {
+        None
+    }
+
     /// Lends successive causal chunks, preserving the complete request identity.
     /// Each callback must finish before the next chunk's native input is created.
     /// Its returned forward context supplies architecture-owned continuation
