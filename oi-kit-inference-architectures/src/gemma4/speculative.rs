@@ -16,6 +16,7 @@ use std::collections::HashMap;
 impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
     for Gemma4AssistantArchitecture
 {
+    type PreparedParameters = ();
     type TargetCapture = GemmaTargetCapture<M::Tensor>;
     type TargetState = ExternalTargetState<M::Tensor>;
     type DraftState = AssistantState<M::Tensor>;

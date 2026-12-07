@@ -22,6 +22,13 @@ trait ErasedPredictionTarget<C: CacheTensorStorage>: Any {
     fn growth(&self, additional: u64) -> Option<u64>;
     fn copy(&self, queue: &C::Queue) -> Result<Box<dyn ErasedPredictionTarget<C>>, BackendFailure>;
     fn retain_prefix(&mut self, length: i32, queue: &C::Queue) -> Result<bool, BackendFailure>;
+    fn record_verification_inputs(&mut self, enabled: bool);
+    fn retain_verification_prefix(
+        &mut self,
+        saved: &dyn ErasedPredictionTarget<C>,
+        accepted: i32,
+        queue: &C::Queue,
+    ) -> Result<bool, BackendFailure>;
     fn restore(
         &mut self,
         checkpoint: &dyn ErasedPredictionTarget<C>,
@@ -87,6 +94,23 @@ where
             state,
             backend: PhantomData,
         }))
+    }
+
+    fn record_verification_inputs(&mut self, enabled: bool) {
+        self.state.record_verification_inputs(enabled);
+    }
+
+    fn retain_verification_prefix(
+        &mut self,
+        saved: &dyn ErasedPredictionTarget<C>,
+        accepted: i32,
+        queue: &C::Queue,
+    ) -> Result<bool, BackendFailure> {
+        let saved = (saved as &dyn Any)
+            .downcast_ref::<Self>()
+            .ok_or_else(|| invalid_state("prediction target checkpoint type changed"))?;
+        self.state
+            .retain_verification_prefix(&saved.state, accepted, queue)
     }
 
     fn retain_prefix(&mut self, length: i32, queue: &C::Queue) -> Result<bool, BackendFailure> {
@@ -202,6 +226,29 @@ impl<B, C: CacheTensorStorage, E> PortablePredictionTargetState<B, C, E> {
             .as_deref_mut()
             .ok_or_else(|| invalid_state("prediction target state is active"))?
             .restore(checkpoint.state()?, queue)
+    }
+
+    pub(super) fn record_verification_inputs(
+        &mut self,
+        enabled: bool,
+    ) -> Result<(), BackendFailure> {
+        self.state
+            .as_deref_mut()
+            .ok_or_else(|| invalid_state("prediction target state is active"))?
+            .record_verification_inputs(enabled);
+        Ok(())
+    }
+
+    pub(super) fn retain_verification_prefix(
+        &mut self,
+        saved: &Self,
+        accepted: i32,
+        queue: &C::Queue,
+    ) -> Result<bool, BackendFailure> {
+        self.state
+            .as_deref_mut()
+            .ok_or_else(|| invalid_state("prediction target state is active"))?
+            .retain_verification_prefix(saved.state()?, accepted, queue)
     }
 
     /// Retains the accepted prefix where the state's transaction supports truncation.

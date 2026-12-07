@@ -188,6 +188,15 @@ where
     type Inspection = ExternalDraftPreparation;
     type Selection = PreparedExternalDraft;
 
+    fn assistant_parameter_bytes(selection: &Self::Selection) -> Option<u64> {
+        match selection {
+            PreparedExternalDraft::Assistant(prepared) => {
+                Some(prepared.parameter_residency_requirement().required_bytes)
+            }
+            PreparedExternalDraft::Autoregressive(_) => None,
+        }
+    }
+
     fn select(
         self,
         plan: &ExecutionPlan,

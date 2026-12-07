@@ -2737,6 +2737,59 @@ const ASSISTANT_SIDECARS: &[AssistantSidecar] = &[
     },
 ];
 
+/// Locates a registered sidecar in a publisher snapshot without opening weights.
+pub fn registered_assistant_sidecar(root: &Path) -> Result<Option<PathBuf>, ArtifactError> {
+    use oi_kit_inference_checkpoint::safetensors::checkpoint_member_path;
+    if !root.join("config.json").is_file() {
+        return Ok(None);
+    }
+    let config =
+        checkpoint_member_path(root, Path::new("config.json")).map_err(invalid_assistant)?;
+    let json: Value = serde_json::from_slice(&std::fs::read(config)?)?;
+    let Some(sidecar) = select_registered_sidecar(root, &json, ASSISTANT_SIDECARS)? else {
+        return Ok(None);
+    };
+    let member = root.join(sidecar.member);
+    if !member.exists() {
+        return Ok(None);
+    }
+    // Directory sidecars are admitted through the publisher so its registered
+    // assistant type and member access boundary are checked together.
+    Ok(Some(match sidecar.layout {
+        SidecarLayout::Checkpoint { .. } => root.to_owned(),
+        SidecarLayout::Weights { .. } => member,
+    }))
+}
+
+fn select_registered_sidecar(
+    root: &Path,
+    json: &Value,
+    candidates: impl IntoIterator<Item = &'static AssistantSidecar>,
+) -> Result<Option<&'static AssistantSidecar>, ArtifactError> {
+    let mut selected = None;
+    for sidecar in candidates
+        .into_iter()
+        .filter(|sidecar| json["model_type"] == sidecar.model_type)
+    {
+        match sidecar.layout {
+            SidecarLayout::Weights { declared_by, .. } if !declared_by(json) => continue,
+            SidecarLayout::Checkpoint { .. } => {
+                match root.join(sidecar.member).symlink_metadata() {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    result => {
+                        result?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if selected.replace(sidecar).is_some() {
+            return Err(invalid_assistant("multiple draft sidecars match the checkpoint configuration; select the assistant explicitly"));
+        }
+    }
+    Ok(selected)
+}
+
 fn discover_assistant_sidecar(
     source: &Path,
     inspection_error: ArtifactError,
@@ -2771,24 +2824,7 @@ fn discover_assistant_sidecar(
     let config =
         checkpoint_member_path(root, Path::new("config.json")).map_err(invalid_assistant)?;
     let json: Value = serde_json::from_slice(&std::fs::read(config)?)?;
-    let mut selected = None;
-    for sidecar in candidates.filter(|sidecar| json["model_type"] == sidecar.model_type) {
-        match sidecar.layout {
-            SidecarLayout::Weights { declared_by, .. } if !declared_by(&json) => continue,
-            SidecarLayout::Checkpoint { .. } => {
-                match root.join(sidecar.member).symlink_metadata() {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    result => {
-                        result?;
-                    }
-                }
-            }
-            _ => {}
-        }
-        if selected.replace(sidecar).is_some() {
-            return Err(invalid_assistant("multiple draft sidecars match the checkpoint configuration; select the assistant explicitly"));
-        }
-    }
+    let selected = select_registered_sidecar(root, &json, candidates)?;
     let Some(sidecar) = selected else {
         return Err(inspection_error);
     };

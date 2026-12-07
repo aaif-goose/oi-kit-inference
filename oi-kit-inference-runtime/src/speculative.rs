@@ -262,8 +262,11 @@ impl SpeculativeGenerationVisitor for RunSpeculativeGeneration {
             preparation_elapsed.push(self.started.elapsed());
             scheduler.submit(lane)?;
         }
-        scheduler.run()?;
-        let completed = scheduler.finish()?;
+        let completed = scheduler.requests.run_and_finish(
+            scheduler.executor,
+            scheduler.optimistic_execution_available,
+            scheduler.context,
+        )?;
         completed_output(completed, |request| {
             GenerationTiming::new(
                 request

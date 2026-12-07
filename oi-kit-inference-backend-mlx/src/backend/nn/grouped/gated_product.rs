@@ -45,7 +45,7 @@ impl PrefillWindow {
 #[module(root = crate)]
 pub struct PackedGatedProductGroups {
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
-    prepared_decode: prepared::PreparedDecode,
+    prepared_decode: [prepared::PreparedDecode; 4],
     pub(crate) nvfp4: [super::super::nvfp4::BankDecoder; 2],
     /// Number of groups.
     pub group_count: i32,
@@ -246,7 +246,7 @@ impl PackedGatedProductGroups {
             projection(hidden_dim, intermediate_dim, down_affine, down_iquant)?;
         Ok(Self {
             #[cfg(all(feature = "metal", not(feature = "cuda")))]
-            prepared_decode: prepared::PreparedDecode::default(),
+            prepared_decode: Default::default(),
             nvfp4: Default::default(),
             group_count,
             hidden_dim,
@@ -933,9 +933,9 @@ impl PackedGatedProductGroups {
         }
         let num_tokens = hidden_states.dim(0);
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        if mode == OutputMode::Combined && num_tokens == 1 && observer.is_none() {
+        if mode == OutputMode::Combined && observer.is_none() {
             if let Some(output) =
-                self.try_prepared_decode(hidden_states, top_k_index, top_k_weights, stream)?
+                self.try_prepared_rows(hidden_states, top_k_index, top_k_weights, stream)?
             {
                 return Ok(output);
             }

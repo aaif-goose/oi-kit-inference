@@ -554,7 +554,11 @@ pub(super) fn prepared_relative_decode(
     let keys = input.keys.as_array();
     let values = input.values.as_array();
     let positions = keys.dim(2);
-    if queries.dim(2) != 1 || !supports_relative_scores(input, sinks, stream)? {
+    let rows = queries.dim(2);
+    // Short appends over an uncropped prefix use the same sixteen value lanes
+    // as decode. Each query has its own causal score row and output gate.
+    let short_block = (2..=3).contains(&rows) && input.query_offset > 0 && input.key_offset == 0;
+    if (rows != 1 && !short_block) || !supports_relative_scores(input, sinks, stream)? {
         return Ok(None);
     }
     // Keep the softmax groups and value lanes anchored to logical key positions
@@ -600,10 +604,10 @@ pub(super) fn prepared_relative_decode(
                     .ok_or_else(|| Exception::custom("prepared attention has no output"));
             }
         }
-        let output_shape = [queries.dim(0), queries.dim(1), 1, values.dim(3)];
+        let output_shape = [queries.dim(0), queries.dim(1), rows, values.dim(3)];
         let scores = relative_scores(
             [queries, keys, profiles, sinks, &dimensions, &scale],
-            [output_shape[0], output_shape[1], 1, capacity],
+            [output_shape[0], output_shape[1], rows, capacity],
             stream,
         )?;
         let output = metal_decode_values(
@@ -879,7 +883,9 @@ pub(super) fn attention_product(
             ],
             &[7],
         );
-        let steps = if row_count == 1 && lanes == 16 && !values {
+        // A few rows against the same narrow weight matrix still leave too few
+        // workgroups to hide the latency of a long sixteen-lane dot.
+        let steps = if batch == 1 && heads == 1 && rows <= 4 && lanes == 16 && !values {
             dot_prefetch_steps(width, columns)
         } else {
             0

@@ -215,6 +215,10 @@ pub trait ErasedGenerationExecutor<T: GenerationExecutorTypes, P> {
     fn supports_telemetry(&self) -> bool;
     /// Drains component telemetry.
     fn take_telemetry(&mut self) -> T::Telemetry;
+    /// Whether proposal-free calibration can use a local clock.
+    fn supports_local_draft_calibration<'a>(&self, context: T::Context<'a>) -> bool
+    where
+        Self: 'a;
     /// Whether an exact cloned branch may be promoted.
     fn supports_exact_optimistic_promotion(&self) -> bool;
     /// Realizes one lane cache.
@@ -234,6 +238,19 @@ pub trait ErasedGenerationExecutor<T: GenerationExecutorTypes, P> {
     ) -> Result<SpeculativePrefill<DynGenerationTargetState, T::Logits>, T::Error>
     where
         Self: 'a;
+    /// Allows immutable proposal preparation during a prefill that will draft.
+    fn prefill_with_draft_preparation<'a>(
+        &mut self,
+        input: P,
+        cache: &mut DynGenerationCache,
+        _drafting: bool,
+        context: T::Context<'a>,
+    ) -> Result<SpeculativePrefill<DynGenerationTargetState, T::Logits>, T::Error>
+    where
+        Self: 'a,
+    {
+        self.prefill(input, cache, context)
+    }
     /// Forks a proposal branch.
     fn begin_proposal<'a>(
         &mut self,
@@ -263,6 +280,15 @@ pub trait ErasedGenerationExecutor<T: GenerationExecutorTypes, P> {
         checkpoint: &DynGenerationCheckpoint,
         context: T::Context<'a>,
     ) -> Result<(), T::Error>
+    where
+        Self: 'a;
+    /// Tries ordinary target decode without producing assistant state.
+    fn try_decode_target_only<'a>(
+        &mut self,
+        tokens: &[u32],
+        cache: &mut DynGenerationCache,
+        context: T::Context<'a>,
+    ) -> Result<Option<Submission<T::Logits, T::Completion>>, T::Error>
     where
         Self: 'a;
     /// Submits target verification.
@@ -588,6 +614,12 @@ where
         SpeculativeExecutor::take_telemetry(self)
     }
 
+    fn supports_local_draft_calibration<'a>(&self, context: T::Context<'a>) -> bool
+    where
+        Self: 'a,
+    {
+        SpeculativeExecutor::supports_local_draft_calibration(self, E::bind_context(context))
+    }
     fn supports_exact_optimistic_promotion(&self) -> bool {
         SpeculativeExecutor::supports_exact_optimistic_promotion(self)
     }
@@ -613,9 +645,27 @@ where
     where
         Self: 'a,
     {
+        ErasedGenerationExecutor::prefill_with_draft_preparation(self, input, cache, false, context)
+    }
+
+    fn prefill_with_draft_preparation<'a>(
+        &mut self,
+        input: P,
+        cache: &mut DynGenerationCache,
+        drafting: bool,
+        context: T::Context<'a>,
+    ) -> Result<SpeculativePrefill<DynGenerationTargetState, T::Logits>, T::Error>
+    where
+        Self: 'a,
+    {
         let cache = erased_mut::<E::Cache, T>(&mut cache.0, "target cache")?;
         let context = <E as GenerationExecutorCacheFactory<T>>::bind_context(context);
-        SpeculativeExecutor::prefill(self, input, cache, context).map(|prefill| {
+        let prefill = if drafting {
+            SpeculativeExecutor::prefill_for_drafting(self, input, cache, context)
+        } else {
+            SpeculativeExecutor::prefill(self, input, cache, context)
+        };
+        prefill.map(|prefill| {
             let (logits, state, target_tokens) = prefill.into_parts();
             SpeculativePrefill::new(
                 logits,
@@ -688,6 +738,18 @@ where
         SpeculativeExecutor::restore_checkpoint(self, cache, checkpoint, context)
     }
 
+    fn try_decode_target_only<'a>(
+        &mut self,
+        tokens: &[u32],
+        cache: &mut DynGenerationCache,
+        context: T::Context<'a>,
+    ) -> Result<Option<Submission<T::Logits, T::Completion>>, T::Error>
+    where
+        Self: 'a,
+    {
+        let cache = erased_mut::<E::Cache, T>(&mut cache.0, "target cache")?;
+        SpeculativeExecutor::try_decode_target_only(self, tokens, cache, E::bind_context(context))
+    }
     fn submit_verification<'a>(
         &mut self,
         input_tokens: &[u32],
@@ -991,6 +1053,12 @@ impl<T: GenerationExecutorTypes, P> SpeculativeExecutor for DynGenerationExecuto
     fn take_telemetry(&mut self) -> Self::Telemetry {
         self.inner.take_telemetry()
     }
+    fn supports_local_draft_calibration<'a>(&self, context: Self::Context<'a>) -> bool
+    where
+        Self: 'a,
+    {
+        self.inner.supports_local_draft_calibration(context)
+    }
     fn supports_exact_optimistic_promotion(&self) -> bool {
         self.inner.supports_exact_optimistic_promotion()
     }
@@ -1004,6 +1072,18 @@ impl<T: GenerationExecutorTypes, P> SpeculativeExecutor for DynGenerationExecuto
         Self: 'a,
     {
         self.inner.prefill(input, cache, context)
+    }
+    fn prefill_for_drafting<'a>(
+        &mut self,
+        input: Self::Input,
+        cache: &mut Self::Cache,
+        context: Self::Context<'a>,
+    ) -> Result<SpeculativePrefill<Self::TargetState, Self::Logits>, Self::Error>
+    where
+        Self: 'a,
+    {
+        self.inner
+            .prefill_with_draft_preparation(input, cache, true, context)
     }
     fn begin_proposal<'a>(
         &mut self,
@@ -1043,6 +1123,17 @@ impl<T: GenerationExecutorTypes, P> SpeculativeExecutor for DynGenerationExecuto
         Self: 'a,
     {
         self.inner.restore_checkpoint(cache, checkpoint, context)
+    }
+    fn try_decode_target_only<'a>(
+        &mut self,
+        tokens: &[u32],
+        cache: &mut Self::Cache,
+        context: Self::Context<'a>,
+    ) -> Result<Option<Submission<Self::Logits, Self::Completion>>, Self::Error>
+    where
+        Self: 'a,
+    {
+        self.inner.try_decode_target_only(tokens, cache, context)
     }
     fn submit_verification<'a>(
         &mut self,

@@ -82,7 +82,6 @@ pub(crate) fn f32_pointwise(
             .transpose()?;
         let kernel_factor = scalar_factor.as_ref().or(factor).unwrap_or(kernel_input);
         let config = CustomKernelConfig::new()
-            .with_template_arg_int("SIZE", size)
             .with_template_arg_int("OP", opcode)
             .with_grid([size, 1, 1])
             .with_thread_group([256, 1, 1])
@@ -95,7 +94,6 @@ pub(crate) fn f32_pointwise(
                     ["output"],
                     r#"
                     uint i = thread_position_in_grid.x;
-                    if (i >= SIZE) return;
                     float x = input[i];
                     if (OP == 1) {
                         output[i] = metal::precise::divide(1.0f, 1.0f + stable_exp_f32(-x));

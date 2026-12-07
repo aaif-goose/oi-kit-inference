@@ -7322,6 +7322,15 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
         }
     }
 
+    /// Whether this computation runs on an executor independent of ordinary
+    /// tensor operations submitted to the requested context.
+    fn matmul_cast_uses_separate_executor(
+        _compute: TensorElementType,
+        _context: &Self::Context,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Multiplies floating operands in the declared compute type and casts the result
     /// before returning it to the requested execution context.
     fn matmul_cast(

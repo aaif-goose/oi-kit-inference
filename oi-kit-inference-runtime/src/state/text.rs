@@ -42,6 +42,19 @@ where
         Ok(false)
     }
 
+    /// Opens or discards bounded, per-invocation convolution input views.
+    fn record_verification_inputs(&mut self, _enabled: bool) {}
+
+    /// Publishes an exact partial verification or leaves the state untouched for replay.
+    fn retain_verification_prefix(
+        &mut self,
+        _saved: &Self,
+        _accepted: i32,
+        _queue: &C::Queue,
+    ) -> Result<bool, BackendFailure> {
+        Ok(false)
+    }
+
     /// Whether every state component can be copied independently.
     fn supports_isolated_snapshot(&self) -> bool {
         false
@@ -336,6 +349,20 @@ where
     B: NeuralBackend<Tensor = C::Value>,
     C: HybridCacheStorage,
 {
+    fn record_verification_inputs(&mut self, enabled: bool) {
+        self.record_convolution_inputs(enabled);
+    }
+
+    fn retain_verification_prefix(
+        &mut self,
+        saved: &Self,
+        accepted: i32,
+        queue: &C::Queue,
+    ) -> Result<bool, BackendFailure> {
+        self.retain_convolution_prefix(saved, accepted, queue)
+            .map_err(BackendFailure::from_error)
+    }
+
     fn stateless() -> Option<Self> {
         Some(HybridState::<C>::stateless())
     }

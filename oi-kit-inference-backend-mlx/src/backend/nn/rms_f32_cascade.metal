@@ -1,6 +1,5 @@
 #pragma clang fp contract(off)
 uint row = LANES == 4 ? threadgroup_position_in_grid.y : thread_position_in_grid.x;
-if (row >= ROWS) return;
 uint lane = thread_position_in_threadgroup.x;
 size_t base = size_t(row) * WIDTH;
 auto squared = squared_rms_rows(input + base);

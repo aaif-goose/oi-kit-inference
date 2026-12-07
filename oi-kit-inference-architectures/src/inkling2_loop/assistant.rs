@@ -384,6 +384,7 @@ impl ExternalAssistantArchitecture for Inkling2DsparkAssistant {
                 context_window: draft.sliding_window_size as u64,
                 context_storage: ConditionedContextStorage::LayerKvAndAnchor {
                     full_layers: full_layers as u64,
+                    pending_rows: (CONTEXT_BLOCK - 1) as u64,
                     scalar_bytes: std::num::NonZeroU8::new(2).expect("BF16 occupies two bytes"),
                 },
                 block_positions: draft.block_size as u64,
@@ -501,21 +502,110 @@ impl ExternalAssistantArchitecture for Inkling2DsparkAssistant {
     }
 }
 
+// Project consecutive proposal-free steps together. A draft flushes the suffix first.
+const CONTEXT_BLOCK: usize = 8;
+
 /// Context retained only from committed ordinary target positions.
+#[derive(Clone)]
 pub struct DsparkTargetState<T> {
     committed: DsparkCommitted<T>,
+    pending: Vec<Vec<T>>,
+}
+
+impl<T> DsparkTargetState<T> {
+    fn metadata_bytes(&self) -> Option<u64> {
+        let rows = self
+            .pending
+            .capacity()
+            .checked_mul(std::mem::size_of::<Vec<T>>())?;
+        let bytes = self.pending.iter().try_fold(rows, |sum, row| {
+            sum.checked_add(row.capacity().checked_mul(std::mem::size_of::<T>())?)
+        })?;
+        bytes
+            .checked_add(std::mem::size_of::<Self>())?
+            .try_into()
+            .ok()
+    }
+
+    fn end(&self) -> i32 {
+        self.committed.end() + self.pending.len() as i32
+    }
+}
+
+fn flush_context<M: ExternalAssistantExecutionMechanisms>(
+    assistant: &mut InstalledAssistantFor<M, Inkling2DsparkAssistant>,
+    state: &mut DsparkTargetState<M::Tensor>,
+    context: M::Context<'_>,
+) -> Result<(), M::Error> {
+    let Some(first) = state.pending.first() else {
+        return Ok(());
+    };
+    let neural = M::neural_context(context, ExternalAssistantTensorPlacement::Draft);
+    let taps = (0..first.len())
+        .map(|layer| {
+            let rows = state
+                .pending
+                .iter()
+                .map(|row| row[layer].clone())
+                .collect::<Vec<_>>();
+            M::Tensor::concatenate(&rows, 1, neural)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(M::neural_error)?;
+    state.committed = assistant
+        .module
+        .append_ordered(Some(&state.committed), taps, neural)
+        .map_err(M::neural_error)?;
+    state.pending.clear();
+    Ok(())
 }
 
 /// Isolated proposal recurrence and its seed frontier.
 #[derive(Clone)]
 pub struct DsparkDraftState<T> {
     proposal: Option<DsparkProposal<T>>,
-    seed: DsparkCommitted<T>,
+    seed: DsparkTargetState<T>,
 }
 
 impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inkling2DsparkAssistant {
+    type PreparedParameters = Vec<M::Tensor>;
+    fn prepare_proposal_parameters(
+        assistant: &mut InstalledAssistantFor<M, Self>,
+        context: M::Context<'_>,
+    ) -> Result<
+        Option<oi_kit_inference_core::Submission<Self::PreparedParameters, M::Completion>>,
+        M::Error,
+    > {
+        let neural = M::neural_context(context, ExternalAssistantTensorPlacement::Draft);
+        let Some(tiles) = assistant
+            .module
+            .resident_head_tiles(neural)
+            .map_err(M::neural_error)?
+        else {
+            return Ok(None);
+        };
+        let completion = M::submit_completion(&tiles)?;
+        Ok(Some(oi_kit_inference_core::Submission {
+            output: tiles,
+            completion,
+        }))
+    }
+
+    fn install_proposal_parameters(
+        assistant: &mut InstalledAssistantFor<M, Self>,
+        tiles: Vec<M::Tensor>,
+        context: M::Context<'_>,
+    ) -> Result<(), M::Error> {
+        let neural = M::neural_context(context, ExternalAssistantTensorPlacement::Draft);
+        assistant
+            .module
+            .install_head_tiles(&tiles, neural)
+            .map_err(M::neural_error)
+    }
+
     type TargetCapture = Vec<M::Tensor>;
     type TargetState = DsparkTargetState<M::Tensor>;
+    const PREFIX_CAPTURE: bool = true;
     type DraftState = DsparkDraftState<M::Tensor>;
 
     fn max_proposals(assistant: &InstalledAssistantFor<M, Self>) -> usize {
@@ -602,21 +692,64 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
         _traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::TargetState, M::Error> {
+        let proposal_free = draft.as_ref().is_some_and(|draft| draft.proposal.is_none());
         let prior = draft.map(|draft| draft.seed);
-        let committed = if let Some((capture, _)) = retained {
+        let committed = if let Some((capture, last)) = retained {
             let neural = M::neural_context(context, ExternalAssistantTensorPlacement::Draft);
             let taps = capture
                 .iter()
                 .map(|tap| {
+                    let count = i32::try_from(last + 1).map_err(|e| M::error(e.to_string()))?;
+                    let prefix;
+                    let tap = if count < tap.dim(1) {
+                        prefix = tap
+                            .index(
+                                &[
+                                    oi_kit_inference_nn::Index::Full,
+                                    oi_kit_inference_nn::Index::Range(0, count),
+                                ],
+                                M::neural_context(
+                                    context,
+                                    ExternalAssistantTensorPlacement::Target,
+                                ),
+                            )
+                            .map_err(M::neural_error)?;
+                        &prefix
+                    } else {
+                        tap
+                    };
                     M::transfer(tap, ExternalAssistantTransfer::TargetToDraft, context)?
                         .cast_float(oi_kit_inference_nn::TensorElementType::Bf16, neural)
                         .map_err(M::neural_error)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            assistant
-                .module
-                .append_ordered(prior.as_ref(), taps, neural)
-                .map_err(M::neural_error)?
+            if proposal_free && last == 0 && capture.iter().all(|tap| tap.dim(1) == 1) {
+                if !usize::try_from(frontier)
+                    .is_ok_and(|end| end <= assistant.config.draft.max_position_embeddings)
+                {
+                    return Err(M::error(
+                        "DSpark positions exceed the admitted range".into(),
+                    ));
+                }
+                let mut state = prior.expect("proposal-free step retains its seed");
+                state.pending.push(taps);
+                if state.pending.len() == CONTEXT_BLOCK {
+                    flush_context::<M>(assistant, &mut state, context)?;
+                }
+                state
+            } else {
+                let mut prior = prior;
+                if let Some(state) = prior.as_mut() {
+                    flush_context::<M>(assistant, state, context)?;
+                }
+                DsparkTargetState {
+                    committed: assistant
+                        .module
+                        .append_ordered(prior.as_ref().map(|state| &state.committed), taps, neural)
+                        .map_err(M::neural_error)?,
+                    pending: Vec::new(),
+                }
+            }
         } else {
             prior.ok_or_else(|| M::error("Inkling 2 DSpark requires a committed seed".into()))?
         };
@@ -625,7 +758,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
                 "Inkling 2 DSpark committed context and cache frontiers differ".into(),
             ));
         }
-        Ok(DsparkTargetState { committed })
+        Ok(committed)
     }
 
     fn begin_proposal(
@@ -638,9 +771,11 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
         _traffic: &mut oi_kit_inference_core::speculative::AttentionReadTraffic,
         context: M::Context<'_>,
     ) -> Result<Self::DraftState, M::Error> {
+        let mut seed = state.clone();
         let proposal = if capacity == 0 {
             None
         } else {
+            flush_context::<M>(assistant, &mut seed, context)?;
             let ids = M::target_tokens(&[anchor], context)?;
             let embedding = M::target_operation(
                 target,
@@ -659,14 +794,11 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
             Some(
                 assistant
                     .module
-                    .begin_proposal(&state.committed, &embedding, capacity, neural)
+                    .begin_proposal(&seed.committed, &embedding, capacity, neural)
                     .map_err(M::neural_error)?,
             )
         };
-        Ok(DsparkDraftState {
-            proposal,
-            seed: state.committed.clone(),
-        })
+        Ok(DsparkDraftState { proposal, seed })
     }
 
     fn proposal_logits(
@@ -703,19 +835,26 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
         Some(
             oi_kit_inference_runtime::speculative::ConditionedContextObservation {
                 publication_backing: Vec::new(),
-                positions: u64::try_from(state.committed.end()).ok()?,
-                projected: state.committed.tensors().collect(),
+                positions: u64::try_from(state.end()).ok()?,
+                projected: state
+                    .committed
+                    .tensors()
+                    .chain(state.pending.iter().flatten())
+                    .collect(),
                 pending: Vec::new(),
-                metadata_bytes: Some(std::mem::size_of::<Self::TargetState>() as u64),
+                metadata_bytes: state.metadata_bytes(),
             },
         )
     }
 
     fn snapshot_bytes(state: &Self::TargetState) -> Option<u64> {
-        state.committed.tensors().try_fold(
-            std::mem::size_of::<Self::TargetState>() as u64,
-            |bytes, tensor| bytes.checked_add(M::control_tensor_bytes(tensor)?),
-        )
+        state
+            .committed
+            .tensors()
+            .chain(state.pending.iter().flatten())
+            .try_fold(state.metadata_bytes()?, |bytes, tensor| {
+                bytes.checked_add(M::control_tensor_bytes(tensor)?)
+            })
     }
 
     fn snapshot_state(
@@ -723,6 +862,21 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
         context: M::Context<'_>,
     ) -> Result<Self::TargetState, M::Error> {
         Ok(DsparkTargetState {
+            pending: state
+                .pending
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|tensor| {
+                            M::control_copy_tensor(
+                                tensor,
+                                ExternalAssistantTensorPlacement::Draft,
+                                context,
+                            )
+                        })
+                        .collect()
+                })
+                .collect::<Result<_, _>>()?,
             committed: state.committed.map(|tensor| {
                 M::control_copy_tensor(tensor, ExternalAssistantTensorPlacement::Draft, context)
             })?,

@@ -1,6 +1,59 @@
 //! Device-side compatibility repair for value-only cutoff ties.
 use safemlx::{error::Exception, Array, Stream};
 
+/// Ranks short rows while preserving the value-only partition used for cutoff ties.
+/// The native sort already supplies the ranked prefix when no tie crosses the cutoff.
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+pub(super) fn ranked_short(
+    scores: &Array,
+    count: i32,
+    stream: &Stream,
+) -> Result<Option<Array>, Exception> {
+    use safemlx::fast::{CustomKernelConfig, MetalKernel};
+    use safemlx::{DeviceType, Dtype};
+    use std::cell::RefCell;
+
+    let [rows, width] = *scores.shape() else {
+        return Ok(None);
+    };
+    if !(1..=4).contains(&rows)
+        || !(1..=16).contains(&count)
+        || count >= width
+        || width > 1024
+        || scores.dtype() != Dtype::Float32
+        || stream.get_device()?.get_type()? != DeviceType::Gpu
+    {
+        return Ok(None);
+    }
+    let descending = scores.multiply(Array::from_f32(-1.0), stream)?;
+    let sorted = safemlx::ops::argsort_axis(&descending, -1, stream)?;
+    let config = CustomKernelConfig::new()
+        .with_template_arg_int("WIDTH", width)
+        .with_template_arg_int("COUNT", count)
+        .with_grid([rows, 1, 1])
+        .with_thread_group([1, 1, 1])
+        .with_output_arg([rows, count], Dtype::Uint32);
+    thread_local! { static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) }; }
+    KERNEL.with(|cell| {
+        if cell.borrow().is_none() {
+            *cell.borrow_mut() = Some(MetalKernel::new(
+                "ranked_short_partition",
+                ["scores", "sorted"],
+                ["out"],
+                include_str!("ranked_short.metal"),
+                include_str!("partition.metal"),
+                true,
+                false,
+            )?);
+        }
+        cell.borrow()
+            .as_ref()
+            .expect("ranked partition initialized")
+            .apply_one_device([&descending, &sorted], &config, stream)
+            .map(Some)
+    })
+}
+
 pub(super) fn repair(
     descending: &Array,
     indices: &Array,

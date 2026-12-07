@@ -32,7 +32,7 @@ pub struct ConditionedContextObservation<'a, T> {
     pub publication_backing: Vec<(oi_kit_inference_core::AttentionPolicy, u64)>,
     /// Committed frontier of this context.
     pub positions: u64,
-    /// Projected tensors retained on assistant placement.
+    /// Context tensors on the assistant placement, including buffered projection inputs.
     pub projected: Vec<&'a T>,
     /// Pending capture tensors still retained on target placement.
     pub pending: Vec<&'a T>,
@@ -53,6 +53,29 @@ pub trait ConditionedAssistant<M: ExternalAssistantExecutionMechanisms>:
 
     /// Whether the family can reuse an exact optimistic target verification.
     const EXACT_OPTIMISTIC_PROMOTION: bool = false;
+
+    /// Whether committed conditioning can consume a prefix of a larger capture.
+    const PREFIX_CAPTURE: bool = false;
+
+    /// Immutable parameter preparation that can run during local target prefill.
+    type PreparedParameters;
+
+    /// Starts optional preparation using already resident parameters.
+    fn prepare_proposal_parameters(
+        _assistant: &mut InstalledAssistantFor<M, Self>,
+        _context: M::Context<'_>,
+    ) -> Result<Option<Submission<Self::PreparedParameters, M::Completion>>, M::Error> {
+        Ok(None)
+    }
+
+    /// Installs the derived parameters after their submission has completed.
+    fn install_proposal_parameters(
+        _assistant: &mut InstalledAssistantFor<M, Self>,
+        _prepared: Self::PreparedParameters,
+        _context: M::Context<'_>,
+    ) -> Result<(), M::Error> {
+        Ok(())
+    }
 
     /// The admitted proposal count.
     fn max_proposals(assistant: &InstalledAssistantFor<M, Self>) -> usize;
@@ -191,6 +214,86 @@ where
             usage: Default::default(),
             traffic: Default::default(),
         }
+    }
+
+    fn prefill_lane<'context>(
+        &mut self,
+        input: ExternalAssistantPrompt<M>,
+        cache: &mut ExternalAssistantCache<M::NativeCache>,
+        context: M::Context<'context>,
+        drafting: bool,
+    ) -> Result<SpeculativePrefill<ConditionedSeed<A::TargetState>, M::Logits>, M::Error>
+    where
+        Self: 'context,
+    {
+        use crate::capture::SpeculativeCaptureMechanisms;
+        use oi_kit_inference_core::Completion;
+        cache
+            .bind_prepared_input_cache_identity(external_assistant_input_identity::<M>(&input)?)
+            .map_err(M::error)?;
+        let checkpoint = self.checkpoint(cache)?;
+        let preparation = if drafting && M::Capture::partition_binding(&context).is_none() {
+            A::prepare_proposal_parameters(self.assistant, context)?
+        } else {
+            None
+        };
+        let result = (|| {
+            let (logits, capture) = M::prefill_target(
+                self.target,
+                &self.capture,
+                input,
+                cache.native_mut(),
+                context,
+            )?;
+            cache
+                .advance_frontier(M::native_cache_len(cache.native())?)
+                .map_err(M::error)?;
+            let output = self.observe_target(
+                cache,
+                logits,
+                capture,
+                oi_kit_inference_core::MODEL_LOGITS_OBSERVATION_PATH,
+                checkpoint.publication().clone(),
+                context,
+            )?;
+            let sequence = M::sequence_len(&output.logits)?;
+            if sequence == 0 {
+                return Err(A::empty_input());
+            }
+            A::validate_output(&output.capture, sequence, sequence)?;
+            let row = sequence - 1;
+            let logits = Self::logits_row(&output.logits, row, context)?;
+            let state = A::committed_state(
+                self.assistant,
+                Some((&output.capture, row)),
+                None,
+                cache.frontier().map_err(M::error)?,
+                &mut self.traffic,
+                context,
+            )?;
+            Ok(SpeculativePrefill::new(
+                logits,
+                ConditionedSeed {
+                    state,
+                    publication: cache.publication().clone(),
+                },
+                sequence,
+            ))
+        })();
+        let result = match preparation {
+            Some(submission) => submission
+                .completion
+                .wait()
+                .and_then(|()| {
+                    A::install_proposal_parameters(self.assistant, submission.output, context)
+                })
+                .and(result),
+            None => result,
+        };
+        if result.is_err() {
+            self.restore_checkpoint(cache, &checkpoint, context)?;
+        }
+        result
     }
 
     fn observe_target(
@@ -542,6 +645,14 @@ where
         A::max_proposals(self.assistant)
     }
 
+    fn supports_local_draft_calibration<'a>(&self, context: Self::Context<'a>) -> bool
+    where
+        Self: 'a,
+    {
+        use crate::capture::SpeculativeCaptureMechanisms;
+        M::Capture::partition_binding(&context).is_none()
+    }
+
     fn supports_exact_optimistic_promotion(&self) -> bool {
         A::EXACT_OPTIMISTIC_PROMOTION
     }
@@ -555,57 +666,19 @@ where
     where
         Self: 'context,
     {
-        cache
-            .bind_prepared_input_cache_identity(external_assistant_input_identity::<M>(&input)?)
-            .map_err(M::error)?;
-        let checkpoint = self.checkpoint(cache)?;
-        let result = (|| {
-            let (logits, capture) = M::prefill_target(
-                self.target,
-                &self.capture,
-                input,
-                cache.native_mut(),
-                context,
-            )?;
-            cache
-                .advance_frontier(M::native_cache_len(cache.native())?)
-                .map_err(M::error)?;
-            let output = self.observe_target(
-                cache,
-                logits,
-                capture,
-                oi_kit_inference_core::MODEL_LOGITS_OBSERVATION_PATH,
-                checkpoint.publication().clone(),
-                context,
-            )?;
-            let sequence = M::sequence_len(&output.logits)?;
-            if sequence == 0 {
-                return Err(A::empty_input());
-            }
-            A::validate_output(&output.capture, sequence, sequence)?;
-            let row = sequence - 1;
-            let logits = Self::logits_row(&output.logits, row, context)?;
-            let state = A::committed_state(
-                self.assistant,
-                Some((&output.capture, row)),
-                None,
-                cache.frontier().map_err(M::error)?,
-                &mut self.traffic,
-                context,
-            )?;
-            Ok(SpeculativePrefill::new(
-                logits,
-                ConditionedSeed {
-                    state,
-                    publication: cache.publication().clone(),
-                },
-                sequence,
-            ))
-        })();
-        if result.is_err() {
-            self.restore_checkpoint(cache, &checkpoint, context)?;
-        }
-        result
+        self.prefill_lane(input, cache, context, false)
+    }
+
+    fn prefill_for_drafting<'context>(
+        &mut self,
+        input: Self::Input,
+        cache: &mut Self::Cache,
+        context: Self::Context<'context>,
+    ) -> Result<SpeculativePrefill<Self::TargetState, Self::Logits>, Self::Error>
+    where
+        Self: 'context,
+    {
+        self.prefill_lane(input, cache, context, true)
     }
 
     fn take_attention_read_traffic(
@@ -676,6 +749,46 @@ where
         Ok(())
     }
 
+    fn try_decode_target_only<'a>(
+        &mut self,
+        tokens: &[u32],
+        cache: &mut Self::Cache,
+        context: Self::Context<'a>,
+    ) -> Result<Option<Submission<Self::Logits, Self::Completion>>, Self::Error>
+    where
+        Self: 'a,
+    {
+        if self.assistant.observers.has_observers() {
+            return Ok(None);
+        }
+        let input = M::target_tokens(tokens, context)?;
+        let part = M::target_token_part(&input).map_err(M::target_error)?;
+        let input = crate::text_session_driver::TextPromptView::new(std::slice::from_ref(&part));
+        let logits = self
+            .target
+            .decode_external_target(input, cache.native_mut())
+            .map_err(M::target_error)?;
+        cache
+            .advance_frontier(M::native_cache_len(cache.native())?)
+            .map_err(M::error)?;
+        let logits = if M::tensor_shape(&logits)?.len() == 3 {
+            M::sequence_row(
+                &logits,
+                tokens.len() - 1,
+                false,
+                super::ExternalAssistantTensorPlacement::Target,
+                context,
+            )?
+        } else {
+            logits
+        };
+        let completion = M::submit_completion(std::iter::once(&logits))?;
+        Ok(Some(Submission {
+            output: M::into_logits(logits),
+            completion,
+        }))
+    }
+
     fn submit_verification<'context>(
         &mut self,
         input_tokens: &[u32],
@@ -686,6 +799,18 @@ where
         Self: 'context,
     {
         let inputs = M::target_tokens(input_tokens, context)?;
+        use crate::capture::SpeculativeCaptureMechanisms;
+        if A::PREFIX_CAPTURE && M::Capture::partition_binding(&context).is_none() {
+            let observed = self
+                .assistant
+                .observers
+                .observes_tensor(EXTERNAL_ASSISTANT_VERIFICATION_LOGITS_OBSERVATION_PATH)
+                || cache
+                    .capture_paths()
+                    .iter()
+                    .any(|path| self.assistant.observers.observes_tensor(path));
+            M::record_verification_inputs(cache.native_mut(), !observed && input_tokens.len() > 1)?;
+        }
         let output = self.verify(&inputs, input_tokens.len(), cache, context)?;
         let completion = M::submit_completion(A::verification_tensors(
             &output.capture,
@@ -737,6 +862,22 @@ where
             self.restore_checkpoint(cache, checkpoint, context)?;
             (None, 0)
         } else if verified_inputs == input_len {
+            if A::PREFIX_CAPTURE {
+                M::record_verification_inputs(cache.native_mut(), false)?;
+            }
+            (Some(verified), 0)
+        } else if A::PREFIX_CAPTURE
+            && M::retain_verification_prefix(
+                cache.native_mut(),
+                checkpoint.native(),
+                i32::try_from(verified_inputs).map_err(|e| M::error(e.to_string()))?,
+                context,
+            )?
+        {
+            cache.restore_semantics(checkpoint);
+            cache
+                .advance_frontier(M::native_cache_len(cache.native())?)
+                .map_err(M::error)?;
             (Some(verified), 0)
         } else {
             self.restore_checkpoint(cache, checkpoint, context)?;

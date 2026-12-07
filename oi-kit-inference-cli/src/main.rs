@@ -10,6 +10,7 @@ mod media;
 mod memory;
 #[cfg(feature = "realtime")]
 mod realtime;
+mod sidecar;
 
 #[cfg(feature = "openai-server")]
 mod server;
@@ -457,6 +458,10 @@ struct PlanningArgs {
     #[arg(long)]
     disable_speculative_adaptive_lookahead: bool,
 
+    /// Keep a fixed proposal count instead of measuring cost and falling back to target-only.
+    #[arg(long)]
+    disable_speculative_adaptive_drafting: bool,
+
     /// External assistant placement: `target`, `cpu`, `gpu:N`, `metal:N`, or `cuda:N`.
     ///
     /// `target` reuses the main execution stream. An explicit device creates
@@ -664,6 +669,12 @@ impl AutomaticCliOverrides {
         let mut args = original.clone();
         apply_automatic_plan(&mut args, plan)?;
         self.restore(&mut args, original);
+        let draft_model_path = draft_model_path.or_else(|| match plan.drafting() {
+            DraftingPlan::External { model, .. } if args.speculative_draft_tokens > 0 => {
+                Some(Path::new(model))
+            }
+            _ => None,
+        });
         let embedded_mtp = draft_model_path.is_none()
             && args.speculative_draft_tokens > 0
             && resources
@@ -1087,6 +1098,8 @@ struct AutoPlanCacheKey {
     tensor_count: Option<usize>,
     checkpoint_shards: Option<usize>,
     artifact_files: Vec<ArtifactFileStamp>,
+    #[serde(default)]
+    external_candidate: Option<(DraftingPlan, Vec<ArtifactFileStamp>)>,
     operating_system: String,
     architecture: String,
     memory_semantics: String,
@@ -1223,6 +1236,12 @@ fn automatic_cache_key(
         tensor_count: report.resources.tensor_count,
         checkpoint_shards: report.resources.checkpoint_shards,
         artifact_files: artifact_file_stamps(model_path)?,
+        external_candidate: match report.plan.drafting() {
+            draft @ DraftingPlan::External { model, .. } => {
+                Some((draft.clone(), artifact_file_stamps(Path::new(model))?))
+            }
+            _ => None,
+        },
         operating_system: report.hardware.operating_system.clone(),
         architecture: report.hardware.architecture.clone(),
         memory_semantics: format!("{:?}", report.hardware.physical_memory_semantics),
@@ -1582,21 +1601,6 @@ fn read_automatic_feedback(paths: &[PathBuf]) -> Result<Vec<ExecutionTelemetry>>
     Ok(telemetry)
 }
 
-fn automatic_plan(
-    factory: &impl AutomaticPlanningBackend<
-        oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
-    >,
-    model_path: &Path,
-    device: &DevicePlan,
-    prior_telemetry: &[ExecutionTelemetry],
-) -> Result<ExecutionPlanReport> {
-    let request = AutomaticPlanRequest::new(model_path, device.clone())
-        .with_prior_telemetry(prior_telemetry.iter().cloned());
-    AutomaticPlanner::default()
-        .plan(factory, &request)
-        .map_err(Into::into)
-}
-
 #[derive(Clone, Copy)]
 struct AutomaticPlanInputs<'a> {
     model_path: &'a Path,
@@ -1605,6 +1609,7 @@ struct AutomaticPlanInputs<'a> {
     args: &'a PlanningArgs,
     overrides: &'a AutomaticCliOverrides,
     draft_model_path: Option<&'a Path>,
+    sidecar: &'a sidecar::Selection<'a>,
     prior_telemetry: &'a [ExecutionTelemetry],
 }
 
@@ -1622,18 +1627,24 @@ fn automatic_plan_with_overrides(
         args,
         overrides,
         draft_model_path,
+        sidecar,
         prior_telemetry,
     } = input;
     let request = AutomaticPlanRequest::new(model_path, device.clone())
         .with_prior_telemetry(prior_telemetry.iter().cloned());
     AutomaticPlanner::default()
-        .plan_retained_with_overrides(factory, &request, |plan, resources| {
-            overrides
-                .apply_to_plan(plan, args, draft_model_path, resources, devices)
-                .map_err(|error| {
-                    oi_kit_inference_core::AutomaticPlanningError::Invalid(error.to_string())
-                })
-        })
+        .plan_retained_with_sidecar(
+            factory,
+            &request,
+            |plan, resources| {
+                overrides
+                    .apply_to_plan(plan, args, draft_model_path, resources, devices)
+                    .map_err(|error| {
+                        oi_kit_inference_core::AutomaticPlanningError::Invalid(error.to_string())
+                    })
+            },
+            sidecar,
+        )
         .map(|retained| retained.into_parts())
         .map_err(Into::into)
 }
@@ -1721,6 +1732,7 @@ fn isolated_benchmark_trial(
     tokens: usize,
     timeout_seconds: u64,
     prompt: &str,
+    prepared_chat: bool,
 ) -> AutoBenchmarkTrial {
     let plan_path = temporary_trial_path("plan", candidate, run);
     let telemetry_path = temporary_trial_path("telemetry", candidate, run);
@@ -1753,7 +1765,7 @@ fn isolated_benchmark_trial(
             .arg(&telemetry_path)
             .arg("--max-tokens")
             .arg(tokens.to_string())
-            .arg("--raw")
+            .args((!prepared_chat).then_some("--raw"))
             .arg(prompt)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1850,7 +1862,11 @@ fn benchmark_automatic_plans(
     timeout_seconds: u64,
     prompt: &str,
 ) -> Result<AutoBenchmarkReport> {
+    let cache_key = automatic_cache_key(model_path, &heuristic)?;
     let plans = automatic_benchmark_candidates(factory, model_path, &heuristic)?;
+    let prepared_chat = plans
+        .iter()
+        .any(|plan| matches!(plan.drafting(), DraftingPlan::External { .. }));
     let candidate_count = plans.len();
     let mut candidates = Vec::with_capacity(candidate_count);
     for (candidate, plan) in plans.into_iter().enumerate() {
@@ -1871,6 +1887,7 @@ fn benchmark_automatic_plans(
                     tokens,
                     timeout_seconds,
                     prompt,
+                    prepared_chat,
                 )
             })
             .collect::<Vec<_>>();
@@ -1932,7 +1949,6 @@ fn benchmark_automatic_plans(
             },
         ],
     };
-    let cache_key = automatic_cache_key(model_path, &heuristic)?;
     Ok(AutoBenchmarkReport {
         schema_version: AUTO_BENCHMARK_SCHEMA_VERSION,
         generated_tokens_per_trial: tokens,
@@ -2080,32 +2096,32 @@ fn automatic_report_with_cache(
     >),
     input: AutomaticPlanInputs<'_>,
     cache_path: Option<&Path>,
-) -> Result<ExecutionPlanReport> {
+) -> Result<(ExecutionPlanReport, TextArtifactInspection)> {
     let AutomaticPlanInputs {
         model_path,
-        device,
         devices,
         args,
         overrides,
         draft_model_path,
         prior_telemetry,
+        ..
     } = input;
+    let (heuristic, inspection) = automatic_plan_with_overrides(factory, input)?;
     if let Some(path) = cache_path {
-        let observations = automatic_observations(factory, model_path, device)?;
-        let key = automatic_cache_key(model_path, &observations)?;
+        let key = automatic_cache_key(model_path, &heuristic)?;
         if prior_telemetry.is_empty() {
             if let Some(mut cached) = cached_automatic_report(path, &key)? {
                 if cached.plan.media_companions() == &args.media_companions()
                     && (!matches!(cached.plan.drafting(), DraftingPlan::External { .. })
-                        || args.draft_model.is_some())
+                        || cached.plan == heuristic.plan)
                     && overrides.apply_to_plan(
                         &cached.plan,
                         args,
                         draft_model_path,
-                        &observations.resources,
+                        &heuristic.resources,
                         devices,
                     )? == cached.plan
-                    && cached_plan_resource_admitted(&observations, &cached.plan)
+                    && cached_plan_resource_admitted(&heuristic, &cached.plan)
                     && candidate_is_loadable(factory, model_path, &cached.plan)?
                 {
                     cached.explanation.entries.insert(
@@ -2119,16 +2135,13 @@ fn automatic_report_with_cache(
                             ),
                         },
                     );
-                    return Ok(cached);
+                    return Ok((cached, inspection));
                 }
             }
         }
-        let heuristic = automatic_plan_with_overrides(factory, input)?.0;
         write_auto_plan_cache(path, key, heuristic.clone(), None)?;
-        Ok(heuristic)
-    } else {
-        automatic_plan_with_overrides(factory, input).map(|(report, _)| report)
     }
+    Ok((heuristic, inspection))
 }
 
 fn apply_automatic_report(
@@ -2231,27 +2244,43 @@ fn candle_device(request: Option<CliDevice>) -> Result<DevicePlan> {
     Ok(DevicePlan::new("candle", device)?)
 }
 
-struct SelectedTextPlan {
+struct SelectedTextPlan<S> {
+    selected_sidecar: Option<S>,
     execution_plan: ExecutionPlan,
     automatic_report: Option<ExecutionPlanReport>,
     inspection: Option<TextArtifactInspection>,
 }
 
-fn select_text_plan(
-    factory: &(impl BackendInspection
-          + AutomaticPlanningBackend<
-        oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
-        Inspection = TextArtifactInspection,
-    >),
+fn select_text_plan<'a, F>(
+    factory: &'a F,
     args: &mut PlanningArgs,
     automatic_overrides: &AutomaticCliOverrides,
-    model_path: &Path,
+    resolved_model: &ResolvedModel,
     draft_model_path: Option<&Path>,
     device: Option<&DevicePlan>,
     devices: &HardwareBackendProfile,
     trial_plan: Option<ExecutionPlan>,
     benchmark_prompt: Option<&str>,
-) -> Result<Option<SelectedTextPlan>> {
+    allow_sidecar: bool,
+    device_budget_limit: Option<u64>,
+) -> Result<Option<SelectedTextPlan<oi_kit_inference::api::SelectedTextModel<'a, F>>>>
+where
+    F: BackendInspection
+        + AutomaticPlanningBackend<
+            oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+            Inspection = TextArtifactInspection,
+        > + oi_kit_inference_core::ExecutionPlanBackendFactory<
+            oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+            DraftFacts: oi_kit_inference_core::ExecutionPlanDraftAdmission<
+                oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+                F::Backend,
+                Inspection = oi_kit_inference_architectures::ExternalDraftPreparation,
+            >,
+        >,
+    F::Backend: oi_kit_inference_core::backend::TextGenerationBackend,
+{
+    let model_path = resolved_model.path.as_path();
+    let retained_sidecar_selection = std::cell::RefCell::new(None);
     let original_args = args.clone();
     let automatic_feedback = read_automatic_feedback(&args.auto_feedback)?;
     let mut retained_automatic_inspection = None;
@@ -2298,6 +2327,45 @@ fn select_text_plan(
         )?)
     } else {
         let device = device.context("no execution device selected")?;
+        let optional_sidecar = |artifact: &TextArtifactInspection, baseline: &ExecutionPlan| {
+            if !allow_sidecar || args.speculative_draft_tokens == 0 || args.draft_model.is_some() {
+                return Ok(None);
+            }
+            let Some(path) =
+                sidecar::discover(resolved_model, artifact, args.require_same_revision)
+                    .map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            let drafting = DraftingPlan::External {
+                model: path.display().to_string(),
+                residency: ResidencyPlan::FullyResident,
+                placement: DraftPlacementPlan::Target,
+                max_draft_tokens: args.speculative_draft_tokens,
+                lookahead: !args.disable_speculative_lookahead,
+                adaptive_lookahead: !args.disable_speculative_adaptive_lookahead,
+            };
+            let plan = baseline.clone().with_drafting(drafting.clone());
+            let prepared = oi_kit_inference::api::PreparedTextModel::from_artifact(
+                artifact.clone(),
+                Default::default(),
+            )
+            .map_err(|error| error.to_string())?;
+            let selected = prepared
+                .select_execution_plan(factory, &plan, Default::default())
+                .map_err(|error| error.to_string())?;
+            let parameter_bytes = selected.assistant_parameter_bytes().ok_or_else(|| {
+                "sidecar has no admitted assistant parameter footprint".to_string()
+            })?;
+            if args.auto == Some(AutoMode::Quick) {
+                retained_sidecar_selection.replace(Some(selected));
+            }
+            Ok(Some(oi_kit_inference_core::automatic::AutomaticSidecar {
+                drafting,
+                parameter_bytes,
+                device_budget_limit,
+            }))
+        };
         let planning_input = AutomaticPlanInputs {
             model_path,
             device,
@@ -2305,6 +2373,7 @@ fn select_text_plan(
             args: &original_args,
             overrides: automatic_overrides,
             draft_model_path,
+            sidecar: &optional_sidecar,
             prior_telemetry: &automatic_feedback,
         };
         match args.auto {
@@ -2319,8 +2388,7 @@ fn select_text_plan(
                             "performance overrides are supported by automatic quick execution and plan reporting, not --auto benchmark"
                         );
                     }
-                    let mut heuristic =
-                        automatic_plan(factory, model_path, device, &automatic_feedback)?;
+                    let mut heuristic = automatic_plan_with_overrides(factory, planning_input)?.0;
                     heuristic.plan = heuristic
                         .plan
                         .with_prepared_checkpoint_cache(args.common.prepared_cache.policy());
@@ -2351,7 +2419,7 @@ fn select_text_plan(
                     return Ok(None);
                 }
                 AutoMode::Plan => {
-                    let report = automatic_report_with_cache(
+                    let (report, _) = automatic_report_with_cache(
                         factory,
                         planning_input,
                         args.auto_cache.as_deref(),
@@ -2364,14 +2432,12 @@ fn select_text_plan(
                     return Ok(None);
                 }
                 AutoMode::Quick => {
-                    let (report, inspection) =
-                        automatic_plan_with_overrides(factory, planning_input)?;
+                    let (report, inspection) = automatic_report_with_cache(
+                        factory,
+                        planning_input,
+                        args.auto_cache.as_deref(),
+                    )?;
                     retained_automatic_inspection = Some(inspection);
-                    if let Some(path) = &args.auto_cache {
-                        let observations = automatic_observations(factory, model_path, device)?;
-                        let key = automatic_cache_key(model_path, &observations)?;
-                        write_auto_plan_cache(path, key, report.clone(), None)?;
-                    }
                     let report =
                         apply_automatic_report(args, &original_args, automatic_overrides, report)?;
                     eprintln!("automatic plan: {}", report.explanation.summary);
@@ -2410,6 +2476,9 @@ fn select_text_plan(
     };
 
     Ok(Some(SelectedTextPlan {
+        selected_sidecar: retained_sidecar_selection
+            .into_inner()
+            .filter(|s| s.execution_plan() == &execution_plan),
         execution_plan,
         automatic_report,
         inspection: retained_automatic_inspection,
@@ -2475,7 +2544,7 @@ where
     if let Some(draft) = &resolved_draft {
         validate_artifact_pair(&resolved_model, draft, args.require_same_revision)?;
     }
-    let model_path = resolved_model.path;
+    let model_path = resolved_model.path.clone();
     let draft_model_path = resolved_draft.map(|artifact| artifact.path);
     if let Some((mut request, assets)) = decision_request {
         request.seed = args.common.seed.or(request.seed);
@@ -2510,21 +2579,28 @@ where
         println!();
         return Ok(());
     }
+    let allow_sidecar = !args.raw && !args.mirostat_v2;
+    let device_budget_limit = args
+        .memory_budget_bytes
+        .map(|b| b.saturating_sub(args.memory_reserve_bytes));
     let benchmark_prompt = args.prompt.as_deref();
     let Some(SelectedTextPlan {
         execution_plan,
         automatic_report,
         inspection: retained_automatic_inspection,
+        selected_sidecar: selected,
     }) = select_text_plan(
         factory,
         &mut args.planning,
         &automatic_overrides,
-        &model_path,
+        &resolved_model,
         draft_model_path.as_deref(),
         device.as_ref(),
         &devices,
         trial_plan,
         benchmark_prompt,
+        allow_sidecar,
+        device_budget_limit,
     )?
     else {
         return Ok(());
@@ -2563,8 +2639,8 @@ where
         if let Some(bytes) = args.common.allocator_cache_limit_bytes {
             eprintln!("allocator_cache_limit: {}", format_bytes(bytes));
         }
-        if let Some(path) = &draft_model_path {
-            eprintln!("draft_model: {}", path.display());
+        if let DraftingPlan::External { model, .. } = execution_plan.drafting() {
+            eprintln!("draft_model: {model}");
             eprintln!(
                 "speculative_draft_device: {}",
                 args.speculative_draft_device
@@ -2593,8 +2669,9 @@ where
         None
     };
     let load_started = Instant::now();
-    let planned = match retained_automatic_inspection {
-        Some(inspection) => {
+    let planned = match (selected, retained_automatic_inspection) {
+        (Some(selected), _) => selected.load(),
+        (None, Some(inspection)) => {
             oi_kit_inference::api::PreparedTextModel::from_artifact(inspection, Default::default())
                 .map_err(oi_kit_inference::api::PlannedModelLoadError::from)
                 .and_then(|prepared| {
@@ -2602,7 +2679,7 @@ where
                 })
                 .and_then(|selected| selected.load())
         }
-        None => LoadedModel::load_execution_plan(
+        (None, None) => LoadedModel::load_execution_plan(
             factory,
             &model_path,
             &execution_plan,
@@ -2611,6 +2688,20 @@ where
     }
     .with_context(|| format!("failed to load model from {}", model_path.display()))?;
     let drafting_enabled = planned.drafting().is_enabled();
+    let decoding_mode = if args.disable_speculative_adaptive_drafting {
+        planned
+            .drafting_options()?
+            .map(|options| {
+                let mut request = options.request();
+                request.scheduler.adaptive_drafting = false;
+                request
+                    .try_into()
+                    .map(oi_kit_inference_core::decoding::DecodingMode::SelfSpeculation)
+            })
+            .transpose()?
+    } else {
+        None
+    };
     let mut session = planned;
     let model = session.model_mut();
     if args.prefill_chunk_size.is_some_and(|size| size > 0)
@@ -2752,6 +2843,7 @@ where
         bail!("the prompt produced no input tokens");
     }
     let settings = PreparedChatGenerationSettings {
+        decoding_mode,
         prefill: prefill_chunk_policy(args.prefill_chunk_size, args.memory_reserve_bytes),
         overrides: GenerationConfigOverrides {
             max_new_tokens: Some(max_tokens),
@@ -2962,8 +3054,9 @@ where
                 stats.execution_topology()
             );
             eprintln!(
-                "speculative_rounds: {}, speculative_draft_tokens: {}, speculative_accepted_tokens: {}, speculative_accept_rate: {:.3}, speculative_optimistic_blocks: {}, speculative_optimistic_bonus_tokens: {}, speculative_optimistic_bonus_matches: {}, speculative_optimistic_bonus_mismatches: {}, speculative_consumed_optimistic_tokens: {}, speculative_reused_optimistic_blocks: {}, speculative_reused_optimistic_tokens: {}, speculative_discarded_optimistic_blocks: {}, speculative_discarded_optimistic_tokens: {}, speculative_adaptive_lookahead_disabled: {}, speculative_cross_request_draft_opportunities: {}",
+                "speculative_rounds: {}, speculative_target_tokens: {}, speculative_draft_tokens: {}, speculative_accepted_tokens: {}, speculative_accept_rate: {:.3}, speculative_optimistic_blocks: {}, speculative_optimistic_bonus_tokens: {}, speculative_optimistic_bonus_matches: {}, speculative_optimistic_bonus_mismatches: {}, speculative_consumed_optimistic_tokens: {}, speculative_reused_optimistic_blocks: {}, speculative_reused_optimistic_tokens: {}, speculative_discarded_optimistic_blocks: {}, speculative_discarded_optimistic_tokens: {}, speculative_adaptive_lookahead_disabled: {}, speculative_cross_request_draft_opportunities: {}",
                 stats.rounds(),
+                stats.target_tokens(),
                 stats.draft_tokens(),
                 stats.accepted_tokens(),
                 stats.accept_rate(),
@@ -2984,6 +3077,9 @@ where
                 stats.optimistic_draft_time().as_secs_f64(),
                 stats.verification_in_flight_time().as_secs_f64(),
             );
+            if let Some(position) = stats.adaptive_fallback_at() {
+                eprintln!("speculative_target_only_fallback_at: {position}");
+            }
             eprintln!("speculative_accept_lens: {:?}", stats.accept_lens());
         }
         if let Some(allocator) = &allocator_telemetry {
@@ -3676,11 +3772,21 @@ fn select_unique_cached_gguf(
     revision: &CachedRevision,
     role: CachedGgufRole,
 ) -> Result<Option<PathBuf>> {
-    let mut candidates = revision
-        .files
-        .iter()
-        .filter_map(|file| {
-            let path = file.snapshot_path.as_path();
+    select_unique_gguf_paths(
+        revision
+            .files
+            .iter()
+            .map(|file| file.snapshot_path.as_path()),
+        role,
+    )
+}
+
+fn select_unique_gguf_paths<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+    role: CachedGgufRole,
+) -> Result<Option<PathBuf>> {
+    let mut candidates = paths
+        .filter_map(|path| {
             if !path
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -4237,6 +4343,7 @@ mod tests {
             stored_tensor_bytes: Some(7),
             tensor_count: Some(1),
             checkpoint_shards: Some(1),
+            external_candidate: None,
             artifact_files: artifact_file_stamps(directory.path()).unwrap(),
             operating_system: "fixture".into(),
             architecture: "fixture".into(),

@@ -258,6 +258,7 @@ impl<C> ExternalAssistantCacheCheckpoint<C> {
 /// They are installed on a reusable materialized assistant and invoked by its architecture-owned
 /// executor. The default is the neutral no-op observer used by ordinary generation.
 pub struct ExternalAssistantObservers<T, L, E> {
+    has_observers: bool,
     tensors: Box<dyn crate::ActivationObserver<T, E>>,
     logits: Box<dyn crate::ActivationObserver<L, E>>,
 }
@@ -268,6 +269,7 @@ where
 {
     fn default() -> Self {
         Self {
+            has_observers: false,
             tensors: Box::new(crate::NoopObserver),
             logits: Box::new(crate::NoopObserver),
         }
@@ -281,9 +283,14 @@ impl<T, L, E> ExternalAssistantObservers<T, L, E> {
         logits: impl crate::ActivationObserver<L, E> + 'static,
     ) -> Self {
         Self {
+            has_observers: true,
             tensors: Box::new(tensors),
             logits: Box::new(logits),
         }
+    }
+
+    pub(super) fn has_observers(&self) -> bool {
+        self.has_observers
     }
 
     /// Whether tensor callbacks require an explicit realization of history.

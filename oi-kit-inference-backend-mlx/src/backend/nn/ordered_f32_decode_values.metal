@@ -6,7 +6,8 @@ uint heads = shape[0], kv_heads = shape[3], outputs = shape[5];
 uint positions = ZERO_SINK ? values_shape[2] : shape[4];
 uint leading = ZERO_SINK ? shape[11] : 0;
 uint score_positions = positions + leading;
-uint batch = row / heads, kv_head = (row % heads) / (heads / kv_heads);
+uint query_rows = shape[1], head = (row / query_rows) % heads;
+uint batch = (row / query_rows) / heads, kv_head = head / (heads / kv_heads);
 size_t score_base = size_t(row) * (ZERO_SINK ? shape[10] : positions);
 threadgroup float probabilities[CAPACITY];
 threadgroup float masses[CAPACITY / 4];
@@ -56,7 +57,8 @@ if (ZERO_SINK) {
                     + (partials[channel + 64] + partials[channel + 96]);
         if (GATED) {
             size_t gate_index = batch * gate_logits_strides[0]
-                + (row % heads) * gate_logits_strides[1] + column * gate_logits_strides[3];
+                + head * gate_logits_strides[1] + (row % query_rows) * gate_logits_strides[2]
+                + column * gate_logits_strides[3];
             value = ordered_sigmoid_product(gate_logits[gate_index], value);
         }
         out[size_t(row) * outputs + column] = value;

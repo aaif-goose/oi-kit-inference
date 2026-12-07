@@ -647,6 +647,10 @@ Draft proposals do not establish TTFT. Timing and trace usage do not rewind.
 controlled generation. The request's semantic callback retains its existing
 synchronous publication contract and is a separate consumer channel.
 
+Cost-based fallback keeps the assistant seed current in a controlled session so
+a mode command can resume drafting at the current position. An uninterrupted
+request with a command handle has the same requirement.
+
 Supply snapshot limits before entering the scope. `snapshot_support()` explains
 availability; `snapshot()`, `restore()` and `release_snapshot()` manage opaque
 session-local handles. Snapshots preserve cache, assistant seed/context, sequence,

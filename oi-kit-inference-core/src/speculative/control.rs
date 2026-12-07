@@ -593,6 +593,7 @@ where
 
     /// Command identity of the active logical continuation.
     pub fn decoding_owner(&self) -> crate::decoding::GenerationCommandOwner {
+        self.runtime.command_owner_exposed.get_or_init(|| ());
         crate::decoding::GenerationCommandOwner {
             identity: Arc::clone(&self.control_identity),
             control: self.decoding.clone(),
@@ -645,6 +646,7 @@ where
             return Err(SpeculativeControlError::IncompatibleBranch);
         }
         self.install_snapshot_state(executor, snapshot, context)?;
+        self.runtime.command_owner_exposed.get_or_init(|| ());
         self.decoding = owner.control.clone();
         self.runtime.decoding = Some(self.decoding.clone());
         Ok(())

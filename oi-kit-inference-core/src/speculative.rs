@@ -2,8 +2,10 @@
 
 #[cfg(test)]
 use crate::backend::BoundedCompletionOutcome;
+mod draft_cost;
 /// Opt-in timing and shared component telemetry.
 pub mod timing;
+use draft_cost::DraftCost;
 
 use crate::{
     backend::{
@@ -519,6 +521,7 @@ pub struct SpeculativeStats {
     optimistic_bonus_matches: usize,
     /// Non-terminal target bonuses differing from the first optimistic token.
     optimistic_bonus_mismatches: usize,
+    draft_cost: DraftCost,
     /// Whether deterministic cost accounting disabled further optimistic branches.
     adaptive_lookahead_disabled: bool,
     /// Host wall time spent producing optional same-request branches.
@@ -573,6 +576,11 @@ impl SpeculativeStats {
     /// [`crate::GenerationTiming`] instead.
     pub const fn submission_to_first_token(&self) -> Option<Duration> {
         self.submission_to_first_token
+    }
+
+    /// Number of emitted tokens when cost-based fallback stopped proposals.
+    pub fn adaptive_fallback_at(&self) -> Option<usize> {
+        self.draft_cost.fallback_at
     }
 
     /// Selected target/draft placement relationship.
@@ -916,6 +924,14 @@ pub trait SpeculativeCacheFactory<Binding = ()>: SpeculativeExecutor {
 /// only high-level prefill, proposal, verification, and exact commit actions;
 /// it deliberately does not define primitive tensor operations.
 pub trait SpeculativeExecutor {
+    /// Single-participant causal execution with a valid zero-proposal target step.
+    fn supports_local_draft_calibration<'a>(&self, _context: Self::Context<'a>) -> bool
+    where
+        Self: 'a,
+    {
+        false
+    }
+
     /// Completed native decisions use this source protocol instead of exposing
     /// logits or fabricating verification probability evidence.
     fn uses_completed_decisions(&self) -> bool {
@@ -1288,6 +1304,20 @@ pub trait SpeculativeExecutor {
     where
         Self: 'context;
 
+    /// Prefills a causal lane which has an output budget for proposals.
+    /// Implementations may overlap immutable draft preparation with target prefill.
+    fn prefill_for_drafting<'context>(
+        &mut self,
+        input: Self::Input,
+        cache: &mut Self::Cache,
+        context: Self::Context<'context>,
+    ) -> Result<SpeculativePrefill<Self::TargetState, Self::Logits>, Self::Error>
+    where
+        Self: 'context,
+    {
+        self.prefill(input, cache, context)
+    }
+
     /// Starts one private source state sized to the available output budget.
     /// Zero capacity preserves source alignment for a causal target step without
     /// executing drafting or advancing proposal randomness.
@@ -1313,6 +1343,21 @@ pub trait SpeculativeExecutor {
     ) -> Result<SpeculativeProposalStep<Self::Logits>, Self::Error>
     where
         Self: 'a;
+
+    /// Appends a committed suffix and returns its final target score row without
+    /// preparing a new proposal seed. Returning None leaves the cache untouched.
+    /// Once the executor accepts this handoff it must support the rest of the lane.
+    fn try_decode_target_only<'a>(
+        &mut self,
+        _tokens: &[u32],
+        _cache: &mut Self::Cache,
+        _context: Self::Context<'a>,
+    ) -> Result<Option<Submission<Self::Logits, Self::Completion>>, Self::Error>
+    where
+        Self: 'a,
+    {
+        Ok(None)
+    }
 
     /// Captures the exact cache boundary before target verification.
     fn checkpoint(&self, cache: &Self::Cache) -> Result<Self::CacheCheckpoint, Self::Error>;
@@ -2425,6 +2470,7 @@ pub struct SpeculativeOutputRuntime<S, C, P> {
     publisher: P,
     cancellation: GenerationCancellationToken,
     lifecycle_observer: Option<Arc<dyn SpeculativeLifecycleObserver>>,
+    command_owner_exposed: std::sync::OnceLock<()>,
     control_handle: Option<crate::execution_control::GenerationControlHandle>,
     decoding: Option<crate::decoding::DecodingControl>,
 }
@@ -2450,6 +2496,7 @@ where
             publisher,
             cancellation,
             lifecycle_observer: None,
+            command_owner_exposed: Default::default(),
             control_handle: None,
             decoding: None,
         }
@@ -3651,6 +3698,7 @@ where
         &self,
         handle: &crate::execution_control::GenerationControlHandle,
     ) -> Result<(), crate::decoding::DecodingModeError> {
+        self.runtime.command_owner_exposed.get_or_init(|| ());
         handle.bind_decoding(self.decoding.clone(), Some(self.runtime.cancellation()))
     }
 
@@ -3854,6 +3902,7 @@ where
             return Ok(false);
         }
         self.config.decoding_mode = requested;
+        self.stats.draft_cost = DraftCost::default();
         Ok(true)
     }
 
@@ -4178,8 +4227,67 @@ where
         Ok(())
     }
 
+    fn try_decode_after_fallback<'context>(
+        &mut self,
+        executor: &mut E,
+        ceiling: SpeculativeSchedulerOptions,
+        context: E::Context<'context>,
+    ) -> Result<bool, SpeculativeDriverError<E::Error>>
+    where
+        E: 'context,
+        S: SpeculativeSampling<
+                Logits = E::Logits,
+                Error = E::Error,
+                Context<'context> = E::Context<'context>,
+            > + 'context,
+    {
+        let checkpoint = executor.checkpoint(&self.cache)?;
+        let result = (|| {
+            let Some(submission) = executor.try_decode_target_only(
+                &self.pending_committed_tokens,
+                &mut self.cache,
+                context,
+            )?
+            else {
+                return if self.target_state.is_some() {
+                    Ok(false)
+                } else {
+                    Err(SpeculativeDriverError::Coordination(
+                        "target-only decode after seed release",
+                    ))
+                };
+            };
+            coordination::settle_completion::<E>(
+                &mut Some(submission.completion),
+                self.config.scheduler_options(ceiling).completion_wait(),
+                Ok(()),
+            )?;
+            if self.runtime.cancellation().is_cancelled() {
+                executor.restore_checkpoint(&mut self.cache, &checkpoint, context)?;
+                self.request_cancellation()?;
+                return Ok(true);
+            }
+            let suffix = std::mem::take(&mut self.pending_committed_tokens);
+            self.next_logits = Some(submission.output);
+            if let Err(error) = self.commit_retained_next_scores(executor, context) {
+                self.pending_committed_tokens = suffix;
+                self.next_logits = None;
+                return Err(error);
+            }
+            self.stats.target_tokens += suffix.len();
+            self.target_state = None;
+            Ok(true)
+        })();
+        if result.is_err() {
+            executor.restore_checkpoint(&mut self.cache, &checkpoint, context)?;
+        }
+        result
+    }
+
     fn draft_committed<'context>(
         &mut self,
+        target_only: bool,
+        can_retire: bool,
         executor: &mut E,
         ceiling: SpeculativeSchedulerOptions,
         context: E::Context<'context>,
@@ -4272,6 +4380,12 @@ where
             self.commit_retained_next_scores(executor, context)?;
             return Ok(false);
         }
+        if can_retire
+            && self.stats.draft_cost.fallback_at.is_some()
+            && self.try_decode_after_fallback(executor, ceiling, context)?
+        {
+            return Ok(false);
+        }
         let configured = executor
             .configure_decoding_mode(
                 self.target_state.as_mut().expect("ready target seed"),
@@ -4285,15 +4399,17 @@ where
             .observe_lifecycle(SpeculativeLifecycleStage::Execution)
             .map_err(SpeculativeDriverError::Output);
         coordination::ready_result(executor, observed, context)?;
-        let target_count = self
-            .config
-            .proposal_capacity()
-            .min(executor.max_proposals())
-            .min(
-                self.config
-                    .max_tokens
-                    .saturating_sub(self.runtime.sequence().tokens().len()),
-            );
+        let target_count = if target_only {
+            0
+        } else {
+            self.config.proposal_capacity()
+        }
+        .min(executor.max_proposals())
+        .min(
+            self.config
+                .max_tokens
+                .saturating_sub(self.runtime.sequence().tokens().len()),
+        );
         if self.config.max_tokens <= self.runtime.sequence().tokens().len() {
             self.transition(SpeculativeRequestStatus::Completed)?;
             self.stats.elapsed = self.started.elapsed();
@@ -5032,7 +5148,11 @@ where
                         .requires_activation_origin()
                         .then(|| SpeculativeActivationOrigin::new(id, &[], false));
                     let prefill = with_activation_origin(executor, origin, |executor| {
-                        executor.prefill(input, cache, context)
+                        if config.proposal_capacity() > 0 && config.max_tokens > 1 {
+                            executor.prefill_for_drafting(input, cache, context)
+                        } else {
+                            executor.prefill(input, cache, context)
+                        }
                     })?;
                     let mut sampler = runtime.sampler().clone();
                     let mut constraint = runtime
@@ -5298,6 +5418,24 @@ where
                 Context<'context> = E::Context<'context>,
             > + 'context,
     {
+        self.advance(executor, optimistic_execution_available, false, context)
+    }
+
+    fn advance<'context>(
+        &mut self,
+        executor: &mut E,
+        optimistic_execution_available: bool,
+        uninterrupted: bool,
+        context: E::Context<'context>,
+    ) -> Result<bool, SpeculativeDriverError<E::Error>>
+    where
+        E: 'context,
+        S: SpeculativeSampling<
+                Logits = E::Logits,
+                Error = E::Error,
+                Context<'context> = E::Context<'context>,
+            > + 'context,
+    {
         let stage = crate::run_preparation::TextPreparationStage::Delivery;
         for request in &mut self.requests {
             if request.lifecycle.is_terminal() {
@@ -5357,6 +5495,22 @@ where
                 }
             }
         }
+        let clock = match self.requests.as_slice() {
+            [request]
+                if self.stats.execution_topology == SpeculativeExecutionTopology::Single
+                    && !optimistic_execution_available
+                    && request.config.max_tokens >= 64
+                    && request.config.proposal_capacity() > 0
+                    && request
+                        .config
+                        .scheduler_options(self.schedule.options())
+                        .adaptive_drafting
+                    && executor.supports_local_draft_calibration(context) =>
+            {
+                Some(Instant::now())
+            }
+            _ => None,
+        };
         let local = self
             .requests
             .iter()
@@ -5451,6 +5605,14 @@ where
             | SpeculativeAction::ResolveVerification(index)
             | SpeculativeAction::DraftCommitted { index, .. } => index,
         };
+        let request = &self.requests[index];
+        let target_only = clock.is_some() && request.stats.draft_cost.target_only();
+        let can_retire = uninterrupted
+            && target_only
+            && request.runtime.control_handle.is_none()
+            && request.runtime.command_owner_exposed.get().is_none()
+            && request.runtime.lifecycle_observer.is_none();
+        let before = request.stats.emitted_tokens;
         self.stats.turns += 1;
         self.requests[index].stats.scheduler_turns += 1;
         let (completed, peak) = oi_kit_inference_nn::AttentionScanScratch::measure(|| {
@@ -5470,6 +5632,8 @@ where
                     cross_request,
                 } => {
                     let drafted = self.requests[index].draft_committed(
+                        target_only,
+                        can_retire,
                         executor,
                         self.schedule.options(),
                         context,
@@ -5515,7 +5679,20 @@ where
             SpeculativeDriverError::Preparation,
         );
         if result.is_ok() {
-            telemetry.record(&mut self.requests[index].stats);
+            let request = &mut self.requests[index];
+            let stats = &mut request.stats;
+            telemetry.record(stats);
+            if let Some(clock) = clock {
+                stats.draft_cost.action_time += clock.elapsed();
+                if matches!(action, SpeculativeAction::ResolveVerification(_))
+                    && !request.lifecycle.is_terminal()
+                    && stats.emitted_tokens > before
+                {
+                    stats
+                        .draft_cost
+                        .finish_round(stats.emitted_tokens - before, stats.emitted_tokens);
+                }
+            }
         } else {
             self.requests[index].decoding.finish();
         }
@@ -5539,6 +5716,26 @@ where
     {
         while self.step(executor, optimistic_execution_available, context)? {}
         Ok(())
+    }
+
+    /// Consumes the lanes and drives them to termination. Uncommanded lanes can
+    /// release proposal state once the adaptive policy permanently stops drafting.
+    pub fn run_and_finish<'context>(
+        mut self,
+        executor: &mut E,
+        optimistic_execution_available: bool,
+        context: E::Context<'context>,
+    ) -> Result<CompletedSpeculativeSchedule<S>, SpeculativeDriverError<E::Error>>
+    where
+        E: 'context,
+        S: SpeculativeSampling<
+                Logits = E::Logits,
+                Error = E::Error,
+                Context<'context> = E::Context<'context>,
+            > + 'context,
+    {
+        while self.advance(executor, optimistic_execution_available, true, context)? {}
+        self.finish()
     }
 
     /// Consumes a terminal table and returns outputs in stable submission order.
@@ -5777,6 +5974,7 @@ mod tests {
                 optimistic_draft_tokens: 9,
                 reused_optimistic_tokens: 4,
                 discarded_optimistic_tokens: 5,
+                adaptive_fallback_at: None,
                 adaptive_lookahead_disabled: true,
                 optimistic_draft_seconds: 0.125,
                 verification_in_flight_seconds: 0.375,

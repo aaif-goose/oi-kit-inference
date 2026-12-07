@@ -640,7 +640,6 @@ pub(crate) fn f32_cascade_rms(
         let config = CustomKernelConfig::new()
             .with_template_arg_int("WIDTH", width)
             .with_template_arg_int("LANES", lanes)
-            .with_template_arg_int("ROWS", rows)
             .with_template_arg_int("CHUNKS", chunks)
             .with_template_arg_dtype("Output", output)
             .with_template_arg_bool("WEIGHTED", gain.is_some())

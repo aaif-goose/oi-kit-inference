@@ -727,6 +727,10 @@ impl TopKGroupSelector {
 /// Partition from the largest end directly. Selecting the upper suffix of an
 /// ascending partition has different cutoff behavior when routing scores tie.
 fn largest_indices(scores: &Array, count: i32, stream: &Stream) -> Result<Array, Exception> {
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    if let Some(indices) = partition::ranked_short(scores, count, stream)? {
+        return Ok(indices);
+    }
     let indices = partition_indices(scores, count, stream)?;
     let selected = take_along_axis(scores, &indices, -1, stream)?;
     let order = safemlx::ops::argsort_axis(

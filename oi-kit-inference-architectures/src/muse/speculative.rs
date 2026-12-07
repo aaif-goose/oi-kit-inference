@@ -16,6 +16,7 @@ use crate::external_assistant::MuseAssistantArchitecture;
 impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
     for MuseAssistantArchitecture
 {
+    type PreparedParameters = ();
     type TargetCapture = Vec<M::Tensor>;
     type TargetState = ExternalTargetState<M::Tensor>;
     type DraftState = ExternalDraftState<M::Tensor, MuseAssistantProposal<M::Tensor>>;

@@ -548,6 +548,10 @@ fn bf16_projection(
         {
             return bf16_short_column_projection(input, weight, rows, outputs, stream).map(Some);
         }
+        // A wide, short projection amortizes a partial output tile over many full ones.
+        if tile_dense && (1..=4).contains(&rows) && outputs >= 4096 && outputs % 32 != 0 {
+            return bf16_paired_row_tile(input, weight, rows, width, outputs, stream).map(Some);
+        }
         let paired_rows = rows > 1 && outputs % 32 == 0;
         if tile_dense
             && (rows == 1 || paired_rows || rows >= 8)
@@ -1142,7 +1146,7 @@ fn bf16_paired_row_tile(
         .with_template_arg_int("OUTPUTS", outputs)
         .with_template_arg_int("ROWS", rows)
         .with_template_arg_int("UNROLL", if rows >= 512 { 4 } else { 2 })
-        .with_grid([32, outputs / 8, (rows - 1) / 4 + 1])
+        .with_grid([32, ((outputs - 1) / 32 + 1) * 4, (rows - 1) / 4 + 1])
         .with_thread_group([32, 4, 1])
         .with_output_arg(shape, Dtype::Bfloat16);
     let kernel = if staged { &STAGED } else { &KERNEL };

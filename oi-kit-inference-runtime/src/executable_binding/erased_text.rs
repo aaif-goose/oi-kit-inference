@@ -66,6 +66,11 @@ pub trait ErasedExternalPredictionExecutable<M: TextExecutableTypes>: 'static {
         oi_kit_inference_core::BackendFailure,
     >;
     fn prepare_external_prediction_target_cache(&mut self) -> Result<M::PredictionState, M::Error>;
+    fn decode_external_target(
+        &mut self,
+        input: TextPromptView<'_, M::InputTensor>,
+        cache: &mut M::PredictionState,
+    ) -> Result<M::Tensor, M::Error>;
     fn capture_external_prediction_target(
         &mut self,
         input: Result<TextPromptView<'_, M::InputTensor>, M::Error>,

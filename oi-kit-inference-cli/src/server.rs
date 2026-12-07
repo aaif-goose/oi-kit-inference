@@ -99,11 +99,13 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                     &factory,
                     &mut planning.clone(),
                     &overrides,
-                    &model.path,
+                    model,
                     draft.as_ref().map(|draft| draft.path.as_path()),
                     device.as_ref(),
                     &devices,
                     trial_plan.clone(),
+                    None,
+                    true,
                     None,
                 )
             };
@@ -139,7 +141,9 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                         Default::default(),
                     )
                 };
-                let session = if let Some(store) = store
+                let session = if let Some(sidecar) = selected.selected_sidecar {
+                    sidecar.load()?
+                } else if let Some(store) = store
                     .as_ref()
                     .filter(|_| matches!(plan.drafting(), super::DraftingPlan::Disabled))
                 {

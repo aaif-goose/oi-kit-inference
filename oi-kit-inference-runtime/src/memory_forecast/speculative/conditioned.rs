@@ -62,6 +62,9 @@ pub enum ConditionedContextStorage {
     LayerKvAndAnchor {
         /// Number of layers retaining all committed positions.
         full_layers: u64,
+        /// Maximum committed feature rows buffered ahead of K/V projection.
+        #[serde(default)]
+        pending_rows: u64,
         /// Bytes per retained scalar.
         scalar_bytes: NonZeroU8,
     },
@@ -355,7 +358,7 @@ impl ConditionedPredictionBody {
         )
     }
 
-    /// Logical payload at the committed frontier, excluding native backing and metadata.
+    /// Upper bound on logical payload at the committed frontier, including buffered features.
     pub fn committed_bytes(&self, positions: u64) -> Result<u64, CapabilityError> {
         if let ConditionedContextStorage::PublishedAttention { target_hidden, .. } =
             &self.context_storage
@@ -369,8 +372,16 @@ impl ConditionedPredictionBody {
         let (rows, bytes) = match self.context_storage {
             ConditionedContextStorage::PublishedAttention { .. } => unreachable!("handled above"),
             ConditionedContextStorage::WindowedSequence => (positions.min(self.context_window), 4),
-            ConditionedContextStorage::LayerKvAndAnchor { scalar_bytes, .. } => {
-                (u64::from(positions != 0), u64::from(scalar_bytes.get()))
+            ConditionedContextStorage::LayerKvAndAnchor {
+                scalar_bytes,
+                pending_rows,
+                ..
+            } => {
+                let hidden_rows = add(
+                    u64::from(positions != 0),
+                    mul(positions.min(pending_rows), self.captures)?,
+                )?;
+                (hidden_rows, u64::from(scalar_bytes.get()))
             }
         };
         mul(add(kv, mul(rows, self.hidden)?)?, bytes)
@@ -684,6 +695,17 @@ impl ConditionedAssistantMemoryPlan {
         let context = match b.context_storage {
             ConditionedContextStorage::PublishedAttention { target_hidden, .. } => {
                 mul(4, target_hidden)?
+            }
+            ConditionedContextStorage::LayerKvAndAnchor { pending_rows, .. }
+                if pending_rows > 0 =>
+            {
+                let buffered = positions.min(add(pending_rows, 1)?);
+                let projection = mul(
+                    context_update_rows.max(buffered),
+                    add(mul(4, b.hidden)?, kv)?,
+                )?;
+                // Flushing joins the original taps into a contiguous row block.
+                add(projection, mul(mul(buffered, b.hidden)?, b.captures)?)?
             }
             _ => mul(context_update_rows, add(mul(4, b.hidden)?, kv)?)?,
         };

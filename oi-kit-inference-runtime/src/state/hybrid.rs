@@ -95,6 +95,8 @@ pub struct HybridLayerState<M: HybridCacheStorage> {
     fixed: BTreeMap<StateTensorRole, Option<M::Value>>,
     streams: LayerAppendStreams<M>,
     fixed_offset: i32,
+    /// Present only while a conditioned verification block is tentative.
+    verification_inputs: Option<BTreeMap<StateTensorRole, M::Value>>,
 }
 
 impl<M: HybridCacheStorage> HybridLayerState<M> {
@@ -211,6 +213,7 @@ impl<M: HybridCacheStorage> HybridLayerState<M> {
             fixed: self.fixed.clone(),
             streams: self.streams.clone(),
             fixed_offset: self.fixed_offset,
+            verification_inputs: self.verification_inputs.clone(),
         })
     }
 
@@ -261,6 +264,7 @@ impl<M: HybridCacheStorage> HybridLayerState<M> {
             attention,
             fixed: request.fixed.iter().map(|&role| (role, None)).collect(),
             fixed_offset: 0,
+            verification_inputs: None,
             streams: LayerAppendStreams::new(layer, &request.streams, manager, rank)
                 .map_err(HybridStateError::from)?,
         })
@@ -276,6 +280,7 @@ impl<M: HybridCacheStorage> HybridLayerState<M> {
         }
         self.streams.clear().map_err(HybridStateError::from)?;
         self.fixed_offset = 0;
+        self.verification_inputs = None;
         Ok(())
     }
 }
@@ -305,6 +310,18 @@ where
         &mut self,
         role: StateTensorRole,
     ) -> Result<&mut Option<M::Value>, StateError> {
+        self.fixed_component(role)
+    }
+
+    fn convolution_history(
+        &mut self,
+        slot: u32,
+        input: &B::Tensor,
+    ) -> Result<&mut Option<B::Tensor>, StateError> {
+        let role = StateTensorRole::Convolution { slot };
+        if let Some(inputs) = &mut self.verification_inputs {
+            inputs.insert(role, input.clone());
+        }
         self.fixed_component(role)
     }
 
@@ -834,6 +851,11 @@ impl<M: HybridCacheStorage> HybridState<M> {
                     },
                     attention,
                     fixed,
+                    verification_inputs: if isolated {
+                        None
+                    } else {
+                        layer.verification_inputs.clone()
+                    },
                     fixed_offset: layer.fixed_offset,
                 })
             })
@@ -1036,6 +1058,123 @@ impl<M: HybridCacheStorage> HybridState<M> {
         self.copy_candidate(stream, false)
     }
 
+    pub(super) fn record_convolution_inputs(&mut self, enabled: bool) {
+        let enabled = enabled
+            && self.has_immutable_roots()
+            && self.layout.as_ref().is_some_and(|layout| {
+                layout
+                    .layers()
+                    .iter()
+                    .all(|policy| policy.append_streams().is_empty())
+            })
+            && self.layers.iter().all(|l| {
+                matches!(
+                    l.attention,
+                    Some(HybridAttentionState::KeyValue(KeyValueLayerState::Device(
+                        _
+                    )))
+                ) && !l.fixed.is_empty()
+                    && l.fixed.iter().all(|(role, t)| {
+                        matches!(role, StateTensorRole::Convolution { .. }) && t.is_some()
+                    })
+            });
+        for layer in &mut self.layers {
+            layer.verification_inputs = enabled.then(BTreeMap::new);
+        }
+    }
+
+    /// Reconstructs FIR tails from their verified inputs and retains exact K/V
+    /// views. Stage the whole replacement before publishing any layer.
+    pub(super) fn retain_convolution_prefix(
+        &mut self,
+        saved: &Self,
+        accepted: i32,
+        queue: &M::Queue,
+    ) -> Result<bool, HybridStateError> {
+        use oi_kit_inference_nn::{Tensor, TensorElementType};
+        if self.layers.is_empty()
+            || self
+                .layers
+                .iter()
+                .any(|layer| layer.verification_inputs.is_none())
+        {
+            return Ok(false);
+        }
+        let start = saved.offset();
+        let end = start
+            .checked_add(accepted)
+            .ok_or_else(|| invalid("verification prefix overflow"))?;
+        let verified = self.offset() - start;
+        if accepted <= 0 || accepted >= verified || !self.has_same_snapshot_layout(saved) {
+            return Err(invalid("invalid convolution verification prefix"));
+        }
+        let mut candidate = saved.deep_clone_state()?;
+        for (layer, next) in self.layers.iter().zip(&mut candidate.layers) {
+            let inputs = layer.verification_inputs.as_ref().expect("checked above");
+            if inputs.len() != next.fixed.len() {
+                return Ok(false);
+            }
+            for (role, slot) in &mut next.fixed {
+                let (Some(prior), Some(input)) = (slot.as_ref(), inputs.get(role)) else {
+                    return Ok(false);
+                };
+                if input.dim(1) != verified {
+                    return Ok(false);
+                }
+                let tail = prior.dim(1);
+                let take = accepted.min(tail);
+                let suffix =
+                    M::slice_tokens(M::storage_ref(input), 1, accepted - take..accepted, queue)?;
+                let suffix = M::into_value(suffix)
+                    .cast_float(TensorElementType::F32, queue)
+                    .map_err(BackendFailure::from_error)?;
+                *slot = Some(if take == tail {
+                    suffix
+                } else {
+                    let prefix = M::slice_tokens(M::storage_ref(prior), 1, take..tail, queue)?;
+                    M::into_value(M::concatenate_tokens(
+                        &[&prefix, M::storage_ref(&suffix)],
+                        1,
+                        queue,
+                    )?)
+                });
+            }
+            let Some(HybridAttentionState::KeyValue(KeyValueLayerState::Device(current))) =
+                &layer.attention
+            else {
+                return Ok(false);
+            };
+            let Some(retained) = next.resident_key_value() else {
+                return Ok(false);
+            };
+            if current.offset() != start + verified || retained.offset() != start {
+                return Err(invalid("inconsistent verification layer offset"));
+            }
+            let origin = current.offset() - current.length();
+            if origin == 0 {
+                *retained = current.checkpoint_clone_state()?;
+                retained.truncate(end, queue)?;
+            } else {
+                // A sliding append can evict rows still needed at the shorter frontier.
+                // Keep the checkpoint window and append just the newly accepted K/V.
+                if start < origin {
+                    return Ok(false);
+                }
+                let Some((keys, values)) = current.snapshot_arrays(queue)? else {
+                    return Ok(false);
+                };
+                let range = start - origin..end - origin;
+                retained.update_and_fetch(
+                    M::slice_tokens(&keys, 2, range.clone(), queue)?,
+                    M::slice_tokens(&values, 2, range, queue)?,
+                    queue,
+                )?;
+            }
+        }
+        *self = candidate;
+        Ok(true)
+    }
+
     /// Retains only verified full-attention K/V, without replaying target equations.
     pub fn retain_causal_prefix(
         &mut self,
@@ -1106,6 +1245,7 @@ impl<M: HybridCacheStorage> HybridState<M> {
                 .streams
                 .restore(&previous.streams, stream)
                 .map_err(HybridStateError::from)?;
+            current.verification_inputs = None;
             current.fixed.clone_from(&previous.fixed);
             current.fixed_offset = previous.fixed_offset;
         }
@@ -1397,6 +1537,7 @@ where
                 Ok(HybridLayerState {
                     attention,
                     fixed: Default::default(),
+                    verification_inputs: None,
                     fixed_offset: layer.fixed_offset,
                     streams: LayerAppendStreams::new(index, &[], None, None)
                         .map_err(|e| StateError::InvalidAdvance(e.to_string()))?,

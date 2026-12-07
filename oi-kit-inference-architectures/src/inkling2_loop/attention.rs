@@ -475,7 +475,7 @@ impl<B: NeuralBackend<Tensor = T>, T: Tensor> DecoderAttention<B> {
             self.kernel_size,
             self.arithmetic,
             state
-                .fixed_component(StateTensorRole::Convolution { slot: 2 })
+                .convolution_history(2, &output)
                 .map_err(Error::invalid_input_source)?,
             context,
         )
@@ -610,7 +610,7 @@ impl<B: NeuralBackend<Tensor = T>, T: Tensor> DecoderAttention<B> {
                 self.kernel_size,
                 self.arithmetic,
                 state
-                    .fixed_component(StateTensorRole::Convolution { slot: 0 })
+                    .convolution_history(0, &k)
                     .map_err(Error::invalid_input_source)?,
                 context,
             )?
@@ -635,7 +635,7 @@ impl<B: NeuralBackend<Tensor = T>, T: Tensor> DecoderAttention<B> {
                 self.kernel_size,
                 self.arithmetic,
                 state
-                    .fixed_component(StateTensorRole::Convolution { slot: 1 })
+                    .convolution_history(1, &v)
                     .map_err(Error::invalid_input_source)?,
                 context,
             )?
@@ -739,7 +739,7 @@ impl<B: NeuralBackend<Tensor = T>, T: Tensor> DecoderAttention<B> {
             self.kernel_size,
             self.arithmetic,
             state
-                .fixed_component(StateTensorRole::Convolution { slot: 3 })
+                .convolution_history(3, output)
                 .map_err(Error::invalid_input_source)?,
             context,
         )

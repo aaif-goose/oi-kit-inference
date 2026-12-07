@@ -34,6 +34,16 @@ where
             .as_ref()
             .is_some_and(LayerwisePolicy::permits_deferred_serial_groups)
     }
+    fn resident_parameters_available(&self) -> bool {
+        self.units
+            .as_ref()
+            .is_some_and(LayerwisePolicy::resident_parameters_available)
+    }
+    fn visit_resident_units(&mut self, visitor: &mut impl FnMut(&mut U)) -> bool {
+        self.units
+            .as_mut()
+            .is_some_and(|units| units.visit_resident_units(visitor))
+    }
     fn begin(
         &mut self,
         initial: &B::Tensor,

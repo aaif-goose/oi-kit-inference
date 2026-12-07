@@ -225,6 +225,78 @@ where
     P: LayerwisePolicy<B, DsparkUnit<B::Tensor>>,
     P::Error: std::error::Error + Send + Sync + 'static,
 {
+    /// Builds the independent FP64 tiles from resident weights. Keeping the
+    /// tiles as submission roots leaves the target queue free for prefill.
+    pub(super) fn resident_head_tiles(
+        &mut self,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<Option<Vec<B::Tensor>>, Error> {
+        if self.folded_head.is_some()
+            || !B::Tensor::matmul_cast_uses_separate_executor(TensorElementType::F64, context)?
+        {
+            return Ok(None);
+        }
+        let mut basis = None;
+        let mut head = None;
+        let resident = self.policy.visit_resident_units(&mut |unit| {
+            if unit
+                .parameters
+                .contains_key("markov_head.hidden_out.weight")
+            {
+                basis = Some(head_basis(unit, context));
+            }
+            if let Some(weight) = unit.parameters.get(TARGET_HEAD) {
+                head = Some(weight.as_ref().clone());
+            }
+        });
+        if !resident {
+            return Ok(None);
+        }
+        let basis = basis.ok_or_else(|| Error::backend("resident DSpark readout is absent"))??;
+        let head = head.ok_or_else(|| Error::backend("resident DSpark vocabulary is absent"))?;
+        // Submit several independent 4096-row products together. This keeps
+        // their accumulation geometry while reducing host queue backpressure.
+        const ROWS: usize = 4096;
+        const BATCH: usize = 6;
+        let vocabulary = self.geometry.vocabulary;
+        let columns = basis.dim(1);
+        let width = basis.dim(0);
+        let grouped_basis = basis
+            .expand_dims(0, context)?
+            .broadcast_to(&[dim(BATCH)?, width, columns], context)?
+            .compact(context)?;
+        let mut tiles = Vec::new();
+        let mut start = 0;
+        while vocabulary - start >= ROWS * BATCH {
+            let end = start + ROWS * BATCH;
+            let rows = head
+                .index(&[Index::Range(dim(start)?, dim(end)?)], context)?
+                .reshape(&[dim(BATCH)?, dim(ROWS)?, width], context)?;
+            tiles.push(B::Tensor::matmul_cast(
+                &rows,
+                &grouped_basis,
+                TensorElementType::F64,
+                BF16,
+                context,
+            )?);
+            start = end;
+        }
+        if start < vocabulary {
+            let tail = head.index(&[Index::Range(dim(start)?, dim(vocabulary)?)], context)?;
+            tiles.extend(head_tiles(&tail, &basis, vocabulary - start, context)?);
+        }
+        Ok(Some(tiles))
+    }
+
+    pub(super) fn install_head_tiles(
+        &mut self,
+        tiles: &[B::Tensor],
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<(), Error> {
+        self.folded_head = Some(join_head_tiles(tiles, context)?);
+        Ok(())
+    }
+
     /// Appends target-confirmed features and returns a new context, leaving the
     /// prior context valid for rollback or fork.
     pub(super) fn append_ordered(
@@ -365,6 +437,7 @@ where
         {
             return Err(Error::backend("DSpark anchor or proposal extent differs"));
         }
+        let count = dim(maximum)?;
         let block = dim(draft.block_size)?;
         check_positions(committed.end, block, draft)?;
         let mut forward =
@@ -412,9 +485,23 @@ where
             )?
             .swap_axes(1, 2, context)?
             .reshape(&[batch, block, heads * dim_head], context)?;
+            // All block rows contribute keys and values. After the last attention
+            // there is no cross-position operation, so only proposal slots need
+            // the output projection, residual and feed-forward network.
+            let (attention, residual) = if index + 1 == committed.layers.len() {
+                let slots = [Index::Full, Index::Range(1, count + 1)];
+                (
+                    attention.index(&slots, context)?,
+                    sum.index(&slots, context)?,
+                )
+            } else {
+                (attention, sum.clone())
+            };
             // Each add/RMSNorm observes the FP32 sum while the carried residual
             // is rounded to BF16.
-            let residual = sum.cast_float(BF16, context)?.cast_float(F32, context)?;
+            let residual = residual
+                .cast_float(BF16, context)?
+                .cast_float(F32, context)?;
             let attention =
                 project(&attention, &layer.output, context)?.cast_float(F32, context)?;
             let attention_sum = residual.add(&attention, context)?;
@@ -441,7 +528,6 @@ where
                 .map_err(Into::into)?;
             sum = next;
         }
-        let count = dim(maximum)?;
         let readout = acquire(geometry, &mut forward, draft.num_hidden_layers + 1)?;
         let hidden = norm::<B>(
             &sum,
@@ -449,8 +535,7 @@ where
             draft.rms_norm_eps,
             BF16,
             context,
-        )?
-        .index(&[Index::Full, Index::Range(1, count + 1)], context)?;
+        )?;
         let features = committed
             .last_context
             .broadcast_to(&[batch, count, width], context)?;
@@ -464,16 +549,7 @@ where
             context,
         )?;
         let basis = if self.folded_head.is_none() {
-            Some(B::Tensor::concatenate(
-                &[
-                    readout.weight("markov_head.hidden_out.weight")?.clone(),
-                    readout
-                        .weight("markov_head.hidden_out.bias")?
-                        .expand_dims(1, context)?,
-                ],
-                1,
-                context,
-            )?)
+            Some(head_basis(readout, context)?)
         } else {
             None
         };
@@ -489,7 +565,10 @@ where
         let head = vocabulary.weight(TARGET_HEAD)?;
         let folded = basis
             .as_ref()
-            .map(|basis| fold_head(head, basis, geometry.vocabulary, context))
+            .map(|basis| {
+                let tiles = head_tiles(head, basis, geometry.vocabulary, context)?;
+                join_head_tiles(&tiles, context)
+            })
             .transpose()?;
         let target_head = head.index(&[Index::Range(0, dim(geometry.vocabulary)?)], context)?;
         let base = project(&hidden, &target_head, context)?.cast_float(BF16, context)?;
@@ -661,19 +740,45 @@ fn recurrent_columns<T: Tensor>(
         .compact(context)
 }
 
-fn fold_head<T: Tensor>(
+fn head_basis<T: Tensor>(readout: &DsparkUnit<T>, context: &T::Context) -> Result<T, Error> {
+    T::concatenate(
+        &[
+            readout.weight("markov_head.hidden_out.weight")?.clone(),
+            readout
+                .weight("markov_head.hidden_out.bias")?
+                .expand_dims(1, context)?,
+        ],
+        1,
+        context,
+    )
+}
+
+fn head_tiles<T: Tensor>(
     head: &T,
     basis: &T,
     vocabulary: usize,
     context: &T::Context,
-) -> Result<FoldedHead<T>, Error> {
-    let rank = basis.dim(1) - 1;
-    let mut weights = Vec::new();
-    let mut biases = Vec::new();
-    for start in (0..vocabulary).step_by(4096) {
-        let end = (start + 4096).min(vocabulary);
-        let rows = head.index(&[Index::Range(dim(start)?, dim(end)?)], context)?;
-        let row = T::matmul_cast(&rows, basis, TensorElementType::F64, BF16, context)?;
+) -> Result<Vec<T>, Error> {
+    (0..vocabulary)
+        .step_by(4096)
+        .map(|start| {
+            let end = (start + 4096).min(vocabulary);
+            let rows = head.index(&[Index::Range(dim(start)?, dim(end)?)], context)?;
+            T::matmul_cast(&rows, basis, TensorElementType::F64, BF16, context)
+        })
+        .collect()
+}
+
+fn join_head_tiles<T: Tensor>(tiles: &[T], context: &T::Context) -> Result<FoldedHead<T>, Error> {
+    let columns = *tiles
+        .first()
+        .and_then(|tile| tile.shape().last())
+        .ok_or_else(|| Error::backend("empty DSpark vocabulary"))?;
+    let rank = columns - 1;
+    let mut weights = Vec::with_capacity(tiles.len());
+    let mut biases = Vec::with_capacity(tiles.len());
+    for tile in tiles {
+        let row = tile.reshape(&[-1, rank + 1], context)?;
         weights.push(row.index(&[Index::Full, Index::Range(0, rank)], context)?);
         biases.push(row.index(&[Index::Full, Index::At(rank)], context)?);
     }

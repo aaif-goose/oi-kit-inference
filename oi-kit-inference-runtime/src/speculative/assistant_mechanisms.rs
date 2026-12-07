@@ -980,6 +980,24 @@ pub trait ExternalAssistantExecutionMechanisms: 'static {
             .capture_external_prediction_target(input, crate::ExpertPass::Decode, request, cache)
             .map_err(Self::target_error)
     }
+    /// Selects transient convolution input retention for one verification.
+    fn record_verification_inputs(
+        cache: &mut Self::NativeCache,
+        enabled: bool,
+    ) -> Result<(), Self::Error> {
+        let _ = (cache, enabled);
+        Ok(())
+    }
+    /// Commits retained K/V and fixed state if the target supports exact truncation.
+    fn retain_verification_prefix(
+        cache: &mut Self::NativeCache,
+        saved: &Self::NativeCacheCheckpoint,
+        accepted: i32,
+        context: Self::Context<'_>,
+    ) -> Result<bool, Self::Error> {
+        let _ = (cache, saved, accepted, context);
+        Ok(false)
+    }
     /// Captures an exact opaque native target-cache checkpoint.
     fn checkpoint_native(
         cache: &Self::NativeCache,
@@ -1186,6 +1204,22 @@ where
 
     fn tensor_shape(value: &N::Tensor) -> Result<Vec<usize>, N::Error> {
         N::tensor_shape(value)
+    }
+
+    fn record_verification_inputs(
+        cache: &mut Self::NativeCache,
+        enabled: bool,
+    ) -> Result<(), N::Error> {
+        cache.record_verification_inputs(enabled).map_err(N::failure)
+    }
+
+    fn retain_verification_prefix(
+        cache: &mut Self::NativeCache,
+        saved: &Self::NativeCacheCheckpoint,
+        accepted: i32,
+        context: Self::Context<'_>,
+    ) -> Result<bool, N::Error> {
+        cache.retain_verification_prefix(saved, accepted, context.target()).map_err(N::failure)
     }
 
     fn checkpoint_native(

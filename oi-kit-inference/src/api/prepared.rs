@@ -206,6 +206,12 @@ where
         self.target.execution_plan()
     }
 
+    /// Immutable parameter bytes for the admitted conditioned assistant.
+    pub fn assistant_parameter_bytes(&self) -> Option<u64> {
+        self.drafting
+            .assistant_parameter_bytes::<_, F::Backend, F::DraftFacts>()
+    }
+
     /// Exact artifact retained by execution admission.
     pub fn artifact(&self) -> &ArtifactInspection {
         self.target.inspection()

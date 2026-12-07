@@ -659,6 +659,16 @@ pub trait RuntimeStateComponents<B: NeuralBackend>: RuntimeLayerState<B> {
         role: StateTensorRole,
     ) -> Result<&mut Option<B::Tensor>, StateError>;
 
+    /// Borrows a convolution tail and records its input when a verification block
+    /// may need to commit only the first few rows.
+    fn convolution_history(
+        &mut self,
+        slot: u32,
+        _input: &B::Tensor,
+    ) -> Result<&mut Option<B::Tensor>, StateError> {
+        self.fixed_component(StateTensorRole::Convolution { slot })
+    }
+
     /// Atomically replaces declared components after their tensor work succeeds.
     /// Unknown or duplicate roles must leave every component unchanged. The owner
     /// retains submission and rollback authority for surrounding attention/streams.

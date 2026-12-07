@@ -536,6 +536,7 @@ impl GenerationRequestConfig {
             .max_optimistic_branches
             .min(ceiling.max_optimistic_branches);
         options.lookahead_blocks = options.lookahead_blocks.min(ceiling.lookahead_blocks);
+        options.adaptive_drafting &= ceiling.adaptive_drafting;
         options.completion_timeout_milliseconds = options
             .completion_timeout_milliseconds
             .min(ceiling.completion_timeout_milliseconds);
@@ -553,6 +554,8 @@ pub struct SpeculativeSchedulerOptions {
     pub max_optimistic_branches: usize,
     /// Proposal blocks drafted ahead per request; currently zero or one.
     pub lookahead_blocks: usize,
+    /// Measure local target and draft costs and stop proposing when drafting loses.
+    pub adaptive_drafting: bool,
     /// Disable lookahead adaptively when discarded work dominates reuse.
     pub adaptive_lookahead: bool,
     /// Resolved branches required before adaptive disabling.
@@ -569,6 +572,7 @@ impl Default for SpeculativeSchedulerOptions {
             max_in_flight_verifications: 1,
             max_optimistic_branches: 1,
             lookahead_blocks: 1,
+            adaptive_drafting: true,
             adaptive_lookahead: true,
             adaptive_lookahead_min_blocks: 4,
             completion_timeout_milliseconds: 30_000,

@@ -729,6 +729,37 @@ where
             .map_err(|error| BackendFailure::from(error).into())
     }
 
+    fn decode_external_target(
+        &mut self,
+        input: TextPromptView<'_, M::InputTensor>,
+        cache: &mut M::PredictionState,
+    ) -> Result<M::Tensor, M::Error> {
+        use super::text_invocation::TextPredictionLane;
+        let parts = prepare_composite_prompt::<A, B, S, M>(
+            &self.ingress.admission,
+            &self.ingress.processor,
+            input,
+            true,
+        )?;
+        let input = PreparedCompositeInput::new(&parts.0, &parts.1)
+            .map(A::prepared_input)
+            .map_err(BackendFailure::invalid_input)?;
+        let mut lane = cache.take_state()?;
+        let context = self.native.context();
+        let result = self.session.with_prediction_target_state(
+            &mut lane,
+            context,
+            |session| {
+                session
+                    .decode_input(input, context)
+                    .map_err(|error| BackendFailure::from(error).into())
+            },
+            |error| BackendFailure::from(error).into(),
+        );
+        cache.restore_state(lane);
+        result
+    }
+
     fn capture_external_prediction_target(
         &mut self,
         input: Result<TextPromptView<'_, M::InputTensor>, M::Error>,

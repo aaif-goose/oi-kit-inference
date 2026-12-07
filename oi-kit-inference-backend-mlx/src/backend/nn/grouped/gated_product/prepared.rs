@@ -49,7 +49,11 @@ impl PreparedDecode {
                 }
             }
         }
-        let projected = project()?.expand_dims(0, stream)?;
+        let projected = project()?;
+        let projected = projected.reshape(
+            &[coefficients.dim(0), coefficients.dim(1), projected.dim(1)],
+            stream,
+        )?;
         let output = sum_slots(&projected, coefficients, stream)?;
         if matches!(self, Self::Unrecorded) {
             const KERNELS: &[&str] = &[
@@ -74,17 +78,29 @@ impl PreparedDecode {
 }
 
 impl PackedGatedProductGroups {
-    pub(super) fn try_prepared_decode(
+    /// Projects the expert slots in token order, batching short blocks with packed integer weights.
+    pub(super) fn try_prepared_rows(
         &mut self,
         hidden: &Array,
         indices: &Array,
         coefficients: &Array,
         stream: &Stream,
     ) -> Result<Option<Array>, Exception> {
-        if hidden.shape() != [1, self.hidden_dim]
+        let tokens = hidden.dim(0);
+        if tokens != 1
+            && (!(2..=4).contains(&tokens)
+                || self
+                    .gate_up_iquant
+                    .and_then(packed_routed_encoding)
+                    .is_none()
+                || self.down_iquant.and_then(packed_routed_encoding).is_none())
+        {
+            return Ok(None);
+        }
+        if hidden.shape() != [tokens, self.hidden_dim]
             || indices.ndim() != 2
             || !matches!(indices.dtype(), Dtype::Int32 | Dtype::Uint32)
-            || indices.dim(0) != 1
+            || indices.dim(0) != tokens
             || !(1..=32).contains(&indices.dim(1))
             || coefficients.shape() != indices.shape()
             || coefficients.dtype() != Dtype::Float32
@@ -113,16 +129,14 @@ impl PackedGatedProductGroups {
             {
                 return Ok(None);
             }
-            return self.prepared_decode.run(
+            return self.prepared_decode[(tokens - 1) as usize].run(
                 &[hidden, indices, coefficients, gate_weights, down_weights],
                 SlotEncoding::Integer([gate, down]),
                 policy,
                 coefficients,
                 stream,
                 || {
-                    let groups = indices
-                        .reshape(&[slots], stream)?
-                        .as_dtype(Dtype::Int32, stream)?;
+                    let groups = indices.as_dtype(Dtype::Int32, stream)?;
                     let gate_up = routed_decode_projection(
                         hidden,
                         gate_weights,
@@ -225,18 +239,17 @@ impl PackedGatedProductGroups {
         for tile in [&gate, &down].into_iter().flatten() {
             bindings.extend([tile.scales, tile.palette]);
         }
-        self.prepared_decode
-            .run(&bindings, encoding, policy, coefficients, stream, || {
-                let gate_up =
-                    matrix::bf16_group_tile(hidden, gate_weights, &groups, false, gate, stream)?;
-                let width = self.intermediate_dim;
-                let activated = gated_arithmetic::bf16_gate_product(
-                    &gate_up.try_index_device((.., ..width), stream)?,
-                    &gate_up.try_index_device((.., width..), stream)?,
-                    &factors,
-                    stream,
-                )?;
-                matrix::bf16_group_tile(&activated, down_weights, &groups, false, down, stream)
-            })
+        self.prepared_decode[0].run(&bindings, encoding, policy, coefficients, stream, || {
+            let gate_up =
+                matrix::bf16_group_tile(hidden, gate_weights, &groups, false, gate, stream)?;
+            let width = self.intermediate_dim;
+            let activated = gated_arithmetic::bf16_gate_product(
+                &gate_up.try_index_device((.., ..width), stream)?,
+                &gate_up.try_index_device((.., width..), stream)?,
+                &factors,
+                stream,
+            )?;
+            matrix::bf16_group_tile(&activated, down_weights, &groups, false, down, stream)
+        })
     }
 }

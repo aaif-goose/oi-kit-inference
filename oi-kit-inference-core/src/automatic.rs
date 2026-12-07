@@ -661,6 +661,9 @@ pub struct SpeculativeDecodingTelemetry {
     pub reused_optimistic_tokens: usize,
     /// Optimistically discarded tokens.
     pub discarded_optimistic_tokens: usize,
+    /// Emitted token count at the cost-based switch to proposal-free decoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_fallback_at: Option<usize>,
     /// Whether adaptive accounting disabled further lookahead.
     pub adaptive_lookahead_disabled: bool,
     /// Host time spent in optimistic drafting.
@@ -687,6 +690,7 @@ pub fn speculative_decoding_telemetry(
         optimistic_draft_tokens: stats.optimistic_draft_tokens(),
         reused_optimistic_tokens: stats.reused_optimistic_tokens(),
         discarded_optimistic_tokens: stats.discarded_optimistic_tokens(),
+        adaptive_fallback_at: stats.adaptive_fallback_at(),
         adaptive_lookahead_disabled: stats.adaptive_lookahead_disabled(),
         optimistic_draft_seconds: stats.optimistic_draft_time().as_secs_f64(),
         verification_in_flight_seconds: stats.verification_in_flight_time().as_secs_f64(),
@@ -1395,6 +1399,17 @@ impl<P> std::fmt::Debug for SelectedExecutionPlanDrafting<P> {
 }
 
 impl<P> SelectedExecutionPlanDrafting<P> {
+    /// Reports parameter residency through the admission facts that own the selection.
+    pub fn assistant_parameter_bytes<
+        C,
+        B: ModelLoadingBackend,
+        A: ExecutionPlanDraftAdmission<C, B, Selection = P>,
+    >(
+        &self,
+    ) -> Option<u64> {
+        A::assistant_parameter_bytes(&self.external_artifact.as_ref()?.preparation)
+    }
+
     /// Consumes this selection after proving it belongs to `plan`.
     ///
     /// Backend factory implementations use this at their realization boundary;
@@ -1500,6 +1515,11 @@ pub trait ExecutionPlanDraftAdmission<Catalog, B: ModelLoadingBackend> {
     type Inspection;
     /// Exact prepared draft retained through native binding.
     type Selection;
+
+    /// Immutable resident payload for a selected conditioned assistant, when known.
+    fn assistant_parameter_bytes(_selection: &Self::Selection) -> Option<u64> {
+        None
+    }
 
     /// Selects the external artifact, when present, without creating native resources.
     fn select(
@@ -2061,6 +2081,16 @@ pub enum AutomaticPlanningError {
     },
 }
 
+/// A discovered assistant admitted against the exact target and tokenizer.
+pub struct AutomaticSidecar {
+    /// Same-device external drafting configuration.
+    pub drafting: DraftingPlan,
+    /// Materialized immutable assistant parameters in the execution pool.
+    pub parameter_bytes: u64,
+    /// Optional caller budget after its application reserve.
+    pub device_budget_limit: Option<u64>,
+}
+
 /// Backend-neutral automatic planner.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, Default)]
 pub struct AutomaticPlanner {
@@ -2109,6 +2139,22 @@ impl AutomaticPlanner {
             &ExecutionPlan,
             &ModelResourceProfile,
         ) -> Result<ExecutionPlan, AutomaticPlanningError>,
+    ) -> Result<RetainedAutomaticPlan<B::Inspection>, AutomaticPlanningError> {
+        self.plan_retained_with_sidecar(backend, request, overrides, |_, _| Ok(None))
+    }
+
+    /// Considers an optional, cold-admitted resident assistant after selecting target
+    /// residency. Discovery supplies its exact drafting configuration and parameter
+    /// footprint. Rejection leaves the ordinary target plan available.
+    pub fn plan_retained_with_sidecar<B: AutomaticPlanningBackend<P>, P>(
+        &self,
+        backend: &B,
+        request: &AutomaticPlanRequest,
+        overrides: impl Fn(
+            &ExecutionPlan,
+            &ModelResourceProfile,
+        ) -> Result<ExecutionPlan, AutomaticPlanningError>,
+        sidecar: impl FnOnce(&B::Inspection, &ExecutionPlan) -> Result<Option<AutomaticSidecar>, String>,
     ) -> Result<RetainedAutomaticPlan<B::Inspection>, AutomaticPlanningError> {
         validate_request(request, &self.policy)?;
         let backend = &PlanningValidation {
@@ -2471,6 +2517,56 @@ impl AutomaticPlanner {
             }
         }
 
+        if matches!(plan.drafting(), DraftingPlan::Disabled)
+            && matches!(plan.residency(), ResidencyPlan::FullyResident)
+            && plan.expert_cache().is_none()
+        {
+            let optional = sidecar(&inspection, &plan).and_then(|sidecar| {
+                let Some(sidecar) = sidecar else {
+                    return Ok(None);
+                };
+                let candidate = plan.clone().with_drafting(sidecar.drafting);
+                validate_candidate(&candidate, request).map_err(|error| error.to_string())?;
+                if !matches!(candidate.drafting(), DraftingPlan::External {
+                    placement: crate::DraftPlacementPlan::Target,
+                    residency: ResidencyPlan::FullyResident,
+                    ..
+                }) {
+                    return Err("automatic sidecar requires resident same-device placement".into());
+                }
+                let admission = backend
+                    .admit_candidate(&inspection, &candidate)
+                    .map_err(|error| error.to_string())?;
+                if !admission.supported {
+                    return Err(rejection(&admission).to_owned());
+                }
+                let remaining = sidecar.device_budget_limit.unwrap_or(device_budget).min(device_budget)
+                    .saturating_sub(sidecar.parameter_bytes);
+                if !backend.memory_peaks(&inspection, &candidate, &hardware, request.memory_workload)
+                    .is_some_and(|peaks| peaks.allows_resident_attempt(remaining, host_budget)) {
+                    return Err("target forecast and resident sidecar exceed the available planning headroom or lack a weight estimate".into());
+                }
+                Ok(Some(candidate))
+            });
+            match optional {
+                Ok(Some(candidate)) => {
+                    plan = candidate;
+                    summary.push_str(" with a discovered draft assistant");
+                    entries.push(PlanExplanationEntry {
+                        level: PlanExplanationLevel::Decision,
+                        code: "external_sidecar_selected".into(),
+                        detail: format!("admitted {:?}", plan.drafting()),
+                    });
+                }
+                Err(detail) => entries.push(PlanExplanationEntry {
+                    level: PlanExplanationLevel::Rejection,
+                    code: "external_sidecar_not_admitted".into(),
+                    detail,
+                }),
+                Ok(None) => {}
+            }
+        }
+
         let full_residency_fits = matches!(plan.residency(), ResidencyPlan::FullyResident)
             && plan.expert_cache().is_none()
             && backend
@@ -2484,6 +2580,7 @@ impl AutomaticPlanner {
             &hardware,
             &resources,
             &self.policy,
+            &plan,
             &overrides,
         )?
         .filter(|(feedback, _, _)| {
@@ -2784,6 +2881,7 @@ fn select_feedback_plan<B: AutomaticPlanningBackend<P>, P>(
     hardware: &HardwareProfile,
     resources: &ModelResourceProfile,
     policy: &AutomaticPlannerPolicy,
+    selected: &ExecutionPlan,
     overrides: &impl Fn(
         &ExecutionPlan,
         &ModelResourceProfile,
@@ -2806,7 +2904,7 @@ fn select_feedback_plan<B: AutomaticPlanningBackend<P>, P>(
             || prior_resources.model_family != resources.model_family
             || prior_hardware.operating_system != hardware.operating_system
             || prior_hardware.architecture != hardware.architecture
-            || matches!(plan.drafting, DraftingPlan::External { .. })
+            || (matches!(plan.drafting, DraftingPlan::External { .. }) && plan != selected)
             || overrides(plan, resources)? != *plan
             || matches!(plan.drafting, DraftingPlan::Embedded { max_draft_tokens, .. }
                 if !resources.embedded_draft_capacity.value().is_some_and(|capacity| max_draft_tokens <= *capacity))

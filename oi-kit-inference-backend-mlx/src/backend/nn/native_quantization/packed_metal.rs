@@ -15,7 +15,10 @@ pub(crate) enum ProjectionActivation<'a> {
     Rows,
     Indexed(&'a Array),
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
-    Shared,
+    Slots {
+        per_token: i32,
+        softcaps: Option<(f32, f32)>,
+    },
     Softcapped {
         gate: f32,
         up: f32,
@@ -26,15 +29,17 @@ impl ProjectionActivation<'_> {
     fn softcaps(self) -> Option<(f32, f32)> {
         match self {
             Self::Softcapped { gate, up } => Some((gate, up)),
+            #[cfg(all(feature = "metal", not(feature = "cuda")))]
+            Self::Slots { softcaps, .. } => softcaps,
             _ => None,
         }
     }
 
-    fn shared(self) -> bool {
+    fn slots_per_token(self) -> Option<i32> {
         match self {
             #[cfg(all(feature = "metal", not(feature = "cuda")))]
-            Self::Shared => true,
-            Self::Rows | Self::Indexed(_) | Self::Softcapped { .. } => false,
+            Self::Slots { per_token, .. } => Some(per_token),
+            _ => None,
         }
     }
 }
@@ -231,35 +236,35 @@ pub(crate) fn routed_decode_projection(
     activation: RoutedDecodeActivation,
     stream: &Stream,
 ) -> Result<Array, Exception> {
-    let activation = match activation {
-        RoutedDecodeActivation::Shared => ProjectionActivation::Shared,
-        RoutedDecodeActivation::Softcapped { gate, up } => {
-            ProjectionActivation::Softcapped { gate, up }
-        }
+    let softcaps = match activation {
+        RoutedDecodeActivation::Shared => None,
+        RoutedDecodeActivation::Softcapped { gate, up } => Some((gate, up)),
     };
     let width = shape[2]
-        .checked_mul(if activation.softcaps().is_some() {
-            2
-        } else {
-            1
-        })
+        .checked_mul(if softcaps.is_some() { 2 } else { 1 })
         .ok_or_else(|| Exception::custom("packed routed decode projection width overflows"))?;
     if !matches!(encoding, GgmlType::IQ4NL | GgmlType::Q8_0)
         || input.ndim() != 2
         || input.dim(1) != width
-        || group_ids.ndim() != 1
+        || group_ids.ndim() != 2
         || group_ids.dtype() != Dtype::Int32
-        || input.dim(0)
-            != if activation.shared() {
-                1
+        || group_ids.dim(1) <= 0
+        || input.dim(0) as usize
+            != if softcaps.is_some() {
+                group_ids.size()
             } else {
-                group_ids.dim(0)
+                group_ids.dim(0) as usize
             }
     {
         return Err(Exception::custom(
             "packed routed decode projection geometry mismatch",
         ));
     }
+    let activation = ProjectionActivation::Slots {
+        per_token: group_ids.dim(1),
+        softcaps,
+    };
+    let groups = group_ids.reshape(&[-1], stream)?;
     let view = NativeQuantizedTensor::from_iq_array(
         weights.clone(),
         &shape,
@@ -270,7 +275,7 @@ pub(crate) fn routed_decode_projection(
         input,
         &view,
         encoding,
-        Some((group_ids, None)),
+        Some((&groups, None)),
         false,
         activation,
         None,
@@ -291,7 +296,8 @@ fn project(
     stream: &Stream,
 ) -> Result<Array, Exception> {
     let (group_ids, tiles) = groups.map_or((None, None), |(ids, tiles)| (Some(ids), tiles));
-    let shared_input = activation_rows.shared();
+    let slots_per_token = activation_rows.slots_per_token();
+    let shared_input = slots_per_token.is_some() && activation_rows.softcaps().is_none();
     let indexed_rows = match activation_rows {
         ProjectionActivation::Indexed(rows) => Some(rows),
         _ => None,
@@ -477,9 +483,14 @@ fn project(
     let dense = group_ids.is_none() && !shared_input && indexed_rows.is_none();
     let q5_lanes = dense && encoding == GgmlType::Q5_0;
     let k_lanes = dense && matches!(encoding, GgmlType::Q4K | GgmlType::Q6K);
-    let row_tile = if (q5_lanes || q8_block_pairs) && rows >= 4 {
+    // Match the single-token dot reduction even when several independent slot
+    // lists share a dispatch.
+    let routing_rows = slots_per_token.unwrap_or(rows);
+    // Short dense projections can reuse a packed weight row even when the
+    // last four-row tile is only partially occupied.
+    let row_tile = if (q5_lanes || q8_block_pairs) && rows >= 2 {
         4
-    } else if format == 5 && group_ids.is_some() && !shared_input && rows >= 32 {
+    } else if format == 5 && group_ids.is_some() && !shared_input && routing_rows >= 32 {
         2
     } else {
         1
@@ -487,7 +498,7 @@ fn project(
     // With enough independent outputs, a quad can finish a 32-value integer
     // dot before advancing to the next block. Rows paired for expert reuse
     // retain their block-parallel layout.
-    let enough_outputs = i64::from(rows) * i64::from(view.rows) >= 16 * 1024;
+    let enough_outputs = i64::from(routing_rows) * i64::from(view.rows) >= 16 * 1024;
     let lanes = match encoding {
         _ if q5_lanes => 8,
         _ if k_lanes => 32,
@@ -505,17 +516,28 @@ fn project(
         .with_template_arg_int("BLOCKS", blocks)
         .with_template_arg_int("WIDTH", width)
         .with_template_arg_int("BLOCK_BYTES", bytes)
-        .with_template_arg_int("OUTPUTS", view.rows)
-        .with_template_arg_int("ROWS", rows)
         .with_template_arg_int("ROW_TILE", row_tile)
         .with_template_arg_int("LANES", lanes)
         .with_template_arg_int("ROW_START", view.row_start)
         .with_template_arg_int("GROUPED", i32::from(group_ids.is_some()))
-        .with_template_arg_bool("SHARED_INPUT", shared_input)
+        .with_template_arg_int(
+            "ROWS_PER_INPUT",
+            if shared_input { routing_rows } else { 1 },
+        )
         .with_template_arg_bool("INDEXED_INPUT", indexed_rows.is_some())
         .with_template_arg_int("MATRIX_COUNT", view.matrix_count)
-        .with_template_arg_int("PHYSICAL_ROWS", view.physical_rows)
-        .with_template_arg_int("TILED_ROWS", if scalar_rows { 0 } else { rows / 4 * 4 })
+        .with_template_arg_int(
+            "EXPERT_STRIDE",
+            if group_ids.is_some() && view.physical_rows != view.rows {
+                view.physical_rows
+            } else {
+                0
+            },
+        )
+        .with_template_arg_bool(
+            "TILE_ARITHMETIC",
+            !scalar_rows && matches!(encoding, GgmlType::Q4K | GgmlType::Q6K),
+        )
         .with_template_arg_dtype("T", dtype)
         .with_thread_group([64, 1, 1])
         .with_grid([grid_width, (rows - 1) / row_tile + 1, 1])
@@ -646,18 +668,24 @@ fn dot_kernel() -> Result<MetalKernel, Exception> {
         ],
         ["out"],
         r#"
+        // Derive extents from the grid and input buffers so different short
+        // verification blocks can share the same projection kernel.
+        uint outputs = threads_per_grid.x / LANES;
+        uint source_count = uint(scales_shape[0]) / BLOCKS;
+        uint rows = GROUPED ? uint(group_ids_shape[0]) : source_count;
+        uint physical_rows = EXPERT_STRIDE ? EXPERT_STRIDE : outputs;
+        uint tiled_rows = TILE_ARITHMETIC ? rows / 4 * 4 : 0;
         uint column = thread_position_in_grid.x / LANES;
         uint lane = thread_position_in_grid.x % LANES;
         uint row = thread_position_in_grid.y * ROW_TILE;
-        uint source_count = uint(scales_shape[0]) / BLOCKS;
-        uint source = INDEXED_INPUT ? uint(row_indices[row]) : (SHARED_INPUT ? 0 : row);
+        uint source = INDEXED_INPUT ? uint(row_indices[row]) : (row / ROWS_PER_INPUT);
         uint offset = source * BLOCKS;
         uint group = GROUPED ? uint(group_ids[row]) : 0;
         if (INDEXED_INPUT && source >= source_count) group = MATRIX_COUNT;
         if (FORMAT == 5 || (FORMAT == 1 && !Q8_BLOCK_PAIRS)) {
             uint other_group = MATRIX_COUNT;
             uint other_source = source;
-            if (ROW_TILE == 2 && row + 1 < ROWS) {
+            if (ROW_TILE == 2 && row + 1 < rows) {
                 other_source = INDEXED_INPUT ? uint(row_indices[row + 1]) : row + 1;
                 if (!INDEXED_INPUT || other_source < source_count) {
                     other_group = uint(group_ids[row + 1]);
@@ -672,13 +700,13 @@ fn dot_kernel() -> Result<MetalKernel, Exception> {
             constexpr uint parallel_blocks = LANES / lanes_per_block;
             uint base_lane = thread_position_in_threadgroup.x % 32 - lane;
             uint tile_count = shared ? 1 : ROW_TILE;
-            for (uint tile = 0; tile < tile_count && row + tile < ROWS; ++tile) {
+            for (uint tile = 0; tile < tile_count && row + tile < rows; ++tile) {
                 uint expert = tile == 0 ? group : other_group;
                 if (expert >= MATRIX_COUNT) {
-                    if (lane == 0) out[(row + tile) * OUTPUTS + column] = T(0);
+                    if (lane == 0) out[(row + tile) * outputs + column] = T(0);
                     continue;
                 }
-                size_t physical_row = size_t(expert) * PHYSICAL_ROWS + ROW_START + column;
+                size_t physical_row = size_t(expert) * physical_rows + ROW_START + column;
                 const device uchar* weight = weights + physical_row * row_stride;
                 uint activation = tile == 0 ? offset : other_source * BLOCKS;
                 uint next_activation = other_source * BLOCKS;
@@ -734,23 +762,23 @@ fn dot_kernel() -> Result<MetalKernel, Exception> {
                     }
                 }
                 if (lane == 0) {
-                    out[(row + tile) * OUTPUTS + column] = T(sum);
-                    if (shared) out[(row + 1) * OUTPUTS + column] = T(next_sum);
+                    out[(row + tile) * outputs + column] = T(sum);
+                    if (shared) out[(row + 1) * outputs + column] = T(next_sum);
                 }
             }
             return;
         }
         if (group >= MATRIX_COUNT) {
-            out[row * OUTPUTS + column] = T(0);
+            out[row * outputs + column] = T(0);
             return;
         }
-        size_t physical_row = size_t(group) * PHYSICAL_ROWS + ROW_START + column;
+        size_t physical_row = size_t(group) * physical_rows + ROW_START + column;
         const device uchar* weights_row = weights + physical_row * BLOCKS * BLOCK_BYTES;
         if (Q8_BLOCK_PAIRS || (FORMAT == 0 && LANES == 8)) {
             uint pair = lane % 4;
             uint parity = lane / 4;
             float sums[ROW_TILE] = {};
-            uint tile_rows = min(uint(ROW_TILE), uint(ROWS) - row);
+            uint tile_rows = min(uint(ROW_TILE), uint(rows) - row);
             for (uint block = parity; block < (BLOCKS & ~1u); block += 2) {
                 const device uchar* w = weights_row + block * BLOCK_BYTES;
                 uint i = offset + block;
@@ -783,7 +811,7 @@ fn dot_kernel() -> Result<MetalKernel, Exception> {
                         int4 dots = pair_dots(codes + i * WIDTH, w, FORMAT == 1);
                         sum = fma(float(dots.x + dots.y + dots.z + dots.w), scales[i] * packed_half(w), sum);
                     }
-                    out[(row + tile) * OUTPUTS + column] = T(sum);
+                    out[(row + tile) * outputs + column] = T(sum);
                 }
             }
             return;
@@ -805,10 +833,10 @@ fn dot_kernel() -> Result<MetalKernel, Exception> {
                     }
                     float dot = float(simd_sum(local));
                     float scale = scales[i] * packed_half(w + 208);
-                    sum = row < TILED_ROWS ? fma(dot, scale, sum) : sum + dot * scale;
+                    sum = row < tiled_rows ? fma(dot, scale, sum) : sum + dot * scale;
                 }
             }
-            if (lane == 0) out[row * OUTPUTS + column] = T(sum);
+            if (lane == 0) out[row * outputs + column] = T(sum);
             return;
         }
         float sum = 0.0f;
@@ -837,13 +865,13 @@ fn dot_kernel() -> Result<MetalKernel, Exception> {
                 uint i = offset + b;
                 const device int8_t* a = codes + i * WIDTH;
                 if (FORMAT == 4) {
-                    sum = q6_k_block(a, scales[i], w, row < TILED_ROWS, sum);
+                    sum = q6_k_block(a, scales[i], w, row < tiled_rows, sum);
                 } else {
                     sum = min_k_block(a, scales[i], sums + i * 8, w, FORMAT == 3, sum);
                 }
             }
         }
-        out[row * OUTPUTS + column] = T(sum);
+        out[row * outputs + column] = T(sum);
         "#,
         &header,
         true,

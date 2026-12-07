@@ -191,6 +191,7 @@ impl Tensor for MlxTensor {
             "ordered_f32_sum_last",
             "ordered_routing_weights",
             "ordered_softcapped_silu",
+            "ranked_short_partition",
             "routing_value_partition",
             "shared_query_f32_attention",
             "unranked_value_partition",
@@ -954,6 +955,15 @@ impl Tensor for MlxTensor {
         Self::matmul(input, weight, context)
     }
 
+    #[cfg(target_vendor = "apple")]
+    fn matmul_cast_uses_separate_executor(
+        compute: oi_kit_inference_nn::TensorElementType,
+        context: &Self::Context,
+    ) -> Result<bool, Error> {
+        Ok(compute == oi_kit_inference_nn::TensorElementType::F64
+            && backend(backend(context.get_device())?.get_type())? == safemlx::DeviceType::Gpu)
+    }
+
     fn matmul_cast(
         lhs: &Self,
         rhs: &Self,
@@ -964,9 +974,7 @@ impl Tensor for MlxTensor {
         // Metal has no FP64 tensor arithmetic. Keep the operands and result at
         // their declared precision across the host computation boundary.
         #[cfg(target_vendor = "apple")]
-        let host = if compute == oi_kit_inference_nn::TensorElementType::F64
-            && backend(backend(context.get_device())?.get_type())? == safemlx::DeviceType::Gpu
-        {
+        let host = if Self::matmul_cast_uses_separate_executor(compute, context)? {
             Some(backend(crate::backend::nn::matrix::host_compute_stream(
                 context,
             ))?)

@@ -164,6 +164,15 @@ composite invocation to preserve cross-part visibility.
 | Independent causal drafting | Advances an independently writable draft cache and reconciles it with the verified prefix. |
 | Embedded prediction | Owns mutable prediction state whose commit participates in the target transaction. |
 
+On a single device with immutable resident K/V, Inkling 2 DSpark can commit a
+partial verification directly. The target retains the accepted K/V and feature
+rows and reconstructs each convolution history from the accepted input rows.
+For sliding attention it preserves the older keys and values still visible at
+the shorter frontier. Execution paths that cannot retain this state, including
+tensor observation of verification logits or captured features, replay the
+accepted inputs. Verbose CLI output includes `speculative_target_tokens`, which
+counts target input positions evaluated across prefill, verification and replay.
+
 For scoped refinement the architecture selects K/V slots in its prepared
 `StateLayout`. Nemotron selects its decoder histories. DiffusionGemma selects
 each independently stored context history. A layer that consumes an earlier
@@ -320,6 +329,50 @@ may retain allocation capacity while reducing their logical length.
 Target and draft random streams are independent. Draft substreams are addressed
 by logical output position, so scheduler interleaving or discarded optional
 work does not advance the randomness assigned to canonical output.
+
+With fully resident Inkling 2 DSpark weights, a local drafting request can
+prepare its vocabulary correction during target prefill when FP64 matrix
+products use an independent executor. It submits groups of 4,096-row products
+and finishes preparation before publishing the first token. The BF16
+coefficients are reused for subsequent proposals and requests on that loaded
+assistant. Bounded execution prepares the correction on first use through the
+parameter residency policy.
+
+## Cost-based fallback
+
+For a single request using a conditioned assistant on one local queue, the
+scheduler can compare elapsed execution time per committed token. With an output
+limit of at least 64 tokens it tries five drafted rounds first. It excludes the
+first round from timing to allow for lazy initialization. Next it runs ten
+proposal-free target steps and uses the median of the last eight as its
+baseline. If the measured draft cost per emitted token exceeds that baseline
+by more than 20% even after omitting any one of the four timed rounds, the
+scheduler falls back immediately. Otherwise it compares draft time per emitted
+token over successive, nonoverlapping windows of 32 measured drafted rounds.
+A window more than 3%
+above baseline triggers another ten proposal-free steps to refresh the baseline.
+If the next window also exceeds the refreshed baseline by more than 3%, the
+scheduler disables proposals for the rest of the current decoding mode. A
+recovering window clears the pending loss.
+
+Calibration keeps the assistant conditioning state aligned with the committed
+target cache so drafting can resume after the baseline measurement. After permanent
+fallback, an uninterrupted lane with no command handle or explicit observer
+decodes the committed suffix directly on the same target cache and releases
+its conditioning state. The loaded assistant weights remain available for other
+requests. Controlled and commandable lanes keep producing a seed so a later
+mode change, snapshot or fork can resume drafting at the committed position.
+Inkling 2 DSpark buffers up to seven single-token captures and projects them
+together on the eighth step or before the next proposal.
+
+Controlled advancement times scheduler work and excludes time
+between calls. Multi-lane, split-queue and distributed requests retain their
+configured proposal policy because a local clock cannot attribute their
+overlapping or multi-participant work to one lane.
+
+The verbose CLI and JSON telemetry report the emitted token count at fallback.
+Use `--disable-speculative-adaptive-drafting` or set
+`SpeculativeSchedulerOptions::adaptive_drafting` to false for fixed-width comparisons.
 
 ## Optimistic lookahead
 

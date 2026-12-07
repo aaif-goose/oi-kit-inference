@@ -385,8 +385,24 @@ the policy contracts and accounting model.
 
 ## Speculative generation
 
-Supported embedded prediction heads are selected by the execution plan. Supply
-an external compatible assistant with `--draft-model`:
+Automatic planning prefers supported embedded prediction heads. For a fully
+resident chat target, it can also select a cached external sidecar on the target
+device. It checks the assistant against the target, tokenizer, backend and
+proposal width, and budgets its resident parameters alongside the target
+forecast. Use `--auto plan` to see the decision, or
+`--speculative-draft-tokens 0` to disable drafting.
+
+For example, with the IQ4_NL conversion and publisher checkpoint cached, this
+command can select DSpark automatically:
+
+```sh
+oi-kit-inference --model ggml-org/Inkling-2-Mini-GGUF:IQ4_NL --auto plan
+```
+
+The CLI checks registered SafeTensors members, a cached same-owner
+`TARGET-assistant` repository, or a unique draft GGUF beside the target. For a GGUF conversion it can also resolve a cached publisher sidecar
+from the declared Hugging Face source or a unique repository matching the GGUF
+basename. Use `--draft-model` to choose an assistant explicitly:
 
 ```sh
 oi-kit-inference --model /path/to/target \
