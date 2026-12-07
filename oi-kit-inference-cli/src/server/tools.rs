@@ -51,8 +51,18 @@ pub(super) enum Message {
     Assistant {
         content: Option<Content>,
         reasoning_content: Option<String>,
-        #[serde(default)]
-        tool_calls: Vec<HistoryCall>,
+        tool_calls: Option<Vec<HistoryCall>>,
+        // SDK message objects carry parsed projections and nullable output fields on replay.
+        #[serde(rename = "parsed")]
+        _parsed: Option<serde::de::IgnoredAny>,
+        #[serde(rename = "refusal")]
+        _refusal: Option<()>,
+        #[serde(rename = "audio")]
+        _audio: Option<()>,
+        #[serde(rename = "function_call")]
+        _function_call: Option<()>,
+        #[serde(rename = "annotations")]
+        _annotations: Option<Vec<serde::de::IgnoredAny>>,
     },
     Tool {
         tool_call_id: String,
@@ -74,6 +84,8 @@ pub(super) struct HistoryCall {
     #[serde(rename = "type")]
     _kind: Kind,
     function: Invocation,
+    #[serde(rename = "index")]
+    _index: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +93,8 @@ pub(super) struct HistoryCall {
 struct Invocation {
     name: String,
     arguments: String,
+    #[serde(rename = "parsed_arguments")]
+    _parsed_arguments: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -139,7 +153,9 @@ fn messages(history: Vec<Message>) -> Result<Vec<ChatMessage>, ApiError> {
                 content,
                 reasoning_content,
                 tool_calls,
+                ..
             } => {
+                let tool_calls = tool_calls.unwrap_or_default();
                 if content.is_none() && tool_calls.is_empty() {
                     return Err(ApiError::invalid(
                         "Assistant messages require content or tool_calls",

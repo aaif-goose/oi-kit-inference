@@ -1,0 +1,27 @@
+{
+  "messages": [
+    {"role": "user", "content": [
+      {"type": "text", "text": "Call get_weather twice in this turn, once for Madrid and once for Paris. "},
+      {"type": "text", "text": "Make both calls before waiting for results."}
+    ]}
+  ],
+  "tools": [{"type": "function", "function": {
+    "name": "get_weather",
+    "description": "Look up the weather in a single city.",
+    "strict": true,
+    "parameters": {
+      "type": "object",
+      "properties": {"city": {"type": "string", "enum": ["Paris", "Madrid"]}},
+      "required": ["city"],
+      "additionalProperties": false
+    }
+  }}],
+  "temperature": 0,
+  "seed": 1,
+  "max_completion_tokens": 640,
+  "tool_choice": "auto",
+  "parallel_tool_calls": true,
+  "store": false,
+  "presence_penalty": 0,
+  "frequency_penalty": 0
+}

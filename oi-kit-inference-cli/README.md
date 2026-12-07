@@ -100,7 +100,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 The server processes one conversation at a time. Send the full message history with each request. The endpoint supports
 single-choice text chat with system, developer, user, assistant, and tool messages.
 Message content accepts strings or ordered arrays of `{"type":"text","text":"…"}` parts.
-Developer instructions use the checkpoint template’s developer role. Requests accept
+Developer instructions require a checkpoint template that accepts the developer role. Requests accept
 `temperature`, `top_p`, `seed`, `stop`, and `max_completion_tokens` (also accepted as
 `max_tokens`). The default JSON response includes token usage and the finish
 reason. Both `presence_penalty` and `frequency_penalty` accept values from −2 to 2.
@@ -211,7 +211,9 @@ finish reason before invoking functions. To continue, append the assistant
 message and one `{"role":"tool","tool_call_id":"…","content":"…"}` result for
 each call, then send the updated history. Clients can run the functions
 concurrently and return their results in any order. The server matches results
-by ID and renders them in call order for the model.
+by ID and renders them in call order for the model. The
+[SDK acceptance examples](../validation/openai_server/) run this round trip
+with the official Python and JavaScript clients.
 
 ## Basic use
 
