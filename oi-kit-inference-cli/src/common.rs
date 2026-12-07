@@ -9,7 +9,7 @@ pub struct CommonOptions {
     #[command(flatten)]
     pub(crate) prepared_cache: PreparedCacheArgs,
     /// Model directory, GGUF file, or cached Hugging Face model identifier.
-    /// Append `:QUANT` to select a cached GGUF quantization.
+    /// Append `:QUANT` for GGUF or `#SUBFOLDER` for a SafeTensors build.
     #[arg(short, long, value_name = "PATH_OR_ID")]
     pub model: Option<String>,
 

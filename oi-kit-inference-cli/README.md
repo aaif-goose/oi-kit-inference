@@ -221,6 +221,28 @@ oi-kit-inference --model /path/to/target \
   "Explain speculative decoding."
 ```
 
+A draft repository ID or local checkpoint directory can select a sidecar
+from a recognized checkpoint layout. For Inkling 2 Mini, pass the
+publisher's snapshot as the draft to select DSpark. Cache the publisher
+checkpoint even with a GGUF target because DSpark uses its output weights.
+
+```sh
+oi-kit-inference --no-auto --model thinkingmachines/Inkling-2-Mini \
+  --draft-model thinkingmachines/Inkling-2-Mini --timing "Explain speculative decoding."
+
+oi-kit-inference --no-auto --model ggml-org/Inkling-2-Mini-GGUF:IQ4_NL \
+  --draft-model thinkingmachines/Inkling-2-Mini --timing "Explain speculative decoding."
+```
+
+Gemma 4 and Muse-Glimmer builds can bundle their assistant in `mtp/`. For a
+cached repository with several builds, select the build directory with
+`REPO#SUBFOLDER`. For example:
+
+```sh
+oi-kit-inference --no-auto --model google/gemma-4-E2B-it \
+  --draft-model 'moonbox-dev/gemma-4-E2B-it-MLX#8bit' --timing "Hello"
+```
+
 Speculative generation requires a recognized executable chat protocol and is
 not available with `--raw`. See [Speculative decoding and
 MTP](https://github.com/aaif-goose/oi-kit-inference/blob/main/doc/speculative-decoding.md) for

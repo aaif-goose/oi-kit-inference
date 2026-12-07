@@ -326,14 +326,14 @@ pub struct DraftAdapterSource {
 }
 
 impl DraftAdapterSource {
-    /// Selects an adapter directory and the independently expected base repository.
+    /// Selects an adapter directory or its publisher bundle and the independently expected base repository.
     pub fn new(path: impl Into<std::path::PathBuf>, expected_base: impl Into<String>) -> Self {
         Self {
             path: path.into(),
             expected_base: expected_base.into(),
         }
     }
-    /// Directory containing adapter configuration and SafeTensors parameters.
+    /// Directory selected for architecture-owned adapter discovery.
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }

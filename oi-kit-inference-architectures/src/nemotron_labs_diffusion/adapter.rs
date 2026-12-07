@@ -330,14 +330,23 @@ impl AdmittedDraftAdapter {
                 "draft adapter requires a nonempty directory and expected base identity".into(),
             );
         }
-        let root = std::fs::canonicalize(source.path()).map_err(|e| e.to_string())?;
-        let config_path =
-            std::fs::canonicalize(root.join("adapter_config.json")).map_err(|e| e.to_string())?;
-        let weight_path = std::fs::canonicalize(root.join("adapter_model.safetensors"))
+        use oi_kit_inference_checkpoint::safetensors::checkpoint_member_path;
+        use std::path::Path;
+        let root = source.path();
+        let bundled;
+        let root = match root.join("adapter_config.json").symlink_metadata() {
+            Ok(_) => root,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                bundled = checkpoint_member_path(root, Path::new("linear_spec_lora"))
+                    .map_err(|e| e.to_string())?;
+                &bundled
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let config_path = checkpoint_member_path(root, Path::new("adapter_config.json"))
             .map_err(|e| e.to_string())?;
-        if !config_path.starts_with(&root) || !weight_path.starts_with(&root) {
-            return Err("draft adapter member escapes its declared directory".into());
-        }
+        let weight_path = checkpoint_member_path(root, Path::new("adapter_model.safetensors"))
+            .map_err(|e| e.to_string())?;
         let fingerprints = std::sync::Arc::new(
             oi_kit_inference_checkpoint::artifact::ArtifactFingerprintSource::new([
                 oi_kit_inference_core::artifact::ArtifactFile::new(

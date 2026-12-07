@@ -47,6 +47,32 @@ embedded prediction heads.
 
 ## Assistants
 
+An external SafeTensors draft can be a checkpoint directory containing a
+family-declared sidecar. The CLI resolves a cached repository ID to a snapshot.
+Assistant admission uses the snapshot's model type and configuration to select
+the sidecar and validate its required weights. For Inkling 2 Mini, `mtp_config`
+declares the DSpark assistant, which uses `mtp.safetensors` and the publisher's
+output weights. A missing declared member fails admission. Families register a weight file or a
+nested assistant checkpoint in the architecture crate.
+
+### Published draft layouts
+
+| Family | Published layout and selection |
+| --- | --- |
+| Inkling 2 Mini | The publisher's `mtp.safetensors` is a DSpark assistant that borrows the target output weights. Select the publisher snapshot as the external draft. [Publisher files](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/ed40e7da625f594fc9c4990f5f66be24873c22d7) |
+| Gemma 4 and Muse-Glimmer | Dedicated assistant repositories work by ID. Some MLX builds bundle the same assistant as a checkpoint under `mtp/`. Select the build as the draft. Admission checks the child model type, tensor schema and target compatibility. GGUF bundles also use the existing `mtp-` and `dflash-` filename conventions. [Gemma bundle](https://huggingface.co/moonbox-dev/gemma-4-E2B-it-MLX/tree/e79ffd2a351da525a6facbc20cb00bf5c9f884c9/8bit/mtp) · [Glimmer bundle](https://huggingface.co/moonbox-dev/Muse-Glimmer-30B-MLX/tree/51c6b2f0437b8aeecdaa0d78bfd6ff7bd9141240/8bit/mtp) |
+| Original Inkling, Qwen3-Next and Qwen3.5-family hybrids (including 3.6/3.8 variants), Qwen3.8 Flash-Next, DeepSeek V3/R1 and V4, Nemotron-H | Select embedded prediction for checkpoints with admitted prediction weights. Original Inkling NVFP4 and Qwen3.6 MoE FP8 physically name a shard `mtp.safetensors`; each target's index already maps the prediction tensors to that file. [Inkling index](https://huggingface.co/thinkingmachines/Inkling-NVFP4/blob/42a75a99a40eb2ba1e0717db6357a0bf15205044/model.safetensors.index.json) · [Qwen index](https://huggingface.co/Qwen/Qwen3.6-35B-A3B-FP8/blob/c653bba46dfa06e9658dcc0b0dc87fe4685f14a2/model.safetensors.index.json) |
+| Muse Spark | Pass the released standalone DSpark or DFlash2 repository as the draft. [DSpark](https://huggingface.co/Inferact/Muse-Spark-Open-DSpark) · [DFlash2](https://huggingface.co/RadixArk/Muse-Spark-Open-DFlash2) |
+| Nemotron-Labs-Diffusion | Shared-backbone speculation accepts a `DraftAdapterSource` naming the publisher snapshot or its `linear_spec_lora/` directory, with an independently supplied expected base identity. [Publisher adapter](https://huggingface.co/nvidia/Nemotron-Labs-Diffusion-3B/tree/0d51902da1f8869f83413ce642fab402fa5641e0/linear_spec_lora) |
+| LFM2/2.5, Nemotron-H and DeepSeek V4 external heads | Liquid's LFM2.5 DSpark, NVIDIA's separate MTPv2 and split V4 DSpark GGUF require target-specific external execution support. These releases are outside the registered external layouts. [Liquid DSpark](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-DSpark) · [NVIDIA MTPv2](https://huggingface.co/nvidia/Nemotron-3-Super-120B-A12B-BF16-MTPv2) · [V4 GGUF conversion](https://huggingface.co/bartowski/DeepSeek-V4-Flash-0731-GGUF) |
+
+The representative publisher trees for Llama/Mistral, Phi-4, Nanbeige, Qwen2/2.5,
+Qwen3 dense/MoE and VL, GPT-OSS, Gemma 2, DiffusionGemma, K2 Horizon, Kimi
+Linear, LFM3 text/VL/audio/Omni, d1, Moshi/PersonaPlex and VoiceChat supply no
+additional identified bundled draft checkpoint. Some of these targets have
+separately trained EAGLE or DFlash releases. Those require the corresponding
+target feature and assistant execution contracts. [NVIDIA speculative modules](https://huggingface.co/collections/nvidia/speculative-decoding-modules)
+
 An external assistant is loaded separately and validated against the target's
 tokenizer, vocabulary, and model-specific interface. Gemma 4 assistant,
 Muse-Glimmer DFlash, and the published Spark DSpark/DFlash2 artifacts use this path.

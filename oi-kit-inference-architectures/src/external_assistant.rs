@@ -28,7 +28,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     marker::PhantomData,
     num::NonZeroUsize,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -2695,6 +2695,124 @@ fn external_speculative_contract(
     })
 }
 
+/// A family declaration binds a trained sidecar to its checkpoint configuration.
+struct AssistantSidecar {
+    model_type: &'static str,
+    member: &'static str,
+    layout: SidecarLayout,
+}
+
+enum SidecarLayout {
+    Weights {
+        declared_by: fn(&Value) -> bool,
+        prepare: fn(&Path, &Path, &Value) -> Result<ExternalAssistantPreparation, ArtifactError>,
+    },
+    Checkpoint {
+        assistant_type: &'static str,
+    },
+}
+
+const ASSISTANT_SIDECARS: &[AssistantSidecar] = &[
+    AssistantSidecar {
+        model_type: "inkling2_loop",
+        member: "mtp.safetensors",
+        layout: SidecarLayout::Weights {
+            declared_by: |json| !json["mtp_config"].is_null(),
+            prepare: prepare_inkling2_sidecar,
+        },
+    },
+    AssistantSidecar {
+        model_type: "gemma4",
+        member: "mtp",
+        layout: SidecarLayout::Checkpoint {
+            assistant_type: "gemma4_assistant",
+        },
+    },
+    AssistantSidecar {
+        model_type: "muse_glimmer",
+        member: "mtp",
+        layout: SidecarLayout::Checkpoint {
+            assistant_type: "muse_glimmer_assistant",
+        },
+    },
+];
+
+fn discover_assistant_sidecar(
+    source: &Path,
+    inspection_error: ArtifactError,
+) -> Result<ExternalAssistantPreparation, ArtifactError> {
+    use oi_kit_inference_checkpoint::safetensors::checkpoint_member_path;
+
+    let (root, model_type) = match &inspection_error {
+        ArtifactError::UnsupportedModelType(model_type) if source.is_dir() => {
+            (source, Some(model_type.as_str()))
+        }
+        ArtifactError::UnsupportedContainer(_) => (
+            source
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+            None,
+        ),
+        _ => return Err(inspection_error),
+    };
+    let mut candidates = ASSISTANT_SIDECARS
+        .iter()
+        .filter(|sidecar| match model_type {
+            Some(name) => name == sidecar.model_type,
+            None => source
+                .file_name()
+                .is_some_and(|name| name == sidecar.member),
+        })
+        .peekable();
+    if candidates.peek().is_none() {
+        return Err(inspection_error);
+    }
+    let config =
+        checkpoint_member_path(root, Path::new("config.json")).map_err(invalid_assistant)?;
+    let json: Value = serde_json::from_slice(&std::fs::read(config)?)?;
+    let mut selected = None;
+    for sidecar in candidates.filter(|sidecar| json["model_type"] == sidecar.model_type) {
+        match sidecar.layout {
+            SidecarLayout::Weights { declared_by, .. } if !declared_by(&json) => continue,
+            SidecarLayout::Checkpoint { .. } => {
+                match root.join(sidecar.member).symlink_metadata() {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    result => {
+                        result?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if selected.replace(sidecar).is_some() {
+            return Err(invalid_assistant("multiple draft sidecars match the checkpoint configuration; select the assistant explicitly"));
+        }
+    }
+    let Some(sidecar) = selected else {
+        return Err(inspection_error);
+    };
+    let member =
+        checkpoint_member_path(root, Path::new(sidecar.member)).map_err(invalid_assistant)?;
+    match sidecar.layout {
+        SidecarLayout::Weights { prepare, .. } => prepare(root, &member, &json),
+        SidecarLayout::Checkpoint { assistant_type } => {
+            let inspection =
+                oi_kit_inference_core::inspect_artifact(&member, &AssistantConfigurations)
+                    .map_err(invalid_assistant)?;
+            if inspection.format() != ArtifactFormat::SafeTensors
+                || inspection.configuration().family() != assistant_type
+            {
+                return Err(invalid_assistant(format!(
+                    "expected {assistant_type} checkpoint at {}",
+                    member.display()
+                )));
+            }
+            prepare_inspected_assistant(inspection)
+        }
+    }
+}
+
 /// Inspects and admits an external draft assistant without selecting a backend.
 ///
 /// Configuration, container format, family dispatch, GGUF metadata, and the
@@ -2702,28 +2820,20 @@ fn external_speculative_contract(
 /// backends receive only this plan and may open or map the selected weight
 /// payloads during materialization after revalidating that admission.
 pub fn prepare_external_assistant(
-    source: impl AsRef<std::path::Path>,
+    source: impl AsRef<Path>,
 ) -> Result<ExternalAssistantPreparation, ArtifactError> {
     let source = source.as_ref();
-    if source
-        .file_name()
-        .is_some_and(|name| name == "mtp.safetensors")
+    let inspection = match oi_kit_inference_core::inspect_artifact(source, &AssistantConfigurations)
     {
-        let root = source
-            .parent()
-            .ok_or_else(|| invalid_assistant("assistant sidecar has no target root"))?;
-        let config = oi_kit_inference_checkpoint::safetensors::checkpoint_member_path(
-            root,
-            std::path::Path::new("config.json"),
-        )
-        .map_err(invalid_assistant)?;
-        let config_json: Value =
-            serde_json::from_slice(&std::fs::read(config)?).map_err(invalid_assistant)?;
-        if config_json.get("model_type").and_then(Value::as_str) == Some("inkling2_loop") {
-            return prepare_inkling2_sidecar(root, &config_json);
-        }
-    }
-    let inspection = oi_kit_inference_core::inspect_artifact(source, &AssistantConfigurations)?;
+        Ok(inspection) => inspection,
+        Err(error) => return discover_assistant_sidecar(source, error),
+    };
+    prepare_inspected_assistant(inspection)
+}
+
+fn prepare_inspected_assistant(
+    inspection: oi_kit_inference_core::ArtifactInspection,
+) -> Result<ExternalAssistantPreparation, ArtifactError> {
     let family = inspection.configuration().family();
     let config_json = inspection.configuration().json();
     let metadata = inspection.gguf_checkpoint().map(gguf_metadata);
@@ -2889,11 +2999,12 @@ fn prepared_checkpoint(
 }
 
 fn prepare_inkling2_sidecar(
-    root: &std::path::Path,
+    root: &Path,
+    sidecar: &Path,
     json: &Value,
 ) -> Result<ExternalAssistantPreparation, ArtifactError> {
     use oi_kit_inference_checkpoint::{
-        safetensors::{checkpoint_member_path, SafetensorsMetadataCatalog},
+        safetensors::SafetensorsMetadataCatalog,
         schema::{CatalogPolicy, SafetensorsTensorConstraint, StoredDtypeConstraint},
         StoredDtype,
     };
@@ -2913,20 +3024,18 @@ fn prepare_inkling2_sidecar(
         CatalogPolicy::non_strict(),
     )
     .map_err(invalid_assistant)?;
-    let sidecar = checkpoint_member_path(root, std::path::Path::new("mtp.safetensors"))
-        .map_err(invalid_assistant)?;
     let members = [
         ("assistant", sidecar, draft_plan),
-        ("target_readout", root.to_owned(), head_plan),
+        ("target_readout", root, head_plan),
     ]
     .into_iter()
     .map(|(role, path, plan)| {
         let headers = if role == "target_readout" {
-            SafetensorsMetadataCatalog::discover_members_matching(&path, |name| {
+            SafetensorsMetadataCatalog::discover_members_matching(path, |name| {
                 name == inkling2_loop::TARGET_HEAD
             })
         } else {
-            SafetensorsMetadataCatalog::discover(&path)
+            SafetensorsMetadataCatalog::discover(path)
         }
         .map_err(invalid_assistant)?;
         let catalog = oi_kit_inference_core::artifact::safetensors_tensor_catalog(

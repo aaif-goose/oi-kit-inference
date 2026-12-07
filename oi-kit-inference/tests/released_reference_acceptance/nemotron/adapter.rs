@@ -11,7 +11,7 @@ fn normal_loader_released_adapter_matches_independent_causal_and_draft_rows() {
     let (stream, weights) = execution_streams();
     let backend = oi_kit_inference_backend_mlx::native::backend(&stream, &weights);
     let source = oi_kit_inference_core::DraftAdapterSource::new(
-        root.join("linear_spec_lora"),
+        &root,
         match root.file_name().and_then(|name| name.to_str()).unwrap() {
             "3B" => "nvidia/Nemotron-Labs-Diffusion-3B",
             "8B" => "nvidia/Nemotron-Labs-Diffusion-8B",

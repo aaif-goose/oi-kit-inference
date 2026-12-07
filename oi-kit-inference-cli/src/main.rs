@@ -300,6 +300,7 @@ struct Cli {
     auto_trial_plan: Option<PathBuf>,
 
     /// External assistant directory, GGUF file, or cached Hugging Face identifier.
+    /// A SafeTensors snapshot can declare a sidecar assistant in its configuration.
     /// A bare GGUF repository ID selects its unique draft sidecar.
     #[arg(long, value_name = "PATH_OR_ID")]
     draft_model: Option<String>,
@@ -3355,7 +3356,21 @@ fn resolve_model(
         });
     }
 
+    let (spec, subfolder) = spec
+        .split_once('#')
+        .map_or((spec, None), |(repo, folder)| (repo, Some(folder)));
     let (repo_id, quantization) = split_hf_model_spec(spec)?;
+    if let Some(folder) = subfolder {
+        if repo_id.is_empty()
+            || quantization.is_some()
+            || folder.split('/').any(|p| matches!(p, "" | "." | ".."))
+            || Path::new(folder)
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            bail!("expected a cached SafeTensors checkpoint selector REPO#SUBFOLDER");
+        }
+    }
 
     let cache_dir = resolve_cache_dir();
     let cache = scan_repo(&cache_dir, RepoType::Model, repo_id)
@@ -3401,13 +3416,28 @@ fn resolve_model(
                 select_revision(&repo.revisions, requested_revision).with_context(|| {
                     format!("could not select a cached revision for Hugging Face model {repo_id:?}")
                 })?;
-            let path = if gguf_role == CachedGgufRole::SpeculativeDraft
+            let path = if let Some(folder) = subfolder {
+                let build = revision.snapshot_path.join(folder);
+                let config = build.join("config.json");
+                if !revision
+                    .files
+                    .iter()
+                    .any(|file| file.snapshot_path == config)
+                {
+                    bail!(
+                        "cached {repo_id} revision {} has no {folder}/config.json",
+                        revision.commit_hash
+                    );
+                }
+                build
+            } else if gguf_role == CachedGgufRole::SpeculativeDraft
                 && !revision.files.iter().any(|file| {
                     file.snapshot_path
                         .extension()
                         .and_then(|extension| extension.to_str())
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("safetensors"))
-                }) {
+                })
+            {
                 select_unique_cached_gguf(revision, gguf_role)?
                     .unwrap_or_else(|| revision.snapshot_path.clone())
             } else {

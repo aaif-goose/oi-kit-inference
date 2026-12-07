@@ -300,7 +300,7 @@ fn capture_draft(
     let plan = ExecutionPlan::fully_resident(DevicePlan::new("mlx", execution_device).unwrap())
         .with_drafting(DraftingPlan::External {
             residency: super::inkling2_dspark_case::dspark_residency(),
-            model: publisher.join("mtp.safetensors").display().to_string(),
+            model: publisher.display().to_string(),
             placement: DraftPlacementPlan::Target,
             max_draft_tokens: 3,
             lookahead: false,
