@@ -26,9 +26,45 @@ the base or replacement lineage, and the pinning or migration path. Distinguish 
 archival checkpoint from a validated release. Publish that notice with the branch
 change so consumers do not have to reconstruct the transition from diffs or reflogs.
 
+## Maintainer release
+
+Merge the version updates after ordinary PR CI passes. Check out the merged
+commit with a clean working tree and fetch the package tags. Use a fresh
+receipt directory outside the checkout. The pinned Cargo builds the extracted
+release archives together and resolves unpublished workspace dependencies
+through its temporary registry.
+
+```bash
+python3 validation/release_receipts.py prepare "$RECEIPTS" --verify-build
+python3 validation/release_receipts.py check "$RECEIPTS"
+jq -r '.packages[] | [.name, .version] | @tsv' "$RECEIPTS/receipts.json"
+```
+
+Confirm the commit and package list. On a first attempt, pass those exact
+packages to one Cargo invocation. Cargo handles upload order and indexing.
+The archives already passed Cargo's build verification in the prepare step.
+
+```bash
+packages=()
+while IFS= read -r name; do packages+=(-p "$name"); done < <(
+  jq -r '.packages[].name' "$RECEIPTS/receipts.json"
+)
+cargo publish --locked --no-verify --target-dir "$RECEIPTS-upload" "${packages[@]}"
+python3 validation/release_receipts.py confirm "$RECEIPTS"
+```
+
+Keep the original receipts and archives for recovery. For an interrupted upload, follow the
+recovery procedure and select only the pending packages. Create each package
+tag and GitHub release at the verified SHA as described below.
+
+Ordinary CI covers portable execution, Candle CPU and native Metal. Run
+additional platform checks when a release depends on their results. The
+scheduled compatibility matrix and the protected automated publication route
+also exercise cross-platform and minimum-Rust builds.
+
 ## Archive validation
 
-Every publishable crate must pass the same archive validation before a release:
+For extended archive and consumer validation, run:
 
 ```bash
 python3 validation/validate_release_packages.py
@@ -85,7 +121,7 @@ matrix, package archives, ignored Ring smoke tests, or native integration/doctes
 sweeps.
 
 The **Native release gate** runs weekly and by manual dispatch or reusable-workflow
-call. Run it once for the exact release commit before publication. Its `full` input
+call. The protected automated publication route checks the exact release commit. Its `full` input
 is enabled by default and selects workspace tests, all six Apple cross targets
 (including tvOS and visionOS device/simulator pairs), Linux CPU/MSRV/CUDA/NCCL,
 Windows CPU and CUDA 12.9.1/13.0.2, and package validation on stable and at each declared minimum.
@@ -131,10 +167,7 @@ python3 validation/run_native_ring_tests.py \
   --filter ring_two_process_partition_load --results-dir /tmp/oi-kit-inference-ring-results
 ```
 
-Before publication, require a successful **manual dispatch or reusable-call**
-release gate for the exact release commit and inspect its release plan. Either automatically
-selected scope is valid; do not manually omit a failed required check. Reuse that
-successful run rather than launching a second identical matrix. These are
+For a platform audit, inspect the release plan and reuse a successful run for the exact commit. The protected publisher requires a successful full manual dispatch. These are
 verification workflows; they never publish crates or create release tags.
 
 For a bounded release, validate just its release roots and unpublished workspace
@@ -151,8 +184,7 @@ repackaged from the workspace. Registry lookup errors fail validation; they do
 not count as proof that a dependency is published. The CI plan supplies pending crate roots in publication order, comparing each
 crate with its own current-version release tag. Previously published scoped
 changes therefore do not accumulate in the next release's archive set. Full
-release checks validate every package. Both the stable and minimum-version archive jobs
-remain mandatory. The target directory can persist across runs. Each staged
+release checks validate every package. The extended archive workflow runs both stable and minimum-version jobs. The target directory can persist across runs. Each staged
 registry is identified by the archive checksum and its complete index record.
 A process lock protects staging. Temporary registries and extracted sources
 are removed at the end of validation.

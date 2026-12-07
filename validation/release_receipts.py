@@ -29,7 +29,7 @@ def package_tag(name, version):
     return f"{prefix}{name}-v{version}"
 
 
-def prepare(directory):
+def prepare(directory, verify_build):
     if output("git", "status", "--porcelain"):
         raise ValueError("release receipts require a clean checkout")
     commit = output("git", "rev-parse", "HEAD")
@@ -48,12 +48,15 @@ def prepare(directory):
         raise ValueError("no release candidates at this commit")
     directory.mkdir(parents=True, exist_ok=False)
     selection = [arg for name in versions for arg in ("-p", name)]
-    subprocess.run(["cargo", "package", "--locked", "--no-verify", "--target-dir",
+    flags = [] if verify_build else ["--no-verify"]
+    subprocess.run(["cargo", "package", "--locked", *flags, "--target-dir",
                     str(directory), *selection], check=True)
     records = []
     for name, version in versions.items():
         stem = f"{name}-{version}"
         archive = directory / "package" / f"{stem}.crate"
+        if archive.stat().st_size > 10 * 1024 * 1024:
+            raise ValueError(f"{archive.name} exceeds the crates.io 10 MiB upload limit")
         with tarfile.open(archive, "r:gz") as tar:
             info = json.load(tar.extractfile(f"{stem}/.cargo_vcs_info.json"))
         if info["git"]["sha1"] != commit or info["git"].get("dirty"):
@@ -101,8 +104,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["prepare", "check", "confirm"])
     parser.add_argument("directory", type=Path, help="release receipt directory outside checkout")
+    parser.add_argument("--verify-build", action="store_true",
+                        help="build the packaged crates while preparing receipts")
     args = parser.parse_args()
     if args.action == "prepare":
-        prepare(args.directory.resolve())
+        prepare(args.directory.resolve(), args.verify_build)
     else:
         verify(args.directory, require_published=args.action == "confirm")
