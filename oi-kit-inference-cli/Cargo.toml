@@ -15,6 +15,7 @@ readme = "README.md"
 
 [features]
 default = ["mlx", "metal", "realtime", "system-audio", "vision"]
+openai-server = ["dep:axum", "dep:futures-util", "dep:jsonschema", "dep:tokio"]
 distributed = ["mlx", "oi-kit-inference/distributed"]
 vision = ["oi-kit-inference/image", "dep:image"]
 realtime = ["oi-kit-inference/audio", "dep:oi-kit-inference-media"]
@@ -35,6 +36,10 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+jsonschema = { version = "0.64.1", default-features = false, optional = true }
+tokio = { version = "1", features = ["net", "rt", "sync"], optional = true }
 anyhow.workspace = true
 clap.workspace = true
 rand = "0.10"

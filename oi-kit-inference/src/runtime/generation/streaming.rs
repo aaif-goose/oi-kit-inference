@@ -876,8 +876,18 @@ impl ProtocolParser for TextParser {
     }
 }
 
+use crate::runtime::chat::constraints::{ResponseAlternatives, ResponseBranch};
+
+#[derive(Clone)]
+struct PendingResponse {
+    grammars: ResponseAlternatives,
+    tokens: Vec<u32>,
+    caller_stops: Vec<String>,
+}
+
 /// Independent text or protocol parsing state for one prepared generation.
 pub(crate) struct ToolRuntimeParser {
+    response: Option<Box<PendingResponse>>,
     stream: SemanticStream<Box<dyn ProtocolParser<Error = String>>>,
 }
 
@@ -892,6 +902,18 @@ impl fmt::Debug for ToolRuntimeParser {
 }
 
 impl ToolRuntimeParser {
+    pub(crate) fn select_response(
+        &mut self,
+        grammars: ResponseAlternatives,
+        caller_stops: &[String],
+    ) {
+        self.response = Some(Box::new(PendingResponse {
+            grammars,
+            tokens: Vec::new(),
+            caller_stops: caller_stops.to_vec(),
+        }));
+    }
+
     pub(crate) fn text<'a>(caller_stops: impl IntoIterator<Item = &'a str>) -> Self {
         let mut parser =
             Self::new_with_structural_stops(Box::new(TextParser), [], caller_stops, []);
@@ -902,6 +924,7 @@ impl ToolRuntimeParser {
     /// Preserves lookbehind, partial protocol state, terminal state and delivery.
     pub(crate) fn fork(&self) -> Result<Self, String> {
         Ok(Self {
+            response: self.response.clone(),
             stream: SemanticStream {
                 parser: self.stream.parser.fork_box()?,
                 stops: self.stream.stops.clone(),
@@ -928,6 +951,7 @@ impl ToolRuntimeParser {
         structural_stop_spellings: impl IntoIterator<Item = &'a str>,
     ) -> Self {
         Self {
+            response: None,
             stream: SemanticStream::new(
                 parser,
                 profile_stops,
@@ -1063,6 +1087,51 @@ where
         token_id: u32,
         emit: &mut impl FnMut(SemanticEvent),
     ) -> Result<bool, CommittedTokenPipelineError<D::Error>> {
+        let matched = self.push_response_token(token_id)?;
+        self.drain_into(emit);
+        Ok(matched)
+    }
+
+    fn push_response_token(
+        &mut self,
+        token_id: u32,
+    ) -> Result<bool, CommittedTokenPipelineError<D::Error>> {
+        let Some(pending) = &mut self.parser.response else {
+            return self.decode_token(token_id);
+        };
+        pending.tokens.push(token_id);
+        match pending.grammars.commit(token_id)? {
+            Some(branch) => self.deliver_prefix(branch),
+            None => Ok(false),
+        }
+    }
+
+    fn deliver_prefix(
+        &mut self,
+        branch: ResponseBranch,
+    ) -> Result<bool, CommittedTokenPipelineError<D::Error>> {
+        let pending = self
+            .parser
+            .response
+            .take()
+            .expect("pending response prefix");
+        if matches!(branch, ResponseBranch::Json) {
+            self.parser = ToolRuntimeParser::text(pending.caller_stops.iter().map(String::as_str));
+            self.decoder.structural_token_ids.clear();
+            self.decoder.structural_token_spellings.clear();
+        }
+        for token in pending.tokens {
+            if self.decode_token(token)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn decode_token(
+        &mut self,
+        token_id: u32,
+    ) -> Result<bool, CommittedTokenPipelineError<D::Error>> {
         let raw = self
             .decoder
             .push(token_id)
@@ -1077,7 +1146,6 @@ where
                 matched = self.parser.push_structural(raw.token_id, spelling)?;
             }
         }
-        self.drain_into(emit);
         Ok(matched)
     }
 
@@ -1089,20 +1157,7 @@ where
         cancellation: &GenerationCancellationToken,
         emit: &mut impl FnMut(SemanticEvent),
     ) -> Result<(bool, bool), CommittedTokenPipelineError<D::Error>> {
-        let raw = self
-            .decoder
-            .push(token_id)
-            .map_err(CommittedTokenPipelineError::Decoder)?;
-        let text = self
-            .utf8
-            .push(&raw.bytes)
-            .map_err(|error| CommittedTokenPipelineError::Semantic(error.to_string()))?;
-        let mut matched = self.parser.push(&text)?;
-        if raw.structural {
-            if let Some(spelling) = raw.structural_spelling.as_deref() {
-                matched = self.parser.push_structural(raw.token_id, spelling)?;
-            }
-        }
+        let matched = self.push_response_token(token_id)?;
         let cancelled = if matched {
             // A decoded stop is already terminal before callbacks observe its
             // events. Preserve that normal terminal event even if a callback
@@ -1122,6 +1177,11 @@ where
         reason: FinishReason,
         emit: &mut impl FnMut(SemanticEvent),
     ) -> Result<bool, CommittedTokenPipelineError<D::Error>> {
+        let mut matched = false;
+        if let Some(pending) = &mut self.parser.response {
+            let branch = pending.grammars.final_branch()?;
+            matched = self.deliver_prefix(branch)?;
+        }
         let trailing = self
             .decoder
             .finish()
@@ -1130,7 +1190,7 @@ where
             .utf8
             .push(&trailing)
             .map_err(|error| CommittedTokenPipelineError::Semantic(error.to_string()))?;
-        let matched = self.parser.push(&text)?;
+        matched |= self.parser.push(&text)?;
         std::mem::take(&mut self.utf8)
             .finish()
             .map_err(|error| CommittedTokenPipelineError::Semantic(error.to_string()))?;

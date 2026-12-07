@@ -30,7 +30,16 @@ snapshot_fields!(SemanticEventSink {
     tool_schemas,
     tool_names
 });
-snapshot_fields!(ToolRuntimeParser { stream });
+impl SnapshotStorage for ToolRuntimeParser {
+    fn heap_bytes(&self) -> Option<u64> {
+        // llguidance does not expose a complete size for either live matcher.
+        let Self { stream, response } = self;
+        if response.is_some() {
+            return None;
+        }
+        stream.heap_bytes()
+    }
+}
 
 impl SnapshotStorage for PatternKind {
     fn heap_bytes(&self) -> Option<u64> {
@@ -151,6 +160,9 @@ impl<D: TokenDecoderBackend> CommittedTokenPipeline<D> {
     }
 
     pub(crate) fn continuation_event_storage_bytes(&self, max_predictions: u64) -> Option<u64> {
+        if self.parser.response.is_some() {
+            return None;
+        }
         let (_, input) = self
             .decoder
             .backend
@@ -171,6 +183,9 @@ impl<D: TokenDecoderBackend> CommittedTokenPipeline<D> {
     }
 
     pub(crate) fn continuation_storage_bytes(&self, max_predictions: u64) -> Option<u64> {
+        if self.parser.response.is_some() {
+            return None;
+        }
         let (decoder, input) = self
             .decoder
             .backend

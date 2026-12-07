@@ -11,21 +11,29 @@ mod memory;
 #[cfg(feature = "realtime")]
 mod realtime;
 
+#[cfg(feature = "openai-server")]
+mod server;
+
 fn cli_command() -> clap::Command {
     let command = Cli::command();
     #[cfg(feature = "realtime")]
+    let command = command.about("Local text, audio tasks and realtime conversation");
+    #[cfg(any(feature = "realtime", feature = "openai-server"))]
     let command = <CliCommand as clap::Subcommand>::augment_subcommands(command)
-        .about("Local text, audio tasks and realtime conversation")
         .subcommand_negates_reqs(true)
         .args_conflicts_with_subcommands(true);
     command
 }
 
-#[cfg(feature = "realtime")]
+#[cfg(any(feature = "realtime", feature = "openai-server"))]
 #[derive(Debug, clap::Subcommand)]
 enum CliCommand {
     /// Run a turn-based audio task or a full-duplex conversation.
+    #[cfg(feature = "realtime")]
     Audio(audio::Args),
+    /// Serve an OpenAI-compatible local chat completions API.
+    #[cfg(feature = "openai-server")]
+    Serve(server::Args),
 }
 
 use std::{
@@ -2101,9 +2109,12 @@ fn apply_automatic_report(
 fn main() -> Result<()> {
     let total_started = Instant::now();
     let matches = cli_command().get_matches();
-    #[cfg(feature = "realtime")]
+    #[cfg(any(feature = "realtime", feature = "openai-server"))]
     if matches.subcommand_name().is_some() {
         return match CliCommand::from_arg_matches(&matches)? {
+            #[cfg(feature = "openai-server")]
+            CliCommand::Serve(args) => server::run(args),
+            #[cfg(feature = "realtime")]
             CliCommand::Audio(args) => audio::run(args, total_started),
         };
     }

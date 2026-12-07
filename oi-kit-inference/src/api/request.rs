@@ -564,9 +564,12 @@ pub(super) fn prepared_chat_control_runtime(
         .expect("supported prepared chats carry a generation runtime plan");
     let controller =
         ConstraintController::from_generation_plan(generation_plan)?.with_validity(validity);
-    let parser = generation_plan
+    let mut parser = generation_plan
         .create_parser_with_stops(caller_stop_sequences.iter().map(String::as_str))
         .map_err(PreparedChatSetupError::Semantic)?;
+    if let Some(alternatives) = generation_plan.response_alternatives() {
+        parser.select_response(alternatives, caller_stop_sequences);
+    }
     let structural_tokens = semantic_plan
         .structural_tokens()
         .map(|(id, spelling)| (id, spelling.to_owned()))
@@ -587,7 +590,10 @@ pub(super) fn prepared_text_control_runtime(
         return Err(PreparedChatSetupError::Semantic(reason.clone()));
     }
     Ok(PreparedChatControlRuntime {
-        controller: ConstraintController::text(validity),
+        controller: ConstraintController::for_text_response(
+            prepared_chat.text_constraint.as_ref(),
+            validity,
+        ),
         parser: crate::runtime::generation::streaming::ToolRuntimeParser::text(
             caller_stop_sequences.iter().map(String::as_str),
         ),
@@ -1832,6 +1838,7 @@ pub(crate) fn prepare_chat_from_parts(
         constraint_compiler,
         request,
         None,
+        None,
     )
 }
 
@@ -1843,6 +1850,7 @@ pub(super) fn prepare_chat_from_parts_with_history(
     constraint_compiler: Option<&Result<ConstraintCompiler, String>>,
     mut request: ChatTemplateRequest,
     history: Option<super::ChatToolArgumentFormat>,
+    response_schema: Option<&serde_json::Value>,
 ) -> Result<PreparedChat, TextModelError> {
     crate::runtime::chat::ToolNameMap::validate_names(&mut request)?;
     crate::runtime::chat::tool_schema::parse_request_tools(&request.tools, false)?;
@@ -2268,6 +2276,7 @@ pub(super) fn prepare_chat_from_parts_with_history(
                     resolved_ids,
                     profile.stop_sequences.clone(),
                     has_tool_surface,
+                    response_schema,
                 )?
                 .with_tool_names(tool_names),
             )
@@ -2345,6 +2354,7 @@ pub(super) fn prepare_chat_from_parts_with_history(
         native_tool_support,
         semantic_support,
         text_generation_support,
+        text_constraint: None,
         capabilities,
         generation_runtime_plan,
         eos_token_ids: eos_token_ids.to_vec(),

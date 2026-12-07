@@ -364,13 +364,33 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
         &mut self,
         request: ChatInputRequest,
     ) -> Result<PreparedTypedChat, ChatInputPreparationError> {
+        self.prepare_typed_chat_with_schema(request, None)
+    }
+
+    /// Prepares a typed conversation for literal text generation constrained to a JSON schema.
+    /// Use semantic output when tools are enabled and literal text output otherwise.
+    /// Automatic tool choice constrains direct answers from the first token.
+    pub fn prepare_json_chat(
+        &mut self,
+        request: ChatInputRequest,
+        schema: Value,
+    ) -> Result<PreparedTypedChat, ChatInputPreparationError> {
+        self.prepare_typed_chat_with_schema(request, Some(schema))
+    }
+
+    fn prepare_typed_chat_with_schema(
+        &mut self,
+        request: ChatInputRequest,
+        schema: Option<Value>,
+    ) -> Result<PreparedTypedChat, ChatInputPreparationError> {
         let template = self
             .chat_template
             .clone()
             .ok_or(TextModelError::MissingChatTemplate)?;
         let (request, bindings, format) = lower_request(request, &template)?;
         let compiler = ConstraintCompiler::from_tokenizer(&self.tokenizer, &self.eos_token_ids);
-        let chat = super::request::prepare_chat_from_parts_with_history(
+        let tools_enabled = !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
+        let mut chat = super::request::prepare_chat_from_parts_with_history(
             &mut self.tokenizer,
             template,
             &self.model_id,
@@ -378,7 +398,31 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
             Some(&compiler),
             request,
             Some(format),
+            schema.as_ref(),
         )?;
+        if let Some(schema) = schema.filter(|_| !tools_enabled) {
+            if let crate::runtime::chat::CapabilitySupport::Unsupported { reason } =
+                chat.text_generation_support()
+            {
+                return Err(TextModelError::InvalidRequest(
+                    super::ChatRequestError::InvalidOption {
+                        field: "response_format".into(),
+                        reason: reason.clone(),
+                    },
+                )
+                .into());
+            }
+            chat.semantic_support = crate::runtime::chat::SemanticSupport::Unsupported {
+                reason: "JSON response grammars require literal text output".into(),
+            };
+            chat.text_constraint = Some(
+                compiler
+                    .and_then(|compiler| compiler.compile_json_schema(schema))
+                    .map_err(|reason| {
+                        TextModelError::from(super::ConstraintPreparationError::Compiler { reason })
+                    })?,
+            );
+        }
         let media = if bindings.is_empty() {
             None
         } else {

@@ -41,6 +41,125 @@ It requires Rust 1.95.0 or newer and runs independently of the MLX DLLs.
 For Candle Metal on macOS or Candle CUDA on a supported NVIDIA host, select
 `candle-metal` or `candle-cuda`, respectively.
 
+## OpenAI-compatible chat server
+
+Enable the optional `openai-server` feature alongside your backend. For example,
+to serve a local chat model with Candle on CPU:
+
+```sh
+cargo run --release -p oi-kit-inference-cli --no-default-features \
+  --features candle,openai-server -- serve --model /path/to/chat-model \
+  --served-model-name local-chat
+```
+
+Point an OpenAI client at `http://127.0.0.1:8000/v1`. Clients that require an
+API key can use any placeholder. The server binds to loopback by default and
+accepts unauthenticated requests. Use `--listen IP:PORT` to change the address.
+List the served model with `GET /v1/models` or send a chat request:
+
+```sh
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local-chat","messages":[{"role":"user","content":"Hello!"}],"max_completion_tokens":64}'
+```
+
+The server loads one model with a chat template and processes one conversation
+at a time. Send the full message history with each request. The endpoint supports
+single-choice text chat with system, user and assistant messages,
+`temperature`, `top_p`, `seed`, `stop`, and `max_completion_tokens` (also accepted as
+`max_tokens`). The default JSON response includes token usage and the finish
+reason. Unsupported request fields receive a client error.
+
+Set `stream` to `true` for incremental server-sent events. For example:
+
+```sh
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local-chat","messages":[{"role":"user","content":"Hello!"}],"stream":true,"max_completion_tokens":64}'
+```
+
+Read generated text from `choices[0].delta.content`. The final choice carries the
+finish reason, and `data: [DONE]` closes the stream. Set
+`"stream_options":{"include_usage":true}` to receive a separate usage chunk with
+an empty `choices` array before `[DONE]`.
+
+### JSON responses
+
+Set `response_format` to `{"type":"json_object"}` to constrain the assistant's
+content to a JSON object. Describe the desired fields in the prompt. To supply
+a schema, send a named `json_schema` format:
+
+```json
+{
+  "model": "local-chat",
+  "messages": [{"role": "user", "content": "Is 17 a prime number?"}],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "prime_result",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {"prime": {"type": "boolean"}},
+        "required": ["prime"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+The server constrains token selection to the response grammar and validates
+completed content against the schema. Unsupported schemas receive a client
+error. Parse `message.content` as JSON, or concatenate `delta.content` fragments
+when streaming. A `length` finish reason indicates that the token limit was
+reached and the JSON may be incomplete.
+
+You can send `tools` and `response_format` together. With `"tool_choice":"auto"`
+(the default with tools), a direct answer follows the response schema and
+finishes with `"stop"`. A tool turn follows the selected function's argument
+schema and finishes with `"tool_calls"`. The same choice applies when streaming:
+read direct answers from `delta.content` and calls from `delta.tool_calls`.
+Keep the response format in the request when sending tool results back to get a
+structured final answer. Omitting `response_format` or setting `{"type":"text"}`
+uses ordinary chat generation.
+
+### Function tools
+
+With a checkpoint that supports native tool calling, send OpenAI function
+definitions in `tools`. For example, this request requires a call to `lookup`:
+
+```json
+{
+  "model": "local-chat",
+  "messages": [{"role": "user", "content": "Look up order 42."}],
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "lookup",
+      "parameters": {
+        "type": "object",
+        "properties": {"order_id": {"type": "integer"}},
+        "required": ["order_id"]
+      }
+    }
+  }],
+  "tool_choice": {"type": "function", "function": {"name": "lookup"}}
+}
+```
+
+With tools supplied, `tool_choice` defaults to `"auto"`. Use `"required"` to
+require a call, `"none"` to disable calls, or name a declared function as above.
+Set `parallel_tool_calls` to `false` to limit the turn to one call.
+
+A completed tool turn ends with `finish_reason: "tool_calls"`. In a JSON
+response, read `message.tool_calls`. In a stream, group `delta.tool_calls` by
+`index`, retain each call's ID and function name, and concatenate its
+`function.arguments` fragments before parsing the JSON. Wait for the tool-call
+finish reason before invoking functions. To continue, append the assistant
+message and one `{"role":"tool","tool_call_id":"…","content":"…"}` result for
+each call, then send the updated history.
+
 ## Basic use
 
 ```sh

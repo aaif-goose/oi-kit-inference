@@ -1,0 +1,545 @@
+//! OpenAI-compatible text chat over a single retained local model.
+mod response_format;
+mod tools;
+
+use super::{
+    common::PreparedCacheArgs, discover_devices, resolve_device, resolve_model, CachedGgufRole,
+    CliBackend, CliDevice, ExecutionPlan, FinishReason, GenerationCancellationToken,
+    GenerationConfigOverrides, GenerationRequest, LoadedModel, PreparedChatGenerationSettings,
+    PreparedChatInput, SemanticEvent,
+};
+use anyhow::{Context, Result};
+use axum::{
+    extract::{rejection::JsonRejection, State},
+    http::StatusCode,
+    response::{sse::Event, IntoResponse, Response, Sse},
+    routing::{get, post},
+    Json, Router,
+};
+use futures_util::{stream, StreamExt};
+use oi_kit_inference::api::PreparedChatError;
+use oi_kit_inference_core::{
+    AutomaticPromptCacheSession, GenerationError, TextExecutionSession, TextGenerationBackend,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::{
+    net::SocketAddr,
+    sync::mpsc::{sync_channel, SyncSender, TrySendError},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::mpsc;
+
+#[derive(Debug, clap::Args)]
+pub(super) struct Args {
+    /// Local model path or cached Hugging Face model identifier.
+    #[arg(short, long)]
+    model: String,
+    /// Cached Hugging Face revision.
+    #[arg(long)]
+    revision: Option<String>,
+    /// Model identifier advertised to clients (defaults to --model).
+    #[arg(long)]
+    served_model_name: Option<String>,
+    /// Address and port for the unauthenticated HTTP listener.
+    #[arg(long, default_value = "127.0.0.1:8000")]
+    listen: SocketAddr,
+    #[arg(long, value_enum)]
+    backend: Option<CliBackend>,
+    /// Model execution device (cpu, gpu:N, metal:N or cuda:N).
+    #[arg(long)]
+    device: Option<CliDevice>,
+    #[command(flatten)]
+    cache: PreparedCacheArgs,
+}
+
+pub(super) fn run(args: Args) -> Result<()> {
+    anyhow::ensure!(
+        args.revision.is_none() || !std::path::Path::new(&args.model).exists(),
+        "--revision requires a cached Hugging Face identifier"
+    );
+    let artifact = resolve_model(
+        &args.model,
+        args.revision.as_deref(),
+        CachedGgufRole::Target,
+    )?;
+    let name = args.served_model_name.unwrap_or(args.model);
+    anyhow::ensure!(!name.is_empty(), "served model name must be nonempty");
+    // Each factory produces a distinct native session type.
+    macro_rules! load_and_serve {
+        ($factory:expr) => {{
+            let factory = $factory;
+            let device = resolve_device(&discover_devices(&factory)?, args.device)?;
+            let plan = ExecutionPlan::fully_resident(device)
+                .with_prepared_checkpoint_cache(args.cache.policy());
+            let mut session = LoadedModel::load_execution_plan(
+                &factory,
+                &artifact.path,
+                &plan,
+                Default::default(),
+            )?;
+            serve(session.model_mut(), name, args.listen)
+        }};
+    }
+    match args.backend.unwrap_or_else(CliBackend::default_available) {
+        #[cfg(feature = "mlx")]
+        CliBackend::Mlx => {
+            load_and_serve!(oi_kit_inference::backends::MlxBackendFactory::default())
+        }
+        #[cfg(not(feature = "mlx"))]
+        CliBackend::Mlx => anyhow::bail!("this build does not enable the MLX backend"),
+        #[cfg(feature = "candle")]
+        CliBackend::Candle => load_and_serve!(
+            oi_kit_inference::backends::CandleBackendFactory::for_device(&super::candle_device(
+                args.device
+            )?)?
+        ),
+        #[cfg(not(feature = "candle"))]
+        CliBackend::Candle => anyhow::bail!("this build does not enable the Candle backend"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stop {
+    One(String),
+    Many(Vec<String>),
+}
+impl Stop {
+    fn sequences(&self) -> &[String] {
+        match self {
+            Self::One(stop) => std::slice::from_ref(stop),
+            Self::Many(stops) => stops,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Chat {
+    model: String,
+    messages: Vec<tools::Message>,
+    #[serde(default)]
+    tools: Vec<tools::Function<tools::Definition>>,
+    tool_choice: Option<tools::Choice>,
+    response_format: Option<response_format::ResponseFormat>,
+    parallel_tool_calls: Option<bool>,
+    #[serde(alias = "max_tokens")]
+    max_completion_tokens: Option<usize>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    seed: Option<u64>,
+    stop: Option<Stop>,
+    stream: Option<bool>,
+    stream_options: Option<StreamOptions>,
+    n: Option<usize>,
+}
+
+type Reply = Result<Value, ApiError>;
+struct Job {
+    chat: Chat,
+    reply: mpsc::Sender<Reply>,
+    cancellation: GenerationCancellationToken,
+}
+
+struct ApiError(StatusCode, &'static str, String);
+impl ApiError {
+    fn invalid(message: impl ToString) -> Self {
+        Self(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message.to_string(),
+        )
+    }
+    fn internal(error: impl std::fmt::Display) -> Self {
+        eprintln!("chat completion failed: {error}");
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "Chat completion failed".into(),
+        )
+    }
+    fn body(&self) -> Value {
+        json!({"error":{"type":self.1,"message":self.2,"param":null,"code":null}})
+    }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(self.body())).into_response()
+    }
+}
+
+#[derive(Clone)]
+struct Server {
+    model: String,
+    created: u64,
+    jobs: SyncSender<Job>,
+}
+
+fn timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+async fn models(State(server): State<Server>) -> Json<Value> {
+    Json(json!({"object":"list","data":[{
+        "id":server.model, "object":"model", "created":server.created, "owned_by":"local"
+    }]}))
+}
+
+struct CancelOnDrop(GenerationCancellationToken);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+async fn completion(
+    State(server): State<Server>,
+    body: Result<Json<Chat>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(chat) =
+        body.map_err(|e| ApiError(e.status(), "invalid_request_error", e.body_text()))?;
+    if chat.model != server.model {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "Unknown model".into(),
+        ));
+    }
+    if chat.messages.is_empty() {
+        return Err(ApiError::invalid(
+            "messages must contain at least one message",
+        ));
+    }
+    if chat.n.is_some_and(|n| n != 1) {
+        return Err(ApiError::invalid("Only one choice is supported"));
+    }
+    if chat.max_completion_tokens == Some(0)
+        || chat.temperature.is_some_and(|t| !(0.0..=2.0).contains(&t))
+        || chat.top_p.is_some_and(|p| !(0.0 < p && p <= 1.0))
+    {
+        return Err(ApiError::invalid(
+            "Expected positive max_completion_tokens, temperature in [0,2] and top_p in (0,1]",
+        ));
+    }
+    if let Some(stop) = &chat.stop {
+        let sequences = stop.sequences();
+        if !(1..=4).contains(&sequences.len()) || sequences.iter().any(String::is_empty) {
+            return Err(ApiError::invalid(
+                "stop requires one to four nonempty strings",
+            ));
+        }
+    }
+    let streaming = chat.stream == Some(true);
+    if chat.stream_options.is_some() && !streaming {
+        return Err(ApiError::invalid("stream_options requires stream: true"));
+    }
+    let (reply, mut result) = mpsc::channel(8);
+    let guard = CancelOnDrop(GenerationCancellationToken::new());
+    server
+        .jobs
+        .try_send(Job {
+            chat,
+            reply,
+            cancellation: guard.0.clone(),
+        })
+        .map_err(|error| match error {
+            TrySendError::Full(_) => ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "Inference queue is full".into(),
+            ),
+            TrySendError::Disconnected(_) => ApiError::internal("inference worker stopped"),
+        })?;
+    let first = result
+        .recv()
+        .await
+        .ok_or_else(|| ApiError::internal("inference worker stopped"))??;
+    if !streaming {
+        return Ok(Json(first).into_response());
+    }
+
+    // The response body owns cancellation until the client consumes or drops it.
+    let events = stream::once(async move { sse_event(first) })
+        .chain(stream::unfold(
+            (result, guard),
+            |(mut result, guard)| async move {
+                let item = result.recv().await?;
+                Some((
+                    sse_event(item.unwrap_or_else(|error| error.body())),
+                    (result, guard),
+                ))
+            },
+        ))
+        .chain(stream::once(async { Ok(Event::default().data("[DONE]")) }));
+    Ok(Sse::new(events).into_response())
+}
+
+fn sse_event(data: Value) -> Result<Event, Infallible> {
+    Ok(Event::default().data(data.to_string()))
+}
+
+fn serve<B: TextGenerationBackend, S: TextExecutionSession<B> + AutomaticPromptCacheSession<B>>(
+    model: &mut LoadedModel<B, S>,
+    name: String,
+    listen: SocketAddr,
+) -> Result<()> {
+    anyhow::ensure!(
+        model.has_chat_template(),
+        "chat completions require a model with a chat template"
+    );
+    let (jobs, receiver) = sync_channel::<Job>(8);
+    let server = Server {
+        model: name,
+        created: timestamp(),
+        jobs,
+    };
+    let http = std::thread::spawn(move || -> Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let listener = tokio::net::TcpListener::bind(listen)
+                    .await
+                    .with_context(|| format!("binding {listen}"))?;
+                let app = Router::new()
+                    .route("/v1/models", get(models))
+                    .route("/v1/chat/completions", post(completion))
+                    .with_state(server);
+                eprintln!(
+                    "Serving OpenAI-compatible chat at http://{}/v1",
+                    listener.local_addr()?
+                );
+                axum::serve(listener, app).await?;
+                Ok(())
+            })
+    });
+    for job in receiver {
+        if !job.reply.is_closed() {
+            if let Err(error) = generate(model, job.chat, job.cancellation, &job.reply) {
+                let _ = job.reply.blocking_send(Err(error));
+            }
+        }
+    }
+    http.join()
+        .map_err(|_| anyhow::anyhow!("HTTP thread panicked"))?
+}
+
+fn generate<
+    B: TextGenerationBackend,
+    S: TextExecutionSession<B> + AutomaticPromptCacheSession<B>,
+>(
+    model: &mut LoadedModel<B, S>,
+    chat: Chat,
+    cancellation: GenerationCancellationToken,
+    reply: &mpsc::Sender<Reply>,
+) -> Result<(), ApiError> {
+    model.reset().map_err(ApiError::internal)?;
+    let mut input = tools::input(
+        chat.messages,
+        chat.tools,
+        chat.tool_choice,
+        chat.parallel_tool_calls,
+    )?;
+    let schema = chat
+        .response_format
+        .map(response_format::ResponseFormat::schema)
+        .transpose()?
+        .flatten();
+    let validator = schema
+        .as_ref()
+        .map(jsonschema::validator_for)
+        .transpose()
+        .map_err(ApiError::invalid)?;
+    if schema.is_some() && input.options.tool_choice == super::ToolChoice::None {
+        input.tools.clear();
+    }
+    let tools_requested = !input.tools.is_empty();
+    let required = input.options.tool_choice == super::ToolChoice::Required;
+    let prepared = match schema {
+        Some(schema) => model.prepare_json_chat(input, schema),
+        None => model.prepare_typed_chat(input),
+    }
+    .map_err(ApiError::invalid)?;
+    let prepared = prepared.chat();
+    let semantic = super::use_semantic_generation(
+        prepared.semantic_support(),
+        prepared.native_tool_support(),
+        tools_requested,
+    )
+    .map_err(ApiError::invalid)?;
+    let tokens = model
+        .encode(prepared.rendered_prompt(), false)
+        .map_err(ApiError::invalid)?;
+    let prompt_tokens = tokens.len();
+    let id = format!("chatcmpl-{:032x}", rand::random::<u128>());
+    let created = timestamp();
+    let include_usage = chat
+        .stream_options
+        .is_some_and(|options| options.include_usage);
+    let send_chunk = |choices: Value, usage: Value| {
+        let mut chunk = json!({"id":id, "object":"chat.completion.chunk", "created":created,
+            "model":chat.model, "choices":choices});
+        if include_usage {
+            chunk["usage"] = usage;
+        }
+        let _ = reply.blocking_send(Ok(chunk));
+    };
+    let mut started = false;
+    let mut send_choice = |delta: Value, finish_reason: Option<&str>| {
+        if !started {
+            send_chunk(
+                json!([{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]),
+                Value::Null,
+            );
+            started = true;
+        }
+        send_chunk(
+            json!([{"index":0,"delta":delta,"finish_reason":finish_reason}]),
+            Value::Null,
+        );
+    };
+    let streaming = chat.stream == Some(true);
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut calls = std::collections::BTreeMap::new();
+    let mut started_calls = 0;
+    let mut completed_calls = 0;
+    let mut rejection = None;
+    let cancel_on_rejection = cancellation.clone();
+    let output = model
+        .session()
+        .generate(GenerationRequest {
+            input: PreparedChatInput::token_ids(prepared, tokens),
+            output_mode: if semantic {
+                oi_kit_inference::api::OutputMode::Semantic
+            } else {
+                oi_kit_inference::api::OutputMode::Text
+            },
+            settings: PreparedChatGenerationSettings {
+                overrides: GenerationConfigOverrides {
+                    temperature: chat.temperature,
+                    top_p: chat.top_p,
+                    max_new_tokens: chat.max_completion_tokens,
+                    ..Default::default()
+                },
+                seed: chat.seed.unwrap_or_else(rand::random),
+                ..Default::default()
+            },
+            caller_stop_sequences: chat.stop.as_ref().map_or(&[], Stop::sequences),
+            control_handle: None,
+            cancellation,
+            on_event: |event| match event {
+                SemanticEvent::TextDelta(text) => {
+                    if !streaming || validator.is_some() {
+                        content.push_str(&text);
+                    }
+                    if streaming {
+                        send_choice(json!({"content":text}), None);
+                    }
+                }
+                SemanticEvent::ReasoningDelta(text) if streaming => {
+                    send_choice(json!({"reasoning_content":text}), None)
+                }
+                SemanticEvent::ReasoningDelta(text) => reasoning.push_str(&text),
+                SemanticEvent::ToolCallStart { index, id, name } => {
+                    started_calls += 1;
+                    if streaming {
+                        let call = json!({
+                            "index": index, "id": id, "type": "function",
+                            "function": {"name": name, "arguments": ""}
+                        });
+                        send_choice(json!({"tool_calls": [call]}), None);
+                    }
+                }
+                SemanticEvent::ToolArgumentsDelta { index, json_fragment } if streaming => {
+                    let delta = json!({"index": index, "function": {"arguments": json_fragment}});
+                    send_choice(json!({"tool_calls": [delta]}), None);
+                }
+                SemanticEvent::ToolCallCompleted { index, id, name, arguments } => {
+                    completed_calls += 1;
+                    if !streaming {
+                        calls.insert(index, json!({
+                            "id": id, "type": "function",
+                            "function": {"name": name, "arguments": Value::Object(arguments).to_string()}
+                        }));
+                    }
+                }
+                SemanticEvent::ToolCallRejected { error, .. } => {
+                    rejection = Some(error);
+                    cancel_on_rejection.cancel();
+                }
+                _ => {}
+            },
+        })
+        .map_err(|error| match error {
+            PreparedChatError::Generation(
+                GenerationError::Context(_)
+                | GenerationError::NoOutputPositions { .. }
+                | GenerationError::RequiresCausalConditionalScores,
+            ) => ApiError::invalid(error),
+            _ => ApiError::internal(error),
+        })?;
+    if let Some(error) = rejection {
+        return Err(ApiError::internal(error));
+    }
+    if let Some(validator) = validator {
+        if completed_calls == 0
+            && !matches!(
+                output.finish_reason(),
+                FinishReason::MaxTokens | FinishReason::Cancelled
+            )
+        {
+            let value: Value = serde_json::from_str(&content).map_err(ApiError::internal)?;
+            validator.validate(&value).map_err(ApiError::internal)?;
+        }
+    }
+    let completion_tokens = output.token_ids().len();
+    let usage = json!({"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,
+        "total_tokens":prompt_tokens+completion_tokens});
+    let finish_reason = if output.finish_reason() == FinishReason::MaxTokens {
+        "length"
+    } else if started_calls != completed_calls || (required && completed_calls == 0) {
+        return Err(ApiError::internal(
+            "Generation ended before completing the requested tool call",
+        ));
+    } else if completed_calls > 0 {
+        "tool_calls"
+    } else {
+        "stop"
+    };
+    if streaming {
+        send_choice(json!({}), Some(finish_reason));
+        if include_usage {
+            send_chunk(json!([]), usage);
+        }
+    } else {
+        let mut message = json!({"role":"assistant","content":content});
+        if !calls.is_empty() {
+            if content.is_empty() {
+                message["content"] = Value::Null;
+            }
+            message["tool_calls"] = Value::Array(calls.into_values().collect());
+        }
+        if !reasoning.is_empty() {
+            message["reasoning_content"] = Value::String(reasoning);
+        }
+        let _ = reply.blocking_send(Ok(json!({
+            "id":id, "object":"chat.completion", "created":created, "model":chat.model,
+            "choices":[{"index":0,"message":message,"finish_reason":finish_reason}],
+            "usage":usage
+        })));
+    }
+    Ok(())
+}

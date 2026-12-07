@@ -1046,8 +1046,10 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
             // any later prospective changes. Compatibility also requires the opaque
             // exact driver/run identities, never this digest alone.
             use sha2::Digest;
-            let semantic_identity = match mode {
-                OutputMode::Text => None,
+            let output_identity = match mode {
+                OutputMode::Text => prepared.chat.text_constraint.as_ref().map(|constraint| {
+                    (None, Some(constraint.fingerprint), "json", &[] as &[String])
+                }),
                 OutputMode::Semantic => {
                     let plan = prepared
                         .chat
@@ -1076,7 +1078,7 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
                     prepared.settings.seed,
                     prepared.settings.decoding_mode,
                     prepared.canvas.as_deref(),
-                    semantic_identity,
+                    output_identity,
                     prepared.chat.eos_token_ids(),
                     caller_stop_sequences,
                 ))

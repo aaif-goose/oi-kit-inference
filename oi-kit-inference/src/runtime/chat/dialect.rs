@@ -126,6 +126,17 @@ pub(crate) trait FormatDialect: fmt::Debug + Send + Sync {
         resolved_structural_token_ids: &[u32],
     ) -> Result<ConstraintConfiguration, String>;
 
+    /// Complete native tool turn when literal JSON is the other admissible response.
+    fn tool_branch_configuration(
+        &self,
+        parameters: DialectParameters,
+        tools: &[Value],
+        parallel: ParallelToolCallPolicy,
+        token_ids: &[u32],
+    ) -> Result<ConstraintConfiguration, String> {
+        self.constraint_configuration(parameters, tools, ToolChoice::Required, parallel, token_ids)
+    }
+
     fn auto_activation_trigger(
         &self,
         parameters: DialectParameters,
@@ -593,6 +604,7 @@ impl DeclarativeDialectSpec {
         parallel_tool_calls: ParallelToolCallPolicy,
         resolved_structural_token_ids: &[u32],
         framing: Option<ReasoningFraming>,
+        tool_only: bool,
     ) -> Result<String, String> {
         self.validate()?;
         if self.required_structural_tokens.len() != resolved_structural_token_ids.len() {
@@ -675,23 +687,25 @@ impl DeclarativeDialectSpec {
             && self.text_channel.is_none()
             && self.raw_text_before_calls;
         let mut grammar = String::from("start: ");
-        if prefilled_with_text {
-            grammar.push_str("(reasoning raw_text?)? ");
-        } else if let Some(channel) = constrained_reasoning_channel {
-            grammar.push_str(if channel.required {
-                "reasoning "
-            } else {
-                "reasoning? "
-            });
-        }
-        if let Some(channel) = self.text_channel {
-            grammar.push_str(if channel.required {
-                "visible_text "
-            } else {
-                "visible_text? "
-            });
-        } else if self.raw_text_before_calls && !prefilled_with_text {
-            grammar.push_str("raw_text? ");
+        if !tool_only {
+            if prefilled_with_text {
+                grammar.push_str("(reasoning raw_text?)? ");
+            } else if let Some(channel) = constrained_reasoning_channel {
+                grammar.push_str(if channel.required {
+                    "reasoning "
+                } else {
+                    "reasoning? "
+                });
+            }
+            if let Some(channel) = self.text_channel {
+                grammar.push_str(if channel.required {
+                    "visible_text "
+                } else {
+                    "visible_text? "
+                });
+            } else if self.raw_text_before_calls && !prefilled_with_text {
+                grammar.push_str("raw_text? ");
+            }
         }
         grammar.push_str("tool_output\n");
 
@@ -1620,6 +1634,27 @@ impl FormatDialect for DeclarativeDialect {
                 DialectParameters::BoundDeclarative(_, framing) => Some(framing),
                 _ => None,
             },
+            false,
+        )?;
+        Ok(ConstraintConfiguration {
+            grammar: TopLevelGrammar::from_lark(grammar),
+        })
+    }
+
+    fn tool_branch_configuration(
+        &self,
+        parameters: DialectParameters,
+        tools: &[Value],
+        parallel: ParallelToolCallPolicy,
+        token_ids: &[u32],
+    ) -> Result<ConstraintConfiguration, String> {
+        let grammar = Self::spec(parameters)?.lark_grammar(
+            tools,
+            ToolChoice::Required,
+            parallel,
+            token_ids,
+            None,
+            true,
         )?;
         Ok(ConstraintConfiguration {
             grammar: TopLevelGrammar::from_lark(grammar),

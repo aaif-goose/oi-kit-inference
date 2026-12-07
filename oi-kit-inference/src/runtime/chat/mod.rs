@@ -243,6 +243,7 @@ pub(crate) struct GenerationRuntimePlan {
     tool_choice: ToolChoice,
     tool_surface: bool,
     generation_constraint: Option<GenerationConstraint>,
+    direct_response: Option<GenerationConstraint>,
     tool_call_trigger: Option<String>,
     semantic: SemanticRuntimePlan,
 }
@@ -283,6 +284,7 @@ impl GenerationRuntimePlan {
             tool_choice: parts.tool_choice,
             tool_surface: parts.tool_surface,
             generation_constraint: parts.generation_constraint,
+            direct_response: None,
             tool_call_trigger: parts.tool_call_trigger,
             semantic,
         }
@@ -383,6 +385,7 @@ impl PartialEq for GenerationRuntimePlan {
     fn eq(&self, other: &Self) -> bool {
         self.tool_choice == other.tool_choice
             && self.tool_surface == other.tool_surface
+            && self.direct_response == other.direct_response
             && self.generation_constraint == other.generation_constraint
             && self.tool_call_trigger == other.tool_call_trigger
             && self.semantic == other.semantic
@@ -551,6 +554,7 @@ pub struct PreparedChat {
     /// Semantic response parsing capability, independent of tool constraints.
     pub(crate) semantic_support: SemanticSupport,
     pub(crate) text_generation_support: CapabilitySupport,
+    pub(crate) text_constraint: Option<GenerationConstraint>,
     pub(crate) capabilities: ChatCapabilities,
     pub(crate) reasoning_efforts: &'static [&'static str],
     pub(crate) generation_runtime_plan: Option<GenerationRuntimePlan>,

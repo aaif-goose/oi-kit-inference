@@ -48,6 +48,7 @@ enum ConstraintRuntime {
         pending: Vec<u8>,
     },
     Active(GrammarState),
+    Choice(Box<ResponseAlternatives>),
 }
 
 impl Clone for ConstraintRuntime {
@@ -74,6 +75,7 @@ impl Clone for ConstraintRuntime {
                 trigger: trigger.clone(),
                 pending: pending.clone(),
             },
+            Self::Choice(choice) => Self::Choice(choice.clone()),
             Self::Active(grammar) => Self::Active(grammar.fork()),
         }
     }
@@ -99,6 +101,17 @@ impl ConstraintController {
         }
     }
 
+    pub(crate) fn for_text_response(
+        constraint: Option<&GenerationConstraint>,
+        validity: Arc<TokenFilter>,
+    ) -> Self {
+        let mut controller = Self::text(validity);
+        if let Some(constraint) = constraint {
+            controller.runtime = ConstraintRuntime::Active(constraint.grammar_state());
+        }
+        controller
+    }
+
     /// Retains the facade's immutable tokenizer domain across grammar forks,
     /// speculative histories and execution-control snapshots.
     pub(crate) fn with_validity(mut self, validity: Arc<TokenFilter>) -> Self {
@@ -122,7 +135,9 @@ impl ConstraintController {
             ConstraintRuntime::Forbidden { trigger, .. } => predictions
                 .checked_mul(4)?
                 .checked_add(trigger.len() as u64),
-            ConstraintRuntime::Auto { .. } | ConstraintRuntime::Active(_) => None,
+            ConstraintRuntime::Auto { .. }
+            | ConstraintRuntime::Active(_)
+            | ConstraintRuntime::Choice(_) => None,
         }
     }
     /// Creates canonical constraint state from one prepared-chat plan.
@@ -132,7 +147,9 @@ impl ConstraintController {
         let Some(constraint) = plan.generation_constraint() else {
             return Ok(Self::text(Arc::new(TokenFilter::All)));
         };
-        let runtime = if !plan.has_tool_surface() {
+        let runtime = if let Some(choice) = plan.response_alternatives() {
+            ConstraintRuntime::Choice(Box::new(choice))
+        } else if !plan.has_tool_surface() {
             ConstraintRuntime::Active(constraint.grammar_state())
         } else {
             match plan.tool_choice() {
@@ -175,6 +192,7 @@ impl ConstraintController {
 
     pub(crate) fn grammar_is_complete(&mut self) -> Result<bool, ConstraintError> {
         match &mut self.runtime {
+            ConstraintRuntime::Choice(choice) => choice.is_terminal().map_err(constraint_error),
             ConstraintRuntime::Active(grammar) => grammar.is_terminal().map_err(constraint_error),
             ConstraintRuntime::Text
             | ConstraintRuntime::Forbidden { .. }
@@ -184,6 +202,7 @@ impl ConstraintController {
 
     pub(crate) fn prefix_is_complete(&self, history: &[u32]) -> Result<bool, ConstraintError> {
         match &mut self.runtime_at(history)? {
+            ConstraintRuntime::Choice(choice) => choice.is_terminal().map_err(constraint_error),
             ConstraintRuntime::Active(grammar) => grammar.is_terminal().map_err(constraint_error),
             ConstraintRuntime::Text
             | ConstraintRuntime::Forbidden { .. }
@@ -220,6 +239,10 @@ impl ConstraintController {
     #[cfg(test)]
     pub(crate) fn valid_token_ids(&mut self) -> Result<Option<Vec<u32>>, ConstraintError> {
         match &mut self.runtime {
+            ConstraintRuntime::Choice(choice) => choice
+                .allowed_tokens()
+                .map(|mask| Some(mask.iter().collect()))
+                .map_err(constraint_error),
             ConstraintRuntime::Active(grammar) => grammar
                 .allowed_tokens()
                 .map(|mask| Some(mask.iter().collect()))
@@ -279,7 +302,9 @@ impl oi_kit_inference_runtime::execution_control::SnapshotTokenController for Co
             // llguidance 1.8.0 supports independent deep cloning, but exposes no
             // complete live Matcher storage estimate. Regex-table byte estimates
             // and per-step counters omit parser buffers and caches.
-            ConstraintRuntime::Auto { .. } | ConstraintRuntime::Active(_) => None,
+            ConstraintRuntime::Auto { .. }
+            | ConstraintRuntime::Active(_)
+            | ConstraintRuntime::Choice(_) => None,
         }
     }
     fn fork_snapshot(&self) -> Result<Self, String> {
@@ -320,17 +345,23 @@ impl SpeculativeTokenFilterController for ConstraintController {
     }
 }
 
+fn mask_bits(mask: SimpleVob) -> Vec<bool> {
+    (0..mask.len())
+        .map(|token| mask.is_allowed(token as u32))
+        .collect()
+}
+
 fn token_filter_at_runtime(
     runtime: &mut ConstraintRuntime,
 ) -> Result<TokenFilter, ConstraintError> {
     let allowed = match runtime {
         // This grammar filter is intersected with baseline validity by the controller.
         ConstraintRuntime::Text => return Ok(TokenFilter::All),
+        ConstraintRuntime::Choice(choice) => {
+            mask_bits(choice.allowed_tokens().map_err(constraint_error)?)
+        }
         ConstraintRuntime::Active(grammar) => {
-            let allowed = grammar.allowed_tokens().map_err(constraint_error)?;
-            (0..allowed.len())
-                .map(|token| allowed.is_allowed(token as u32))
-                .collect::<Vec<_>>()
+            mask_bits(grammar.allowed_tokens().map_err(constraint_error)?)
         }
         ConstraintRuntime::Forbidden {
             vocabulary,
@@ -364,6 +395,12 @@ fn commit_runtime_token(
 ) -> Result<(), ConstraintError> {
     match runtime {
         ConstraintRuntime::Text => Ok(()),
+        ConstraintRuntime::Choice(choice) => {
+            if let Some(branch) = choice.commit(token).map_err(constraint_error)? {
+                *runtime = ConstraintRuntime::Active(choice.grammar(branch).fork());
+            }
+            Ok(())
+        }
         ConstraintRuntime::Forbidden {
             vocabulary,
             trigger,
@@ -593,6 +630,7 @@ impl GenerationRuntimePlan {
         resolved_structural_token_ids: Vec<u32>,
         runtime_stop_sequences: Vec<String>,
         tool_surface: bool,
+        response_schema: Option<&Value>,
     ) -> Result<GenerationRuntimePlan, crate::api::ConstraintPreparationError> {
         use crate::api::ConstraintPreparationError;
         let protocol = |reason| ConstraintPreparationError::Protocol { reason };
@@ -631,16 +669,27 @@ impl GenerationRuntimePlan {
             }
             let grammar_structural_token_ids =
                 &resolved_structural_token_ids[..grammar_tokens.len()];
-            let configuration = {
-                let configuration = dialect
-                    .constraint_configuration(
+            let configuration_for = |tools: &[Value]| {
+                if response_schema.is_some() && tool_choice == ToolChoice::Auto {
+                    dialect.tool_branch_configuration(
+                        parameters,
+                        tools,
+                        parallel_tool_calls,
+                        grammar_structural_token_ids,
+                    )
+                } else {
+                    dialect.constraint_configuration(
                         parameters,
                         tools,
                         tool_choice,
                         parallel_tool_calls,
                         grammar_structural_token_ids,
                     )
-                    .map_err(protocol)?;
+                }
+                .map_err(protocol)
+            };
+            let configuration = {
+                let configuration = configuration_for(tools)?;
                 match compiler.compile_matcher(configuration.grammar.clone()) {
                     Ok(matcher) => (configuration, matcher),
                     Err(_) => {
@@ -654,15 +703,7 @@ impl GenerationRuntimePlan {
                                 tool
                             })
                             .collect::<Vec<_>>();
-                        let configuration = dialect
-                            .constraint_configuration(
-                                parameters,
-                                &syntax_tools,
-                                tool_choice,
-                                parallel_tool_calls,
-                                grammar_structural_token_ids,
-                            )
-                            .map_err(protocol)?;
+                        let configuration = configuration_for(&syntax_tools)?;
                         let matcher = compiler
                             .compile_matcher(configuration.grammar.clone())
                             .map_err(compiler_error)?;
@@ -671,17 +712,23 @@ impl GenerationRuntimePlan {
                 }
             };
             let (configuration, matcher) = configuration;
-            let fingerprint: [u8; 32] = Sha256::digest(
+            let mut identity = Sha256::new();
+            identity.update(
                 serde_json::to_vec(&(&configuration.grammar, tools))
                     .expect("grammar configuration serializes"),
-            )
-            .into();
+            );
+            if tool_choice == ToolChoice::Auto {
+                if let Some(schema) = response_schema {
+                    identity.update(schema.to_string().as_bytes());
+                }
+            }
+            let fingerprint = identity.finalize().into();
             Some(GenerationConstraint::new(
                 fingerprint,
                 ConstraintBlueprint { matcher },
             ))
         };
-        Ok(GenerationRuntimePlan::new(GenerationRuntimePlanParts {
+        let mut plan = GenerationRuntimePlan::new(GenerationRuntimePlanParts {
             tool_choice,
             tool_surface,
             generation_constraint: constraint,
@@ -699,11 +746,45 @@ impl GenerationRuntimePlan {
             structural_token_spellings: runtime_structural_token_spellings,
             resolved_structural_token_ids,
             profile_stop_sequences: runtime_stop_sequences,
-        }))
+        });
+        if tool_surface && tool_choice == ToolChoice::Auto {
+            if let Some(schema) = response_schema {
+                plan.direct_response = Some(
+                    compiler
+                        .expect("tool grammar has a compiler")
+                        .compile_json_schema(schema.clone())
+                        .map_err(compiler_error)?,
+                );
+            }
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn response_alternatives(&self) -> Option<ResponseAlternatives> {
+        Some(ResponseAlternatives {
+            json: self.direct_response.as_ref()?.grammar_state(),
+            tool: self.generation_constraint.as_ref()?.grammar_state(),
+        })
     }
 }
 
 impl ConstraintCompiler {
+    pub(crate) fn compile_json_schema(
+        &self,
+        schema: Value,
+    ) -> Result<GenerationConstraint, String> {
+        if schema.get("x-guidance").is_some() {
+            return Err("response schemas cannot override grammar compiler settings".into());
+        }
+        let fingerprint = Sha256::digest(schema.to_string().as_bytes()).into();
+        let matcher =
+            self.compile_matcher(llguidance::api::TopLevelGrammar::from_json_schema(schema))?;
+        Ok(GenerationConstraint::new(
+            fingerprint,
+            ConstraintBlueprint { matcher },
+        ))
+    }
+
     fn compile_matcher(
         &self,
         grammar: llguidance::api::TopLevelGrammar,
@@ -711,15 +792,15 @@ impl ConstraintCompiler {
         let parser = self
             .factory
             .create_parser(grammar)
-            .map_err(|error| format!("failed to compile tool grammar: {error}"))?;
+            .map_err(|error| format!("failed to compile generation grammar: {error}"))?;
         let mut matcher = Matcher::new(Ok(parser));
         if let Some(error) = matcher.get_error() {
-            return Err(format!("failed to compile tool grammar: {error}"));
+            return Err(format!("failed to compile generation grammar: {error}"));
         }
         let warnings = matcher.grammar_warnings();
         if !warnings.is_empty() {
             return Err(format!(
-                "tool grammar produced unsupported warnings: {}",
+                "generation grammar produced unsupported warnings: {}",
                 warnings.join("; ")
             ));
         }
@@ -758,6 +839,7 @@ impl ConstraintCompiler {
             resolved_structural_token_ids,
             stop_sequences,
             true,
+            None,
         )
         .map_err(|error| error.to_string())
     }
@@ -768,6 +850,73 @@ impl ConstraintCompiler {
             self.tokenizer_analysis_runs,
             self.schema_compilation_runs.load(Ordering::Relaxed),
         )
+    }
+}
+
+/// Independent grammars advance together while their token prefixes overlap.
+pub(crate) struct ResponseAlternatives {
+    json: GrammarState,
+    tool: GrammarState,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ResponseBranch {
+    Json,
+    Tool,
+}
+
+impl Clone for ResponseAlternatives {
+    fn clone(&self) -> Self {
+        Self {
+            json: self.json.fork(),
+            tool: self.tool.fork(),
+        }
+    }
+}
+
+impl ResponseAlternatives {
+    fn grammar(&self, branch: ResponseBranch) -> &GrammarState {
+        match branch {
+            ResponseBranch::Json => &self.json,
+            ResponseBranch::Tool => &self.tool,
+        }
+    }
+
+    fn allowed_tokens(&mut self) -> Result<SimpleVob, String> {
+        let mut mask = self.json.allowed_tokens()?;
+        mask.or(&self.tool.allowed_tokens()?);
+        Ok(mask)
+    }
+
+    fn is_terminal(&mut self) -> Result<bool, String> {
+        Ok(self.json.is_terminal()? && self.tool.is_terminal()?)
+    }
+
+    pub(crate) fn commit(&mut self, token: TokenId) -> Result<Option<ResponseBranch>, String> {
+        let json = self.json.allowed_tokens()?.is_allowed(token);
+        let tool = self.tool.allowed_tokens()?.is_allowed(token);
+        if json {
+            self.json.commit(token)?;
+        }
+        if tool {
+            self.tool.commit(token)?;
+        }
+        match (json, tool) {
+            (true, true) => Ok(None),
+            (true, false) => Ok(Some(ResponseBranch::Json)),
+            (false, true) => Ok(Some(ResponseBranch::Tool)),
+            (false, false) => Err(format!("token {token} is outside both response grammars")),
+        }
+    }
+
+    pub(crate) fn final_branch(&mut self) -> Result<ResponseBranch, String> {
+        // A complete native call envelope takes precedence over a schema that
+        // also accepts it. Otherwise expose the (possibly length-limited) JSON.
+        Ok(if self.tool.is_complete()? {
+            ResponseBranch::Tool
+        } else {
+            ResponseBranch::Json
+        })
     }
 }
 

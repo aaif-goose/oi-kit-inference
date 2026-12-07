@@ -73,6 +73,16 @@ impl FormatDialect for GemmaToolDialect {
         )
     }
 
+    fn tool_branch_configuration(
+        &self,
+        parameters: DialectParameters,
+        tools: &[Value],
+        parallel: ParallelToolCallPolicy,
+        token_ids: &[u32],
+    ) -> Result<ConstraintConfiguration, String> {
+        DECLARATIVE_DIALECT.tool_branch_configuration(parameters, tools, parallel, token_ids)
+    }
+
     fn auto_activation_trigger(
         &self,
         parameters: DialectParameters,
