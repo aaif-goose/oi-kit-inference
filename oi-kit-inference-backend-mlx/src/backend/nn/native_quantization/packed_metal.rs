@@ -188,9 +188,16 @@ pub(super) fn grouped(
     let input = input.as_dtype(Dtype::Float32, stream)?;
     let group_ids = groups.ids.as_dtype(Dtype::Int32, stream)?;
     let matrix_count = view.matrix_count;
-    let tiles = if (1..=1022).contains(&matrix_count)
-        && group_ids.dim(0) / matrix_count >= GROUP_TILE_ROWS
-    {
+    let routes = group_ids.dim(0);
+    // Multiple rows can share each IQ4 weight lookup even when an eight-row
+    // tile is only partly occupied. Small projection grids still use scalar dots.
+    let minimum_rows =
+        if encoding == GgmlType::IQ4NL && routes >= 256 && view.rows >= 64 && view.columns >= 256 {
+            2
+        } else {
+            GROUP_TILE_ROWS
+        };
+    let tiles = if (1..=1022).contains(&matrix_count) && routes / matrix_count >= minimum_rows {
         Some(groups.tiles(matrix_count, GROUP_TILE_ROWS, stream)?)
     } else {
         None
@@ -335,9 +342,10 @@ fn project(
             && !q8_block_pairs
             && !scalar_rows
             && dense_q8_matrix_tile(rows as u64));
-    // Matrix fragments consume binary16 codes. Every signed activation code
-    // is exactly representable, so the conversion can be shared across outputs.
-    let code_dtype = if matrix_tile {
+    // Sparse expert batches keep one byte per activation and widen in registers.
+    // Denser batches load preconverted half codes directly into matrix fragments.
+    let compact_tiles = tiles.is_some() && rows / view.matrix_count < GROUP_TILE_ROWS;
+    let code_dtype = if matrix_tile && !compact_tiles {
         Dtype::Float16
     } else {
         Dtype::Int8
@@ -415,6 +423,7 @@ fn project(
         let outputs = view.rows;
         let tile_count = tiles.map_or((rows - 1) / GROUP_TILE_ROWS + 1, |tiles| tiles.dim(0) - 1);
         let config = CustomKernelConfig::new()
+            .with_template_arg_dtype("Code", code_dtype)
             .with_template_arg_int("TILE_COLUMNS", TILE_COLUMNS)
             .with_template_arg_bool("IQ4", encoding == GgmlType::IQ4NL)
             .with_template_arg_bool("GROUPED", tiles.is_some())

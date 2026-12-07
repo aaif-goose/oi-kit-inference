@@ -12,7 +12,7 @@ inline char q8_activation_code(float value, float inverse) {
 }
 
 // A matrix lane consumes an adjacent pair from each eight-feature fragment.
-// Place its four pairs together for two half4 loads per block.
+// Place its four pairs together for two vector loads per block.
 template <bool Matrix>
 inline uint q8_code_index(uint index) {
     if (!Matrix) return index;

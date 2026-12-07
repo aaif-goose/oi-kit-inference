@@ -46,8 +46,8 @@ if (expert < MATRIX_COUNT && (!INDEXED_INPUT || scales_shape[0] > 0)) {
     auto activation = codes + activation_base * block_width + pair_column * 4;
     #pragma clang loop unroll_count(2)
     for (uint block = 0; block < BLOCKS; ++block) {
-        auto input = reinterpret_cast<const device half4*>(activation + block * block_width);
-        half4 lower = input[0], upper = input[1];
+        auto input = reinterpret_cast<const device vec<Code, 4>*>(activation + block * block_width);
+        half4 lower = half4(input[0]), upper = half4(input[1]);
         half2 input_pairs[] = {lower.xy, lower.zw, upper.xy, upper.zw};
         auto first_weight0 = first_weights0 + block * block_bytes;
         auto second_weight0 = second_weights0 + block * block_bytes;
