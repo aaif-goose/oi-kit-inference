@@ -5,6 +5,7 @@ use oi_kit_inference_core::{
     attention::AttentionPolicy,
     cache::{AppendStreamPolicy, LayerCachePolicy, StateTensorDtype},
 };
+use oi_kit_inference_nn::{BlockSelectionError, BlockSelectionInput};
 use oi_kit_inference_runtime::{RuntimeAppendStreams, RuntimeStateComponents};
 
 /// Exact mutable ownership for one indexer. Slots are local to the attention unit.
@@ -119,8 +120,12 @@ pub struct QsaExecutionLimits {
     pub workspace_bytes: u64,
 }
 impl QsaExecutionLimits {
-    /// Conservative maximum for projections, selected positions, tail packing and
-    /// one bounded selection tile. No sequence-by-sequence object is included.
+    /// Conservative maximum for projections, selected positions and tail packing.
+    /// Summary tiles are not included: selecting one token at a time reads one
+    /// tile at a time, while selecting a chunk of several tokens reads every
+    /// tile of the lane's stream and keeps each token's tail on the host until
+    /// [`NeuralBackend::block_selection`] returns, which bounds its own
+    /// transient memory.
     pub fn required_workspace<T: Tensor>(self, state: QsaStreamStateSpec) -> Result<u64, QsaError> {
         if self.batch <= 0 || self.tokens <= 0 {
             return Err(QsaError::Geometry);
@@ -209,11 +214,40 @@ impl<B: NeuralBackend> CachedQsaSelector<B> {
     /// Publishes summaries and tails without advancing the ordinary K/V prefix.
     /// The surrounding attention-unit transaction checkpoints all three kinds of
     /// state and restores them together on failure, cancellation or rejected drafts.
+    /// An invocation of several tokens first completes the blocks of all its
+    /// tokens and then selects for all its queries through
+    /// [`NeuralBackend::block_selection`]; query `t` sees the blocks completed at
+    /// or before token `t`, as [`Self::select_per_token`] selects.
     pub fn select<S>(
         &mut self,
         input: QsaSelectionInput<'_, B::Tensor>,
         state: &mut S,
         context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, QsaError>
+    where
+        S: RuntimeStateComponents<B> + RuntimeAppendStreams<B>,
+    {
+        self.select_in(input, state, context, true)
+    }
+    /// [`Self::select`] completing each query's selection before the next token
+    /// is pushed, for invocations whose intermediate values are observed.
+    pub fn select_per_token<S>(
+        &mut self,
+        input: QsaSelectionInput<'_, B::Tensor>,
+        state: &mut S,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, QsaError>
+    where
+        S: RuntimeStateComponents<B> + RuntimeAppendStreams<B>,
+    {
+        self.select_in(input, state, context, false)
+    }
+    fn select_in<S>(
+        &mut self,
+        input: QsaSelectionInput<'_, B::Tensor>,
+        state: &mut S,
+        context: &<B::Tensor as Tensor>::Context,
+        chunked: bool,
     ) -> Result<B::Tensor, QsaError>
     where
         S: RuntimeStateComponents<B> + RuntimeAppendStreams<B>,
@@ -269,6 +303,14 @@ impl<B: NeuralBackend> CachedQsaSelector<B> {
             return Err(QsaError::Geometry);
         }
         let slots = self.state.selection.token_budget + self.state.selection.ratio - 1;
+        if chunked && tokens > 1 {
+            let selected =
+                self.select_chunk(&input, state, &mut partials, &queries, &raw, context)?;
+            self.state
+                .partial
+                .write::<B, _>(state, &partials, scratch, context)?;
+            return Ok(selected);
+        }
         let mut selected = Vec::with_capacity(rows);
         for (lane, partial) in partials.iter_mut().enumerate() {
             let (keys, positions) = state.append_stream_pair(
@@ -278,35 +320,7 @@ impl<B: NeuralBackend> CachedQsaSelector<B> {
             )?;
             for token in 0..tokens {
                 let position = input.offset + token as i32;
-                let key = raw
-                    .index(
-                        &[
-                            Index::Range(lane as i32, lane as i32 + 1),
-                            Index::Range(token as i32, token as i32 + 1),
-                            Index::Full,
-                        ],
-                        context,
-                    )?
-                    .reshape(&[1, self.state.selection.dimensions], context)?;
-                let rotary = token_rotary(input.rotary, lane as i32, token as i32, context)?;
-                let visible = input.visible.is_none_or(|v| v[lane * tokens + token]);
-                if let Some(block) =
-                    partial.push(&key, position, visible, rotary.as_position(), context)?
-                {
-                    let summary = self.indexer.summarize(
-                        &block.raw_keys,
-                        block.first_position.as_position(),
-                        context,
-                    )?;
-                    let values = B::Tensor::from_i32_slice(
-                        &block.positions,
-                        &[1, self.state.selection.ratio],
-                        context,
-                    )?;
-                    let frontier = keys.len();
-                    keys.append(frontier, summary, context)?;
-                    positions.append(frontier, values, context)?;
-                }
+                self.push_token(&input, partial, keys, positions, &raw, lane, token, context)?;
                 let query = queries
                     .index(
                         &[
@@ -362,6 +376,136 @@ impl<B: NeuralBackend> CachedQsaSelector<B> {
             .partial
             .write::<B, _>(state, &partials, scratch, context)?;
         Ok(selected)
+    }
+    /// Pushes the raw key of `token` of `lane` into the partial block and
+    /// appends the summary and positions of a block it completes.
+    #[allow(clippy::too_many_arguments)]
+    fn push_token<K, P>(
+        &mut self,
+        input: &QsaSelectionInput<'_, B::Tensor>,
+        partial: &mut QsaPartialBlock<B::Tensor>,
+        keys: &mut K,
+        positions: &mut P,
+        raw: &B::Tensor,
+        lane: usize,
+        token: usize,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<(), QsaError>
+    where
+        K: AppendOnlyStream<B::Tensor> + ?Sized,
+        P: AppendOnlyStream<B::Tensor> + ?Sized,
+    {
+        let tokens = input.hidden.dim(1) as usize;
+        let position = input.offset + token as i32;
+        let key = raw
+            .index(
+                &[
+                    Index::Range(lane as i32, lane as i32 + 1),
+                    Index::Range(token as i32, token as i32 + 1),
+                    Index::Full,
+                ],
+                context,
+            )?
+            .reshape(&[1, self.state.selection.dimensions], context)?;
+        let rotary = token_rotary(input.rotary, lane as i32, token as i32, context)?;
+        let visible = input.visible.is_none_or(|v| v[lane * tokens + token]);
+        if let Some(block) = partial.push(&key, position, visible, rotary.as_position(), context)? {
+            let summary = self.indexer.summarize(
+                &block.raw_keys,
+                block.first_position.as_position(),
+                context,
+            )?;
+            let values = B::Tensor::from_i32_slice(
+                &block.positions,
+                &[1, self.state.selection.ratio],
+                context,
+            )?;
+            let frontier = keys.len();
+            keys.append(frontier, summary, context)?;
+            positions.append(frontier, values, context)?;
+        }
+        Ok(())
+    }
+    /// Pushes all tokens of every lane, recording after each push how many
+    /// blocks are complete and the partial block's positions, then selects for
+    /// all queries of the lane at once: a block completed by a later token of
+    /// the invocation lies beyond every earlier query's visible count.
+    fn select_chunk<S>(
+        &mut self,
+        input: &QsaSelectionInput<'_, B::Tensor>,
+        state: &mut S,
+        partials: &mut [QsaPartialBlock<B::Tensor>],
+        queries: &B::Tensor,
+        raw: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, QsaError>
+    where
+        S: RuntimeStateComponents<B> + RuntimeAppendStreams<B>,
+    {
+        let spec = self.state.selection;
+        let shape = input.hidden.shape();
+        let tokens = shape[1] as usize;
+        let tile = spec.tile_blocks as usize;
+        let mut lanes = Vec::with_capacity(partials.len());
+        for (lane, partial) in partials.iter_mut().enumerate() {
+            let (keys, positions) = state.append_stream_pair(
+                QsaStreamStateSpec::KEYS,
+                QsaStreamStateSpec::POSITIONS,
+                lane as u32,
+            )?;
+            let mut visible = Vec::with_capacity(tokens);
+            let mut tails = Vec::with_capacity(tokens);
+            let mut query_positions = Vec::with_capacity(tokens);
+            for token in 0..tokens {
+                self.push_token(input, partial, keys, positions, raw, lane, token, context)?;
+                visible.push(keys.len());
+                tails.push(partial.tail().to_vec());
+                query_positions.push(input.offset + token as i32);
+            }
+            let mut summaries = Vec::with_capacity(keys.len().div_ceil(tile));
+            let mut rows = Vec::with_capacity(keys.len().div_ceil(tile));
+            for start in (0..keys.len()).step_by(tile) {
+                let end = (start + tile).min(keys.len());
+                summaries.push(keys.read(start..end, context)?);
+                rows.push(positions.read(start..end, context)?);
+            }
+            let lane_queries = queries
+                .index(
+                    &[
+                        Index::Range(lane as i32, lane as i32 + 1),
+                        Index::Full,
+                        Index::Full,
+                        Index::Full,
+                    ],
+                    context,
+                )?
+                .reshape(&[spec.heads, tokens as i32, spec.dimensions], context)?;
+            let tails: Vec<&[i32]> = tails.iter().map(Vec::as_slice).collect();
+            let selected = B::block_selection(
+                BlockSelectionInput {
+                    queries: &lane_queries,
+                    summaries: &summaries,
+                    positions: &rows,
+                    visible: &visible,
+                    tails: &tails,
+                    query_positions: &query_positions,
+                    budget: (spec.token_budget / spec.ratio) as usize,
+                    ratio: spec.ratio as usize,
+                    tile,
+                    scale: 1. / (spec.dimensions as f32).sqrt(),
+                },
+                context,
+            )
+            .map_err(|error| match BlockSelectionError::of(&error) {
+                Some(BlockSelectionError::Score) => QsaError::Score,
+                Some(BlockSelectionError::Geometry) => QsaError::Geometry,
+                None => QsaError::Tensor(error),
+            })?;
+            lanes.push(selected);
+        }
+        let slots = spec.token_budget + spec.ratio - 1;
+        Ok(B::Tensor::concatenate(&lanes, 0, context)?
+            .reshape(&[shape[0], shape[1], slots], context)?)
     }
     fn validate_rotary(
         &self,

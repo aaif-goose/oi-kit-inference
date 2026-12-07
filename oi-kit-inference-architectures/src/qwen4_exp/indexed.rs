@@ -237,16 +237,17 @@ impl<B: NeuralBackend> IndexedSublayer<B> {
         let residual = self.residual.forward(input.residual, context)?;
         let hidden = instrumentation.apply("attention.input", residual.mixed.clone())?;
         let rotary = input.rotary.unwrap_or(RotaryPosition::Offset(offset));
-        let selected = self.selector.select(
-            QsaSelectionInput {
-                hidden: &hidden,
-                offset,
-                visible: input.visible,
-                rotary,
-            },
-            state,
-            context,
-        )?;
+        let selection = QsaSelectionInput {
+            hidden: &hidden,
+            offset,
+            visible: input.visible,
+            rotary,
+        };
+        let selected = if instrumentation.observed() {
+            self.selector.select_per_token(selection, state, context)?
+        } else {
+            self.selector.select(selection, state, context)?
+        };
         instrumentation.observe(SELECTED_POSITIONS, &selected)?;
         // QSA packs unique causal positions before its -1 padding. No query in
         // this invocation can use more slots than the entire prefix contains.
