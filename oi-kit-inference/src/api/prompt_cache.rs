@@ -19,6 +19,12 @@ pub struct PromptCacheStats {
     pub reused_tokens: usize,
     /// Time spent looking up, restoring, and publishing cache state.
     pub prefill_time: Duration,
+    /// Time spent finding a compatible prefix and preparing its descriptor.
+    pub lookup_time: Duration,
+    /// Time spent importing a matched prefix.
+    pub restore_time: Duration,
+    /// Time spent estimating, reserving, exporting and publishing state.
+    pub publication_time: Duration,
     /// Store bytes retained after publication.
     pub retained_bytes: u64,
     /// Estimated export cost before the store admits the exact staging reservation.
@@ -94,7 +100,9 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> PromptCacheRun<'_, B,
                 Err(error) => return Err(PreparedChatError::Backend(error)),
             }
         }
-        self.stats.prefill_time += started.elapsed();
+        let elapsed = started.elapsed();
+        self.stats.publication_time += elapsed;
+        self.stats.prefill_time += elapsed;
         self.stats.retained_bytes = self.attached.store.retained_bytes();
         Ok(())
     }
@@ -136,7 +144,9 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         runtime: &mut ModelRuntime<B, S>,
         identity: PromptCacheModelIdentity,
         tokens: &[u32],
+        stats: &mut PromptCacheStats,
     ) -> Result<usize, PreparedChatError> {
+        let started = Instant::now();
         let Some(read) = self.store.open_longest(&mut |manifest| {
             let n = manifest.total_prefix_tokens;
             if manifest.checkpoint_fingerprint != self.checkpoint
@@ -154,12 +164,16 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
                 .is_ok())
         })?
         else {
+            stats.lookup_time = started.elapsed();
             return Ok(0);
         };
         let n = read.manifest().total_prefix_tokens;
         let descriptor = self.descriptor(runtime, identity, &tokens[..n])?;
+        stats.lookup_time = started.elapsed();
+        let started = Instant::now();
         (self.restore)(runtime, &*read, &descriptor, &tokens[..n])
             .map_err(PreparedChatError::Backend)?;
+        stats.restore_time = started.elapsed();
         Ok(n)
     }
 
@@ -187,7 +201,8 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         }
         let started = Instant::now();
         runtime.reset().map_err(PreparedChatError::Backend)?;
-        let reused = self.restore_prefix(runtime, identity, tokens)?;
+        let mut stats = PromptCacheStats::default();
+        let reused = self.restore_prefix(runtime, identity, tokens, &mut stats)?;
         let remaining = tokens.len() - reused;
         if let Some(reserve) = config.prefill_chunk_policy().automatic_reserve_bytes() {
             let mut limit = S::automatic_prefill_chunk(runtime, remaining, reused, reserve);
@@ -217,7 +232,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
                 reused_tokens: reused,
                 prefill_time: started.elapsed(),
                 retained_bytes: self.store.retained_bytes(),
-                capture_estimate_bytes: None,
+                ..stats
             },
         }))
     }
