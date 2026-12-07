@@ -91,6 +91,13 @@ impl<T: Clone> ComponentInstrumentation<'_, T> {
         self.observer.is_some()
     }
 
+    /// Whether an observer that may have callbacks or interventions is attached.
+    pub(crate) fn observed(&self) -> bool {
+        self.observer
+            .as_ref()
+            .is_some_and(|observer| !observer.is_noop())
+    }
+
     /// Read-only evidence from an existing value, without a second mutable hook.
     pub(crate) fn observe(&mut self, boundary: &str, value: &T) -> Result<(), Error> {
         if let Some(observer) = self.observer.as_deref_mut() {
