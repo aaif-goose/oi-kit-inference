@@ -1,7 +1,8 @@
 use super::super::grouping::GROUPED_PREFILL_WORK_BYTES;
 use super::*;
 use crate::native_quantization::{
-    packed_routed_encoding, try_packed_grouped_projection, ProjectionActivation,
+    grouped_k_encoding, packed_routed_encoding, try_packed_grouped_projection,
+    ProjectionActivation, Q4K_GROUPED_DECODE_MAX_ROUTES,
 };
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
@@ -21,6 +22,7 @@ enum OutputMode {
 #[derive(Clone, Copy)]
 struct PrefillWindow {
     tokens: i32,
+    separate_tail: i32,
     column_span: Option<i32>,
     funded_panel: bool,
 }
@@ -29,6 +31,7 @@ impl PrefillWindow {
     fn full(tokens: i32) -> Self {
         Self {
             tokens,
+            separate_tail: 0,
             column_span: None,
             funded_panel: false,
         }
@@ -756,12 +759,18 @@ impl PackedGatedProductGroups {
             && (self.gate_up_proj.as_ref().dtype() == Dtype::Bfloat16
                 || self.nvfp4[0].outer_factor)
             && (self.down_proj.as_ref().dtype() == Dtype::Bfloat16 || self.nvfp4[1].outer_factor);
-        let packed_routed = self.gate_up_proj.as_ref().dtype() == Dtype::Uint8
-            && self.down_proj.as_ref().dtype() == Dtype::Uint8
-            && [self.gate_up_iquant, self.down_iquant]
+        let packed_weights = self.gate_up_proj.as_ref().dtype() == Dtype::Uint8
+            && self.down_proj.as_ref().dtype() == Dtype::Uint8;
+        let formats = [self.gate_up_iquant, self.down_iquant];
+        let packed_routed = packed_weights
+            && formats
                 .into_iter()
-                .all(|format| format.and_then(packed_routed_encoding).is_some());
-        if !(packed_routed || (cfg!(feature = "metal") && routed_bf16))
+                .all(|q| q.and_then(packed_routed_encoding).is_some());
+        let grouped_k = packed_weights
+            && formats
+                .into_iter()
+                .all(|q| q.and_then(grouped_k_encoding).is_some());
+        if !(grouped_k || packed_routed || (cfg!(feature = "metal") && routed_bf16))
             || !crate::native_quantization::uses_metal_device(stream.get_device()?.get_type()?)
         {
             return Ok(PrefillWindow::full(GROUPED_PROJECTION_CHUNK_TOKENS));
@@ -795,6 +804,21 @@ impl PackedGatedProductGroups {
             GROUPED_PROJECTION_CHUNK_TOKENS as usize,
             if routed_bf16 && !compact { 256 } else { 512 },
         ) as i32;
+        if grouped_k {
+            // Merge whole projection windows. A short final window can select
+            // the Q4_K vector dot, whose reduction order differs from batched dots.
+            let tail = hidden_states.dim(0) % GROUPED_PROJECTION_CHUNK_TOKENS;
+            let tokens =
+                ordinary / GROUPED_PROJECTION_CHUNK_TOKENS * GROUPED_PROJECTION_CHUNK_TOKENS;
+            return Ok(PrefillWindow {
+                separate_tail: if tail.saturating_mul(slots) <= Q4K_GROUPED_DECODE_MAX_ROUTES {
+                    tail
+                } else {
+                    0
+                },
+                ..PrefillWindow::full(tokens)
+            });
+        }
         if !combined
             || self.reduction != oi_kit_inference_nn::GroupReduction::Sum
             || super::selection::routed_sum_dtype(
@@ -928,7 +952,9 @@ impl PackedGatedProductGroups {
             }
             Ok(output)
         };
-        if num_tokens <= GROUPED_PROJECTION_CHUNK_THRESHOLD.max(chunk_tokens) {
+        if prefill.separate_tail == 0
+            && num_tokens <= GROUPED_PROJECTION_CHUNK_THRESHOLD.max(chunk_tokens)
+        {
             return self
                 .forward_chunk(
                     hidden_states,
@@ -960,10 +986,16 @@ impl PackedGatedProductGroups {
         };
         let mut outputs = Vec::new();
         let mut start = 0;
+        let bulk_end = num_tokens - prefill.separate_tail;
         while start < num_tokens {
+            let limit = if start < bulk_end {
+                bulk_end
+            } else {
+                num_tokens
+            };
             let batch_end = start
                 .saturating_add(window.saturating_mul(plan_windows))
-                .min(num_tokens);
+                .min(limit);
             let ids = top_k_index.try_index_device((start..batch_end, ..), stream)?;
             for plan in super::super::grouping::plan_selection_windows(&ids, window, stream)? {
                 let end = start.saturating_add(window).min(batch_end);

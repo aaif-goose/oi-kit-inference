@@ -42,6 +42,16 @@ pub(crate) fn packed_routed_encoding(quantization: WeightQuantization) -> Option
     }
 }
 
+/// K-block formats with little-endian native Metal grouped projections.
+pub(crate) fn grouped_k_encoding(quantization: WeightQuantization) -> Option<GgmlType> {
+    match quantization.gguf_iquant() {
+        Some((ty @ (GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K), GgufEndian::Little)) => {
+            Some(ty)
+        }
+        _ => None,
+    }
+}
+
 /// Tries the packed Metal route using original token rows or fused gate/up activation.
 pub(crate) fn try_packed_grouped_projection(
     input: &Array,
@@ -562,7 +572,7 @@ pub(super) fn q4k_grouped_metal(
 ) -> Result<Array, Exception> {
     let dtype = validate_activation_dtype(input)?;
     let routes = input.dim(0);
-    if routes <= 16 {
+    if routes <= Q4K_GROUPED_DECODE_MAX_ROUTES {
         let config = q4k_decode_config(view, dtype, routes);
         return Q4K_GROUPED_DECODE_KERNEL.with(|cell| {
             if cell.borrow().is_none() {

@@ -36,6 +36,7 @@ const Q8_0_BLOCK_VALUES: i32 = 32;
 const Q8_0_BLOCK_BYTES: i32 = 34;
 const OUT_TILE: i32 = 4;
 const REDUCTION_TILE: i32 = 32;
+pub(crate) const Q4K_GROUPED_DECODE_MAX_ROUTES: i32 = 16;
 const Q4K_DECODE_ROWS_PER_SIMD: i32 = 2;
 const Q4K_DECODE_SIMD_GROUPS: i32 = 2;
 const NATIVE_BATCH_TILE: i32 = 8;
@@ -134,7 +135,8 @@ mod packed_metal;
 mod storage;
 
 pub(crate) use dispatch::{
-    native_grouped_linear_from_array, packed_routed_encoding, try_packed_grouped_projection,
+    grouped_k_encoding, native_grouped_linear_from_array, packed_routed_encoding,
+    try_packed_grouped_projection,
 };
 pub(crate) use packed_metal::{
     dense_q8_matrix_tile, fused_q5_decode, q5_prefill_pair, ProjectionActivation,
