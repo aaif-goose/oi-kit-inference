@@ -63,7 +63,16 @@ pub(crate) fn try_packed_grouped_projection(
     stream: &Stream,
 ) -> Result<Option<Array>, Exception> {
     use super::packed_metal::ProjectionActivation;
-    let Some(encoding) = packed_routed_encoding(quantization) else {
+    let indexed_tile = match activation {
+        ProjectionActivation::Indexed(ids) if use_grouped_k_tiles(groups.ids.dim(0), shape[0]) => {
+            grouped_k_encoding(quantization).map(|encoding| (encoding, ids))
+        }
+        _ => None,
+    };
+    let Some(encoding) = indexed_tile
+        .map(|(ty, _)| ty)
+        .or_else(|| packed_routed_encoding(quantization))
+    else {
         return Ok(None);
     };
     if weight.dtype() != Dtype::Uint8
@@ -93,6 +102,10 @@ pub(crate) fn try_packed_grouped_projection(
     }
     let view =
         NativeQuantizedTensor::from_iq_array(weight.clone(), &shape, encoding, GgufEndian::Little)?;
+    if let Some((_, ids)) = indexed_tile {
+        let tiles = groups.tiles(shape[0], GROUPED_K_TILE_ROWS, stream)?;
+        return grouped_k_tiles(input, &view, &tiles, Some(ids), stream).map(Some);
+    }
     super::packed_metal::grouped(input, &view, encoding, groups, activation, stream).map(Some)
 }
 
@@ -126,7 +139,7 @@ fn native_grouped_linear(
             && use_grouped_k_tiles(input.dim(0), weight.matrix_count)
         {
             let tiles = groups.tiles(weight.matrix_count, GROUPED_K_TILE_ROWS, stream)?;
-            return grouped_k_tiles(input, weight, &tiles, stream);
+            return grouped_k_tiles(input, weight, &tiles, None, stream);
         }
         return match weight.format() {
             NativeQuantizationFormat::GgufQ4K if weight.storage.endian == GgufEndian::Little => {
@@ -589,6 +602,7 @@ fn grouped_k_tiles(
     input: &Array,
     view: &NativeQuantizedTensor,
     tiles: &Array,
+    source_rows: Option<&Array>,
     stream: &Stream,
 ) -> Result<Array, Exception> {
     thread_local! {
@@ -596,6 +610,7 @@ fn grouped_k_tiles(
     }
     let dtype = validate_activation_dtype(input)?;
     let (width, bytes) = view.format().block_geometry();
+    let rows = source_rows.map_or_else(|| input.dim(0), |ids| ids.dim(0));
     let config = CustomKernelConfig::new()
         .with_template_arg_dtype("T", dtype)
         .with_template_arg_int("IN_DIM", view.columns)
@@ -604,15 +619,16 @@ fn grouped_k_tiles(
         .with_template_arg_int("ROW_START", view.row_start)
         .with_template_arg_int("ROW_BYTES", view.columns / width * bytes)
         .with_template_arg_int("TILE_ROWS", GROUPED_K_TILE_ROWS)
+        .with_template_arg_bool("INDEXED", source_rows.is_some())
         .with_grid([128, (view.rows - 1) / 4 + 1, tiles.dim(0) - 1])
         .with_thread_group([128, 1, 1])
-        .with_output_arg([input.dim(0), view.rows], dtype);
+        .with_output_arg([rows, view.rows], dtype);
     KERNELS.with_borrow_mut(|kernels| {
         let kernel = match kernels.entry(view.format()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(MetalKernel::new(
                 format!("grouped_{:?}_tiles", view.format()).to_lowercase(),
-                ["input", "weight", "tiles"],
+                ["input", "weight", "tiles", "row_ids"],
                 ["out"],
                 include_str!("grouped_k_tiles.metal"),
                 iq_metal_header(view.format(), false),
@@ -620,7 +636,16 @@ fn grouped_k_tiles(
                 false,
             )?),
         };
-        kernel.apply_one_device([input, view.storage.bytes(), tiles], &config, stream)
+        kernel.apply_one_device(
+            [
+                input,
+                view.storage.bytes(),
+                tiles,
+                source_rows.unwrap_or(tiles),
+            ],
+            &config,
+            stream,
+        )
     })
 }
 
