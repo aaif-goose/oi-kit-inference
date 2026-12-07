@@ -670,12 +670,13 @@ impl GenerationRuntimePlan {
             let grammar_structural_token_ids =
                 &resolved_structural_token_ids[..grammar_tokens.len()];
             let configuration_for = |tools: &[Value]| {
-                if response_schema.is_some() && tool_choice == ToolChoice::Auto {
-                    dialect.tool_branch_configuration(
+                if let Some(schema) = response_schema.filter(|_| tool_choice == ToolChoice::Auto) {
+                    dialect.structured_turn_configuration(
                         parameters,
                         tools,
                         parallel_tool_calls,
                         grammar_structural_token_ids,
+                        schema,
                     )
                 } else {
                     dialect.constraint_configuration(
@@ -763,7 +764,7 @@ impl GenerationRuntimePlan {
     pub(crate) fn response_alternatives(&self) -> Option<ResponseAlternatives> {
         Some(ResponseAlternatives {
             json: self.direct_response.as_ref()?.grammar_state(),
-            tool: self.generation_constraint.as_ref()?.grammar_state(),
+            native: self.generation_constraint.as_ref()?.grammar_state(),
         })
     }
 }
@@ -856,20 +857,20 @@ impl ConstraintCompiler {
 /// Independent grammars advance together while their token prefixes overlap.
 pub(crate) struct ResponseAlternatives {
     json: GrammarState,
-    tool: GrammarState,
+    native: GrammarState,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum ResponseBranch {
     Json,
-    Tool,
+    Native,
 }
 
 impl Clone for ResponseAlternatives {
     fn clone(&self) -> Self {
         Self {
             json: self.json.fork(),
-            tool: self.tool.fork(),
+            native: self.native.fork(),
         }
     }
 }
@@ -878,42 +879,42 @@ impl ResponseAlternatives {
     fn grammar(&self, branch: ResponseBranch) -> &GrammarState {
         match branch {
             ResponseBranch::Json => &self.json,
-            ResponseBranch::Tool => &self.tool,
+            ResponseBranch::Native => &self.native,
         }
     }
 
     fn allowed_tokens(&mut self) -> Result<SimpleVob, String> {
         let mut mask = self.json.allowed_tokens()?;
-        mask.or(&self.tool.allowed_tokens()?);
+        mask.or(&self.native.allowed_tokens()?);
         Ok(mask)
     }
 
     fn is_terminal(&mut self) -> Result<bool, String> {
-        Ok(self.json.is_terminal()? && self.tool.is_terminal()?)
+        Ok(self.json.is_terminal()? && self.native.is_terminal()?)
     }
 
     pub(crate) fn commit(&mut self, token: TokenId) -> Result<Option<ResponseBranch>, String> {
         let json = self.json.allowed_tokens()?.is_allowed(token);
-        let tool = self.tool.allowed_tokens()?.is_allowed(token);
+        let native = self.native.allowed_tokens()?.is_allowed(token);
         if json {
             self.json.commit(token)?;
         }
-        if tool {
-            self.tool.commit(token)?;
+        if native {
+            self.native.commit(token)?;
         }
-        match (json, tool) {
+        match (json, native) {
             (true, true) => Ok(None),
             (true, false) => Ok(Some(ResponseBranch::Json)),
-            (false, true) => Ok(Some(ResponseBranch::Tool)),
+            (false, true) => Ok(Some(ResponseBranch::Native)),
             (false, false) => Err(format!("token {token} is outside both response grammars")),
         }
     }
 
     pub(crate) fn final_branch(&mut self) -> Result<ResponseBranch, String> {
-        // A complete native call envelope takes precedence over a schema that
+        // A complete native turn takes precedence over a schema that
         // also accepts it. Otherwise expose the (possibly length-limited) JSON.
-        Ok(if self.tool.is_complete()? {
-            ResponseBranch::Tool
+        Ok(if self.native.is_complete()? {
+            ResponseBranch::Native
         } else {
             ResponseBranch::Json
         })

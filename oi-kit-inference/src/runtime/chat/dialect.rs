@@ -126,13 +126,15 @@ pub(crate) trait FormatDialect: fmt::Debug + Send + Sync {
         resolved_structural_token_ids: &[u32],
     ) -> Result<ConstraintConfiguration, String>;
 
-    /// Complete native tool turn when literal JSON is the other admissible response.
-    fn tool_branch_configuration(
+    /// Native turn grammar used alongside literal JSON for automatic tool choice.
+    /// A protocol with a framed answer channel can constrain that channel to the schema.
+    fn structured_turn_configuration(
         &self,
         parameters: DialectParameters,
         tools: &[Value],
         parallel: ParallelToolCallPolicy,
         token_ids: &[u32],
+        _schema: &Value,
     ) -> Result<ConstraintConfiguration, String> {
         self.constraint_configuration(parameters, tools, ToolChoice::Required, parallel, token_ids)
     }
@@ -1641,12 +1643,13 @@ impl FormatDialect for DeclarativeDialect {
         })
     }
 
-    fn tool_branch_configuration(
+    fn structured_turn_configuration(
         &self,
         parameters: DialectParameters,
         tools: &[Value],
         parallel: ParallelToolCallPolicy,
         token_ids: &[u32],
+        _schema: &Value,
     ) -> Result<ConstraintConfiguration, String> {
         let grammar = Self::spec(parameters)?.lark_grammar(
             tools,

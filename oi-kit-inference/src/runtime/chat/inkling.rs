@@ -93,6 +93,7 @@ impl InklingToolDialect {
         tool_choice: ToolChoice,
         parallel_tool_calls: ParallelToolCallPolicy,
         structural_token_ids: &[u32],
+        response_schema: Option<&Value>,
     ) -> Result<String, String> {
         if TOOL_STRUCTURAL_TOKENS.len() != structural_token_ids.len() {
             return Err(format!(
@@ -119,19 +120,26 @@ impl InklingToolDialect {
                         format!("{} ", structural(MESSAGE_MODEL)?)
                     }
                 };
-                grammar.push_str(&format!(
-                    "start: {initial_header}reasoning? visible_text? {}\n",
-                    repeated_rule("tool_call", &structural(MESSAGE_MODEL)?, 1, maximum)
-                ));
+                let calls = repeated_rule("tool_call", &structural(MESSAGE_MODEL)?, 1, maximum);
+                if let Some(schema) = response_schema {
+                    grammar.push_str(&format!(
+                        "start: {initial_header}reasoning? (answer | {calls})\n\
+                         answer: {} response {}\nresponse: %json {schema}\n",
+                        structural(CONTENT_TEXT)?,
+                        structural(END_MESSAGE)?,
+                    ));
+                } else {
+                    grammar.push_str(&format!(
+                        "start: {initial_header}reasoning? visible_text? {calls}\n\
+                         visible_text: {} channel_text {} {}\n",
+                        structural(CONTENT_TEXT)?,
+                        structural(END_MESSAGE)?,
+                        structural(MESSAGE_MODEL)?,
+                    ));
+                }
                 grammar.push_str(&format!(
                     "reasoning: {} channel_text {} {}\n",
                     structural(CONTENT_THINKING)?,
-                    structural(END_MESSAGE)?,
-                    structural(MESSAGE_MODEL)?,
-                ));
-                grammar.push_str(&format!(
-                    "visible_text: {} channel_text {} {}\n",
-                    structural(CONTENT_TEXT)?,
                     structural(END_MESSAGE)?,
                     structural(MESSAGE_MODEL)?,
                 ));
@@ -307,6 +315,27 @@ impl FormatDialect for InklingToolDialect {
                 tool_choice,
                 parallel_tool_calls,
                 resolved_structural_token_ids,
+                None,
+            )?),
+        })
+    }
+
+    fn structured_turn_configuration(
+        &self,
+        parameters: DialectParameters,
+        tools: &[Value],
+        parallel: ParallelToolCallPolicy,
+        token_ids: &[u32],
+        schema: &Value,
+    ) -> Result<ConstraintConfiguration, String> {
+        Ok(ConstraintConfiguration {
+            grammar: TopLevelGrammar::from_lark(Self::grammar(
+                Self::parameters(parameters)?,
+                tools,
+                ToolChoice::Required,
+                parallel,
+                token_ids,
+                Some(schema),
             )?),
         })
     }
