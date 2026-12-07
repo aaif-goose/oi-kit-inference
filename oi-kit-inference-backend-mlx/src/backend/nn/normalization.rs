@@ -11,6 +11,12 @@ pub(super) fn cascaded_tile_rows(rows: u64, width: u64) -> Option<u64> {
     (rows >= (1u64 << 21).div_ceil(width) && rows / tile >= 4).then_some(tile)
 }
 
+// A single SIMD group owns each row. Small inputs cost less to normalize on the host.
+pub(super) fn blocked_metal_geometry(rows: u64, width: u64) -> bool {
+    let min_elements = if width < 128 { 256 * 1024 } else { 128 * 1024 };
+    (32..=i32::MAX as u64).contains(&rows) && rows.saturating_mul(width) >= min_elements
+}
+
 /// Portable FP32 reductions using exact row order.
 pub(crate) fn ordered_layer_norm(
     input: &Array,
@@ -59,6 +65,17 @@ pub(crate) fn ordered_layer_norm(
     }
     if input.size() == 0 {
         return safemlx::ops::zeros_dtype(input.shape(), input.dtype(), stream);
+    }
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    if blocked
+        && blocked_metal_geometry((input.size() / width as usize) as u64, width as u64)
+        && stream.get_device()?.get_type()? == DeviceType::Gpu
+        && [Some(input), weight, bias]
+            .into_iter()
+            .flatten()
+            .all(|v| v.dtype() != Dtype::Float64)
+    {
+        return blocked_metal_layer_norm(input, weight, bias, epsilon, stream);
     }
     if stream.get_device()?.get_type()? != DeviceType::Cpu {
         let cpu = super::matrix::host_compute_stream(stream)?;
@@ -138,6 +155,54 @@ pub(crate) fn ordered_layer_norm(
         );
     }
     Array::from_slice(&output, input.shape()).as_dtype(input.dtype(), stream)
+}
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+fn blocked_metal_layer_norm(
+    input: &Array,
+    weight: Option<&Array>,
+    bias: Option<&Array>,
+    epsilon: f32,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    use safemlx::fast::{CustomKernelConfig, MetalKernel};
+    thread_local! { static KERNEL: std::cell::RefCell<Option<MetalKernel>> = const { std::cell::RefCell::new(None) }; }
+    let rows = i32::try_from(input.size() / input.dim(-1) as usize)
+        .map_err(|_| Exception::custom("blocked layer normalization row count overflows"))?;
+    let epsilon = Array::from_slice(&[epsilon], &[1]);
+    let config = CustomKernelConfig::new()
+        .with_template_arg_dtype("Output", input.dtype())
+        .with_template_arg_bool("WEIGHTED", weight.is_some())
+        .with_template_arg_bool("BIASED", bias.is_some())
+        .with_grid([32, rows, 1])
+        .with_thread_group([32, 1, 1])
+        .with_output_arg(input.shape(), input.dtype());
+    KERNEL.with_borrow_mut(|kernel| {
+        if kernel.is_none() {
+            *kernel = Some(MetalKernel::new(
+                "blocked_layer_norm",
+                ["input", "weight", "bias", "epsilon"],
+                ["output"],
+                include_str!("blocked_layer_norm.metal"),
+                "",
+                false,
+                false,
+            )?);
+        }
+        kernel
+            .as_ref()
+            .expect("blocked layer normalization kernel initialized")
+            .apply_one_device(
+                [
+                    input,
+                    weight.unwrap_or(input),
+                    bias.unwrap_or(input),
+                    &epsilon,
+                ],
+                &config,
+                stream,
+            )
+    })
 }
 
 /// Channel-major RMS traversal without depending on the realized input strides.

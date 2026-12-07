@@ -1,5 +1,7 @@
 //! Storage facts for the ordinary native affine layer-normalization path.
-use oi_kit_inference_nn::{mechanism_memory::*, Error, TensorElementType};
+use oi_kit_inference_nn::{
+    mechanism_memory::*, Error, LayerNormalizationArithmetic, TensorElementType,
+};
 use safemlx::DeviceType;
 
 use super::memory::{allocation, bytes, promoted_element};
@@ -19,7 +21,7 @@ fn output_element(invocation: &MechanismInvocation) -> Option<TensorElementType>
     };
     // Pinned fast.cpp deliberately ignores bias promotion if weight is absent:
     // passed_bias is cast to the activation dtype in that case.
-    if arithmetic == oi_kit_inference_nn::LayerNormalizationArithmetic::CascadedMoments || !weight {
+    if arithmetic != LayerNormalizationArithmetic::Native || !weight {
         return Some(element);
     }
     let mut output = promoted_element(element, weight_element?);
@@ -68,6 +70,40 @@ pub(crate) fn describe(
         MechanismStorageRole::Output,
         StorageRetention::Returned,
     );
+    if arithmetic == LayerNormalizationArithmetic::BlockedFloat32 {
+        let metal_float = |dtype| {
+            matches!(
+                dtype,
+                Some(TensorElementType::F32 | TensorElementType::F16 | TensorElementType::Bf16)
+            )
+        };
+        if cfg!(all(feature = "metal", not(feature = "cuda")))
+            && device == Some(DeviceType::Gpu)
+            && super::normalization::blocked_metal_geometry(rows, width)
+            && metal_float(Some(element))
+            && (!weight || metal_float(weight_element))
+            && (!bias || metal_float(bias_element))
+        {
+            storage.detail = "Metal writes the output directly from strided inputs, reducing each row in SIMD registers".into();
+            report.storage.push(storage);
+            report.storage.push(allocation(
+                "epsilon",
+                4,
+                MechanismStorageRole::Scratch,
+                StorageRetention::Evaluation,
+            ));
+            report.missing.push(
+                "Metal kernel-private register storage and native descriptors are unknown".into(),
+            );
+        } else {
+            storage.backing = MechanismBacking::Unknown;
+            storage.capacity = MechanismBytes::unknown(0);
+            report.storage.push(storage);
+            report.missing.push("host FP32 conversions, output staging and transfer storage depend on the bound device, layouts and affine dtypes".into());
+        }
+        report.validate()?;
+        return Ok(report);
+    }
     storage.backing = MechanismBacking::Unknown;
     storage.capacity = MechanismBytes::unknown(0);
     storage.detail = "normalization result may donate an existing backing or share its compaction result; logical shape does not establish allocation capacity".into();
