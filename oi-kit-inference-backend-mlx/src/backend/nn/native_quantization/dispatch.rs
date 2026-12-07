@@ -117,6 +117,17 @@ fn native_grouped_linear(
         )));
     }
     if native_execution_backend(stream)? == NativeExecutionBackend::Metal {
+        if matches!(
+            weight.format(),
+            NativeQuantizationFormat::GgufQ4K
+                | NativeQuantizationFormat::GgufQ5K
+                | NativeQuantizationFormat::GgufQ6K
+        ) && weight.storage.endian == GgufEndian::Little
+            && use_grouped_k_tiles(input.dim(0), weight.matrix_count)
+        {
+            let tiles = groups.tiles(weight.matrix_count, GROUPED_K_TILE_ROWS, stream)?;
+            return grouped_k_tiles(input, weight, &tiles, stream);
+        }
         return match weight.format() {
             NativeQuantizationFormat::GgufQ4K if weight.storage.endian == GgufEndian::Little => {
                 q4k_grouped_metal(input, weight, group_ids, stream)
@@ -562,6 +573,55 @@ pub(super) fn qk_matmul_metal(
             "native tiled matrix-matrix does not support {format:?}"
         ))),
     }
+}
+
+const GROUPED_K_TILE_ROWS: i32 = 8;
+
+fn use_grouped_k_tiles(routes: i32, banks: i32) -> bool {
+    (1..=1022).contains(&banks)
+        && routes > Q4K_GROUPED_DECODE_MAX_ROUTES
+        && routes / banks >= GROUPED_K_TILE_ROWS
+}
+
+/// Rows in each tile select one physical matrix. Keep one ordered FP32
+/// accumulator per row while sharing the packed weight loads and decoding.
+fn grouped_k_tiles(
+    input: &Array,
+    view: &NativeQuantizedTensor,
+    tiles: &Array,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    thread_local! {
+        static KERNELS: RefCell<HashMap<NativeQuantizationFormat, MetalKernel>> = RefCell::new(HashMap::new());
+    }
+    let dtype = validate_activation_dtype(input)?;
+    let (width, bytes) = view.format().block_geometry();
+    let config = CustomKernelConfig::new()
+        .with_template_arg_dtype("T", dtype)
+        .with_template_arg_int("IN_DIM", view.columns)
+        .with_template_arg_int("OUT_DIM", view.rows)
+        .with_template_arg_int("PHYSICAL_ROWS", view.physical_rows)
+        .with_template_arg_int("ROW_START", view.row_start)
+        .with_template_arg_int("ROW_BYTES", view.columns / width * bytes)
+        .with_template_arg_int("TILE_ROWS", GROUPED_K_TILE_ROWS)
+        .with_grid([128, (view.rows - 1) / 4 + 1, tiles.dim(0) - 1])
+        .with_thread_group([128, 1, 1])
+        .with_output_arg([input.dim(0), view.rows], dtype);
+    KERNELS.with_borrow_mut(|kernels| {
+        let kernel = match kernels.entry(view.format()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(MetalKernel::new(
+                format!("grouped_{:?}_tiles", view.format()).to_lowercase(),
+                ["input", "weight", "tiles"],
+                ["out"],
+                include_str!("grouped_k_tiles.metal"),
+                iq_metal_header(view.format(), false),
+                true,
+                false,
+            )?),
+        };
+        kernel.apply_one_device([input, view.storage.bytes(), tiles], &config, stream)
+    })
 }
 
 pub(super) fn q4k_grouped_metal(
