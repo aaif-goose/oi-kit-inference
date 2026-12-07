@@ -86,6 +86,7 @@ impl AtemDialect {
         parallel_tool_calls: ParallelToolCallPolicy,
         token_ids: &[u32],
         prefix: AtemPrefix,
+        response_schema: Option<&Value>,
     ) -> Result<String, String> {
         if token_ids.len() != STRUCTURAL_TOKENS.len() {
             return Err(format!(
@@ -123,18 +124,24 @@ impl AtemDialect {
                 json_literal("assistant to=user"),
                 json_literal(" to=user"),
             )),
-            ToolChoice::Auto => grammar.push_str(&format!(
-                "atem_response: {reasoning} (visible | tool_collection) | direct_visible | direct_tool_collection\n\
-                 visible: {} {message} ATEM_CHANNEL_TEXT* {eot}\n\
-                 direct_visible: {} {message} ATEM_CHANNEL_TEXT* {eot}\n",
-                json_literal("assistant to=user"),
-                json_literal(" to=user"),
-            )),
-            ToolChoice::Required => {
+            ToolChoice::Auto => {
+                let content = if let Some(schema) = response_schema {
+                    grammar.push_str(&format!("response: %json {schema}\n"));
+                    "response"
+                } else {
+                    "ATEM_CHANNEL_TEXT*"
+                };
                 grammar.push_str(&format!(
-                    "atem_response: {reasoning} tool_collection | direct_tool_collection\n"
-                ))
+                    "atem_response: {reasoning} (visible | tool_collection) | direct_visible | direct_tool_collection\n\
+                     visible: {} {message} {content} {eot}\n\
+                     direct_visible: {} {message} {content} {eot}\n",
+                    json_literal("assistant to=user"),
+                    json_literal(" to=user"),
+                ));
             }
+            ToolChoice::Required => grammar.push_str(&format!(
+                "atem_response: {reasoning} tool_collection | direct_tool_collection\n"
+            )),
         }
         grammar.push_str(
             "ATEM_CHANNEL_TEXT: /[^<]|<[^|]/\n\
@@ -287,6 +294,28 @@ impl FormatDialect for AtemDialect {
                 parallel_tool_calls,
                 resolved_structural_token_ids,
                 parameters.prefix,
+                None,
+            )?),
+        })
+    }
+
+    fn structured_turn_configuration(
+        &self,
+        parameters: DialectParameters,
+        tools: &[Value],
+        parallel_tool_calls: ParallelToolCallPolicy,
+        resolved_structural_token_ids: &[u32],
+        schema: &Value,
+    ) -> Result<ConstraintConfiguration, String> {
+        let parameters = Self::validate_parameters(parameters)?;
+        Ok(ConstraintConfiguration {
+            grammar: TopLevelGrammar::from_lark(Self::grammar(
+                tools,
+                ToolChoice::Auto,
+                parallel_tool_calls,
+                resolved_structural_token_ids,
+                parameters.prefix,
+                Some(schema),
             )?),
         })
     }

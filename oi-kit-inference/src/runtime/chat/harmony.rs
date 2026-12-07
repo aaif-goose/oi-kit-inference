@@ -44,6 +44,7 @@ impl HarmonyDialect {
         tool_choice: ToolChoice,
         parallel_tool_calls: ParallelToolCallPolicy,
         structural_token_ids: &[u32],
+        response_schema: Option<&Value>,
     ) -> Result<String, String> {
         if STRUCTURAL_TOKENS.len() != structural_token_ids.len() {
             return Err(format!(
@@ -69,18 +70,28 @@ impl HarmonyDialect {
         let mut grammar = String::new();
         match tool_choice {
             ToolChoice::Required => {
-                grammar.push_str(
-                    "start: analysis_message* commentary_message* required_function_call\n",
-                );
+                if let Some(schema) = response_schema {
+                    grammar.push_str(&format!(
+                        "start: analysis_message* (final_answer | required_function_call)\n\
+                         final_answer: {} \"final\" {} response {}\nresponse: %json {schema}\n",
+                        literal(CHANNEL)?,
+                        literal(MESSAGE)?,
+                        literal(RETURN)?,
+                    ));
+                } else {
+                    grammar.push_str(
+                        "start: analysis_message* commentary_message* required_function_call\n",
+                    );
+                    grammar.push_str(&format!(
+                        "commentary_message: {} \"commentary\" {} harmony_text {} {} \"assistant\"\n",
+                        literal(CHANNEL)?,
+                        literal(MESSAGE)?,
+                        literal(END)?,
+                        literal(START)?,
+                    ));
+                }
                 grammar.push_str(&format!(
                     "analysis_message: {} \"analysis\" {} harmony_text {} {} \"assistant\"\n",
-                    literal(CHANNEL)?,
-                    literal(MESSAGE)?,
-                    literal(END)?,
-                    literal(START)?,
-                ));
-                grammar.push_str(&format!(
-                    "commentary_message: {} \"commentary\" {} harmony_text {} {} \"assistant\"\n",
                     literal(CHANNEL)?,
                     literal(MESSAGE)?,
                     literal(END)?,
@@ -200,6 +211,27 @@ impl FormatDialect for HarmonyDialect {
                 tool_choice,
                 parallel_tool_calls,
                 resolved_structural_token_ids,
+                None,
+            )?),
+        })
+    }
+
+    fn structured_turn_configuration(
+        &self,
+        parameters: DialectParameters,
+        tools: &[Value],
+        parallel_tool_calls: ParallelToolCallPolicy,
+        resolved_structural_token_ids: &[u32],
+        schema: &Value,
+    ) -> Result<ConstraintConfiguration, String> {
+        Self::parameters(parameters)?;
+        Ok(ConstraintConfiguration {
+            grammar: TopLevelGrammar::from_lark(Self::grammar(
+                tools,
+                ToolChoice::Required,
+                parallel_tool_calls,
+                resolved_structural_token_ids,
+                Some(schema),
             )?),
         })
     }
