@@ -21,8 +21,26 @@ pub(crate) fn scalar_projections() -> bool {
 /// Match the ARM kernels compiled into the reference CPU target.
 pub(crate) const ARM_I8MM: bool = cfg!(all(target_arch = "aarch64", target_feature = "i8mm"));
 
+pub(crate) fn avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 pub(crate) fn applies(input: &Tensor) -> bool {
     cfg!(target_arch = "aarch64") && input.dtype() == DType::F32 && input.device().is_cpu()
+}
+
+/// CPU placements with explicit GGML F32 normalization, rotary and attention arithmetic.
+pub(crate) fn ordered_f32(input: &Tensor) -> bool {
+    (cfg!(target_arch = "aarch64") || avx2_fma())
+        && input.dtype() == DType::F32
+        && input.device().is_cpu()
 }
 
 use oi_kit_inference_nn::arithmetic::ordered_f32::{
@@ -30,10 +48,44 @@ use oi_kit_inference_nn::arithmetic::ordered_f32::{
 };
 
 pub(crate) fn silu(input: &Tensor) -> Result<Tensor> {
+    if avx2_fma() {
+        return map_rows(input, |row| {
+            let (groups, tail) = row.as_chunks_mut::<8>();
+            for x in groups.iter_mut().flatten() {
+                *x /= 1.0 + oi_kit_inference_nn::arithmetic::ordered_f32::exp(-*x);
+            }
+            for x in tail {
+                *x /= 1.0 + (-*x).exp();
+            }
+        });
+    }
     map_rows(input, oi_kit_inference_nn::arithmetic::ordered_f32::silu)
 }
 
+pub(crate) fn sum_avx8([a, b, c, d, e, f, g, h]: [f32; 8]) -> f32 {
+    ((a + e) + (c + g)) + ((b + f) + (d + h))
+}
+
 pub(crate) fn softmax(input: &Tensor) -> Result<Tensor> {
+    if avx2_fma() {
+        return map_rows(input, |row| {
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut mass = 0.0f64;
+            // Cache padding supplies masked positions in the final AVX vector.
+            for chunk in row.chunks_mut(8) {
+                let mut lanes = [0.0; 8];
+                for (lane, x) in lanes.iter_mut().zip(chunk) {
+                    *x = oi_kit_inference_nn::arithmetic::ordered_f32::exp(*x - max);
+                    *lane = *x;
+                }
+                mass += f64::from(sum_avx8(lanes));
+            }
+            let inverse = mass.recip() as f32;
+            for x in row {
+                *x *= inverse;
+            }
+        });
+    }
     map_rows(input, oi_kit_inference_nn::arithmetic::ordered_f32::softmax)
 }
 
@@ -110,9 +162,15 @@ pub(crate) fn rotary(
     offset: i32,
 ) -> Result<Tensor> {
     let (_, _, sequence, width) = input.dims4()?;
-    let tables = oi_kit_inference_nn::arithmetic::recurrent_rotary_tables(
-        sequence, width, base, scale, offset,
-    );
+    let tables: Vec<_> = oi_kit_inference_nn::arithmetic::recurrent_rotary_pairs_with(
+        sequence,
+        width,
+        base,
+        scale,
+        offset,
+        avx2_fma().then_some(|angle: f32| (angle.sin(), angle.cos())),
+    )
+    .collect();
     let mut data = input.flatten_all()?.to_vec1::<f32>()?;
     data.par_chunks_mut(width)
         .enumerate()
@@ -257,7 +315,7 @@ fn strided_attention_dot<const N: usize, const PAD: bool>(
     strides: [usize; 2],
     width: usize,
 ) -> f32 {
-    if !PAD && strides == [1, 1] {
+    if N != 8 && !PAD && strides == [1, 1] {
         return dot::<N>(&weights[..width], &values[..width], false);
     }
     let aligned = if PAD { width } else { width / N * N };
@@ -266,11 +324,19 @@ fn strided_attention_dot<const N: usize, const PAD: bool>(
         let lane = &mut lanes[position % N];
         *lane = weights[position * strides[0]].mul_add(values[position * strides[1]], *lane);
     }
-    let mut sum = oi_kit_inference_nn::arithmetic::ordered_f32::reduce_dot_lanes(&mut lanes);
+    let mut sum = if N == 8 {
+        sum_avx8(lanes.as_slice().try_into().expect("eight AVX lanes"))
+    } else {
+        oi_kit_inference_nn::arithmetic::ordered_f32::reduce_dot_lanes(&mut lanes)
+    };
     for position in aligned..width {
         sum = weights[position * strides[0]].mul_add(values[position * strides[1]], sum);
     }
     sum
+}
+
+pub(crate) fn avx_batched_values(rows: usize, columns: usize, scalar: bool) -> bool {
+    !scalar && rows >= 2 && columns.is_multiple_of(4)
 }
 
 pub(crate) fn attention_product(lhs: &Tensor, rhs: &Tensor, rhs_rows: bool) -> Result<Tensor> {
@@ -304,6 +370,19 @@ pub(crate) fn attention_product(lhs: &Tensor, rhs: &Tensor, rhs_rows: bool) -> R
         (true, _) => strided_attention_dot::<16, false>,
         (false, true) => strided_attention_dot::<4, true>,
         (false, false) => strided_attention_dot::<16, true>,
+    };
+    // The AVX2 vector dot has four accumulators of eight lanes. The batched
+    // value matrix product has a single eight-lane accumulator.
+    let dot = if avx2_fma() {
+        if rhs_rows {
+            strided_attention_dot::<32, false>
+        } else if avx_batched_values(rows, columns, scalar_projections()) {
+            strided_attention_dot::<8, true>
+        } else {
+            strided_attention_dot::<32, true>
+        }
+    } else {
+        dot
     };
     let left_strides = left_layout.stride();
     let right_strides = right_layout.stride();

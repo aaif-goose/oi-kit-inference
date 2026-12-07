@@ -1434,7 +1434,7 @@ pub(crate) fn apply_rotary(
         let rotated = if arithmetic.is_recurrent()
             || (arithmetic == RotaryArithmetic::Native
                 && inverse_frequencies.is_none()
-                && (crate::float_cpu::applies(&rotary)
+                && (crate::float_cpu::ordered_f32(&rotary)
                     || (rotary.dtype() == DType::F32 && rotary.device().is_metal())))
         {
             let wide = rotary.to_dtype(DType::F32)?;
@@ -1723,9 +1723,9 @@ fn attend_expanded(
     };
     let ordered_bf16 = crate::matmul::ordered_bf16_attention(queries, arithmetic);
     let input_scores = ordered_bf16 || arithmetic == AttentionArithmetic::InputScores;
-    let arm_f32 = crate::float_cpu::applies(queries);
+    let ordered_f32 = crate::float_cpu::ordered_f32(queries);
     let product: fn(&NativeTensor, &NativeTensor, bool) -> candle_core::Result<NativeTensor> =
-        if arm_f32 {
+        if ordered_f32 {
             crate::float_cpu::attention_product
         } else {
             crate::matmul::attention_product
@@ -1791,7 +1791,7 @@ fn attend_expanded(
     }
     let probabilities = if ordered_bf16 {
         crate::operators::bf16_softmax(&scores)?
-    } else if arm_f32 {
+    } else if ordered_f32 {
         crate::float_cpu::softmax(&scores)?
     } else {
         let softmax_dtype = if dtype == DType::F64 && arithmetic == AttentionArithmetic::InputScores

@@ -373,7 +373,7 @@ pub const fn attention_value_lanes(query_rows: u64) -> usize {
     }
 }
 
-/// Fused dot with four or sixteen lanes and a fixed pairwise merge.
+/// Fused dot with a fixed lane count and a fixed pairwise merge.
 /// The caller selects whether the tail occupies its original lanes.
 pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
     let mut lanes = [0.; N];
@@ -391,10 +391,10 @@ pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
     sum
 }
 
-/// Merges four or sixteen FP32 lanes.
+/// Merges four, sixteen or thirty-two FP32 lanes.
 pub fn reduce_dot_lanes(lanes: &mut [f32]) -> f32 {
-    for step in [8, 4] {
-        if lanes.len() > step {
+    for step in [16, 8, 4] {
+        if lanes.len() >= 2 * step {
             for lane in 0..step {
                 lanes[lane] += lanes[lane + step];
             }

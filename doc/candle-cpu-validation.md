@@ -307,6 +307,18 @@ the final prefill position and after each of three cached inputs.
 
 All eight rows have 5/5 top-five overlap.
 
+On native x86-64 (AMD EPYC 9V74 and 9V45, Ubuntu 24.04), Candle 0.11.1 and the
+AVX2/FMA llama.cpp build from `llama-cpp-sys-2` 0.1.146 use the same artifact
+and the template-default prompt “Write a short story about a cat who finds a
+key.” With CPU weight repacking enabled, F32 KV storage and flash attention
+disabled, the final prefill relative L2 is `1.59e-7`. All 151,936 logits
+match exactly on each of four cached rows. The greedy IDs are
+`[151667, 198, 32313, 11, 358]`, with 5/5 top-five overlap on every row.
+The [native acceptance run](https://github.com/aaif-goose/oi-kit-inference/actions/runs/47866410256)
+records the same results for contiguous KV storage and four-token KV pages.
+Controlled self-drafting reproduces the 40 target-only greedy tokens and
+accepts all 30 draft proposals.
+
 ### Reproduce
 
 Use the same llama.cpp build, Candle facade, and score-observation procedure
@@ -320,10 +332,13 @@ curl --fail --location -o "$artifact" \
 shasum -a 256 "$artifact"
 QWEN_FRANCE=151644,872,198,3838,374,279,6722,315,9625,30,151645,198,151644,77091,198
 QWEN_OCEAN=151644,872,198,7985,825,2805,11652,911,279,17951,13,151645,198,151644,77091,198,151667,271,151668,271
+QWEN_CAT=151644,872,198,7985,264,2805,3364,911,264,8251,879,13719,264,1376,13,151645,198,151644,77091,198
 "$GGUF_ROOT/gguf_reference" "$artifact" "$GGUF_ROOT/qwen-france.safetensors" \
   "$QWEN_FRANCE" 151667,198,32313 cpu
 "$GGUF_ROOT/gguf_reference" "$artifact" "$GGUF_ROOT/qwen-ocean.safetensors" \
   "$QWEN_OCEAN" 785,17951,374 cpu
+"$GGUF_ROOT/gguf_reference" "$artifact" "$GGUF_ROOT/qwen-cat.safetensors" \
+  "$QWEN_CAT" 151667,198,32313,11 cpu
 ```
 
 ## Qwen3.5-0.8B Q4_K_M GGUF

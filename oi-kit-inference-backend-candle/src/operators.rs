@@ -628,7 +628,7 @@ fn rms_inverse(
         return crate::metal_bf16::rms_inverse(grouped, epsilon, false);
     }
     let squared = grouped.sqr()?;
-    let mean = if crate::float_cpu::applies(input) {
+    let mean = if crate::float_cpu::ordered_f32(input) {
         // Round each FP32 square, then accumulate the mean in FP64.
         squared
             .to_dtype(DType::F64)?
@@ -724,7 +724,7 @@ pub(crate) fn silu(input: &NativeTensor) -> candle_core::Result<NativeTensor> {
     if crate::metal_f32::applies(input) {
         return crate::metal_f32::silu(input);
     }
-    if crate::float_cpu::applies(input) {
+    if crate::float_cpu::ordered_f32(input) {
         crate::float_cpu::silu(input)
     } else if matches!(dtype, DType::BF16 | DType::F16) {
         input.to_dtype(DType::F32)?.silu()?.to_dtype(dtype)

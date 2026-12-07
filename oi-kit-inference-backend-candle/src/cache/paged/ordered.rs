@@ -6,14 +6,34 @@ use super::{BackendFailure, CandleContext, CandleTensor, DType, Error, NativeTen
 pub(super) enum OrderedCpuMode {
     #[default]
     ArmFloat,
+    AvxFloat,
     Bfloat16,
 }
 
 impl OrderedCpuMode {
     fn exp(self, score: f32) -> f32 {
         match self {
-            Self::ArmFloat => oi_kit_inference_nn::arithmetic::ordered_f32::exp(score),
+            Self::ArmFloat | Self::AvxFloat => {
+                oi_kit_inference_nn::arithmetic::ordered_f32::exp(score)
+            }
             Self::Bfloat16 => oi_kit_inference_nn::arithmetic::stable_exp_f32(score),
+        }
+    }
+
+    fn mass_lanes(self) -> usize {
+        match self {
+            Self::AvxFloat => 8,
+            _ => 4,
+        }
+    }
+
+    fn float_mass(self, tail: &[f32]) -> f32 {
+        match self {
+            Self::AvxFloat => crate::float_cpu::sum_avx8(tail.try_into().expect("eight AVX lanes")),
+            Self::ArmFloat => oi_kit_inference_nn::arithmetic::ordered_f32::sum4(
+                tail.try_into().expect("four ARM lanes"),
+            ),
+            Self::Bfloat16 => unreachable!("BF16 uses its own softmax reduction"),
         }
     }
 }
@@ -30,7 +50,7 @@ pub(super) struct OrderedCpuAttention {
     shape: [usize; 4],
     maxima: Vec<f32>,
     mass: Vec<f64>,
-    tail: Vec<[f32; 4]>,
+    tail: Vec<f32>,
     value_lanes: Vec<f32>,
 }
 
@@ -68,6 +88,16 @@ impl OrderedCpuAttention {
         match self.mode {
             OrderedCpuMode::ArmFloat if self.scalar_projections || self.shape[2] < 4 => 16,
             OrderedCpuMode::ArmFloat => 4,
+            OrderedCpuMode::AvxFloat
+                if crate::float_cpu::avx_batched_values(
+                    self.shape[2],
+                    self.shape[3],
+                    self.scalar_projections,
+                ) =>
+            {
+                8
+            }
+            OrderedCpuMode::AvxFloat => 32,
             OrderedCpuMode::Bfloat16 => self.value_reduction().lanes(),
         }
     }
@@ -106,6 +136,7 @@ impl OrderedCpuAttention {
 
         let mode = self.mode;
         let end = self.end;
+        let mass_lanes = mode.mass_lanes();
         match self.pass {
             0 => {
                 if self.maxima.is_empty() {
@@ -121,11 +152,15 @@ impl OrderedCpuAttention {
             1 => {
                 if self.mass.is_empty() {
                     self.mass.resize(rows, 0.);
-                    self.tail.resize(rows, [0.; 4]);
+                    self.tail.resize(
+                        rows.checked_mul(mass_lanes)
+                            .ok_or_else(|| Error::backend("paged softmax scratch size overflow"))?,
+                        0.,
+                    );
                 }
                 self.mass
                     .par_iter_mut()
-                    .zip(&mut self.tail)
+                    .zip(self.tail.par_chunks_exact_mut(mass_lanes))
                     .zip(&self.maxima)
                     .zip(scores.par_chunks_exact(width))
                     .for_each(|(((mass, tail), &max), row)| {
@@ -133,17 +168,15 @@ impl OrderedCpuAttention {
                             return;
                         }
                         for (column, &score) in row.iter().enumerate() {
-                            let lane = (start + column) % 4;
+                            let lane = (start + column) % mass_lanes;
                             let exp = mode.exp(score - max);
                             if mode == OrderedCpuMode::Bfloat16 {
                                 tail[lane] += exp;
                             } else {
                                 tail[lane] = exp;
-                                if lane == 3 {
-                                    *mass += f64::from(
-                                        oi_kit_inference_nn::arithmetic::ordered_f32::sum4(*tail),
-                                    );
-                                    *tail = [0.; 4];
+                                if lane + 1 == mass_lanes {
+                                    *mass += f64::from(mode.float_mass(tail));
+                                    tail.fill(0.0);
                                 }
                             }
                         }
@@ -177,19 +210,18 @@ impl OrderedCpuAttention {
                     .par_chunks_exact_mut(stride)
                     .zip(&self.maxima)
                     .zip(&self.mass)
-                    .zip(&self.tail)
+                    .zip(self.tail.par_chunks_exact(mass_lanes))
                     .zip(scores.par_chunks_exact(width))
                     .enumerate()
-                    .for_each(|(row, ((((output, &max), &mass), &tail), scores))| {
+                    .for_each(|(row, ((((output, &max), &mass), tail), scores))| {
                         let inverse = match mode {
-                            OrderedCpuMode::ArmFloat => (mass
-                                + f64::from(oi_kit_inference_nn::arithmetic::ordered_f32::sum4(
-                                    tail,
-                                )))
-                            .recip() as f32,
-                            OrderedCpuMode::Bfloat16 => {
-                                crate::operators::bf16_softmax_inverse(tail, end)
+                            OrderedCpuMode::ArmFloat | OrderedCpuMode::AvxFloat => {
+                                (mass + f64::from(mode.float_mass(tail))).recip() as f32
                             }
+                            OrderedCpuMode::Bfloat16 => crate::operators::bf16_softmax_inverse(
+                                tail.try_into().expect("four BF16 lanes"),
+                                end,
+                            ),
                         };
                         if !inverse.is_finite() {
                             return;
@@ -202,7 +234,7 @@ impl OrderedCpuAttention {
                             let probability = mode.exp(score - max) * inverse;
                             let position = start + column;
                             match mode {
-                                OrderedCpuMode::ArmFloat => {
+                                OrderedCpuMode::ArmFloat | OrderedCpuMode::AvxFloat => {
                                     let lane = position % lanes;
                                     let accumulators = &mut output[lane * features..][..features];
                                     for (feature, accumulator) in
@@ -235,7 +267,7 @@ impl OrderedCpuAttention {
     pub(super) fn scratch_bytes(&self) -> u64 {
         (self.maxima.len() * 4
             + self.mass.len() * 8
-            + self.tail.len() * 16
+            + self.tail.len() * size_of::<f32>()
             + self.value_lanes.len() * 4) as u64
     }
 
@@ -254,12 +286,15 @@ impl OrderedCpuAttention {
         let mut output = Vec::with_capacity(self.value_lanes.len() / lanes);
         for row in self.value_lanes.chunks_exact(features * lanes) {
             for feature in 0..features {
-                let mut partial = [0.; 16];
+                let mut partial = [0.; 32];
                 for (slot, values) in partial.iter_mut().zip(row.chunks_exact(features)) {
                     *slot = values[feature];
                 }
                 let sum = match self.mode {
-                    OrderedCpuMode::ArmFloat => {
+                    OrderedCpuMode::AvxFloat if lanes == 8 => crate::float_cpu::sum_avx8(
+                        partial[..8].try_into().expect("eight AVX lanes"),
+                    ),
+                    OrderedCpuMode::ArmFloat | OrderedCpuMode::AvxFloat => {
                         oi_kit_inference_nn::arithmetic::ordered_f32::reduce_dot_lanes(
                             &mut partial[..lanes],
                         )

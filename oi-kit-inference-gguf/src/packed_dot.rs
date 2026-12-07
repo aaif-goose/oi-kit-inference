@@ -25,6 +25,15 @@ pub enum ArmKQuantReduction {
     I8mm8x8,
 }
 
+/// Reduction order of native GGML K-quant projection kernels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KQuantReduction {
+    /// Eight-output ARM packed projections.
+    Arm(ArmKQuantReduction),
+    /// Repacked AVX2 Q4_K and compact eight-lane Q6_K projections.
+    Avx2,
+}
+
 /// Quantized activation rows for the GGML integer-dot arithmetic profile.
 /// The caller owns weight storage, output layout, and projection scheduling.
 pub struct PackedDotActivations {
@@ -34,7 +43,7 @@ pub struct PackedDotActivations {
     bytes_per_row: usize,
     encoding: GgmlType,
     q8_block_pairs: bool,
-    k_reduction: ArmKQuantReduction,
+    k_reduction: KQuantReduction,
 }
 
 enum ActivationRows {
@@ -89,7 +98,7 @@ impl PackedDotActivations {
             bytes_per_row,
             encoding,
             q8_block_pairs: false,
-            k_reduction: ArmKQuantReduction::DotProd8x4,
+            k_reduction: KQuantReduction::Arm(ArmKQuantReduction::DotProd8x4),
         })
     }
 
@@ -100,7 +109,12 @@ impl PackedDotActivations {
     }
 
     /// Selects the reduction for packed Q4_K and Q5_K weight matrices.
-    pub fn with_arm_k_quant_reduction(mut self, reduction: ArmKQuantReduction) -> Self {
+    pub fn with_arm_k_quant_reduction(self, reduction: ArmKQuantReduction) -> Self {
+        self.with_k_quant_reduction(KQuantReduction::Arm(reduction))
+    }
+
+    /// Selects the native K-quant reduction order for the projected rows.
+    pub fn with_k_quant_reduction(mut self, reduction: KQuantReduction) -> Self {
         self.k_reduction = reduction;
         self
     }
@@ -145,7 +159,10 @@ impl PackedDotActivations {
                     GgmlType::Q5K => {
                         q_min_k_dot::<Q5K_BYTES>(rows, weights, self.k_reduction, matrix_tile)
                     }
-                    GgmlType::Q6K => q6k_dot(rows, weights, matrix_tile),
+                    GgmlType::Q6K if self.k_reduction == KQuantReduction::Avx2 => {
+                        q6k_dot::<8>(rows, weights, matrix_tile)
+                    }
+                    GgmlType::Q6K => q6k_dot::<1>(rows, weights, matrix_tile),
                     _ => unreachable!("checked 256-value activation encoding"),
                 })
             }
@@ -282,13 +299,14 @@ fn half_at(data: &[u8], i: usize) -> f32 {
 fn q_min_k_dot<const BYTES: usize>(
     input: &[KActivationBlock],
     weight: &[u8],
-    reduction: ArmKQuantReduction,
+    reduction: KQuantReduction,
     matrix_tile: bool,
 ) -> f32 {
     let (weight, _) = weight.as_chunks::<BYTES>();
     let fifth_bit = BYTES == Q5K_BYTES;
     let quants_start = if fifth_bit { 48 } else { 16 };
     let mut sum = 0.0;
+    let mut minimum = 0.0;
     for (input, weight) in input.iter().zip(weight) {
         let scale = half_at(weight, 0) * input.scale;
         let min_scale = half_at(weight, 2) * input.scale;
@@ -324,20 +342,36 @@ fn q_min_k_dot<const BYTES: usize>(
                 minima[group] = i32::from(m) * input.sums[group];
             }
         }
-        // Both kernels use the same integer products. Their FP32 rounding
-        // boundaries differ between tiles and between GEMM and GEMV.
+        // Each kernel places FP32 rounding boundaries around different integer partials.
         match (reduction, matrix_tile) {
-            (ArmKQuantReduction::DotProd8x4, _) => {
+            (KQuantReduction::Avx2, true) => {
+                // GEMM accumulates each pair of 32-value subblocks separately.
+                for (d, m) in dots
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(minima.as_chunks::<2>().0)
+                {
+                    sum = ((d[0] + d[1]) as f32).mul_add(scale, sum);
+                    minimum = ((m[0] + m[1]) as f32).mul_add(min_scale, minimum);
+                }
+            }
+            (KQuantReduction::Avx2, false) => {
+                // GEMV makes one integer dot and one minimum per superblock.
+                sum = (dots.iter().sum::<i32>() as f32).mul_add(scale, sum);
+                minimum = (minima.iter().sum::<i32>() as f32).mul_add(min_scale, minimum);
+            }
+            (KQuantReduction::Arm(ArmKQuantReduction::DotProd8x4), _) => {
                 for [lo, hi] in dots.as_chunks::<2>().0 {
                     sum = ((lo + hi) as f32).mul_add(scale, sum);
                 }
                 sum = (-(minima.iter().sum::<i32>() as f32)).mul_add(min_scale, sum);
             }
-            (ArmKQuantReduction::I8mm8x8, true) => {
+            (KQuantReduction::Arm(ArmKQuantReduction::I8mm8x8), true) => {
                 sum = (-(minima.iter().sum::<i32>() as f32)).mul_add(min_scale, sum);
                 sum = (dots.iter().sum::<i32>() as f32).mul_add(scale, sum);
             }
-            (ArmKQuantReduction::I8mm8x8, false) => {
+            (KQuantReduction::Arm(ArmKQuantReduction::I8mm8x8), false) => {
                 for (pair, [lo, hi]) in dots.as_chunks::<2>().0.iter().enumerate() {
                     sum = (*lo as f32).mul_add(scale, sum);
                     sum = (*hi as f32).mul_add(scale, sum);
@@ -352,36 +386,44 @@ fn q_min_k_dot<const BYTES: usize>(
             }
         }
     }
-    sum
+    sum - minimum
 }
 
-fn q6k_dot(input: &[KActivationBlock], weight: &[u8], batched: bool) -> f32 {
+fn q6k_dot<const LANES: usize>(input: &[KActivationBlock], weight: &[u8], batched: bool) -> f32 {
     let (weight, _) = weight.as_chunks::<Q6K_BYTES>();
-    let mut sum = 0.0;
+    let mut sums = [0.0; LANES];
     for (input, weight) in input.iter().zip(weight) {
         let scale = half_at(weight, 208) * input.scale;
-        let mut dot = 0;
+        let mut dots = [0; LANES];
         for (group, &local_scale) in weight[192..208].iter().enumerate() {
             let section = group / 8;
             let part = group % 8 / 2;
             let half = group % 2;
-            let mut group_dot = 0;
-            for i in half * 16..(half + 1) * 16 {
-                let low = weight[section * 64 + (part % 2) * 32 + i];
-                let high = weight[128 + section * 32 + i];
-                let code = ((low >> (4 * (part / 2))) & 15) | (((high >> (part * 2)) & 3) << 4);
-                group_dot +=
-                    (i32::from(code) - 32) * i32::from(input.values[section * 128 + part * 32 + i]);
+            for lane in half * 4..(half + 1) * 4 {
+                let mut group_dot = 0;
+                for i in lane * 4..(lane + 1) * 4 {
+                    let low = weight[section * 64 + (part % 2) * 32 + i];
+                    let high = weight[128 + section * 32 + i];
+                    let code = ((low >> (4 * (part / 2))) & 15) | (((high >> (part * 2)) & 3) << 4);
+                    group_dot += (i32::from(code) - 32)
+                        * i32::from(input.values[section * 128 + part * 32 + i]);
+                }
+                dots[lane % LANES] += group_dot * i32::from(local_scale as i8);
             }
-            dot += group_dot * i32::from(local_scale as i8);
         }
-        // Four-row batches fuse the scaled dot. Remaining rows use separate
-        // multiply and add steps.
-        if batched {
-            sum = (dot as f32).mul_add(scale, sum);
-        } else {
-            sum += dot as f32 * scale;
+        // AVX2 fuses each lane separately. The single-lane ARM GEMV
+        // rounds the product before it adds it to the row sum.
+        for (sum, dot) in sums.iter_mut().zip(dots) {
+            if LANES == 8 || batched {
+                *sum = (dot as f32).mul_add(scale, *sum);
+            } else {
+                *sum += dot as f32 * scale;
+            }
         }
     }
-    sum
+    match sums.as_slice() {
+        [a, b, c, d, e, f, g, h] => ((a + e) + (c + g)) + ((b + f) + (d + h)),
+        [sum] => *sum,
+        _ => unreachable!("Q6_K has one or eight reduction lanes"),
+    }
 }

@@ -454,6 +454,8 @@ impl CandlePagedAttention {
             Some(OrderedCpuMode::Bfloat16)
         } else if crate::float_cpu::applies(&input.queries.value) {
             Some(OrderedCpuMode::ArmFloat)
+        } else if crate::float_cpu::ordered_f32(&input.queries.value) {
+            Some(OrderedCpuMode::AvxFloat)
         } else {
             None
         };
@@ -590,7 +592,7 @@ impl CandlePagedAttention {
             if crate::metal_f32::applies(lhs) && (!lhs.is_contiguous() || !rhs.is_contiguous()) {
                 return crate::metal_f32::attention_product(lhs, rhs, transpose_rhs);
             }
-            if crate::float_cpu::applies(&self.queries.value) {
+            if crate::float_cpu::ordered_f32(&self.queries.value) {
                 crate::float_cpu::attention_product(lhs, rhs, transpose_rhs)
             } else {
                 crate::matmul::attention_product(lhs, rhs, transpose_rhs)

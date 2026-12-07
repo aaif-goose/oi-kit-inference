@@ -10,7 +10,9 @@ use candle_core::{
     CpuStorage, DType, Device, Storage, Tensor as NativeTensor,
 };
 use oi_kit_inference_checkpoint::{Endian, GgmlType, LinearFormat};
-use oi_kit_inference_gguf::packed_dot::{ArmKQuantReduction, PackedDotActivations};
+use oi_kit_inference_gguf::packed_dot::{
+    ArmKQuantReduction, KQuantReduction, PackedDotActivations,
+};
 use oi_kit_inference_nn::{Error, LinearFormatSpec, Tensor};
 use rayon::prelude::*;
 
@@ -510,13 +512,16 @@ impl PackedMatrix {
             });
         }
 
-        // The ARM K-block reduction applies to the eight-output packed kernels.
+        // The repacked Q4_K kernels require complete groups of eight outputs.
+        // AVX2 handles compact Q6_K rows at any output width.
         let arm = cfg!(target_arch = "aarch64");
         let arm_k = arm && self.rows.is_multiple_of(8);
         let ordered_dot = match self.ggml_type {
             GgmlType::Q8_0 => true,
             GgmlType::Q5_0 => arm,
-            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => arm_k,
+            GgmlType::Q4K => arm_k || (crate::float_cpu::avx2_fma() && self.rows.is_multiple_of(8)),
+            GgmlType::Q5K => arm_k,
+            GgmlType::Q6K => arm_k || crate::float_cpu::avx2_fma(),
             _ => false,
         };
         let scalar = crate::float_cpu::scalar_projections();
@@ -576,10 +581,12 @@ impl PackedMatrix {
         let activations =
             PackedDotActivations::new(self.ggml_type, self.columns, &values[start..end])
                 .map_err(candle_core::Error::wrap)?
-                .with_arm_k_quant_reduction(if crate::float_cpu::ARM_I8MM {
-                    ArmKQuantReduction::I8mm8x8
+                .with_k_quant_reduction(if crate::float_cpu::avx2_fma() {
+                    KQuantReduction::Avx2
+                } else if crate::float_cpu::ARM_I8MM {
+                    KQuantReduction::Arm(ArmKQuantReduction::I8mm8x8)
                 } else {
-                    ArmKQuantReduction::DotProd8x4
+                    KQuantReduction::Arm(ArmKQuantReduction::DotProd8x4)
                 })
                 .with_q8_block_pairs(
                     self.q8_reduction == Some(oi_kit_inference_nn::Q8BlockReduction::Pairs),
