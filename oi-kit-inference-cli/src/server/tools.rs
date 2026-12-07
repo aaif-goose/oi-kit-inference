@@ -12,23 +12,51 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Content {
+    String(String),
+    Parts(Vec<TextPart>),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub(super) enum TextPart {
+    Text { text: String },
+}
+
+impl Content {
+    fn into_parts(self) -> Vec<ChatPart> {
+        match self {
+            Self::String(text) => vec![ChatPart::Text(text)],
+            Self::Parts(parts) => parts
+                .into_iter()
+                .map(|TextPart::Text { text }| ChatPart::Text(text))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum Message {
     System {
-        content: String,
+        content: Content,
+    },
+    Developer {
+        content: Content,
     },
     User {
-        content: String,
+        content: Content,
     },
     Assistant {
-        content: Option<String>,
+        content: Option<Content>,
         reasoning_content: Option<String>,
         #[serde(default)]
         tool_calls: Vec<HistoryCall>,
     },
     Tool {
         tool_call_id: String,
-        content: String,
+        content: Content,
         name: Option<String>,
     },
 }
@@ -104,8 +132,9 @@ fn messages(history: Vec<Message>) -> Result<Vec<ChatMessage>, ApiError> {
             ));
         }
         let message = match message {
-            Message::System { content } => ChatMessage::System(vec![ChatPart::Text(content)]),
-            Message::User { content } => ChatMessage::User(vec![ChatPart::Text(content)]),
+            Message::System { content } => ChatMessage::System(content.into_parts()),
+            Message::Developer { content } => ChatMessage::Developer(content.into_parts()),
+            Message::User { content } => ChatMessage::User(content.into_parts()),
             Message::Assistant {
                 content,
                 reasoning_content,
@@ -138,7 +167,7 @@ fn messages(history: Vec<Message>) -> Result<Vec<ChatMessage>, ApiError> {
                     );
                 }
                 ChatMessage::Assistant {
-                    content: content.into_iter().map(ChatPart::Text).collect(),
+                    content: content.map(Content::into_parts).unwrap_or_default(),
                     reasoning_content,
                     tool_calls: calls,
                 }
@@ -161,7 +190,7 @@ fn messages(history: Vec<Message>) -> Result<Vec<ChatMessage>, ApiError> {
                     ChatMessage::Tool {
                         tool_call_id,
                         name: Some(function),
-                        content: vec![ChatPart::Text(content)],
+                        content: content.into_parts(),
                     },
                 );
                 // Some native templates associate results with calls by position.

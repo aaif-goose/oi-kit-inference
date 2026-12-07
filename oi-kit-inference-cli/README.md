@@ -96,7 +96,9 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 The server processes one conversation at a time. Send the full message history with each request. The endpoint supports
-single-choice text chat with system, user and assistant messages,
+single-choice text chat with system, developer, user, assistant, and tool messages.
+Message content accepts strings or ordered arrays of `{"type":"text","text":"…"}` parts.
+Developer instructions use the checkpoint template’s developer role. Requests accept
 `temperature`, `top_p`, `seed`, `stop`, and `max_completion_tokens` (also accepted as
 `max_tokens`). The default JSON response includes token usage and the finish
 reason. Unsupported request fields receive a client error.
