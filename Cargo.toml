@@ -66,6 +66,7 @@ oi-kit-inference-architectures = { version = "0.4.0", path = "oi-kit-inference-a
 oi-kit-inference-codec = { version = "0.4.0", path = "oi-kit-inference-codec", default-features = false }
 oi-kit-inference-media = { version = "0.3.0", path = "oi-kit-inference-media", default-features = false }
 oi-kit-inference-evaluation = { version = "0.4.0", path = "oi-kit-inference-evaluation" }
+oi-kit-inference-backend-rocm = { version = "0.1.0", path = "oi-kit-inference-backend-rocm" }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

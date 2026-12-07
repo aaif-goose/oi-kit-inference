@@ -313,6 +313,9 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
         ),
         #[cfg(not(feature = "candle"))]
         CliBackend::Candle => anyhow::bail!("this build does not enable the Candle backend"),
+        CliBackend::Rocm => {
+            anyhow::bail!("the ROCm backend does not serve chat completions; use the text command")
+        }
     }
 }
 

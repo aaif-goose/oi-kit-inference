@@ -2537,6 +2537,7 @@ dependencies = [
  "oi-kit-inference-architectures",
  "oi-kit-inference-backend-candle",
  "oi-kit-inference-backend-mlx",
+ "oi-kit-inference-backend-rocm",
  "oi-kit-inference-checkpoint",
  "oi-kit-inference-codec",
  "oi-kit-inference-core",

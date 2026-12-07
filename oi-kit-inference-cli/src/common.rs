@@ -144,6 +144,7 @@ impl CommonOptions {
         })
     }
     #[cfg(feature = "realtime")]
+    #[cfg_attr(not(any(feature = "mlx", feature = "candle")), allow(dead_code))]
     pub fn weight_quantization(
         &self,
     ) -> Result<Option<oi_kit_inference_checkpoint::WeightQuantization>> {

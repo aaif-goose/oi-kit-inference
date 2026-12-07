@@ -53,6 +53,13 @@ impl RocmPlacement {
         self,
         operation: &'static str,
     ) -> Result<saferocm::Device, BackendFailure> {
+        self.check_present(operation)?;
+        saferocm::Device::new(self.ordinal).map_err(|error| runtime_failure(error, operation))
+    }
+
+    /// Checks that the ROCm runtime loads and the ordinal names a present
+    /// device, without opening it.
+    pub(crate) fn check_present(self, operation: &'static str) -> Result<(), BackendFailure> {
         let count = saferocm::device_count().map_err(|error| runtime_failure(error, operation))?;
         if self.ordinal >= count {
             let present = match count {
@@ -70,7 +77,7 @@ impl RocmPlacement {
             .with_operation(operation)
             .with_model_state_preserved(true));
         }
-        saferocm::Device::new(self.ordinal).map_err(|error| runtime_failure(error, operation))
+        Ok(())
     }
 
     /// The canonical device identity for this placement.

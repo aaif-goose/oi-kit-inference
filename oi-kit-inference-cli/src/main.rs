@@ -1,5 +1,5 @@
-#[cfg(not(any(feature = "candle", feature = "mlx")))]
-compile_error!("the oi-kit-inference CLI requires an mlx or candle backend feature");
+#[cfg(not(any(feature = "candle", feature = "mlx", feature = "rocm")))]
+compile_error!("the oi-kit-inference CLI requires an mlx, candle or rocm backend feature");
 
 #[cfg(feature = "realtime")]
 mod audio;
@@ -144,15 +144,43 @@ impl From<CliToolChoice> for ToolChoice {
 enum CliBackend {
     Mlx,
     Candle,
+    Rocm,
 }
 
 impl CliBackend {
     const fn default_available() -> Self {
         if cfg!(feature = "mlx") {
             Self::Mlx
-        } else {
+        } else if cfg!(feature = "candle") {
             Self::Candle
+        } else {
+            Self::Rocm
         }
+    }
+
+    /// The text backend when none is named: MLX when built in, then ROCm
+    /// when built in and its runtime and the requested GPU are usable, then
+    /// Candle. A build with ROCm alone selects it and reports why it cannot
+    /// run when it is opened.
+    fn default_for_text(device: Option<CliDevice>, verbose: bool) -> Self {
+        if cfg!(feature = "mlx") || !cfg!(feature = "candle") {
+            return Self::default_available();
+        }
+        #[cfg(feature = "rocm")]
+        if let Ok(device) = rocm_device(device) {
+            match oi_kit_inference::backends::RocmBackendFactory::for_device(&device)
+                .map_err(anyhow::Error::from)
+                .and_then(|factory| Ok(factory.probe()?))
+            {
+                Ok(()) => return Self::Rocm,
+                Err(error) if verbose => {
+                    eprintln!("ROCm is not usable here, using Candle: {error}");
+                }
+                Err(_) => {}
+            }
+        }
+        let _ = (device, verbose);
+        Self::Candle
     }
 }
 
@@ -393,7 +421,8 @@ struct PlanningArgs {
     #[command(flatten)]
     common: common::CommonOptions,
 
-    /// Text execution backend. Defaults to MLX when enabled, otherwise Candle.
+    /// Text execution backend. Defaults to MLX when enabled, then ROCm when
+    /// enabled with a usable device, then Candle.
     #[arg(long, value_enum)]
     backend: Option<CliBackend>,
 
@@ -2201,7 +2230,10 @@ fn main() -> Result<()> {
         .as_deref()
         .map(read_trial_plan)
         .transpose()?;
-    match args.backend.unwrap_or_else(CliBackend::default_available) {
+    let backend = args
+        .backend
+        .unwrap_or_else(|| CliBackend::default_for_text(args.common.device, args.verbose));
+    match backend {
         #[cfg(feature = "mlx")]
         CliBackend::Mlx => {
             let factory = oi_kit_inference::backends::MlxBackendFactory::default()
@@ -2222,6 +2254,18 @@ fn main() -> Result<()> {
         }
         #[cfg(not(feature = "candle"))]
         CliBackend::Candle => bail!("this build does not enable the Candle backend"),
+        #[cfg(feature = "rocm")]
+        CliBackend::Rocm => {
+            let device = match (&trial_plan, args.common.device) {
+                (Some(plan), None) => plan.device().clone(),
+                (_, request) => rocm_device(request)?,
+            };
+            let factory = oi_kit_inference::backends::RocmBackendFactory::for_device(&device)?
+                .with_residency_diagnostics(args.verbose, args.verbose);
+            run_text(&factory, args, overrides, total_started, trial_plan)
+        }
+        #[cfg(not(feature = "rocm"))]
+        CliBackend::Rocm => bail!("this build does not enable the ROCm backend"),
     }
 }
 
@@ -2474,6 +2518,16 @@ where
         automatic_report,
         inspection: retained_automatic_inspection,
     }))
+}
+
+#[cfg(feature = "rocm")]
+fn rocm_device(request: Option<CliDevice>) -> Result<DevicePlan> {
+    match request.unwrap_or(CliDevice::Gpu(0)) {
+        CliDevice::Gpu(index) => Ok(DevicePlan::new("rocm", format!("gpu:{index}"))?),
+        other => {
+            bail!("the ROCm backend runs on AMD GPUs only; use --device gpu:N instead of {other}")
+        }
+    }
 }
 
 fn run_text<F>(
@@ -3275,6 +3329,10 @@ fn resolve_draft_device(profile: &HardwareBackendProfile, device: CliDevice) -> 
     #[cfg(feature = "candle")]
     if profile.backend.as_str() == "candle" {
         return candle_device(Some(device));
+    }
+    #[cfg(feature = "rocm")]
+    if profile.backend.as_str() == "rocm" {
+        return rocm_device(Some(device));
     }
     resolve_device(profile, Some(device))
 }

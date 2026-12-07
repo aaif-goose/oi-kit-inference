@@ -328,6 +328,7 @@ mlx = ["dep:oi-kit-inference-backend-mlx", "dep:safemlx"]
 candle = ["dep:oi-kit-inference-backend-candle"]
 candle-metal = ["candle", "oi-kit-inference-backend-candle/metal"]
 candle-cuda = ["candle", "oi-kit-inference-backend-candle/cuda"]
+rocm = ["dep:oi-kit-inference-backend-rocm"]
 accelerate = ["oi-kit-inference-backend-mlx?/accelerate"]
 projection-profiling = ["mlx", "oi-kit-inference-backend-mlx/projection-profiling"]
 metal = [
@@ -338,8 +339,8 @@ cuda = ["oi-kit-inference-backend-mlx?/cuda"]
 esaxx_fast = ["tokenizers/esaxx_fast", "oi-kit-inference-text/esaxx_fast"]
 onig = ["tokenizers/onig", "oi-kit-inference-text/onig"]
 nccl = ["cuda", "distributed", "oi-kit-inference-backend-mlx?/nccl"]
-image = ["oi-kit-inference-architectures/image", "oi-kit-inference-backend-mlx?/image", "oi-kit-inference-backend-candle?/image"]
-audio = ["oi-kit-inference-architectures/audio", "oi-kit-inference-backend-mlx?/audio", "oi-kit-inference-backend-candle?/audio"]
+image = ["oi-kit-inference-architectures/image", "oi-kit-inference-backend-mlx?/image", "oi-kit-inference-backend-candle?/image", "oi-kit-inference-backend-rocm?/image"]
+audio = ["oi-kit-inference-architectures/audio", "oi-kit-inference-backend-mlx?/audio", "oi-kit-inference-backend-candle?/audio", "oi-kit-inference-backend-rocm?/audio"]
 
 [lints]
 workspace = true
@@ -348,6 +349,7 @@ workspace = true
 # Local dependencies
 oi-kit-inference-backend-mlx = { workspace = true, optional = true }
 oi-kit-inference-backend-candle = { workspace = true, optional = true }
+oi-kit-inference-backend-rocm = { workspace = true, optional = true }
 safemlx = { workspace = true, optional = true, features = ["safetensors"] }
 oi-kit-inference-core.workspace = true
 oi-kit-inference-checkpoint.workspace = true
