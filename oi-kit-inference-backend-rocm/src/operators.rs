@@ -330,11 +330,11 @@ pub(crate) fn rms(
 
 /// RMS normalization with a learned, learned-offset, or unit scale.
 ///
-/// The F32 mean of squares runs on the device for every reduction policy.
-/// `Cascaded` and `EightLaneInputPrecision` use four and eight lanes in the
-/// fixed order of `ReduceOrder::Lanes`, deterministic on every device but
-/// not the neutral cascade, so they agree with it within the accumulating
-/// tolerance; `ChannelMajor` uses the native order.
+/// The F32 mean of squares runs on the device. `EightLaneInputPrecision`
+/// uses eight lanes in the fixed order of `ReduceOrder::Lanes`,
+/// deterministic on every device but not the neutral cascade, so it agrees
+/// with it within the accumulating tolerance. The channel-major and
+/// cascaded reductions are refused at construction.
 #[derive(Clone, Debug, Parameterized)]
 #[parameterized(tensor = "RocmTensor")]
 pub struct RocmNormalization {
@@ -357,6 +357,15 @@ impl RocmNormalization {
         context: &RocmContext,
     ) -> Result<Self, Error> {
         spec.validate()?;
+        if matches!(
+            spec.reduction,
+            NormalizationReduction::ChannelMajor { .. } | NormalizationReduction::Cascaded
+        ) {
+            return Err(unsupported(format!(
+                "the ROCm backend does not execute the {:?} RMS reduction",
+                spec.reduction
+            )));
+        }
         let (weight, offset) = match spec.scale {
             NormalizationScale::Learned(weight) => (Some(weight), None),
             NormalizationScale::LearnedOffset { weight, offset } => (Some(weight), Some(offset)),
@@ -386,26 +395,22 @@ impl NormalizationOperator<RocmTensor> for RocmNormalization {
             return Err(invalid("input width differs from RMS normalization width"));
         }
         let (order, round_before_gain) = match self.reduction {
-            NormalizationReduction::Native | NormalizationReduction::ChannelMajor { .. } => (
-                ReduceOrder::Auto,
-                self.offset.is_none() && self.groups.is_none(),
-            ),
-            NormalizationReduction::Cascaded => (ReduceOrder::Lanes(4), false),
             NormalizationReduction::EightLaneInputPrecision => {
                 (ReduceOrder::Lanes(8), self.offset.is_none())
             }
+            // `new` refuses the channel-major and cascaded reductions.
+            NormalizationReduction::Native
+            | NormalizationReduction::ChannelMajor { .. }
+            | NormalizationReduction::Cascaded => (
+                ReduceOrder::Auto,
+                self.offset.is_none() && self.groups.is_none(),
+            ),
         };
         let gain = match &self.weight {
             None => Gain::Unit,
             Some(weight) if round_before_gain => Gain::Rounded(weight.as_ref()),
             Some(weight) => Gain::Float(weight.as_ref(), self.offset.unwrap_or(0.0)),
         };
-        let groups = match self.reduction {
-            NormalizationReduction::Native | NormalizationReduction::ChannelMajor { .. } => {
-                self.groups
-            }
-            _ => None,
-        };
-        rms(input, gain, groups, self.epsilon, order, context)
+        rms(input, gain, self.groups, self.epsilon, order, context)
     }
 }
