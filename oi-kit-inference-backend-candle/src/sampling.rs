@@ -36,7 +36,7 @@ impl TextSamplingNative<CandleContext> for CandleContext {
         match *group {}
     }
     fn exchange_sampled_token(
-        _: Option<u32>,
+        _: oi_kit_inference_core::backend::SampledTokenContribution<u32>,
         _: usize,
         group: &Infallible,
         _: &oi_kit_inference_core::communication::CommunicationAuthority,

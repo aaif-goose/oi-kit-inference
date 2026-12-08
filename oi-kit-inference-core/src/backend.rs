@@ -3066,6 +3066,82 @@ pub trait CommittedTokenReadback<T, C, Queue: ?Sized, E> {
     fn committed_block(tokens: &[C], queue: &Queue) -> Result<Vec<u32>, E>;
 }
 
+/// One member's part in the exchange of a sampled token.
+///
+/// The sampling rank always enters the exchange, also when it could not
+/// select a token, so the other members receive its outcome instead of
+/// waiting for a token that never comes.
+#[derive(Debug)]
+pub enum SampledTokenContribution<S> {
+    /// The sampling rank selected this token.
+    Sampled(S),
+    /// The sampling rank could not select a token for this reason.
+    Failed(crate::BackendFailureKind),
+    /// This member receives the sampling rank's outcome.
+    Receive,
+}
+
+/// The partition's sampling rank could not select the token that this
+/// member received in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("sampling rank {rank} could not select a token ({kind:?})")]
+pub struct SampledTokenFailure {
+    rank: usize,
+    kind: crate::BackendFailureKind,
+}
+
+impl SampledTokenFailure {
+    /// Records the sampling rank and the classification of its failure.
+    pub const fn new(rank: usize, kind: crate::BackendFailureKind) -> Self {
+        Self { rank, kind }
+    }
+
+    /// Member that failed to select the token.
+    pub const fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// Classification of the sampling rank's failure.
+    pub const fn kind(&self) -> crate::BackendFailureKind {
+        self.kind
+    }
+
+    /// Small integer for a transport that carries the failure as a number.
+    pub const fn kind_code(kind: crate::BackendFailureKind) -> u32 {
+        use crate::BackendFailureKind as Kind;
+        match kind {
+            Kind::Busy => 1,
+            Kind::InvalidSession => 2,
+            Kind::ResourceExhausted => 3,
+            Kind::Unsupported => 4,
+            Kind::InvalidInput => 5,
+            Kind::Io => 6,
+            _ => 0,
+        }
+    }
+
+    /// Inverse of [`Self::kind_code`]; an unknown code is reported as `Other`.
+    pub const fn from_kind_code(rank: usize, code: u32) -> Self {
+        use crate::BackendFailureKind as Kind;
+        let kind = match code {
+            1 => Kind::Busy,
+            2 => Kind::InvalidSession,
+            3 => Kind::ResourceExhausted,
+            4 => Kind::Unsupported,
+            5 => Kind::InvalidInput,
+            6 => Kind::Io,
+            _ => Kind::Other,
+        };
+        Self { rank, kind }
+    }
+}
+
+impl oi_kit_inference_nn::ClassifiedError for SampledTokenFailure {
+    fn failure_kind(&self) -> crate::BackendFailureKind {
+        self.kind
+    }
+}
+
 /// Numerical and completion mechanisms for sampling an admitted text submission.
 pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
     /// Native cancellation behavior for an outstanding text submission.
@@ -3099,9 +3175,12 @@ pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
         group: &<Self::TextValues as NativeTextValues>::Group,
     ) -> (usize, usize);
 
-    /// Broadcasts exactly one selected token on the admitted group.
+    /// Broadcasts the outcome of member `rank`'s selection on the admitted
+    /// group. Every member returns the selected token, or, when `rank`
+    /// contributed [`SampledTokenContribution::Failed`], a failure whose
+    /// source is a [`SampledTokenFailure`] with that classification.
     fn exchange_sampled_token(
-        token: Option<Self::Sample>,
+        contribution: SampledTokenContribution<Self::Sample>,
         rank: usize,
         group: &<Self::TextValues as NativeTextValues>::Group,
         authority: &crate::communication::CommunicationAuthority,
