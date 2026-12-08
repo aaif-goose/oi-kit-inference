@@ -462,6 +462,7 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
     media: MediaFeatureAvailability,
 ) -> ModelInspectionOutcome {
     let descriptor = inspection.architecture_plan().architecture_descriptor();
+    let draft_layers = crate::preparation_selection::qwen4_embedded_head_layers(&inspection);
     let capabilities = architecture_capabilities(&inspection).and_then(|capabilities| {
         let capacity = inspection
             .architecture_plan()
@@ -473,15 +474,14 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
             .transpose()
             .map_err(|error| PreparationSelectionError::PredictionProjection(error.into()))?
             .map_or_else(
-                || {
-                    crate::preparation_selection::qwen4_gguf_embedded_draft_capacity(&inspection)
-                        .unwrap_or_else(|| capabilities.embedded_draft_layers().unwrap_or(0))
+                || match draft_layers {
+                    Some(layers) => crate::prediction_extension::qwen4_draft_capacity(layers),
+                    None => capabilities.embedded_draft_layers().unwrap_or(0),
                 },
                 |capacity| capacity.get(),
             );
         Ok((capabilities, capacity))
     });
-    let draft_layers = crate::preparation_selection::qwen4_gguf_embedded_head_layers(&inspection);
     let (capabilities, embedded_capacity) = match capabilities {
         Ok(capabilities) => capabilities,
         Err(error) => {

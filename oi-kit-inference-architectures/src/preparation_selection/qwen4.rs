@@ -539,40 +539,25 @@ pub(crate) struct AdmittedTarget {
     embedded: Option<EmbeddedHead>,
 }
 
-/// Draft capacity of the head embedded in an admitted GGUF target: zero
-/// without a head, or when the head or the target is refused.
-pub(super) fn embedded_draft_capacity(
-    inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
-) -> usize {
-    normalized_target(inspection)
-        .ok()
-        .and_then(|admitted| admitted.embedded.clone()?.ok())
-        .and_then(|head| {
-            let layers = head.header_plan().configuration().prediction.as_ref()?;
-            Some(crate::prediction_extension::qwen4_draft_capacity(
-                layers.layers.len(),
-            ))
-        })
-        .unwrap_or(0)
-}
-
-/// Layers of the head embedded in an admitted GGUF target: zero without a
-/// head, or when the head is refused. `None` when the target is refused.
+/// Layers of the prediction head admitted with a Qwen4 target: the head a
+/// SafeTensors configuration declares or a GGUF target embeds, zero without
+/// one or when the head is refused. `None` when the target is refused.
 pub(super) fn embedded_head_layers(
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
 ) -> Option<usize> {
     let admitted = normalized_target(inspection).ok()?;
-    Some(
-        admitted
-            .embedded
-            .clone()
-            .and_then(Result::ok)
-            .and_then(|head| {
-                let prediction = head.header_plan().configuration().prediction.as_ref()?;
-                Some(prediction.layers.len())
-            })
-            .unwrap_or(0),
-    )
+    let layers = |config: &crate::qwen4_exp::config::Config| {
+        config
+            .prediction
+            .as_ref()
+            .map_or(0, |prediction| prediction.layers.len())
+    };
+    Some(match &admitted.embedded {
+        Some(head) => head
+            .as_ref()
+            .map_or(0, |head| layers(head.header_plan().configuration())),
+        None => layers(admitted.target.configuration()),
+    })
 }
 impl std::fmt::Debug for AdmittedTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
