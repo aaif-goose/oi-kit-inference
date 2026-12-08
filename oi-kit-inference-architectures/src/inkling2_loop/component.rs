@@ -345,6 +345,10 @@ pub(crate) fn routed_requirements(
         .union(Operators::SOFTMAX_AXIS)
         .union(Operators::TANH);
     operators = operators.union(Operators::TO_F32_VEC);
+    // Local layers use static value convolutions with channel-major RMS during BF16 prefill.
+    if text.arithmetic() == super::DecoderArithmetic::Bfloat16 && !text.local_layer_ids.is_empty() {
+        operators = operators.union(Operators::CHANNEL_MAJOR_RMS);
+    }
     if image {
         operators = operators.union(
             super::kernel::vision_normalization(inspection).required_operator_capabilities(),
