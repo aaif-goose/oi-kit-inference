@@ -8,7 +8,8 @@ independent references in [Candle CPU and Metal acceptance](candle-cpu-validatio
 which pins the SmolLM2 and Qwen3 artifacts used here.
 
 Every result below was measured with the code of the commit that adds
-this document, on two AMD Radeon AI PRO R9700 cards (gfx1201, wavefront
+this document (the chunk-boundary results with the commit that adds
+their test), on two AMD Radeon AI PRO R9700 cards (gfx1201, wavefront
 size 32) under Linux 7.3.4 (Debian's 7.3.4-1~bpo13+1 source and
 configuration, built with `CONFIG_HSA_AMD_P2P` enabled), once with each
 of the ROCm SDK releases 10.2.0 and 7.14.0. Both cards are the same
@@ -39,29 +40,28 @@ passage without a template:
 
 ## Criteria
 
-Each comparison runs a greedy controlled generation on both backends and
-captures `model.logits` as a full tensor at every prefill position and
-after every cached decode input, then compares the rows position by
-position. Applied as acceptance criteria:
+Limits are declared per class of model file before measuring and are not
+fitted to measured values afterwards; a measured value beyond its limit is
+a failed criterion and is reported as such. Greedy tokens and argmax
+agreement are reported, not gated: two computations within any limit can
+still pick different winners where the two best scores are within the
+limit of each other.
 
-- Greedy tokens equal Candle's for every checkpoint and prompt.
-- F32 checkpoints: every score within an absolute `5e-4` of Candle's (the
-  repository's F32 tolerance).
+Two comparisons are made. Against Candle CPU, `model.logits` is captured as
+a full tensor at every prefill position and after every cached decode
+input of a greedy controlled generation on both backends, and the rows are
+compared position by position:
 
-Measured and reported, but not met by whole models and therefore not used
-as a gate:
+| Class | Declared per-row limit against Candle | Result |
+| --- | --- | --- |
+| F32 SafeTensors | maximum absolute difference `5e-4` (the repository's F32 tolerance) | met |
+| BF16 SafeTensors | relative L2 `0.02`, cosine `0.999`, top-five overlap 4 (the repository's BF16 limits) | not met: 14 to 26 of 30 to 40 rows |
+| Packed GGUF | none: the two backends run different arithmetics (below) | reported only |
 
-- The repository's fixed BF16 limits (per row relative L2 at most `0.02`,
-  cosine similarity at least `0.999`, top-five overlap at least four),
-  applied to BF16 checkpoints and GGUF files against Candle's run of the
-  same file.
-- For BF16, a limit derived from Candle's own BF16 error against the
-  exactly widened F32 model, proposed as the BF16 criterion: per layer,
-  ROCm's relative error against the F32 model at most 1.1 times Candle's;
-  the mean score-row error against the F32 model at most 1.5 times
-  Candle's; the argmax equal to the F32 model's wherever its margin
-  between the two best scores exceeds two BF16 steps. The section below
-  gives the measured values.
+Within ROCm, the same prefix is scored through different prompt chunkings
+on one card with one SDK; F32 and packed GGUF files are gated on declared
+limits, BF16 files are measured and reported without a bound. Limits and
+results are in [Chunk boundaries](#chunk-boundaries).
 
 ## Greedy tokens
 
@@ -105,13 +105,19 @@ and Q6_K blocks with activations first quantized to 8-bit blocks, as
 llama.cpp does (on x86-64 with AVX2 the Q4_K and Q6_K products also sum
 in llama.cpp's order), while ROCm multiplies the F32 activations with the
 exactly decoded weights. Their rows are therefore reported without a
-gate; their tokens are equal.
+limit; their greedy tokens are equal.
 
 ## BF16 against the widened F32 model
 
-Score rows of the BF16 checkpoint on ROCm and on Candle, each against
-Candle's run of the exactly widened F32 checkpoint on the same token
-sequence:
+Three limits derived from Candle's own BF16 error against the exactly
+widened F32 model were proposed for BF16 after the fixed limits above had
+been measured, and are therefore reported, not gated: per layer, ROCm's
+relative error against the F32 model at most 1.1 times Candle's; the mean
+score-row error at most 1.5 times Candle's; the argmax equal to the F32
+model's wherever its margin between the two best scores exceeds two BF16
+steps. Score rows of the BF16 checkpoint on ROCm and on Candle, each
+against Candle's run of the exactly widened F32 checkpoint on the same
+token sequence:
 
 | Model | SDK | Rows | Candle BF16 mean rel L2 | ROCm BF16 mean rel L2 | Ratio | Rows with F32 margin above two BF16 steps | ROCm argmax equal there |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -142,8 +148,7 @@ layer outputs come within 7e-4 to 9e-3 of the F32 model while ROCm's stay
 near 5e-3 to 6.5e-2, ratios of 1.27 to 7.3 for layers 11 to 29 (and
 1.10 at layer 3); the logits' ratio is 1.28. Single intermediate points
 also exceed 1.1 where Candle's own error is small. The per-layer limit is
-therefore not met as proposed, and none of the three derived limits is
-used as a gate.
+therefore not met as proposed.
 
 The SmolLM2-135M difference between the SDKs comes from hipBLASLt, whose
 summation order is not documented (see the backend README): the two
@@ -172,6 +177,88 @@ prefill):
 | 11 | 16.9 | 131.8 | 18.0 |
 | 20 | 110.4 | 235.2 | 110.5 |
 | 29 | 358.6 | 449.3 | 353.9 |
+
+## Chunk boundaries
+
+ROCm's results depend on how many rows an invocation processes: products
+of two or more rows run in hipBLASLt, whose summation order depends on the
+row count, one-row products and one-query attention (decode steps) sum
+differently from many-row products and composed attention (prompt
+chunks), and packed GGUF products of 1 to 8 rows run a direct kernel
+while products of more rows decode the weight and run hipBLASLt. The same
+prefix therefore gets different scores under different prompt chunkings,
+and `PrefillChunkPolicy::Automatic` chooses the chunk from free memory, so
+a caller who leaves the setting alone is exposed to the difference too.
+
+The ignored test `oi-kit-inference/tests/rocm_chunk_boundaries.rs`
+measures it through the facade. It encodes a fixed English passage with
+the model's tokenizer, takes its first 40 tokens as the prefix and the
+next 4 as a continuation, and scores the prefix under five schedules, each
+from a reset session: one prompt pass; chunks of 9 (9, 9, 9, 9, 4 rows);
+chunks of 8; chunks of 1; and a 36-token prompt pass whose last four
+prefix tokens are then fed as cached one-token steps. The continuation is
+then forced through every schedule's cache. Every schedule thus yields
+`model.logits` rows for the same 43 positions, and the test asserts the
+row count of every invocation from the capture geometry. All five
+schedules are compared pairwise, position by position, over the complete
+vocabulary. Separately, 16 free-running greedy tokens are generated after
+each schedule's prefix; greedy agreement, argmax agreement at the 43
+positions and the top-two margins wherever the winner differs are
+printed, not asserted.
+
+Limits per row, for any two schedules on one card with one SDK, fixed in
+the test before the first measurement:
+
+| Class | Limit | Derivation |
+| --- | --- | --- |
+| F32 SafeTensors | maximum absolute difference `5e-4` | Only the order of F32 sums differs. Reordering a sum of `K` terms changes it by about `sqrt(K) * 2^-24` times the sum of the terms' magnitudes (`K` at most 4,608 here, about `4e-6` relative) and errors propagate through the layers, so no finite worst case applies; the repository's F32 tolerance for implementations that differ in summation order is used. |
+| BF16 SafeTensors | none declared; reported against relative L2 `0.02`, cosine `0.999`, top-five overlap 4 | Every operation rounds to BF16 (one step is `2^-8` = 0.4% relative); a changed order moves a result by one step where it lies near a rounding boundary. The repository's BF16 limits (about five steps over the whole row) were declared first and are not met (below), so the test reports rows against them and gates only the row counts and positions. |
+| Packed GGUF | maximum absolute difference `5e-4` | Every packed weight is decoded exactly to F32 and multiplied with F32 activations, so the arithmetic is F32 and only the order differs, as for F32. |
+
+The limits are for the backend's one arithmetic; the test takes the
+arithmetic as a parameter, so a second arithmetic gets its own declared
+limits. Results, the largest difference over the ten pairs of schedules
+and 43 positions; the two cards gave identical results for every
+checkpoint and SDK; the margin is the limit divided by the measured
+maximum:
+
+| Checkpoint | SDK | Max abs | Max rel L2 | Min cosine | Min top-5 | Row pairs beyond limit | Margin | Argmax equal | Greedy tokens equal |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SmolLM2-135M F32 | 10.2.0 | 1.77e-04 | 1.15e-05 | 1.000000 | 5 | 0/430 | 2.8 | 43/43 | 16/16 |
+| SmolLM2-135M F32 | 7.14.0 | 9.82e-05 | 1.06e-05 | 1.000000 | 5 | 0/430 | 5.1 | 43/43 | 16/16 |
+| MiniCPM5-1B F32 | 10.2.0 | 7.15e-05 | 3.61e-06 | 1.000000 | 5 | 0/430 | 7.0 | 43/43 | 16/16 |
+| MiniCPM5-1B F32 | 7.14.0 | 1.20e-04 | 9.17e-06 | 1.000000 | 5 | 0/430 | 4.2 | 43/43 | 16/16 |
+| SmolLM2-135M BF16 | 10.2.0 | 0.938 | 0.102 | 0.995162 | 4 | 138/430 | reported | 39/43 | 9/16 |
+| SmolLM2-135M BF16 | 7.14.0 | 0.781 | 0.0912 | 0.996114 | 4 | 111/430 | reported | 41/43 | 9/16 |
+| MiniCPM5-1B BF16 | 10.2.0 | 0.500 | 0.0434 | 0.999453 | 4 | 8/430 | reported | 41/43 | 0/16 |
+| MiniCPM5-1B BF16 | 7.14.0 | 0.406 | 0.0273 | 0.999752 | 4 | 16/430 | reported | 41/43 | 0/16 |
+| SmolLM2-135M Q8_0 | 10.2.0 | 1.07e-04 | 6.43e-06 | 1.000000 | 5 | 0/430 | 4.7 | 43/43 | 16/16 |
+| SmolLM2-135M Q8_0 | 7.14.0 | 8.58e-05 | 8.39e-06 | 1.000000 | 5 | 0/430 | 5.8 | 43/43 | 16/16 |
+| SmolLM2-135M Q4_K_M | 10.2.0 | 8.20e-05 | 4.04e-06 | 1.000000 | 5 | 0/430 | 6.1 | 43/43 | 16/16 |
+| SmolLM2-135M Q4_K_M | 7.14.0 | 2.40e-04 | 1.38e-05 | 1.000000 | 5 | 0/430 | 2.1 | 43/43 | 16/16 |
+| Qwen3-0.6B Q4_K_M | 10.2.0 | 7.20e-05 | 4.09e-06 | 1.000000 | 5 | 0/430 | 6.9 | 43/43 | 16/16 |
+| Qwen3-0.6B Q4_K_M | 7.14.0 | 1.13e-04 | 7.65e-06 | 1.000000 | 5 | 0/430 | 4.4 | 43/43 | 16/16 |
+
+Argmax and greedy columns give the smallest count over the pairs; for
+BF16 the row-pair column counts rows beyond the repository's BF16 limits.
+F32 and packed GGUF files meet their limit with every argmax and every
+greedy token equal.
+
+BF16 files do not meet the repository's BF16 limits across prompt
+schedules. The differences do not arise at the eight-row product
+threshold: chunks of 9 and of 8 gave bit-identical rows in all cases but
+one (MiniCPM5-1B with SDK 10.2.0, relative L2 up to `0.0167`). They arise
+between a pass over many rows and passes over few: the 40-row prompt pass
+against chunks of 9 or 8 (relative L2 up to `0.062`), and most of all
+against one-token steps (up to `0.10` for chunks of 1). Every changed
+argmax is at a tie within two BF16 steps (one schedule's two best scores
+equal or one step apart, the other's at most `0.125` apart), and greedy
+output differs between schedules, on MiniCPM5-1B from the first generated
+token. The cause is not yet established; the likely one is the BF16
+residual stream, which rounds the differently ordered sums of each layer
+and carries the differences forward (upstream issue #213 proposes an F32
+residual stream). Which bound across schedules is appropriate for BF16 is
+an open question, so BF16 rows are reported and not gated.
 
 ## Execution control
 
@@ -235,7 +322,8 @@ loading admits, on both cards with both SDKs.
   wavefront 32) was available. Products that run in hipBLASLt (prompt
   processing) depend on the device and the library version by design.
 - Context length: the score comparisons cover prompts of up to 37 tokens
-  (the greedy cases up to 38) and four generated tokens. Longer contexts are covered only by
+  (the greedy cases up to 38, the chunk boundaries 40) and four generated
+  tokens. Longer contexts are covered only by
   comparisons of single operators, decoder layers and caches with Candle
   on generated inputs, not by released checkpoints.
 - Formats: the released GGUF files here hold Q8_0, Q5_0, Q4_K and Q6_K
@@ -256,6 +344,12 @@ loading admits, on both cards with both SDKs.
   bounded host wait that turns such a stall into a failed stream was
   exercised with a kernel spinning past a one-second bound, not with a
   real stall.
+- Chunk boundaries: one 40-token prefix per checkpoint and chunks of 1, 8,
+  9 and the whole prompt; the schedules are compared with each other, and
+  only the whole-prompt schedule with Candle (above).
+- BF16 across prompt schedules: no bound is declared and the repository's
+  BF16 limits are not met (see [Chunk boundaries](#chunk-boundaries)); the
+  cause is not established.
 - Performance is not part of this acceptance.
 
 ## Reproduce
@@ -274,3 +368,18 @@ after the prompt IDs above (one token for MiniCPM5-1B), and observe
 decode step. Compare the generated IDs and every captured row with the
 limits above; for BF16 checkpoints repeat the Candle run on the widened
 checkpoint and compare both BF16 runs with it.
+
+The chunk-boundary measurement is the ignored test above; each variable
+names one checkpoint of its class (a directory for SafeTensors, the file
+for GGUF), and a test whose variable is unset reports the skip and
+passes:
+
+```sh
+ROCM_PATH=/opt/rocm OI_KIT_INFERENCE_ROCM_DEVICE=gpu:0 \
+OI_KIT_INFERENCE_ROCM_F32_CHECKPOINT=SmolLM2-135M-Instruct-F32 \
+OI_KIT_INFERENCE_ROCM_BF16_CHECKPOINT=SmolLM2-135M-Instruct \
+OI_KIT_INFERENCE_ROCM_GGUF_CHECKPOINT=SmolLM2-135M-Instruct-Q4_K_M.gguf \
+cargo test --release -p oi-kit-inference --no-default-features \
+  --features rocm,tensor-capture --test rocm_chunk_boundaries \
+  -- --ignored --test-threads=1 --nocapture
+```

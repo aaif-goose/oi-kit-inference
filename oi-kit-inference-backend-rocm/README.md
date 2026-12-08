@@ -113,7 +113,9 @@ share a launch. The limits:
 - The default prefill chunk (`PrefillChunkPolicy::Automatic`) is chosen
   from the free device and host memory, so prompt results can change
   with the memory available; `PrefillChunkPolicy::Bounded` fixes the
-  chunking.
+  chunking. How far a prefix's scores move between chunkings is measured
+  per class of model file in
+  [ROCm acceptance](../doc/rocm-validation.md#chunk-boundaries).
 - `exp`, `tanh`, `log` and `erf` come from the SDK's device math library,
   so results can change with the SDK.
 
@@ -173,8 +175,12 @@ Qwen3-0.6B (Q4_K_M GGUF) and MiniCPM5-1B, and F32 scores agree within an
 absolute `5e-4`. Whole BF16 models do not meet the fixed BF16 limits
 against Candle (relative L2 0.02, cosine 0.999), and GGUF scores differ
 from Candle's because Candle quantizes the activations of its block
-products; the document reports both, and the measured BF16 error next to
-Candle's own error against the widened F32 model, without using them as
-a gate. Target-only speculative batches (`SpeculativeDraft::Target`),
-which settle every step through the verification path, produce Candle's
-tokens and step observations on four of these checkpoints.
+products; the document reports both as such, and the measured BF16 error
+next to Candle's own error against the widened F32 model. Within ROCm,
+the same prefix scored under different prompt chunkings stays within
+`5e-4` for F32 and packed GGUF files, while BF16 files exceed the
+repository's BF16 limits (up to 0.10 relative L2) and are reported
+without a bound. Target-only speculative
+batches (`SpeculativeDraft::Target`), which settle every step through the
+verification path, produce Candle's tokens and step observations on four
+of these checkpoints.

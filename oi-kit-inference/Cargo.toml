@@ -284,6 +284,11 @@ path = "tests/chunked_prefill.rs"
 required-features = ["mlx"]
 
 [[test]]
+name = "rocm_chunk_boundaries"
+path = "tests/rocm_chunk_boundaries.rs"
+required-features = ["rocm", "tensor-capture"]
+
+[[test]]
 name = "input_transfer"
 path = "tests/input_transfer.rs"
 required-features = ["mlx"]
