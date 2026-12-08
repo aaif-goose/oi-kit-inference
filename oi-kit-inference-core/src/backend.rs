@@ -3068,40 +3068,42 @@ pub trait CommittedTokenReadback<T, C, Queue: ?Sized, E> {
 
 /// One member's part in the exchange of a sampled token.
 ///
-/// The sampling rank always enters the exchange, also when it could not
-/// select a token, so the other members receive its outcome instead of
-/// waiting for a token that never comes.
+/// Every member always enters the exchange, also when it could not set up
+/// its sampling step or the sampling rank could not select a token, so the
+/// other members receive that failure instead of waiting for a member that
+/// never comes.
 #[derive(Debug)]
 pub enum SampledTokenContribution<S> {
     /// The sampling rank selected this token.
     Sampled(S),
-    /// The sampling rank could not select a token for this reason.
+    /// This member could not take its part in the step for this reason.
     Failed(crate::BackendFailureKind),
     /// This member receives the sampling rank's outcome.
     Receive,
 }
 
-/// The partition's sampling rank could not select the token that this
-/// member received in its place.
+/// A member of the partition's sampling group could not take its part in
+/// the exchange of a sampled token: the sampling rank could not select it,
+/// or a member could not set up its sampling step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("sampling rank {rank} could not select a token ({kind:?})")]
+#[error("sampling group member {rank} could not take its part in the token exchange ({kind:?})")]
 pub struct SampledTokenFailure {
     rank: usize,
     kind: crate::BackendFailureKind,
 }
 
 impl SampledTokenFailure {
-    /// Records the sampling rank and the classification of its failure.
+    /// Records the failed member and the classification of its failure.
     pub const fn new(rank: usize, kind: crate::BackendFailureKind) -> Self {
         Self { rank, kind }
     }
 
-    /// Member that failed to select the token.
+    /// Member that failed.
     pub const fn rank(&self) -> usize {
         self.rank
     }
 
-    /// Classification of the sampling rank's failure.
+    /// Classification of the member's failure.
     pub const fn kind(&self) -> crate::BackendFailureKind {
         self.kind
     }
@@ -3238,10 +3240,12 @@ pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
         group: &<Self::TextValues as NativeTextValues>::Group,
     ) -> (usize, usize);
 
-    /// Broadcasts the outcome of member `rank`'s selection on the admitted
-    /// group. Every member returns the selected token, or, when `rank`
-    /// contributed [`SampledTokenContribution::Failed`], a failure whose
-    /// source is a [`SampledTokenFailure`] with that classification.
+    /// Exchanges the outcome of member `rank`'s selection on the admitted
+    /// group, with every member's contribution. Every member returns the
+    /// token that `rank` selected, or, when any member contributed
+    /// [`SampledTokenContribution::Failed`], a failure whose source is a
+    /// [`SampledTokenFailure`] for that member: `rank` when it failed, the
+    /// lowest failed member otherwise.
     fn exchange_sampled_token(
         contribution: SampledTokenContribution<Self::Sample>,
         rank: usize,

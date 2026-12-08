@@ -27,9 +27,12 @@ pub(super) enum StepFailure<E> {
 /// `samples` tells whether this member is the sampling rank. A receiving
 /// member passes the token it received to `received` before `finish`.
 ///
-/// A member whose selection failed reports that failure when the exchange
-/// delivered it, and [`StepFailure::Undelivered`] when the exchange itself
-/// failed, so a fenced communication authority is never hidden behind it.
+/// A member whose setup failed has no scope, but still enters the
+/// exchange with its failure, so no member waits for it, and every member
+/// fails in the same step. A member that failed reports its own failure
+/// when the exchange delivered it, and [`StepFailure::Undelivered`] when
+/// the exchange itself failed, so a fenced communication authority is
+/// never hidden behind it.
 pub(super) fn sample_and_exchange<S, E, Scope, T>(
     setup: Result<Scope, E>,
     samples: bool,
@@ -41,7 +44,17 @@ pub(super) fn sample_and_exchange<S, E, Scope, T>(
 where
     E: ClassifiedError + std::error::Error + 'static,
 {
-    let scope = setup.map_err(StepFailure::Report)?;
+    let scope = match setup {
+        Ok(scope) => scope,
+        Err(own) => {
+            return Err(match exchange(Contribution::Failed(own.failure_kind())) {
+                Err(communication) if !delivered(&communication) => {
+                    StepFailure::Undelivered { own, communication }
+                }
+                _ => StepFailure::Report(own),
+            });
+        }
+    };
     let (contribution, failure) = match samples.then(sample) {
         None => (Contribution::Receive, None),
         Some(Ok(token)) => (Contribution::Sampled(token), None),
@@ -141,11 +154,16 @@ mod tests {
                     std::io::Error::other("a member did not contribute before the deadline"),
                 ));
             }
-            match parts[SAMPLING] {
-                Some(Part::Sampled(token)) => Ok(token),
-                Some(Part::Failed(kind)) => Err(BackendFailure::classified(
-                    SampledTokenFailure::new(SAMPLING, kind),
-                )),
+            // The sampling member's failure first, then the lowest member's.
+            let failed = std::iter::once(SAMPLING)
+                .chain(0..parts.len())
+                .find_map(|member| match parts[member] {
+                    Some(Part::Failed(kind)) => Some(SampledTokenFailure::new(member, kind)),
+                    _ => None,
+                });
+            match (failed, parts[SAMPLING]) {
+                (Some(failure), _) => Err(BackendFailure::classified(failure)),
+                (None, Some(Part::Sampled(token))) => Ok(token),
                 _ => Err(BackendFailure::invalid_input("no token was contributed")),
             }
         }
@@ -362,5 +380,87 @@ mod tests {
             sampler.to_string().contains("selection failed"),
             "{sampler}"
         );
+    }
+
+    #[test]
+    fn sampling_setup_failure_reaches_every_member() {
+        let sampling = Member {
+            setup: Some(Kind::Io),
+            selection: Ok(42),
+        };
+        let outcomes = run_pair([RECEIVER, sampling]);
+        assert_prompt(&outcomes);
+        let receiver = reported(&outcomes[0]);
+        assert_eq!(
+            sampled_token_failure(receiver),
+            Some(SampledTokenFailure::new(SAMPLING, Kind::Io)),
+            "{receiver}"
+        );
+        assert_eq!(outcomes[0].received, None);
+        let sampler = reported(&outcomes[1]);
+        assert_eq!(sampler.kind(), Kind::Io);
+        assert!(sampler.to_string().contains("setup failed"), "{sampler}");
+        // Without a scope there is nothing to finish.
+        assert!(outcomes[1].finished.is_none());
+    }
+
+    #[test]
+    fn receiving_setup_failure_reaches_every_member() {
+        let receiver = Member {
+            setup: Some(Kind::ResourceExhausted),
+            selection: Ok(0),
+        };
+        let sampling = Member {
+            setup: None,
+            selection: Ok(42),
+        };
+        let outcomes = run_pair([receiver, sampling]);
+        assert_prompt(&outcomes);
+        let failure = SampledTokenFailure::new(0, Kind::ResourceExhausted);
+        // The selected token is not published: the sampling rank's step
+        // fails with the receiving rank's failure, as delivered.
+        let sampler = reported(&outcomes[1]);
+        assert_eq!(sampler.kind(), Kind::ResourceExhausted, "{sampler}");
+        assert_eq!(sampled_token_failure(sampler), Some(failure), "{sampler}");
+        let finished = outcomes[1]
+            .finished
+            .as_ref()
+            .expect("the scope is finished");
+        assert_eq!(
+            finished
+                .as_ref()
+                .err()
+                .and_then(|(_, delivered)| *delivered),
+            Some(failure)
+        );
+        let receiver = reported(&outcomes[0]);
+        assert_eq!(receiver.kind(), Kind::ResourceExhausted);
+        assert!(receiver.to_string().contains("setup failed"), "{receiver}");
+        assert!(outcomes[0].finished.is_none());
+        assert_eq!(outcomes[0].received, None);
+    }
+
+    #[test]
+    fn undelivered_setup_failure_surfaces_the_communication_error() {
+        let sampling = Member {
+            setup: Some(Kind::Io),
+            selection: Ok(42),
+        };
+        let outcome = run_member(&FakeExchange::default(), SAMPLING, sampling, |_, _, _| {
+            Err(failure(Kind::InvalidSession, "broadcast timed out"))
+        });
+        let Err(StepFailure::Undelivered { own, communication }) = &outcome.result else {
+            panic!(
+                "expected the communication failure, got {:?}",
+                outcome.result.as_ref().map(|_| ())
+            );
+        };
+        assert_eq!(own.kind(), Kind::Io, "{own}");
+        assert_eq!(
+            communication.kind(),
+            Kind::InvalidSession,
+            "{communication}"
+        );
+        assert!(outcome.finished.is_none());
     }
 }

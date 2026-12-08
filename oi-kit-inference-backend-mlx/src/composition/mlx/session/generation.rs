@@ -3,7 +3,7 @@
 use super::*;
 use oi_kit_inference_core::backend::{SampledTokenContribution, SampledTokenFailure};
 use oi_kit_inference_core::communication::{
-    BroadcastBackend, CommunicationAuthority, CommunicationOperation,
+    CommunicationAuthority, CommunicationOperation, SumReductionBackend,
 };
 use oi_kit_inference_core::BackendFailure;
 
@@ -26,10 +26,11 @@ pub(super) fn last_score_row(
         .transpose()
 }
 
-/// Status word of the exchanged `[status, payload]` value: the payload is
-/// the selected token or the kind code of the sampling rank's failure.
+/// Layout of the exchanged value, summed over the members: word `m` of the
+/// first `size` words is zero, or one plus the failure kind code of member
+/// `m`; the next word is one when the sampling rank selected a token, and
+/// the last word is that token.
 const EXCHANGED_TOKEN: f32 = 1.0;
-const EXCHANGED_FAILURE: f32 = 2.0;
 
 pub(super) fn exchange_sampled_token(
     contribution: SampledTokenContribution<MlxTensor>,
@@ -38,58 +39,68 @@ pub(super) fn exchange_sampled_token(
     authority: &CommunicationAuthority,
     stream: &Stream,
 ) -> Result<MlxTensor, Error> {
+    let size = group.size();
+    let width = size + 2;
     let local = match contribution {
-        SampledTokenContribution::Sampled(token) => safemlx::ops::concatenate_axis(
-            &[
-                Array::from_slice(&[EXCHANGED_TOKEN], &[1, 1]),
-                token
-                    .into_array()
-                    .reshape(&[1, 1], stream)?
-                    .as_dtype(Dtype::Float32, stream)?,
-            ],
-            1,
-            stream,
-        )?,
-        SampledTokenContribution::Failed(kind) => Array::from_slice(
-            &[
-                EXCHANGED_FAILURE,
-                SampledTokenFailure::kind_code(kind) as f32,
-            ],
-            &[1, 2],
-        ),
-        SampledTokenContribution::Receive => safemlx::ops::zeros::<f32>(&[1, 2], stream)?,
+        SampledTokenContribution::Sampled(token) => {
+            let mut words = vec![0.0; size + 1];
+            words[size] = EXCHANGED_TOKEN;
+            safemlx::ops::concatenate_axis(
+                &[
+                    Array::from_slice(&words, &[1, words.len() as i32]),
+                    token
+                        .into_array()
+                        .reshape(&[1, 1], stream)?
+                        .as_dtype(Dtype::Float32, stream)?,
+                ],
+                1,
+                stream,
+            )?
+        }
+        SampledTokenContribution::Failed(kind) => {
+            let mut words = vec![0.0; width];
+            words[group.rank()] = 1.0 + SampledTokenFailure::kind_code(kind) as f32;
+            Array::from_slice(&words, &[1, width as i32])
+        }
+        SampledTokenContribution::Receive => {
+            safemlx::ops::zeros::<f32>(&[1, width as i32], stream)?
+        }
     };
-    let operation = CommunicationOperation::Broadcast;
-    let submission = <crate::backend::nn::shared::MlxNeuralBackend as BroadcastBackend>::broadcast(
-        MlxTensor::from_array(local),
-        rank,
-        group,
-        stream,
-    )
-    .map_err(|error| authority.submission_failure(error, operation, None))
-    .map_err(BackendFailure::classified)?;
+    let operation = CommunicationOperation::AllReduceSum;
+    let submission =
+        <crate::backend::nn::shared::MlxNeuralBackend as SumReductionBackend>::all_reduce_sum(
+            MlxTensor::from_array(local),
+            group,
+            stream,
+        )
+        .map_err(|error| authority.submission_failure(error, operation, None))
+        .map_err(BackendFailure::classified)?;
     let value = authority
         .wait(submission, operation, None)
         .map_err(BackendFailure::classified)?
         .into_array();
-    // The completed broadcast is already evaluated; reading its status
-    // waits for nothing further.
-    let (status, payload) = {
+    // The completed exchange is already evaluated; reading its words waits
+    // for nothing further.
+    let (failure, selected) = {
         let evaluated = value.evaluated()?;
         let words = evaluated.as_slice::<f32>();
-        (words[0], words[1])
+        let failure = std::iter::once(rank)
+            .chain(0..size)
+            .find(|&member| words[member] != 0.0)
+            .map(|member| (member, (words[member] as u32).saturating_sub(1)));
+        (failure, words[size] == EXCHANGED_TOKEN)
     };
-    if status == EXCHANGED_FAILURE {
+    if let Some((member, code)) = failure {
         // The exchange completed and delivered the failure to every member:
-        // no token was produced and the token operation changed no model
+        // no token is published and the token operation changed no model
         // state, so its scope may settle without fencing the session.
         return Err(
-            BackendFailure::classified(SampledTokenFailure::from_kind_code(rank, payload as u32))
+            BackendFailure::classified(SampledTokenFailure::from_kind_code(member, code))
                 .with_model_state_preserved(true)
                 .into(),
         );
     }
-    if status != EXCHANGED_TOKEN {
+    if !selected {
         return Err(BackendFailure::invalid_input(format!(
             "sampling rank {rank} contributed no token to the exchange"
         ))
@@ -98,7 +109,7 @@ pub(super) fn exchange_sampled_token(
     Ok(MlxTensor::from_array(
         value
             .as_dtype(Dtype::Uint32, stream)?
-            .try_index_device((.., 1), stream)?,
+            .try_index_device((.., size as i32 + 1), stream)?,
     ))
 }
 
