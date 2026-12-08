@@ -1247,6 +1247,15 @@ fn qwen4_gguf_prediction_heads_resolve_embedded_or_from_a_head_only_file() {
     assert_eq!(capacity(&inspect(&plain, &request)), 0);
     let admitted = capacity(&inspect(&embedded, &request));
     assert!(admitted > 0, "embedded head reported no draft capacity");
+    // It also reports the head's physical depth.
+    assert_eq!(
+        inspect(&embedded, &request)
+            .report()
+            .resources
+            .embedded_draft_layers
+            .value(),
+        Some(&1)
+    );
     let outcome = inspect(&embedded, &embedded_drafting(admitted));
     assert!(outcome.report().is_loadable(), "{}", issues(&outcome));
     assert!(!inspect(&embedded, &embedded_drafting(admitted + 1))
