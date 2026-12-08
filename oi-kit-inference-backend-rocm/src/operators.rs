@@ -6,9 +6,10 @@
 //! converted up to it (the same values as widening both); when the weight
 //! is narrower, it is widened per call, which the context counts as an
 //! operand promotion: rounding the activation to the weight's dtype would
-//! round the activation and the product. Explicit F32 compute policies
-//! (`Compute`, `RowMajorAffine`, `ChannelMajorAffine`) require F32
-//! operands; with a narrower stored weight they widen it per call as well.
+//! round the activation and the product. An explicit F32 compute policy
+//! (`Compute`) requires F32 operands; with a narrower stored weight it
+//! widens it per call as well. The BF16 affine reductions
+//! (`RowMajorAffine`, `ChannelMajorAffine`) are refused at construction.
 //!
 //! Projections and embeddings declared over GGUF blocks hold the packed
 //! blocks and run the packed kernels on them, as F32 weights (see
