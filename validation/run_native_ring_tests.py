@@ -31,6 +31,7 @@ RING_TESTS = [
     "realtime::moshi_ring_tp2_synthetic_model_parity",
     "realtime::moshi_ring_tp2_schedule_disagreement_publishes_nothing",
     "row_parallel::native_row_parallel_agreement_tp2_rejects_failures_and_retries",
+    "sampling_failure::native_pipeline_sampling_failure_terminates_both_ranks",
 ]
 
 

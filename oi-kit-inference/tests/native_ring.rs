@@ -12,5 +12,7 @@ mod partition;
 mod realtime;
 #[path = "native_ring/row_parallel.rs"]
 mod row_parallel;
+#[path = "native_ring/sampling_failure.rs"]
+mod sampling_failure;
 #[path = "native_ring/workers.rs"]
 mod workers;
