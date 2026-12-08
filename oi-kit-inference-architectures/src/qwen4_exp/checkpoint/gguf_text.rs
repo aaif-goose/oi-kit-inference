@@ -573,7 +573,10 @@ impl GgufTextPlan {
         if products.iter().any(Option::is_none) {
             return Err(fail("GGUF projection geometry exceeds i32".into()));
         }
-        let parameters = Arc::new(super::schema::target_parameters(&config).map_err(fail)?);
+        let mut parameters = super::schema::target_parameters(&config).map_err(fail)?;
+        // GGML GET_ROWS emits F32 for floating and quantized vocabulary tables.
+        parameters.static_parameters.embedding.f32_lookup = true;
+        let parameters = Arc::new(parameters);
         let mut entries = entries(&parameters).map_err(fail)?;
         use_merged_rows(&mut entries, checkpoint).map_err(fail)?;
         // The published gate is [1,h]; accept its equivalent squeezed vector too.

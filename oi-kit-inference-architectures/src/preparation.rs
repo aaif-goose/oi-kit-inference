@@ -3,7 +3,7 @@
 use std::fmt::Display;
 
 use oi_kit_inference_checkpoint::schema::{GgufCheckpointPlan, SafetensorsCheckpointPlan};
-use oi_kit_inference_core::checkpoint::TensorCatalog;
+use oi_kit_inference_core::checkpoint::{TensorCatalog, TensorDtype};
 use oi_kit_inference_core::InputModalities;
 
 use crate::GgufArchitecture;
@@ -469,19 +469,23 @@ pub fn prepared_gguf_floating_state_dtype_source(
     };
     let source =
         resolve_gguf_floating_state_dtype_source(architecture.checkpoint(), parameter, tensors)?;
-    if let GgufModelConfig::Inkling2Loop(config) = architecture.model() {
-        use oi_kit_inference_core::checkpoint::TensorDtype;
-        let dtype = match config.text().arithmetic() {
+    let dtype = match architecture.model() {
+        GgufModelConfig::Qwen4Exp(plan) => plan
+            .text_plan()
+            .parameter_declaration()
+            .static_parameters
+            .floating_state_source(source.dtype()),
+        GgufModelConfig::Inkling2Loop(config) => match config.text().arithmetic() {
             crate::inkling2_loop::DecoderArithmetic::Bfloat16 => TensorDtype::Bf16,
             crate::inkling2_loop::DecoderArithmetic::OrderedFloat32 => TensorDtype::F32,
-        };
-        return Ok(FloatingStateDtypeSource::new(
-            source.parameter().into(),
-            source.checkpoint_tensor().into(),
-            dtype,
-        ));
-    }
-    Ok(source)
+        },
+        _ => return Ok(source),
+    };
+    Ok(FloatingStateDtypeSource::new(
+        source.parameter().into(),
+        source.checkpoint_tensor().into(),
+        dtype,
+    ))
 }
 
 /// Resolves the floating-state dtype source from one completely inspected artifact.

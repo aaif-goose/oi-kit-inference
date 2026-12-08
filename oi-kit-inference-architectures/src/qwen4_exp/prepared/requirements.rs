@@ -362,35 +362,31 @@ pub(super) fn target_requirements<
             );
         }
     }
-    let embedding = static_recipes["model.embed_tokens.weight"]
-        .infer(source)
-        .map_err(invalid)?;
-    let dtype = match (formats.get("model.embed_tokens.weight")?, embedding.dtype) {
-        (LinearFormat::Dense, oi_kit_inference_checkpoint::recipe::RecipeDtype::F32) => {
-            oi_kit_inference_core::checkpoint::TensorDtype::F32
-        }
-        (LinearFormat::Dense, oi_kit_inference_checkpoint::recipe::RecipeDtype::F16) => {
-            oi_kit_inference_core::checkpoint::TensorDtype::F16
-        }
-        (LinearFormat::Dense, oi_kit_inference_checkpoint::recipe::RecipeDtype::BF16) => {
-            oi_kit_inference_core::checkpoint::TensorDtype::Bf16
-        }
-        (LinearFormat::Dense, _) => {
-            return Err(invalid("target embedding must supply floating values"));
-        }
-        _ => match spec.limits.element {
-            oi_kit_inference_nn::TensorElementType::F32 => {
-                oi_kit_inference_core::checkpoint::TensorDtype::F32
-            }
-            oi_kit_inference_nn::TensorElementType::F16 => {
-                oi_kit_inference_core::checkpoint::TensorDtype::F16
-            }
-            oi_kit_inference_nn::TensorElementType::Bf16 => {
-                oi_kit_inference_core::checkpoint::TensorDtype::Bf16
-            }
-            _ => return Err(invalid("target state requires F16, BF16 or F32")),
-        },
+    use oi_kit_inference_checkpoint::recipe::RecipeDtype;
+    use oi_kit_inference_core::checkpoint::TensorDtype;
+    use oi_kit_inference_nn::TensorElementType;
+    let dtype = match spec.limits.element {
+        TensorElementType::F32 => TensorDtype::F32,
+        TensorElementType::F16 => TensorDtype::F16,
+        TensorElementType::Bf16 => TensorDtype::Bf16,
+        _ => return Err(invalid("target state requires F16, BF16 or F32")),
     };
+    if formats.get("model.embed_tokens.weight")? == LinearFormat::Dense {
+        let embedding = static_recipes["model.embed_tokens.weight"]
+            .infer(source)
+            .map_err(invalid)?;
+        let stored = match embedding.dtype {
+            RecipeDtype::F32 => TensorDtype::F32,
+            RecipeDtype::F16 => TensorDtype::F16,
+            RecipeDtype::BF16 => TensorDtype::Bf16,
+            _ => return Err(invalid("target embedding must supply floating values")),
+        };
+        if spec.static_parameters.floating_state_source(&stored) != dtype {
+            return Err(invalid(
+                "target state dtype differs from the embedding lookup",
+            ));
+        }
+    }
     let text = ReplicatedTextRequirements::new(
         spec.geometry_fingerprint(),
         spec.required_operators(),

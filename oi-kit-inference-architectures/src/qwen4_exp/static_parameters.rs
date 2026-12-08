@@ -4,6 +4,7 @@ use super::{
     residual::{mixer_spec, ResidualBoundary},
 };
 use crate::decoder::StaticModules;
+use oi_kit_inference_core::checkpoint::TensorDtype;
 use oi_kit_inference_nn::{
     residual_streams::GatedResidualSpec, DeclareLogicalParameters, EmbeddingSpec, Error,
     LinearFormatSpec, LinearSpec, LogicalParameterDeclaration, NeuralBackend, ParameterSpec,
@@ -22,6 +23,15 @@ pub struct StaticParameters {
     pub readout: GatedResidualSpec,
 }
 impl StaticParameters {
+    /// Floating state follows the token lookup activation selected for this artifact.
+    pub(crate) fn floating_state_source(&self, embedding_dtype: &TensorDtype) -> TensorDtype {
+        if self.embedding.f32_lookup {
+            TensorDtype::F32
+        } else {
+            embedding_dtype.clone()
+        }
+    }
+
     /// Declares geometry, identities, ownership and sharing without native resources.
     pub fn from_config(
         config: &Config,
