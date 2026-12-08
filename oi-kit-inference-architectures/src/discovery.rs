@@ -208,6 +208,19 @@ fn axes(width: usize) -> Vec<TensorAxis> {
     ]
 }
 
+/// Complete residual at a multi-stream decoder boundary, before collapse to hidden width.
+pub(crate) fn residual_stream_axes(hidden: usize, streams: usize) -> Vec<TensorAxis> {
+    let mut shape = axes(hidden);
+    shape.insert(
+        2,
+        TensorAxis {
+            name: "stream".into(),
+            dimension: SymbolicDimension::Known(streams),
+        },
+    );
+    shape
+}
+
 pub(crate) fn routing_intervention_point(
     node: &str,
     path: &str,
@@ -525,24 +538,43 @@ impl Builder {
         );
     }
 
-    fn block(&mut self, previous: &str, index: usize, path: &str, width: usize) -> String {
+    fn block_node(
+        &mut self,
+        previous: &str,
+        index: usize,
+        path: &str,
+        shape: &[TensorAxis],
+    ) -> String {
         let id = format!("decoder.layers.{index}");
         self.node(
             &id,
             ArchitectureNodeKind::DecoderBlock,
             None,
             Some(path),
-            Some(width),
+            None,
         );
-        self.get_mut(&id).layer_index = Some(index);
+        let node = self.get_mut(&id);
+        node.output_axes = Some(shape.to_vec());
+        node.layer_index = Some(index);
         self.decoder_execution(&id, index);
         self.edge(previous, &id, ArchitectureEdgeKind::Data);
+        id
+    }
+
+    fn block(
+        &mut self,
+        previous: &str,
+        index: usize,
+        path: &str,
+        shape: Vec<TensorAxis>,
+    ) -> String {
+        let id = self.block_node(previous, index, path, &shape);
         self.observation(
             &id,
             UnitObservation::Input.path(path),
             "Block input",
             ObservationDtype::Floating,
-            Some(axes(width)),
+            Some(shape.clone()),
             false,
         );
         self.observation(
@@ -550,7 +582,7 @@ impl Builder {
             UnitObservation::Output.path(path),
             "Block output including residual contributions",
             ObservationDtype::Floating,
-            Some(axes(width)),
+            Some(shape),
             false,
         );
         id

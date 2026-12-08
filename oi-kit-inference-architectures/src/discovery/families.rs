@@ -155,7 +155,7 @@ fn dense_with_deepstack<C: Config>(
     for (i, policy) in c.attention_schedule().iter().enumerate() {
         let scope = declaration.block_parameters(i);
         let path = format!("{root}.layers.{i}");
-        let block = g.block(&previous, i, &path, width);
+        let block = g.block(&previous, i, &path, axes(width));
         let (op, join) = g.sublayer(
             &block,
             &block,
@@ -461,7 +461,7 @@ pub(super) fn qwen_hybrid(g: &mut Builder, parsed: &crate::qwen::hybrid::ParsedH
     let mut previous = declared_static_input(g, statics);
     for (i, policy) in c.layer_schedule.iter().enumerate() {
         let path = format!("model.layers.{i}");
-        let block = g.block(&previous, i, &path, width);
+        let block = g.block(&previous, i, &path, axes(width));
         let linear = matches!(policy, HybridLayerPolicy::LinearAttention);
         let (op, join) = g.sublayer(
             &block,
@@ -856,7 +856,7 @@ pub(super) fn lfm2(g: &mut Builder, declaration: &crate::lfm2::Declaration) {
     let mut previous = declared_static_input(g, statics);
     for (i, scope) in declaration.blocks.iter().enumerate() {
         let path = format!("model.layers.{i}");
-        let block = g.block(&previous, i, &path, width);
+        let block = g.block(&previous, i, &path, axes(width));
         let conv = matches!(scope.mixer, M::Convolution(_));
         let (op, join) = g.sublayer(
             &block,
@@ -952,7 +952,7 @@ pub(super) fn lfm3(g: &mut Builder, declaration: &crate::lfm3::Declaration) {
     let mut previous = declared_static_input(g, statics);
     for (i, scope) in declaration.blocks.iter().enumerate() {
         let path = format!("model.layers.{i}");
-        let block = g.block(&previous, i, &path, width);
+        let block = g.block(&previous, i, &path, axes(width));
         let conv = matches!(scope.mixer, M::Convolution(_));
         let (op, join) = g.sublayer(
             &block,
@@ -1033,7 +1033,7 @@ pub(super) fn kimi(g: &mut Builder, declaration: &crate::kimi_linear::Declaratio
     let mut previous = declared_static_input(g, statics);
     for (i, scope) in declaration.blocks.iter().enumerate() {
         let path = format!("model.layers.{i}");
-        let block = g.block(&previous, i, &path, width);
+        let block = g.block(&previous, i, &path, axes(width));
         let kda = matches!(scope.mixer, M::Kda(_));
         let (op, join) = g.sublayer(
             &block,
@@ -1154,7 +1154,7 @@ pub(super) fn nemotron(g: &mut Builder, declaration: &crate::nemotron_h::Declara
     let mut previous = declared_static_input(g, statics);
     for (i, policy) in c.layer_schedule.iter().enumerate() {
         let path = format!("model.layers.{i}");
-        let block = g.block(&previous, i, &path, width);
+        let block = g.block(&previous, i, &path, axes(width));
         let (kind, field) = match policy {
             LayerPolicy::Mamba => (ArchitectureNodeKind::Mixer, "mamba"),
             LayerPolicy::SelfAttention(_) => (ArchitectureNodeKind::Attention, "attention"),
@@ -1246,7 +1246,7 @@ fn deepseek_v3(g: &mut Builder, c: &crate::deepseek::V3Args) {
     let mut previous = declared_static_input(g, statics);
     for i in 0..c.layer_schedule.len() {
         let path = format!("model.layers.{i}");
-        let block = g.block(&previous, i, &path, width);
+        let block = g.block(&previous, i, &path, axes(width));
         previous = deepseek_v3_unit(g, c, i, &path, &block);
     }
     declared_static_output(g, &previous, statics);
@@ -1346,26 +1346,12 @@ fn deepseek_v4(g: &mut Builder, c: &crate::deepseek::V4Args) {
         let attention_spec =
             crate::deepseek::v4_specs::attention_spec(c, i, &format!("{path}.attn"))
                 .expect("validated V4 attention declaration");
-        let block = g.block(&previous, i, &path, width);
-        let mut streams = axes(width);
-        streams.insert(
-            2,
-            TensorAxis {
-                name: "stream".into(),
-                dimension: SymbolicDimension::Known(c.hc_mult as usize),
-            },
-        );
-        g.descriptor
-            .observations
-            .points
-            .retain(|p| p.node_id != block);
-        g.interventions.retain(|p| p.node_id != block);
-        g.get_mut(&block).observation_paths.clear();
-        g.get_mut(&block).output_axes = Some(streams.clone());
-        for boundary in ["input", "output"] {
+        let streams = residual_stream_axes(width, c.hc_mult as usize);
+        let block = g.block_node(&previous, i, &path, &streams);
+        for boundary in [UnitObservation::Input, UnitObservation::Output] {
             g.component_observation(
                 &block,
-                format!("{path}.{boundary}"),
+                boundary.path(&path),
                 "Actual V4 residual streams at the block boundary",
                 streams.clone(),
             );
@@ -2252,14 +2238,9 @@ fn qwen4_exp(
     let statics = &declaration.static_parameters;
     let output = statics.output_projection();
     let hidden = statics.embedding.dimensions as usize;
-    let mut residual_axes = axes(hidden);
-    residual_axes.insert(
-        2,
-        TensorAxis {
-            name: "stream".into(),
-            dimension: SymbolicDimension::Known(statics.readout.geometry.streams() as usize),
-        },
-    );
+    let geometry = statics.readout.geometry;
+    let residual_axes =
+        residual_stream_axes(geometry.hidden_size() as usize, geometry.streams() as usize);
     let embedding = g.start(
         statics
             .embedding
@@ -2327,13 +2308,7 @@ fn qwen4_exp(
             );
             previous = id;
         }
-        let block = g.block(&previous, layer, &path, hidden);
-        g.get_mut(&block).output_axes = Some(residual_axes.clone());
-        for point in &mut g.descriptor.observations.points {
-            if point.node_id == block {
-                point.axes = Some(residual_axes.clone());
-            }
-        }
+        let block = g.block(&previous, layer, &path, residual_axes.clone());
         let mut input = block.clone();
         for (suffix, parameter) in [
             ("mixer", "attn_hyper_connection"),

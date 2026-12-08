@@ -154,15 +154,7 @@ fn head_coefficients(
 }
 
 fn stream_axes(head: &oi_kit_inference_nn::HyperHeadSpec) -> Vec<TensorAxis> {
-    let mut shape = axes(head.hidden_size as usize);
-    shape.insert(
-        2,
-        TensorAxis {
-            name: "stream".into(),
-            dimension: SymbolicDimension::Known(head.streams as usize),
-        },
-    );
-    shape
+    residual_stream_axes(head.hidden_size as usize, head.streams as usize)
 }
 
 fn stream_cycles(

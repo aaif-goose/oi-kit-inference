@@ -264,38 +264,24 @@ impl Declaration {
         readonly: bool,
         vocabulary: Option<i32>,
     ) {
-        use SymbolicDimension as D;
-        let mut axes = vec![
-            TensorAxis {
-                name: "batch".into(),
-                dimension: D::Batch,
-            },
-            TensorAxis {
-                name: "sequence".into(),
-                dimension: D::Sequence,
-            },
-        ];
-        if streams {
-            axes.push(TensorAxis {
-                name: "stream".into(),
-                dimension: D::Known(self.geometry.streams() as usize),
-            });
-        }
-        axes.push(TensorAxis {
-            name: if vocabulary.is_some() {
-                "vocabulary"
-            } else {
-                "hidden"
-            }
-            .into(),
-            dimension: D::Known(vocabulary.unwrap_or(self.geometry.hidden_size()) as usize),
-        });
-        let meaning = if streams {
-            "Complete uncollapsed residual streams"
-        } else if vocabulary.is_some() {
-            "Vocabulary projection"
+        let (axes, meaning) = if streams {
+            (
+                crate::discovery::residual_stream_axes(
+                    self.geometry.hidden_size() as usize,
+                    self.geometry.streams() as usize,
+                ),
+                "Complete uncollapsed residual streams",
+            )
+        } else if let Some(width) = vocabulary {
+            (
+                Self::sequence_axes("vocabulary", width),
+                "Vocabulary projection",
+            )
         } else {
-            "Collapsed hidden-width activation"
+            (
+                Self::sequence_axes("hidden", self.geometry.hidden_size()),
+                "Collapsed hidden-width activation",
+            )
         };
         self.tensor_point(
             path,
