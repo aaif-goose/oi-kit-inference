@@ -110,7 +110,7 @@ jobs:
             -p oi-kit-inference-codec -p oi-kit-inference-media -p oi-kit-inference-evaluation --features oi-kit-inference-architectures/image,oi-kit-inference-architectures/audio,oi-kit-inference-media/system-audio --timings
       - name: Test portable facade contracts
         if: matrix.suite == 'portable'
-        run: cargo test --locked -p oi-kit-inference --no-default-features --test portable_facade --test backend_conformance
+        run: cargo test --locked -p oi-kit-inference --no-default-features --test portable_facade --test backend_conformance --test metadata_forecast
       - name: Check portable recommendation APIs and CLI
         if: matrix.suite == 'portable'
         run: |
