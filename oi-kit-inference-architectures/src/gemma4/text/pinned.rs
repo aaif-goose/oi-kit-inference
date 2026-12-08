@@ -43,6 +43,7 @@ impl PerLayerSpec {
             let name = format!("{root}.embed_tokens_per_layer.weight");
             Some(Self {
                 embedding: EmbeddingSpec {
+                    f32_lookup: false,
                     vocabulary: args.vocab_size_per_layer_input.unwrap_or(args.vocab_size),
                     dimensions: combined,
                     weight: ParameterSpec::trainable(&name).map_err(Error::backend)?,
@@ -99,6 +100,7 @@ impl Declaration {
     fn build(args: &ModelArgs, root: &'static str, configured_gain: bool) -> Result<Self, Error> {
         let embedding_name = format!("{root}.embed_tokens.weight");
         let embedding = EmbeddingSpec {
+            f32_lookup: false,
             vocabulary: args.vocab_size,
             dimensions: args.hidden_size,
             weight: ParameterSpec::trainable(&embedding_name).map_err(Error::backend)?,

@@ -276,6 +276,8 @@ impl LinearOperator<CandleTensor> for CandleLinear {
 #[derive(Clone, Debug, Parameterized)]
 #[parameterized(tensor = "CandleTensor")]
 pub struct CandleEmbedding {
+    #[parameter(skip)]
+    f32_lookup: bool,
     weight: Parameter<CandleTensor>,
     #[parameter(skip)]
     packed: Option<PackedMatrix>,
@@ -310,6 +312,7 @@ impl CandleEmbedding {
             context,
         )?;
         Ok(Self {
+            f32_lookup: spec.f32_lookup,
             weight: Parameter::new(spec.weight, value),
             packed,
             words,
@@ -320,7 +323,7 @@ impl CandleEmbedding {
 
 impl EmbeddingOperator<CandleTensor> for CandleEmbedding {
     fn output_element_type(&self) -> Option<TensorElementType> {
-        (self.packed.is_some() || self.words.is_some() || self.block.is_some())
+        (self.f32_lookup || self.packed.is_some() || self.words.is_some() || self.block.is_some())
             .then_some(TensorElementType::F32)
             .or_else(|| self.weight.as_ref().element_type())
     }
@@ -370,7 +373,14 @@ impl EmbeddingOperator<CandleTensor> for CandleEmbedding {
         }
         match &self.packed {
             Some(packed) => packed.embed(input, weight, context),
-            None => weight.take_axis(input, 0, context),
+            None => {
+                let rows = weight.take_axis(input, 0, context)?;
+                if self.f32_lookup {
+                    rows.cast_float(TensorElementType::F32, context)
+                } else {
+                    Ok(rows)
+                }
+            }
         }
     }
 

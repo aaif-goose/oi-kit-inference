@@ -271,6 +271,42 @@ the single GGUF file as the artifact. Compare the final prefill row with
 generation, prepare the same chat with `prepare_controlled_chat`, start it
 with `start_controlled`, then call `step` once and `run` to completion.
 
+## Dense NVFP4 GGUF
+
+Candle CPU and [llama.cpp at `4f4b5b2619`](https://github.com/ggml-org/llama.cpp/tree/4f4b5b261909eadb92758631c13506a7291b0c87)
+load the same published GGUF bytes. The comparison covers every vocabulary
+score at the last prefill position and after three cached inputs. Both engines
+use prompt IDs `785,6722,315,9625,374`. Both checkpoints store BF16 vocabulary
+tables. Token lookup publishes F32 activations. The ordinary NVFP4 projections
+use dynamic Q8 activation blocks and apply the tensor's F32 `.scale` to the
+dot product. An optional scalar `.input_scale` records activation calibration.
+
+| Checkpoint and pinned revision | Vocabulary | Greedy IDs in both engines | Final prefill relative L2 | Maximum cached relative L2 | Minimum cosine | Minimum top-five overlap |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| [Qwen3-8B](https://huggingface.co/IwakuraRein/Qwen3-8B-NVFP4-GGUF/tree/0b76222197b1b57f4e02794a87822e8c808e7191) | 151,936 | `12095,13,576,6722` | 0.001744 | 0.001412 | 0.9999988 | 5/5 |
+| [OpenSCAD-Code-Qwen3.5-Preview](https://huggingface.co/prithivMLmods/OpenSCAD-Code-Qwen3.5-Preview-NVFP4-GGUF/tree/b3072929bc056bfd7340efbd26cf39163b4fe197) | 248,320 | `263,220,16,23` | 0.001019 | 0.001576 | 0.9999992 | 5/5 |
+
+The SHA-256 digests are
+`30df2121910c731ee5ff0ac92584febfd63e6a64f5e2cd2651b62bbda69d5625`
+for `Qwen3-8B-NVFP4.gguf` and
+`3d54e772edccbba4c0666bdd38868330f4f1a61757918e5f3817a095ea6fc39e`
+for `OpenSCAD-Code-Qwen3.5-Preview-NVFP4.gguf`. The latter runs through its text
+decoder with no media projector. The shared comparison requires relative L2
+at most 0.02, cosine similarity at least 0.999 and at least four of the top
+five vocabulary entries in common. The runner also requires every greedy ID
+to agree.
+
+Build the pinned llama.cpp on macOS arm64 with the Q8_0 build commands above,
+using `-DGGML_NATIVE=ON -DGGML_OPENMP=ON`. Compile the same
+`validation/gguf_reference.cpp` against that build. Set `artifact` to one of the
+GGUF files and `scores` to a temporary path ending in `.safetensors`.
+
+```sh
+"$GGUF_ROOT/gguf_reference" "$artifact" "$scores" 785,6722,315,9625,374 3 cpu --greedy-activations
+cargo run --release -p oi-kit-inference --no-default-features --features candle \
+  --example candle_gguf_reference -- "$artifact" "$scores"
+```
+
 ## Q4_K_M GGUF
 
 The [published SmolLM2-135M-Instruct Q4_K_M GGUF](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/blob/c6f2d396a5faa22c9722908d47e8da81a5d8cebc/SmolLM2-135M-Instruct-Q4_K_M.gguf)

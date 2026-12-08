@@ -2,6 +2,13 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use oi_kit_inference_checkpoint::schema::{
+    GgufCheckpointPlan, GgufTensorConstraint, GgufTypeConstraint, LinearCompanionConstraint,
+    LinearCompanionKind, TensorRole,
+};
+use oi_kit_inference_core::artifact::ArtifactError;
+use oi_kit_inference_gguf::GgmlType;
+
 use oi_kit_inference_checkpoint::validation::{validate_gguf_plan, CheckpointValidation};
 use oi_kit_inference_gguf::{Checkpoint, MetadataValue};
 
@@ -13,10 +20,15 @@ use crate::{
 pub(crate) fn resolve(
     architecture: GgufArchitecture,
     checkpoint: &Checkpoint,
-) -> Result<(GgufArchitecturePlan, CheckpointValidation), String> {
-    let (model, plan, validation, lfm2, lfm3, kimi, nemotron, dense, gpt_oss, qwen, k2) =
-        resolve_family(architecture, checkpoint)?;
-    let tensor_mapping = canonical_tensor_mapping(checkpoint, &model, &plan)?;
+) -> Result<(GgufArchitecturePlan, CheckpointValidation), ArtifactError> {
+    let (model, mut plan, validation, lfm2, lfm3, kimi, nemotron, dense, gpt_oss, qwen, k2) =
+        resolve_family(architecture, checkpoint).map_err(ArtifactError::InvalidArtifact)?;
+    if dense.is_some() || matches!(&model, GgufModelConfig::QwenHybrid(args) if !args.text.is_moe())
+    {
+        admit_dense_nvfp4(checkpoint, &mut plan)?;
+    }
+    let tensor_mapping = canonical_tensor_mapping(checkpoint, &model, &plan)
+        .map_err(ArtifactError::InvalidArtifact)?;
     let validation = validation.unwrap_or_else(|| validate_gguf_plan(checkpoint, &plan));
     Ok((
         GgufArchitecturePlan::new(
@@ -35,6 +47,107 @@ pub(crate) fn resolve(
         ),
         validation,
     ))
+}
+
+/// GGML's NVFP4 matrix dot applies a separately stored weight multiplier.
+fn admit_dense_nvfp4(
+    checkpoint: &Checkpoint,
+    plan: &mut GgufCheckpointPlan,
+) -> Result<(), ArtifactError> {
+    if !checkpoint
+        .tensors()
+        .any(|tensor| tensor.descriptor().ggml_type == GgmlType::NvFp4)
+    {
+        return Ok(());
+    }
+    let tensors = checkpoint
+        .tensors()
+        .map(|tensor| (tensor.descriptor().name.as_str(), tensor.descriptor()))
+        .collect::<HashMap<_, _>>();
+    for constraints in std::iter::once(&mut plan.common_tensors).chain(
+        plan.layout_groups
+            .iter_mut()
+            .flat_map(|group| &mut group.variants)
+            .map(|variant| &mut variant.tensors),
+    ) {
+        let mut companions = Vec::new();
+        for matrix in constraints
+            .iter()
+            .filter(|constraint| constraint.encoding.accepts(GgmlType::NvFp4))
+        {
+            let Some(weight) = std::iter::once(&matrix.key)
+                .chain(&matrix.aliases)
+                .find_map(|name| tensors.get(name.as_str()).copied())
+            else {
+                continue;
+            };
+            if weight.ggml_type != GgmlType::NvFp4 || weight.dimensions.len() != 2 {
+                continue;
+            }
+            if matrix.key == "token_embd.weight" {
+                // GGML GET_ROWS reads the block values directly. Its lookup table
+                // cannot use the scaled matrix projection contract below.
+                return Err(ArtifactError::UnsupportedGgufLookup {
+                    tensor: weight.name.clone(),
+                    encoding: weight.ggml_type,
+                });
+            }
+            let Some(prefix) = weight.name.strip_suffix(".weight") else {
+                continue;
+            };
+            for (suffix, required) in [("scale", true), ("input_scale", false)] {
+                let name = format!("{prefix}.{suffix}");
+                let actual = tensors.get(name.as_str());
+                if !required && actual.is_none() {
+                    continue;
+                }
+                let scalar = actual.filter(|tensor| {
+                    tensor.ggml_type == GgmlType::F32
+                        && tensor.dimensions.iter().all(|&axis| axis == 1)
+                });
+                let Some(scalar) = scalar else {
+                    if required
+                        && actual.is_some_and(|tensor| {
+                            tensor.ggml_type == GgmlType::F32
+                                && tensor.dimensions.first() == Some(&weight.dimensions[1])
+                                && tensor.dimensions[1..].iter().all(|&axis| axis == 1)
+                        })
+                    {
+                        return Err(ArtifactError::UnsupportedGgufRowScale {
+                            weight: weight.name.clone(),
+                            encoding: weight.ggml_type,
+                            scale: name,
+                            rows: weight.dimensions[1],
+                        });
+                    }
+                    return Err(ArtifactError::GgufMatrixScale {
+                        weight: weight.name.clone(),
+                        encoding: weight.ggml_type,
+                        scale: name,
+                        actual: actual.map(|t| (t.ggml_type, t.dimensions.clone())),
+                    });
+                };
+                let mut constraint = GgufTensorConstraint::required(
+                    name,
+                    vec![1; scalar.dimensions.len()],
+                    GgufTypeConstraint::Exact(GgmlType::F32),
+                );
+                if required {
+                    constraint.role = TensorRole::Companion;
+                    constraint.linear_companion = Some(LinearCompanionConstraint {
+                        primary: weight.name.clone(),
+                        kind: LinearCompanionKind::GlobalScale,
+                    });
+                } else {
+                    // Floating-input GGML block dots use their dynamic Q8 activation scale.
+                    constraint.role = TensorRole::ArtifactMetadata;
+                }
+                companions.push(constraint);
+            }
+        }
+        constraints.extend(companions);
+    }
+    Ok(())
 }
 
 fn canonical_tensor_mapping(
@@ -339,7 +452,9 @@ fn resolve_family(
             let args = crate::gemma2::model_args_from_gguf_catalog(checkpoint, &metadata)
                 .map_err(|e| e.to_string())?;
             let declaration = std::sync::Arc::new(
-                crate::decoder::DecoderDeclaration::new(&args).map_err(|e| e.to_string())?,
+                crate::decoder::DecoderDeclaration::new(&args)
+                    .map_err(|e| e.to_string())?
+                    .with_gguf_lookup(),
             );
             let plan = crate::gemma2::gguf_plan(&args, &declaration)?;
             dense = Some(declaration);
@@ -349,7 +464,9 @@ fn resolve_family(
             let args = crate::nanbeige::model_args_from_gguf_catalog(checkpoint, &metadata)
                 .map_err(|e| e.to_string())?;
             let declaration = std::sync::Arc::new(
-                crate::decoder::DecoderDeclaration::new(&args).map_err(|e| e.to_string())?,
+                crate::decoder::DecoderDeclaration::new(&args)
+                    .map_err(|e| e.to_string())?
+                    .with_gguf_lookup(),
             );
             let plan = crate::nanbeige::gguf_plan(&args, &declaration)?;
             dense = Some(declaration);
@@ -366,7 +483,9 @@ fn resolve_family(
                 ));
             }
             let declaration = std::sync::Arc::new(
-                crate::decoder::DecoderDeclaration::new(&args).map_err(|e| e.to_string())?,
+                crate::decoder::DecoderDeclaration::new(&args)
+                    .map_err(|e| e.to_string())?
+                    .with_gguf_lookup(),
             );
             let plan = crate::llama::gguf_plan(&args, &declaration)?;
             dense = Some(declaration);
@@ -393,7 +512,9 @@ fn resolve_family(
                 .map_err(|e| e.to_string())?;
             crate::k2_horizon::normalize_gguf_formats(&mut args, checkpoint)?;
             let declaration = std::sync::Arc::new(
-                crate::k2_horizon::Declaration::new(args.clone()).map_err(|e| e.to_string())?,
+                crate::k2_horizon::Declaration::new(args.clone())
+                    .map_err(|e| e.to_string())?
+                    .with_gguf_lookup(),
             );
             let plan = crate::k2_horizon::gguf_plan(&declaration)?;
             dense = (!args.is_moe()).then(|| declaration.common().clone());
@@ -405,7 +526,9 @@ fn resolve_family(
                 .map_err(|error| error.to_string())?;
             let args = qwen_checkpoint_formats(&args, checkpoint)?;
             let declaration = std::sync::Arc::new(
-                crate::qwen::Declaration::new(args.clone()).map_err(|e| e.to_string())?,
+                crate::qwen::Declaration::new(args.clone())
+                    .map_err(|e| e.to_string())?
+                    .with_gguf_lookup(),
             );
             let plan = crate::qwen::gguf_plan(&declaration)?;
             dense = (!args.is_moe()).then(|| declaration.common().clone());
@@ -428,7 +551,9 @@ fn resolve_family(
             }
             let args = qwen_checkpoint_formats(&args, checkpoint)?;
             let declaration = std::sync::Arc::new(
-                crate::qwen::Declaration::new(args.clone()).map_err(|e| e.to_string())?,
+                crate::qwen::Declaration::new(args.clone())
+                    .map_err(|e| e.to_string())?
+                    .with_gguf_lookup(),
             );
             let plan = crate::qwen::gguf_plan(&declaration)?;
             dense = (!args.is_moe()).then(|| declaration.common().clone());
@@ -436,9 +561,10 @@ fn resolve_family(
             Ok((GgufModelConfig::Qwen(args), plan, None))
         }
         GgufArchitecture::Qwen35 | GgufArchitecture::Qwen35Moe | GgufArchitecture::Qwen3Next => {
-            let (parsed, prediction_blocks) =
+            let (mut parsed, prediction_blocks) =
                 crate::qwen::hybrid::gguf_config_and_prediction_blocks(checkpoint, &metadata)
                     .map_err(|error| error.to_string())?;
+            parsed.text = parsed.text.with_gguf_lookup();
             let mut plan = crate::qwen::hybrid::gguf_plan(&parsed.text)?;
             // Only the declared physical prediction tail is opaque to target execution.
             for tensor in checkpoint.tensors() {

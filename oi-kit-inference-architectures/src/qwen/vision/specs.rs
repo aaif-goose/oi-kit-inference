@@ -68,6 +68,7 @@ pub(super) fn patch_spec(config: &VisionConfig, root: &str) -> Result<PatchSpec,
 pub(super) fn position_spec(config: &VisionConfig, root: &str) -> Result<EmbeddingSpec, Error> {
     let name = rooted(root, "pos_embed.weight");
     Ok(EmbeddingSpec {
+        f32_lookup: false,
         vocabulary: config.num_position_embeddings,
         dimensions: config.hidden_size,
         weight: ParameterSpec::trainable(&name).map_err(Error::backend)?,

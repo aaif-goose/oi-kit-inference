@@ -12,6 +12,11 @@ pub struct Declaration {
     projections: Option<ProjectionDeclarations<FeedForwardParameters>>,
 }
 impl Declaration {
+    pub(crate) fn with_gguf_lookup(mut self) -> Self {
+        Arc::make_mut(&mut self.common).set_f32_lookup();
+        self
+    }
+
     /// Declares common slots and each canonical provider owner once.
     pub fn new(args: ModelArgs) -> Result<Self, Error> {
         let common = Arc::new(if args.is_moe() {

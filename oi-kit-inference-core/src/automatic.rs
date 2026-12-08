@@ -1881,7 +1881,7 @@ pub fn select_execution_plan_target<
     let facts = F::TargetFacts::from_inputs(inputs);
     let inspection = facts
         .project_inspection(inspection)
-        .map_err(|error| AutomaticPlanningError::Invalid(error.to_string()))?;
+        .map_err(crate::ModelLoadError::Artifact)?;
     let selection = facts.select(&inspection, plan)?;
     selection
         .policy
@@ -1890,7 +1890,7 @@ pub fn select_execution_plan_target<
             reason: error.to_string(),
         })?;
     let preparation = plan_model_preparation(inspection, selection.policy, selection.capabilities)
-        .map_err(|error| AutomaticPlanningError::Invalid(error.to_string()))?;
+        .map_err(crate::ModelLoadError::Artifact)?;
     let placement = factory.bind_target_placement(binding)?;
     let selected = crate::SelectedModelBinding::new(selection.selected, placement);
     Ok(SelectedExecutionPlanTarget {

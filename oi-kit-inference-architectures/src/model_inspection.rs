@@ -71,15 +71,11 @@ impl SelectedModelInspection {
 }
 
 /// Consumes the ready selection retained by a total inspection outcome.
-///
-/// Non-ready reports return `Ok(None)` and perform no source construction.
+/// Inspection failures retain their original admission error.
 pub fn prepare_inspected_model_sources(
     outcome: ModelInspectionOutcome,
-) -> Result<Option<PreparedModelSources>, PreparedModelSourcesError> {
-    outcome
-        .into_selected()
-        .map(SelectedModelInspection::prepare_sources)
-        .transpose()
+) -> Result<PreparedModelSources, PreparedModelSourcesError> {
+    outcome.into_selected()?.prepare_sources()
 }
 
 impl<P: PreparationMechanismProvider>
@@ -110,17 +106,9 @@ impl<P: PreparationMechanismProvider>
         let outcome =
             inspect_projected_model(inspection.clone(), &request, &self.mechanisms, self.media);
         let (report, selected) = outcome.into_parts();
-        let selected = selected.ok_or_else(|| {
-            oi_kit_inference_core::AutomaticPlanningError::Invalid(
-                report
-                    .issues
-                    .iter()
-                    .map(|issue| issue.detail.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            )
-        })?;
-        let (_, selected) = selected.into_parts();
+        let (_, selected) = selected
+            .map_err(oi_kit_inference_core::AutomaticPlanningError::Load)?
+            .into_parts();
         let policy = selected.admission().request().policy();
         let capabilities = selected.session_capabilities();
         Ok(oi_kit_inference_core::ExecutionPlanTargetSelection::new(
@@ -331,7 +319,8 @@ impl<M: PreparationMechanismProvider>
 #[derive(Debug, Clone)]
 pub struct ModelInspectionOutcome {
     report: ModelInspectionReport,
-    selected: Option<SelectedModelInspection>,
+    selected:
+        Result<SelectedModelInspection, std::sync::Arc<oi_kit_inference_core::ModelLoadError>>,
 }
 
 impl ModelInspectionOutcome {
@@ -341,8 +330,8 @@ impl ModelInspectionOutcome {
     }
 
     /// Returns the retained exact selection only when the requested load is ready.
-    pub const fn selected(&self) -> Option<&SelectedModelInspection> {
-        self.selected.as_ref()
+    pub fn selected(&self) -> Option<&SelectedModelInspection> {
+        self.selected.as_ref().ok()
     }
 
     /// Consumes the outcome into its stable report.
@@ -350,13 +339,21 @@ impl ModelInspectionOutcome {
         self.report
     }
 
-    /// Consumes the retained selection when inspection and cold selection succeeded.
-    pub fn into_selected(self) -> Option<SelectedModelInspection> {
+    /// Consumes the selection or the original inspection or cold-admission failure.
+    pub fn into_selected(
+        self,
+    ) -> Result<SelectedModelInspection, std::sync::Arc<oi_kit_inference_core::ModelLoadError>>
+    {
         self.selected
     }
 
-    /// Consumes the report and optional retained selection together.
-    pub fn into_parts(self) -> (ModelInspectionReport, Option<SelectedModelInspection>) {
+    /// Consumes the report together with the selected model or the original load failure.
+    pub fn into_parts(
+        self,
+    ) -> (
+        ModelInspectionReport,
+        Result<SelectedModelInspection, std::sync::Arc<oi_kit_inference_core::ModelLoadError>>,
+    ) {
         (self.report, self.selected)
     }
 }
@@ -378,15 +375,12 @@ where
     if !path.exists() {
         let format = submitted_format(path);
         let mut report = ModelInspectionReport::unverified(path, format);
-        reject_artifact(
-            &mut report,
-            path,
-            format,
-            &oi_kit_inference_core::artifact::ArtifactError::MissingArtifact(path.to_owned()),
-        );
+        let error =
+            oi_kit_inference_core::artifact::ArtifactError::MissingArtifact(path.to_owned());
+        reject_artifact(&mut report, path, format, &error);
         return ModelInspectionOutcome {
             report,
-            selected: None,
+            selected: Err(oi_kit_inference_core::ModelLoadError::Artifact(error).into()),
         };
     }
     match crate::configuration::inspect_artifact(path) {
@@ -397,7 +391,7 @@ where
             reject_artifact(&mut report, path, format, &error);
             ModelInspectionOutcome {
                 report,
-                selected: None,
+                selected: Err(oi_kit_inference_core::ModelLoadError::Artifact(error).into()),
             }
         }
     }
@@ -427,7 +421,7 @@ pub fn inspect_model_metadata<P: PreparationMechanismProvider>(
             reject_artifact(&mut report, path, format, &error);
             ModelInspectionOutcome {
                 report,
-                selected: None,
+                selected: Err(oi_kit_inference_core::ModelLoadError::Artifact(error).into()),
             }
         }
     }
@@ -455,7 +449,7 @@ where
             reject_artifact(&mut report, &path, format, &error);
             ModelInspectionOutcome {
                 report,
-                selected: None,
+                selected: Err(oi_kit_inference_core::ModelLoadError::Artifact(error).into()),
             }
         }
     }
@@ -495,7 +489,9 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
             record_discovery(&mut report, descriptor, None, mechanisms);
             return ModelInspectionOutcome {
                 report,
-                selected: None,
+                selected: Err(
+                    oi_kit_inference_core::ModelLoadError::Selection(error.into()).into(),
+                ),
             };
         }
     };
@@ -549,7 +545,7 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
             record_discovery(&mut report, descriptor, Some(&preparation), mechanisms);
             ModelInspectionOutcome {
                 report,
-                selected: Some(SelectedModelInspection {
+                selected: Ok(SelectedModelInspection {
                     inspection,
                     preparation,
                 }),
@@ -589,12 +585,14 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
                     Ok(None) => {}
                 }
             }
-            reject_selection(&mut report, error);
+            reject_selection(&mut report, &error);
             record_media(&mut report, &inspection, media);
             record_discovery(&mut report, descriptor, None, mechanisms);
             ModelInspectionOutcome {
                 report,
-                selected: None,
+                selected: Err(
+                    oi_kit_inference_core::ModelLoadError::Selection(error.into()).into(),
+                ),
             }
         }
     }
@@ -1003,14 +1001,22 @@ fn reject_safetensors_artifact(
     );
 }
 
-fn reject_selection(report: &mut ModelInspectionReport, error: PreparationSelectionError) {
+fn reject_selection(report: &mut ModelInspectionReport, error: &PreparationSelectionError) {
     if let PreparationSelectionError::Admission(admission) = error {
-        report.reject_preparation_admission(admission);
+        report.reject_preparation_admission(admission.clone());
         return;
     }
     let invalid = matches!(
         error,
         PreparationSelectionError::ArchitectureCapabilities(_)
+            | PreparationSelectionError::Contract(_)
+            | PreparationSelectionError::Replicated(
+                oi_kit_inference_runtime::ReplicatedTextSelectionError::Contract(_)
+            )
+            | PreparationSelectionError::Routed(crate::RoutedTextSelectionError::Contract(_))
+            | PreparationSelectionError::Composite(
+                crate::replicated_text::CompositeTextSelectionError::Contract(_)
+            )
             | PreparationSelectionError::MissingArchitecturePlan { .. }
             | PreparationSelectionError::PredictionProjection(_)
     );
@@ -1020,7 +1026,7 @@ fn reject_selection(report: &mut ModelInspectionReport, error: PreparationSelect
     }
     report.preparation_admission = None;
     report.requested_load = InspectionReadiness::Unsupported;
-    let code = match &error {
+    let code = match error {
         PreparationSelectionError::Request(NormalizedLoadRequestError::Quantization(_)) => {
             InspectionIssueCode::UnsupportedQuantizationRequest
         }

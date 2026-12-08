@@ -1396,6 +1396,9 @@ impl PreparedModelSourceGraph {
 /// Failure while converting one selected portable artifact into exact neutral sources.
 #[derive(Debug, thiserror::Error)]
 pub enum PreparedModelSourcesError {
+    /// Inspection or cold selection rejected the load before source preparation.
+    #[error("model source selection failed: {0}")]
+    Load(#[from] std::sync::Arc<oi_kit_inference_core::ModelLoadError>),
     /// The artifact and its architecture-owned admission proof disagree.
     #[error("invalid prepared source selection: {0}")]
     InvalidSelection(String),

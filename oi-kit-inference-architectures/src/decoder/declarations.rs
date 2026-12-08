@@ -13,6 +13,15 @@ pub struct DecoderDeclaration {
 }
 
 impl DecoderDeclaration {
+    pub(crate) fn set_f32_lookup(&mut self) {
+        self.statics.set_f32_lookup();
+    }
+
+    pub(crate) fn with_gguf_lookup(mut self) -> Self {
+        self.statics.set_f32_lookup();
+        self
+    }
+
     /// Declares statics and dense blocks once, retaining independent invocation state.
     pub fn new(config: &impl Config) -> Result<Self, Error> {
         Self::declare(config, |config, layer| {

@@ -214,6 +214,7 @@ impl StaticConstruction {
         embeddings.push(NamedEmbeddingSpec {
             name: "text".into(),
             embedding: EmbeddingSpec {
+                f32_lookup: false,
                 vocabulary: text_input_vocabulary,
                 dimensions: config.temporal().hidden_size(),
                 weight: ParameterSpec::trainable("text_emb.weight").map_err(Error::backend)?,
@@ -229,6 +230,7 @@ impl StaticConstruction {
             embeddings.push(NamedEmbeddingSpec {
                 name: format!("audio_{codebook}"),
                 embedding: EmbeddingSpec {
+                    f32_lookup: false,
                     vocabulary: audio_input_vocabulary,
                     dimensions: config.temporal().hidden_size(),
                     weight: ParameterSpec::trainable(&name).map_err(Error::backend)?,

@@ -45,6 +45,7 @@ pub(super) fn units(
     };
     let table = |name: &str| -> Result<Construction, Error> {
         Ok(Construction::Table(EmbeddingSpec {
+            f32_lookup: false,
             vocabulary: geometry.vocabulary,
             dimensions: geometry.rank,
             weight: ParameterSpec::trainable(name).map_err(Error::backend)?,

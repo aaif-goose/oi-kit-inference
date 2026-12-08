@@ -121,6 +121,7 @@ impl StaticSpec {
                 false,
             )?,
             position: EmbeddingSpec {
+                f32_lookup: false,
                 vocabulary: product(&[c.position_height, c.position_width])?,
                 dimensions: c.hidden_size,
                 weight: ParameterSpec::trainable(position).map_err(Error::backend)?,

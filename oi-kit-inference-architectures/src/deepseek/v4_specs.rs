@@ -194,6 +194,7 @@ pub(super) fn declare_dspark_spec(args: &V4Args) -> Result<DsparkSpec, Error> {
         output_norm: normalization(args, format!("mtp.{last}.norm.weight"), args.hidden_size)?,
         hyper_head: declare_hyper_head_spec(args, &format!("mtp.{last}.hc_head"))?,
         markov_embedding: EmbeddingSpec {
+            f32_lookup: false,
             vocabulary: args.vocab_size,
             dimensions: config.markov_rank,
             format: crate::linear_format::standard_linear_format(

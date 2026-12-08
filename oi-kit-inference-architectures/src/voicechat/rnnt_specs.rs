@@ -50,6 +50,7 @@ impl UnitSpec {
         let group = phase.parameter_group(index);
         let spec = match phase {
             RnntPhase::Embedding => Self::Embedding(EmbeddingSpec {
+                f32_lookup: false,
                 vocabulary: d.vocab_size + 1,
                 dimensions: d.predictor_width,
                 weight: parameter(EMBEDDING.into(), &group)?,

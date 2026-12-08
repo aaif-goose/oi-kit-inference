@@ -337,6 +337,7 @@ impl Parameterized<MlxTensor> for MlxLinear {
 /// MLX dense-or-quantized token embedding.
 #[derive(Debug, Clone)]
 pub struct MlxEmbedding {
+    pub(super) f32_lookup: bool,
     pub(super) module: common::linear::PhysicalEmbedding,
     pub(super) topology: BTreeMap<String, ParameterSpec>,
     pub(super) vocabulary: i32,
@@ -345,6 +346,9 @@ pub struct MlxEmbedding {
 
 impl EmbeddingOperator<MlxTensor> for MlxEmbedding {
     fn output_element_type(&self) -> Option<oi_kit_inference_nn::TensorElementType> {
+        if self.f32_lookup {
+            return Some(oi_kit_inference_nn::TensorElementType::F32);
+        }
         match &self.module {
             common::linear::PhysicalEmbedding::Dense(value) => {
                 floating_element(value.weight.dtype())
@@ -407,6 +411,14 @@ impl EmbeddingOperator<MlxTensor> for MlxEmbedding {
             sentinel,
             context,
         ))?;
+        let mut gather = |ids: &Array| {
+            let rows = compute(self.module.forward(ids, context))?;
+            if self.f32_lookup {
+                compute(rows.as_dtype(safemlx::Dtype::Float32, context))
+            } else {
+                Ok(rows)
+            }
+        };
         if let Some(range) = &self.vocabulary_range {
             let start =
                 Array::from_int(i32::try_from(range.local.start).map_err(ComputeError::backend)?);
@@ -422,7 +434,7 @@ impl EmbeddingOperator<MlxTensor> for MlxEmbedding {
                 Array::from_int(0),
                 context,
             ))?;
-            let value = compute(self.module.forward(&safe, context))?;
+            let value = gather(&safe)?;
             let mask = compute(owned.expand_dims(-1, context))?;
             let zero = compute(safemlx::ops::zeros_like(&value, context))?;
             return compute_tensor(safemlx::ops::r#where(&mask, &value, &zero, context));
@@ -437,7 +449,7 @@ impl EmbeddingOperator<MlxTensor> for MlxEmbedding {
             &zero_tokens,
             context,
         ))?;
-        let embedded = compute(self.module.forward(&safe_tokens, context))?;
+        let embedded = gather(&safe_tokens)?;
         let Some(sentinel) = sentinel else {
             return Ok(MlxTensor::from_array(embedded));
         };

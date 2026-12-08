@@ -7818,9 +7818,10 @@ fn replicated_text_selection_denies_each_required_mechanism_before_backend_work(
             Some(denied),
         )
         .expect_err("missing mechanism was selected");
+        let issues = error.into_issues().unwrap();
         assert!(
-            error.issues().iter().any(|issue| issue.contains(expected)),
-            "{denied:?}: {error}"
+            issues.iter().any(|issue| issue.contains(expected)),
+            "{denied:?}: {issues:?}"
         );
         assert_eq!(counters.snapshot(), ReplicatedSessionCounts::default());
     }

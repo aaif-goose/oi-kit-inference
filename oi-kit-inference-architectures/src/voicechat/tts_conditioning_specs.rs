@@ -38,6 +38,7 @@ fn validate(spec: &impl DeclareLogicalParameters) -> Result<(), Error> {
 }
 fn embedding(name: &str, rows: i32, width: i32) -> Result<EmbeddingSpec, Error> {
     Ok(EmbeddingSpec {
+        f32_lookup: false,
         vocabulary: rows,
         dimensions: width,
         weight: parameter(name, "voicechat.tts.character.static")?,

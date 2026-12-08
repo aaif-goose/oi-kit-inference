@@ -19,6 +19,7 @@ impl PinnedParameters {
         let parameters = Self {
             ordinary: StaticModuleConstruction::new(
                 EmbeddingSpec {
+                    f32_lookup: false,
                     vocabulary: args.vocab_size,
                     dimensions: args.hidden_size,
                     weight: parameter("model.embed_tokens.weight")?,

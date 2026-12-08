@@ -190,6 +190,7 @@ pub(super) fn normalize(
             let sources = crate::artifact_preparation::source_declarations(inspection)?;
             let target_catalog = target_catalog(inspection)?;
             let recipe_source = target_catalog.as_ref();
+            let mut source_recipes = BTreeMap::new();
             let mut parameters = match (
                 plan.safetensors_architecture(),
                 plan.gguf_plan(),
@@ -228,10 +229,10 @@ pub(super) fn normalize(
                         .filter(|mapping| !plan.replaces_media_parameter(&mapping.layout.name))
                         .cloned()
                         .collect::<Vec<_>>();
-                    let metadata_sources = metadata_source_keys(architecture.checkpoint());
                     let mut parameters = gguf_parameters(
+                        &mut source_recipes,
                         &primary_mapping,
-                        &metadata_sources,
+                        architecture.checkpoint(),
                         checkpoint,
                         config,
                         recipe_source,
@@ -258,8 +259,9 @@ pub(super) fn normalize(
                         if !mappings.is_empty() {
                             parameters.extend(
                                 gguf_parameters(
+                                    &mut source_recipes,
                                     &mappings,
-                                    &metadata_source_keys(projector_plan.checkpoint()),
+                                    projector_plan.checkpoint(),
                                     companion.checkpoint(),
                                     config,
                                     recipe_source,
@@ -289,7 +291,6 @@ pub(super) fn normalize(
                 )?);
                 parameters = finish_parameters(parameters)?;
             }
-            let mut media_recipes = BTreeMap::new();
             for companion in plan.media_companions() {
                 let tensors = companion
                     .tensor_catalog()
@@ -301,7 +302,7 @@ pub(super) fn normalize(
                     config,
                     recipe_source,
                 )?);
-                media_recipes.extend(companion.recipes().clone());
+                source_recipes.extend(companion.recipes().clone());
             }
             if !plan.media_companions().is_empty() {
                 parameters = finish_parameters(parameters)?;
@@ -310,7 +311,7 @@ pub(super) fn normalize(
                 config,
                 parameters,
                 recipe_source,
-                media_recipes,
+                source_recipes,
             )?;
             let shared_source_keys = config.shared_derived_source_keys(&parameters.1);
             let prediction = plan
@@ -872,17 +873,7 @@ fn safetensors_schema_parameters(
                     })
                     .unwrap_or_else(|| companion.primary.clone());
                 let name = config.canonical_parameter_name(&constraint.key, &constraint.aliases);
-                let role = match companion.kind {
-                    oi_kit_inference_checkpoint::schema::LinearCompanionKind::GlobalScale => {
-                        oi_kit_inference_nn::LinearCompanionRole::GlobalScale
-                    }
-                    oi_kit_inference_checkpoint::schema::LinearCompanionKind::Scale => {
-                        oi_kit_inference_nn::LinearCompanionRole::Scale
-                    }
-                    oi_kit_inference_checkpoint::schema::LinearCompanionKind::AffineBias => {
-                        oi_kit_inference_nn::LinearCompanionRole::AffineBias
-                    }
-                };
+                let role = companion_role(companion.kind);
                 (name, (role, primary))
             })
         })
@@ -1125,6 +1116,22 @@ fn safetensors_schema_parameters(
     finish_parameters_with_tied_output(parameters, config)
 }
 
+fn companion_role(
+    kind: oi_kit_inference_checkpoint::schema::LinearCompanionKind,
+) -> oi_kit_inference_nn::LinearCompanionRole {
+    match kind {
+        oi_kit_inference_checkpoint::schema::LinearCompanionKind::GlobalScale => {
+            oi_kit_inference_nn::LinearCompanionRole::GlobalScale
+        }
+        oi_kit_inference_checkpoint::schema::LinearCompanionKind::Scale => {
+            oi_kit_inference_nn::LinearCompanionRole::Scale
+        }
+        oi_kit_inference_checkpoint::schema::LinearCompanionKind::AffineBias => {
+            oi_kit_inference_nn::LinearCompanionRole::AffineBias
+        }
+    }
+}
+
 /// Source-only GGUF entries are admitted and retained without neural bindings.
 fn metadata_source_keys(
     plan: &oi_kit_inference_checkpoint::schema::GgufCheckpointPlan,
@@ -1189,9 +1196,10 @@ fn gguf_parameter_geometry(
     Ok((shape.clone(), true))
 }
 
-pub(super) fn gguf_parameters(
+fn gguf_parameters(
+    source_recipes: &mut BTreeMap<String, oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe>,
     tensor_mapping: &[oi_kit_inference_gguf::TranslatedTensorLayout],
-    metadata_sources: &BTreeSet<&str>,
+    plan: &oi_kit_inference_checkpoint::schema::GgufCheckpointPlan,
     checkpoint: &oi_kit_inference_gguf::Checkpoint,
     config: &EligibleConfig<'_>,
     source_catalog: &(impl oi_kit_inference_checkpoint::recipe::ArtifactCatalog + ?Sized),
@@ -1212,6 +1220,92 @@ pub(super) fn gguf_parameters(
     };
     let split_member =
         |name: &str| hybrid.and_then(|args| crate::qwen::hybrid::gguf_split_member(args, name));
+    let mut metadata_sources = metadata_source_keys(plan);
+    let mut scale_recipes = BTreeMap::new();
+    let primary_names = tensor_mapping
+        .iter()
+        .filter(|m| m.layout.linear_companion.is_none())
+        .map(|m| (m.physical_name.as_str(), m.layout.name.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    let decoded: BTreeSet<_> = checkpoint
+        .tensors()
+        .filter(|t| t.is_decoded_f32())
+        .map(|t| t.descriptor().name.as_str())
+        .collect();
+    let mut split_scales = BTreeMap::new();
+    for tensor in plan.common_tensors.iter().chain(
+        plan.layout_groups
+            .iter()
+            .flat_map(|group| &group.variants)
+            .flat_map(|variant| &variant.tensors),
+    ) {
+        let Some(binding) = &tensor.linear_companion else {
+            continue;
+        };
+        let Some(name) = primary_names.get(tensor.key.as_str()) else {
+            continue;
+        };
+        let primary = primary_names.get(binding.primary.as_str()).ok_or_else(|| {
+            ReplicatedTextRequirementsError::InvalidArtifact(format!(
+                "GGUF companion {name} has no mapped primary {}",
+                binding.primary
+            ))
+        })?;
+        use oi_kit_inference_checkpoint::{recipe::DerivedWeightRecipe, store::TensorSelection};
+        if binding.kind == oi_kit_inference_checkpoint::schema::LinearCompanionKind::GlobalScale {
+            let scalar = DerivedWeightRecipe::Reshape {
+                input: Box::new(DerivedWeightRecipe::source(*name, TensorSelection::Full)),
+                shape: Vec::new(),
+            };
+            if decoded.contains(binding.primary.as_str()) {
+                scale_recipes.insert(
+                    (*primary).to_owned(),
+                    DerivedWeightRecipe::ScaleF32 {
+                        weight: Box::new(DerivedWeightRecipe::source(
+                            *primary,
+                            TensorSelection::Full,
+                        )),
+                        scale: Box::new(scalar),
+                    },
+                );
+                metadata_sources.insert(tensor.key.as_str());
+                continue;
+            }
+            if let Some(member) = split_member(primary) {
+                for output in member.outputs {
+                    let prefix = output
+                        .target
+                        .strip_suffix(".weight")
+                        .expect("linear weight");
+                    let target = format!("{prefix}.scale");
+                    scale_recipes.insert(target.clone(), scalar.clone());
+                    register_declared_companion(
+                        &mut declarations,
+                        &target,
+                        companion_role(binding.kind),
+                        oi_kit_inference_nn::ParameterId::new(&output.target).map_err(|e| {
+                            ReplicatedTextRequirementsError::InvalidArchitecture(e.to_string())
+                        })?,
+                    )
+                    .map_err(ReplicatedTextRequirementsError::InvalidArchitecture)?;
+                    split_scales
+                        .entry(*name)
+                        .or_insert_with(Vec::new)
+                        .push(target);
+                }
+                continue;
+            }
+            scale_recipes.insert((*name).to_owned(), scalar);
+        }
+        register_declared_companion(
+            &mut declarations,
+            name,
+            companion_role(binding.kind),
+            oi_kit_inference_nn::ParameterId::new(*primary)
+                .map_err(|e| ReplicatedTextRequirementsError::InvalidArchitecture(e.to_string()))?,
+        )
+        .map_err(ReplicatedTextRequirementsError::InvalidArchitecture)?;
+    }
     let converted_companions = tensor_mapping
         .iter()
         .filter_map(|mapping| {
@@ -1222,9 +1316,11 @@ pub(super) fn gguf_parameters(
                 .map(|companion| (mapping.layout.name.as_str(), companion))
         })
         .collect::<BTreeMap<_, _>>();
-    let recipes = config
+    let mut recipes = config
         .derived_recipes(source_catalog)
         .map_err(ReplicatedTextRequirementsError::InvalidArtifact)?;
+    source_recipes.extend(scale_recipes.clone());
+    recipes.extend(scale_recipes);
     let source_owners = project_source_parameter_owners(&mut declarations, &recipes)
         .map_err(ReplicatedTextRequirementsError::InvalidArchitecture)?;
     for mapping in tensor_mapping {
@@ -1308,6 +1404,27 @@ pub(super) fn gguf_parameters(
         let SourceTensorEncoding::Gguf { endian, .. } = source_encoding else {
             unreachable!("GGUF catalog produces GGUF source encodings")
         };
+        if let Some(targets) = split_scales.get(mapping.layout.name.as_str()) {
+            for target in targets {
+                parameters.push(parameter_requirement(
+                    target.clone(),
+                    vec![mapping.layout.name.clone()],
+                    vec![exact_physical_source(source_catalog, &mapping.layout.name)?],
+                    Vec::new(),
+                    Some(source_encoding.clone()),
+                    Some(vec![1; tensor.descriptor().dimensions.len()]),
+                    Vec::new(),
+                    LinearFormat::Dense,
+                    None,
+                    ReplicatedTextParameterRole::FormatCompanion,
+                    declared_parameter_owner(&declarations, target)?,
+                    ReplicatedTextParameterPresence::Derived {
+                        recipe: "qwen35.shared_projection_scale".into(),
+                    },
+                )?);
+            }
+            continue;
+        }
         let native = crate::linear_format::gguf_tensor_format(tensor, *endian)
             .map_err(ReplicatedTextRequirementsError::InvalidArtifact)?;
         let companion = mapping.layout.linear_companion.is_some();

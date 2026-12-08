@@ -1253,7 +1253,17 @@ where
 pub(crate) fn retain_executable_component(
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
     selected: SelectedReplicatedTextRealization,
-) -> Result<SelectedReplicatedTextRealization, String> {
+) -> Result<SelectedReplicatedTextRealization, oi_kit_inference_runtime::ReplicatedTextContractError>
+{
+    let definition = projected_component(inspection, &selected)
+        .map_err(oi_kit_inference_runtime::ReplicatedTextContractError::Invalid)?;
+    selected.with_executable_component(definition)
+}
+
+fn projected_component(
+    inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
+    selected: &SelectedReplicatedTextRealization,
+) -> Result<Arc<oi_kit_inference_runtime::ComponentDefinition>, String> {
     let plan = inspection.architecture_plan();
     let retained = selected
         .requirements()
@@ -1325,7 +1335,7 @@ pub(crate) fn retain_executable_component(
             | (None, Some(GgufModelConfig::QwenHybrid(config)))
                 if config.vision.is_none() =>
             {
-                let target = selected_qwen_hybrid_args(&config.text, &selected)?;
+                let target = selected_qwen_hybrid_args(&config.text, selected)?;
                 crate::qwen::hybrid::project_parameters(&target, &retained)
                     .map_err(|error| error.to_string())?
             }
@@ -1339,19 +1349,19 @@ pub(crate) fn retain_executable_component(
             }
             (Some(SafetensorsModelConfig::DeepSeekV4(args)), None)
             | (None, Some(GgufModelConfig::DeepSeekV4(args))) => {
-                let target = selected_deepseek_v4_args(args, &selected)?;
+                let target = selected_deepseek_v4_args(args, selected)?;
                 crate::deepseek::v4::project_parameters(&target, &retained)
                     .map_err(|error| error.to_string())?
             }
             (Some(SafetensorsModelConfig::DeepSeekV3(args)), None)
             | (None, Some(GgufModelConfig::DeepSeekV3(args))) => {
-                let target = selected_deepseek_v3_args(args, &selected)?;
+                let target = selected_deepseek_v3_args(args, selected)?;
                 crate::deepseek::v3::project_parameters(&target, &retained)
                     .map_err(|error| error.to_string())?
             }
             (Some(SafetensorsModelConfig::Lfm2(args)), None)
             | (None, Some(GgufModelConfig::Lfm2(args))) => {
-                let target = selected_lfm2_args(args, &selected)?;
+                let target = selected_lfm2_args(args, selected)?;
                 let declaration = plan.lfm2_declaration(&target)?;
                 retained
                     .project_parameters(declaration.definition().parameters().clone())
@@ -1359,7 +1369,7 @@ pub(crate) fn retain_executable_component(
             }
             (Some(SafetensorsModelConfig::Lfm3(args)), None)
             | (None, Some(GgufModelConfig::Lfm3(args))) => {
-                let target = selected_lfm3_args(args, &selected)?;
+                let target = selected_lfm3_args(args, selected)?;
                 let declaration = plan.lfm3_declaration(&target)?;
                 retained
                     .project_parameters(declaration.definition().parameters().clone())
@@ -1367,7 +1377,7 @@ pub(crate) fn retain_executable_component(
             }
             (Some(SafetensorsModelConfig::KimiLinear(args)), None)
             | (None, Some(GgufModelConfig::KimiLinear(args))) => {
-                let target = selected_kimi_linear_args(args, &selected)?;
+                let target = selected_kimi_linear_args(args, selected)?;
                 let declaration = plan.kimi_declaration(&target)?;
                 retained
                     .project_parameters(declaration.definition().parameters().clone())
@@ -1375,7 +1385,7 @@ pub(crate) fn retain_executable_component(
             }
             (Some(SafetensorsModelConfig::NemotronH(args)), None)
             | (None, Some(GgufModelConfig::NemotronH(args))) => {
-                let target = selected_nemotron_h_args(args, &selected)?;
+                let target = selected_nemotron_h_args(args, selected)?;
                 let declaration = plan.nemotron_declaration(&target)?;
                 retained
                     .project_parameters(declaration.definition().parameters().clone())
@@ -1383,7 +1393,7 @@ pub(crate) fn retain_executable_component(
             }
             (Some(SafetensorsModelConfig::Llama(args)), None)
             | (None, Some(GgufModelConfig::Llama(args))) => {
-                let target = selected_llama_args(args, &selected)?;
+                let target = selected_llama_args(args, selected)?;
                 let source = plan
                     .dense_declaration()
                     .ok_or_else(|| "missing admitted dense scopes".to_string())?;
@@ -1398,7 +1408,7 @@ pub(crate) fn retain_executable_component(
             }
             (Some(SafetensorsModelConfig::Gemma2(args)), None)
             | (None, Some(GgufModelConfig::Gemma2(args))) => {
-                let target = selected_gemma2_args(args, &selected)?;
+                let target = selected_gemma2_args(args, selected)?;
                 let source = plan
                     .dense_declaration()
                     .ok_or_else(|| "missing admitted dense scopes".to_string())?;
@@ -1413,7 +1423,7 @@ pub(crate) fn retain_executable_component(
             }
             (Some(SafetensorsModelConfig::Nanbeige(args)), None)
             | (None, Some(GgufModelConfig::Nanbeige(args))) => {
-                let target = selected_nanbeige_args(args, &selected)?;
+                let target = selected_nanbeige_args(args, selected)?;
                 let source = plan
                     .dense_declaration()
                     .ok_or_else(|| "missing admitted dense scopes".to_string())?;
@@ -1429,7 +1439,7 @@ pub(crate) fn retain_executable_component(
             }
             (Some(SafetensorsModelConfig::Qwen(args)), None)
             | (None, Some(GgufModelConfig::Qwen(args))) => {
-                let target = selected_qwen_args(args, &selected)?;
+                let target = selected_qwen_args(args, selected)?;
                 let declaration = plan.qwen_declaration(&target)?;
                 let parameters = crate::qwen::parameter_description(
                     &declaration,
@@ -1442,7 +1452,7 @@ pub(crate) fn retain_executable_component(
             }
             (Some(SafetensorsModelConfig::GptOss(args)), None)
             | (None, Some(GgufModelConfig::GptOss(args))) => {
-                let target = selected_gpt_oss_args(args, &selected)?;
+                let target = selected_gpt_oss_args(args, selected)?;
                 let parameters = crate::gpt_oss::parameter_description(
                     plan.gpt_oss_declaration(&target)?.as_ref(),
                     crate::decoder::ParameterEncoding::Stored,
@@ -1454,7 +1464,7 @@ pub(crate) fn retain_executable_component(
             }
             (Some(SafetensorsModelConfig::K2Horizon(args)), None)
             | (None, Some(GgufModelConfig::K2Horizon(args))) => {
-                let target = selected_k2_horizon_args(args, &selected)?;
+                let target = selected_k2_horizon_args(args, selected)?;
                 let declaration = plan.k2_declaration(&target)?;
                 let parameters = crate::k2_horizon::parameter_description(&declaration)
                     .map_err(|e| e.to_string())?;
@@ -1486,9 +1496,7 @@ pub(crate) fn retain_executable_component(
             }
         },
     };
-    selected
-        .with_executable_component(definition)
-        .map_err(|error| error.to_string())
+    Ok(definition)
 }
 
 pub(crate) fn executable_component(
@@ -3311,6 +3319,13 @@ impl EligibleConfig<'_> {
                 .flat_map(|recipe| recipe.source_keys())
                 .filter(|source| {
                     crate::qwen::hybrid::gguf_split_member(&args.text, source).is_some()
+                        || source.strip_suffix(".scale").is_some_and(|prefix| {
+                            crate::qwen::hybrid::gguf_split_member(
+                                &args.text,
+                                &format!("{prefix}.weight"),
+                            )
+                            .is_some()
+                        })
                 })
                 .map(str::to_owned)
                 .collect();
@@ -5178,15 +5193,19 @@ fn derived_parameter_shape(
             .linear_format
             .as_ref()
             .filter(|format| format.encoding() == native);
-        let unscaled;
+        let native_format;
         let format = if let Some(format) = format {
             Some(format)
         } else if matches!(native, LinearFormat::GgufIQuant { .. }) {
-            unscaled =
-                oi_kit_inference_nn::LinearFormatSpec::unscaled(native).map_err(|error| {
-                    ReplicatedTextRequirementsError::InvalidArchitecture(error.to_string())
-                })?;
-            Some(&unscaled)
+            native_format = crate::linear_format::matrix_linear_format(
+                target,
+                target.strip_suffix(".weight").unwrap_or(target),
+                native,
+            )
+            .map_err(|error| {
+                ReplicatedTextRequirementsError::InvalidArchitecture(error.to_string())
+            })?;
+            Some(&native_format)
         } else {
             None
         };
@@ -6589,13 +6608,7 @@ impl SelectedCompositeTextRealization {
         self,
         inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
     ) -> Result<Self, CompositeTextSelectionError> {
-        let retain = |selected| {
-            retain_executable_component(inspection, selected).map_err(|error| {
-                CompositeTextSelectionError {
-                    issues: vec![error],
-                }
-            })
-        };
+        let retain = |selected| retain_executable_component(inspection, selected);
         Ok(match self {
             Self::Direct(selected) => {
                 let (execution, processor) = selected.into_parts();
@@ -6630,15 +6643,33 @@ impl SelectedCompositeTextRealization {
 
 /// Complete fail-closed diagnostic for composite decoder and input selection.
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
-#[error("replicated composite realization is unsupported: {issues}", issues = .issues.join("; "))]
-pub struct CompositeTextSelectionError {
-    issues: Vec<String>,
+pub enum CompositeTextSelectionError {
+    /// Required execution, bank, or processor mechanisms are absent.
+    #[error("replicated composite realization is unsupported: {issues}", issues = .issues.join("; "))]
+    Unsupported {
+        /// All missing mechanisms in stable order.
+        issues: Vec<String>,
+    },
+    /// Selected execution violates the component declaration.
+    #[error(transparent)]
+    Contract(#[from] oi_kit_inference_runtime::ReplicatedTextContractError),
 }
 
-impl CompositeTextSelectionError {
-    /// Every missing execution, bank, or processor mechanism in stable order.
-    pub fn issues(&self) -> &[String] {
-        &self.issues
+impl From<oi_kit_inference_runtime::ReplicatedTextSelectionError> for CompositeTextSelectionError {
+    fn from(error: oi_kit_inference_runtime::ReplicatedTextSelectionError) -> Self {
+        match error.into_issues() {
+            Ok(issues) => Self::Unsupported { issues },
+            Err(contract) => Self::Contract(contract),
+        }
+    }
+}
+
+impl From<crate::RoutedTextSelectionError> for CompositeTextSelectionError {
+    fn from(error: crate::RoutedTextSelectionError) -> Self {
+        match error.into_issues() {
+            Ok(issues) => Self::Unsupported { issues },
+            Err(contract) => Self::Contract(contract),
+        }
     }
 }
 
@@ -6658,16 +6689,14 @@ pub fn select_composite_text_realization(
     );
     if let Some(routed) = requirements.routed_execution() {
         let routed_request =
-            crate::RoutedTextSelectionRequest::new(execution_request.clone(), weight_residency)
-                .map_err(|error| CompositeTextSelectionError {
-                    issues: error.issues().to_vec(),
-                })?;
+            crate::RoutedTextSelectionRequest::new(execution_request.clone(), weight_residency)?;
         let execution =
             crate::select_routed_text_realization(routed, &routed_request, execution_capabilities);
         let mut issues = execution
             .as_ref()
             .err()
-            .map(|error| error.issues().to_vec())
+            .map(|error| error.clone().into_issues())
+            .transpose()?
             .unwrap_or_default();
         issues.extend(
             processor
@@ -6677,7 +6706,7 @@ pub fn select_composite_text_realization(
                 .unwrap_or_default(),
         );
         if !issues.is_empty() {
-            return Err(CompositeTextSelectionError { issues });
+            return Err(CompositeTextSelectionError::Unsupported { issues });
         }
         return SelectedCompositeTextRealization::Routed {
             execution: execution.expect("empty diagnostics imply routed selection"),
@@ -6693,7 +6722,8 @@ pub fn select_composite_text_realization(
     let mut issues = execution
         .as_ref()
         .err()
-        .map(|error| error.issues().to_vec())
+        .map(|error| error.clone().into_issues())
+        .transpose()?
         .unwrap_or_default();
     issues.extend(
         processor
@@ -6703,7 +6733,7 @@ pub fn select_composite_text_realization(
             .unwrap_or_default(),
     );
     if !issues.is_empty() {
-        return Err(CompositeTextSelectionError { issues });
+        return Err(CompositeTextSelectionError::Unsupported { issues });
     }
     SelectedCompositeTextRealization::Direct(
         oi_kit_inference_runtime::SelectedCompositeRealization::from_parts(
@@ -6723,21 +6753,15 @@ pub fn select_composite_text_realization_with_processor(
     processor: oi_kit_inference_runtime::SelectedProcessorExecution,
 ) -> Result<SelectedCompositeTextRealization, CompositeTextSelectionError> {
     if processor.requirements() != requirements.processor_execution() {
-        return Err(CompositeTextSelectionError {
+        return Err(CompositeTextSelectionError::Unsupported {
             issues: vec!["selected processor requirements do not match the composite".into()],
         });
     }
     if let Some(routed) = requirements.routed_execution() {
         let request =
-            crate::RoutedTextSelectionRequest::new(execution_request.clone(), weight_residency)
-                .map_err(|error| CompositeTextSelectionError {
-                    issues: error.issues().to_vec(),
-                })?;
+            crate::RoutedTextSelectionRequest::new(execution_request.clone(), weight_residency)?;
         let execution =
-            crate::select_routed_text_realization(routed, &request, execution_capabilities)
-                .map_err(|error| CompositeTextSelectionError {
-                    issues: error.issues().to_vec(),
-                })?;
+            crate::select_routed_text_realization(routed, &request, execution_capabilities)?;
         return SelectedCompositeTextRealization::Routed {
             execution,
             processor,
@@ -6748,10 +6772,7 @@ pub fn select_composite_text_realization_with_processor(
         requirements.execution(),
         execution_request,
         execution_capabilities,
-    )
-    .map_err(|error| CompositeTextSelectionError {
-        issues: error.issues().to_vec(),
-    })?;
+    )?;
     SelectedCompositeTextRealization::Direct(
         oi_kit_inference_runtime::SelectedCompositeRealization::from_parts(execution, processor),
     )

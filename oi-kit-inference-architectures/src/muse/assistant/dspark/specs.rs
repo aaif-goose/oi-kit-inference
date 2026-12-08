@@ -77,6 +77,7 @@ pub(super) fn units(
         HeadUnitConstruction {
             group: "assistant.predecessor_table",
             module: HeadConstruction::Embedding(EmbeddingSpec {
+                f32_lookup: false,
                 vocabulary: geometry.vocabulary,
                 dimensions: geometry.rank,
                 weight: ParameterSpec::trainable("markov_head.markov_w1.weight")
