@@ -84,7 +84,6 @@ pub fn run<
             model.remove_parameter_overlay(active.as_deref().context("active association")?)?;
         }
         for (index, case) in cases.iter().enumerate() {
-            model.reset()?;
             let prefix: Vec<u32> = serde_json::from_value(case["prefix_ids"].clone())?;
             let expected = &case[if phase == "restored" {
                 "baseline"

@@ -136,7 +136,6 @@ fn main() -> anyhow::Result<()> {
             .collect::<Result<_, _>>()?;
         ensure!(raw.len() == 8, "need eight cached predictions");
         for controlled in [false, true] {
-            model.reset()?;
             let prepared = model.prepare_observed_token_ids(
                 &chat,
                 vec![1; positions],

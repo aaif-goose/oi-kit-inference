@@ -284,8 +284,7 @@ native errors continue to use retained recovery owners and may poison the sessio
 Consumer panic uses ordinary Rust unwinding and the same generator drop path.
 Successful cancellation preserves the ordinary model state at the last completed
 forward boundary; the run's sampler, decoder, and capture ledger are dropped.
-It does not produce a resumable snapshot. Use the ordinary session reset before
-an independent prompt (`LoadedModel::reset` for MLX).
+The next facade generation starts from its own complete prompt.
 Captured host data from a failed attempt can appear in a `CaptureFailure` event,
 followed by `Failed`; it is never attributed to a committed token. Reuse follows
 the existing backend state-preservation/reset contract, including proven rollback.

@@ -135,9 +135,7 @@ fn exercise(
             control_handle: None,
             on_event: |_: oi_kit_inference_core::SemanticEvent| {},
         };
-        target.reset()?;
         let baseline = target.session().generate(request())?;
-        target.reset()?;
         let ordinary = target
             .drafting_session(drafting.as_speculative_draft().unwrap(), Some(options))
             .generate(request())?;
@@ -145,7 +143,6 @@ fn exercise(
         let activations = instrumented
             .then(|| target.prepare_speculative_activations(activation_plan()))
             .transpose()?;
-        target.reset()?;
 
         let mut applied = 0;
         let mut proposals = 0;

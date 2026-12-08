@@ -549,21 +549,12 @@ where
                             ),
                         ))
                     })?;
-                let remaining = crate::capability::context_headroom(
-                    maximum,
-                    positions,
-                    config.sampling().max_new_tokens.unwrap_or(0) as u64,
-                )
-                .map_err(|error| {
+                config.admit_context(maximum, positions).map_err(|error| {
                     ControlledTextGenerationError::Preparation(
                         BackendFailure::new(crate::BackendFailureKind::InvalidInput, error)
                             .with_model_state_preserved(true),
                     )
                 })?;
-                config
-                    .sampling
-                    .max_new_tokens
-                    .get_or_insert(usize::try_from(remaining).unwrap_or(usize::MAX));
             }
             if let Some(limit) = runtime.session().prefill_invocation_limit() {
                 let session = runtime.session();

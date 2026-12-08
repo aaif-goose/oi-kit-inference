@@ -171,9 +171,7 @@ where
         let (model, admitted) = match &mut self.execution {
             DecisionExecution::Native(model, media) => (model, media),
             DecisionExecution::Refinement(loaded) => {
-                let model = loaded.model_mut();
-                model.reset()?;
-                return evaluate_refinement(model, request);
+                return evaluate_refinement(loaded.model_mut(), request);
             }
         };
         let media = media_for(request);

@@ -520,6 +520,8 @@ impl oi_kit_inference_core::TextSessionLifecycle<MockBackend> for MockSession {
         &mut self,
         _: &MockBackend,
     ) -> Result<(), oi_kit_inference_core::BackendFailure> {
+        preparation::native(oi_kit_inference_core::run_preparation::TextPreparationStage::Reset)
+            .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
         self.authority.require_idle()?;
         self.cache_positions = 0;
         Ok(())

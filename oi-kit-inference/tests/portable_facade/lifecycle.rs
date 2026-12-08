@@ -281,7 +281,6 @@ fn fresh_request<
 >(
     model: &mut LoadedModel<B, S>,
 ) -> Vec<u32> {
-    model.reset().unwrap();
     let config = model
         .resolve_generation_config(GenerationConfigOverrides {
             max_new_tokens: Some(2),
@@ -308,7 +307,7 @@ fn evict<
 }
 
 #[test]
-fn reset_restores_fresh_requests_without_reloading_and_synchronize_preserves_state() {
+fn independent_requests_and_explicit_token_appends_share_one_load() {
     let (mut model, state) = model();
     let original = fresh_request(&mut model);
     assert_eq!(original, vec![1, 2]);
@@ -319,13 +318,37 @@ fn reset_restores_fresh_requests_without_reloading_and_synchronize_preserves_sta
             ..Default::default()
         })
         .unwrap();
-    let continued = model
-        .generate_tokens(vec![0], TextGenerationConfig::new(config))
+    let config = TextGenerationConfig::new(config);
+    let mut sequence = model.token_session().unwrap();
+    // Drop the first iterator after one token. The next append includes that
+    // output exactly once, even across a discarded, unpolled append.
+    let first = sequence
+        .append_tokens(vec![0], config.clone())
         .unwrap()
         .next()
         .unwrap()
+        .unwrap()
+        .token_id()
         .unwrap();
-    assert_eq!(continued.token_id().unwrap(), 3);
+    drop(sequence.append_tokens(vec![0, 0], config.clone()).unwrap());
+    let continued = sequence
+        .append_tokens(vec![0], config.clone())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .token_id()
+        .unwrap();
+    let replay = model
+        .generate_tokens(vec![0, first, 0], config)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .token_id()
+        .unwrap();
+    assert_eq!((first, continued), (1, 3));
+    assert_eq!(continued, replay);
     assert_eq!(fresh_request(&mut model), original);
     model.reset().unwrap();
     model.reset().unwrap();
@@ -375,13 +398,14 @@ fn cancellation_settles_and_allows_a_fresh_generic_request() {
         if pre_cancel {
             cancellation.cancel();
         }
+        assert_eq!(fresh_request(&mut model), vec![1, 2]);
         let cancel_on_event = cancellation.clone();
         let output = model
             .session()
             .generate(GenerationRequest {
                 output_mode: oi_kit_inference::api::OutputMode::Semantic,
                 control_handle: None,
-                input: PreparedChatInput::RenderedPrompt(&chat),
+                input: PreparedChatInput::token_ids(&chat, vec![0]),
                 settings: PreparedChatGenerationSettings::default(),
                 caller_stop_sequences: &[],
                 cancellation,
@@ -389,7 +413,7 @@ fn cancellation_settles_and_allows_a_fresh_generic_request() {
             })
             .unwrap();
         assert_eq!(output.finish_reason, FinishReason::Cancelled);
-        assert_eq!(output.token_ids.len(), usize::from(!pre_cancel));
+        assert_eq!(output.token_ids, if pre_cancel { vec![] } else { vec![1] });
         model.synchronize().unwrap();
         assert!(state.pending.borrow().is_none());
         assert_eq!(fresh_request(&mut model), vec![1, 2]);
@@ -421,7 +445,7 @@ fn failed_generation_wait_retains_authority_until_safe_teardown() {
         let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
         assert_eq!(source.to_string(), "unresolved work");
     }
-    assert_eq!(state.resets.get(), 0);
+    assert_eq!(state.resets.get(), 1);
     // Clearing the synthetic observation fault does not clear a poisoned session.
     state.fail_wait.set(false);
     assert!(model.synchronize().is_err());
@@ -459,7 +483,7 @@ fn iterator_synchronize_failure_closes_generation_and_fences_poisoned_session() 
     drop(generation);
     assert!(model.synchronize().is_err());
     assert!(model.reset().is_err());
-    assert_eq!(state.resets.get(), 0);
+    assert_eq!(state.resets.get(), 1);
     drop(model);
     assert!(state.pending.borrow().is_none());
 }

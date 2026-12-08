@@ -103,10 +103,12 @@ impl TargetLimits {
         if offset < 0 || tokens <= 0 || self.history_tokens <= 0 {
             return Err(RequestError::Boundary);
         }
-        let required = offset as u64 + tokens as u64;
-        if required > self.history_tokens as u64 {
+        let retained = offset as u64;
+        let incoming = tokens as u64;
+        if retained + incoming > self.history_tokens as u64 {
             return Err(RequestError::History {
-                required,
+                retained,
+                incoming,
                 limit: self.history_tokens as u64,
             });
         }

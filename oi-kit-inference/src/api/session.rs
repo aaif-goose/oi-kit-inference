@@ -208,9 +208,9 @@ where
     S: Source<B, I>,
     M: BorrowMut<LoadedModel<B, I>>,
 {
-    /// Runs one request with the retained source and output policy.
-    /// Only canonical committed events enter the callback. Reset the target before
-    /// an independent request; cancellation preserves the committed prefix.
+    /// Runs an independent request from its complete prompt with the retained drafting source.
+    /// A matching cached prefix may supply part of that prompt. Only committed events
+    /// enter the callback.
     pub fn generate<F: FnMut(SemanticEvent)>(
         &mut self,
         mut request: GenerationRequest<'_, I::Prompt, F>,
@@ -298,10 +298,7 @@ impl<
     /// `None` starts the source in causal mode unless the request selects another
     /// mode. Explicit options supply speculative defaults and resource ceilings.
     /// Native pairing validates compatibility.
-    ///
-    /// A new request can inherit the installed target prefix. Call
-    /// [`Self::reset`] before each independent run, including when comparing
-    /// speculative and target-only generation on the same prompt.
+    /// Each generation request supplies its complete prompt.
     pub fn drafting_session<'a, D>(
         &'a mut self,
         drafting: SpeculativeDraft<'a, D>,

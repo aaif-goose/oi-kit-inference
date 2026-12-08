@@ -734,7 +734,7 @@ prompt. Bind the RGB image to the complete rendered marker
 it prepares the image.
 
 Generate eight greedy tokens with `session().generate` using that prepared
-input. Reset, pass the same prompt to `prepare_controlled_input`, then call
+input. Pass the same prompt to `prepare_controlled_input`, then call
 `start_controlled`, step once, and resume to completion. For score comparison,
 clone the tokenizer-bound inspection from `PreparedTextModel::artifact()`,
 bind and install it with the same `ModelLoadFacts` and

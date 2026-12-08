@@ -202,7 +202,6 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
             return Ok(None);
         }
         let started = Instant::now();
-        runtime.reset().map_err(PreparedChatError::Backend)?;
         let mut stats = PromptCacheStats::default();
         let reused = self.restore_prefix(runtime, identity, tokens, &mut stats)?;
         let remaining = tokens.len() - reused;

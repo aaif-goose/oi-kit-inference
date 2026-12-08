@@ -59,6 +59,10 @@ already present in the local Hugging Face cache. It does not download models.
 See the [CLI guide](oi-kit-inference-cli/README.md) for automatic
 planning, quantization, residency, speculative generation, and tool calling.
 
+In Rust, reuse the loaded model and pass the complete prompt to each generation
+call. For incremental autoregressive input, open a token session and pass only
+the new tokens on each turn. [Generation examples](oi-kit-inference/README.md#independent-requests-and-token-sessions)
+
 ## Workspace crates
 
 Applications combine facade-owned operations from `oi-kit-inference` with portable values

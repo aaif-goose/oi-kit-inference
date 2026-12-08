@@ -223,8 +223,8 @@ execution and transport reservations remain independently required. Preview evid
 per side/field. These are logical accounting limits, not a physical allocator cap.
 
 Plans apply prospectively. They never retroactively recompute cached KV or recurrent
-states. For an independent experiment: complete or cancel the baseline, call
-`reset`, prepare a new request, then generate. Hot plan replacement and resumable
+states. For an independent experiment, complete or cancel the baseline and
+generate from a newly prepared request. Hot plan replacement and resumable
 snapshots are not supported. A failed forward can already have changed state even
 when the particular failing intervention did not apply. The existing rollback,
 reset, poisoning and retained-native-completion rules govern reuse. Cancellation,
@@ -241,8 +241,7 @@ LM Inspector should display controls from intervention discovery, join targets t
 node identities, and expose only supported operations/stages/phases. Keep schedule
 controls separate from within-tensor row/axis controls. Show dtype and execution
 conditions. Preserve missing/inactive/failure outcomes and before/after positions;
-never turn them into measured zero. Use the single facade generation workflow and
-reset between independent experiments.
+never turn them into measured zero. Each facade generation call starts an independent experiment.
 
 ## Implementing another backend
 

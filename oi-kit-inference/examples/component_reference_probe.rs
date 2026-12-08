@@ -251,7 +251,6 @@ fn main() -> anyhow::Result<()> {
         } else {
             trial
         };
-        model.reset()?;
         let operations = architecture
             .components
             .iter()

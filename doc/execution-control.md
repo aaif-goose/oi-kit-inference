@@ -354,6 +354,15 @@ variable-length transcription events and conversational snapshots.
 
 ## Prompt prefill
 
+Starting a controlled, observed, or uninterrupted request establishes fresh
+sequence state. Pass the complete prompt to each request. To continue the same
+controlled generation, advance its existing controller or restore its snapshot.
+For incremental autoregressive input, `LoadedModel::token_session` retains the
+evaluated prefix and the final token awaiting decode. Each `append_tokens` call
+supplies only a suffix and starts a fresh sampler. Diffusion blocks and speculative
+proposal transactions carry additional request-local state. Use their live
+controller for advancement. Token appends reject these decoding modes.
+
 Ordinary and controlled generation share prompt chunking in the core driver.
 `TextGenerationConfig::with_prefill_chunk_policy` and
 `PreparedChatGenerationSettings::prefill` default to `PrefillChunkPolicy::Automatic`.
@@ -370,7 +379,7 @@ completed nonfinal chunk; it consumes no output token or controller decision.
 Snapshots and branches preserve pending input together with committed model state.
 The uninterrupted driver repeats the same operation until token production.
 Cancellation is checked between completed chunks and can leave a partial prompt
-cache with no committed output. Reset the model before starting a different request.
+cache with no committed output. The next generation request starts independently.
 `Unchunked` removes the caller-imposed chunk limit but still honors an architecture's
 required invocation limit.
 
@@ -1625,11 +1634,14 @@ For example, retain the result of `prepare_chat_multimodal_input`, agree it at
 `TextPreparationStage::Prompt`, then construct `PreparedChatInput::PreparedInput`. A failure
 returned before the agreement cannot be recovered retrospectively. These helpers
 preserve local error types and expose peer/transport failures through the supplied
-neutral error mapping. Usage remains cumulative across retries and restores.
+neutral error mapping. At independent request startup, participants agree on
+settlement before entering a distributed reset, then agree on reset completion
+before preparing the prompt. These agreements use `TextPreparationStage::Reset`.
+Usage remains cumulative across retries and restores.
 
 Speculative ordinary and controlled entry points share batch host/prompt
 preparation. Every host lane is validated before any native prompt is created;
-readiness is agreed once per batch and stage. Controlled capture validation also
+all lanes share each preparation agreement. Controlled capture validation also
 participates. Embedded native sampler/cache setup and initial lane delivery use
 the same core result policy through retained transport while native authority is
 held. An error preserves its original source, but does not establish completion

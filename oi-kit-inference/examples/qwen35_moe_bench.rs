@@ -127,7 +127,6 @@ fn run_case<
 ) -> anyhow::Result<BenchResult> {
     let prompt_ids = model.encode(prompt, false)?;
     let prompt_tokens = prompt_ids.len();
-    model.reset()?;
     let resolved = model.resolve_generation_config(GenerationConfigOverrides {
         temperature: Some(0.0),
         ..Default::default()

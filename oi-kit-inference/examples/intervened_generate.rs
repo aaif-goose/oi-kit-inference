@@ -102,7 +102,6 @@ fn main() -> anyhow::Result<()> {
         },
         oi_kit_inference::api::OutputMode::Semantic,
     )?;
-    model.reset()?;
     let plan = InterventionPlan {
         schema_version: INTERVENTION_SCHEMA_VERSION,
         operations: vec![InterventionOperation {

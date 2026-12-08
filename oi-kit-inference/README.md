@@ -71,8 +71,32 @@ planning retains an artifact inspection for
 `PreparedTextModel::from_artifact`; its `select_execution_plan` result supports
 inspection and consuming `load()` without rediscovery. Prepared-chat requests, controlled
 generation sessions, snapshots, and branches keep their backend parameter too.
-Low-level token generation returns `B::Token`; use `oi_kit_inference_core::TokenOutput` to
-obtain its vocabulary ID.
+Raw token generation yields `GeneratedToken<B>`. Call `token_id()` to read its vocabulary ID.
+
+### Independent requests and token sessions
+
+Supply the complete prompt to each `planned.generate(request)` or
+`model.generate_tokens(ids, config)` call. Both start with fresh request state
+and reuse the loaded weights. For chat, include the conversation history you
+want the model to see. Controlled, observed and speculative requests follow
+the same rule. A configured prompt cache can reuse an exact matching prefix.
+
+Use a token session to extend one autoregressive sequence across turns. It starts
+empty and retains both the supplied IDs and the tokens the iterator yields.
+Each append uses its own sampling configuration and output budget.
+
+```rust,ignore
+let mut session = model.token_session()?;
+for suffix in [first_prompt_ids, follow_up_ids] {
+    for token in session.append_tokens(suffix, config.clone())? {
+        println!("{}", token?.token_id()?);
+    }
+}
+```
+
+Dropping the iterator early keeps the tokens already yielded. Dropping the
+session ends the sequence. Use a single live generation iterator or a controlled
+session to pause and resume the same sampler.
 
 Applications can supply their own builtin or custom Jinja chat template through
 `TextModelOptions`:

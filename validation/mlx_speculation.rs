@@ -74,15 +74,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     .try_into()?;
 
-    // Speculation forks the installed target prefix. Give all three runs
-    // identical state and input rather than continuing the previous run.
-    target.reset()?;
     let baseline = target.session().generate(request())?;
-    target.reset()?;
     let ordinary = target
         .drafting_session(drafting.as_speculative_draft().unwrap(), Some(options))
         .generate(request())?;
-    target.reset()?;
     let mut rejected = false;
     let mut committed = Vec::new();
     let controlled = target

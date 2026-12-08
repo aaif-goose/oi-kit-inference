@@ -57,9 +57,9 @@ Other owners, snapshots, graphs or allocator caching can keep backing alive.
 Released claim payload is not bytes returned to the OS, and trim does not flush
 the allocator cache. There is no live policy setter.
 
-For a fresh next request, reset request state and call `forecast_token_ids` or
-`forecast_generation`; for a paused request use its controlled
-`forecast_remaining_generation`. Query again after trimming so forecasts remove
+Generation starts each request independently. To forecast its memory from a reused
+model, call `reset()` before `forecast_token_ids` or `forecast_generation`. For
+a paused request, use its controlled `forecast_remaining_generation`. Query again after trimming so forecasts remove
 stale retention credit. They read current claims without allocating execution
 resources, populating or trimming caches, settling work, or consuming budgets.
 Currently retained conversions are already included in resident parameters;

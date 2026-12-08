@@ -12,8 +12,8 @@ neutral tensor contract. Ordinary prefill completes output and retained state
 before publication. Cancellation is checked between completed chunks, with no
 sampling or token commitment for intermediate prefixes. Each controlled step can complete one nonfinal chunk and emit `PrefillProgress`;
 pause and snapshot boundaries include those completed chunks.
-Cancellation may leave partial prompt state and requires reset before a different
-request. Native work already submitted is settled rather than preempted.
+Cancellation may leave partial prompt state. The facade clears it when starting
+the next request. Native work already submitted is settled rather than preempted.
 
 Shared dense and heterogeneous readout helpers select the last hidden position
 before vocabulary projection. Both direct and routed text strategies honor that
