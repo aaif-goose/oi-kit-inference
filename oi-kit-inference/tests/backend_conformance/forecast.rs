@@ -542,26 +542,30 @@ fn loaded_forecast_keeps_host_and_accelerator_headroom_separate() {
         total_bytes: Observed::exact(1 << 29, "accelerator capacity"),
         available_bytes: Observed::exact(0, "accelerator is full"),
     });
-    let (request, _) = oi_kit_inference_runtime::memory_forecast::loaded_generation_request(
-        profile,
-        InputTokenCount::text(17),
-        4,
-        oi_kit_inference_core::PrefillChunkPolicy::Unchunked,
-        ForecastExecutionContract {
-            input_retention:
-                oi_kit_inference_runtime::memory_forecast::PrefillInputRetention::TokenIds,
-            full_pass_reason: None,
-            logits: LogitsWorkspace::FinalPosition,
-        },
-        &GenerationForecastOptions {
-            host_budget: oi_kit_inference_runtime::memory_estimation::MemoryBudget {
-                application_limit_bytes: Some(pinned),
+    let request_for = |profile| {
+        oi_kit_inference_runtime::memory_forecast::loaded_generation_request(
+            profile,
+            InputTokenCount::text(17),
+            4,
+            oi_kit_inference_core::PrefillChunkPolicy::Unchunked,
+            ForecastExecutionContract {
+                input_retention:
+                    oi_kit_inference_runtime::memory_forecast::PrefillInputRetention::TokenIds,
+                full_pass_reason: None,
+                logits: LogitsWorkspace::FinalPosition,
+            },
+            &GenerationForecastOptions {
+                host_budget: oi_kit_inference_runtime::memory_estimation::MemoryBudget {
+                    application_limit_bytes: Some(pinned),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        },
-    )
-    .unwrap();
+        )
+        .unwrap()
+        .0
+    };
+    let request = request_for(profile.clone());
     let [host, accelerator] = request.domains.as_slice() else {
         panic!("expected separate host and accelerator budgets");
     };
@@ -582,6 +586,23 @@ fn loaded_forecast_keeps_host_and_accelerator_headroom_separate() {
     assert_eq!(accelerator.staging.upper_bytes, Some(4096));
     assert_eq!(host.budget.available_bytes, Some(1 << 29));
     assert_eq!(accelerator.budget.available_bytes, Some(0));
+
+    profile.geometry.generation_staging.host = MemoryBytes::exact(0);
+    profile.geometry.generation_staging.shared_allowance =
+        MemoryBytes::unknown("materialization workspace unavailable");
+    let request = request_for(profile);
+    for domain in &request.domains {
+        assert!(domain.staging.upper_bytes.is_none(), "{:?}", domain.domain);
+    }
+    let estimate =
+        oi_kit_inference_runtime::memory_estimation::estimate_generation_memory(&request).unwrap();
+    for domain in &estimate.domains {
+        assert!(
+            domain.generation_peak.upper_bytes.is_none(),
+            "{:?}",
+            domain.domain
+        );
+    }
 }
 
 #[cfg(feature = "tensor-capture")]

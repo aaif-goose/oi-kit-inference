@@ -578,14 +578,18 @@ requests should start from reset state. The MLX adapter detects nonempty or
 unavailable state and leaves a **fresh-request** forecast unbounded rather than
 silently forecasting an empty cache. Use the continuation API for an active run.
 
-Cold and loaded generation forecasts share the selected execution pool’s staging
-estimate for layerwise, disk-streamed and independently cached expert weights.
-It covers concurrent ordinary materializations, one expert acquisition and
-compact-bank buffers. Fully resident executions with resident experts have zero
-generation staging on both the host and the execution device. When generation
-materializes weights on a discrete GPU, the execution-pool estimate leaves
-host transfer scratch unattributed. Missing recipe or backend workspace facts
-also leave the execution-pool upper bound unknown.
+Cold and loaded forecasts use the same generation staging estimate. For
+layerwise, disk-streamed and independently cached expert weights, the
+materialization allowance covers concurrent ordinary materializations, one
+expert acquisition and compact-bank buffers. When the host/device split is
+unknown, each separate pool includes the full allowance in its upper bound.
+A unified pool counts the allowance once. If generation materializes weights
+and recipe or backend workspace facts are unavailable, the generation peak
+has an unknown upper bound in each affected pool.
+
+Fully resident weights with resident experts contribute zero materialization
+staging during generation. Other staging costs, including append-stream
+catalogs and row caches, follow their own placement.
 
 `ForecastCalibration::default()` is the single library-owned source for the
 score-matrix fallback, copy-state cache update, one-set-per-layer plus 25 percent

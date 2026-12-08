@@ -221,6 +221,20 @@ fn safetensors_fixture_with_config(
         },
     )
 }
+fn assert_forecast_parity(
+    local: &ModelInspectionOutcome,
+    remote: &ModelInspectionOutcome,
+    options: &GenerationMemoryOptions,
+) -> GenerationForecast {
+    let calibration = Default::default();
+    let local = forecast_inspected_generation(local, options, &calibration).unwrap();
+    let remote = forecast_inspected_generation(remote, options, &calibration).unwrap();
+    assert_eq!(local.request, remote.request);
+    assert_eq!(local.estimate, remote.estimate);
+    assert_eq!(local.execution, remote.execution);
+    remote
+}
+
 fn assert_parity(local: ModelInspectionOutcome, remote: ModelInspectionOutcome) {
     assert!(local.report().is_loadable(), "{:?}", local.report().issues);
     assert!(
@@ -248,10 +262,7 @@ fn assert_parity(local: ModelInspectionOutcome, remote: ModelInspectionOutcome) 
         );
         options.max_output_tokens = Some(32);
         options.budget.available_bytes = Some(1 << 30);
-        let calibration = oi_kit_inference_runtime::memory_forecast::ForecastCalibration::default();
-        let local = forecast_inspected_generation(&local, &options, &calibration).unwrap();
-        let remote = forecast_inspected_generation(&remote, &options, &calibration).unwrap();
-        assert_eq!(local.request, remote.request);
+        let remote = assert_forecast_parity(&local, &remote, &options);
         assert!(remote
             .request
             .domains
@@ -259,8 +270,6 @@ fn assert_parity(local: ModelInspectionOutcome, remote: ModelInspectionOutcome) 
             .flat_map(|domain| &domain.executions)
             .filter_map(|execution| execution.execution_topology.as_ref())
             .all(|topology| topology.projection_storage.is_empty()));
-        assert_eq!(local.estimate, remote.estimate);
-        assert_eq!(local.execution, remote.execution);
     }
     let selected = remote.clone().into_selected().unwrap();
     let (inspection, preparation) = selected.into_parts();
@@ -308,20 +317,35 @@ fn supplied_safetensors_headers_match_local_forecasts_without_files() {
                     device: "discrete".into(),
                 },
             );
-            let forecast =
-                forecast_inspected_generation(&remote, &options, &Default::default()).unwrap();
-            let host = forecast
-                .estimate
-                .domains
-                .iter()
-                .find(|domain| {
-                    domain.domain == oi_kit_inference_runtime::memory_estimation::MemoryDomain::Host
-                })
-                .unwrap();
-            assert_eq!(
-                host.generation_peak.upper_bytes.is_some(),
-                layers.is_fully_resident()
-            );
+            let forecast = assert_forecast_parity(&local, &remote, &options);
+            // This dense fixture has only weight materialization in generation staging.
+            let staging = if layers.is_fully_resident() {
+                0
+            } else {
+                let bytes = remote
+                    .selected()
+                    .unwrap()
+                    .memory_materialization_workspace()
+                    .value()
+                    .unwrap()
+                    .concurrent_workspace_bytes()
+                    .unwrap();
+                assert!(bytes > 0);
+                bytes
+            };
+            for pool in [MemoryDomain::Host, MemoryDomain::Device("discrete".into())] {
+                let domain = forecast
+                    .request
+                    .domains
+                    .iter()
+                    .find(|d| d.domain == pool)
+                    .unwrap();
+                assert_eq!(
+                    domain.staging.upper_bytes,
+                    Some(staging),
+                    "{pool:?}, {layers:?}"
+                );
+            }
             assert_parity(local, remote);
         }
     }
