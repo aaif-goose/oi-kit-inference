@@ -60,7 +60,13 @@ pub fn estimate_inspected_generation_memory(
         (request, estimate)
     };
     if request.prefill_chunk_tokens != options.prefill_chunk_tokens {
-        report.assumptions.push("selected execution does not have modeled chunked-prefill support; full-prompt workspace was used".into());
+        let assumption = match request.prefill_invocation_limit {
+            Some(limit) => format!(
+                "The selected target limits prefill invocations to {limit} positions per sequence."
+            ),
+            None => "Selected execution requires full-prompt workspace.".into(),
+        };
+        report.assumptions.push(assumption);
     }
     if let Some(selected) = inspection.selected() {
         report.assumptions.extend(
@@ -121,6 +127,7 @@ pub fn inspected_speculative_generation_memory_plan(
         });
     }
     let mut request = inspected_generation_memory_request_for_target(inspection, options, true)?;
+    request.prefill_invocation_limit = None;
     request.prefill_chunk_tokens = request.input.model_positions.max(1);
     for execution in request.domains.iter_mut().flat_map(|d| &mut d.executions) {
         execution.logits = LogitsWorkspace::EveryPosition;

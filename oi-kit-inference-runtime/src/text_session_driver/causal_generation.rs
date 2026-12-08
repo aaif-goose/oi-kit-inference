@@ -23,8 +23,8 @@ use oi_kit_inference_core::{
 };
 
 use super::{
-    prepare_plain_text_prompt, PlainTextPrefill, TextDecodeInput, TextExecutable, TextPromptFor,
-    TextSessionDriver, TextSessionMechanisms, TextSessionResourcesFor,
+    prepare_plain_text_prompt, PlainTextPrefill, TextDecodeInput, TextExecutable, TextPrefillInput,
+    TextPromptFor, TextSessionDriver, TextSessionMechanisms, TextSessionResourcesFor,
 };
 
 /// Request state for local host generation on the prepared driver.
@@ -87,7 +87,23 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
     type TextGenerationState = CausalRequest<B>;
 
     fn effective_context_positions(&self) -> Option<u64> {
-        self.context_positions::<B>()
+        self.target_capabilities::<B>()
+            .effective_max_context
+            .value()
+            .copied()
+    }
+
+    fn prefill_invocation_limit(&self) -> Option<std::num::NonZeroUsize> {
+        self.target_capabilities::<B>().prefill_invocation_limit
+    }
+
+    fn chunkable_prefill_positions(&self, prompt: &Self::Prompt) -> Option<u64> {
+        self.prefill_chunking_support::<B>().ok()?;
+        if self.resources().model.as_ref().retains_prefill_cursor() {
+            self.prompt_positions::<B>(prompt)
+        } else {
+            Self::plain_text_prefill_tokens(prompt).map(|tokens| tokens as u64)
+        }
     }
 
     fn prepared_prompt_positions(&self, prompt: &Self::Prompt) -> Option<u64> {
@@ -95,7 +111,6 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
     }
 
     fn plain_text_prefill_tokens(prompt: &Self::Prompt) -> Option<usize> {
-        // The local driver only installs cursors for split plain-text prompts.
         prompt.prefill_cursor().map_or_else(
             || PlainTextPrefill::<B>::plain_token_count(prompt),
             |cursor| cursor.token_count().checked_sub(cursor.decoder_position()),
@@ -194,34 +209,11 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
     #[cfg(feature = "tensor-capture")]
     fn validate_split_prefill_capture(
         &self,
-        tokens: usize,
         chunk: std::num::NonZeroUsize,
         capture: &oi_kit_inference_core::capture::AdmittedCapturePlan,
-        intervention: Option<&oi_kit_inference_core::intervention::AdmittedInterventionPlan>,
     ) -> Result<(), oi_kit_inference_core::capture::CaptureError> {
-        use oi_kit_inference_core::capture::CaptureError;
-        if capture.is_empty() && intervention.is_none_or(|plan| plan.is_empty()) {
-            return Ok(());
-        }
-        let reason = if intervention.is_some_and(|plan| !plan.is_empty()) {
-            Some("intervention payloads require a complete invocation")
-        } else if capture.invocation_bounds().is_some() {
-            Some("independently shaped capture requires a complete invocation")
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            return Err(CaptureError::Unsupported(format!(
-                "{reason}: {tokens} prompt tokens exceed the {chunk}-token prefill chunk; a whole-prompt pass requires a sufficient bound or PrefillChunkPolicy::Unchunked within the architecture's invocation limit"
-            )));
-        }
-        if capture.request().prompt_tokens != tokens as u64 {
-            return Err(CaptureError::Invalid(
-                "plain prompt length differs from admitted capture geometry".into(),
-            ));
-        }
         // Retained cursors select their physical ranges during preparation.
-        if self.resources().model.as_ref().retains_prefill_cursor() {
+        if capture.is_empty() || self.resources().model.as_ref().retains_prefill_cursor() {
             return Ok(());
         }
         crate::capture::preflight_plain_prefill_chunks(capture, chunk, B::estimate_local_capture)
@@ -233,11 +225,13 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
         max_tokens: std::num::NonZeroUsize,
         state: &mut CausalRequest<B>,
     ) -> Result<bool, BackendFailure> {
-        if runtime.session().text_prefill_chunking_support().is_err()
-            || (prompt.prefill_cursor().is_none()
-                && !Self::plain_text_prefill_tokens(prompt)
-                    .is_some_and(|count| count > max_tokens.get()))
-        {
+        let retained = runtime
+            .session()
+            .resources()
+            .model
+            .as_ref()
+            .retains_prefill_cursor();
+        if runtime.session().text_prefill_chunking_support().is_err() {
             return Ok(false);
         }
         if state.pending.is_some() {
@@ -248,6 +242,18 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
         #[cfg(feature = "tensor-capture")]
         if let Some(capture) = state.capture.as_mut() {
             return capture::advance_local_capture_prefix(runtime, prompt, max_tokens, capture);
+        }
+        if retained {
+            let (backend, session) = runtime.parts_mut();
+            let step = session.prepare_prefill_prefix(backend, prompt, max_tokens, None)?;
+            if let Some(cursor) = prompt.prefill_cursor_mut() {
+                let Some(step) = step else { return Ok(false) };
+                session.advance_prefill_prefix(backend, cursor, &step, &mut crate::NoopObserver)?;
+                return Ok(true);
+            }
+        }
+        if !Self::plain_text_prefill_tokens(prompt).is_some_and(|count| count > max_tokens.get()) {
+            return Ok(false);
         }
         let (prefix, suffix) = prompt.split_plain_prompt(runtime.backend(), max_tokens)?;
         runtime.prefill(prefix)?.wait()?;

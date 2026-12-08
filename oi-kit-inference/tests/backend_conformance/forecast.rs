@@ -94,22 +94,24 @@ impl GenerationForecastSession<MockBackend> for MockSession {
     fn loaded_memory_profile(
         runtime: &ModelRuntime<MockBackend, Self>,
     ) -> Result<LoadedMemoryProfile, GenerationForecastError> {
-        Ok(if runtime.session().retention_forecast {
+        let mut profile = if runtime.session().retention_forecast {
             retention::profile(runtime)
         } else {
             fixture_profile()
-        })
+        };
+        profile.geometry.prefill_invocation_limit = runtime.session().invocation_limit;
+        Ok(profile)
     }
 
     fn forecast_execution_contract(
-        _: &ModelRuntime<MockBackend, Self>,
+        runtime: &ModelRuntime<MockBackend, Self>,
         prompt: Option<&Vec<u32>>,
         instrumented: bool,
     ) -> ForecastExecutionContract {
         ForecastExecutionContract {
             input_retention:
                 oi_kit_inference_runtime::memory_forecast::PrefillInputRetention::TokenIds,
-            full_pass_reason: if instrumented {
+            full_pass_reason: if instrumented && runtime.session().invocation_limit.is_none() {
                 Some("capture full pass".into())
             } else if prompt.is_some() {
                 Some("structured prompt full pass".into())
@@ -1134,6 +1136,7 @@ pub(super) fn fixture_profile() -> LoadedMemoryProfile {
     LoadedMemoryProfile {
         parameter_conversions: None,
         geometry: LoadedMemoryGeometry {
+            prefill_invocation_limit: None,
             execution_topology: None,
             input_score_attention_mechanism: None,
             state_layout: StateMemoryLayout::new(

@@ -130,6 +130,7 @@ impl Drop for TestDirectory {
 
 struct MockBackend;
 struct MockSession {
+    invocation_limit: Option<std::num::NonZeroUsize>,
     effective_context: Observed<u64>,
     switchable: bool,
     mode_settlements: std::sync::Arc<std::sync::Mutex<decoding_modes::ModeAudit>>,
@@ -297,6 +298,7 @@ impl oi_kit_inference_core::backend::ModelSessionInstaller<MockBackend> for Mock
         oi_kit_inference_core::SessionAdmission::new(model.capabilities())
             .validate(SessionCapabilities::new(true, true, false))?;
         Ok(MockSession {
+            invocation_limit: None,
             effective_context: Observed::exact(1024, "mock configuration"),
             switchable: false,
             mode_settlements: Default::default(),
@@ -353,7 +355,12 @@ impl BackendSession<MockBackend> for MockSession {
         Ok(Submission {
             output: {
                 self.cache_positions += input.len() as u64;
-                input.len() as u32
+                if let Some(limit) = self.invocation_limit {
+                    assert!(input.len() <= limit.get(), "oversized invocation submitted");
+                    self.cache_positions as u32
+                } else {
+                    input.len() as u32
+                }
             },
             completion: MockSessionCompletion(lease),
         })
@@ -538,6 +545,33 @@ impl
 }
 
 impl oi_kit_inference_core::backend::TextOperationDriver<MockBackend> for MockSession {
+    fn prefill_invocation_limit(&self) -> Option<std::num::NonZeroUsize> {
+        self.invocation_limit
+    }
+
+    fn text_prefill_chunking_support(&self) -> Result<(), &'static str> {
+        self.invocation_limit.map(|_| ()).ok_or("full-pass fixture")
+    }
+
+    fn plain_text_prefill_tokens(prompt: &Vec<u32>) -> Option<usize> {
+        Some(prompt.len())
+    }
+
+    fn prefill_text_prefix(
+        runtime: &mut ModelRuntime<MockBackend, Self>,
+        prompt: &mut Vec<u32>,
+        maximum: std::num::NonZeroUsize,
+        _: &mut observed_mock::State,
+    ) -> Result<bool, MockError> {
+        if runtime.session().invocation_limit.is_none() || prompt.len() <= maximum.get() {
+            return Ok(false);
+        }
+        let suffix = prompt.split_off(maximum.get());
+        preparation::forward();
+        runtime.prefill(std::mem::replace(prompt, suffix))?.wait()?;
+        Ok(true)
+    }
+
     fn effective_context_positions(&self) -> Option<u64> {
         self.effective_context.value().copied()
     }
@@ -932,6 +966,7 @@ impl ModelCapabilitySession<MockBackend> for MockSession {
         runtime: &ModelRuntime<MockBackend, Self>,
     ) -> Result<ModelCapabilities, CapabilityError> {
         Ok(ModelCapabilities {
+            prefill_invocation_limit: runtime.session().invocation_limit,
             refinement_attention_publishers: Vec::new(),
             effective_model_type: "mistral".into(),
             native_max_context: Observed::exact(1024, "mock configuration"),

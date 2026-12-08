@@ -358,9 +358,12 @@ Ordinary and controlled generation share prompt chunking in the core driver.
 `TextGenerationConfig::with_prefill_chunk_policy` and
 `PreparedChatGenerationSettings::prefill` default to `PrefillChunkPolicy::Automatic`.
 Eligible local text requests use observed memory headroom to size chunks, with a
-512-token fallback. Callers can choose `AutomaticWithReserve`, `Bounded`, or
-`Unchunked`. The controlled session reports the largest completed plain-text
-chunk through `prefill_chunk_tokens()`.
+512-token fallback. The driver caps automatic and caller-selected chunks at the
+loaded target’s maximum positions per invocation. A whole-prompt intervention must
+fit in one effective chunk. Startup rejects an oversized intervention before a
+prefix can commit and reports the loaded limit when a larger load bound is required.
+The controlled session reports the largest completed plain-text chunk through
+`prefill_chunk_tokens()`.
 Each nonfinal chunk completes before the next begins and advances the model cache without sampling. Only the final chunk
 predicts a token. A controlled step can publish `Progress` and pause at a
 completed nonfinal chunk; it consumes no output token or controller decision.
@@ -387,8 +390,7 @@ fallback reason. MLX plain-text adapters support ordinary replicated shared deco
 architectures, including grouped-query and sliding attention, and dense/routed LFM2
 and LFM2.5, plus target-only Qwen hybrid text and composite text input. Qwen carries
 convolution history, FP32 recurrent state, attention caches and positions across prefixes.
-Its selected embedded prediction path remains separately scheduled. Their plain-text splitting path retains a complete pass for capture and
-distributed execution. LFM2 retains convolution history, attention caches and absolute
+Its selected embedded prediction path remains separately scheduled. Distributed executables report their own chunking support. LFM2 retains convolution history, attention caches and absolute
 positions across passes; convolution-only schedules use the same driver.
 
 The experimental LFM3 text adapter uses this same chunked-prefill and controlled
@@ -579,9 +581,8 @@ stops further submission between completed chunks and does not preempt native
 work already submitted. Chunk size controls work per submission, not a fixed
 wall-clock cancellation deadline or the total attention-cache size.
 
-Chunk size remains caller-selected, with the existing 512-token default and
-`Unchunked` option. This policy imposes no allocator cap or device-size heuristic; architecture
-geometry and history limits apply independently. See [LFM2 prefill validation](lfm2-prefill-validation.md) and
+Automatic sizing and explicit chunk policies obey the loaded invocation geometry.
+The cumulative history limit applies across all chunks and subsequent decode steps. See [LFM2 prefill validation](lfm2-prefill-validation.md) and
 [Qwen3.5 prefill validation](qwen35-prefill-validation.md).
 
 The focused native regression runs outside the sandbox:
@@ -1669,9 +1670,8 @@ snapshot, exchange and prospective edit operations in the same order.
 used by ordinary or controlled startup. `forecast_observed_generation` accepts
 `PreparedObservedGeneration`, verifies its session identity and uses its resolved
 settings and capture/intervention contract. Trace-only preparations retain ordinary
-chunking and final-row projection when the executor supports them. Instrumented
-prefill forecasts conservatively use a full pass and all-row logits, including for
-executables that process observed prompts in chunks. Admitted per-step/cumulative capture
+chunking and final-row projection when the executor supports them. Read-only capture forecasts use the effective chunk on eligible executables and
+account for all-row logits. Whole-invocation payloads require a full pass. Admitted per-step/cumulative capture
 limits bound logical transform storage, intervention execution/evidence, and
 retained host records; immutable intervention payloads are included separately.
 The host envelope allows one record history and one compact JSON trace. MLX uses

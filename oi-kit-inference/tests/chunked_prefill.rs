@@ -240,7 +240,7 @@ fn run_cases(device: DeviceType, families: Vec<(&str, tempfile::TempDir)>) {
                 &runtime, None, true,
             );
             assert_eq!(captured.logits, LogitsWorkspace::EveryPosition);
-            assert!(captured.full_pass_reason.is_some());
+            assert!(captured.full_pass_reason.is_none());
             for length in [1, 3, 9] {
                 let ids: Vec<_> = (0..length).map(|i| (i * 7 + 3) % 64).collect();
                 runtime.reset().unwrap();

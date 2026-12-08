@@ -12,6 +12,7 @@ fn profile(cached: Observed<u64>, resident: u64) -> LoadedMemoryProfile {
     LoadedMemoryProfile {
         parameter_conversions: None,
         geometry: LoadedMemoryGeometry {
+            prefill_invocation_limit: None,
             execution_topology: None,
             input_score_attention_mechanism: None,
             state_layout: StateMemoryLayout::new(

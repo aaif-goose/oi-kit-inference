@@ -113,6 +113,20 @@ pub enum RequestError {
     /// The declared wire geometry, scalar kind or position is malformed.
     #[error("invalid qwen4_exp request boundary or causal position")]
     Boundary,
+    /// The input exceeds the invocation geometry admitted at load time.
+    #[error("qwen4_exp invocation has batch {batch} and {tokens} tokens per sequence, exceeding the loaded bounds of {max_batch} sequences, {max_tokens} tokens per sequence and {max_total} tokens total")]
+    Invocation {
+        /// Requested batch size.
+        batch: i32,
+        /// Requested tokens per sequence.
+        tokens: i32,
+        /// Maximum admitted batch size.
+        max_batch: i32,
+        /// Maximum admitted tokens per sequence.
+        max_tokens: i32,
+        /// Maximum total IDs in one invocation.
+        max_total: usize,
+    },
     /// The requested cumulative prefix exceeds the retained execution policy.
     #[error("qwen4_exp history needs {required} tokens, limit is {limit}")]
     History {

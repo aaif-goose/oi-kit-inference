@@ -271,6 +271,25 @@ where
             .and_then(|prompt| self.payload.model.as_ref().prepared_input_plans(prompt.borrowed())
                 .map_err(|error| CaptureError::Invalid(error.to_string())))
             .and_then(|parts| prepared_prompt_capture_shape(&parts));
+        #[cfg(feature = "tensor-capture")]
+        let request = if prepared
+            .as_ref()
+            .is_ok_and(|prompt| prompt.borrowed().is_prefill_fragment())
+        {
+            let capture_error = |error| {
+                TextOperationError::Backend(N::preparation_error(
+                    oi_kit_inference_core::BackendFailure::from(error),
+                ))
+            };
+            let (tokens, _) = geometry.as_ref().map_err(|error| capture_error(error.clone()))?;
+            capture.prepare_plain_prefill_span(*tokens, true).map_err(capture_error)?;
+            oi_kit_inference_core::capture::CaptureRequestShape {
+                prompt_tokens: *tokens,
+                ..request
+            }
+        } else {
+            request
+        };
         let prepared_capture =
             self.prepare_text_capture_observer(capture, 0, CapturePhase::Prefill, geometry);
         let mut observer =
@@ -421,14 +440,37 @@ where
             }
         }
 
-        if state.capture.is_some() || runtime.session().prefill_chunking_support::<B>().is_err() {
+        if runtime.session().prefill_chunking_support::<B>().is_err()
+            || !PlainTextPrefill::<B>::plain_token_count(prompt)
+                .is_some_and(|tokens| tokens > max_tokens.get())
+        {
             return Ok(false);
         }
-        Self::advance_plain_prefill_prefix::<B, Prefill<B, N>>(
-            runtime,
-            prompt,
-            max_tokens,
-            state.parameter_epoch,
-        )
+        runtime
+            .session()
+            .validate_parameter_epoch(state.parameter_epoch)?;
+        let (prefix, suffix) = prompt.split_plain_prompt(runtime.backend(), max_tokens)?;
+        #[cfg(feature = "tensor-capture")]
+        if let Some(capture) = state.capture {
+            let mut request = capture.plan().request();
+            request.prompt_tokens = max_tokens.get() as u64;
+            capture
+                .prepare_plain_prefill_span(request.prompt_tokens, false)
+                .map_err(|error| {
+                    N::preparation_error(oi_kit_inference_core::BackendFailure::from(error))
+                })?;
+            let (backend, session) = runtime.parts_mut();
+            let prepared = session.prepare_capture_observer(capture);
+            let mut observer = prepared.open::<N::Collector>(capture, N::context(backend), None, 0);
+            session
+                .run_prefill(backend, Ok(prefix), Some(request), Some(&mut *observer))?
+                .0
+                .wait()?;
+            *prompt = suffix;
+            return Ok(true);
+        }
+        runtime.prefill(prefix)?.wait()?;
+        *prompt = suffix;
+        Ok(true)
     }
 }

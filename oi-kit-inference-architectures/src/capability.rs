@@ -952,6 +952,7 @@ fn finish(effective_model_type: String, spec: Spec) -> CapabilityEstimate {
     };
     CapabilityEstimate::new(
         ModelCapabilities {
+            prefill_invocation_limit: None,
             refinement_attention_publishers: Vec::new(),
             effective_model_type,
             native_max_context,
@@ -1350,6 +1351,23 @@ pub fn qwen_hybrid_text(
     ))
 }
 
+/// Intersects the family invocation geometry with the selected decoder wire.
+pub(crate) fn partition_prefill_limit(
+    capabilities: &oi_kit_inference_core::ModelCapabilities,
+    wire_tokens: i32,
+) -> Result<std::num::NonZeroUsize, CapabilityError> {
+    let wire = usize::try_from(wire_tokens)
+        .ok()
+        .and_then(std::num::NonZeroUsize::new)
+        .ok_or_else(|| CapabilityError::InvalidConfiguration {
+            field: "partitioned_invocation_tokens",
+            detail: "decoder wire must admit a positive sequence length".into(),
+        })?;
+    Ok(capabilities
+        .prefill_invocation_limit
+        .map_or(wire, |family| family.min(wire)))
+}
+
 /// Describes the prepared Flash-Next target role using its executable state layout.
 /// Media processors and prediction state require their own prepared roles. Native
 /// allocation overhead and execution workspaces are not persistent-state payload.
@@ -1380,7 +1398,7 @@ pub fn qwen4_exp_target(
         .iter()
         .filter(|kind| matches!(kind, crate::qwen4_exp::config::LayerKind::Indexed))
         .count() as u64;
-    Ok(finish(
+    let mut estimate = finish(
         "qwen4_exp_text".into(),
         (
             context(native),
@@ -1398,7 +1416,10 @@ pub fn qwen4_exp_target(
                 EstimationCompleteness::PersistentStateOnly,
             )?,
         ),
-    ))
+    );
+    estimate.capabilities_mut().prefill_invocation_limit =
+        Some(spec.limits.prefill_invocation_limit()?);
+    Ok(estimate)
 }
 
 /// Joint target and embedded predictor use separately owned persistent state.

@@ -201,6 +201,10 @@ impl oi_kit_inference_core::backend::CausalTextSession<MockBackend, Vec<u32>, Mo
 }
 
 impl oi_kit_inference_core::backend::TextOperationDriver<MockBackend> for MockSession {
+    fn prefill_invocation_limit(&self) -> Option<std::num::NonZeroUsize> {
+        None
+    }
+
     type Prompt = Vec<u32>;
     fn prepare_text_prompt(
         backend: &MockBackend,

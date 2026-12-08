@@ -180,6 +180,10 @@ impl oi_kit_inference_core::backend::CausalTextSession<StatefulBackend, Vec<u32>
 }
 
 impl oi_kit_inference_core::backend::TextOperationDriver<StatefulBackend> for Session {
+    fn prefill_invocation_limit(&self) -> Option<std::num::NonZeroUsize> {
+        None
+    }
+
     type Prompt = Vec<u32>;
     fn prepare_text_prompt(_: &StatefulBackend, prompt: Vec<u32>) -> io::Result<Vec<u32>> {
         Ok(prompt)

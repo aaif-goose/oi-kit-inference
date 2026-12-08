@@ -6,6 +6,7 @@ use oi_kit_inference_core::{
 
 fn request(domain: MemoryDomain) -> GenerationMemoryRequest {
     GenerationMemoryRequest {
+        prefill_invocation_limit: None,
         parameter_conversion_retention: None,
         input: InputTokenCount::text(17),
         max_output_tokens: Some(32),

@@ -582,32 +582,6 @@ where
         Ok(())
     }
 
-    /// Advances a plain prefix and commits the suffix only after exact completion.
-    fn advance_plain_prefill_prefix<B, P>(
-        runtime: &mut oi_kit_inference_core::ModelRuntime<B, Self>,
-        input: &mut P,
-        max_tokens: std::num::NonZeroUsize,
-        epoch: &mut Option<u64>,
-    ) -> Result<bool, B::Error>
-    where
-        B: BackendProvider<Error = N::Error>,
-        Self: BackendSession<B, PrefillInput = P>,
-        P: PlainTextPrefill<B>,
-        B::Error: From<oi_kit_inference_core::BackendError>,
-    {
-        if !input
-            .plain_token_count()
-            .is_some_and(|count| count > max_tokens.get())
-        {
-            return Ok(false);
-        }
-        runtime.session().validate_parameter_epoch(epoch)?;
-        let (prefix, suffix) = input.split_plain_prompt(runtime.backend(), max_tokens)?;
-        runtime.prefill(prefix)?.completion.wait()?;
-        *input = suffix;
-        Ok(true)
-    }
-
     /// Runs one settled transaction on the installed model.
     pub fn with_model_transaction<U>(
         &mut self,
@@ -833,8 +807,9 @@ type RawTextSubmission<B, N> = Submission<
 >;
 
 impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
-    fn context_positions<B>(&self) -> Option<u64>
+    fn target_capabilities<'a, B>(&'a self) -> &'a oi_kit_inference_core::ModelCapabilities
     where
+        N::Retained: 'a,
         B: BackendProvider,
         N: TextSessionMechanisms<B, Resources = R>,
         R: Deref<Target = TextSessionResourcesFor<B, N>>,
@@ -844,9 +819,6 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
             .as_ref()
             .capability_estimate()
             .capabilities()
-            .effective_max_context
-            .value()
-            .copied()
     }
 
     fn prompt_positions<B>(&self, prompt: &N::Prefill) -> Option<u64>

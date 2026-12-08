@@ -108,7 +108,23 @@ where
     type TextGenerationState = super::TextRequestFor<B>;
 
     fn effective_context_positions(&self) -> Option<u64> {
-        self.context_positions::<B>()
+        self.target_capabilities::<B>()
+            .effective_max_context
+            .value()
+            .copied()
+    }
+
+    fn prefill_invocation_limit(&self) -> Option<std::num::NonZeroUsize> {
+        self.target_capabilities::<B>().prefill_invocation_limit
+    }
+
+    fn chunkable_prefill_positions(&self, prompt: &Self::Prompt) -> Option<u64> {
+        self.prefill_chunking_support::<B>().ok()?;
+        if self.resources().model.as_ref().retains_prefill_cursor() {
+            self.prompt_positions::<B>(prompt)
+        } else {
+            Self::plain_text_prefill_tokens(prompt).map(|tokens| tokens as u64)
+        }
     }
 
     fn prepared_prompt_positions(&self, prompt: &Self::Prompt) -> Option<u64> {
@@ -116,7 +132,10 @@ where
     }
 
     fn plain_text_prefill_tokens(prompt: &Self::Prompt) -> Option<usize> {
-        prompt.plain_token_tensor().and_then(B::token_count)
+        prompt.prefill_cursor().map_or_else(
+            || prompt.plain_token_tensor().and_then(B::token_count),
+            |cursor| cursor.token_count().checked_sub(cursor.decoder_position()),
+        )
     }
 
     fn automatic_prefill_chunk(
@@ -315,6 +334,18 @@ where
 
     fn text_prefill_chunking_support(&self) -> Result<(), &'static str> {
         self.prefill_chunking_support::<B>()
+    }
+
+    #[cfg(feature = "tensor-capture")]
+    fn validate_split_prefill_capture(
+        &self,
+        chunk: NonZeroUsize,
+        capture: &AdmittedCapturePlan,
+    ) -> Result<(), CaptureError> {
+        if capture.is_empty() || self.resources().model.as_ref().retains_prefill_cursor() {
+            return Ok(());
+        }
+        crate::capture::preflight_plain_prefill_chunks(capture, chunk, N::estimate_capture)
     }
 
     fn residency_telemetry(&self) -> Result<Option<ResidencyTelemetry>, BackendFailure> {

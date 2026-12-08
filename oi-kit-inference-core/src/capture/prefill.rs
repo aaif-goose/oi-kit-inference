@@ -25,6 +25,32 @@ impl CapturePrefillSpan {
 }
 
 impl AdmittedCapturePlan {
+    /// Checks the effective chunk and returns the reason this plan requires a single pass.
+    pub fn validate_prefill_chunk(
+        &self,
+        intervention: Option<&crate::intervention::AdmittedInterventionPlan>,
+        chunk: u64,
+        invocation_limit: Option<std::num::NonZeroUsize>,
+    ) -> Result<Option<&'static str>, CaptureError> {
+        let reason = if intervention.is_some_and(|plan| !plan.is_empty()) {
+            "intervention payloads require a complete invocation"
+        } else if !self.is_empty() && self.invocation_bounds().is_some() {
+            "independently shaped capture requires a complete invocation"
+        } else {
+            return Ok(None);
+        };
+        let tokens = self.request().prompt_tokens;
+        if let Some(limit) = invocation_limit.filter(|limit| tokens > limit.get() as u64) {
+            return Err(CaptureError::WholePromptInvocationLimit { tokens, limit });
+        }
+        if tokens > chunk {
+            return Err(CaptureError::Unsupported(format!(
+                "{reason}: {tokens} prompt tokens exceed the {chunk}-token prefill chunk; use a sufficient bound or PrefillChunkPolicy::Unchunked"
+            )));
+        }
+        Ok(Some(reason))
+    }
+
     /// Projects this ordinary capture authority onto one actual request chunk.
     /// Fixed-width axes keep their meanings; absolute sequence/token slices are
     /// intersected and translated to physical rows without materializing tensors.

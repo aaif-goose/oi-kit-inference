@@ -224,7 +224,7 @@ impl PreparedVlRankGraph {
             + oi_kit_inference_runtime::RuntimeStateComponents<B>,
     {
         let decoder_residency = self.weights.decoder_residency();
-        let (weights, admission, capabilities, processor, raw_processor, session, dtype) =
+        let (weights, admission, mut capabilities, processor, raw_processor, session, dtype) =
             self.into_parts();
         oi_kit_inference_core::SessionAdmission::new(session)
             .validate(super::VL_SESSION_CAPABILITIES)
@@ -237,6 +237,7 @@ impl PreparedVlRankGraph {
             bind_vision,
         )?;
         let state = allocate_state(decoder.state_layout.clone(), decoder.global_layer_start)?;
+        capabilities.capabilities_mut().prefill_invocation_limit = Some(decoder.prefix);
         Ok(BoundVlRankSession {
             vision,
             decoder,

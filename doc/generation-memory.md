@@ -265,7 +265,10 @@ the cached positions in attention and state estimates. Use
 in each physical pool. The CLI passes `--memory-reserve-bytes` to the chooser.
 Sizing is advisory and uses a 512-token fallback when accounting is unavailable.
 A positive `--prefill-chunk-size` overrides the automatic bound. A zero value
-removes the caller-imposed limit. The shared generation driver settles
+removes the caller-imposed limit. Cold and loaded forecasts, automatic sizing, and
+generation cap each eligible chunk at the target’s admitted invocation size. Prompt-cache
+publication uses the effective chunk for the suffix after a restored prefix.
+The shared generation driver settles
 intermediate chunks before proceeding and samples only after the final chunk.
 Chunk boundaries preserve cache positions and cancellation is checked between
 completed chunks.
@@ -354,8 +357,8 @@ println!("{:?}", forecast.estimate.fit);
 `forecast_token_ids` supports already encoded requests with the same prepared
 settings. `forecast_observed_generation` consumes the preparation shared by
 observed ordinary and controlled execution: trace-only requests preserve ordinary
-chunking, while capture/intervention requests report their full-pass reason and
-all-row logits contract. Capture forecasts use selection geometry when the backend
+chunking. Read-only captures on chunkable inputs use the effective chunk with all-row
+logits. Whole-prompt interventions require a single admitted invocation. Capture forecasts use selection geometry when the backend
 can bound the complete source and transform cost. MLX currently covers ordinary
 `model.logits` transforms, including top-k candidates and selected-token scores.
 The projection reuses admission's native transform estimator, resolves slices,

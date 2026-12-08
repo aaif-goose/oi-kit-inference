@@ -203,6 +203,10 @@ impl oi_kit_inference_core::backend::CausalTextSession<Host, Vec<u32>, Token, Ge
 }
 
 impl oi_kit_inference_core::backend::TextOperationDriver<Host> for Session {
+    fn prefill_invocation_limit(&self) -> Option<std::num::NonZeroUsize> {
+        None
+    }
+
     type Prompt = Vec<u32>;
     fn prepare_text_prompt(_: &Host, ids: Vec<u32>) -> io::Result<Vec<u32>> {
         Ok(ids)

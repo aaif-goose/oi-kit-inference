@@ -470,12 +470,15 @@ pub(crate) fn generation_request_with_parameters(
         workspace = None;
         execution_topology = None;
     }
-    let chunk_tokens = if selected.preparation().prefill_chunking_support().is_ok()
+    let chunkable = selected.preparation().prefill_chunking_support().is_ok()
         && (options.input.model_positions == options.input.text_tokens
             || text.requirements().prefill_input_retention()
-                == oi_kit_inference_runtime::memory_forecast::PrefillInputRetention::PreparedProducts)
-    {
-        options.prefill_chunk_tokens
+                == oi_kit_inference_runtime::memory_forecast::PrefillInputRetention::PreparedProducts);
+    let prefill_invocation_limit = geometry.prefill_invocation_limit.filter(|_| chunkable);
+    let chunk_tokens = if chunkable {
+        prefill_invocation_limit.map_or(options.prefill_chunk_tokens, |limit| {
+            options.prefill_chunk_tokens.min(limit.get() as u64)
+        })
     } else {
         options.input.model_positions.max(1)
     };
@@ -622,6 +625,7 @@ pub(crate) fn generation_request_with_parameters(
         )?,
     );
     Ok(GenerationMemoryRequest {
+        prefill_invocation_limit,
         parameter_conversion_retention,
         input: options.input,
         max_output_tokens: options.max_output_tokens,

@@ -126,6 +126,8 @@ pub struct ModelCapabilities {
     pub native_max_context: Observed<u64>,
     /// Maximum positions accepted by the prepared model.
     pub effective_max_context: Observed<u64>,
+    /// Maximum decoder positions per sequence in one invocation of the selected target.
+    pub prefill_invocation_limit: Option<std::num::NonZeroUsize>,
     /// Persistent cache or recurrent-state model.
     pub state_strategy: CacheStateStrategy,
     /// Global K/V slots read alongside transient keys and values during refinement.
@@ -533,6 +535,14 @@ pub enum CapabilityError {
         /// Invalid-value detail.
         detail: String,
     },
+    /// The selected request requires one invocation and exceeds its loaded capacity.
+    #[error("single-pass prefill needs {tokens} decoder positions, but the loaded invocation limit is {limit}")]
+    PrefillInvocationLimit {
+        /// Decoder positions in the complete prompt.
+        tokens: u64,
+        /// Retained load-time limit per sequence.
+        limit: std::num::NonZeroUsize,
+    },
     /// Checked byte or position arithmetic overflowed.
     #[error("capability arithmetic overflow while computing {operation}")]
     ArithmeticOverflow {
@@ -567,9 +577,9 @@ impl oi_kit_inference_nn::ClassifiedError for CapabilityError {
         use oi_kit_inference_nn::BackendFailureKind as Kind;
         match self {
             Self::UnsupportedInput { .. } | Self::MissingCompanion { .. } => Kind::Unsupported,
-            Self::ArithmeticOverflow { .. } | Self::InvalidConfiguration { .. } => {
-                Kind::InvalidInput
-            }
+            Self::PrefillInvocationLimit { .. }
+            | Self::ArithmeticOverflow { .. }
+            | Self::InvalidConfiguration { .. } => Kind::InvalidInput,
             Self::Observation(_) => Kind::Other,
         }
     }
@@ -1213,6 +1223,7 @@ mod tests {
         assert_eq!(state.assumptions.requested_positions, 7);
         assert_eq!(state.context_state_bytes, 512);
         let capabilities = ModelCapabilities {
+            prefill_invocation_limit: None,
             refinement_attention_publishers: Vec::new(),
             effective_model_type: "mock".into(),
             native_max_context: Observed::exact(16, "mock"),
@@ -1246,6 +1257,7 @@ mod tests {
     #[test]
     fn admission_rejections_are_portable_and_fail_closed() {
         let capabilities = ModelCapabilities {
+            prefill_invocation_limit: None,
             refinement_attention_publishers: Vec::new(),
             effective_model_type: "mock".into(),
             native_max_context: Observed::exact(8, "mock"),

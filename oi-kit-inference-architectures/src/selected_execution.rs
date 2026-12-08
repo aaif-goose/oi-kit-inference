@@ -54,12 +54,8 @@ impl std::fmt::Debug for SelectedQwen4Construction {
 }
 
 impl SelectedQwen4Construction {
-    pub(crate) fn state_memory_layout(
-        &self,
-        state: &oi_kit_inference_runtime::StateLayout,
-    ) -> Result<oi_kit_inference_core::StateMemoryLayout, oi_kit_inference_core::CapabilityError>
-    {
-        let layout = match self {
+    pub(crate) fn capability_estimate(&self) -> &crate::capability::CapabilityEstimate {
+        match self {
             Self::Target { selected, .. } => selected.capability_estimate(),
             Self::Conditional { selected, .. } => selected.header_plan().capability_estimate(),
             Self::Partitioned { selected, .. } => selected.plan().capability_estimate(),
@@ -67,14 +63,6 @@ impl SelectedQwen4Construction {
                 selected.header_plan().capability_estimate()
             }
         }
-        .state_layout();
-        oi_kit_inference_core::StateMemoryLayout::new(
-            state.layers().clone(),
-            state.layer_prefix_offsets(),
-            layout.hidden_size,
-            layout.allocation_granularity,
-            layout.completeness,
-        )
     }
 
     fn projected_parameter_layout(
@@ -591,18 +579,18 @@ impl SelectedExecution {
         if let Some(rank) = &self.vl_rank {
             return Some((1, rank.prefix().get() as i32));
         }
-        let boundary = match self.kind.as_ref() {
-            SelectedExecutionKind::PartitionedDense(selected) => selected.requirements().boundary(),
+        match self.kind.as_ref() {
+            SelectedExecutionKind::PartitionedDense(selected) => {
+                Some(selected.requirements().invocation_limits())
+            }
             SelectedExecutionKind::PartitionedRouted(selected) => {
-                selected.requirements().boundary()
+                Some(selected.requirements().invocation_limits())
             }
             SelectedExecutionKind::PartitionedComposite(selected) => {
-                selected.requirements().boundary()
+                Some(selected.requirements().invocation_limits())
             }
-            _ => return None,
-        };
-        let shape = boundary.primary().shape();
-        Some((shape[0], shape[1]))
+            _ => None,
+        }
     }
 
     /// Exact selected processor policy for composite execution.
