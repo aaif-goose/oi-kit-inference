@@ -142,10 +142,18 @@ impl ForecastCalibration {
                     .max(1);
                 execution.attention = self.attention.clone();
                 execution.cache_update = self.cache_update;
-                execution.workspace_overlap = self.workspace_overlap.clone().unwrap_or(WorkspaceOverlap {
-                    upper_live_copies: Some(upper),
-                    detail: "forecast calibration v1: one activation set per selected invocation layer plus 25% scratch; calibrated on SmolLM-135M Metal original/4-bit and dense LFM2.5-1.2B Metal BF16, not a universal bound".into(),
-                });
+                execution.workspace_overlap = if execution
+                    .execution_topology
+                    .as_ref()
+                    .is_some_and(|t| t.eager_layer_workspace)
+                {
+                    WorkspaceOverlap::single_layer()
+                } else {
+                    self.workspace_overlap.clone().unwrap_or_else(|| WorkspaceOverlap {
+                        upper_live_copies: Some(upper),
+                        detail: "forecast calibration v1: one activation set per selected invocation layer plus 25% scratch; calibrated on SmolLM-135M Metal original/4-bit and dense LFM2.5-1.2B Metal BF16, not a universal bound".into(),
+                    })
+                };
             }
         }
         Ok(())
@@ -165,9 +173,8 @@ pub struct LoadedMemoryGeometry {
     pub input_score_attention_mechanism: Option<InputScoreAttentionMechanism>,
     /// Actual selected floating-state element width.
     pub scalar_bytes: NonZeroU8,
-    /// Execution-pool staging when parameters materialize during generation.
-    /// A selected resident route without transfers has no staging contribution.
-    pub generation_staging: Option<MemoryBytes>,
+    /// Row-cache capacity, stream metadata and overlapping generation work buffers.
+    pub generation_staging: MemoryPlacementBytes,
     /// Whether parameters stay resident rather than materializing during generation.
     pub fully_resident: bool,
     /// Retained architecture coverage explanations.

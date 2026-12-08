@@ -189,6 +189,234 @@ fn observed_bytes(value: &Observed<u64>) -> MemoryBytes {
     }
 }
 
+impl GenerationMemoryPlacement {
+    pub(crate) fn execution_domain(&self) -> MemoryDomain {
+        match self {
+            GenerationMemoryPlacement::Separate { device } => MemoryDomain::Device(device.clone()),
+            GenerationMemoryPlacement::Host => MemoryDomain::Host,
+            _ => MemoryDomain::Unified,
+        }
+    }
+}
+
+/// Physical parameter destinations and loading buffers, independent of generation geometry.
+pub(crate) struct ColdParameterMemory {
+    host_parameters: MemoryBytes,
+    resident_parameters: MemoryBytes,
+    loading: MemoryPlacementBytes,
+    independent_cache_unmodeled: bool,
+}
+
+impl ColdParameterMemory {
+    pub(crate) fn loading_peak(
+        &self,
+        domain: &MemoryDomain,
+        executes: bool,
+    ) -> Result<MemoryBytes, CapabilityError> {
+        let mut bytes = self.loading.pool(domain, executes)?;
+        if !matches!(domain, MemoryDomain::Device(_)) {
+            // Host destinations can share execution backing on one physical pool.
+            bytes.lower_bytes = bytes.lower_bytes.max(self.host_parameters.lower_bytes);
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn from_inspection(
+        inspection: &ModelInspectionOutcome,
+    ) -> Result<Self, CapabilityError> {
+        let selected = inspection.selected().ok_or_else(|| {
+            CapabilityError::Observation(
+                "parameter projection requires a selected execution".into(),
+            )
+        })?;
+        let execution = selected.preparation().execution();
+        let text = execution.text_realization();
+        let resources = &inspection.report().resources;
+        let partitioned = execution.parallel_topology().is_some();
+        let total = if partitioned {
+            resources
+                .selected_rank
+                .value()
+                .map(|rank| rank.materialized_parameter_bytes)
+        } else {
+            resources.materialized_parameter_bytes.value().copied()
+        };
+        let independent =
+            execution
+                .routed_realization()
+                .and_then(|routed| match routed.bank_residency() {
+                    oi_kit_inference_runtime::ParameterBankResidency::IndependentCache(cache)
+                        if !partitioned =>
+                    {
+                        Some((routed, cache))
+                    }
+                    _ => None,
+                });
+        let cache = independent.map(|(_, cache)| cache);
+        let cached_experts = independent
+            .map(|(routed, _)| {
+                routed
+                    .banks()
+                    .values()
+                    .flat_map(|bank| bank.addressable_members())
+                    .try_fold(0, |bytes, member| add(bytes, member.selected_bytes()))
+            })
+            .transpose()?;
+        let ordinary_total = match (total, cached_experts) {
+            (Some(total), Some(experts)) => total.checked_sub(experts),
+            (total, None) => total,
+            _ => None,
+        };
+        let pinned = resources.pinned_parameter_bytes.value().copied();
+        let group = resources.largest_execution_group_bytes.value().copied();
+        let mut host_parameters = MemoryBytes::exact(0);
+        let mut resident_parameters = if partitioned || cache.is_some() {
+            ordinary_total.map_or_else(
+                || {
+                    MemoryBytes::unknown(
+                        "selected ordinary materialized parameters are unavailable",
+                    )
+                },
+                MemoryBytes::exact,
+            )
+        } else {
+            observed_bytes(&resources.materialized_parameter_bytes)
+        };
+        match (text.residency(), ordinary_total, pinned, group) {
+            (LayerWeightResidency::FullyResident, _, _, _) => {}
+            (LayerWeightResidency::LayerwiseHost(load), Some(total), Some(pinned), Some(group))
+                if !partitioned =>
+            {
+                let backing = total.saturating_sub(pinned);
+                host_parameters = MemoryBytes::exact(backing);
+                let window = mul(
+                    group,
+                    u64::try_from(load.offload().prefetch_depth()).map_err(|_| {
+                        CapabilityError::ArithmeticOverflow {
+                            operation: "prefetch depth",
+                        }
+                    })?,
+                )?;
+                let upper = add(pinned, window.min(backing))?;
+                resident_parameters = MemoryBytes::estimated(
+                    pinned,
+                    upper,
+                    "selected host-backed layer window; physical host/device copies may overlap",
+                );
+            }
+            (LayerWeightResidency::DenseDiskStream(load), Some(total), Some(pinned), _)
+                if !partitioned =>
+            {
+                host_parameters = MemoryBytes::estimated(
+                    0,
+                    load.host_budget_bytes().min(total.saturating_sub(pinned)),
+                    "bounded host parameter cache",
+                );
+                resident_parameters = MemoryBytes::estimated(
+                    pinned,
+                    total.min(load.device_budget_bytes()).max(pinned),
+                    "selected bounded device parameter cache",
+                );
+            }
+            _ => {
+                host_parameters = MemoryBytes::unknown("selected host backing is unavailable");
+                resident_parameters = MemoryBytes::unknown(
+                    "selected bounded rank residency has no resource projection",
+                )
+            }
+        }
+        let independent_cache_unmodeled =
+            cache.is_none() && !execution.bounded_residency_exclusions().is_empty();
+        if let (Some(cache), Some(experts)) = (cache, cached_experts) {
+            let device_maximum = cache
+                .offload()
+                .device_budget_bytes()
+                .unwrap_or(experts)
+                .min(experts);
+            let host_maximum = cache
+                .offload()
+                .host_budget_bytes()
+                .unwrap_or(experts)
+                .min(experts);
+            host_parameters = host_parameters.add(&MemoryBytes::estimated(
+                0,
+                host_maximum,
+                "bounded host expert cache",
+            ))?;
+            resident_parameters.upper_bytes = resident_parameters
+                .upper_bytes
+                .map(|bytes| add(bytes, device_maximum))
+                .transpose()?;
+            resident_parameters.kind = oi_kit_inference_core::ObservationKind::Conservative;
+            resident_parameters.detail.push_str(
+                "; includes independently cached expert capacity on the execution device",
+            );
+        } else if independent_cache_unmodeled {
+            host_parameters = total.map_or_else(
+                || MemoryBytes::unknown("host expert placement unavailable"),
+                |bytes| MemoryBytes::estimated(0, bytes, "host expert placement capacity"),
+            );
+            resident_parameters = total.map_or_else(
+                || MemoryBytes::unknown("independent expert cache placement unavailable"),
+                |total| {
+                    MemoryBytes::estimated(
+                    0,
+                    total,
+                    "independently cached expert parameters; exact live bank occupancy unavailable",
+                )
+                },
+            );
+        }
+        // Source mappings belong to host memory. Destinations follow the selected
+        // residency range, including the bounded window on streamed plans.
+        let sources = observed_bytes(&resources.stored_tensor_bytes);
+        let scratch = match selected.memory_materialization_workspace() {
+            Observed::Available { value, .. } => MemoryBytes::estimated(
+                0,
+                value
+                    .concurrent_workspace_bytes()?
+                    .max(value.conversion_workspace_bytes)
+                    .max(value.ordinary_recipe_peak_bytes)
+                    .max(value.expert_member_recipe_peak_bytes),
+                "concurrent recipe, transfer and conversion buffers",
+            ),
+            Observed::Unsupported { reason } | Observed::Unavailable { reason } => {
+                MemoryBytes::unknown(reason)
+            }
+        };
+        let mut loading = MemoryPlacementBytes {
+            // Mapped pages and offloaded backing may alias destinations on a shared pool.
+            host: MemoryBytes {
+                lower_bytes: 0,
+                ..host_parameters.clone()
+            }
+            .add(&MemoryBytes {
+                lower_bytes: 0,
+                ..sources
+            })?,
+            execution: resident_parameters.clone(),
+            shared_allowance: scratch,
+        };
+        if let Some(rows) = execution.routed_realization().and_then(|r| r.row_lookups()) {
+            let req = rows.requirements();
+            loading.execution = loading
+                .execution
+                .add(&MemoryBytes::exact(req.rows.scalar_bytes))?;
+            loading.shared_allowance = loading.shared_allowance.add(&MemoryBytes::estimated(
+                0,
+                req.scalar_preparation_bytes,
+                "row scalar preparation workspace",
+            ))?;
+        }
+        Ok(Self {
+            host_parameters,
+            resident_parameters,
+            loading,
+            independent_cache_unmodeled,
+        })
+    }
+}
+
 /// Builds a reusable request so applications can recompute supported chunk candidates.
 pub fn inspected_generation_memory_request(
     inspection: &ModelInspectionOutcome,
@@ -203,15 +431,24 @@ pub fn inspected_generation_memory_request_for_target(
     options: &GenerationMemoryOptions,
     embedded_target: bool,
 ) -> Result<GenerationMemoryRequest, CapabilityError> {
+    let parameters = ColdParameterMemory::from_inspection(inspection)?;
+    generation_request_with_parameters(inspection, options, embedded_target, parameters)
+}
+
+pub(crate) fn generation_request_with_parameters(
+    inspection: &ModelInspectionOutcome,
+    options: &GenerationMemoryOptions,
+    embedded_target: bool,
+    parameters: ColdParameterMemory,
+) -> Result<GenerationMemoryRequest, CapabilityError> {
     let selected = inspection.selected().ok_or_else(|| CapabilityError::Observation("memory estimation requires a valid cold execution selection; inspect model issues for the admission failure".into()))?;
     let execution = selected.preparation().execution();
     let text = execution.text_realization();
     let geometry = crate::memory_estimation::selected_generation_memory_geometry(
         selected.inspection().architecture_plan(),
-        execution,
+        selected.preparation(),
     )?;
     let scalar_bytes = geometry.scalar_bytes;
-    let resources = &inspection.report().resources;
     let partitioned = execution.parallel_topology().is_some();
     let mut workspace = geometry.workspace;
     let mut execution_topology = geometry.execution_topology;
@@ -220,157 +457,18 @@ pub fn inspected_generation_memory_request_for_target(
         workspace = None;
         execution_topology = None;
     }
-    let total = if partitioned {
-        resources
-            .selected_rank
-            .value()
-            .map(|rank| rank.materialized_parameter_bytes)
-    } else {
-        resources.materialized_parameter_bytes.value().copied()
-    };
-    let independent =
-        execution
-            .routed_realization()
-            .and_then(|routed| match routed.bank_residency() {
-                oi_kit_inference_runtime::ParameterBankResidency::IndependentCache(cache)
-                    if !partitioned =>
-                {
-                    Some((routed, cache))
-                }
-                _ => None,
-            });
-    let cache = independent.map(|(_, cache)| cache);
-    let cached_experts = independent
-        .map(|(routed, _)| {
-            routed
-                .banks()
-                .values()
-                .flat_map(|bank| bank.addressable_members())
-                .try_fold(0, |bytes, member| add(bytes, member.selected_bytes()))
-        })
-        .transpose()?;
-    let ordinary_total = match (total, cached_experts) {
-        (Some(total), Some(experts)) => total.checked_sub(experts),
-        (total, None) => total,
-        _ => None,
-    };
-    let pinned = resources.pinned_parameter_bytes.value().copied();
-    let group = resources.largest_execution_group_bytes.value().copied();
-    let mut host_parameters = 0;
-    let mut resident_parameters = if partitioned || cache.is_some() {
-        ordinary_total.map_or_else(
-            || MemoryBytes::unknown("selected ordinary materialized parameters are unavailable"),
-            MemoryBytes::exact,
-        )
-    } else {
-        observed_bytes(&resources.materialized_parameter_bytes)
-    };
-    match (text.residency(), ordinary_total, pinned, group) {
-        (LayerWeightResidency::FullyResident, _, _, _) => {}
-        (LayerWeightResidency::LayerwiseHost(load), Some(total), Some(pinned), Some(group))
-            if !partitioned =>
-        {
-            host_parameters = total.saturating_sub(pinned);
-            let window = mul(
-                group,
-                u64::try_from(load.offload().prefetch_depth()).map_err(|_| {
-                    CapabilityError::ArithmeticOverflow {
-                        operation: "prefetch depth",
-                    }
-                })?,
-            )?;
-            let upper = add(pinned, window.min(host_parameters))?;
-            resident_parameters = MemoryBytes::estimated(
-                pinned,
-                upper,
-                "selected host-backed layer window; physical host/device copies may overlap",
-            );
-        }
-        (LayerWeightResidency::DenseDiskStream(load), Some(total), Some(pinned), _)
-            if !partitioned =>
-        {
-            host_parameters = load.host_budget_bytes().min(total.saturating_sub(pinned));
-            resident_parameters = MemoryBytes::estimated(
-                pinned,
-                total.min(load.device_budget_bytes()).max(pinned),
-                "selected bounded device parameter cache",
-            );
-        }
-        _ => {
-            resident_parameters =
-                MemoryBytes::unknown("selected bounded rank residency has no resource projection")
-        }
-    }
-    if let (Some(cache), Some(experts)) = (cache, cached_experts) {
-        let device_maximum = cache
-            .offload()
-            .device_budget_bytes()
-            .unwrap_or(experts)
-            .min(experts);
-        let host_maximum = cache
-            .offload()
-            .host_budget_bytes()
-            .unwrap_or(experts)
-            .min(experts);
-        host_parameters = add(host_parameters, host_maximum)?;
-        resident_parameters.upper_bytes = resident_parameters
-            .upper_bytes
-            .map(|bytes| add(bytes, device_maximum))
-            .transpose()?;
-        resident_parameters.kind = oi_kit_inference_core::ObservationKind::Conservative;
-        resident_parameters
-            .detail
-            .push_str("; includes independently cached expert capacity on the execution device");
-    } else if !execution.bounded_residency_exclusions().is_empty() {
-        resident_parameters = total.map_or_else(
-            || MemoryBytes::unknown("independent expert cache placement unavailable"),
-            |total| {
-                MemoryBytes::estimated(
-                    0,
-                    total,
-                    "independently cached expert parameters; exact live bank occupancy unavailable",
-                )
-            },
-        );
+    let execution_domain = options.placement.execution_domain();
+    let loading_peak = parameters.loading_peak(&execution_domain, true)?;
+    let host_loading = parameters.loading_peak(&MemoryDomain::Host, false)?;
+    let ColdParameterMemory {
+        host_parameters,
+        resident_parameters,
+        independent_cache_unmodeled,
+        ..
+    } = parameters;
+    if independent_cache_unmodeled {
         workspace = None;
         execution_topology = None;
-    }
-    let staging = geometry
-        .generation_staging
-        .unwrap_or_else(|| MemoryBytes::exact(0));
-    let mut loading_peak = MemoryBytes::unknown("loading/conversion overlap is unavailable");
-    if let (Some(parameters), Some(stored), Some(materialization)) = (
-        total,
-        resources.stored_tensor_bytes.value(),
-        selected.memory_materialization_workspace().value(),
-    ) {
-        let scratch = materialization.concurrent_workspace_bytes()?;
-        let conversion = scratch
-            .max(materialization.conversion_workspace_bytes)
-            .max(materialization.ordinary_recipe_peak_bytes)
-            .max(materialization.expert_member_recipe_peak_bytes);
-        loading_peak = if cache.is_some() && !partitioned {
-            let destinations = resident_parameters.upper_bytes.ok_or_else(|| {
-                CapabilityError::Observation(
-                    "selected expert-cache parameter bound is unavailable".into(),
-                )
-            })?;
-            let loading_host = if matches!(
-                options.placement,
-                GenerationMemoryPlacement::Separate { .. }
-            ) {
-                0
-            } else {
-                host_parameters
-            };
-            MemoryBytes::estimated(
-                resident_parameters.lower_bytes,
-                add(add(destinations, loading_host)?, conversion)?,
-                "selected resident destinations, bounded expert caches, and live recipe buffers",
-            )
-        } else {
-            MemoryBytes::estimated(resident_parameters.lower_bytes, add(add(parameters, *stored)?, conversion)?, "materialized destinations plus checkpoint source payload and conversion scratch; file pages may be reclaimable")
-        };
     }
     let chunk_tokens = if selected.preparation().prefill_chunking_support().is_ok()
         && (options.input.model_positions == options.input.text_tokens
@@ -404,17 +502,17 @@ pub fn inspected_generation_memory_request_for_target(
     };
     let mut domain = DomainMemoryPlan {
         pinned_host_bytes: 0,
-        domain: MemoryDomain::Unified,
+        staging: geometry.generation_staging.pool(&execution_domain, true)?,
+        loading_peak,
+        domain: execution_domain,
         resident_parameters,
         already_resident_bytes: options.already_resident_bytes,
         retained_input,
-        staging,
         backend_overhead: options.backend_overhead.clone(),
-        loading_peak,
         executions: vec![execution_plan],
         budget: options.budget.clone(),
     };
-    let host_bytes = add(host_parameters, token_bytes)?;
+
     let domains = match &options.placement {
         GenerationMemoryPlacement::Unified
         | GenerationMemoryPlacement::Host
@@ -427,40 +525,29 @@ pub fn inspected_generation_memory_request_for_target(
                     MemoryBytes::unknown("physical host/device memory relationship unavailable");
             }
             // Host parameter backing and retained token IDs share this capacity.
-            if host_parameters > 0 {
-                domain.resident_parameters = MemoryBytes {
-                    lower_bytes: domain.resident_parameters.lower_bytes.max(host_parameters),
-                    upper_bytes: domain.resident_parameters.upper_bytes.map(|upper| add(upper, host_parameters)).transpose()?,
-                    kind: oi_kit_inference_core::ObservationKind::Estimated,
-                    detail: "one shared backing at lower end; distinct host and execution parameter copies at upper end".into(),
-                };
+            if host_parameters.upper_bytes != Some(0) {
+                let lower = domain
+                    .resident_parameters
+                    .lower_bytes
+                    .max(host_parameters.lower_bytes);
+                domain.resident_parameters = domain.resident_parameters.add(&host_parameters)?;
+                domain.resident_parameters.lower_bytes = lower;
+                domain.resident_parameters.detail =
+                    "shared backing possible for host and execution parameter destinations".into();
             }
             domain.retained_input = sum_bytes(domain.retained_input, token_bytes)?;
             vec![domain]
         }
-        GenerationMemoryPlacement::Separate { device } => {
-            domain.domain = MemoryDomain::Device(device.clone());
-            let host_loading = match resources.stored_tensor_bytes.value() {
-                Some(stored) => MemoryBytes::estimated(
-                    host_bytes,
-                    add(host_bytes, *stored)?,
-                    "host source mapping and retained parameter store",
-                ),
-                None => MemoryBytes::unknown("host loading source bytes unavailable"),
-            };
+        GenerationMemoryPlacement::Separate { .. } => {
             let host = DomainMemoryPlan {
                 pinned_host_bytes: 0,
                 domain: MemoryDomain::Host,
-                resident_parameters: MemoryBytes::exact(host_parameters),
+                resident_parameters: host_parameters,
                 already_resident_bytes: 0,
                 retained_input: MemoryBytes::exact(token_bytes),
-                staging: if execution.materializes_during_generation() {
-                    MemoryBytes::unknown(
-                        "host-side transfer and materialization scratch is not separately attributed",
-                    )
-                } else {
-                    MemoryBytes::exact(0)
-                },
+                staging: geometry
+                    .generation_staging
+                    .pool(&MemoryDomain::Host, false)?,
                 backend_overhead: MemoryBytes::exact(0),
                 loading_peak: host_loading,
                 executions: Vec::new(),

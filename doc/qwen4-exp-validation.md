@@ -202,3 +202,50 @@ absolute tolerance for FP32/FP16 and 0.01 for BF16. The deterministic 128- and
 512-token smoke outputs, including reasoning, match the saved resident reference
 outputs exactly. Portable QSA checks cover chunking, snapshots, ragged state and
 partitioned execution.
+
+## Q4_K_M automatic residency forecast
+
+The single-file `ggml-org/Qwen4-35B-A3B-GGUF-old` checkpoint at revision
+`139730111990ae9f6dee8c4660d15a3b7a127c95` matches the artifact in issue 186.
+Its published SHA-256 is
+`064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea`.
+Cold planning uses the 11,005,056-byte header and the container length. The
+following command creates a sparse metadata fixture in a new temporary directory.
+
+```sh
+dir=$(mktemp -d)
+file="$dir/Qwen4-35B-A3B-Q4_K_M.gguf"
+curl --fail --location --range 0-11005055 --max-filesize 11005056 \
+  --output "$file" \
+  'https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF-old/resolve/139730111990ae9f6dee8c4660d15a3b7a127c95/Qwen4-35B-A3B-Q4_K_M.gguf'
+python3 - "$file" <<'PY'
+import hashlib, sys
+with open(sys.argv[1], "r+b") as checkpoint:
+    header = checkpoint.read()
+    assert len(header) == 11005056
+    assert hashlib.sha256(header).hexdigest() == "fdd8d542bfaa85c471484cd7e3b0e86f06af1f606bb3649a71fc9d0d1329d49c"
+    checkpoint.truncate(36007915136)
+PY
+OI_KIT_INFERENCE_METADATA_GGUF="$file" cargo test -p oi-kit-inference \
+  --no-default-features --features candle --test metadata_forecast \
+  qwen4_residency::released_q4_k_m_resident_plan -- --exact --ignored --nocapture
+```
+
+The check uses Candle CPU mechanism facts with separate host and accelerator
+capacities. For one sequence with 2,048 prompt tokens and a 256-token output
+allowance, the planner selects full residency without an expert cache. It sees
+22,781,669,888 bytes of materialized parameters, 33,065,795,584 bytes of free
+device memory, and a 29,759,216,025-byte device budget after headroom. The
+automatic forecast has device upper bounds of 25,076,211,488 bytes during loading
+and 25,264,075,448 bytes during generation. It allows
+38,291,451,680 bytes for host loading against a 61,847,529,062-byte host budget.
+The host owns the checkpoint source pages. Device loading includes the parameter
+destinations and conversion workspace. On shared memory the combined scratch
+allowance is counted once. With 27,000,000,000 device bytes free, the resulting
+24,300,000,000-byte budget fits the weights alone and the planner selects
+bounded residency.
+
+This check exercises the automatic planner and public forecast API. A forecast for
+the out-of-tree ROCm backend uses that backend’s recurrent scan, indexed-attention
+execution schedule and materialization facts. Native ROCm peak allocation and
+throughput require separate hardware validation.

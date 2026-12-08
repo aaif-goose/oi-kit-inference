@@ -1078,7 +1078,7 @@ impl PreparedModelSources {
             resource_selection: self.selected().text_realization().clone(),
             generation_memory: crate::memory_estimation::selected_generation_memory_geometry(
                 self.architecture(),
-                self.selected().execution(),
+                self.selected(),
             )
             .map_err(|error| error.to_string()),
             identity: self.graph().source_identity().clone(),

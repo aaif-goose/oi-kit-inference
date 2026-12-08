@@ -554,6 +554,9 @@ impl RecipeCatalog for TargetPreparationPlan {
     }
 }
 impl SelectedTargetPreparation {
+    pub(crate) fn capability_estimate(&self) -> &crate::capability::CapabilityEstimate {
+        self.plan.capability_estimate()
+    }
     /// Exact normalized artifact retained with mechanism selection.
     pub fn artifact(&self) -> &TargetArtifactDeclaration {
         &self.plan.artifact

@@ -95,9 +95,15 @@ impl oi_kit_inference_core::preparation::NativePreparation for MlxPreparationMec
 
     fn preparation_capabilities(&self) -> oi_kit_inference_core::PreparationMechanismCapabilities {
         let mut facts = super::super::structural::preparation_mechanism_capabilities();
-        if self.text.metal && !cfg!(feature = "cuda") {
-            facts.gated_delta_scan = Some(crate::backend::nn::gated_delta::CHUNKED_SCAN);
-        }
+        // Gathered fallback rows complete individually. The fused prefill kernel
+        // reads indexed history directly without materializing gathered rows.
+        facts.serial_indexed_rows = true;
+        use oi_kit_inference_core::recurrent::GatedDeltaScanWorkspace;
+        facts.gated_delta_scan = Some(if self.text.metal && !cfg!(feature = "cuda") {
+            GatedDeltaScanWorkspace::Chunked(crate::backend::nn::gated_delta::CHUNKED_SCAN)
+        } else {
+            GatedDeltaScanWorkspace::LazySteps
+        });
         facts
     }
 

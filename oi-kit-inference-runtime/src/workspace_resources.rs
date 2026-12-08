@@ -271,7 +271,11 @@ fn describe_topology_workspace(
         ));
     }
     validate_topology(topology)?;
-    let copies = execution.workspace_overlap.upper_live_copies;
+    let copies = if topology.eager_layer_workspace {
+        Some(1)
+    } else {
+        execution.workspace_overlap.upper_live_copies
+    };
     if copies == Some(0) {
         return Err(invalid("workspace live copies must be positive"));
     }
@@ -403,7 +407,19 @@ fn describe_topology_workspace(
             0,
             product(&[rows, topology.hidden_size, hidden_outputs, upper_scalar])?,
         )?;
-        for projection_spec in &layer.input_projections {
+        if layer.auxiliary_row_elements > 0 {
+            charge(
+                &mut schedule,
+                "auxiliary-row-activations",
+                0,
+                product(&[rows, layer.auxiliary_row_elements, upper_scalar.max(4)])?,
+            )?;
+        }
+        for projection_spec in layer
+            .input_projections
+            .iter()
+            .chain(&layer.auxiliary_projections)
+        {
             charge(
                 &mut schedule,
                 "input-fusion-projection",
@@ -416,7 +432,9 @@ fn describe_topology_workspace(
             )?;
         }
         let projections = match &layer.mixer {
-            TokenMixerTopology::Attention { projections, .. }
+            TokenMixerTopology::IndexedAttention { projections, .. }
+            | TokenMixerTopology::ProjectedConvolution { projections, .. }
+            | TokenMixerTopology::Attention { projections, .. }
             | TokenMixerTopology::GatedDelta { projections, .. }
             | TokenMixerTopology::GatedConvolution { projections, .. } => projections.as_slice(),
             TokenMixerTopology::Unknown { .. } => &[],
@@ -592,6 +610,61 @@ fn describe_topology_workspace(
                     attention_scratch = attention_scratch.maximum(&scratch);
                 }
             }
+            TokenMixerTopology::IndexedAttention {
+                query_heads,
+                kv_heads,
+                head_width,
+                max_slots,
+                selection_workspace_bytes,
+                serial_rows,
+                ..
+            } => {
+                // Invalid positions still occupy padded gather, score and mask slots.
+                let slots = *max_slots;
+                // Gather, reorder and mask both K/V banks; allow expanded FP32 Q-head
+                // operands and scores. Completed row outputs survive concatenation.
+                let gather = product(&[slots, *kv_heads, *head_width, 4, 8])?;
+                let attention = product(&[slots, *query_heads, add(*head_width, 2)?, 4, 4])?;
+                let simultaneous = if *serial_rows {
+                    request.batch_size
+                } else {
+                    rows
+                };
+                let scratch = mul(simultaneous, add(gather, attention)?)?;
+                charge(
+                    &mut schedule,
+                    "indexed-selection",
+                    0,
+                    *selection_workspace_bytes,
+                )?;
+                charge(&mut schedule, "indexed-attention", 0, scratch)?;
+                charge(
+                    &mut schedule,
+                    "indexed-outputs",
+                    0,
+                    product(&[rows, *query_heads, *head_width, 4, 4])?,
+                )?;
+            }
+            TokenMixerTopology::ProjectedConvolution {
+                channels,
+                kernel,
+                dilation,
+                ..
+            } => {
+                charge(
+                    &mut schedule,
+                    "lexical-convolution",
+                    0,
+                    convolution_intermediates(
+                        request.batch_size,
+                        query,
+                        *channels,
+                        *kernel,
+                        *dilation,
+                        upper_scalar.max(4),
+                    )?,
+                )?;
+            }
             TokenMixerTopology::GatedDelta {
                 scan,
                 value_heads,
@@ -638,13 +711,40 @@ fn describe_topology_workspace(
                                 operation: "gated-delta scan workspace",
                             })?;
                         MemoryBytes::estimated(0, upper,
-                            "FP32 chunk operands, layout copies, sequence assembly and intermediate state versions")
+                            "FP32 scan operands, layout copies, sequence assembly and intermediate state versions")
                     }
                     None => MemoryBytes::unknown(
                         "selected gated-delta scan scratch and retention unavailable",
                     ),
                 };
-                if scan.is_some() && query > 1 {
+                use oi_kit_inference_core::recurrent::GatedDeltaScanWorkspace;
+                if matches!(scan, Some(GatedDeltaScanWorkspace::Packed)) {
+                    // A narrowed matrix view retains the previous launch's FP32 sequence
+                    // until this layer replaces its state. This backing outlives layer scratch.
+                    let previous_tokens = positions
+                        .saturating_sub(query)
+                        .min(request.input.model_positions.max(1));
+                    schedule.global_allocation(
+                        "sequence-backed-scan-state",
+                        MemoryBytes::estimated(
+                            0,
+                            product(&[
+                                request.batch_size,
+                                previous_tokens,
+                                *value_heads,
+                                *value_width,
+                                4,
+                            ])?,
+                            "sequence sharing incoming recurrent state backing",
+                        ),
+                        global.clone(),
+                    )?;
+                }
+                if matches!(
+                    scan,
+                    Some(GatedDeltaScanWorkspace::Chunked(_) | GatedDeltaScanWorkspace::Eager)
+                ) && query > 1
+                {
                     completed_scan_scratch = scratch.upper_bytes.unwrap_or(0);
                     let invocation = id(format!("scan-evaluation-{index}"));
                     schedule.allocation(
@@ -801,6 +901,7 @@ fn describe_topology_workspace(
                         product(&[rows, *selected, *intermediate_size, upper_scalar, 2])?,
                     )?;
                 }
+                FeedForwardTopology::None => {}
                 FeedForwardTopology::Additive { .. } => unreachable!("components returns leaves"),
                 FeedForwardTopology::Unknown { reason } => schedule.allocation(
                     "feed-forward",
@@ -1211,6 +1312,33 @@ fn validate_topology(topology: &TextExecutionTopology) -> Result<(), CapabilityE
             TokenMixerTopology::Unknown { reason } if reason.trim().is_empty() => {
                 return Err(invalid("missing token mixer mechanism requires a reason"));
             }
+            TokenMixerTopology::IndexedAttention {
+                query_heads,
+                kv_heads,
+                head_width,
+                max_slots,
+                projections,
+                ..
+            } => {
+                if [*query_heads, *kv_heads, *head_width, *max_slots].contains(&0)
+                    || !query_heads.is_multiple_of(*kv_heads)
+                {
+                    return Err(invalid("invalid indexed attention geometry"));
+                }
+                check_projections(projections, topology.hidden_size, topology.hidden_size)?;
+            }
+            TokenMixerTopology::ProjectedConvolution {
+                channels,
+                kernel,
+                dilation,
+                projections,
+            } => {
+                if [*channels, *kernel, *dilation].contains(&0) || projections.is_empty() {
+                    return Err(invalid(
+                        "invalid lexical projection or convolution geometry",
+                    ));
+                }
+            }
             TokenMixerTopology::Unknown { .. } => {}
             TokenMixerTopology::Attention {
                 query_heads,
@@ -1313,6 +1441,7 @@ fn validate_topology(topology: &TextExecutionTopology) -> Result<(), CapabilityE
                     }
                     check_projections(projections, topology.hidden_size, topology.hidden_size)?;
                 }
+                FeedForwardTopology::None => {}
                 FeedForwardTopology::Additive { .. } => unreachable!("components returns leaves"),
                 FeedForwardTopology::Unknown { reason } if reason.trim().is_empty() => {
                     return Err(invalid("missing mechanism coverage requires a reason"))

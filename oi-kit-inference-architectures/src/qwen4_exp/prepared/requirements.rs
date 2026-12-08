@@ -402,6 +402,7 @@ pub(super) fn target_requirements<
         parameters.0.clone(),
     )
     .map_err(invalid)?
+    .with_execution_topology(Some(spec.execution_topology()?))
     .with_floating_state_source(dtype)
     .with_chunked_prefill(true)
     .with_derived_recipes_and_shared_sources(

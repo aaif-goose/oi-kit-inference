@@ -858,6 +858,7 @@ fn use_generic_topology(request: &mut GenerationMemoryRequest) {
     for domain in &mut request.domains {
         for execution in &mut domain.executions {
             execution.execution_topology = Some(TextExecutionTopology {
+                eager_layer_workspace: false,
                 iterative: None,
                 hidden_size: 32,
                 vocabulary_size: 128,
@@ -871,6 +872,8 @@ fn use_generic_topology(request: &mut GenerationMemoryRequest) {
                 output: projection("output", 32, 128),
                 missing: vec![],
                 layers: vec![TextLayerTopology {
+                    auxiliary_row_elements: 0,
+                    auxiliary_projections: Vec::new(),
                     input_projections: Vec::new(),
                     normalization_count: 2,
                     mixer: TokenMixerTopology::Attention {

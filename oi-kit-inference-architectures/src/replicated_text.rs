@@ -5928,20 +5928,6 @@ fn gguf_eligible_config(
     }
 }
 
-pub(crate) fn execution_topology(
-    plan: &ArtifactArchitecturePlan,
-) -> Result<
-    Option<oi_kit_inference_runtime::execution_topology::TextExecutionTopology>,
-    ReplicatedTextRequirementsError,
-> {
-    let Ok(config) = eligible_config(plan) else {
-        return Ok(None);
-    };
-    config
-        .execution_topology()
-        .map_err(|error| ReplicatedTextRequirementsError::InvalidArchitecture(error.to_string()))
-}
-
 fn eligible_config(
     plan: &ArtifactArchitecturePlan,
 ) -> Result<EligibleConfig<'_>, ReplicatedTextIneligibility> {

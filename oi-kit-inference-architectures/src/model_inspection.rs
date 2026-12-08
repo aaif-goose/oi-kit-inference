@@ -224,9 +224,18 @@ impl<M: PreparationMechanismProvider>
             .requirements()
             .execution_units()
             .len() as u64;
-        options.workspace_overlap = WorkspaceOverlap {
-            upper_live_copies: Some(visits.max(1)),
-            detail: "automatic planning allows all decoder visit workspaces to overlap".into(),
+        options.workspace_overlap = if selected
+            .preparation()
+            .admission()
+            .mechanisms()
+            .eager_layer_workspace
+        {
+            WorkspaceOverlap::single_layer()
+        } else {
+            WorkspaceOverlap {
+                upper_live_copies: Some(visits.max(1)),
+                detail: "automatic planning allows all decoder visit workspaces to overlap".into(),
+            }
         };
         // The planner reserves backend/allocator headroom in physical capacity.
         options.backend_overhead = MemoryBytes::exact(0);
@@ -272,30 +281,39 @@ impl<M: PreparationMechanismProvider>
             resident_expert_bytes: bytes,
             ..Default::default()
         };
-        let forecast = crate::cold_memory::inspected_generation_memory_request(&report, &options)
+        let range = |bytes: &MemoryBytes| oi_kit_inference_core::PlanningMemoryRange {
+            lower_bytes: bytes.lower_bytes,
+            upper_bytes: bytes.upper_bytes,
+        };
+        if let Ok(parameters) = crate::cold_memory::ColdParameterMemory::from_inspection(&report) {
+            let domain = options.placement.execution_domain();
+            if let Ok(loading) = parameters.loading_peak(&domain, true) {
+                peaks.execution.loading = range(&loading);
+                if matches!(
+                    options.placement,
+                    crate::cold_memory::GenerationMemoryPlacement::Unknown
+                ) {
+                    peaks.execution.loading.upper_bytes = None;
+                }
+            }
+            if let Some(host_pool) = &mut peaks.separate_host {
+                if let Ok(loading) = parameters.loading_peak(&MemoryDomain::Host, false) {
+                    host_pool.loading = range(&loading);
+                }
+            }
+            let forecast = crate::cold_memory::generation_request_with_parameters(
+                &report, &options, false, parameters,
+            )
             .and_then(|request| estimate_generation_memory(&request));
-        if let Ok(forecast) = forecast {
-            let range = |bytes: &MemoryBytes| oi_kit_inference_core::PlanningMemoryRange {
-                lower_bytes: bytes.lower_bytes,
-                upper_bytes: bytes.upper_bytes,
-            };
-            for domain in forecast.domains {
-                let phases = oi_kit_inference_core::PlanningPoolPeaks {
-                    loading: domain
-                        .phases
-                        .iter()
-                        .find(|p| {
-                            p.phase
-                                == oi_kit_inference_runtime::memory_estimation::MemoryPhase::Loading
-                        })
-                        .map(|p| range(&p.total))
-                        .unwrap_or_default(),
-                    generation: range(&domain.generation_peak),
-                };
-                if matches!(domain.domain, MemoryDomain::Host) && !host {
-                    peaks.separate_host = Some(phases);
-                } else {
-                    peaks.execution = phases;
+            if let Ok(forecast) = forecast {
+                for domain in forecast.domains {
+                    if matches!(domain.domain, MemoryDomain::Host) && !host {
+                        if let Some(host_pool) = &mut peaks.separate_host {
+                            host_pool.generation = range(&domain.generation_peak);
+                        }
+                    } else {
+                        peaks.execution.generation = range(&domain.generation_peak);
+                    }
                 }
             }
         }

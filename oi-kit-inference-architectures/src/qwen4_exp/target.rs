@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 
 pub(crate) mod declarations;
 mod parameters;
+mod topology;
 
 /// Bounds retained by target construction, independently of table/cache residency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -11,7 +11,10 @@ use oi_kit_inference_nn::{
     GatedDeltaScanInput, LinearOperator, LinearSpec, NeuralBackend, OutputGateActivation,
     Parameter, ParameterSpec, Tensor, TensorElementType,
 };
-use oi_kit_inference_runtime::RuntimeStateComponents;
+use oi_kit_inference_runtime::{
+    execution_topology::{ProjectionTopology, TokenMixerTopology},
+    RuntimeStateComponents,
+};
 
 const COMMON_OPERATORS: oi_kit_inference_nn::NeuralOperatorCapabilities = {
     use oi_kit_inference_nn::NeuralOperatorCapabilities as C;
@@ -125,6 +128,27 @@ impl oi_kit_inference_nn::DeclareLogicalParameters for GatedDeltaMixerSpec {
 }
 
 impl GatedDeltaMixerSpec {
+    pub(crate) fn workspace_topology(&self) -> Result<TokenMixerTopology, Error> {
+        Ok(TokenMixerTopology::GatedDelta {
+            scan: None,
+            value_heads: self.geometry.value_heads() as u64,
+            key_width: self.geometry.key_dimensions() as u64,
+            value_width: self.geometry.value_dimensions() as u64,
+            convolution_channels: self.convolution.channels as u64,
+            kernel: self.convolution.kernel_size as u64,
+            projections: [
+                &self.input_qkv,
+                &self.input_gate,
+                &self.input_beta,
+                &self.input_decay,
+                &self.output,
+            ]
+            .into_iter()
+            .map(ProjectionTopology::from_spec)
+            .collect::<Result<_, _>>()?,
+        })
+    }
+
     /// Each stored output-column segment is partitioned across the same key heads.
     pub(crate) fn output_column_segments(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
         let width = self.geometry.value_width() as usize;

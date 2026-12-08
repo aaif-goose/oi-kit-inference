@@ -5,60 +5,34 @@ use crate::{
     processor_plan::ArtifactArchitecturePlan,
 };
 use oi_kit_inference_core::{CapabilityError, StateMemoryLayout};
-use oi_kit_inference_runtime::{execution_topology::*, memory_estimation::WorkspaceGeometry};
-
-/// Architecture payload geometry; incomplete mechanisms never reject execution.
-#[derive(Debug, Clone)]
-pub struct GenerationMemoryGeometry {
-    /// Exact persistent-state schedule from ordinary family capabilities.
-    pub state_layout: StateMemoryLayout,
-    /// Aggregate workspace geometry for families with a row-based forecast.
-    pub workspace: Option<WorkspaceGeometry>,
-    /// Reusable module topology from ordinary cold construction.
-    pub execution_topology: Option<TextExecutionTopology>,
-    /// Concrete missing invocation facts.
-    pub assumptions: Vec<String>,
-}
+use oi_kit_inference_runtime::execution_topology::*;
 
 /// Retains exact selected topology and physical parameter formats without allocation.
 pub fn selected_generation_memory_geometry(
     plan: &ArtifactArchitecturePlan,
-    execution: &crate::SelectedExecution,
+    preparation: &crate::SelectedPreparation,
 ) -> Result<oi_kit_inference_runtime::memory_forecast::LoadedMemoryGeometry, CapabilityError> {
-    let mut geometry = generation_memory_geometry(plan)?;
+    let execution = preparation.execution();
     let text = execution.text_realization();
-    geometry.execution_topology = text.requirements().execution_topology().cloned();
-    // Routed construction can supply a topology even when ordinary unselected
-    // admission cannot select that execution class. Retained selection is authoritative.
-    geometry.assumptions.clear();
-    if geometry.execution_topology.is_none() && geometry.workspace.is_none() {
-        geometry.assumptions.push(
-            "ordinary module invocation topology is unavailable; persistent state remains described".into(),
-        );
-    }
+    let mut execution_topology = text.requirements().execution_topology().cloned();
+    let workspace = plan
+        .inkling2_decoder_geometry()
+        .map(|(text, _)| text.workspace_geometry())
+        .transpose()?;
     let state = text.state().layout();
-    geometry.state_layout = StateMemoryLayout::new(
-        state.layers().clone(),
-        state.layer_prefix_offsets(),
-        geometry.state_layout.hidden_size,
-        geometry.state_layout.allocation_granularity,
-        geometry.state_layout.completeness,
-    )?;
-    if execution.parallel_topology().is_some() {
-        geometry.assumptions.push(
-            "invocation workspace and logical state use an unpartitioned conservative envelope; selected parameter residency remains rank-local".into(),
-        );
-    }
-    if !matches!(
-        text.state().policy(),
-        oi_kit_inference_runtime::CacheResidencyPolicy::Device
-    ) {
-        geometry.assumptions.push(
-            "logical cache payload excludes mechanism-specific offload staging and transport"
-                .into(),
-        );
-    }
-    if let Some(topology) = geometry.execution_topology.as_mut() {
+    let state_layout = if let Some(target) = preparation.qwen4_construction() {
+        target.state_memory_layout(state)?
+    } else {
+        let layout = architecture_state_layout(plan)?;
+        StateMemoryLayout::new(
+            state.layers().clone(),
+            state.layer_prefix_offsets(),
+            layout.hidden_size,
+            layout.allocation_granularity,
+            layout.completeness,
+        )?
+    };
+    if let Some(topology) = execution_topology.as_mut() {
         // Materialization selection, not source file/config defaults, determines
         // actual projection encoding (including requested load-time quantization).
         let formats = text
@@ -72,11 +46,7 @@ pub fn selected_generation_memory_geometry(
             }
         };
         topology.visit_projections_mut(update);
-        for layer in &mut topology.layers {
-            if let TokenMixerTopology::GatedDelta { scan, .. } = &mut layer.mixer {
-                *scan = execution.gated_delta_scan;
-            }
-        }
+        apply_workspace_mechanisms(topology, preparation.admission().mechanisms());
         let nominal = text.state().floating_dtype().map(|d| d.bytes().get());
         let wider = text.materialization_tasks().iter().any(|task| {
             let dtype = task
@@ -114,9 +84,9 @@ pub fn selected_generation_memory_geometry(
     }
     Ok(
         oi_kit_inference_runtime::memory_forecast::LoadedMemoryGeometry {
-            state_layout: geometry.state_layout,
-            workspace: geometry.workspace,
-            execution_topology: geometry.execution_topology,
+            state_layout,
+            workspace,
+            execution_topology,
             input_score_attention_mechanism: execution.input_score_attention_workspace(),
             scalar_bytes: text
                 .state()
@@ -125,35 +95,50 @@ pub fn selected_generation_memory_geometry(
                     CapabilityError::Observation("selected floating state dtype unavailable".into())
                 })?
                 .bytes(),
-            generation_staging: if execution.materializes_during_generation() {
-                use oi_kit_inference_core::Observed;
-                use oi_kit_inference_runtime::memory_estimation::MemoryBytes;
-                Some(match &execution.materialization_workspace {
-                    Observed::Available { value, .. } => MemoryBytes::estimated(
-                        0,
-                        value.concurrent_workspace_bytes()?,
-                        "overlapping selected materialization and transfer buffers",
-                    ),
-                    Observed::Unavailable { reason } | Observed::Unsupported { reason } => {
-                        MemoryBytes::unknown(reason)
-                    }
-                })
-            } else {
-                None
-            },
+            generation_staging: generation_staging(execution)?,
             fully_resident: matches!(
                 text.residency(),
                 oi_kit_inference_runtime::LayerWeightResidency::FullyResident
             ),
-            assumptions: geometry.assumptions,
+            assumptions: selected_memory_assumptions(plan, preparation),
         },
     )
 }
 
-/// Projects ordinary capabilities and construction topology before backend selection.
-pub fn generation_memory_geometry(
+/// Assumptions accompanying the retained state and invocation geometry.
+pub fn selected_memory_assumptions(
     plan: &ArtifactArchitecturePlan,
-) -> Result<GenerationMemoryGeometry, CapabilityError> {
+    preparation: &crate::SelectedPreparation,
+) -> Vec<String> {
+    let execution = preparation.execution();
+    let text = execution.text_realization();
+    let mut assumptions = Vec::new();
+    if text.requirements().execution_topology().is_none()
+        && plan.inkling2_decoder_geometry().is_none()
+    {
+        assumptions.push("ordinary module invocation topology is unavailable; persistent state remains described".into());
+    }
+    if execution.parallel_topology().is_some() {
+        assumptions.push(
+            "the selected state and parameter residency are rank-local; invocation workspace can include unpartitioned module dimensions".into(),
+        );
+    }
+    if !matches!(
+        text.state().policy(),
+        oi_kit_inference_runtime::CacheResidencyPolicy::Device
+    ) {
+        assumptions.push(
+            "logical cache payload excludes mechanism-specific offload staging and transport"
+                .into(),
+        );
+    }
+    assumptions
+}
+
+/// Projects ordinary capabilities and construction topology before backend selection.
+fn architecture_state_layout(
+    plan: &ArtifactArchitecturePlan,
+) -> Result<StateMemoryLayout, CapabilityError> {
     let capability = match (
         plan.safetensors_architecture().map(|p| p.model()),
         plan.gguf_plan().map(|p| p.model()),
@@ -302,21 +287,80 @@ pub fn generation_memory_geometry(
             ))
         }
     };
-    let execution_topology = crate::replicated_text::execution_topology(plan)
-        .map_err(|error| CapabilityError::Observation(error.to_string()))?;
-    let workspace = plan
-        .inkling2_decoder_geometry()
-        .map(|(text, _)| text.workspace_geometry())
-        .transpose()?;
-    let assumptions = if workspace.is_none() && execution_topology.is_none() {
-        vec!["ordinary module invocation topology is unavailable; persistent state remains described".into()]
-    } else {
-        Vec::new()
+    Ok(capability.into_parts().1)
+}
+
+/// State payload follows the workload frontier. Stream scratch/catalogs and
+/// selected row cache pools have independent backing and lifetimes.
+fn generation_staging(
+    execution: &crate::SelectedExecution,
+) -> Result<oi_kit_inference_runtime::memory_estimation::MemoryPlacementBytes, CapabilityError> {
+    use oi_kit_inference_core::Observed;
+    use oi_kit_inference_runtime::memory_estimation::{MemoryBytes, MemoryPlacementBytes};
+    let text = execution.text_realization();
+    let append = text.state().append_stream_allowances();
+    let mut result = MemoryPlacementBytes {
+        host: MemoryBytes::estimated(0, append.catalog_bytes, "append stream catalogs"),
+        execution: MemoryBytes::estimated(
+            0,
+            append.scratch_bytes,
+            "append stream read and tail scratch",
+        ),
+        shared_allowance: MemoryBytes::exact(0),
     };
-    Ok(GenerationMemoryGeometry {
-        state_layout: capability.into_parts().1,
-        workspace,
-        execution_topology,
-        assumptions,
-    })
+    if execution.materializes_during_generation() {
+        result.shared_allowance = match &execution.materialization_workspace {
+            Observed::Available { value, .. } => MemoryBytes::estimated(
+                0,
+                value.concurrent_workspace_bytes()?,
+                "overlapping materialization and transfer buffers",
+            ),
+            Observed::Unavailable { reason } | Observed::Unsupported { reason } => {
+                MemoryBytes::unknown(reason)
+            }
+        };
+    }
+    if let Some(rows) = execution.routed_realization().and_then(|r| r.row_lookups()) {
+        let req = rows.requirements();
+        let cache = rows.options().offload();
+        let capacity = |budget: Option<u64>| {
+            budget
+                .unwrap_or(req.rows.source_bytes)
+                .min(req.rows.source_bytes)
+        };
+        result.host = result.host.add(&MemoryBytes::estimated(
+            0,
+            capacity(cache.host_budget_bytes()),
+            "encoded host row cache",
+        ))?;
+        result.execution = result
+            .execution
+            .add(&MemoryBytes::estimated(
+                0,
+                capacity(cache.device_budget_bytes()),
+                "encoded device row cache",
+            ))?
+            .add(&MemoryBytes::exact(req.rows.scalar_bytes))?;
+        result.shared_allowance = result.shared_allowance.add(&MemoryBytes::estimated(
+            0,
+            req.invocation_bytes,
+            "row planning, acquisition decode and reordered outputs",
+        ))?;
+    }
+    Ok(result)
+}
+
+pub(crate) fn apply_workspace_mechanisms(
+    topology: &mut TextExecutionTopology,
+    facts: oi_kit_inference_core::PreparationMechanismCapabilities,
+) {
+    topology.eager_layer_workspace = facts.eager_layer_workspace;
+    for layer in &mut topology.layers {
+        if let TokenMixerTopology::IndexedAttention { serial_rows, .. } = &mut layer.mixer {
+            *serial_rows = facts.serial_indexed_rows;
+        }
+        if let TokenMixerTopology::GatedDelta { scan, .. } = &mut layer.mixer {
+            *scan = facts.gated_delta_scan;
+        }
+    }
 }

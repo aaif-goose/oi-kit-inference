@@ -309,6 +309,7 @@ mod tests {
     }
     fn topology() -> TextExecutionTopology {
         TextExecutionTopology {
+            eager_layer_workspace: false,
             iterative: None,
             hidden_size: 4,
             vocabulary_size: 4,

@@ -47,7 +47,7 @@ fn profile(cached: Observed<u64>, resident: u64) -> LoadedMemoryProfile {
                 mixed_precision_parameter_bytes: Some(1024),
             }),
             scalar_bytes: NonZeroU8::new(2).unwrap(),
-            generation_staging: None,
+            generation_staging: Default::default(),
             fully_resident: true,
             assumptions: vec![],
         },
@@ -196,6 +196,7 @@ fn generic_topology_credits_resident_conversions_without_losing_promotion() {
         };
         profile.geometry.workspace = None;
         profile.geometry.execution_topology = Some(TextExecutionTopology {
+            eager_layer_workspace: false,
             iterative: None,
             hidden_size: 16,
             vocabulary_size: 32,
@@ -210,6 +211,8 @@ fn generic_topology_credits_resident_conversions_without_losing_promotion() {
             missing: vec![],
             layers: vec![
                 TextLayerTopology {
+                    auxiliary_row_elements: 0,
+                    auxiliary_projections: Vec::new(),
                     input_projections: vec![],
                     mixer: TokenMixerTopology::Attention {
                         output_gate: false,

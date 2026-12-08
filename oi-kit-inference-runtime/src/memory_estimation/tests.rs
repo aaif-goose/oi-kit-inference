@@ -983,6 +983,8 @@ fn generic_topology() -> crate::execution_topology::TextExecutionTopology {
         parameter: name.into(),
     };
     let layer = TextLayerTopology {
+        auxiliary_row_elements: 0,
+        auxiliary_projections: Vec::new(),
         input_projections: Vec::new(),
         mixer: TokenMixerTopology::Attention {
             query_heads: 4,
@@ -1014,6 +1016,7 @@ fn generic_topology() -> crate::execution_topology::TextExecutionTopology {
         normalization_count: 2,
     };
     TextExecutionTopology {
+        eager_layer_workspace: false,
         iterative: None,
         hidden_size: 32,
         vocabulary_size: 128,

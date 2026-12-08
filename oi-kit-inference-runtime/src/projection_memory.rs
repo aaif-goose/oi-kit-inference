@@ -98,11 +98,17 @@ pub(crate) fn refine(
         Ok(())
     };
     for layer in &topology.layers {
-        for p in &layer.input_projections {
+        for p in layer
+            .input_projections
+            .iter()
+            .chain(&layer.auxiliary_projections)
+        {
             visit(p, rows, true)?;
         }
         match &layer.mixer {
-            T::Attention { projections, .. }
+            T::IndexedAttention { projections, .. }
+            | T::ProjectedConvolution { projections, .. }
+            | T::Attention { projections, .. }
             | T::GatedDelta { projections, .. }
             | T::GatedConvolution { projections, .. } => {
                 for p in projections {
@@ -128,7 +134,7 @@ pub(crate) fn refine(
                         visit(p, rows, false)?;
                     }
                 }
-                F::Unknown { .. } => {}
+                F::None | F::Unknown { .. } => {}
                 F::Additive { .. } => unreachable!("components returns leaves"),
             }
         }
@@ -181,10 +187,13 @@ mod tests {
             parameter: "shared".into(),
         };
         TextExecutionTopology {
+            eager_layer_workspace: false,
             iterative: None,
             hidden_size: 128,
             vocabulary_size: 128,
             layers: vec![TextLayerTopology {
+                auxiliary_row_elements: 0,
+                auxiliary_projections: Vec::new(),
                 input_projections: vec![p.clone()],
                 mixer: TokenMixerTopology::GatedConvolution {
                     dilation: 1,

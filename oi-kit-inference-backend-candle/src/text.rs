@@ -375,10 +375,22 @@ impl oi_kit_inference_core::ModelLoadingBackend for CandleContext {
 }
 
 impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation {
+    fn recipe_materialization_workspace<
+        C: oi_kit_inference_checkpoint::recipe::RecipeCatalog + ?Sized,
+    >(
+        &self,
+        recipe: &oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe,
+        source: &C,
+    ) -> Result<u64, String> {
+        oi_kit_inference_core::checkpoint_mechanisms::recipe_execution::conservative_workspace_bytes(
+            recipe, source,
+        )
+    }
+
     fn preparation_capabilities(&self) -> oi_kit_inference_core::PreparationMechanismCapabilities {
         let media = self.media_features();
         let word_conversion = self.0.supports_local_text_extensions();
-        oi_kit_inference_core::PreparationMechanismCapabilities::new(true, true)
+        let mut facts = oi_kit_inference_core::PreparationMechanismCapabilities::new(true, true)
             .with_safetensors_quantization(word_conversion, word_conversion)
             .with_gguf_quantized_loading(self.0.is_cpu() || self.0.is_metal())
             .with_input_modalities(oi_kit_inference_core::InputModalities {
@@ -387,7 +399,18 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
                 audio: media.audio,
                 ..oi_kit_inference_core::InputModalities::TEXT
             })
-            .with_replicated_text_facts(&self.facts(StateComponentPlacement::Device))
+            .with_replicated_text_facts(&self.facts(StateComponentPlacement::Device));
+        facts.eager_layer_workspace = self.0.is_cpu();
+        facts.serial_indexed_rows = self.0.supports_local_text_extensions();
+        use oi_kit_inference_core::recurrent::GatedDeltaScanWorkspace;
+        facts.gated_delta_scan = if self.0.is_cpu() {
+            Some(GatedDeltaScanWorkspace::Eager)
+        } else if self.0.is_metal() {
+            Some(GatedDeltaScanWorkspace::Packed)
+        } else {
+            None
+        };
+        facts
     }
 
     fn row_lookup_support(

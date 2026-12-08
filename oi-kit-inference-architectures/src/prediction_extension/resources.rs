@@ -144,24 +144,58 @@ impl crate::SelectedPreparation {
             })
             .collect::<Result<Vec<_>, oi_kit_inference_core::resources::ResourceDescriptionError>>(
             )?;
-        let (mut execution_topology, mut missing) = match extension.map(|extension| extension.complete_architecture().model()) {
-            Some(crate::configuration::SafetensorsModelConfig::QwenHybrid(args)) => (
-                Some(crate::qwen::hybrid::topology::prediction(&args.text).map_err(|e| invalid(e.to_string()))?),
+        let (mut execution_topology, missing) = if self.execution().parallel_topology().is_some() {
+            (
+                None,
+                vec![
+                    "rank-local prediction workspace including communication is unavailable".into(),
+                ],
+            )
+        } else if let Some(construction) = self.qwen4_construction() {
+            let spec = construction
+                .prediction_spec()
+                .map_err(|e| invalid(e.to_string()))?;
+            let target = self
+                .text_realization()
+                .requirements()
+                .execution_topology()
+                .ok_or_else(|| invalid("selected target has no output projection"))?;
+            (
+                Some(
+                    spec.execution_topology(&target.output)
+                        .map_err(|e| invalid(e.to_string()))?,
+                ),
                 Vec::new(),
-            ),
-            Some(crate::configuration::SafetensorsModelConfig::DeepSeekV3(_)) => (None, vec!["prediction multi-head latent attention and routed/shared feed-forward invocation topology is unavailable".into()]),
-            Some(crate::configuration::SafetensorsModelConfig::DeepSeekV4(_)) => (None, vec!["prediction pooling attention, compressed state and hyper-connection invocation topology is unavailable".into()]),
-            Some(crate::configuration::SafetensorsModelConfig::Inkling(_)) => (None, vec!["prediction learned relative attention and auxiliary causal-convolution invocation topology is unavailable".into()]),
-            Some(crate::configuration::SafetensorsModelConfig::NemotronH(_)) => (None, vec!["prediction patterned attention/routed-expert and fusion invocation topology is unavailable".into()]),
-            None if retained.is_some() => (None, vec!["prediction recurrent/indexed attention, gated residual fusion and routed/shared feed-forward invocation topology is unavailable".into()]),
-            _ => (None, vec!["selected prediction module invocation topology is unavailable".into()]),
+            )
+        } else {
+            let model = extension.map(|extension| extension.complete_architecture().model());
+            use crate::configuration::SafetensorsModelConfig as Model;
+            match model {
+                Some(Model::QwenHybrid(args)) => (
+                    Some(
+                        crate::qwen::hybrid::topology::prediction(&args.text)
+                            .map_err(|e| invalid(e.to_string()))?,
+                    ),
+                    Vec::new(),
+                ),
+                _ => {
+                    let reason = match model {
+                        Some(Model::DeepSeekV3(_)) => "prediction multi-head latent attention and routed/shared feed-forward invocation topology is unavailable",
+                        Some(Model::DeepSeekV4(_)) => "prediction pooling attention, compressed state and hyper-connection invocation topology is unavailable",
+                        Some(Model::Inkling(_)) => "prediction learned relative attention and auxiliary causal-convolution invocation topology is unavailable",
+                        Some(Model::NemotronH(_)) => "prediction patterned attention/routed-expert and fusion invocation topology is unavailable",
+                        _ => "selected prediction module invocation topology is unavailable",
+                    };
+                    (None, vec![reason.into()])
+                }
+            }
         };
-        if self.execution().parallel_topology().is_some() {
-            execution_topology = None;
-            missing.push("rank-local prediction invocation topology is unavailable".into());
-        }
         if let Some(topology) = execution_topology.as_mut() {
             apply_selected_formats(topology, self.text_realization())?;
+            crate::memory_estimation::apply_workspace_mechanisms(
+                topology,
+                self.admission().mechanisms(),
+            );
         }
         Ok(Some(EmbeddedPredictionTopology {
             execution_topology,

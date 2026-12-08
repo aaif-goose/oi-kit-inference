@@ -531,8 +531,9 @@ fn loaded_forecast_keeps_host_and_accelerator_headroom_separate() {
     let pinned = 8192;
     profile.parameters.backend_pinned_host_bytes = Observed::exact(pinned, "mock transfer pool");
     profile.geometry.fully_resident = false;
-    profile.geometry.generation_staging =
-        Some(MemoryBytes::estimated(0, 4096, "execution pool staging"));
+    profile.geometry.generation_staging.execution =
+        MemoryBytes::estimated(0, 4096, "execution pool staging");
+    profile.geometry.generation_staging.host = MemoryBytes::unknown("host transfer workspace");
     profile.parameters.physical_semantics = PhysicalMemorySemantics::SeparateTiers;
     profile.available.physical_semantics = PhysicalMemorySemantics::SeparateTiers;
     profile.available.device = Some(oi_kit_inference_core::capability::DeviceMemoryCapacity {
@@ -1168,7 +1169,7 @@ pub(super) fn fixture_profile() -> LoadedMemoryProfile {
                 mixed_precision_parameter_bytes: None,
             }),
             scalar_bytes: NonZeroU8::new(2).unwrap(),
-            generation_staging: None,
+            generation_staging: Default::default(),
             fully_resident: true,
             assumptions: vec![],
         },

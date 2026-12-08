@@ -764,6 +764,8 @@ pub(crate) fn execution_topology(
                 }
             };
             Ok(TextLayerTopology {
+                auxiliary_row_elements: 0,
+                auxiliary_projections: Vec::new(),
                 input_projections: Vec::new(),
                 mixer,
                 feed_forward,
@@ -804,6 +806,7 @@ pub(crate) fn execution_topology(
         vec![gain(statics.normalization_spec())?],
     );
     Ok(TextExecutionTopology {
+        eager_layer_workspace: false,
         iterative: None,
         hidden_size: positive(statics.embedding_spec().dimensions)?,
         vocabulary_size: positive(statics.embedding_spec().vocabulary)?,

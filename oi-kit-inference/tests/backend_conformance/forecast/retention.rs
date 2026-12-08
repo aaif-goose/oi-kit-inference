@@ -61,10 +61,13 @@ pub(super) fn profile(runtime: &ModelRuntime<MockBackend, MockSession>) -> Loade
         parameter: name.into(),
     };
     profile.geometry.execution_topology = Some(TextExecutionTopology {
+        eager_layer_workspace: false,
         iterative: None,
         hidden_size: 2,
         vocabulary_size: 2,
         layers: vec![TextLayerTopology {
+            auxiliary_row_elements: 0,
+            auxiliary_projections: Vec::new(),
             input_projections: vec![],
             normalization_count: 2,
             mixer: TokenMixerTopology::Attention {

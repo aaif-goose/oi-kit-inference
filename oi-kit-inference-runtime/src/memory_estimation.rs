@@ -64,7 +64,8 @@ impl MemoryBytes {
         Ok(())
     }
 
-    pub(crate) fn add(&self, other: &Self) -> Result<Self, CapabilityError> {
+    /// Combines simultaneous payloads, preserving open bounds and checked arithmetic.
+    pub fn add(&self, other: &Self) -> Result<Self, CapabilityError> {
         self.validate()?;
         other.validate()?;
         Ok(Self {
@@ -223,6 +224,45 @@ pub enum LogitsWorkspace {
     FinalPosition,
     /// Every position in each chunk is projected.
     EveryPosition,
+}
+
+/// Placement of modeled payloads before projecting onto physical memory pools.
+#[derive(Debug, Clone)]
+pub struct MemoryPlacementBytes {
+    /// Allocations owned exclusively by the host.
+    pub host: MemoryBytes,
+    /// Allocations on the selected execution device (possibly the host itself).
+    pub execution: MemoryBytes,
+    /// Combined allowance for temporary buffers whose split is unknown.
+    pub shared_allowance: MemoryBytes,
+}
+
+impl Default for MemoryPlacementBytes {
+    fn default() -> Self {
+        Self {
+            host: MemoryBytes::exact(0),
+            execution: MemoryBytes::exact(0),
+            shared_allowance: MemoryBytes::exact(0),
+        }
+    }
+}
+
+impl MemoryPlacementBytes {
+    /// Projects onto one physical capacity. A shared capacity counts the combined allowance once.
+    pub fn pool(
+        &self,
+        domain: &MemoryDomain,
+        executes: bool,
+    ) -> Result<MemoryBytes, CapabilityError> {
+        let mut bytes = self.shared_allowance.clone();
+        if !matches!(domain, MemoryDomain::Device(_)) {
+            bytes = bytes.add(&self.host)?;
+        }
+        if executes {
+            bytes = bytes.add(&self.execution)?;
+        }
+        Ok(bytes)
+    }
 }
 
 /// Backend estimate for simultaneous residual/projection/MLP intermediates.
@@ -594,6 +634,38 @@ fn phase_over_prefixes(
     }
 
     let mut transient = MemoryBytes::exact(0);
+    if query > 0 && plan.domain == MemoryDomain::Host {
+        // A bounded selector owns both host and device temporaries. Its combined
+        // allowance is already in the executing pool. On discrete devices, the
+        // host selector runs synchronously once per layer, even for lazy tensors.
+        for execution in request
+            .domains
+            .iter()
+            .filter(|d| matches!(d.domain, MemoryDomain::Device(_)))
+            .flat_map(|d| &d.executions)
+        {
+            let allowance = execution
+                .execution_topology
+                .iter()
+                .flat_map(|t| &t.layers)
+                .filter_map(|layer| match layer.mixer {
+                    crate::execution_topology::TokenMixerTopology::IndexedAttention {
+                        selection_workspace_bytes,
+                        ..
+                    } => Some(selection_workspace_bytes),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            if allowance > 0 {
+                transient = transient.add(&MemoryBytes::estimated(
+                    0,
+                    allowance,
+                    "host portion of synchronous indexed selection",
+                ))?;
+            }
+        }
+    }
     for execution in &plan.executions {
         // Preserve authoritative media geometry while evaluating a particular
         // state frontier. Embeddings are retained only during prefill.

@@ -1,4 +1,4 @@
-//! Workspace facts for a selected FP32 chunked gated-delta scan.
+//! Workspace and completion facts for selected FP32 gated-delta scans.
 
 use std::num::NonZeroU32;
 
@@ -62,5 +62,70 @@ impl ChunkedGatedDeltaScan {
         // Chunk sequence outputs can overlap their concatenation.
         let width = operands.checked_mul(2)?.checked_add(value)?;
         states.checked_add(groups.checked_mul(tokens)?.checked_mul(width)?)
+    }
+}
+
+/// Native gated-delta workspace and completion schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GatedDeltaScanWorkspace {
+    /// Chunk outputs are joined and evaluated before a multi-token scan returns.
+    Chunked(ChunkedGatedDeltaScan),
+    /// FP32 operand copies, per-head working matrices and eager output assembly.
+    Eager,
+    /// FP32 operands packed for one device launch. Sequence and state share its output backing.
+    Packed,
+    /// Each token builds FP32 tensor operations and intermediate state versions without forcing evaluation.
+    LazySteps,
+}
+
+impl GatedDeltaScanWorkspace {
+    /// Temporary payload beyond the returned sequence and installed state.
+    pub fn scratch_upper_bytes(
+        self,
+        batch: u64,
+        tokens: u64,
+        heads: u64,
+        key: u64,
+        value: u64,
+    ) -> Option<u64> {
+        match self {
+            Self::Chunked(scan) => scan.scratch_upper_bytes(batch, tokens, heads, key, value),
+            Self::Packed => {
+                let lanes = batch.checked_mul(heads)?.checked_mul(4)?;
+                // Expanded operands, dtype casts, packed input and contiguous launch buffers.
+                let operands = key.checked_mul(3)?.checked_add(value)?.checked_add(1)?;
+                let rows = tokens.checked_mul(operands)?.checked_mul(4)?;
+                lanes.checked_mul(rows.checked_add(key.checked_mul(value)?.checked_mul(2)?)?)
+            }
+            Self::LazySteps => {
+                let lanes = batch.checked_mul(heads)?.checked_mul(4)?;
+                // Each unforced step can retain its gated state, both products for the
+                // reductions, update product, next state and FP32 input state.
+                let matrices = key.checked_mul(value)?.checked_mul(6)?;
+                let vectors = key
+                    .checked_mul(8)?
+                    .checked_add(value.checked_mul(8)?)?
+                    .checked_add(4)?;
+                lanes
+                    .checked_mul(tokens)?
+                    .checked_mul(matrices.checked_add(vectors)?)
+            }
+            Self::Eager => {
+                let lanes = batch.checked_mul(heads)?.checked_mul(4)?;
+                // Conversions and contiguous host reads of Q, K, V, decay and beta,
+                // per-head output plus assembly, initial and transposed working matrices.
+                let operands = key.checked_mul(3)?.checked_add(value)?.checked_add(1)?;
+                let rows = operands
+                    .checked_mul(2)?
+                    .checked_add(value.checked_mul(2)?)?;
+                let matrices = key.checked_mul(value)?.checked_mul(3)?;
+                lanes.checked_mul(
+                    tokens
+                        .checked_mul(rows)?
+                        .checked_add(matrices)?
+                        .checked_add(key)?,
+                )
+            }
+        }
     }
 }

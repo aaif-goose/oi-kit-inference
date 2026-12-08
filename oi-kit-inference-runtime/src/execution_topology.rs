@@ -90,11 +90,39 @@ pub enum TokenMixerTopology {
         /// Rotary transforms are applied to query and key values.
         rotary: bool,
     },
+    /// Selected-position attention with bounded selector and gathered K/V rows.
+    IndexedAttention {
+        /// Number of query heads.
+        query_heads: u64,
+        /// Number of distinct key/value heads.
+        kv_heads: u64,
+        /// Key and value dimensions per head.
+        head_width: u64,
+        /// Padded selected positions per query.
+        max_slots: u64,
+        /// Admitted position selection and projection workspace per invocation.
+        selection_workspace_bytes: u64,
+        /// Native gather and attention finish one query before the next.
+        serial_rows: bool,
+        /// Selected affine projections in invocation order.
+        projections: Vec<ProjectionTopology>,
+    },
+    /// Projected features feeding a causal depthwise convolution.
+    ProjectedConvolution {
+        /// Width of the flattened residual streams.
+        channels: u64,
+        /// Causal convolution kernel width.
+        kernel: u64,
+        /// Token spacing of convolution taps.
+        dilation: u64,
+        /// Selected affine projections in invocation order.
+        projections: Vec<ProjectionTopology>,
+    },
     /// Gated-delta recurrence with FP32 normalized Q/K and accumulated state.
     GatedDelta {
-        /// Selected chunked scan and evaluation boundary, when reported by the backend.
+        /// Selected scan workspace and completion schedule reported by the backend.
         #[serde(default)]
-        scan: Option<oi_kit_inference_core::recurrent::ChunkedGatedDeltaScan>,
+        scan: Option<oi_kit_inference_core::recurrent::GatedDeltaScanWorkspace>,
         /// Heads after query/key expansion.
         value_heads: u64,
         /// Recurrent matrix key width.
@@ -125,6 +153,8 @@ pub enum TokenMixerTopology {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FeedForwardTopology {
+    /// A standalone mixer unit has no feed-forward invocation.
+    None,
     /// Independent branches whose hidden-width outputs are added.
     Additive {
         /// Branch equations in invocation order.
@@ -183,7 +213,7 @@ impl FeedForwardTopology {
                 visitor(router);
                 projections.iter_mut().for_each(visitor);
             }
-            Self::Unknown { .. } => {}
+            Self::None | Self::Unknown { .. } => {}
         }
     }
     /// Derives invocation geometry from the exact selector and expert construction specs.
@@ -253,6 +283,10 @@ impl FeedForwardTopology {
 /// One sequential residual block using the reusable mechanisms above.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextLayerTopology {
+    /// Additional per-token FP32 activation elements from the selected equations.
+    pub auxiliary_row_elements: u64,
+    /// Affine operations in auxiliary residual, gating and lexical paths.
+    pub auxiliary_projections: Vec<ProjectionTopology>,
     /// Ordered fusion projections applied before the residual block.
     #[serde(default)]
     pub input_projections: Vec<ProjectionTopology>,
@@ -280,6 +314,8 @@ pub struct IterativeWorkspaceTopology {
 /// Ordinary construction topology for one target or prediction execution stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextExecutionTopology {
+    /// A completed layer releases its operator temporaries before the next layer.
+    pub eager_layer_workspace: bool,
     /// Optional whole-canvas feedback and sampling geometry.
     #[serde(default)]
     pub iterative: Option<IterativeWorkspaceTopology>,
@@ -337,9 +373,15 @@ impl TextExecutionTopology {
             iteration.conditioning.iter_mut().for_each(&mut visit);
         }
         for layer in &mut self.layers {
-            layer.input_projections.iter_mut().for_each(&mut visit);
+            layer
+                .input_projections
+                .iter_mut()
+                .chain(&mut layer.auxiliary_projections)
+                .for_each(&mut visit);
             match &mut layer.mixer {
-                TokenMixerTopology::Attention { projections, .. }
+                TokenMixerTopology::IndexedAttention { projections, .. }
+                | TokenMixerTopology::ProjectedConvolution { projections, .. }
+                | TokenMixerTopology::Attention { projections, .. }
                 | TokenMixerTopology::GatedDelta { projections, .. }
                 | TokenMixerTopology::GatedConvolution { projections, .. } => {
                     projections.iter_mut().for_each(&mut visit);

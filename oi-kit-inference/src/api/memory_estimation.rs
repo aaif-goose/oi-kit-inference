@@ -63,19 +63,11 @@ pub fn estimate_inspected_generation_memory(
         report.assumptions.push("selected execution does not have modeled chunked-prefill support; full-prompt workspace was used".into());
     }
     if let Some(selected) = inspection.selected() {
-        if selected
-            .preparation()
-            .execution()
-            .parallel_topology()
-            .is_some()
-        {
-            report.uncertainties.push("rank-local persistent state and workspace are unavailable; zero persistent bytes is only the known lower contribution".into());
-        }
         report.assumptions.extend(
-            oi_kit_inference_architectures::memory_estimation::generation_memory_geometry(
+            oi_kit_inference_architectures::memory_estimation::selected_memory_assumptions(
                 selected.inspection().architecture_plan(),
-            )?
-            .assumptions,
+                selected.preparation(),
+            ),
         );
     }
     Ok(report)

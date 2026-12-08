@@ -65,7 +65,11 @@ impl ArchitecturePreparationCapabilities {
 pub struct PreparationMechanismCapabilities {
     /// Chunk schedule and completion behavior of the selected gated-delta implementation.
     #[serde(default)]
-    pub gated_delta_scan: Option<crate::recurrent::ChunkedGatedDeltaScan>,
+    pub gated_delta_scan: Option<crate::recurrent::GatedDeltaScanWorkspace>,
+    /// Operator temporaries from a completed layer can be reused by the next layer.
+    pub eager_layer_workspace: bool,
+    /// Indexed attention gathers and evaluates at most one query's history per lane at a time.
+    pub serial_indexed_rows: bool,
     safetensors: bool,
     gguf: bool,
     safetensors_quantization: bool,
@@ -83,6 +87,8 @@ impl PreparationMechanismCapabilities {
     pub const fn new(safetensors: bool, gguf: bool) -> Self {
         Self {
             gated_delta_scan: None,
+            eager_layer_workspace: false,
+            serial_indexed_rows: false,
             safetensors,
             gguf,
             safetensors_quantization: false,

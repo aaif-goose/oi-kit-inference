@@ -77,6 +77,9 @@ impl TargetPreparationPlan {
 }
 
 impl TargetPartitionExecutionPlan {
+    pub(crate) fn capability_estimate(&self) -> &crate::capability::CapabilityEstimate {
+        self.header.capability_estimate()
+    }
     pub(super) fn new(
         header: Arc<TargetPreparationPlan>,
         request: PartitionedSelectionRequest,

@@ -155,6 +155,8 @@ pub(crate) fn text_with_scopes(
                 ));
             }
             Ok(TextLayerTopology {
+                auxiliary_row_elements: 0,
+                auxiliary_projections: Vec::new(),
                 input_projections: Vec::new(),
                 mixer: TokenMixerTopology::Attention {
                     query_heads: positive(geometry.query_heads())?,
@@ -184,6 +186,7 @@ pub(crate) fn text_with_scopes(
         .collect::<Result<_, Error>>()?;
     let output = ProjectionTopology::from_spec(&declaration.statics.output_projection_spec())?;
     Ok(TextExecutionTopology {
+        eager_layer_workspace: false,
         iterative: None,
         hidden_size: positive(declaration.statics.embedding_spec().dimensions)?,
         vocabulary_size: positive(declaration.statics.embedding_spec().vocabulary)?,

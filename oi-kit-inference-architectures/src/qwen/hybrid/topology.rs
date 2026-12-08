@@ -29,24 +29,7 @@ fn layer(
             query_key_normalization: true,
             rotary: true,
         },
-        super::specs::MixerParameters::Recurrent(spec) => TokenMixerTopology::GatedDelta {
-            scan: None,
-            value_heads: spec.geometry.value_heads() as u64,
-            key_width: spec.geometry.key_dimensions() as u64,
-            value_width: spec.geometry.value_dimensions() as u64,
-            convolution_channels: spec.convolution.channels as u64,
-            kernel: spec.convolution.kernel_size as u64,
-            projections: [
-                &spec.input_qkv,
-                &spec.input_gate,
-                &spec.input_beta,
-                &spec.input_decay,
-                &spec.output,
-            ]
-            .into_iter()
-            .map(ProjectionTopology::from_spec)
-            .collect::<Result<_, _>>()?,
-        },
+        super::specs::MixerParameters::Recurrent(spec) => spec.workspace_topology()?,
     };
     let feed_forward = if let super::specs::FeedForwardParameters::Routed(_) =
         &parameters.feed_forward
@@ -70,6 +53,8 @@ fn layer(
         }
     };
     Ok(TextLayerTopology {
+        auxiliary_row_elements: 0,
+        auxiliary_projections: Vec::new(),
         input_projections: Vec::new(),
         mixer,
         feed_forward,
@@ -82,6 +67,7 @@ fn stack(
     layers: Vec<TextLayerTopology>,
 ) -> Result<TextExecutionTopology, Error> {
     Ok(TextExecutionTopology {
+        eager_layer_workspace: false,
         iterative: None,
         hidden_size: config.hidden_size as u64,
         vocabulary_size: config.vocab_size as u64,

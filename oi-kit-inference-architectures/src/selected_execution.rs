@@ -54,6 +54,29 @@ impl std::fmt::Debug for SelectedQwen4Construction {
 }
 
 impl SelectedQwen4Construction {
+    pub(crate) fn state_memory_layout(
+        &self,
+        state: &oi_kit_inference_runtime::StateLayout,
+    ) -> Result<oi_kit_inference_core::StateMemoryLayout, oi_kit_inference_core::CapabilityError>
+    {
+        let layout = match self {
+            Self::Target { selected, .. } => selected.capability_estimate(),
+            Self::Conditional { selected, .. } => selected.header_plan().capability_estimate(),
+            Self::Partitioned { selected, .. } => selected.plan().capability_estimate(),
+            Self::ConditionalPartitioned { selected, .. } => {
+                selected.header_plan().capability_estimate()
+            }
+        }
+        .state_layout();
+        oi_kit_inference_core::StateMemoryLayout::new(
+            state.layers().clone(),
+            state.layer_prefix_offsets(),
+            layout.hidden_size,
+            layout.allocation_granularity,
+            layout.completeness,
+        )
+    }
+
     fn projected_parameter_layout(
         &self,
         parameters: &oi_kit_inference_runtime::ArchitectureParameterDescription,
@@ -155,6 +178,18 @@ impl SelectedQwen4Construction {
             | Self::Conditional { prediction, .. }
             | Self::Partitioned { prediction, .. }
             | Self::ConditionalPartitioned { prediction, .. } => prediction.as_deref(),
+        }
+    }
+
+    pub(crate) fn prediction_spec(
+        &self,
+    ) -> Result<crate::qwen4_exp::mtp::PredictionSpec, crate::qwen4_exp::prepared::PreparationError>
+    {
+        match self {
+            Self::Target { selected, .. } => selected.prediction_spec(),
+            Self::Conditional { selected, .. } => selected.prediction_spec(),
+            Self::Partitioned { selected, .. } => selected.prediction_spec(),
+            Self::ConditionalPartitioned { selected, .. } => selected.prediction_spec(),
         }
     }
 
@@ -311,7 +346,6 @@ pub struct SelectedExecution {
     pub(crate) vl_rank: Option<crate::lfm3::vision::SelectedVlRankPlacement>,
     pub(crate) prediction_parameters:
         Option<Arc<crate::prediction_extension::SelectedPredictionParameters>>,
-    pub(crate) gated_delta_scan: Option<oi_kit_inference_core::recurrent::ChunkedGatedDeltaScan>,
     pub(crate) input_score_attention_workspace:
         Option<oi_kit_inference_runtime::memory_estimation::InputScoreAttentionMechanism>,
 }
@@ -589,7 +623,6 @@ impl SelectedExecution {
             materialization_workspace: oi_kit_inference_core::Observed::unavailable(
                 "materialization workspace has not been projected",
             ),
-            gated_delta_scan: None,
             input_score_attention_workspace: None,
             authored_projection: None,
             vl_rank: None,
@@ -1328,7 +1361,6 @@ impl SelectedPreparation {
             }
             _ => SelectedExecution::routed(target.selected().clone()),
         };
-        execution.gated_delta_scan = admission.mechanisms().gated_delta_scan;
         execution.input_score_attention_workspace = input_score_attention_workspace;
         let target = Arc::new(target);
         if execution.parallel_topology().is_some() {
@@ -1376,12 +1408,11 @@ impl SelectedPreparation {
 
     pub(crate) const fn new(
         admission_token: ArtifactAdmissionToken,
-        mut execution: SelectedExecution,
+        execution: SelectedExecution,
         admission: PreparationAdmission,
         prediction_extension: Option<PredictionExtensionPlan>,
         prediction_realization: Option<SelectedSpeculativeRealization>,
     ) -> Self {
-        execution.gated_delta_scan = admission.mechanisms().gated_delta_scan;
         Self {
             prepared_checkpoint_cache: None,
             qwen4_construction: None,

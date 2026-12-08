@@ -43,6 +43,8 @@ pub(crate) fn text(config: &FamilyConfig) -> Result<TextExecutionTopology, Error
             dense
         };
         layers.push(TextLayerTopology {
+            auxiliary_row_elements: 0,
+            auxiliary_projections: Vec::new(),
             input_projections: Vec::new(),
             mixer: TokenMixerTopology::Attention {
                 query_heads: attention_spec.geometry.query_heads() as u64,
@@ -67,6 +69,7 @@ pub(crate) fn text(config: &FamilyConfig) -> Result<TextExecutionTopology, Error
     let pinned = config.pinned();
     let conditioning = config.conditioning();
     Ok(TextExecutionTopology {
+        eager_layer_workspace: false,
         iterative: Some(IterativeWorkspaceTopology {
             query_rows: u64::from(config.canvas_length.get()),
             intermediate_size: conditioning.product.gate.output as u64,

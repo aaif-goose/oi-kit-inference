@@ -662,10 +662,10 @@ pub fn forecast_inspected_generation(
     let mut estimate =
         oi_kit_inference_runtime::memory_estimation::estimate_generation_memory(&request)?;
     estimate.assumptions.extend(
-        oi_kit_inference_architectures::memory_estimation::generation_memory_geometry(
+        oi_kit_inference_architectures::memory_estimation::selected_memory_assumptions(
             selected.inspection().architecture_plan(),
-        )?
-        .assumptions,
+            selected.preparation(),
+        ),
     );
     Ok(GenerationForecast {
         #[cfg(feature = "tensor-capture")]

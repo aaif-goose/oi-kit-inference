@@ -654,3 +654,7 @@ fn supplied_affine_safetensors_forecasts_include_quantization_companions() {
         );
     }
 }
+
+#[cfg(feature = "candle")]
+#[path = "metadata_forecast/qwen4_residency.rs"]
+mod qwen4_residency;
