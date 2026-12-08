@@ -635,7 +635,7 @@ impl<B: LocalCausalBackend> LocalCausalSession<B> {
         if self.selects_without_exchange() {
             return Ok(());
         }
-        Err(BackendFailure::from_error(
+        Err(BackendFailure::classified(
             oi_kit_inference_core::decoding::DecodingModeError::Unsupported(selection),
         ))
     }
