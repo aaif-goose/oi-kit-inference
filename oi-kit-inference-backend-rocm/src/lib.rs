@@ -57,7 +57,7 @@ pub use residency::{
     RocmUnitOperations, RocmUnitScope, RocmWeightCopy, RocmWeightRead, RocmWeightResidency,
     RocmWeightStorage, RocmWeightTransfer,
 };
-pub use retirement::retained_owners;
+pub use retirement::{quarantined_owners, retained_owners};
 pub use rotary::RocmRotary;
 pub use tensor::RocmTensor;
 pub use validation::RocmValidationScope;

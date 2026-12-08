@@ -446,6 +446,18 @@ impl retirement::Pending for Registered {
             }
         }
     }
+
+    /// Waits for the upload and settles the batch. A batch without a
+    /// ticket is released once its upload completed without failure.
+    fn settle(&mut self) -> bool {
+        let mut settlement = self.0.borrow_mut();
+        match settlement.advance(true) {
+            Ok(true) | Err(_) => true,
+            Ok(false) => {
+                settlement.ticket.is_none() && settlement.completion.resources_releasable()
+            }
+        }
+    }
 }
 
 /// A submitted residency batch: the completion of its uploads and the

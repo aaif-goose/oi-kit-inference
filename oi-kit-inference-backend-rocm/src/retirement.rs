@@ -14,15 +14,24 @@
 //! Owners are kept in a list of the thread that retired them and released
 //! by [`reclaim`] once their completion is releasable. `reclaim` runs only
 //! at points that hold no residency lock: residency progress, unit
-//! reclamation and session refresh. An owner whose work failed is kept for
-//! the life of the thread, as `saferocm` quarantines the work's buffers.
+//! reclamation and session refresh. When the thread exits, the list waits
+//! for the work of each owner it still holds and releases the owner once
+//! that work completed. An owner whose work failed, or whose completion
+//! cannot be established, is never released (quarantined, as `saferocm`
+//! quarantines the work's buffers) and counted in [`quarantined_owners`].
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// An owner released once `poll` reports that it may be.
 pub(crate) trait Pending {
     /// Releases what may be released; `true` once nothing is left.
     fn poll(&mut self) -> bool;
+
+    /// Waits for the work the owner waits for, then releases what may be
+    /// released; `true` once nothing is left. `false` when the work failed
+    /// or its completion cannot be established.
+    fn settle(&mut self) -> bool;
 }
 
 struct AfterCompletion<T> {
@@ -37,10 +46,39 @@ impl<T> Pending for AfterCompletion<T> {
         }
         self.value.is_none()
     }
+
+    fn settle(&mut self) -> bool {
+        self.value.is_none() || (self.completion.wait().is_ok() && self.poll())
+    }
+}
+
+/// The owners of one thread. Dropped when the thread exits, it settles the
+/// owners it still holds (see [`release_at_exit`]).
+struct Retired(Vec<Box<dyn Pending>>);
+
+impl Drop for Retired {
+    fn drop(&mut self) {
+        for owner in std::mem::take(&mut self.0) {
+            release_at_exit(owner);
+        }
+    }
 }
 
 thread_local! {
-    static RETIRED: RefCell<Vec<Box<dyn Pending>>> = const { RefCell::new(Vec::new()) };
+    static RETIRED: RefCell<Retired> = const { RefCell::new(Retired(Vec::new())) };
+}
+
+/// Owners never released because their work failed or its completion
+/// could not be established when their thread exited.
+static QUARANTINED: AtomicUsize = AtomicUsize::new(0);
+
+/// Releases `owner` once its work completed, waiting for it, or keeps it
+/// forever when that work failed or cannot be waited for.
+fn release_at_exit(mut owner: Box<dyn Pending>) {
+    if !owner.poll() && !owner.settle() {
+        QUARANTINED.fetch_add(1, Ordering::Relaxed);
+        std::mem::forget(owner);
+    }
 }
 
 /// Keeps `value` until `completion` is releasable.
@@ -61,17 +99,18 @@ pub(crate) fn defer<T: 'static>(completion: saferocm::Completion, value: T) {
 }
 
 /// Keeps `pending` until it reports that it is released. During thread
-/// teardown, after the list itself was destroyed, `pending` is released at
-/// once, as the list's destruction releases every owner it still held:
-/// device buffers stay valid regardless, as `saferocm` defers their frees.
+/// teardown, once the list itself is being destroyed, `pending` is settled
+/// at once as the list settles the owners it held.
 pub(crate) fn retire(pending: Box<dyn Pending>) {
     let mut pending = Some(pending);
     let _ = RETIRED.try_with(|retired| {
         if let Ok(mut retired) = retired.try_borrow_mut() {
-            retired.extend(pending.take());
+            retired.0.extend(pending.take());
         }
     });
-    drop(pending);
+    if let Some(pending) = pending {
+        release_at_exit(pending);
+    }
 }
 
 /// Releases every owner of this thread that may be released, including
@@ -81,7 +120,7 @@ pub(crate) fn reclaim() {
         // Releasing an owner may retire further owners, so the list is
         // taken out while it is polled.
         let Ok(mut pending) =
-            RETIRED.try_with(|retired| std::mem::take(&mut *retired.borrow_mut()))
+            RETIRED.try_with(|retired| std::mem::take(&mut retired.borrow_mut().0))
         else {
             return;
         };
@@ -89,9 +128,9 @@ pub(crate) fn reclaim() {
         pending.retain_mut(|owner| !owner.poll());
         let released = before - pending.len();
         let Ok(retired_meanwhile) = RETIRED.try_with(|retired| {
-            let mut retired = retired.borrow_mut();
+            let retired = &mut retired.borrow_mut().0;
             let added = retired.len();
-            pending.append(&mut retired);
+            pending.append(retired);
             *retired = std::mem::take(&mut pending);
             added
         }) else {
@@ -107,6 +146,13 @@ pub(crate) fn reclaim() {
 /// wait for device work to complete, or for the next reclamation.
 pub fn retained_owners() -> usize {
     RETIRED
-        .try_with(|retired| retired.borrow().len())
+        .try_with(|retired| retired.borrow().0.len())
         .unwrap_or(0)
+}
+
+/// Host-side owners of exited threads kept forever because their device
+/// work failed or its completion could not be established, in the whole
+/// process.
+pub fn quarantined_owners() -> usize {
+    QUARANTINED.load(Ordering::Relaxed)
 }
