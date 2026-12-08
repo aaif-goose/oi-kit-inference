@@ -481,6 +481,7 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
             );
         Ok((capabilities, capacity))
     });
+    let draft_layers = crate::preparation_selection::qwen4_gguf_embedded_head_layers(&inspection);
     let (capabilities, embedded_capacity) = match capabilities {
         Ok(capabilities) => capabilities,
         Err(error) => {
@@ -533,7 +534,7 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
                         .muse_input_modalities()
                         .unwrap_or_else(|| capabilities.input_modalities())
                 },
-                capabilities.embedded_draft_layers(),
+                draft_layers.or(capabilities.embedded_draft_layers()),
                 safetensors_processor(&inspection, media),
             );
             report.resources.embedded_draft_capacity = oi_kit_inference_core::Observed::exact(
@@ -560,7 +561,7 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
             report.record_artifact_inspection(&inspection);
             report.record_architecture_capabilities(
                 capabilities.input_modalities(),
-                capabilities.embedded_draft_layers(),
+                draft_layers.or(capabilities.embedded_draft_layers()),
             );
             report.resources.embedded_draft_capacity = oi_kit_inference_core::Observed::exact(
                 embedded_capacity,

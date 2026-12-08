@@ -458,6 +458,17 @@ pub(crate) fn qwen4_gguf_embedded_draft_capacity(
         .then(|| qwen4::embedded_draft_capacity(inspection))
 }
 
+/// Physical layer count of the prediction head a Qwen4 GGUF target embeds,
+/// zero without one. `None` for other artifacts and refused targets.
+pub(crate) fn qwen4_gguf_embedded_head_layers(
+    inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
+) -> Option<usize> {
+    (inspection.format() == ArtifactFormat::Gguf
+        && inspection.architecture_plan().model_kind() == crate::ModelKind::Qwen4Exp)
+        .then(|| qwen4::embedded_head_layers(inspection))
+        .flatten()
+}
+
 pub(crate) fn project_text_inspection(
     mut inspection: ArtifactInspection<ArtifactArchitecturePlan>,
     mechanisms: &impl PreparationMechanismProvider,
