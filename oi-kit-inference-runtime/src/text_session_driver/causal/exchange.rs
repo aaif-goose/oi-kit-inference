@@ -55,7 +55,15 @@ where
                 Ok(_) => StepFailure::Report(own),
             });
         }
-        (Some(own), _) => Err(own),
+        (Some(own), Err(delivered)) => {
+            // The completion settles the failure as every member received
+            // it; the caller is told this member's own failure.
+            return Err(StepFailure::Report(match finish(scope, Err(delivered)) {
+                Err(error) if !self::delivered(&error) => error,
+                _ => own,
+            }));
+        }
+        (Some(own), Ok(_)) => Err(own),
         (None, exchanged) => exchanged.inspect(|token| {
             if !samples {
                 received(token);
@@ -163,7 +171,7 @@ mod tests {
     /// the token it received and how long the step took.
     struct Outcome {
         result: Result<u32, StepFailure<BackendFailure>>,
-        finished: Option<Result<u32, String>>,
+        finished: Option<Result<u32, (String, Option<SampledTokenFailure>)>>,
         received: Option<u32>,
         elapsed: Duration,
     }
@@ -196,7 +204,12 @@ mod tests {
             |contribution| exchange_with(exchange, index, contribution),
             |token| received = Some(*token),
             |(), token: Result<u32, BackendFailure>| {
-                finished = Some(token.as_ref().copied().map_err(|error| format!("{error}")));
+                finished = Some(
+                    token
+                        .as_ref()
+                        .copied()
+                        .map_err(|error| (format!("{error}"), sampled_token_failure(error))),
+                );
                 token
             },
         );
@@ -316,8 +329,38 @@ mod tests {
         assert!(
             finished
                 .as_ref()
-                .is_err_and(|error| error.contains("broadcast timed out")),
+                .is_err_and(|(error, _)| error.contains("broadcast timed out")),
             "{finished:?}"
+        );
+    }
+
+    #[test]
+    fn delivered_selection_failure_settles_as_delivered() {
+        let sampling = Member {
+            setup: None,
+            selection: Err(Kind::InvalidInput),
+        };
+        let outcomes = run_pair([RECEIVER, sampling]);
+        assert_prompt(&outcomes);
+        // Both completions are handed the failure as the exchange delivered
+        // it, which tells a backend that the step's communication settled.
+        for (index, outcome) in outcomes.iter().enumerate() {
+            let finished = outcome.finished.as_ref().expect("the scope is finished");
+            assert_eq!(
+                finished
+                    .as_ref()
+                    .err()
+                    .and_then(|(_, delivered)| *delivered),
+                Some(SampledTokenFailure::new(SAMPLING, Kind::InvalidInput)),
+                "member {index}: {finished:?}"
+            );
+        }
+        // The sampling rank still reports its own selection failure.
+        let sampler = reported(&outcomes[1]);
+        assert_eq!(sampler.kind(), Kind::InvalidInput);
+        assert!(
+            sampler.to_string().contains("selection failed"),
+            "{sampler}"
         );
     }
 }

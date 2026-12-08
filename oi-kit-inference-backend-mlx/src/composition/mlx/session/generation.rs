@@ -80,8 +80,12 @@ pub(super) fn exchange_sampled_token(
         (words[0], words[1])
     };
     if status == EXCHANGED_FAILURE {
+        // The exchange completed and delivered the failure to every member:
+        // no token was produced and the token operation changed no model
+        // state, so its scope may settle without fencing the session.
         return Err(
             BackendFailure::classified(SampledTokenFailure::from_kind_code(rank, payload as u32))
+                .with_model_state_preserved(true)
                 .into(),
         );
     }
@@ -105,7 +109,7 @@ pub(super) fn finish_sampling(
     stream: &Stream,
 ) -> Result<Submission<MlxTextToken, MlxTextCompletion>, Error> {
     let submitted = token.and_then(|token| MlxCompletion::submission(token.into_array()));
-    let (sampled, recovery) = scope.finish(submitted)?;
+    let (sampled, recovery) = scope.finish(submitted, true)?;
     Ok(Submission {
         output: MlxTextToken {
             value: sampled.output,
