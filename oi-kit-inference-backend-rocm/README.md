@@ -39,6 +39,49 @@ ROCM_PATH=/opt/rocm cargo run --release -p oi-kit-inference-cli \
   --temperature 0 --max-tokens 32 "What is the capital of France?"
 ```
 
+## Serving chat completions
+
+Enable `rocm` and `openai-server` to serve OpenAI-compatible chat completions.
+
+```sh
+ROCM_PATH=/opt/rocm cargo run --release -p oi-kit-inference-cli \
+  --no-default-features --features rocm,openai-server -- \
+  serve --backend rocm --device gpu:0 --model /path/to/model.gguf \
+  --prefill-chunk-size 512
+```
+
+Each worker loads its own session on the card and handles one request at
+a time. The server defaults to two workers. Use `--workers 1` to keep a
+single replica. Up to eight requests can wait in arrival order. A full
+queue returns HTTP 429.
+
+The server admits concurrent loads and requests against host and device
+memory forecasts (see the [CLI README](../oi-kit-inference-cli/README.md)).
+The attention forecast covers F32, input-score, softcap and fused arithmetic.
+For fused attention it allows at least the shared score-matrix estimate
+and covers ROCm's fused-attention scratch. Each session's forecast includes
+the allocator's cache and retiring limits, even though sessions on the card
+share the allocator. Under memory pressure the server can evict an idle
+replica and its prompt cache, or return HTTP 429 for overlapping requests.
+
+Each request starts from `reset()`. The worker restores the longest matching
+prefix from its host prompt cache when available. A client disconnect
+cancels generation at the next prompt chunk or decode step.
+
+To reproduce the text command's prompt chunking, use the same positive
+`--prefill-chunk-size` for both commands. Restored prefixes end on chunk
+boundaries. Zero removes the caller's chunk limit and disables prompt
+caching. Without the option, ROCm sessions use the automatic fallback of
+512 tokens (see [Reproducibility](#reproducibility)).
+
+If generation runs out of device memory and the session resets successfully,
+the server can accept another request. The client receives HTTP 500 before
+streaming starts or an error event if the stream is already open. If a
+worker fails to finish loading an admitted model or cannot reset after a
+request, the server rejects further admissions with HTTP 503 until restart.
+An allocation failure during hipBLASLt handle creation can terminate the
+process (see [Limitations](#limitations)).
+
 ## Contexts and API stability
 
 One `RocmContext` is one execution timeline (a `saferocm` stream) on one
@@ -146,10 +189,9 @@ share a launch. The limits:
   bit-equal under every prompt chunking and as a one-token step. Neither
   kernel uses matrix cores, so these prompts run several times slower
   than through hipBLASLt; decode steps are unchanged.
-- The default prefill chunk (`PrefillChunkPolicy::Automatic`) is chosen
-  from the free device and host memory, so prompt results can change
-  with the memory available; `PrefillChunkPolicy::Bounded` fixes the
-  chunking. How far a prefix's scores move between chunkings is measured
+- ROCm text sessions use the 512-token fallback for automatic prefill
+  sizing. `PrefillChunkPolicy::Bounded` sets an explicit chunk limit.
+  How far a prefix's scores move between chunkings is measured
   per class of model file in
   [ROCm acceptance](../doc/rocm-validation.md#chunk-boundaries).
 - `exp`, `tanh`, `log` and `erf` come from the SDK's device math library,
