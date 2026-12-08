@@ -329,7 +329,6 @@ fn main() -> anyhow::Result<()> {
         "ordinary first token differs from independent prefill reference"
     );
     planned.model().synchronize()?;
-    planned.model_mut().reset()?;
     report["baseline_generation_completed"] = json!(true);
     save(&report)?;
     println!("Starting coupled external-assistant facade generation");

@@ -79,7 +79,7 @@ pub use oi_kit_inference_runtime::execution_control::{SamplingOverride, Sampling
 pub use portable::{
     ChatCapabilityRejection, ChatRequestError, ConstraintPreparationError, GeneratedToken,
     LoadedModel, LoadedTextModelConfig, TextDecoder, TextDecoderError, TextGeneration,
-    TextModelError, TextModelOptions,
+    TextModelError, TextModelOptions, TokenSession,
 };
 
 /// Terminal metadata shared by target-only and speculative generation.

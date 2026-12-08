@@ -158,8 +158,34 @@ fn token_generation_context_limit() {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(tokens.len(), 2);
-        model.reset().unwrap();
     }
+
+    let config =
+        TextGenerationConfig::new(model.resolve_generation_config(Default::default()).unwrap());
+    let mut sequence = model.token_session().unwrap();
+    let first = sequence
+        .append_tokens(vec![1; 26], config.clone())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .token_id()
+        .unwrap();
+    let remaining = sequence
+        .append_tokens(vec![1; 3], config.clone())
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(first, 26);
+    assert_eq!(remaining.len(), 2);
+    let error = sequence.append_tokens(vec![1], config).err().unwrap();
+    assert_eq!(
+        error.source().unwrap().downcast_ref::<AdmissionRejection>(),
+        Some(&AdmissionRejection::PromptExceedsContext {
+            prompt_positions: 33,
+            maximum_positions: 32
+        })
+    );
 }
 
 #[test]

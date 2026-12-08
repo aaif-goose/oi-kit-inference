@@ -645,7 +645,6 @@ fn generate<
     reply: &mpsc::Sender<Reply>,
 ) -> Result<(), ApiError> {
     let model = session.model_mut();
-    model.reset().map_err(ApiError::internal)?;
     let mut input = tools::input(
         chat.messages,
         chat.tools,

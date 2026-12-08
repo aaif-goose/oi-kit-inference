@@ -372,6 +372,8 @@ impl<
                 super::GenerationStats::default(),
             ));
         };
+        self.start_independent_request()
+            .map_err(PreparedChatError::Backend)?;
         let cache_eligible = control_handle.is_none();
         #[cfg(feature = "tensor-capture")]
         let cache_eligible = cache_eligible
@@ -652,7 +654,7 @@ impl<
     }
 
     fn prepare_speculative_lanes<'a>(
-        &self,
+        &mut self,
         lanes: Vec<PreparedChatSpeculativeBatchLane<'a, S::Prompt>>,
         scheduler: oi_kit_inference_core::SpeculativeSchedulerOptions,
         limits: Option<super::SpeculationOptions>,
@@ -717,6 +719,8 @@ impl<
             host,
             PreparedChatError::Backend,
         )?;
+        self.start_independent_request()
+            .map_err(PreparedChatError::Backend)?;
         let prompts = host
             .into_iter()
             .map(

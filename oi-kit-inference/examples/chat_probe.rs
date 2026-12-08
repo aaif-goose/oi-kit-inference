@@ -56,7 +56,6 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     for mode in ["ordinary", "semantic", "controlled"] {
-        model.reset()?;
         let mut events = Vec::<SemanticEvent>::new();
         let start = std::time::Instant::now();
         let (token_ids, finish_reason) = if mode == "controlled" {

@@ -21,6 +21,8 @@ pub enum TextPreparationStage {
     Instrumentation,
     /// Host record delivery and cancellation at setup or a committed-token boundary.
     Delivery,
+    /// Settlement before a fresh sequence and completion of its reset.
+    Reset,
 }
 
 /// Local disposition supplied even when preparation failed or was cancelled.

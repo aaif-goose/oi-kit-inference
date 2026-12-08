@@ -1847,6 +1847,24 @@ impl TextGenerationConfig {
         Ok(self)
     }
 
+    /// Checks the output allowance against the complete prompt, including any
+    /// retained positions. An unspecified allowance uses the remaining context.
+    pub fn admit_context(
+        &mut self,
+        maximum: u64,
+        prompt_positions: u64,
+    ) -> Result<(), crate::AdmissionRejection> {
+        let remaining = crate::capability::context_headroom(
+            maximum,
+            prompt_positions,
+            self.sampling.max_new_tokens.unwrap_or(0) as u64,
+        )?;
+        self.sampling
+            .max_new_tokens
+            .get_or_insert(usize::try_from(remaining).unwrap_or(usize::MAX));
+        Ok(())
+    }
+
     /// Returns the validated sampling configuration.
     pub const fn sampling(&self) -> ResolvedGenerationConfig {
         self.sampling

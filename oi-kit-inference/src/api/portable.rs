@@ -6,7 +6,8 @@ use oi_kit_inference_core::generation::{
     ResolvedGenerationConfig,
 };
 use oi_kit_inference_core::{
-    ModelRuntime, TextExecutionSession, TextGenerationBackend, TextGenerationConfig, TokenOutput,
+    BackendFailure, ModelRuntime, TextExecutionSession, TextGenerationBackend,
+    TextGenerationConfig, TokenOutput,
 };
 use oi_kit_inference_text::tokenizer::{
     ModelChatTemplate, Tokenizer as ChatTokenizer, TokenizerReader,
@@ -164,9 +165,105 @@ impl From<crate::runtime::chat::ToolNameNormalizationError> for TextModelError {
     }
 }
 
+/// An exclusively borrowed autoregressive sequence. Each append starts a new
+/// sampling run over the same token history.
+pub struct TokenSession<'a, B: TextGenerationBackend, S: TextExecutionSession<B>> {
+    model: &'a mut LoadedModel<B, S>,
+    frontier: TokenFrontier,
+}
+
+enum TokenFrontier {
+    Empty,
+    // The last output becomes model input when predicting its successor.
+    Pending { token: u32, positions: u64 },
+    Failed,
+}
+
+impl<B: TextGenerationBackend, S: TextExecutionSession<B>> TokenSession<'_, B, S> {
+    /// Appends just the new input IDs and streams this turn's generated tokens.
+    /// The session includes the previous turn's final output automatically, even
+    /// if its iterator was dropped early. An unpolled iterator adds no tokens.
+    /// After an execution failure, start a new token session.
+    pub fn append_tokens(
+        &mut self,
+        mut suffix: Vec<u32>,
+        mut config: TextGenerationConfig,
+    ) -> Result<TextGeneration<'_, B, S>, BackendFailure> {
+        use oi_kit_inference_core::{decoding::DecodingMode, BackendFailureKind};
+        let admission = (|| {
+            let previous = match self.frontier {
+                TokenFrontier::Empty => 0,
+                TokenFrontier::Pending { positions, .. } => positions,
+                TokenFrontier::Failed => {
+                    return Err(BackendFailure::new(
+                        BackendFailureKind::InvalidSession,
+                        std::io::Error::other("cannot append after token generation failed"),
+                    ))
+                }
+            };
+            let session = self.model.runtime.session();
+            if config
+                .decoding_mode()
+                .unwrap_or_else(|| session.default_decoding_mode())
+                != DecodingMode::Autoregressive
+            {
+                let reason = "token appends require autoregressive decoding";
+                return Err(BackendFailure::new(
+                    BackendFailureKind::Unsupported,
+                    oi_kit_inference_core::decoding::DecodingModeError::Unsupported(reason),
+                ));
+            }
+            let positions = previous.saturating_add(suffix.len() as u64);
+            if let Some(maximum) = session.effective_context_positions() {
+                config.admit_context(maximum, positions).map_err(|error| {
+                    BackendFailure::new(BackendFailureKind::InvalidInput, error)
+                        .with_model_state_preserved(true)
+                })?;
+            }
+            Ok(positions)
+        })();
+        let prompt_positions = self.model.runtime.finish_text_preparation(
+            oi_kit_inference_core::run_preparation::TextPreparationStage::Request,
+            admission,
+            std::convert::identity,
+        )?;
+        if let TokenFrontier::Pending { token, positions } = self.frontier {
+            suffix.insert(0, token);
+            let evaluated = usize::try_from(positions - 1).unwrap_or(usize::MAX);
+            let chunk = self.model.runtime.effective_prefill_chunk(
+                config.prefill_chunk_policy(),
+                Some(suffix.len()),
+                evaluated,
+            );
+            config = config.with_prefill_chunk_policy(
+                oi_kit_inference_core::PrefillChunkPolicy::Bounded(chunk),
+            );
+        }
+        let mut generation = self
+            .model
+            .stream_tokens(suffix, config)
+            .inspect_err(|error| {
+                if !error.model_state_preserved() {
+                    self.frontier = TokenFrontier::Failed;
+                }
+            })?;
+        generation.append = Some(TokenAppend {
+            frontier: &mut self.frontier,
+            prompt_positions,
+        });
+        Ok(generation)
+    }
+}
+
+struct TokenAppend<'a> {
+    frontier: &'a mut TokenFrontier,
+    prompt_positions: u64,
+}
+
 /// Asynchronous token generation with backend-independent errors.
 pub struct TextGeneration<'a, B: TextGenerationBackend, S: TextExecutionSession<B>> {
     pub(super) inner: oi_kit_inference_core::TextGeneration<'a, B, S>,
+    append: Option<TokenAppend<'a>>,
 }
 
 impl<B: TextGenerationBackend, S: TextExecutionSession<B>> TextGeneration<'_, B, S> {
@@ -178,7 +275,13 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> TextGeneration<'_, B,
     /// Settles retained submissions without consuming another token. Useful before
     /// observing a continuation forecast; failures close the iterator.
     pub fn synchronize(&mut self) -> Result<(), oi_kit_inference_core::BackendFailure> {
-        self.inner.synchronize()
+        let settled = self.inner.synchronize();
+        if settled.is_err() {
+            if let Some(append) = &mut self.append {
+                *append.frontier = TokenFrontier::Failed;
+            }
+        }
+        settled
     }
 }
 
@@ -187,9 +290,19 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> Iterator for TextGene
 
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(|result| {
-            result
-                .map(|inner| GeneratedToken { inner })
-                .map_err(oi_kit_inference_core::BackendFailure::from_error)
+            if let Some(append) = &mut self.append {
+                *append.frontier = match &result {
+                    Ok(_) => {
+                        let tokens = self.inner.committed_sequence().tokens();
+                        TokenFrontier::Pending {
+                            token: *tokens.last().expect("yielded token is committed"),
+                            positions: append.prompt_positions.saturating_add(tokens.len() as u64),
+                        }
+                    }
+                    Err(_) => TokenFrontier::Failed,
+                };
+            }
+            result.map(|inner| GeneratedToken { inner })
         })
     }
 }
@@ -421,7 +534,8 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
         self.runtime.session().text_prefill_chunking_support()
     }
 
-    /// Settles prior work and clears request state for a fresh request.
+    /// Settles prior work and clears request state immediately, for example before
+    /// forecasting memory. Generation entry points establish their own fresh state.
     ///
     /// Retains loaded weights, admitted parameter conversions, tokenizer, model identity
     /// and execution placement.
@@ -560,23 +674,59 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
         self.runtime.session().refinement_canvas_length()
     }
 
-    /// Starts generation of committed native token handles from tokenizer ids.
+    /// Starts an independent request from its complete prompt token IDs.
+    /// Loaded weights and admitted parameter conversions remain available.
     /// Only IDs with a consistent mapping in this model's tokenizer may be
     /// sampled, even when the model's output vocabulary is padded or sparse.
-    /// Use [`Self::reset`] to establish fresh request state when reusing a model.
+    /// Use [`Self::token_session`] to append successive suffixes to one sequence.
     pub fn generate_tokens(
         &mut self,
         prompt_token_ids: Vec<u32>,
         config: TextGenerationConfig,
     ) -> Result<TextGeneration<'_, B, S>, oi_kit_inference_core::BackendFailure> {
+        self.start_independent_request()?;
+        self.stream_tokens(prompt_token_ids, config)
+    }
+
+    /// Starts an empty, explicitly stateful sequence for autoregressive token appends.
+    pub fn token_session(&mut self) -> Result<TokenSession<'_, B, S>, BackendFailure> {
+        self.start_independent_request()?;
+        Ok(TokenSession {
+            model: self,
+            frontier: TokenFrontier::Empty,
+        })
+    }
+
+    /// Agree that every rank has settled before any rank enters a distributed
+    /// reset. A local reset failure must reach peers before prompt submission.
+    pub(super) fn start_independent_request(&mut self) -> Result<(), BackendFailure> {
+        use oi_kit_inference_core::run_preparation::TextPreparationStage::Reset;
+        self.runtime.finish_text_preparation(
+            Reset,
+            self.runtime.synchronize(),
+            std::convert::identity,
+        )?;
+        let (backend, session) = self.runtime.parts_mut();
+        let reset = session.reset_session(backend);
+        self.runtime
+            .finish_text_preparation(Reset, reset, std::convert::identity)
+    }
+
+    fn stream_tokens(
+        &mut self,
+        prompt_token_ids: Vec<u32>,
+        config: TextGenerationConfig,
+    ) -> Result<TextGeneration<'_, B, S>, BackendFailure> {
         oi_kit_inference_core::TextGeneration::with_token_filter(
             &mut self.runtime,
             prompt_token_ids,
             config,
             (*self.token_validity).clone(),
         )
-        .map(|inner| TextGeneration { inner })
-        .map_err(oi_kit_inference_core::BackendFailure::from_error)
+        .map(|inner| TextGeneration {
+            inner,
+            append: None,
+        })
     }
 
     /// Returns the model id passed to chat-template rendering.

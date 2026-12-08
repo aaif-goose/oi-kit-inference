@@ -4,6 +4,14 @@ This file records consumer-facing compatibility changes and Git lineage notices.
 Workspace crates have independent release versions; see the
 [release guide](doc/releasing.md) for package release records.
 
+## Independent text generation requests (breaking)
+
+`LoadedModel::generate_tokens` and `PlannedModel::generate` take a complete
+prompt on every call. Controlled, observed, and speculative requests also start
+independently. Applications that send successive token suffixes use
+`LoadedModel::token_session` and call `append_tokens` for each turn.
+[Request and continuation examples](oi-kit-inference/README.md#independent-requests-and-token-sessions)
+
 ## 2026-09-24 — Bounded parameter-conversion retention
 
 Eligible resident executions now default to a shared **256 MiB** allowance for

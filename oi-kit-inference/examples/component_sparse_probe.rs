@@ -846,7 +846,6 @@ fn main() -> anyhow::Result<()> {
             serde_json::to_vec(&output)?,
         )?;
         if args.iter().skip(3).any(|arg| arg == "controlled") {
-            model.reset()?;
             let prepared = model.prepare_intervened_token_ids(
                 &chat,
                 prefix.clone(),

@@ -363,6 +363,7 @@ fn stage_word(stage: TextPreparationStage) -> Result<u32, TextPreparationAgreeme
         TextPreparationStage::Sampling => 2,
         TextPreparationStage::Instrumentation => 3,
         TextPreparationStage::Delivery => 4,
+        TextPreparationStage::Reset => 5,
         _ => {
             return Err(TextPreparationAgreementError::Admission(
                 "unknown preparation stage",

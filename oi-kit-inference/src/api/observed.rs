@@ -676,7 +676,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
         self.prepare_generation_input(chat, prompt, settings, trace_limits, plan)
     }
 
-    /// Runs a prepared observed request with explicit output interpretation.
+    /// Runs an independent observed request from its complete prepared prompt.
     /// Delivery is bounded and synchronous; callback Break cancels the existing driver.
     pub fn generate_observed<F>(
         &mut self,

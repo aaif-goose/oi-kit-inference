@@ -993,7 +993,7 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
         self.runtime.text_preparation_usage()
     }
 
-    /// Starts an admitted controlled request with explicit output interpretation.
+    /// Starts an independent controlled request from its complete prepared prompt.
     /// No prediction occurs until advancement; unsupported policies fail admission.
     pub fn start_controlled<'a>(
         &'a mut self,
@@ -1161,6 +1161,8 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
                 .finish_text_preparation(Stage::Request, host, |error| {
                     PreparedChatError::Backend(error).into()
                 })?;
+        self.start_independent_request()
+            .map_err(PreparedChatError::Backend)?;
         let cache_eligible =
             prepared.prompt.is_none() && delivery.template.parameter_overlay_id.is_none();
         #[cfg(feature = "tensor-capture")]

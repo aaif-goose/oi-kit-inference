@@ -42,7 +42,6 @@ fn main() -> anyhow::Result<()> {
     let ids = model.encode(&rendered, false)?;
     let eos = model.eos_token_ids().to_vec();
     print_first_token_distribution(&mut model, ids.clone())?;
-    model.reset()?;
     let mut output_ids = Vec::new();
 
     {

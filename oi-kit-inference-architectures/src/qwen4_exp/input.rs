@@ -128,10 +128,12 @@ pub enum RequestError {
         max_total: usize,
     },
     /// The requested cumulative prefix exceeds the retained execution policy.
-    #[error("qwen4_exp history needs {required} tokens, limit is {limit}")]
+    #[error("qwen4_exp history needs {} tokens ({retained} retained + {incoming} incoming), limit is {limit}", retained + incoming)]
     History {
-        /// Prefix plus current invocation.
-        required: u64,
+        /// Positions already in the sequence.
+        retained: u64,
+        /// Positions supplied by this invocation.
+        incoming: u64,
         /// Admitted cumulative per-lane token capacity.
         limit: u64,
     },

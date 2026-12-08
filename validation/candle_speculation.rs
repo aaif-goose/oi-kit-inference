@@ -154,11 +154,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             control_handle: None,
             on_event: |_: oi_kit_inference_core::SemanticEvent| {},
         };
-        target.reset()?;
         let baseline = target.session().generate(request(settings))?;
         let mut baseline_scores = Vec::new();
         if qwen_self {
-            target.reset()?;
             let observed = target.session().generate_observed(
                 request(settings),
                 GenerationControlOptions {
@@ -193,7 +191,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             decoding_mode: Some(DecodingMode::SelfSpeculation(spec)),
             ..settings
         };
-        target.reset()?;
         let ordinary = target
             .drafting_session(SpeculativeDraft::External(draft), Some(spec))
             .generate(request(settings))?;
@@ -223,7 +220,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             charge.get()
         };
-        target.reset()?;
         let controlled = target
             .drafting_session(SpeculativeDraft::External(draft), Some(spec))
             .with_controlled(
@@ -303,7 +299,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if !do_sample {
             let mut committed = Vec::new();
-            target.reset()?;
             let cancelled = target
                 .drafting_session(SpeculativeDraft::External(draft), Some(spec))
                 .with_controlled(

@@ -264,6 +264,7 @@ fn has_source<T: std::error::Error + 'static>(
 fn public_local_preparation_failure_votes_before_return_and_retry_matches_baseline() {
     for controlled in [false, true] {
         for stage in [
+            Stage::Reset,
             Stage::Prompt,
             Stage::Sampling,
             #[cfg(feature = "tensor-capture")]
@@ -272,7 +273,6 @@ fn public_local_preparation_failure_votes_before_return_and_retry_matches_baseli
             let (mut model, chat, settings) = setup();
             let baseline = run(&mut model, &chat, settings, controlled).unwrap();
             assert!(!baseline.is_empty());
-            model.reset().unwrap();
             let _guard = probe(Fault::Local(stage));
             let error = run(&mut model, &chat, settings, controlled).unwrap_err();
             let actual = snapshot();
@@ -303,7 +303,6 @@ fn public_local_preparation_failure_votes_before_return_and_retry_matches_baseli
                 assert!(has_source::<MockError>(error.as_ref()));
             }
             PROBE.with(|probe| probe.borrow_mut().as_mut().unwrap().fault = Fault::None);
-            model.reset().unwrap();
             assert_eq!(
                 run(&mut model, &chat, settings, controlled).unwrap(),
                 baseline
@@ -317,6 +316,7 @@ fn public_peer_rejection_stops_every_preparation_boundary_before_model_work() {
     for controlled in [false, true] {
         for stage in [
             Stage::Request,
+            Stage::Reset,
             Stage::Prompt,
             Stage::Sampling,
             Stage::Instrumentation,
@@ -1127,7 +1127,6 @@ fn loaded_prefill_ceiling_applies_to_generation_forecasts_and_whole_prompt_inter
         assert_eq!(tokens, [5, 6]);
         drop(ordinary);
 
-        model.reset().unwrap();
         let prepared = model
             .prepare_observed_token_ids(
                 &chat,
