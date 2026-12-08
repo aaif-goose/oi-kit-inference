@@ -207,16 +207,25 @@ project, like the [speculation driver](candle-cpu-validation.md#smollm2-independ
 with `oi-kit-inference` (features `candle`, `tensor-capture`) and
 `oi-kit-inference-core` (feature `tensor-capture`) as dependencies.
 
+Run the commands as one Bash script: it stops at the first failing step, and the
+target-row gate is the last one.
+
 ```sh
+set -eo pipefail
 c++ -O2 -std=c++17 validation/qwen4_prediction_reference.cpp -I "$LLAMA_SOURCE/common" \
   -I "$LLAMA_SOURCE/include" -I "$LLAMA_SOURCE/ggml/include" -I "$LLAMA_SOURCE/vendor" \
   -L "$LLAMA_LIB" -Wl,-rpath,"$LLAMA_LIB" -lllama-common -lllama -lggml -lggml-base \
   -o "$SCORES/qwen4-prediction-reference"
 for k in 0 1 2 3; do
   RAYON_NUM_THREADS=8 cargo run --release --manifest-path "$PROBE/Cargo.toml" -- \
-    "$TARGET" "$HEAD" $k "$PROMPT" 16 "$SCORES/candle-k$k.rows"
+    "$TARGET" "$HEAD" $k "$PROMPT" 16 "$SCORES/candle-k$k.rows" | tee "$SCORES/candle-k$k.log"
 done
-# FORCED: the 16 IDs printed by the k = 0 run
+python3 validation/qwen4_prediction_ids.py \
+  --target-only "$SCORES/candle-k0.log" "$SCORES/candle-k0.rows" \
+  --drafted "$SCORES/candle-k1.log" "$SCORES/candle-k1.rows" \
+  --drafted "$SCORES/candle-k2.log" "$SCORES/candle-k2.rows" \
+  --drafted "$SCORES/candle-k3.log" "$SCORES/candle-k3.rows"
+FORCED=$(sed -n 's/^ids=\[\(.*\)\]$/\1/p' "$SCORES/candle-k0.log" | tr -d ' ')
 "$SCORES/qwen4-prediction-reference" "$PROMPT" "$FORCED" "$SCORES/llama.rows" \
   -m "$TARGET" -md "$HEAD" --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-n-min 0 \
   --spec-draft-p-min 0 --spec-draft-sampling greedy -c 256 -b 256 -ub 256 -t 8 \
@@ -248,7 +257,12 @@ runs:
   failing row.
 - Generated IDs with one to three drafts equal the target-only IDs. A difference
   passes only at a position whose target-only top-two margin is below 0.25 logits,
-  where the committed token is the argmax of its own verification row. Gated.
+  where the committed token is the argmax of its own verification row. Positions
+  after the first difference continue from another context; each committed token
+  there must be the argmax of its own verification row. Gated: the
+  [ID check](../validation/qwen4_prediction_ids.py) reads each run's printed IDs and
+  target rows and exits with status 1 on a difference outside this exception or a
+  missing ID line or row.
 - Head rows: relative L2, cosine, top-1 agreement, top-5 overlap and
   KL(reference ‖ Candle) per row. Reported.
 
@@ -267,17 +281,20 @@ Measured on a 16-thread x86-64 CPU with AVX-512, at this revision, with these fi
 | Head rows: min cosine, mean top-5 overlap | 0.969, 4.6 | 0.973, 4.0 |
 | Head rows: mean / max KL | 0.035 / 0.223 | 0.0002 / 0.0006 |
 
-The generated-ID gate passes. The target-row gate fails, and the target comparison
-exits with status 1 for both prompts: no row meets the relative L2 and cosine
-limits, and the one top-1 difference (PS, position 5) has a reference margin of
-0.055 logits. Head rows agree on every top-1 token and differ from the reference
-by about as much as the target rows, plus the equation difference.
+The generated-ID gate passes: the ID check accepts all three drafted runs of both
+prompts, with no difference to apply the exception to. The target-row gate fails,
+and the target comparison exits with status 1 for both prompts, so the script
+above fails at its last step: no row meets the relative L2 and cosine limits, and
+the one top-1 difference (PS, position 5) has a reference margin of 0.055 logits.
+Head rows agree on every top-1 token and differ from the reference by about as
+much as the target rows, plus the equation difference.
 
 Outstanding:
 
-- Encoded target rows of this checkpoint on Candle CPU are outside the GGUF
-  profile, so released numerical parity stays unverified, as stated above. This
-  route does not change that and does not depend on the prediction head.
+- The target-row gate fails: encoded target rows of this checkpoint on Candle CPU
+  are outside the GGUF profile, so released numerical parity stays unverified, as
+  stated above. This route does not change that and does not depend on the
+  prediction head.
 - A head-row gate requires a reference that uses the family's equation, or
   evidence of the trained equation.
 - Not run: a GGUF file that embeds the head, quantized head files, the SafeTensors
