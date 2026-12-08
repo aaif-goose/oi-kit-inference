@@ -2273,53 +2273,13 @@ impl AutomaticPlanner {
                 .fits(device_budget, host_budget)
                 .unwrap_or_else(|| peaks.allows_resident_attempt(device_budget, host_budget))
         };
-        let mut selected = None;
-        let mut provisional_resident = false;
-        let mut rejected_device_minima = Vec::new();
-        let mut drafting_admitted = false;
-        for (index, mut candidate) in candidates.iter().cloned().enumerate() {
+        let attempt = |candidate: ExecutionPlan,
+                       entries: &mut Vec<PlanExplanationEntry>,
+                       minima: &mut Vec<u64>,
+                       resources: &mut ModelResourceProfile|
+         -> Result<Option<(ExecutionPlan, bool)>, AutomaticPlanningError> {
             validate_candidate(&candidate, request)?;
             let mut admission = backend.admit_candidate(&inspection, &candidate)?;
-            let planned_drafting = matches!(drafting, DraftingPlan::Embedded { .. })
-                && candidate.drafting() == &drafting;
-            drafting_admitted |= planned_drafting && admission.supported;
-            // Embedded drafting planned from the architecture's capacity is
-            // optional: a backend that admits it for no candidate executes
-            // the target alone. Drafting that the overrides request is never
-            // dropped.
-            if !admission.supported
-                && planned_drafting
-                && !drafting_admitted
-                && !candidates[index + 1..].iter().any(|later| {
-                    later.drafting() == &drafting
-                        && validate_candidate(later, request).is_ok()
-                        && backend
-                            .admit_candidate(&inspection, later)
-                            .is_ok_and(|admission| admission.supported)
-                })
-            {
-                let target_only = overrides(
-                    &candidate.clone().with_drafting(DraftingPlan::Disabled),
-                    &resources,
-                )?;
-                if matches!(target_only.drafting(), DraftingPlan::Disabled) {
-                    validate_candidate(&target_only, request)?;
-                    let target_admission = backend.admit_candidate(&inspection, &target_only)?;
-                    if target_admission.supported {
-                        entries.push(PlanExplanationEntry {
-                            level: PlanExplanationLevel::Decision,
-                            code: "embedded_mtp_not_admitted".into(),
-                            detail: format!(
-                                "{:?}: the backend does not admit embedded drafting ({}); planned without drafting",
-                                candidate.residency(),
-                                rejection(&admission)
-                            ),
-                        });
-                        candidate = target_only;
-                        admission = target_admission;
-                    }
-                }
-            }
             let peaks = admission
                 .supported
                 .then(|| {
@@ -2390,10 +2350,8 @@ impl AutomaticPlanner {
                         hardware.physical_memory_semantics,
                     )
                 }) {
-                    let bounded = overrides(
-                        &candidate.clone().with_expert_cache(Some(cache)),
-                        &resources,
-                    )?;
+                    let bounded =
+                        overrides(&candidate.clone().with_expert_cache(Some(cache)), resources)?;
                     validate_candidate(&bounded, request)?;
                     if bounded.expert_cache().is_some()
                         && backend.admit_candidate(&inspection, &bounded)?.supported
@@ -2407,8 +2365,7 @@ impl AutomaticPlanner {
                             code: "expert_cache_selected".into(),
                             detail: "ordinary weights fit, with remaining headroom assigned to an independent expert cache".into(),
                         });
-                        selected = Some(bounded);
-                        break;
+                        return Ok(Some((bounded, false)));
                     }
                 }
             }
@@ -2429,7 +2386,7 @@ impl AutomaticPlanner {
                             .max(weights.saturating_add(evidence.conversion_bytes.unwrap_or(0)));
                     }
                 }
-                rejected_device_minima.push(device_minimum);
+                minima.push(device_minimum);
                 let mut detail = if peaks.is_none()
                     && (!resident || evidence.materialized_bytes.is_none())
                 {
@@ -2471,14 +2428,12 @@ impl AutomaticPlanner {
                 &candidate,
                 device_budget,
                 &mut admission,
-                &mut resources,
+                resources,
             )? {
-                rejected_device_minima.push(required);
+                minima.push(required);
             }
             if admission.supported {
-                provisional_resident = resident && fit.is_none();
-                selected = Some(candidate);
-                break;
+                return Ok(Some((candidate, resident && fit.is_none())));
             }
             entries.push(PlanExplanationEntry {
                 level: PlanExplanationLevel::Rejection,
@@ -2490,8 +2445,66 @@ impl AutomaticPlanner {
                 .into(),
                 detail: format!("{:?}: {}", candidate.residency(), rejection(&admission)),
             });
+            Ok(None)
+        };
+        let mut rejected_device_minima = Vec::new();
+        let mut selected = None;
+        for candidate in &candidates {
+            selected = attempt(
+                candidate.clone(),
+                &mut entries,
+                &mut rejected_device_minima,
+                &mut resources,
+            )?;
+            if selected.is_some() {
+                break;
+            }
         }
-        let mut plan = selected.ok_or_else(|| {
+        // Embedded drafting planned from the architecture's capacity is
+        // optional: once every candidate carrying it has failed admission,
+        // memory fit or probing, those candidates are retried without it.
+        // Drafting that the overrides request is never dropped, and when the
+        // target alone fits nowhere either, the drafted rejections are kept.
+        if selected.is_none() && matches!(drafting, DraftingPlan::Embedded { .. }) {
+            let (drafted_entries, drafted_minima) = (entries.len(), rejected_device_minima.len());
+            for candidate in candidates
+                .iter()
+                .filter(|candidate| candidate.drafting() == &drafting)
+            {
+                let target_only = overrides(
+                    &candidate.clone().with_drafting(DraftingPlan::Disabled),
+                    &resources,
+                )?;
+                if !matches!(target_only.drafting(), DraftingPlan::Disabled) {
+                    continue;
+                }
+                selected = attempt(
+                    target_only,
+                    &mut entries,
+                    &mut rejected_device_minima,
+                    &mut resources,
+                )?;
+                if let Some((plan, _)) = &selected {
+                    entries.insert(
+                        drafted_entries,
+                        PlanExplanationEntry {
+                            level: PlanExplanationLevel::Decision,
+                            code: "embedded_mtp_not_admitted".into(),
+                            detail: format!(
+                                "no candidate with embedded drafting was admitted within the planning limits; planned {:?} without drafting",
+                                plan.residency()
+                            ),
+                        },
+                    );
+                    break;
+                }
+            }
+            if selected.is_none() {
+                entries.truncate(drafted_entries);
+                rejected_device_minima.truncate(drafted_minima);
+            }
+        }
+        let (mut plan, provisional_resident) = selected.ok_or_else(|| {
             let details = entries
                 .iter()
                 .filter(|entry| entry.level == PlanExplanationLevel::Rejection)
@@ -3033,6 +3046,10 @@ mod tests {
         required_cached_shards: Option<usize>,
         drafting_supported: bool,
         resident_drafting_supported: bool,
+        bounded_drafting_supported: bool,
+        /// Exact weight forecasts for every residency, with embedded
+        /// drafting adding these bytes; `None` leaves peaks unmodeled.
+        forecast_drafting_bytes: Option<u64>,
     }
 
     impl Default for MockPlanningBackend {
@@ -3044,6 +3061,8 @@ mod tests {
                 required_cached_shards: None,
                 drafting_supported: true,
                 resident_drafting_supported: true,
+                bounded_drafting_supported: true,
+                forecast_drafting_bytes: None,
             }
         }
     }
@@ -3129,8 +3148,11 @@ mod tests {
             {
                 Some("draft capacity exceeded".into())
             } else if (!self.drafting_supported
-                || !self.resident_drafting_supported
-                    && matches!(plan.residency(), ResidencyPlan::FullyResident))
+                || if matches!(plan.residency(), ResidencyPlan::FullyResident) {
+                    !self.resident_drafting_supported
+                } else {
+                    !self.bounded_drafting_supported
+                })
                 && matches!(plan.drafting(), DraftingPlan::Embedded { .. })
             {
                 Some("missing speculative mechanism".into())
@@ -3145,6 +3167,34 @@ mod tests {
             Ok(CandidateAdmission {
                 supported: rejection.is_none(),
                 rejection,
+            })
+        }
+
+        fn memory_peaks(
+            self,
+            _artifact: &Self::Artifact,
+            plan: &ExecutionPlan,
+            _hardware: &HardwareProfile,
+            _workload: AutomaticMemoryWorkload,
+        ) -> Option<CandidateMemoryPeaks> {
+            let drafting_bytes = self.forecast_drafting_bytes?;
+            let weights = self.model_bytes
+                + if matches!(plan.drafting(), DraftingPlan::Embedded { .. }) {
+                    drafting_bytes
+                } else {
+                    0
+                };
+            let exact = PlanningMemoryRange {
+                lower_bytes: weights,
+                upper_bytes: Some(weights),
+            };
+            Some(CandidateMemoryPeaks {
+                execution: PlanningPoolPeaks {
+                    loading: exact,
+                    generation: exact,
+                },
+                materialized_bytes: Some(weights),
+                ..CandidateMemoryPeaks::default()
             })
         }
 
@@ -3275,6 +3325,94 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn automatic_embedded_drafting_retries_target_only_after_every_drafted_candidate_fails() {
+        // The device budget is 90% of 12 GiB. Resident drafting is admitted but
+        // its forecast exceeds the budget, bounded residencies reject drafting,
+        // and the target alone fits resident.
+        let request = AutomaticPlanRequest::new("model", DevicePlan::new("mock", "gpu:0").unwrap());
+        let backend = MockPlanningBackend {
+            model_bytes: 8 << 30,
+            embedded_layers: 1,
+            embedded_capacity: Some(3),
+            bounded_drafting_supported: false,
+            forecast_drafting_bytes: Some(4 << 30),
+            ..MockPlanningBackend::default()
+        };
+        let report = AutomaticPlanner::default()
+            .plan(&backend, &request)
+            .unwrap();
+        assert!(matches!(
+            report.plan.residency(),
+            ResidencyPlan::FullyResident
+        ));
+        assert_eq!(report.plan.drafting(), &DraftingPlan::Disabled);
+        assert!(report
+            .explanation
+            .entries
+            .iter()
+            .any(|entry| entry.code == "embedded_mtp_not_admitted"));
+
+        // A drafted candidate that fits is still chosen.
+        let fitting = MockPlanningBackend {
+            forecast_drafting_bytes: Some(1 << 30),
+            ..backend
+        };
+        let report = AutomaticPlanner::default()
+            .plan(&fitting, &request)
+            .unwrap();
+        assert!(matches!(
+            report.plan.residency(),
+            ResidencyPlan::FullyResident
+        ));
+        assert!(matches!(
+            report.plan.drafting(),
+            DraftingPlan::Embedded {
+                max_draft_tokens: 3,
+                ..
+            }
+        ));
+        assert!(!report
+            .explanation
+            .entries
+            .iter()
+            .any(|entry| entry.code == "embedded_mtp_not_admitted"));
+
+        // Drafting that the caller requests is refused, not dropped.
+        let over_budget = MockPlanningBackend {
+            forecast_drafting_bytes: Some(4 << 30),
+            ..fitting
+        };
+        let requested = DraftingPlan::Embedded {
+            max_draft_tokens: 2,
+            lookahead: false,
+            adaptive_lookahead: false,
+        };
+        let refused = AutomaticPlanner::default().plan_retained_with_overrides(
+            &over_budget,
+            &request,
+            |plan, _| Ok(plan.clone().with_drafting(requested.clone())),
+        );
+        assert!(matches!(
+            refused,
+            Err(AutomaticPlanningError::ResourceExhausted { .. })
+        ));
+
+        // When the target alone fits nowhere either, the drafted candidates'
+        // rejections are reported.
+        let oversized = MockPlanningBackend {
+            model_bytes: 40 << 30,
+            ..over_budget
+        };
+        let Err(AutomaticPlanningError::ResourceExhausted { reason }) =
+            AutomaticPlanner::default().plan(&oversized, &request)
+        else {
+            panic!("an oversized target must exhaust the planning budget");
+        };
+        assert_eq!(reason.matches("missing speculative mechanism").count(), 2);
+        assert_eq!(reason.matches("FullyResident").count(), 1, "{reason}");
     }
 
     #[test]
@@ -3520,6 +3658,8 @@ mod tests {
                 required_cached_shards: Some(7),
                 drafting_supported: true,
                 resident_drafting_supported: true,
+                bounded_drafting_supported: true,
+                forecast_drafting_bytes: None,
             },
             inspections: std::cell::Cell::new(0),
             admissions: std::cell::RefCell::new(Vec::new()),
