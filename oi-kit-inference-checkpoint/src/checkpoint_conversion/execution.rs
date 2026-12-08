@@ -236,7 +236,7 @@ fn for_each_input_tensor<'a>(
     for path in shards.payload_paths() {
         let shard = shards.admission(path);
         let header = shard.header(path)?;
-        let mut reader = BufReader::new(shard.file.open_validated(path)?);
+        let mut reader = BufReader::new(shard.file.open_validated()?);
         let mut entries = header
             .tensors
             .keys()
@@ -285,7 +285,6 @@ fn for_each_input_tensor<'a>(
                 reader.read_exact(bytes)?;
                 position = Some(offset + bytes.len() as u64);
             }
-            shard.file.validate_file(path, reader.get_ref())?;
             for (name, tensor) in batch {
                 visit(name, tensor)?;
             }

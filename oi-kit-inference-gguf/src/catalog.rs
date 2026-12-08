@@ -121,18 +121,6 @@ impl CatalogTensor {
         self.representation == Some(QuantizedTensorRepresentation::DecodedF32)
     }
 
-    fn read<R: Read + Seek>(
-        &self,
-        reader: &mut PayloadReader<R>,
-        plan: Option<&EncodedSelectionPlan>,
-    ) -> Result<ConvertedTensor> {
-        self.read_descriptor(
-            reader,
-            plan.map_or(&self.descriptor, |plan| &plan.selected_descriptor),
-            plan,
-        )
-    }
-
     fn read_descriptor<R: Read + Seek>(
         &self,
         reader: &mut PayloadReader<R>,
@@ -725,6 +713,20 @@ impl Checkpoint {
         }
     }
 
+    /// Match an already-open shard to the catalog before retaining its file identity.
+    pub fn bind_shard_layout(&self, index: usize, file: &File) -> Result<VerifiedShardLayout> {
+        self.require_payload_access()?;
+        let shard = self
+            .shards
+            .get(index)
+            .ok_or_else(|| shard_error("unknown shard index"))?;
+        read_shard_layout(shard, BufReader::new(file), self.limits.clone())?;
+        Ok(VerifiedShardLayout {
+            checkpoint: self.clone(),
+            index,
+        })
+    }
+
     /// Create an indexed named-tensor materializer with bounded reader reuse.
     pub fn materializer(&self) -> TensorMaterializer {
         let locations = self
@@ -818,15 +820,18 @@ impl Checkpoint {
 impl TensorMaterializer {
     /// Path of the shard containing `name`, without opening its payload reader.
     pub fn shard_path_for_tensor(&self, name: &str) -> Result<&Path> {
-        let location = self
-            .locations
+        let location = self.location(name)?;
+        Ok(&self.checkpoint.shards[location.shard_index].path)
+    }
+
+    fn location(&self, name: &str) -> Result<TensorLocation> {
+        self.locations
             .get(name)
             .copied()
             .ok_or_else(|| Error::InvalidTensor {
                 tensor: name.to_string(),
                 reason: "tensor is not present in the checkpoint".into(),
-            })?;
-        Ok(&self.checkpoint.shards[location.shard_index].path)
+            })
     }
 
     /// Path of the currently cached shard reader, if any.
@@ -842,67 +847,31 @@ impl TensorMaterializer {
         Some(self.checkpoint.shards[index].path.clone())
     }
 
-    fn location_and_reader(
-        &mut self,
-        name: &str,
-    ) -> Result<(TensorLocation, TensorDescriptor, Endian)> {
+    /// Bind one catalog tensor to its open shard for the lifetime of the read.
+    fn tensor_reader(&mut self, name: &str) -> Result<TensorReader<'_, BufReader<File>>> {
         self.checkpoint.require_payload_access()?;
-        let location = self
-            .locations
-            .get(name)
-            .copied()
-            .ok_or_else(|| Error::InvalidTensor {
-                tensor: name.to_string(),
-                reason: "tensor is not present in the checkpoint".into(),
-            })?;
+        let location = self.location(name)?;
         let shard = &self.checkpoint.shards[location.shard_index];
         if self
             .reader
             .as_ref()
-            .is_none_or(|(shard_index, _)| *shard_index != location.shard_index)
+            .is_none_or(|(index, _)| *index != location.shard_index)
         {
             let reader = reopen_shard(shard, self.checkpoint.limits.clone())?;
             self.reader = Some((location.shard_index, reader));
         }
-        Ok((
+        let (_, reader) = self.reader.as_mut().expect("requested shard is open");
+        Ok(TensorReader {
             location,
-            shard.tensors[location.tensor_index].descriptor.clone(),
-            shard.endian,
-        ))
-    }
-
-    fn catalog_output_names(&self, location: TensorLocation) -> Vec<String> {
-        self.checkpoint.shards[location.shard_index].tensors[location.tensor_index]
-            .outputs
-            .iter()
-            .map(|output| output.name.clone())
-            .collect()
+            tensor: &shard.tensors[location.tensor_index],
+            path: &shard.path,
+            reader,
+        })
     }
 
     /// Materialize one physical tensor by its GGUF name.
     pub fn converted_tensor(&mut self, name: &str) -> Result<ConvertedCheckpointTensor> {
-        let (location, descriptor, _) = self.location_and_reader(name)?;
-        let output_names = self.catalog_output_names(location);
-        let converted = self.checkpoint.shards[location.shard_index].tensors[location.tensor_index]
-            .read(
-                &mut self
-                    .reader
-                    .as_mut()
-                    .expect("requested shard reader opened above")
-                    .1,
-                None,
-            )
-            .map_err(|source| Error::Shard {
-                path: self.checkpoint.shards[location.shard_index].path.clone(),
-                source: Box::new(source),
-            })?;
-        Ok(ConvertedCheckpointTensor {
-            shard_index: location.shard_index,
-            tensor_index: location.tensor_index,
-            descriptor,
-            output_names,
-            converted,
-        })
+        self.tensor_reader(name)?.converted()
     }
 
     /// Materialize a bounded selection along one logical row-major tensor axis.
@@ -911,29 +880,7 @@ impl TensorMaterializer {
         name: &str,
         selection: &TensorSelection,
     ) -> Result<ConvertedCheckpointTensor> {
-        let (location, descriptor, _) = self.location_and_reader(name)?;
-        let output_names = self.catalog_output_names(location);
-        let plan = EncodedSelectionPlan::new(&descriptor, selection)?;
-        let converted = self.checkpoint.shards[location.shard_index].tensors[location.tensor_index]
-            .read(
-                &mut self
-                    .reader
-                    .as_mut()
-                    .expect("requested shard reader opened above")
-                    .1,
-                Some(&plan),
-            )
-            .map_err(|source| Error::Shard {
-                path: self.checkpoint.shards[location.shard_index].path.clone(),
-                source: Box::new(source),
-            })?;
-        Ok(ConvertedCheckpointTensor {
-            shard_index: location.shard_index,
-            tensor_index: location.tensor_index,
-            descriptor: plan.selected_descriptor,
-            output_names,
-            converted,
-        })
+        self.tensor_reader(name)?.converted_selected(selection)
     }
 
     /// Materialize a bounded, block-aligned contiguous span in its selected representation.
@@ -942,52 +889,133 @@ impl TensorMaterializer {
         name: &str,
         selection: &DenseTensorSpan,
     ) -> Result<ConvertedCheckpointTensor> {
-        let (location, descriptor, _) = self.location_and_reader(name)?;
-        let output_names = self.catalog_output_names(location);
-        let plan = DenseTensorSpanPlan::new(&descriptor, selection.clone())?;
-        let tensor = &self.checkpoint.shards[location.shard_index].tensors[location.tensor_index];
-        let converted = tensor
-            .read_descriptor(
-                &mut self
-                    .reader
-                    .as_mut()
-                    .expect("requested shard reader opened above")
-                    .1,
-                plan.selected_descriptor(),
-                None,
-            )
-            .map_err(|source| Error::Shard {
-                path: self.checkpoint.shards[location.shard_index].path.clone(),
-                source: Box::new(source),
-            })?;
-        Ok(ConvertedCheckpointTensor {
-            shard_index: location.shard_index,
-            tensor_index: location.tensor_index,
-            descriptor: plan.selected_descriptor().clone(),
-            output_names,
-            converted,
-        })
+        self.tensor_reader(name)?.converted_dense_span(selection)
     }
 
     /// Materialize one physical tensor without converting its native encoding.
     pub fn raw_tensor(&mut self, name: &str) -> Result<RawCheckpointTensor> {
-        let (location, descriptor, endian) = self.location_and_reader(name)?;
-        let data = self
+        let tensor = self.tensor_reader(name)?;
+        let descriptor = &tensor.tensor.descriptor;
+        let data = tensor
             .reader
-            .as_mut()
-            .expect("requested shard reader opened above")
-            .1
-            .read_raw(&descriptor)
+            .read_raw(descriptor)
             .map_err(|source| Error::Shard {
-                path: self.checkpoint.shards[location.shard_index].path.clone(),
+                path: tensor.path.to_owned(),
                 source: Box::new(source),
             })?;
         Ok(RawCheckpointTensor {
-            shard_index: location.shard_index,
-            tensor_index: location.tensor_index,
-            endian,
-            descriptor,
+            shard_index: tensor.location.shard_index,
+            tensor_index: tensor.location.tensor_index,
+            endian: tensor.reader.endian,
+            descriptor: descriptor.clone(),
             data,
+        })
+    }
+}
+
+/// A shard's catalog descriptors matched against a caller-supplied open file.
+#[derive(Debug)]
+pub struct VerifiedShardLayout {
+    checkpoint: Checkpoint,
+    index: usize,
+}
+
+impl VerifiedShardLayout {
+    /// Read from the same immutable shard. The caller owns handle reuse and
+    /// identity validation when reopening it.
+    pub fn read_tensor(
+        &self,
+        tensor_index: usize,
+        file: impl Read + Seek,
+        selection: Option<&PhysicalTensorSelection>,
+    ) -> Result<ConvertedCheckpointTensor> {
+        let shard_index = self.index;
+        let shard = &self.checkpoint.shards[shard_index];
+        let tensor = shard
+            .tensors
+            .get(tensor_index)
+            .ok_or_else(|| shard_error("unknown tensor index"))?;
+        let mut payload = PayloadReader::new(file, shard.endian, self.checkpoint.limits.clone());
+        let mut reader = TensorReader {
+            location: TensorLocation {
+                shard_index,
+                tensor_index,
+            },
+            tensor,
+            path: &shard.path,
+            reader: &mut payload,
+        };
+        match selection {
+            Some(PhysicalTensorSelection::Axis(axis)) => reader.converted_selected(axis),
+            Some(PhysicalTensorSelection::DenseSpan(span)) => reader.converted_dense_span(span),
+            None => reader.converted(),
+        }
+    }
+}
+
+/// A selection within one physical tensor in its catalog representation.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub enum PhysicalTensorSelection {
+    /// Selection along one logical tensor axis.
+    Axis(TensorSelection),
+    /// Block-aligned contiguous span in scalar coordinates.
+    DenseSpan(DenseTensorSpan),
+}
+
+struct TensorReader<'a, R> {
+    location: TensorLocation,
+    tensor: &'a CatalogTensor,
+    path: &'a Path,
+    reader: &'a mut PayloadReader<R>,
+}
+
+impl<R: Read + Seek> TensorReader<'_, R> {
+    /// Convert the complete physical tensor.
+    fn converted(&mut self) -> Result<ConvertedCheckpointTensor> {
+        self.read_descriptor(&self.tensor.descriptor, None)
+    }
+
+    /// Convert a bounded selection along a logical tensor axis.
+    fn converted_selected(
+        &mut self,
+        selection: &TensorSelection,
+    ) -> Result<ConvertedCheckpointTensor> {
+        let plan = EncodedSelectionPlan::new(&self.tensor.descriptor, selection)?;
+        self.read_descriptor(&plan.selected_descriptor, Some(&plan))
+    }
+
+    /// Convert a contiguous block-aligned span in its selected representation.
+    fn converted_dense_span(
+        &mut self,
+        selection: &DenseTensorSpan,
+    ) -> Result<ConvertedCheckpointTensor> {
+        let plan = DenseTensorSpanPlan::new(&self.tensor.descriptor, selection.clone())?;
+        self.read_descriptor(plan.selected_descriptor(), None)
+    }
+
+    fn read_descriptor(
+        &mut self,
+        descriptor: &TensorDescriptor,
+        selection: Option<&EncodedSelectionPlan>,
+    ) -> Result<ConvertedCheckpointTensor> {
+        let converted = self
+            .tensor
+            .read_descriptor(self.reader, descriptor, selection)
+            .map_err(|source| Error::Shard {
+                path: self.path.to_owned(),
+                source: Box::new(source),
+            })?;
+        Ok(ConvertedCheckpointTensor {
+            shard_index: self.location.shard_index,
+            tensor_index: self.location.tensor_index,
+            descriptor: descriptor.clone(),
+            output_names: self
+                .tensor
+                .outputs
+                .iter()
+                .map(|output| output.name.clone())
+                .collect(),
+            converted,
         })
     }
 }
@@ -1025,33 +1053,35 @@ impl Iterator for ConvertedTensorIter<'_> {
             }
 
             let tensor_index = self.tensor_index;
-            let catalog_tensor = &shard.tensors[tensor_index];
-            let descriptor = catalog_tensor.descriptor.clone();
-            let output_names = catalog_tensor
-                .outputs
-                .iter()
-                .map(|output| output.name.clone())
-                .collect();
             self.tensor_index += 1;
-            let converted = catalog_tensor
-                .read(self.reader.as_mut().expect("reader opened above"), None)
-                .map_err(|source| Error::Shard {
-                    path: shard.path.clone(),
-                    source: Box::new(source),
-                });
-            return Some(converted.map(|converted| ConvertedCheckpointTensor {
-                shard_index: self.shard_index,
-                tensor_index,
-                descriptor,
-                output_names,
-                converted,
-            }));
+            let mut reader = TensorReader {
+                location: TensorLocation {
+                    shard_index: self.shard_index,
+                    tensor_index,
+                },
+                tensor: &shard.tensors[tensor_index],
+                path: &shard.path,
+                reader: self.reader.as_mut().expect("requested shard is open"),
+            };
+            return Some(reader.converted());
         }
     }
 }
 
 fn reopen_shard(shard: &CatalogShard, limits: Limits) -> Result<PayloadReader<BufReader<File>>> {
-    let reader = Reader::reopen_layout(&shard.path, limits).map_err(|source| Error::Shard {
+    let file = File::open(&shard.path).map_err(|source| Error::Shard {
+        path: shard.path.clone(),
+        source: Box::new(Error::Io { offset: 0, source }),
+    })?;
+    read_shard_layout(shard, BufReader::new(file), limits)
+}
+
+fn read_shard_layout<R: Read + Seek>(
+    shard: &CatalogShard,
+    input: R,
+    limits: Limits,
+) -> Result<PayloadReader<R>> {
+    let reader = Reader::read_layout(input, limits).map_err(|source| Error::Shard {
         path: shard.path.clone(),
         source: Box::new(source),
     })?;

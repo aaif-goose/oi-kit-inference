@@ -25,14 +25,17 @@ keys outside their explicit contract.
 
 `PreparedCheckpointSource` binds the exact admitted catalog, shard identities,
 provenance, selections, and bounded lease geometry to the source used for later
-payload reads. Preparation records each admitted file's identity and inspects
-only its metadata and header; it does not retain a descriptor per shard. The
-snapshot includes canonical path and Unix change time (plus device and inode);
-targets whose standard metadata API exposes no equivalent change counter
-retain the strongest available length and timestamp metadata. After recipe and
-destination preflight, only a requested shard is reopened and validated, then
-its exact selected ranges are admitted by matching bounded reads. Immutable
-cached bytes protect published leases from later path or in-place substitution.
+payload reads. Preparation records each shard's identity from an open handle
+and retains its header metadata. On Unix the identity includes device, inode,
+length, modification time and change time. Other targets use the length and
+timestamps available through their filesystem metadata.
+
+Leases and encoded read batches share a bounded cache of payload handles.
+Each new handle must match the admitted identity. An active read retains its
+handle through completion even if another read evicts it. Replacing the path
+by rename leaves cached handles attached to the original file. A subsequent
+open of the replacement returns `StoreError::AdmittedFileChanged`. Callers
+must keep the contents of open checkpoint files immutable.
 
 Most applications should use
 [`oi-kit-inference`](https://github.com/aaif-goose/oi-kit-inference/tree/main/oi-kit-inference). Use this crate directly

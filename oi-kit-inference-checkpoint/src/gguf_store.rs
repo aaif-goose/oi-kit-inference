@@ -1,10 +1,10 @@
 //! Backend-neutral logical GGUF storage and portable encoded leases.
 
-use crate::store::{AdmittedFile, EncodedReadBatch, EncodedReadTelemetry};
+use crate::store::{AdmittedFile, EncodedReadBatch, PayloadReads};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -13,7 +13,7 @@ use std::{
 
 use oi_kit_inference_gguf::{
     Checkpoint, ConvertedCheckpointTensor, DenseTensorSpan, DenseTensorSpanPlan, LogicalDtype,
-    TensorDescriptor, TensorMaterializer, TensorSelection as GgufTensorSelection,
+    PhysicalTensorSelection, TensorDescriptor, TensorSelection as GgufTensorSelection,
     TensorSelectionPlan,
 };
 
@@ -31,6 +31,8 @@ use crate::{
 #[derive(Debug, Clone)]
 struct CatalogEntry {
     checkpoint: usize,
+    shard_index: usize,
+    tensor_index: usize,
     physical_name: String,
     original_name: String,
     metadata: TensorMetadata,
@@ -142,8 +144,8 @@ fn project_catalog(
             ));
         }
     }
-    for shard in checkpoint.shards() {
-        for tensor in shard.tensors() {
+    for (shard_index, shard) in checkpoint.shards().iter().enumerate() {
+        for (tensor_index, tensor) in shard.tensors().iter().enumerate() {
             let physical_name = &tensor.descriptor().name;
             let selected = resolved.source_keys().contains(physical_name);
             let unclaimed = resolved.unclaimed_keys().contains(physical_name);
@@ -204,6 +206,8 @@ fn project_catalog(
                     name,
                     CatalogEntry {
                         checkpoint: checkpoint_index,
+                        shard_index,
+                        tensor_index,
                         physical_name: physical_name.clone(),
                         original_name: output.name.clone(),
                         metadata,
@@ -226,45 +230,25 @@ fn project_catalog(
     })
 }
 
-#[derive(Debug, Default)]
-struct StoreStatistics {
-    reads: Arc<EncodedReadTelemetry>,
-    coalesced_group_hits: AtomicU64,
-}
-
 /// Stable identity of one physical GGUF read and selection.
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub struct GgufLeaseIdentity {
     checkpoint: usize,
     physical_name: String,
-    selection: Option<GgufPhysicalSelection>,
+    selection: Option<PhysicalTensorSelection>,
 }
 
 impl GgufLeaseIdentity {
     /// Returns the bounded physical selection, if this is not a full read.
-    pub fn physical_selection(&self) -> Option<&GgufPhysicalSelection> {
+    pub fn physical_selection(&self) -> Option<&PhysicalTensorSelection> {
         self.selection.as_ref()
     }
 }
 
-/// Portable physical selection used by a GGUF lease.
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
-pub enum GgufPhysicalSelection {
-    /// Selection along one logical tensor axis.
-    Axis(GgufTensorSelection),
-    /// Block-aligned contiguous span in the physical descriptor's scalar coordinates.
-    DenseSpan(DenseTensorSpan),
-}
-
 #[derive(Debug)]
-struct ReaderCache {
-    materializers: Vec<TensorMaterializer>,
-    last_used: Vec<u64>,
-    touched: BTreeSet<PathBuf>,
-    tick: u64,
-    hits: u64,
-    misses: u64,
-    evictions: u64,
+struct BoundShard {
+    file: Arc<AdmittedFile>,
+    layout: oi_kit_inference_gguf::VerifiedShardLayout,
 }
 
 #[derive(Debug)]
@@ -272,10 +256,9 @@ struct StoreInner {
     recipes: crate::recipe::RecipeInferenceCache,
     catalog: BTreeMap<String, CatalogEntry>,
     unclaimed_keys: BTreeSet<String>,
-    readers: Mutex<ReaderCache>,
-    max_cached_readers: usize,
-    statistics: StoreStatistics,
-    files: BTreeMap<PathBuf, Arc<AdmittedFile>>,
+    shards: Vec<Vec<BoundShard>>,
+    reads: Arc<PayloadReads>,
+    coalesced_group_hits: AtomicU64,
     decoded_cache: Option<DecodedCache>,
 }
 
@@ -305,7 +288,7 @@ pub struct GgufWeightStoreBuilder {
 }
 
 impl GgufWeightStoreBuilder {
-    /// Sets the nonzero maximum number of open GGUF shard readers.
+    /// Sets the nonzero maximum number of cached GGUF shard handles.
     pub fn max_cached_readers(mut self, maximum: usize) -> Result<Self, StoreError> {
         if maximum == 0 {
             return Err(StoreError::InvalidShardCacheLimit);
@@ -394,48 +377,56 @@ impl GgufWeightStoreBuilder {
         {
             return Err(StoreError::PreparedCacheRequired);
         }
-        let materializers = self
-            .checkpoints
-            .iter()
-            .map(Checkpoint::materializer)
-            .collect::<Vec<_>>();
-        let count = materializers.len();
-        let files = self
-            .checkpoints
-            .iter()
-            .flat_map(|checkpoint| checkpoint.shards())
-            .map(|shard| {
-                Ok((
-                    shard.path().to_path_buf(),
-                    Arc::new(AdmittedFile::open(shard.path())?),
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>, StoreError>>()?;
+        let mut files = BTreeMap::new();
+        let mut shards = Vec::with_capacity(self.checkpoints.len());
+        for checkpoint in self.checkpoints {
+            if !checkpoint.has_payload_access() {
+                return Err(gguf_error(
+                    "",
+                    "metadata-only GGUF catalog has no payload access",
+                ));
+            }
+            let mut bound = Vec::with_capacity(checkpoint.shards().len());
+            for (index, shard) in checkpoint.shards().iter().enumerate() {
+                let path = shard.path();
+                let file = std::fs::File::open(path)
+                    .map_err(|error| crate::store::fs_error(path, error))?;
+                let admitted = Arc::new(AdmittedFile::from_file(path, &file)?);
+                let layout = checkpoint
+                    .bind_shard_layout(index, &file)
+                    .map_err(|error| gguf_error("", error))?;
+                let shared = files
+                    .entry(path.to_owned())
+                    .or_insert_with(|| admitted.clone());
+                if *shared != admitted {
+                    return Err(StoreError::AdmittedFileChanged {
+                        path: path.to_owned(),
+                    });
+                }
+                bound.push(BoundShard {
+                    file: shared.clone(),
+                    layout,
+                });
+            }
+            shards.push(bound);
+        }
+        let maximum = if self.max_cached_readers == 0 {
+            DEFAULT_MAX_CACHED_SHARDS
+        } else {
+            self.max_cached_readers
+        };
         Ok(GgufWeightStore {
             inner: Arc::new(StoreInner {
                 recipes: Default::default(),
-                files,
+                shards,
                 decoded_cache: self.decoded_cache.map(|policy| DecodedCache {
                     policy,
                     sources: Mutex::new(BTreeMap::new()),
                 }),
                 catalog: self.catalog,
                 unclaimed_keys: self.unclaimed_keys,
-                readers: Mutex::new(ReaderCache {
-                    materializers,
-                    last_used: vec![0; count],
-                    touched: BTreeSet::new(),
-                    tick: 0,
-                    hits: 0,
-                    misses: 0,
-                    evictions: 0,
-                }),
-                max_cached_readers: if self.max_cached_readers == 0 {
-                    DEFAULT_MAX_CACHED_SHARDS
-                } else {
-                    self.max_cached_readers
-                },
-                statistics: StoreStatistics::default(),
+                reads: Arc::new(PayloadReads::new(maximum)),
+                coalesced_group_hits: AtomicU64::default(),
             }),
         })
     }
@@ -512,33 +503,27 @@ impl GgufLease {
     /// Records that a backend reused a previously converted physical group.
     pub fn record_coalesced_group_hit(&self) {
         self.store
-            .statistics
             .coalesced_group_hits
             .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Reads and converts the selected physical payload into portable buffers.
+    /// An open shard stays bound to its admitted handle until eviction.
     pub fn materialize_portable(&self) -> Result<ConvertedCheckpointTensor, StoreError> {
-        let converted = self
-            .store
-            .readers
-            .lock()
-            .map_err(|_| StoreError::Internal("GGUF reader cache is poisoned".into()))?
-            .materialize(
-                self.entry.checkpoint,
-                &self.entry.physical_name,
-                self.identity.selection.as_ref(),
-                self.store.max_cached_readers,
-                &self.entry.metadata.name,
-            )?;
-        self.store
-            .statistics
-            .reads
-            .physical_reads
-            .fetch_add(1, Ordering::Relaxed);
-        self.store
-            .statistics
-            .reads
+        let shard = self.store.shard(&self.entry);
+        let reads = &self.store.reads;
+        let converted = reads.acquire(&shard.file)?.with_cursor(|file| {
+            shard
+                .layout
+                .read_tensor(
+                    self.entry.tensor_index,
+                    file,
+                    self.identity.selection.as_ref(),
+                )
+                .map_err(|error| gguf_error(&self.entry.metadata.name, error))
+        })?;
+        reads.physical_reads.fetch_add(1, Ordering::Relaxed);
+        reads
             .physical_read_bytes
             .fetch_add(self.proof.length_bytes, Ordering::Relaxed);
         Ok(converted)
@@ -642,48 +627,12 @@ impl WeightStore for GgufWeightStore {
     }
 
     fn diagnostics(&self) -> Result<WeightStoreDiagnostics, StoreError> {
-        let readers = self
+        let mut diagnostics = self
             .inner
-            .readers
-            .lock()
-            .map_err(|_| StoreError::Internal("GGUF reader cache is poisoned".into()))?;
-        let direct_paths = self
-            .inner
-            .statistics
             .reads
-            .paths
-            .lock()
-            .map_err(|_| StoreError::Internal("GGUF read telemetry poisoned".into()))?;
-        Ok(WeightStoreDiagnostics {
-            backend: WeightStoreBackend::Gguf,
-            cache_hits: readers.hits,
-            cache_misses: readers.misses,
-            evictions: readers.evictions,
-            currently_cached_shards: readers
-                .materializers
-                .iter()
-                .filter(|materializer| materializer.open_shard_path().is_some())
-                .count(),
-            touched_shard_paths: readers.touched.union(&direct_paths).cloned().collect(),
-            payload_shard_paths: readers.touched.union(&direct_paths).cloned().collect(),
-            physical_reads: self
-                .inner
-                .statistics
-                .reads
-                .physical_reads
-                .load(Ordering::Relaxed),
-            physical_read_bytes: self
-                .inner
-                .statistics
-                .reads
-                .physical_read_bytes
-                .load(Ordering::Relaxed),
-            coalesced_group_hits: self
-                .inner
-                .statistics
-                .coalesced_group_hits
-                .load(Ordering::Relaxed),
-        })
+            .diagnostics(WeightStoreBackend::Gguf, &BTreeSet::new())?;
+        diagnostics.coalesced_group_hits = self.inner.coalesced_group_hits.load(Ordering::Relaxed);
+        Ok(diagnostics)
     }
 }
 
@@ -733,24 +682,14 @@ impl GgufWeightStore {
         let encoded_tile = blocks_per_tile * bytes;
         let length = usize::try_from(descriptor.byte_len)
             .map_err(|error| gguf_error(&request.key, error))?;
-        let path = entry
-            .metadata
-            .backing_shard
-            .as_ref()
-            .ok_or_else(|| gguf_error(&request.key, "missing backing shard"))?;
-        let admitted = self
-            .inner
-            .files
-            .get(path)
-            .ok_or_else(|| gguf_error(&request.key, "missing admitted file"))?;
+        let admitted = &self.inner.shard(entry).file;
         let read = |offset: usize, buffer: &mut [u8]| {
-            let mut batch = EncodedReadBatch::empty(self.inner.statistics.reads.clone());
+            let mut batch = EncodedReadBatch::empty(self.inner.reads.clone());
             let mut metadata = entry.metadata.clone();
             metadata.encoded_byte_len = descriptor.byte_len;
             let range = offset..offset + buffer.len();
             batch.append_file(
                 metadata,
-                path.clone(),
                 admitted.clone(),
                 descriptor.data_offset,
                 vec![range],
@@ -824,7 +763,7 @@ impl CheckpointSource for GgufWeightStore {
                 return prepared.prepare_encoded_read(requests);
             }
         }
-        let mut batch = EncodedReadBatch::empty(self.inner.statistics.reads.clone());
+        let mut batch = EncodedReadBatch::empty(self.inner.reads.clone());
         for request in requests {
             let entry =
                 self.inner
@@ -872,18 +811,9 @@ impl CheckpointSource for GgufWeightStore {
                 }
                 _ => return Ok(None),
             };
-            let path = metadata
-                .backing_shard
-                .as_ref()
-                .ok_or_else(|| gguf_error(&request.key, "missing prepared backing shard"))?;
-            let file = self
-                .inner
-                .files
-                .get(path)
-                .ok_or_else(|| gguf_error(&request.key, "missing admitted file"))?;
+            let file = &self.inner.shard(entry).file;
             batch.append_file(
                 metadata.clone(),
-                path.clone(),
                 file.clone(),
                 entry.physical_descriptor.data_offset,
                 vec![range],
@@ -930,71 +860,14 @@ impl CheckpointSource for GgufWeightStore {
     }
 }
 
-impl ReaderCache {
-    fn materialize(
-        &mut self,
-        checkpoint: usize,
-        physical_name: &str,
-        selection: Option<&GgufPhysicalSelection>,
-        maximum: usize,
-        logical_key: &str,
-    ) -> Result<ConvertedCheckpointTensor, StoreError> {
-        let target_path = self
-            .materializers
-            .get(checkpoint)
-            .ok_or_else(|| gguf_error(logical_key, "catalog references an unknown checkpoint"))?
-            .shard_path_for_tensor(physical_name)
-            .map_err(|error| gguf_error(logical_key, error))?
-            .to_path_buf();
-        let reader_hit = self.materializers[checkpoint]
-            .open_shard_path()
-            .is_some_and(|path| path == target_path);
-        self.tick = self.tick.saturating_add(1);
-        if reader_hit {
-            self.hits = self.hits.saturating_add(1);
-        } else {
-            self.misses = self.misses.saturating_add(1);
-            if self.materializers[checkpoint].close_reader().is_some() {
-                self.evictions = self.evictions.saturating_add(1);
-            }
-            if self
-                .materializers
-                .iter()
-                .filter(|materializer| materializer.open_shard_path().is_some())
-                .count()
-                >= maximum
-            {
-                let victim = self
-                    .materializers
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, materializer)| materializer.open_shard_path().is_some())
-                    .min_by_key(|(index, _)| (self.last_used[*index], *index))
-                    .map(|(index, _)| index)
-                    .expect("an open reader exists at the configured bound");
-                self.materializers[victim].close_reader();
-                self.evictions = self.evictions.saturating_add(1);
-            }
-        }
-        self.last_used[checkpoint] = self.tick;
-        let materializer = &mut self.materializers[checkpoint];
-        let converted = match selection {
-            Some(GgufPhysicalSelection::Axis(selection)) => {
-                materializer.converted_tensor_selected(physical_name, selection)
-            }
-            Some(GgufPhysicalSelection::DenseSpan(selection)) => {
-                materializer.converted_dense_tensor_span(physical_name, selection)
-            }
-            None => materializer.converted_tensor(physical_name),
-        }
-        .map_err(|error| gguf_error(logical_key, error))?;
-        self.touched.insert(target_path);
-        Ok(converted)
+impl StoreInner {
+    fn shard(&self, entry: &CatalogEntry) -> &BoundShard {
+        &self.shards[entry.checkpoint][entry.shard_index]
     }
 }
 
 struct ReadPlan {
-    physical_selection: Option<GgufPhysicalSelection>,
+    physical_selection: Option<PhysicalTensorSelection>,
     physical_offset: u64,
     physical_byte_len: u64,
     selection_is_materialized: bool,
@@ -1094,7 +967,7 @@ fn plan_bounded_selection(
                 context: format!("GGUF relative physical offset for tensor {key:?}"),
             })?;
         return Ok(ReadPlan {
-            physical_selection: Some(GgufPhysicalSelection::DenseSpan(selection)),
+            physical_selection: Some(PhysicalTensorSelection::DenseSpan(selection)),
             physical_offset,
             physical_byte_len: plan.encoded_byte_len(),
             selection_is_materialized: true,
@@ -1135,7 +1008,7 @@ fn plan_bounded_selection(
     Ok(ReadPlan {
         physical_offset,
         physical_byte_len: plan.encoded_byte_len(),
-        physical_selection: Some(GgufPhysicalSelection::Axis(plan.into_selection())),
+        physical_selection: Some(PhysicalTensorSelection::Axis(plan.into_selection())),
         selection_is_materialized: true,
     })
 }
@@ -1881,19 +1754,20 @@ mod tests {
                 .prepare_encoded_read(&["table.weight".into()])
                 .unwrap()
                 .unwrap();
-            // Metadata admission must observe a distinct filesystem clock tick.
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            let mut changed = std::fs::read(&path).unwrap();
-            *changed.last_mut().unwrap() ^= 1;
-            std::fs::write(&path, changed).unwrap();
-            assert!(matches!(
-                pending.read_into(&mut vec![0u8; 4 * row_bytes]),
-                Err(StoreError::AdmittedFileChanged { .. })
-            ));
-            assert_eq!(
-                store.diagnostics().unwrap().physical_read_bytes,
-                2 * row_bytes as u64
-            );
+            let replacement = directory.path().join("replacement.gguf");
+            let changed: Vec<_> = raw.iter().map(|value| !value).collect();
+            write_tensor(&replacement, "table.weight", &[width, 4], ty, &changed);
+            std::fs::rename(replacement, &path).unwrap();
+            let mut retained = vec![0; raw.len()];
+            pending.read_into(&mut retained).unwrap();
+            assert_eq!(retained, raw);
+            let lease = store.acquire("table.weight".into()).unwrap();
+            let ConvertedTensor::IQuant(tensor) =
+                lease.materialize_portable().unwrap().into_converted()
+            else {
+                panic!("expected encoded blocks");
+            };
+            assert_eq!(tensor.data, retained);
         }
     }
 }

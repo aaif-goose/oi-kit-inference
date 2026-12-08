@@ -6,12 +6,12 @@ use std::{
     io::{Read, Seek, SeekFrom},
     ops::Range,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard, OnceLock, Weak,
-    },
+    sync::{atomic::Ordering, Arc, Mutex, MutexGuard, OnceLock, Weak},
     time::SystemTime,
 };
+
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 
 use crate::{
     recipe::RecipeInferenceCache,
@@ -146,7 +146,8 @@ pub trait EncodedTensorLease: Send + Sync + 'static {
     fn output_shape(&self) -> &[usize];
     /// Returns proof of bounded-read behavior.
     fn bounded_read_proof(&self) -> &BoundedReadProof;
-    /// Returns the backing shard path, if the lease is file-backed.
+    /// Identifies the backing shard, if any. Use the source read APIs for payload
+    /// access under the source's admission checks.
     fn backing_path(&self) -> Option<&Path>;
     /// Returns the exact retained byte span when directly byte-addressable.
     fn encoded_bytes(&self) -> Option<&[u8]>;
@@ -501,7 +502,8 @@ pub trait CheckpointSource: Send + Sync {
     /// Prepares ordered, physically bounded selections of encoded tensors into
     /// caller-owned storage. Unsupported sources return `None` without reading
     /// payloads. The returned batch retains exact file admission and metadata;
-    /// execution checks each shard once before and after reading its ranges.
+    /// execution shares validated shard handles with leases. Callers must keep
+    /// checkpoint contents immutable for the lifetime of the source.
     fn prepare_encoded_read(
         &self,
         _keys: &[TensorReadRequest],
@@ -1440,13 +1442,13 @@ pub enum WeightStoreBackend {
 pub struct WeightStoreDiagnostics {
     /// Storage format.
     pub backend: WeightStoreBackend,
-    /// Successful acquisitions reusing an existing shard buffer or reader.
+    /// Payload reads reusing a cached shard handle.
     pub cache_hits: u64,
-    /// Acquisitions loading a new shard buffer or opening a reader.
+    /// Payload reads opening a validated shard handle.
     pub cache_misses: u64,
-    /// Unleased shard buffers or readers removed to honor a bound.
+    /// Shard handles removed from the bounded cache.
     pub evictions: u64,
-    /// Shard buffers or readers currently retained by the store.
+    /// Shard handles currently retained by the store.
     pub currently_cached_shards: usize,
     /// Shard paths touched so far in stable order.
     pub touched_shard_paths: Vec<PathBuf>,
@@ -1625,7 +1627,6 @@ pub const DEFAULT_MAX_CACHED_SHARDS: usize = 4;
 #[derive(Debug)]
 struct CachedShard {
     path: PathBuf,
-    admitted_file: Arc<AdmittedFile>,
     admission: Arc<AdmittedShard>,
     // Share overlapping leases without retaining a second resident checkpoint.
     // The Vec indirection releases the payload when its last lease ends, even
@@ -1643,19 +1644,11 @@ struct CacheEntry {
 struct CacheState {
     entries: BTreeMap<PathBuf, CacheEntry>,
     touched: BTreeSet<PathBuf>,
-    payloads: BTreeSet<PathBuf>,
     tick: u64,
-    hits: u64,
-    misses: u64,
-    evictions: u64,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct EncodedReadTelemetry {
-    pub(crate) physical_reads: AtomicU64,
-    pub(crate) physical_read_bytes: AtomicU64,
-    pub(crate) paths: Mutex<BTreeSet<PathBuf>>,
-}
+mod payload_reads;
+pub(crate) use payload_reads::PayloadReads;
 
 #[derive(Debug)]
 enum StoreTensorIndex {
@@ -1749,7 +1742,7 @@ impl AdmittedFileIdentity {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedFile {
     identity: AdmittedFileIdentity,
 }
@@ -1757,6 +1750,10 @@ pub(crate) struct AdmittedFile {
 impl AdmittedFile {
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
         let file = File::open(path).map_err(|error| fs_error(path, error))?;
+        Self::from_file(path, &file)
+    }
+
+    pub(crate) fn from_file(path: &Path, file: &File) -> Result<Self, StoreError> {
         let identity = AdmittedFileIdentity::from_metadata(
             path,
             &file.metadata().map_err(|error| fs_error(path, error))?,
@@ -1764,28 +1761,17 @@ impl AdmittedFile {
         Ok(Self { identity })
     }
 
-    pub(crate) fn open_validated(&self, path: &Path) -> Result<File, StoreError> {
-        if path != self.identity.canonical_path {
-            return Err(StoreError::AdmittedFileChanged {
-                path: path.to_path_buf(),
-            });
-        }
-        let file = File::open(path).map_err(|error| fs_error(path, error))?;
-        self.validate_file(path, &file)?;
-        Ok(file)
+    pub(crate) fn path(&self) -> &Path {
+        &self.identity.canonical_path
     }
 
-    pub(crate) fn validate_file(&self, path: &Path, file: &File) -> Result<(), StoreError> {
-        let current = AdmittedFileIdentity::from_metadata(
-            path,
-            &file.metadata().map_err(|error| fs_error(path, error))?,
-        )?;
-        if current != self.identity {
-            return Err(StoreError::AdmittedFileChanged {
-                path: path.to_path_buf(),
-            });
+    pub(crate) fn open_validated(&self) -> Result<File, StoreError> {
+        let path = &self.identity.canonical_path;
+        let file = File::open(path).map_err(|error| fs_error(path, error))?;
+        if Self::from_file(path, &file)?.identity != self.identity {
+            return Err(StoreError::AdmittedFileChanged { path: path.clone() });
         }
-        Ok(())
+        Ok(file)
     }
 }
 
@@ -1928,8 +1914,8 @@ pub struct SafetensorsWeightStore {
     prepared_cache: Option<crate::prepared_cache::PreparedCheckpointCachePolicy>,
     catalog: StoreTensorIndex,
     shards: SafetensorsShards,
-    cache: Arc<Mutex<CacheState>>,
-    read_telemetry: Arc<EncodedReadTelemetry>,
+    cache: Mutex<CacheState>,
+    reads: Arc<PayloadReads>,
     max_cached_shards: usize,
 }
 
@@ -1973,8 +1959,8 @@ impl SafetensorsWeightStore {
             prepared_cache: None,
             catalog,
             shards,
-            cache: Arc::new(Mutex::new(CacheState::default())),
-            read_telemetry: Arc::new(EncodedReadTelemetry::default()),
+            cache: Mutex::new(CacheState::default()),
+            reads: Arc::new(PayloadReads::new(max_cached_shards)),
             max_cached_shards,
         })
     }
@@ -2024,10 +2010,8 @@ impl SafetensorsWeightStore {
         if let Some(entry) = cache.entries.get_mut(path) {
             entry.last_used = tick;
             let shard = Arc::clone(&entry.shard);
-            cache.hits = cache.hits.saturating_add(1);
             return Ok(shard);
         }
-        cache.misses = cache.misses.saturating_add(1);
         if cache.entries.len() >= self.max_cached_shards {
             let victim = cache
                 .entries
@@ -2039,7 +2023,6 @@ impl SafetensorsWeightStore {
                 .map(|(path, _)| path.clone());
             if let Some(victim) = victim {
                 cache.entries.remove(&victim);
-                cache.evictions = cache.evictions.saturating_add(1);
             } else {
                 return Err(StoreError::CapacityExhausted {
                     maximum: self.max_cached_shards,
@@ -2055,7 +2038,6 @@ impl SafetensorsWeightStore {
         admission.header(path)?;
         let shard = Arc::new(CachedShard {
             path: path.to_owned(),
-            admitted_file: Arc::clone(&admission.file),
             admission,
             full_tensors: Mutex::new(BTreeMap::new()),
         });
@@ -2146,9 +2128,6 @@ impl WeightStore for SafetensorsWeightStore {
         let complete_tensor =
             read.ranges.len() == 1 && read.ranges[0].start == 0 && read.ranges[0].end == tensor_len;
         let cache_hit = cached.is_some();
-        if cache_hit {
-            drop(shard.admitted_file.open_validated(&shard.path)?);
-        }
         let bytes = match cached {
             Some(bytes) if complete_tensor => bytes,
             Some(bytes) => Arc::new(copy_safetensors_ranges(
@@ -2159,10 +2138,10 @@ impl WeightStore for SafetensorsWeightStore {
             None => {
                 let bytes = Arc::new(read_safetensors_ranges(
                     &shard.path,
-                    &shard.admitted_file,
+                    &shard.admission.file,
                     payload_start,
                     &read.ranges,
-                    self.read_telemetry.as_ref(),
+                    self.reads.as_ref(),
                 )?);
                 if complete_tensor {
                     shard
@@ -2179,7 +2158,6 @@ impl WeightStore for SafetensorsWeightStore {
         let length = u64::try_from(bytes.len()).map_err(|_| StoreError::Overflow {
             context: format!("physical read length for {:?}", request.key),
         })?;
-        self.lock_cache()?.payloads.insert(shard.path.clone());
         Ok(SafetensorsLease {
             metadata,
             selection: request.selection,
@@ -2205,22 +2183,8 @@ impl WeightStore for SafetensorsWeightStore {
     }
 
     fn diagnostics(&self) -> Result<WeightStoreDiagnostics, StoreError> {
-        let cache = self.lock_cache()?;
-        Ok(WeightStoreDiagnostics {
-            backend: WeightStoreBackend::Safetensors,
-            cache_hits: cache.hits,
-            cache_misses: cache.misses,
-            evictions: cache.evictions,
-            currently_cached_shards: cache.entries.len(),
-            touched_shard_paths: cache.touched.iter().cloned().collect(),
-            payload_shard_paths: cache.payloads.iter().cloned().collect(),
-            physical_reads: self.read_telemetry.physical_reads.load(Ordering::Relaxed),
-            physical_read_bytes: self
-                .read_telemetry
-                .physical_read_bytes
-                .load(Ordering::Relaxed),
-            coalesced_group_hits: 0,
-        })
+        self.reads
+            .diagnostics(WeightStoreBackend::Safetensors, &self.lock_cache()?.touched)
     }
 }
 
@@ -2291,13 +2255,11 @@ fn read_safetensors_metadata(
     path: &Path,
     admitted_file: &AdmittedFile,
 ) -> Result<(usize, Metadata), StoreError> {
-    let mut file = admitted_file.open_validated(path)?;
+    let mut file = admitted_file.open_validated()?;
     file.seek(SeekFrom::Start(0))
         .map_err(|error| io_error(path, error))?;
     let file_len = admitted_file.identity.len;
-    let metadata = read_safetensors_metadata_from(path, &mut file, file_len)?;
-    admitted_file.validate_file(path, &file)?;
-    Ok(metadata)
+    read_safetensors_metadata_from(path, &mut file, file_len)
 }
 
 fn read_safetensors_metadata_from(
@@ -2590,28 +2552,10 @@ fn plan_safetensors_reads(
 
 fn read_safetensors_ranges(
     path: &Path,
-    admitted_file: &AdmittedFile,
+    admitted_file: &Arc<AdmittedFile>,
     tensor_payload_start: usize,
     ranges: &[Range<usize>],
-    telemetry: &EncodedReadTelemetry,
-) -> Result<Vec<u8>, StoreError> {
-    read_safetensors_ranges_with_hook(
-        path,
-        admitted_file,
-        tensor_payload_start,
-        ranges,
-        telemetry,
-        || {},
-    )
-}
-
-fn read_safetensors_ranges_with_hook(
-    path: &Path,
-    admitted_file: &AdmittedFile,
-    tensor_payload_start: usize,
-    ranges: &[Range<usize>],
-    telemetry: &EncodedReadTelemetry,
-    after_read: impl FnOnce(),
+    reads: &PayloadReads,
 ) -> Result<Vec<u8>, StoreError> {
     let capacity = ranges.iter().try_fold(0usize, |total, range| {
         total
@@ -2620,27 +2564,29 @@ fn read_safetensors_ranges_with_hook(
                 context: format!("selected payload length for {}", path.display()),
             })
     })?;
-    let mut file = admitted_file.open_validated(path)?;
-    let bytes = read_safetensors_range_pass(
+    let shard = reads.acquire(admitted_file)?;
+    #[cfg(unix)]
+    return read_safetensors_range_pass(
         path,
-        &mut file,
+        shard.positioned_file(),
         tensor_payload_start,
         ranges,
         capacity,
-        telemetry,
-    )?;
-    after_read();
-    admitted_file.validate_file(path, &file)?;
-    Ok(bytes)
+        reads,
+    );
+    #[cfg(not(unix))]
+    shard.with_cursor(|file| {
+        read_safetensors_range_pass(path, file, tensor_payload_start, ranges, capacity, reads)
+    })
 }
 
 fn read_safetensors_range_pass(
     path: &Path,
-    file: &mut File,
+    file: &File,
     tensor_payload_start: usize,
     ranges: &[Range<usize>],
     capacity: usize,
-    telemetry: &EncodedReadTelemetry,
+    reads: &PayloadReads,
 ) -> Result<Vec<u8>, StoreError> {
     let mut output = Vec::with_capacity(capacity);
     for range in ranges {
@@ -2662,13 +2608,14 @@ fn read_safetensors_range_pass(
         }
         #[cfg(not(unix))]
         {
+            let mut file = file;
             file.seek(SeekFrom::Start(offset))
                 .map_err(|error| io_error(path, error))?;
             file.read_exact(&mut output[start..])
                 .map_err(|error| io_error(path, error))?;
         }
-        telemetry.physical_reads.fetch_add(1, Ordering::Relaxed);
-        telemetry
+        reads.physical_reads.fetch_add(1, Ordering::Relaxed);
+        reads
             .physical_read_bytes
             .fetch_add(range.len() as u64, Ordering::Relaxed);
     }
@@ -2945,7 +2892,7 @@ fn io_error(path: &Path, error: impl std::fmt::Display) -> StoreError {
     }
 }
 
-fn fs_error(path: &Path, error: std::io::Error) -> StoreError {
+pub(crate) fn fs_error(path: &Path, error: std::io::Error) -> StoreError {
     if error.kind() == std::io::ErrorKind::NotFound {
         StoreError::MissingShard {
             path: path.to_path_buf(),
@@ -3480,65 +3427,6 @@ mod tests {
         assert!(diagnostics.payload_shard_paths.is_empty());
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn acquired_bytes_survive_and_cached_source_rejects_later_in_place_substitution() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("model.safetensors");
-        let original = f32_bytes(&[1.0, 2.0]);
-        serialize_to_file(
-            [(
-                "weight",
-                TensorView::new(Dtype::F32, vec![2], &original).unwrap(),
-            )],
-            None,
-            &path,
-        )
-        .unwrap();
-        let admitted =
-            crate::safetensors::SafetensorsMetadataCatalog::discover(directory.path()).unwrap();
-        let prepared = SafetensorsWeightStore::open_verified(
-            admitted.admitted_shards(),
-            admitted.shared_tensors(),
-            1,
-            None,
-        )
-        .unwrap();
-        let request = TensorReadRequest {
-            key: "weight".into(),
-            selection: TensorSelection::Full,
-            policy: ReadPolicy::RequireBounded,
-        };
-        let lease = prepared.acquire_lease(request.clone()).unwrap();
-        assert_eq!(lease.encoded_bytes().unwrap(), original);
-        let admitted_modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-
-        // Separate admission and overwrite on coarse filesystem clocks.
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let mut encoded = std::fs::read(&path).unwrap();
-        let substituted = f32_bytes(&[9.0, 10.0]);
-        let payload_start = encoded.len() - substituted.len();
-        encoded[payload_start..].copy_from_slice(&substituted);
-        std::fs::write(&path, encoded).unwrap();
-        File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(admitted_modified))
-            .unwrap();
-
-        assert_eq!(lease.encoded_bytes().unwrap(), original);
-        assert!(matches!(
-            prepared.acquire_lease(request),
-            Err(StoreError::AdmittedFileChanged { .. })
-        ));
-        assert_eq!(prepared.source_diagnostics().unwrap().physical_reads, 1);
-        assert_eq!(
-            prepared.source_diagnostics().unwrap().physical_read_bytes,
-            8
-        );
-    }
-
     #[test]
     fn safetensors_store_physically_reads_only_selected_noncontiguous_ranges() {
         let directory = tempfile::tempdir().unwrap();
@@ -3724,54 +3612,6 @@ mod tests {
         assert_eq!(diagnostics.physical_reads, 0);
         assert_eq!(diagnostics.physical_read_bytes, 0);
         assert!(diagnostics.payload_shard_paths.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[allow(clippy::single_range_in_vec_init)]
-    fn exact_range_admission_rejects_restored_mtime_mutation_during_read() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("model.safetensors");
-        let payload = [1_u8, 2, 3, 4];
-        serialize_to_file(
-            [(
-                "bytes",
-                TensorView::new(Dtype::U8, vec![payload.len()], &payload).unwrap(),
-            )],
-            None,
-            &path,
-        )
-        .unwrap();
-        let admitted = AdmittedFile::open(&path).unwrap();
-        let (payload_offset, _) = read_safetensors_metadata(&path, &admitted).unwrap();
-        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let telemetry = EncodedReadTelemetry::default();
-        let result = read_safetensors_ranges_with_hook(
-            &path,
-            &admitted,
-            payload_offset,
-            &[1..2],
-            &telemetry,
-            || {
-                // Separate admission and overwrite on coarse filesystem clocks.
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                let mut bytes = std::fs::read(&path).unwrap();
-                bytes[payload_offset + 1] = 9;
-                std::fs::write(&path, bytes).unwrap();
-                File::options()
-                    .write(true)
-                    .open(&path)
-                    .unwrap()
-                    .set_times(std::fs::FileTimes::new().set_modified(modified))
-                    .unwrap();
-            },
-        );
-        assert!(matches!(
-            result,
-            Err(StoreError::AdmittedFileChanged { .. })
-        ));
-        assert_eq!(telemetry.physical_reads.load(Ordering::Relaxed), 1);
-        assert_eq!(telemetry.physical_read_bytes.load(Ordering::Relaxed), 1);
     }
 
     #[test]
