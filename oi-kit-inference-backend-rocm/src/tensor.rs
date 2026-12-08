@@ -1060,13 +1060,7 @@ impl Tensor for RocmTensor {
         }
         let [_, sequence, channels] = rank3(input, "conv_transpose1d input")?;
         let [outputs, kernel, inputs] = rank3(weight, "conv_transpose1d weight")?;
-        if sequence == 0
-            || kernel == 0
-            || channels == 0
-            || outputs == 0
-            || channels != inputs
-            || (sequence - 1) * stride < 2 * padding
-        {
+        if sequence == 0 || kernel == 0 || channels == 0 || outputs == 0 || channels != inputs {
             return Err(invalid("unsupported transposed convolution geometry"));
         }
         wrap(
