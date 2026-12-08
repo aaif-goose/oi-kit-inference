@@ -49,11 +49,10 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> TargetKernel<B> {
             ));
         }
         self.validate_partition_state(state, state.layout())?;
-        if input.batch > self.spec.limits.qsa.batch || input.tokens > self.spec.limits.qsa.tokens {
-            return Err(Error::backend(
-                "target request exceeds admitted invocation bounds",
-            ));
-        }
+        self.spec
+            .limits
+            .validate_invocation(input.batch, input.tokens)
+            .map_err(Error::invalid_input_source)?;
         let offset = self.partition_offset(state)?;
         self.spec
             .limits
@@ -132,12 +131,10 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> TargetKernel<B> {
             .readout
             .geometry
             .validate_streams(hidden.shape())?;
-        if hidden.dim(0) > self.spec.limits.qsa.batch || hidden.dim(1) > self.spec.limits.qsa.tokens
-        {
-            return Err(Error::backend(
-                "target boundary exceeds admitted invocation bounds",
-            ));
-        }
+        self.spec
+            .limits
+            .validate_invocation(hidden.dim(0), hidden.dim(1))
+            .map_err(Error::invalid_input_source)?;
         self.spec
             .limits
             .validate_history(offset, hidden.dim(1))

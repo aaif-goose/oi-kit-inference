@@ -31,15 +31,19 @@ where
     let session_group = selected
         .session_group()
         .ok_or_else(|| "selected partition has no session group".to_owned())?;
+    let mut capability = capability
+        .clone()
+        .for_selected_state(selected.partition().state().map(|state| state.layout()))
+        .map_err(|error| error.to_string())?;
+    capability.capabilities_mut().prefill_invocation_limit = Some(
+        crate::capability::partition_prefill_limit(
+            capability.capabilities(),
+            selected.invocation_limits().1,
+        )
+        .map_err(|error| error.to_string())?,
+    );
     Ok(PreparedPartitionSessionFacts::new(
-        PreparedTextSessionFacts::from_parts(
-            capability
-                .clone()
-                .for_selected_state(selected.partition().state().map(|state| state.layout()))
-                .map_err(|error| error.to_string())?,
-            model_type.to_owned(),
-            residency,
-        ),
+        PreparedTextSessionFacts::from_parts(capability, model_type.to_owned(), residency),
         topology,
         execution,
         publication,

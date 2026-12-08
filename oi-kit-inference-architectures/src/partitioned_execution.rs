@@ -155,6 +155,11 @@ impl<R> PartitionedAdmission<R> {
         &self.boundary
     }
 
+    pub(crate) fn invocation_limits(&self) -> (i32, i32) {
+        let shape = self.boundary.primary().shape();
+        (shape[0], shape[1])
+    }
+
     /// Selected semantic routes in the same canonical order as the manifest.
     pub fn boundary_routes(&self) -> &[SelectedPartitionBoundaryRoute] {
         &self.boundary_routes
@@ -2216,6 +2221,10 @@ impl<R, Q, G, W> BoundPartitionedAdmission<R, Q, G, W> {
         &self,
     ) -> Result<oi_kit_inference_core::cache::PromptCacheTopology, String> {
         self.selected.requirements.prompt_cache_topology()
+    }
+
+    pub(crate) fn invocation_limits(&self) -> (i32, i32) {
+        self.selected.requirements.invocation_limits()
     }
 
     /// Exact activation dtype admitted for this partition's communication wire.

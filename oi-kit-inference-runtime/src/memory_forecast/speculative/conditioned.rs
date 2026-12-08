@@ -534,6 +534,7 @@ impl ConditionedAssistantMemoryProfile {
         }
         Ok((
             GenerationMemoryRequest {
+                prefill_invocation_limit: None,
                 parameter_conversion_retention: parameters
                     .parameter_conversion_retention
                     .value()

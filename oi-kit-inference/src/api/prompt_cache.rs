@@ -111,7 +111,8 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> PromptCacheRun<'_, B,
 
 impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B, S> {
     fn eligible(runtime: &ModelRuntime<B, S>, config: &TextGenerationConfig) -> bool {
-        config.prefill_chunk_policy() != PrefillChunkPolicy::Unchunked
+        (config.prefill_chunk_policy() != PrefillChunkPolicy::Unchunked
+            || runtime.session().prefill_invocation_limit().is_some())
             && matches!(
                 config
                     .decoding_mode()
@@ -205,8 +206,9 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         let mut stats = PromptCacheStats::default();
         let reused = self.restore_prefix(runtime, identity, tokens, &mut stats)?;
         let remaining = tokens.len() - reused;
-        if let Some(reserve) = config.prefill_chunk_policy().automatic_reserve_bytes() {
-            let mut limit = S::automatic_prefill_chunk(runtime, remaining, reused, reserve);
+        let policy = config.prefill_chunk_policy();
+        let mut limit = runtime.effective_prefill_chunk(policy, Some(remaining), reused);
+        if policy.automatic_reserve_bytes().is_some() {
             // Keep the final score-producing token in the suffix. Align larger
             // captures so a re-rendered chat trailer can still match the prefix.
             let boundary = remaining.saturating_sub(1) / 64 * 64;
@@ -218,11 +220,11 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
             if let Some(boundary) = std::num::NonZeroUsize::new(boundary) {
                 limit = limit.min(boundary);
             }
-            *config = config
-                .clone()
-                .with_prefill_chunk_policy(PrefillChunkPolicy::Bounded(limit));
         }
-        let chunk = config.prefill_chunk_policy().unresolved_limit().get();
+        *config = config
+            .clone()
+            .with_prefill_chunk_policy(PrefillChunkPolicy::Bounded(limit));
+        let chunk = limit.get();
         let chunks = remaining.saturating_sub(1) / chunk;
         Ok(Some(PromptCacheRun {
             attached: self,

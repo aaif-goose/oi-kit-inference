@@ -274,6 +274,11 @@ pub(super) fn advance_local_capture_prefix<B: LocalCausalBackend>(
             return Ok(true);
         }
     }
+    if !PlainTextPrefill::<B>::plain_token_count(prompt)
+        .is_some_and(|count| count > max_tokens.get())
+    {
+        return Ok(false);
+    }
     let (prefix, suffix) = prompt.split_plain_prompt(backend, max_tokens)?;
     session
         .submit_local_capture_prefill(backend, prefix, None, capture, false)?

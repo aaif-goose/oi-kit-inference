@@ -364,6 +364,7 @@ fn estimate_speculative_inner(
     // These are transaction contracts, not caller-tunable savings: both
     // prefills run in full and verification/replay can project every row.
     let normalize = |r: &mut GenerationMemoryRequest| {
+        r.prefill_invocation_limit = None;
         r.prefill_chunk_tokens = r.input.model_positions.max(1);
         for pool in &mut r.domains {
             for execution in &mut pool.executions {

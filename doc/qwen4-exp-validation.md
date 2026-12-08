@@ -19,8 +19,10 @@ checkpoint recipes, equations, state geometry and parallel plans belong to
 | Tools | Pinned template/tokenizer fixtures exercise thinking controls, preserved reasoning, tagged parameters, EOS and tool-result replay through shared ordinary/controlled drivers. |
 
 The ordinary text/media path uses shared generation, preparation, sampling, termination and
-capture drivers. `Unchunked` adds no caller-imposed chunk limit; architecture invocation
-limits apply. Complete-input cache identity publishes on the final chunk. Restore does not
+capture drivers. The ordinary load admits up to 512 tokens per invocation, or the declared
+context length if smaller. A 513-token prompt on a 512-token target runs in two invocations
+under `Unchunked` or `Bounded(1024)`. A whole-prompt intervention of that length requires
+an explicit load policy admitting at least 513 tokens per invocation. Complete-input cache identity publishes on the final chunk. Restore does not
 refund observation, transport or copy usage.
 
 SafeTensors and GGUF header admission normalize target formats, ordinary/unit/expert

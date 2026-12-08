@@ -20,18 +20,18 @@ pub fn selected_generation_memory_geometry(
         .map(|(text, _)| text.workspace_geometry())
         .transpose()?;
     let state = text.state().layout();
-    let state_layout = if let Some(target) = preparation.qwen4_construction() {
-        target.state_memory_layout(state)?
-    } else {
-        let layout = architecture_state_layout(plan)?;
-        StateMemoryLayout::new(
-            state.layers().clone(),
-            state.layer_prefix_offsets(),
-            layout.hidden_size,
-            layout.allocation_granularity,
-            layout.completeness,
-        )?
+    let capability = match preparation.qwen4_construction() {
+        Some(target) => std::borrow::Cow::Borrowed(target.capability_estimate()),
+        None => std::borrow::Cow::Owned(architecture_capability(plan)?),
     };
+    let layout = capability.state_layout();
+    let state_layout = StateMemoryLayout::new(
+        state.layers().clone(),
+        state.layer_prefix_offsets(),
+        layout.hidden_size,
+        layout.allocation_granularity,
+        layout.completeness,
+    )?;
     if let Some(topology) = execution_topology.as_mut() {
         // Materialization selection, not source file/config defaults, determines
         // actual projection encoding (including requested load-time quantization).
@@ -84,6 +84,13 @@ pub fn selected_generation_memory_geometry(
     }
     Ok(
         oi_kit_inference_runtime::memory_forecast::LoadedMemoryGeometry {
+            prefill_invocation_limit: match execution.partitioned_invocation_limits() {
+                Some((_, tokens)) => Some(crate::capability::partition_prefill_limit(
+                    capability.capabilities(),
+                    tokens,
+                )?),
+                None => capability.capabilities().prefill_invocation_limit,
+            },
             state_layout,
             workspace,
             execution_topology,
@@ -136,9 +143,9 @@ pub fn selected_memory_assumptions(
 }
 
 /// Projects ordinary capabilities and construction topology before backend selection.
-fn architecture_state_layout(
+fn architecture_capability(
     plan: &ArtifactArchitecturePlan,
-) -> Result<StateMemoryLayout, CapabilityError> {
+) -> Result<crate::capability::CapabilityEstimate, CapabilityError> {
     let capability = match (
         plan.safetensors_architecture().map(|p| p.model()),
         plan.gguf_plan().map(|p| p.model()),
@@ -287,7 +294,7 @@ fn architecture_state_layout(
             ))
         }
     };
-    Ok(capability.into_parts().1)
+    Ok(capability)
 }
 
 /// State payload follows the workload frontier. Stream scratch/catalogs and

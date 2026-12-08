@@ -40,10 +40,8 @@ pub(super) fn report(
     }
     options.max_output_tokens = output_tokens;
     options.prefill_chunk_tokens =
-        match super::prefill_chunk_policy(args.prefill_chunk_size, args.memory_reserve_bytes) {
-            oi_kit_inference::api::PrefillChunkPolicy::Unchunked => input_tokens,
-            policy => policy.unresolved_limit().get() as u64,
-        };
+        super::prefill_chunk_policy(args.prefill_chunk_size, args.memory_reserve_bytes)
+            .requested_chunk_tokens(input_tokens);
     options.budget.application_limit_bytes = args.memory_budget_bytes;
     options.budget.reserve_bytes = args.memory_reserve_bytes;
     options.host_budget.reserve_bytes = args.memory_reserve_bytes;

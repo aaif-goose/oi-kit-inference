@@ -73,7 +73,15 @@ impl GenerationForecast {
         let mut candidate = self.clone();
         candidate.requested_chunk_tokens = tokens;
         if candidate.execution.full_pass_reason.is_none() {
-            candidate.request.prefill_chunk_tokens = tokens;
+            candidate.request.prefill_chunk_tokens =
+                candidate.request.effective_prefill_chunk(tokens);
+            #[cfg(feature = "tensor-capture")]
+            if candidate.request.prefill_chunk_tokens < candidate.request.input.model_positions {
+                if let Some(plan) = &mut candidate.capture {
+                    // A single-invocation projection cannot bound records from multiple chunks.
+                    plan.projection = None;
+                }
+            }
         }
         candidate.reestimate()?;
         Ok(candidate)
@@ -133,12 +141,6 @@ pub(super) fn speculative_forecast_settings(
 
 fn failure(error: impl std::fmt::Display) -> GenerationForecastError {
     CapabilityError::Observation(error.to_string()).into()
-}
-fn chunk_tokens(policy: oi_kit_inference_core::PrefillChunkPolicy, positions: u64) -> u64 {
-    match policy {
-        oi_kit_inference_core::PrefillChunkPolicy::Unchunked => positions.max(1),
-        bounded => bounded.unresolved_limit().get() as u64,
-    }
 }
 
 impl<
@@ -424,23 +426,23 @@ impl<
         if instrumented {
             // The prediction projection counts one prefill record batch. Split
             // prefill can emit and charge multiple batches at prediction zero.
-            let plain_tokens = prepared.prompt.as_ref().map_or_else(
-                || Some(prepared.prompt_token_ids.len()),
-                S::plain_text_prefill_tokens,
-            );
-            let may_split = self
-                .runtime
-                .session()
-                .text_prefill_chunking_support()
-                .is_ok()
-                && plain_tokens.is_some_and(|tokens| {
-                    let policy = prepared.settings.prefill;
-                    let chunk = policy.automatic_reserve_bytes().map_or_else(
-                        || policy.unresolved_limit(),
-                        |reserve| S::automatic_prefill_chunk(&self.runtime, tokens, 0, reserve),
-                    );
-                    tokens > chunk.get()
-                });
+            let may_split = result.execution.full_pass_reason.is_none()
+                && result.request.input.model_positions > result.request.prefill_chunk_tokens;
+            if let Some(reason) = prepared
+                .capture_plan()
+                .validate_prefill_chunk(
+                    prepared.intervention.as_ref(),
+                    result.request.prefill_chunk_tokens,
+                    self.runtime.session().prefill_invocation_limit(),
+                )
+                .map_err(oi_kit_inference_core::BackendFailure::from)?
+            {
+                result
+                    .execution
+                    .full_pass_reason
+                    .get_or_insert_with(|| reason.to_owned());
+                result.request.prefill_chunk_tokens = result.request.input.model_positions.max(1);
+            }
             let projection = if may_split {
                 None
             } else {
@@ -477,20 +479,17 @@ impl<
         let profile = S::loaded_memory_profile(&self.runtime)?;
         let contract = S::forecast_execution_contract(&self.runtime, prompt, instrumented);
         let prefill = match settings.prefill.automatic_reserve_bytes() {
-            Some(reserve)
-                if !instrumented
-                    && contract.full_pass_reason.is_none()
+            Some(_)
+                if contract.full_pass_reason.is_none()
                     && input.media_positions == 0
                     && prompt
                         .is_none_or(|prompt| S::plain_text_prefill_tokens(prompt).is_some()) =>
             {
                 let tokens = usize::try_from(input.text_tokens).map_err(failure)?;
-                oi_kit_inference_core::PrefillChunkPolicy::Bounded(S::automatic_prefill_chunk(
-                    &self.runtime,
-                    tokens,
-                    0,
-                    reserve,
-                ))
+                oi_kit_inference_core::PrefillChunkPolicy::Bounded(
+                    self.runtime
+                        .effective_prefill_chunk(settings.prefill, Some(tokens), 0),
+                )
             }
             _ => settings.prefill,
         };
@@ -556,6 +555,7 @@ fn mark_specialized(
     reason: &str,
 ) -> Result<(), GenerationForecastError> {
     forecast.execution.full_pass_reason = Some(reason.into());
+    forecast.request.prefill_invocation_limit = None;
     forecast.speculative = None;
     forecast.refinement = None;
     forecast.execution.logits = LogitsWorkspace::EveryPosition;
@@ -600,7 +600,7 @@ pub(super) fn loaded_forecast(
         request,
         estimate,
         execution: contract,
-        requested_chunk_tokens: chunk_tokens(prefill, input.model_positions),
+        requested_chunk_tokens: prefill.requested_chunk_tokens(input.model_positions),
     })
 }
 

@@ -163,6 +163,8 @@ impl ForecastCalibration {
 /// Architecture-selected geometry retained at preparation, without reopening sources.
 #[derive(Debug, Clone)]
 pub struct LoadedMemoryGeometry {
+    /// Per-sequence invocation ceiling retained alongside the selected topology.
+    pub prefill_invocation_limit: Option<std::num::NonZeroUsize>,
     /// Architecture-owned selected persistent-state layout.
     pub state_layout: oi_kit_inference_core::StateMemoryLayout,
     /// Architecture workspace geometry, absent for uncovered equations.

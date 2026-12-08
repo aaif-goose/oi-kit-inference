@@ -1649,6 +1649,27 @@ where
     }
 }
 
+impl<B: TextGenerationBackend, S: TextOperationDriver<B>> ModelRuntime<B, S> {
+    /// Resolves caller policy and automatic sizing against the loaded invocation ceiling.
+    /// Automatic sizing observes only the pending suffix after any restored prefix.
+    pub fn effective_prefill_chunk(
+        &self,
+        policy: PrefillChunkPolicy,
+        pending_tokens: Option<usize>,
+        restored_tokens: usize,
+    ) -> std::num::NonZeroUsize {
+        let requested = match (policy.automatic_reserve_bytes(), pending_tokens) {
+            (Some(reserve), Some(tokens)) if tokens > 0 => {
+                S::automatic_prefill_chunk(self, tokens, restored_tokens, reserve)
+            }
+            _ => policy.unresolved_limit(),
+        };
+        self.session()
+            .prefill_invocation_limit()
+            .map_or(requested, |limit| requested.min(limit))
+    }
+}
+
 /// Portable sampling inputs for one text-generation session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextGenerationConfig {
@@ -1694,8 +1715,15 @@ impl PrefillChunkPolicy {
         }
     }
 
-    /// Effective explicit bound, or the automatic fallback before selection.
-    pub const fn unresolved_limit(self) -> std::num::NonZeroUsize {
+    /// Requested workspace chunk before applying a loaded ceiling or resolving automatic sizing.
+    pub fn requested_chunk_tokens(self, positions: u64) -> u64 {
+        match self {
+            Self::Unchunked => positions.max(1),
+            policy => policy.unresolved_limit().get() as u64,
+        }
+    }
+
+    const fn unresolved_limit(self) -> std::num::NonZeroUsize {
         match self {
             Self::Automatic | Self::AutomaticWithReserve { .. } => Self::AUTOMATIC_FALLBACK,
             Self::Unchunked => std::num::NonZeroUsize::MAX,
@@ -2156,6 +2184,17 @@ pub trait TextOperationDriver<B: TextGenerationBackend>: BackendSession<B> + Siz
         Self::plain_text_prefill_tokens(prompt).map(|tokens| tokens as u64)
     }
 
+    /// Decoder positions eligible for incremental prefill of this prepared input.
+    /// Retained cursors can also advance structured inputs.
+    fn chunkable_prefill_positions(&self, prompt: &Self::Prompt) -> Option<u64> {
+        self.text_prefill_chunking_support().ok()?;
+        Self::plain_text_prefill_tokens(prompt).map(|tokens| tokens as u64)
+    }
+
+    /// Maximum positions per sequence in one loaded decoder invocation.
+    /// Return `None` when the selected execution imposes no separate invocation limit.
+    fn prefill_invocation_limit(&self) -> Option<std::num::NonZeroUsize>;
+
     /// Counts an unadorned prompt for automatic prefill sizing.
     fn plain_text_prefill_tokens(_prompt: &Self::Prompt) -> Option<usize> {
         None
@@ -2302,10 +2341,8 @@ pub trait TextOperationDriver<B: TextGenerationBackend>: BackendSession<B> + Siz
     #[cfg(feature = "tensor-capture")]
     fn validate_split_prefill_capture(
         &self,
-        _tokens: usize,
         _chunk: std::num::NonZeroUsize,
         _capture: &crate::capture::AdmittedCapturePlan,
-        _intervention: Option<&crate::intervention::AdmittedInterventionPlan>,
     ) -> Result<(), crate::capture::CaptureError> {
         Ok(())
     }
@@ -4254,6 +4291,10 @@ mod tests {
     impl CausalTextSession<Mock, Vec<u32>, u32, (u32, u64)> for MockSession {}
 
     impl TextOperationDriver<Mock> for MockSession {
+        fn prefill_invocation_limit(&self) -> Option<std::num::NonZeroUsize> {
+            None
+        }
+
         type Prompt = Vec<u32>;
         fn prepare_text_prompt(
             _: &Mock,
@@ -4401,6 +4442,7 @@ mod tests {
             _: &ModelRuntime<Mock, Self>,
         ) -> Result<ModelCapabilities, CapabilityError> {
             Ok(ModelCapabilities {
+                prefill_invocation_limit: None,
                 refinement_attention_publishers: Vec::new(),
                 effective_model_type: "mock".into(),
                 native_max_context: crate::Observed::exact(64, "mock configuration"),
@@ -4662,6 +4704,10 @@ mod tests {
     impl CausalTextSession<PhasedMock, Vec<u32>, u32, PhasedState> for MockSession {}
 
     impl TextOperationDriver<PhasedMock> for MockSession {
+        fn prefill_invocation_limit(&self) -> Option<std::num::NonZeroUsize> {
+            None
+        }
+
         type Prompt = Vec<u32>;
         fn prepare_text_prompt(_: &PhasedMock, prompt: Vec<u32>) -> Result<Vec<u32>, Infallible> {
             Ok(prompt)

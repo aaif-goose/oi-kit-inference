@@ -179,8 +179,6 @@ where
         let retains_cursor = model.as_ref().retains_prefill_cursor();
         let full_pass_reason = if retains_cursor {
             None
-        } else if instrumented {
-            Some("instrumented prefill conservatively budgets the complete prompt".into())
         } else if let Err(reason) =
             TextOperationDriver::<B>::text_prefill_chunking_support(runtime.session())
         {

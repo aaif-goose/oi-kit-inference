@@ -34,6 +34,7 @@ fn request() -> GenerationMemoryRequest {
     )
     .unwrap();
     GenerationMemoryRequest {
+        prefill_invocation_limit: None,
         parameter_conversion_retention: None,
         input: InputTokenCount::text(17),
         max_output_tokens: Some(4),

@@ -475,7 +475,7 @@ where
     pub(super) step: Option<PendingTextInput<S::Prompt, B::Token>>,
     pub(super) completions: Vec<B::TextCompletion>,
     pub(super) remaining_tokens: Option<usize>,
-    pub(super) prefill: PrefillChunkPolicy,
+    pub(super) prefill: std::num::NonZeroUsize,
     pub(super) prefill_chunk_tokens: Option<usize>,
     pub(super) position: crate::refinement::GenerationPosition,
     pub(super) cancellation: Option<crate::GenerationCancellationToken>,
@@ -565,6 +565,25 @@ where
                     .max_new_tokens
                     .get_or_insert(usize::try_from(remaining).unwrap_or(usize::MAX));
             }
+            if let Some(limit) = runtime.session().prefill_invocation_limit() {
+                let session = runtime.session();
+                if let Some(tokens) = session
+                    .prepared_prompt_positions(&prompt)
+                    .filter(|&tokens| {
+                        config.sampling().max_new_tokens != Some(0)
+                            && tokens > limit.get() as u64
+                            && session.chunkable_prefill_positions(&prompt).is_none()
+                    })
+                {
+                    return Err(ControlledTextGenerationError::Preparation(
+                        BackendFailure::new(
+                            crate::BackendFailureKind::InvalidInput,
+                            crate::CapabilityError::PrefillInvocationLimit { tokens, limit },
+                        )
+                        .with_model_state_preserved(true),
+                    ));
+                }
+            }
             if let Some(canvas) = config.refinement_canvas() {
                 let length = runtime.session().refinement_canvas_length().ok_or(
                     ControlledTextGenerationError::Operation(
@@ -592,17 +611,20 @@ where
             admission,
             ControlledTextGenerationError::Preparation,
         )?;
-        if let Some(reserve) = config.prefill_chunk_policy().automatic_reserve_bytes() {
-            let limit = S::plain_text_prefill_tokens(&prompt)
-                .filter(|&tokens| tokens != 0 && config.sampling().max_new_tokens != Some(0))
-                .map_or(PrefillChunkPolicy::AUTOMATIC_FALLBACK, |tokens| {
-                    S::automatic_prefill_chunk(runtime, tokens, 0, reserve)
-                });
-            config = config.with_prefill_chunk_policy(PrefillChunkPolicy::Bounded(limit));
-        }
+        let prefill = runtime.effective_prefill_chunk(
+            config.prefill_chunk_policy(),
+            S::plain_text_prefill_tokens(&prompt)
+                .filter(|_| config.sampling().max_new_tokens != Some(0)),
+            0,
+        );
         let backend_state = runtime
             .session()
-            .start_text_generation(runtime.backend(), config.clone())
+            .start_text_generation(
+                runtime.backend(),
+                config
+                    .clone()
+                    .with_prefill_chunk_policy(PrefillChunkPolicy::Bounded(prefill)),
+            )
             .map_err(ControlledTextGenerationError::Backend);
         let backend_state = runtime.finish_text_preparation(
             crate::run_preparation::TextPreparationStage::Sampling,
@@ -617,7 +639,7 @@ where
             completions: Vec::new(),
             position: crate::refinement::GenerationPosition::default(),
             remaining_tokens: config.sampling().max_new_tokens,
-            prefill: config.prefill_chunk_policy(),
+            prefill,
             prefill_chunk_tokens: None,
             cancellation: None,
             decoding: decoding.expect("mode admission agreed before state construction"),
@@ -636,16 +658,23 @@ where
                 "capture and interventions must be configured before generation".into(),
             ));
         };
-        let chunk = self.prefill.unresolved_limit();
-        if let Some(tokens) = S::plain_text_prefill_tokens(prompt).filter(|&n| n > chunk.get()) {
-            if self.remaining_tokens != Some(0) && session.text_prefill_chunking_support().is_ok() {
-                session.validate_split_prefill_capture(
-                    tokens,
-                    chunk,
-                    &capture,
-                    intervention.as_ref(),
-                )?;
+        if let Some(tokens) = session
+            .chunkable_prefill_positions(prompt)
+            .filter(|&tokens| {
+                self.remaining_tokens != Some(0) && tokens > self.prefill.get() as u64
+            })
+        {
+            if capture.request().prompt_tokens != tokens {
+                return Err(crate::capture::CaptureError::Invalid(
+                    "decoder prompt length differs from admitted capture geometry".into(),
+                ));
             }
+            capture.validate_prefill_chunk(
+                intervention.as_ref(),
+                self.prefill.get() as u64,
+                session.prefill_invocation_limit(),
+            )?;
+            session.validate_split_prefill_capture(self.prefill, &capture)?;
         }
         match intervention {
             Some(plan) => {
@@ -708,7 +737,7 @@ where
         &mut self,
         runtime: &mut ModelRuntime<B, S>,
     ) -> Result<bool, B::Error> {
-        let max_tokens = self.prefill.unresolved_limit();
+        let max_tokens = self.prefill;
         if self.remaining_tokens == Some(0)
             || self
                 .cancellation

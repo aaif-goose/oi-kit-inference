@@ -152,8 +152,7 @@ impl MediaAdmissionConfig {
             // Media ingress has one sequence lane. Its owned IDs, rotary products,
             // and encoder output span the full request; target work is chunked.
             max_tokens: spec.limits.history_tokens as usize,
-            maximum_chunk_tokens: (spec.limits.qsa.tokens as usize)
-                .min(spec.limits.invocation_tokens),
+            maximum_chunk_tokens: spec.limits.prefill_invocation_limit()?.get(),
             rotary_width: rope.rotary.dimensions,
             theta: rope.rotary.base,
             sections,

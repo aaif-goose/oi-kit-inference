@@ -1053,3 +1053,153 @@ fn speculative_collector_preparation_preserves_local_failure_before_prefill() {
         Some(&(Stage::Instrumentation, Status::Failed))
     );
 }
+
+#[cfg(feature = "tensor-capture")]
+#[test]
+fn loaded_prefill_ceiling_applies_to_generation_forecasts_and_whole_prompt_interventions() {
+    use oi_kit_inference::api::{ControlledGenerationError, OutputMode, PreparedChatError};
+    use oi_kit_inference_core::{capture::CaptureError, PrefillChunkPolicy};
+    use std::num::NonZeroUsize;
+
+    let _guard = probe(Fault::None);
+    let mut runtime = ModelRuntime::install::<MockSession>(
+        MockBackend,
+        fixture_prepared_model(Default::default()),
+    )
+    .unwrap();
+    let limit = NonZeroUsize::new(4).unwrap();
+    runtime.session_mut().invocation_limit = Some(limit);
+    let mut model = unicode_model_with_runtime(None, 64, QWEN_TEMPLATE, runtime);
+    let chat = model
+        .prepare_chat(ChatTemplateRequest {
+            messages: vec![serde_json::json!({"role":"user","content":"hello"})],
+            add_generation_prompt: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut settings = PreparedChatGenerationSettings {
+        overrides: GenerationConfigOverrides {
+            max_new_tokens: Some(2),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let trace = TraceLimits {
+        per_record_bytes: 65536,
+        total_bytes: 1024 * 1024,
+    };
+    for policy in [
+        PrefillChunkPolicy::Unchunked,
+        PrefillChunkPolicy::Bounded(NonZeroUsize::new(8).unwrap()),
+        PrefillChunkPolicy::Automatic,
+        PrefillChunkPolicy::Bounded(NonZeroUsize::new(2).unwrap()),
+    ] {
+        settings.prefill = policy;
+        let expected = if let PrefillChunkPolicy::Bounded(n) = policy {
+            n.min(limit)
+        } else {
+            limit
+        };
+        let prompt = vec![1; 5];
+        let forecast = model
+            .forecast_token_ids(&prompt, settings, &Default::default())
+            .unwrap();
+        assert_eq!(forecast.request.prefill_chunk_tokens, expected.get() as u64);
+        assert_eq!(
+            forecast
+                .with_prefill_chunk(9)
+                .unwrap()
+                .request
+                .prefill_chunk_tokens,
+            4
+        );
+
+        model.reset().unwrap();
+        let config =
+            TextGenerationConfig::new(model.resolve_generation_config(settings.overrides).unwrap())
+                .with_prefill_chunk_policy(policy);
+        let mut ordinary = model.generate_tokens(prompt.clone(), config).unwrap();
+        let tokens: Vec<_> = ordinary
+            .by_ref()
+            .map(|t| t.unwrap().token_id().unwrap())
+            .collect();
+        assert_eq!(ordinary.prefill_chunk_tokens(), Some(expected.get()));
+        assert_eq!(tokens, [5, 6]);
+        drop(ordinary);
+
+        model.reset().unwrap();
+        let prepared = model
+            .prepare_observed_token_ids(
+                &chat,
+                prompt,
+                settings,
+                oi_kit_inference_core::capture::CapturePlan::none(),
+                trace,
+            )
+            .unwrap();
+        let mut controlled = model
+            .start_controlled(
+                prepared,
+                &[],
+                Default::default(),
+                |_| ControlFlow::Continue(()),
+                OutputMode::Text,
+            )
+            .unwrap();
+        controlled.step(|_| ControlFlow::Continue(())).unwrap();
+        assert!(controlled.token_ids().is_empty());
+        controlled.run(|_| ControlFlow::Continue(())).unwrap();
+        assert_eq!(controlled.prefill_chunk_tokens(), Some(expected.get()));
+        assert_eq!(controlled.token_ids(), tokens);
+    }
+
+    settings.prefill = PrefillChunkPolicy::Unchunked;
+    let prepare = |model: &LoadedModel<MockBackend, MockSession>, length| {
+        model
+            .prepare_intervened_token_ids(
+                &chat,
+                vec![1; length],
+                settings,
+                observed_mock::plan(),
+                observed_mock::intervention_plan(1.0),
+                trace,
+            )
+            .unwrap()
+    };
+    model.reset().unwrap();
+    let admitted = prepare(&model, 4);
+    let forecast = model
+        .forecast_observed_generation(&admitted, &Default::default())
+        .unwrap();
+    assert!(forecast.execution.full_pass_reason.is_some());
+    assert_eq!(
+        forecast
+            .with_prefill_chunk(2)
+            .unwrap()
+            .request
+            .prefill_chunk_tokens,
+        4
+    );
+    let exact = model
+        .generate_observed(
+            admitted,
+            &[],
+            Default::default(),
+            |_| ControlFlow::Continue(()),
+            OutputMode::Text,
+        )
+        .unwrap();
+    assert_eq!(exact.token_ids, [4, 5]);
+    model.reset().unwrap();
+    let before = snapshot().forwards;
+    let err = CaptureError::WholePromptInvocationLimit { tokens: 5, limit };
+    let oversized = prepare(&model, 5);
+    assert!(
+        matches!(model.generate_observed(oversized, &[], Default::default(), |_| ControlFlow::Continue(()), OutputMode::Text), Err(PreparedChatError::Capture(actual)) if actual == err)
+    );
+    let oversized = prepare(&model, 5);
+    assert!(
+        matches!(model.start_controlled(oversized, &[], Default::default(), |_| ControlFlow::Continue(()), OutputMode::Text), Err(ControlledGenerationError::Generation(PreparedChatError::Capture(actual))) if actual == err)
+    );
+    assert_eq!(snapshot().forwards, before);
+}

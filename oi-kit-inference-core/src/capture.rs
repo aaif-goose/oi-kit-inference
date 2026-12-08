@@ -1375,6 +1375,14 @@ pub enum CaptureError {
     /// The selected backend or execution cannot guarantee the requested operation.
     #[error("capture operation unsupported: {0}")]
     Unsupported(String),
+    /// A whole-prompt observation needs a larger load-time decoder invocation.
+    #[error("whole-prompt prefill needs {tokens} tokens, but the loaded invocation limit is {limit}; load with an invocation bound of at least {tokens} tokens")]
+    WholePromptInvocationLimit {
+        /// Decoder positions in the complete prompt.
+        tokens: u64,
+        /// Maximum positions per invocation admitted at load time.
+        limit: std::num::NonZeroUsize,
+    },
     /// The exact selector is absent from the retained catalog.
     #[error("capture path absent from catalog: {0}")]
     MissingPath(String),

@@ -428,6 +428,8 @@ impl DomainMemoryPlan {
 /// One request and selected execution configuration, usable before native loading.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationMemoryRequest {
+    /// Hard ceiling for chunk candidates when modeling incremental prefill.
+    pub prefill_invocation_limit: Option<std::num::NonZeroUsize>,
     /// Scoped retention subledger. Its payload is already covered by resident
     /// parameters and the pending conversion workspace; never add it to totals.
     /// Requests without this field use aggregate conversion accounting.
@@ -448,6 +450,14 @@ pub struct GenerationMemoryRequest {
     pub scalar_bytes: NonZeroU8,
     /// Disjoint physical pools with selected costs and local geometries.
     pub domains: Vec<DomainMemoryPlan>,
+}
+
+impl GenerationMemoryRequest {
+    /// Applies the admitted invocation ceiling to a proposed chunk.
+    pub fn effective_prefill_chunk(&self, tokens: u64) -> u64 {
+        self.prefill_invocation_limit
+            .map_or(tokens, |limit| tokens.min(limit.get() as u64))
+    }
 }
 
 /// Lifetime phase whose contributions overlap.
@@ -865,6 +875,7 @@ fn estimate_with_prefill_chunk(
         .max_output_tokens
         .unwrap_or(request.forecast_output_tokens);
     let positions = add(request.input.model_positions, output)?;
+    let prefill_chunk_tokens = request.effective_prefill_chunk(prefill_chunk_tokens);
     let mut domains = Vec::with_capacity(request.domains.len());
     for plan in &request.domains {
         plan.loading_peak.validate()?;
@@ -1064,7 +1075,8 @@ pub fn estimate_prefill_candidates(
 ) -> Result<Vec<(u64, GenerationMemoryEstimate)>, CapabilityError> {
     chunks
         .iter()
-        .map(|&chunk| estimate_with_prefill_chunk(request, chunk).map(|estimate| (chunk, estimate)))
+        .map(|&chunk| request.effective_prefill_chunk(chunk))
+        .map(|chunk| estimate_with_prefill_chunk(request, chunk).map(|estimate| (chunk, estimate)))
         .collect()
 }
 
@@ -1096,7 +1108,8 @@ pub(crate) fn select_prefill_chunk(
     }) {
         return std::num::NonZeroUsize::new(1);
     }
-    let mut chunks = vec![positions.min(fallback * 4)];
+    let maximum = request.effective_prefill_chunk(positions);
+    let mut chunks = vec![maximum.min(fallback * 4)];
     for limit in [1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1] {
         if limit < *chunks.last()? {
             chunks.push(limit);

@@ -7,12 +7,7 @@ fn observed(value: &Observed<u64>) -> Option<u64> {
 fn failure(error: impl std::fmt::Display) -> GenerationForecastError {
     CapabilityError::Observation(error.to_string()).into()
 }
-fn chunk_tokens(policy: oi_kit_inference_core::PrefillChunkPolicy, positions: u64) -> u64 {
-    match policy {
-        oi_kit_inference_core::PrefillChunkPolicy::Unchunked => positions.max(1),
-        bounded => bounded.unresolved_limit().get() as u64,
-    }
-}
+
 /// Application comparisons and optional calibration overrides. Missing available
 /// bytes are filled from backend observations, never from installed capacity.
 #[derive(Debug, Clone, Default)]
@@ -193,8 +188,12 @@ pub fn loaded_generation_request(
             budget,
         });
     }
-    let requested_chunk_tokens = chunk_tokens(prefill, input.model_positions);
+    let requested_chunk_tokens = prefill.requested_chunk_tokens(input.model_positions);
+    let prefill_invocation_limit = geometry
+        .prefill_invocation_limit
+        .filter(|_| contract.full_pass_reason.is_none());
     let mut request = GenerationMemoryRequest {
+        prefill_invocation_limit,
         parameter_conversion_retention: retention_reports
             .map(|reports| {
                 ConversionRetentionMemoryPlan::observe(
@@ -215,7 +214,9 @@ pub fn loaded_generation_request(
         prefill_chunk_tokens: if contract.full_pass_reason.is_some() {
             input.model_positions.max(1)
         } else {
-            requested_chunk_tokens
+            prefill_invocation_limit.map_or(requested_chunk_tokens, |limit| {
+                requested_chunk_tokens.min(limit.get() as u64)
+            })
         },
         scalar_bytes: geometry.scalar_bytes,
         domains,

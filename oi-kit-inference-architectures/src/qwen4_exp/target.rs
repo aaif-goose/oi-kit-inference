@@ -47,6 +47,45 @@ pub struct TargetLimits {
     pub element: TensorElementType,
 }
 impl TargetLimits {
+    /// Largest admitted decoder invocation for a single sequence.
+    pub(crate) fn prefill_invocation_limit(
+        &self,
+    ) -> Result<std::num::NonZeroUsize, oi_kit_inference_core::CapabilityError> {
+        usize::try_from(self.qsa.tokens)
+            .ok()
+            .and_then(|tokens| std::num::NonZeroUsize::new(tokens.min(self.invocation_tokens)))
+            .ok_or_else(
+                || oi_kit_inference_core::CapabilityError::InvalidConfiguration {
+                    field: "prefill_invocation_limit",
+                    detail: "target invocation geometry must admit at least one token".into(),
+                },
+            )
+    }
+
+    fn validate_invocation(
+        &self,
+        batch: i32,
+        tokens: i32,
+    ) -> Result<(), super::input::RequestError> {
+        use super::input::RequestError;
+        if batch <= 0 || tokens <= 0 {
+            return Err(RequestError::Boundary);
+        }
+        if batch > self.qsa.batch
+            || tokens > self.qsa.tokens
+            || batch as u64 * tokens as u64 > self.invocation_tokens as u64
+        {
+            return Err(RequestError::Invocation {
+                batch,
+                tokens,
+                max_batch: self.qsa.batch,
+                max_tokens: self.qsa.tokens,
+                max_total: self.invocation_tokens,
+            });
+        }
+        Ok(())
+    }
+
     /// Checks invocation geometry before source literals or native allocation.
     pub(crate) fn validate_for_config(&self, config: &Config) -> Result<(), Error> {
         if self.qsa.batch <= 0
