@@ -23,7 +23,7 @@ application → oi-kit-inference facade and feature-gated wiring → concrete ba
 
 | If your change concerns… | Its owner |
 | --- | --- |
-| GGUF bytes and encodings, checkpoint views, recipes and leases | `oi-kit-inference-gguf` defines the encoding. `oi-kit-inference-checkpoint` supplies prepared sources. |
+| GGUF bytes and encodings, checkpoint views, recipes and leases | `oi-kit-inference-gguf` validates shard layouts and converts selected tensors. `oi-kit-inference-checkpoint` owns file identity and the bounded handle cache shared by leases and direct reads. |
 | Tokenization, templates, host image/audio preparation | `oi-kit-inference-text` and `oi-kit-inference-media`. Application generation policy belongs in the facade. |
 | Tensor operations and shared neural components | `oi-kit-inference-nn` defines operands, arithmetic, shapes and results. Its error carries the portable failure kind explicitly. Core re-exports the kind and retains the neural error as the source when converting it to an application failure. Its optional `host-fft` feature supplies a host F32 real FFT to backends without a native transform. |
 | Execution capabilities, submission authority, completion and transport contracts | `oi-kit-inference-core`. Keep errors crossing the public API backend-neutral. |

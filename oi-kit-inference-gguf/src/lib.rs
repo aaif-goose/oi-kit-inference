@@ -28,7 +28,8 @@ pub use block_decode::{unpack_k_scale_min, BlockDecoder, PackedRows};
 pub use catalog::{
     CatalogShard, CatalogTensor, Checkpoint, CheckpointHeader, ConvertedCheckpointTensor,
     ConvertedTensorIter, LinearCompanion, LinearCompanionKind, LogicalDtype, LogicalTensorLayout,
-    QuantizedTensorRepresentation, RawCheckpointTensor, TensorMaterializer, TranslatedTensorLayout,
+    PhysicalTensorSelection, QuantizedTensorRepresentation, RawCheckpointTensor,
+    TensorMaterializer, TranslatedTensorLayout, VerifiedShardLayout,
 };
 pub use codebook::IQuantCodebook;
 pub use convert::{

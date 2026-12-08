@@ -28,34 +28,34 @@ pub struct EncodedReadBatch {
     tensors: Vec<TensorMetadata>,
     shards: BTreeMap<PathBuf, ReadShard>,
     byte_len: usize,
-    telemetry: Arc<EncodedReadTelemetry>,
-    cache: Option<Arc<Mutex<CacheState>>>,
+    reads: Arc<PayloadReads>,
 }
 
 impl EncodedReadBatch {
     /// Creates a generic exact-file read plan without a payload-cache entry.
-    pub(crate) fn empty(telemetry: Arc<EncodedReadTelemetry>) -> Self {
+    pub(crate) fn empty(reads: Arc<PayloadReads>) -> Self {
         Self {
             tensors: Vec::new(),
             shards: BTreeMap::new(),
             byte_len: 0,
-            telemetry,
-            cache: None,
+            reads,
         }
     }
     /// Adds exact relative byte spans for one admitted tensor occurrence.
     pub(crate) fn append_file(
         &mut self,
         metadata: TensorMetadata,
-        path: PathBuf,
         admitted: Arc<AdmittedFile>,
         offset: u64,
         ranges: Vec<Range<usize>>,
     ) -> Result<(), StoreError> {
-        let shard = self.shards.entry(path).or_insert_with(|| ReadShard {
-            admitted,
-            spans: Vec::new(),
-        });
+        let shard = self
+            .shards
+            .entry(admitted.path().to_owned())
+            .or_insert_with(|| ReadShard {
+                admitted,
+                spans: Vec::new(),
+            });
         shard.spans.reserve(ranges.len());
         for range in ranges {
             let invalid = || StoreError::Overflow {
@@ -135,7 +135,7 @@ impl EncodedReadBatch {
     /// may be partially written and must not be published as a valid tensor.
     /// No payload hashing or full-shard staging is performed.
     pub fn read_into(self, destination: &mut [u8]) -> Result<(), StoreError> {
-        self.read_into_with_hook(destination, || {})
+        Self::read_many_into(vec![self], &mut [destination])
     }
 
     /// Fills several independent final allocations from exact shard ranges.
@@ -146,22 +146,6 @@ impl EncodedReadBatch {
     pub fn read_many_into(
         batches: Vec<Self>,
         destinations: &mut [&mut [u8]],
-    ) -> Result<(), StoreError> {
-        Self::read_many_with_hook(batches, destinations, || {})
-    }
-
-    fn read_into_with_hook(
-        self,
-        destination: &mut [u8],
-        after_shard: impl FnMut(),
-    ) -> Result<(), StoreError> {
-        Self::read_many_with_hook(vec![self], &mut [destination], after_shard)
-    }
-
-    fn read_many_with_hook(
-        batches: Vec<Self>,
-        destinations: &mut [&mut [u8]],
-        mut after_shard: impl FnMut(),
     ) -> Result<(), StoreError> {
         if batches.len() != destinations.len()
             || batches
@@ -179,11 +163,11 @@ impl EncodedReadBatch {
         let mut group_indices = BTreeMap::<(PathBuf, usize), usize>::new();
         let mut groups = Vec::<DestinationShard>::new();
         for (destination, batch) in batches.into_iter().enumerate() {
-            let source_index = Arc::as_ptr(&batch.telemetry) as usize;
+            let source_index = Arc::as_ptr(&batch.reads) as usize;
             // Retain even empty batches' source identities until grouping ends.
             sources
                 .entry(source_index)
-                .or_insert_with(|| Arc::clone(&batch.telemetry));
+                .or_insert_with(|| Arc::clone(&batch.reads));
             for (path, shard) in batch.shards {
                 let index = *group_indices
                     .entry((path.clone(), source_index))
@@ -193,8 +177,7 @@ impl EncodedReadBatch {
                             path,
                             admitted: Arc::clone(&shard.admitted),
                             parts: Vec::new(),
-                            telemetry: Arc::clone(&batch.telemetry),
-                            cache: batch.cache.clone(),
+                            reads: Arc::clone(&batch.reads),
                         });
                         index
                     });
@@ -210,24 +193,9 @@ impl EncodedReadBatch {
         }
         groups.sort_by(|left, right| left.path.cmp(&right.path));
         for group in groups {
-            let mut file = group.admitted.open_validated(&group.path)?;
-            read_shard_parts(&mut file, group.parts, destinations, &group.telemetry)
+            let file = group.reads.acquire(&group.admitted)?;
+            read_shard_parts(&file, group.parts, destinations, &group.reads)
                 .map_err(|error| io_error(&group.path, error))?;
-            if let Some(cache) = &group.cache {
-                cache
-                    .lock()
-                    .map_err(|_| StoreError::Internal("checkpoint shard cache is poisoned".into()))?
-                    .payloads
-                    .insert(group.path.clone());
-            }
-            group
-                .telemetry
-                .paths
-                .lock()
-                .map_err(|_| StoreError::Internal("encoded read telemetry is poisoned".into()))?
-                .insert(group.path.clone());
-            after_shard();
-            group.admitted.validate_file(&group.path, &file)?;
         }
         Ok(())
     }
@@ -242,17 +210,16 @@ struct DestinationShard {
     path: PathBuf,
     admitted: Arc<AdmittedFile>,
     parts: Vec<(usize, Vec<ReadSpan>)>,
-    telemetry: Arc<EncodedReadTelemetry>,
-    cache: Option<Arc<Mutex<CacheState>>>,
+    reads: Arc<PayloadReads>,
 }
 
 // Each part retains the admitted spans for one output allocation. When their
 // file ranges are separated, positioned reads can use those spans directly.
 fn read_shard_parts(
-    file: &mut File,
+    file: &payload_reads::OpenShard,
     mut parts: Vec<(usize, Vec<ReadSpan>)>,
     destinations: &mut [&mut [u8]],
-    telemetry: &EncodedReadTelemetry,
+    reads: &PayloadReads,
 ) -> io::Result<()> {
     parts.sort_unstable_by_key(|(_, spans)| spans.first().map(|s| s.file.start));
     // Large, coarse spans can be copied into disjoint final buffers concurrently.
@@ -279,12 +246,7 @@ fn read_shard_parts(
         for (index, spans) in parts {
             let output = &mut destinations[index];
             for span in spans {
-                read_positioned(
-                    file,
-                    span.file.start,
-                    &mut output[span.destination],
-                    telemetry,
-                )?;
+                read_positioned(file, span.file.start, &mut output[span.destination], reads)?;
             }
         }
         return Ok(());
@@ -326,42 +288,41 @@ fn read_shard_parts(
         let per_worker = buffers.len().div_ceil(MAX_READ_TASKS);
         return buffers.par_chunks_mut(per_worker).try_for_each(|spans| {
             for span in spans {
-                read_positioned(file, span.file.start, span.bytes, telemetry)?;
+                read_positioned(file, span.file.start, span.bytes, reads)?;
             }
             Ok(())
         });
     }
-    read_destination_spans(file, buffers, telemetry)
+    file.with_cursor(|mut cursor| read_destination_spans(&mut cursor, buffers, reads))
 }
 
 fn read_positioned(
-    file: &File,
+    file: &payload_reads::OpenShard,
     mut offset: u64,
     mut destination: &mut [u8],
-    telemetry: &EncodedReadTelemetry,
+    reads: &PayloadReads,
 ) -> io::Result<()> {
     while !destination.is_empty() {
         let length = destination.len().min(MAX_READ_BYTES);
         #[cfg(unix)]
-        let result = std::os::unix::fs::FileExt::read_at(file, &mut destination[..length], offset);
-        #[cfg(windows)]
-        let result =
-            std::os::windows::fs::FileExt::seek_read(file, &mut destination[..length], offset);
-        #[cfg(not(any(unix, windows)))]
-        let result = {
-            let mut reader = file;
-            reader
-                .seek(SeekFrom::Start(offset))
-                .and_then(|_| reader.read(&mut destination[..length]))
-        };
+        let result = std::os::unix::fs::FileExt::read_at(
+            file.positioned_file(),
+            &mut destination[..length],
+            offset,
+        );
+        #[cfg(not(unix))]
+        let result = file.with_cursor(|mut reader| {
+            reader.seek(SeekFrom::Start(offset))?;
+            reader.read(&mut destination[..length])
+        });
         let count = match result {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        telemetry.physical_reads.fetch_add(1, Ordering::Relaxed);
-        telemetry
+        reads.physical_reads.fetch_add(1, Ordering::Relaxed);
+        reads
             .physical_read_bytes
             .fetch_add(count as u64, Ordering::Relaxed);
         destination = &mut destination[count..];
@@ -373,7 +334,7 @@ fn read_positioned(
 fn read_destination_spans(
     reader: &mut (impl Read + Seek),
     spans: Vec<DestinationSpan<'_>>,
-    telemetry: &EncodedReadTelemetry,
+    reads: &PayloadReads,
 ) -> io::Result<()> {
     let mut spans = spans.into_iter().peekable();
     let mut position = None;
@@ -398,7 +359,7 @@ fn read_destination_spans(
         if position != Some(start) {
             reader.seek(SeekFrom::Start(start))?;
         }
-        read_exact_vectored(reader, &mut buffers, telemetry)?;
+        read_exact_vectored(reader, &mut buffers, reads)?;
         position = Some(end);
         buffers.clear();
     }
@@ -408,7 +369,7 @@ fn read_destination_spans(
 fn read_exact_vectored(
     reader: &mut impl Read,
     buffers: &mut [IoSliceMut<'_>],
-    telemetry: &EncodedReadTelemetry,
+    reads: &PayloadReads,
 ) -> io::Result<()> {
     let mut remaining = buffers.iter().map(|buffer| buffer.len()).sum::<usize>();
     let mut buffers = buffers;
@@ -420,8 +381,8 @@ fn read_exact_vectored(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        telemetry.physical_reads.fetch_add(1, Ordering::Relaxed);
-        telemetry
+        reads.physical_reads.fetch_add(1, Ordering::Relaxed);
+        reads
             .physical_read_bytes
             .fetch_add(count as u64, Ordering::Relaxed);
         remaining -= count;
@@ -493,15 +454,10 @@ pub(super) fn prepare(
         tensors: Vec::with_capacity(keys.len()),
         shards: BTreeMap::new(),
         byte_len: 0,
-        telemetry: Arc::clone(&store.read_telemetry),
-        cache: Some(Arc::clone(&store.cache)),
+        reads: Arc::clone(&store.reads),
     };
     for (_, metadata, start, admitted, ranges) in entries {
-        let path = metadata
-            .backing_shard
-            .clone()
-            .expect("SafeTensors source has a shard");
-        batch.append_file(metadata, path, admitted, start as u64, ranges)?;
+        batch.append_file(metadata, admitted, start as u64, ranges)?;
     }
     for shard in batch.shards.values_mut() {
         shard.spans.sort_unstable_by_key(|span| span.file.start);
@@ -586,7 +542,7 @@ mod tests {
             "one read per shard across both allocations"
         );
         assert_eq!(diagnostics.physical_read_bytes, 32);
-        assert_eq!(diagnostics.currently_cached_shards, 0);
+        assert_eq!(diagnostics.currently_cached_shards, 1);
     }
 
     #[test]
@@ -674,7 +630,7 @@ mod tests {
 
     #[test]
     fn short_reads_and_interrupts_preserve_scatter_order_and_report_eof() {
-        let telemetry = EncodedReadTelemetry::default();
+        let telemetry = PayloadReads::new(1);
         let mut input = reader((0..10).collect(), 3);
         input.interrupt = true;
         let mut first = [0; 4];
@@ -705,7 +661,7 @@ mod tests {
         let mut input = Scalar(io::Cursor::new(vec![1, 2, 3, 4]));
         let mut first = [0; 2];
         let mut second = [0; 2];
-        let telemetry = EncodedReadTelemetry::default();
+        let telemetry = PayloadReads::new(1);
         read_exact_vectored(
             &mut input,
             &mut [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)],
@@ -730,7 +686,7 @@ mod tests {
                 bytes,
             })
             .collect();
-        let telemetry = EncodedReadTelemetry::default();
+        let telemetry = PayloadReads::new(1);
         read_destination_spans(&mut input, spans, &telemetry).unwrap();
         assert_eq!(output, vec![7; count]);
         assert_eq!(
@@ -774,7 +730,7 @@ mod tests {
         assert_eq!(diagnostics.physical_reads, 2);
         assert_eq!(diagnostics.physical_read_bytes, 32);
         assert_eq!(diagnostics.payload_shard_paths.len(), 2);
-        assert_eq!(diagnostics.currently_cached_shards, 0);
+        assert_eq!(diagnostics.currently_cached_shards, 1);
     }
 
     #[test]
@@ -812,32 +768,6 @@ mod tests {
             .unwrap();
         assert!(batch.read_into(&mut [0; 7]).is_err());
         assert_eq!(source.source_diagnostics().unwrap().physical_reads, 0);
-    }
-
-    #[test]
-    fn changed_files_are_rejected_before_and_during_read() {
-        for during_read in [false, true] {
-            let (directory, source) = fixture();
-            let batch = source.prepare_encoded_read(&["a".into()]).unwrap().unwrap();
-            let change = || {
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(directory.path().join("a.safetensors"))
-                    .unwrap();
-                file.set_len(1).unwrap();
-            };
-            let mut output = [0; 8];
-            let result = if during_read {
-                batch.read_into_with_hook(&mut output, change)
-            } else {
-                change();
-                batch.read_into(&mut output)
-            };
-            assert!(matches!(
-                result,
-                Err(StoreError::AdmittedFileChanged { .. })
-            ));
-        }
     }
 
     #[test]

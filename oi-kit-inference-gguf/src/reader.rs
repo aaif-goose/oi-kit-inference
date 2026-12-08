@@ -649,21 +649,16 @@ impl Reader<BufReader<File>> {
         Self::open_with_limits(path, Limits::default())
     }
     pub fn open_with_limits(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
-        Self::open_file(path.as_ref(), limits, MetadataRetention::All)
-    }
-
-    /// Revalidates every header field, retaining only metadata used for payload layout.
-    pub(crate) fn reopen_layout(path: &Path, limits: Limits) -> Result<Self> {
-        Self::open_file(path, limits, MetadataRetention::LayoutOnly)
-    }
-
-    fn open_file(path: &Path, limits: Limits, retention: MetadataRetention) -> Result<Self> {
         let file = File::open(path).map_err(|source| Error::Io { offset: 0, source })?;
-        Self::parse_reader(BufReader::new(file), limits, retention)
+        Self::parse_reader(BufReader::new(file), limits, MetadataRetention::All)
     }
 }
 
 impl<R: Read + Seek> Reader<R> {
+    pub(crate) fn read_layout(inner: R, limits: Limits) -> Result<Self> {
+        Self::parse_reader(inner, limits, MetadataRetention::LayoutOnly)
+    }
+
     pub fn new(inner: R) -> Result<Self> {
         Self::with_limits(inner, Limits::default())
     }
@@ -948,6 +943,14 @@ impl<R: Read + Seek> Reader<R> {
 }
 
 impl<R: Read + Seek> PayloadReader<R> {
+    pub(crate) fn new(inner: R, endian: Endian, limits: Limits) -> Self {
+        Self {
+            inner,
+            endian,
+            limits,
+        }
+    }
+
     /// Relative seeks let buffered readers reuse bytes already fetched for nearby spans.
     fn seek_to_span(&mut self, span: EncodedSpan, previous_end: &mut Option<u64>) -> Result<()> {
         let delta = previous_end

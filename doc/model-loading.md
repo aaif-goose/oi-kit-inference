@@ -161,9 +161,17 @@ control how much future materialization may be in flight. This policy reduces
 resident parameter bytes at the cost of checkpoint reads and conversion during
 execution.
 
-SafeTensors shard buffers and GGUF readers are bounded separately. Logical read
-counters describe oi-kit-inference's checkpoint access rather than physical storage
-traffic.
+GGUF and SafeTensors stores each share a bounded file-handle cache between
+leases and direct batch reads. A newly opened handle must match the shard
+identity recorded at admission. Cached row reads use the open handle without
+checking the pathname or file metadata. If a shard is replaced by rename, an
+open handle continues reading the original file. After eviction, reopening
+the replacement fails with `AdmittedFileChanged`. Keep shard contents
+immutable for the lifetime of the source. Overwriting or truncating an open
+shard in place is unsupported.
+
+Cache hits, misses, and evictions count payload handles. Logical read counters
+describe the payload requested by the store.
 
 ### Independent expert cache
 
