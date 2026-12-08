@@ -119,7 +119,7 @@ pub mod tensor_movement;
 pub mod tensor_storage;
 
 mod failure;
-pub use failure::{BackendFailureKind, ClassifiedError, Error};
+pub use failure::{BackendFailureKind, ClassifiedError, Error, MechanismError};
 
 /// One axis of a backend-neutral tensor view.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

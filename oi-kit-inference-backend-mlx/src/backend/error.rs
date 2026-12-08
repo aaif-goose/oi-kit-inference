@@ -21,7 +21,7 @@ fn format_keys(keys: &[String]) -> String {
 #[non_exhaustive]
 pub enum Error {
     /// Backend capability discovery, preparation, execution, or completion failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Backend(#[from] oi_kit_inference_core::BackendError),
 
     /// Backend-neutral artifact inspection or preparation planning failed.
@@ -53,41 +53,41 @@ pub enum Error {
     Operation(#[from] oi_kit_inference_core::BackendFailure),
 
     /// Backend-neutral neural operator or parameter-topology failure.
-    #[error(transparent)]
+    #[error("{0}")]
     Neural(#[from] oi_kit_inference_nn::Error),
 
     /// Invalid backend-neutral weight binding or offload-unit declaration.
-    #[error(transparent)]
+    #[error("{0}")]
     ResidencyDeclaration(
         #[from] oi_kit_inference_core::residency::parameter_binding::ResidencyDeclarationError,
     ),
 
     /// Invalid backend-neutral bounded selection for a weight binding.
-    #[error(transparent)]
+    #[error("{0}")]
     WeightBindingSelection(
         #[from] oi_kit_inference_core::residency::parameter_binding::WeightBindingSelectionError,
     ),
 
     /// Invalid module-to-checkpoint or resident-lease binding.
-    #[error(transparent)]
+    #[error("{0}")]
     ModuleBinding(#[from] crate::backend::runtime::checkpoint::binding::ModuleBindingError),
 
     /// Backend-neutral checkpoint catalog, mapping, or I/O failure.
-    #[error(transparent)]
+    #[error("{0}")]
     CheckpointStore(#[from] oi_kit_inference_checkpoint::store::StoreError),
 
     /// Backend-neutral SafeTensors shard discovery or path admission failed.
-    #[error(transparent)]
+    #[error("{0}")]
     CheckpointShards(#[from] oi_kit_inference_checkpoint::safetensors::SafetensorsShardError),
 
     /// MLX checkpoint tensor conversion or materialization failure.
-    #[error(transparent)]
+    #[error("{0}")]
     CheckpointMaterialization(
         #[from] crate::backend::runtime::checkpoint::store::CheckpointMaterializationError,
     ),
 
     /// Invalid checkpoint-derived weight recipe.
-    #[error(transparent)]
+    #[error("{0}")]
     WeightRecipe(#[from] crate::backend::runtime::checkpoint::recipe::WeightRecipeError),
 
     /// Invalid architecture-independent offload planning request.
@@ -95,7 +95,7 @@ pub enum Error {
     Offload(#[from] oi_kit_inference_core::residency::OffloadError),
 
     /// Invalid or failed weight residency operation.
-    #[error(transparent)]
+    #[error("{0}")]
     Residency(#[from] crate::backend::runtime::residency::manager::ResidencyError),
 
     /// Invalid addressable parameter-bank catalog, capacity, or execution request.
@@ -150,15 +150,15 @@ pub enum Error {
     Exception(#[from] Exception),
 
     /// Filesystem I/O error.
-    #[error(transparent)]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
 
     /// JSON configuration deserialization error.
-    #[error(transparent)]
+    #[error("{0}")]
     Deserialize(#[from] serde_json::Error),
 
     /// Safetensors loading error from `safemlx`.
-    #[error(transparent)]
+    #[error("{0}")]
     LoadWeights(#[from] safemlx::error::IoError),
 
     /// Boxed failure retaining the original error, including source-less leaves.
@@ -170,6 +170,7 @@ impl oi_kit_inference_nn::ClassifiedError for Error {
     fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
         use oi_kit_inference_nn::BackendFailureKind;
         match self {
+            Error::Residency(e) => e.failure_kind(),
             Error::CheckpointStore(e) => e.failure_kind(),
             Error::CheckpointMaterialization(e) => e.failure_kind(),
             Error::WeightRecipe(e) => e.failure_kind(),

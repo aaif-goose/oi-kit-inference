@@ -99,25 +99,24 @@ impl<P, V> SharedReplicatedTextVisitor<P, V> {
     }
 }
 
-impl<B, P, V, O, E> ReplicatedTextProfileDispatcher<B> for SharedReplicatedTextVisitor<P, V>
+impl<B, P, V, O> ReplicatedTextProfileDispatcher<B> for SharedReplicatedTextVisitor<P, V>
 where
     B: BlockwiseAttentionBackend
         + oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
         >,
     P: ReplicatedTextStateProfiles<B>,
-    V: ReplicatedTextArchitectureVisitor<B, P::StatelessState, Output = O, Error = E>
-        + ReplicatedTextArchitectureVisitor<B, P::AttentionState, Output = O, Error = E>
-        + ReplicatedTextArchitectureVisitor<B, P::ComponentState, Output = O, Error = E>
-        + ReplicatedTextArchitectureVisitor<B, P::AttentionComponentState, Output = O, Error = E>
-        + ReplicatedTextArchitectureVisitor<B, P::AttentionStreamState, Output = O, Error = E>
-        + ReplicatedTextArchitectureVisitor<B, P::CompressedState, Output = O, Error = E>
-        + ReplicatedTextArchitectureVisitor<B, P::CompressedComponentState, Output = O, Error = E>,
+    V: ReplicatedTextArchitectureVisitor<B, P::StatelessState, Output = O>
+        + ReplicatedTextArchitectureVisitor<B, P::AttentionState, Output = O>
+        + ReplicatedTextArchitectureVisitor<B, P::ComponentState, Output = O>
+        + ReplicatedTextArchitectureVisitor<B, P::AttentionComponentState, Output = O>
+        + ReplicatedTextArchitectureVisitor<B, P::AttentionStreamState, Output = O>
+        + ReplicatedTextArchitectureVisitor<B, P::CompressedState, Output = O>
+        + ReplicatedTextArchitectureVisitor<B, P::CompressedComponentState, Output = O>,
 {
     const SHARE_COMPONENT_PROFILES: bool = P::SHARE_COMPONENT_PROFILES;
 
     type Output = O;
-    type Error = E;
     type StatelessState = P::StatelessState;
     type AttentionState = P::AttentionState;
     type ComponentState = P::ComponentState;
@@ -180,8 +179,6 @@ where
 
     /// Completed construction output.
     type Output;
-    /// Mechanism binding failure.
-    type Error;
     /// State representation used when no token state is retained.
     type StatelessState: LayerRuntimeState<B> + 'static;
     /// State representation used by ordinary key/value attention.
@@ -202,7 +199,6 @@ where
         B,
         Self::AttentionStreamState,
         Output = Self::Output,
-        Error = Self::Error,
     >;
     /// Consumes this adapter into its attention-with-streams visitor.
     fn into_attention_stream_visitor(self) -> Self::AttentionStreamVisitor;
@@ -216,42 +212,36 @@ where
         B,
         Self::StatelessState,
         Output = Self::Output,
-        Error = Self::Error,
     >;
     /// Visitor for an ordinary key/value architecture.
     type AttentionVisitor: ReplicatedTextArchitectureVisitor<
         B,
         Self::AttentionState,
         Output = Self::Output,
-        Error = Self::Error,
     >;
     /// Visitor for a fixed-component architecture.
     type ComponentVisitor: ReplicatedTextArchitectureVisitor<
         B,
         Self::ComponentState,
         Output = Self::Output,
-        Error = Self::Error,
     >;
     /// Visitor for key/value attention with fixed components.
     type AttentionComponentVisitor: ReplicatedTextArchitectureVisitor<
         B,
         Self::AttentionComponentState,
         Output = Self::Output,
-        Error = Self::Error,
     >;
     /// Visitor for compressed attention.
     type CompressedVisitor: ReplicatedTextArchitectureVisitor<
         B,
         Self::CompressedState,
         Output = Self::Output,
-        Error = Self::Error,
     >;
     /// Visitor for compressed attention with fixed components.
     type CompressedComponentVisitor: ReplicatedTextArchitectureVisitor<
         B,
         Self::CompressedComponentState,
         Output = Self::Output,
-        Error = Self::Error,
     >;
 
     /// Consumes the adapter into its stateless visitor.

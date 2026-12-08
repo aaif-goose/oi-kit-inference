@@ -137,10 +137,7 @@ pub fn prepare_execution_plan_assistant(
     let preparation = artifact
         .preparation
         .select_materialization(quantization, max_cached_sources, lowering)
-        .map_err(|message| AutomaticPlanningError::Backend {
-            operation: "select_external_drafter",
-            message,
-        })?;
+        .map_err(|message| oi_kit_inference_core::ModelLoadError::Selection(message.into()))?;
     let target_profile = target
         .architecture_plan()
         .external_assistant_target_profile()
@@ -210,10 +207,7 @@ pub fn prepare_execution_plan_assistant(
         .map(|source| {
             source.with_parameter_conversion_retention(plan.parameter_conversion_retention())
         })
-        .map_err(|error| AutomaticPlanningError::Backend {
-            operation: "prepare_external_drafter_source",
-            message: error.to_string(),
-        })?;
+        .map_err(|error| oi_kit_inference_core::ModelLoadError::SourcePreparation(error.into()))?;
     let parameter_requirement = source
         .parameter_residency_requirement()
         .map_err(|error| invalid(&error))?;

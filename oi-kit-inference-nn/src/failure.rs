@@ -1,4 +1,4 @@
-pub use oi_kit_inference_failure::{BackendFailureKind, ClassifiedError};
+pub use oi_kit_inference_failure::{BackendFailureKind, ClassifiedError, MechanismError};
 
 impl ClassifiedError for Error {
     fn failure_kind(&self) -> BackendFailureKind {

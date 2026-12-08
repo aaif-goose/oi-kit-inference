@@ -5,10 +5,6 @@ use crate::qwen4_exp::{
     target::{TargetKernel, TargetModel},
 };
 
-fn invalid<E>(error: impl std::fmt::Display) -> DenseDecoderPartitionedDispatchError<E> {
-    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-}
-
 impl PreparedTargetPartition {
     /// Constructs the selected stream-state target and delegates native binding
     /// through the ordinary family-neutral partition visitor.
@@ -16,7 +12,7 @@ impl PreparedTargetPartition {
         self,
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         visitor: V,
-    ) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+    ) -> Result<V::Output, PreparedExecutionError>
     where
         B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
             + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -33,7 +29,7 @@ impl PreparedTargetPartition {
         self,
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         visitor: V,
-    ) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+    ) -> Result<V::Output, PreparedExecutionError>
     where
         B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
             + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -49,12 +45,12 @@ impl PreparedTargetPartition {
         let (_, source_partition, selected) = self.into_parts();
         let rank = selected.requirements().topology();
         let [owned] = selected.requirements().groups() else {
-            return Err(invalid(
+            return Err(PreparedExecutionError::architecture(
                 "Flash-Next partition must own one target execution group",
             ));
         };
         if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-            return Err(invalid(
+            return Err(PreparedExecutionError::architecture(
                 "Flash-Next partition selected another execution group",
             ));
         }
@@ -64,20 +60,25 @@ impl PreparedTargetPartition {
         // retain their own physical companions, packing and exact TP selections.
         let bound = target
             .selected_bound_spec(selected.base())
-            .map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let tensor = bound
             .geometry()
             .tensor_partition(rank.tensor_parallel_rank(), rank.tensor_parallel_size())
-            .map_err(invalid)?;
-        let mut parameters = bound.geometry().parameter_description().map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
+        let mut parameters = bound
+            .geometry()
+            .parameter_description()
+            .map_err(PreparedExecutionError::architecture)?;
         let mut model = TargetKernel::<B>::new_tensor_parallel(bound, tensor.clone(), context)
-            .map_err(invalid)?;
+            .map_err(PreparedExecutionError::mechanism)?;
         let local_parameters = model.definition().parameters().clone();
         let experts = tensor
             .local_spec()
             .expert_realization(rank)
-            .map_err(invalid)?;
-        model = model.with_expert_realization(&experts).map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
+        model = model
+            .with_expert_realization(&experts)
+            .map_err(PreparedExecutionError::architecture)?;
         let layout = tensor
             .local_expert_layout(
                 &parameters,
@@ -86,12 +87,12 @@ impl PreparedTargetPartition {
                 rank.expert_parallel_rank(),
                 rank.expert_parallel_size(),
             )
-            .map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
         oi_kit_inference_runtime::validate_retained_parameter_layout(&parameters, &layout)
-            .map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
         parameters = parameters
             .with_partition_layout(rank, layout.clone())
-            .map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let complete_state = model.definition().state_layout().clone();
         let state_plan = crate::transport::pipeline_state(0, &complete_state);
         let partition = selected
@@ -101,40 +102,45 @@ impl PreparedTargetPartition {
                 &complete_state,
                 &state_plan,
                 tensor.clone(),
-                target.spec().boundary_schema().map_err(invalid)?,
+                target
+                    .spec()
+                    .boundary_schema()
+                    .map_err(PreparedExecutionError::architecture)?,
             )
-            .map_err(invalid)?;
-        let state = partition
-            .state()
-            .ok_or_else(|| invalid("Flash-Next target partition has no state"))?;
-        model = model.with_partition_state(state).map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
+        let state = partition.state().ok_or_else(|| {
+            PreparedExecutionError::architecture("Flash-Next target partition has no state")
+        })?;
+        model = model
+            .with_partition_state(state)
+            .map_err(PreparedExecutionError::architecture)?;
         model = model
             .with_global_parameters(parameters.clone())
-            .map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
 
         let source_architecture = if selected.base().text().uses_weight_transform() {
             let source_bound = source_partition.source_bound_spec().clone();
             let source_parameters = source_bound
                 .geometry()
                 .parameter_description()
-                .map_err(invalid)?;
+                .map_err(PreparedExecutionError::architecture)?;
             validate_transform_parameter_space(&source_parameters, &parameters)
-                .map_err(|error| invalid(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let mut source_model = TargetKernel::<B>::new_tensor_parallel(
                 source_bound,
                 source_partition.partition().clone(),
                 context,
             )
-            .map_err(invalid)?;
+            .map_err(PreparedExecutionError::mechanism)?;
             let source_tensor_parameters = source_model.definition().parameters().clone();
             let source_experts = source_partition
                 .partition()
                 .local_spec()
                 .expert_realization(rank)
-                .map_err(invalid)?;
+                .map_err(PreparedExecutionError::architecture)?;
             source_model = source_model
                 .with_expert_realization(&source_experts)
-                .map_err(invalid)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_layout = source_partition
                 .partition()
                 .local_expert_layout(
@@ -144,21 +150,28 @@ impl PreparedTargetPartition {
                     rank.expert_parallel_rank(),
                     rank.expert_parallel_size(),
                 )
-                .map_err(invalid)?;
+                .map_err(PreparedExecutionError::architecture)?;
             if source_model.definition().state_layout().clone() != complete_state {
-                return Err(invalid(
+                return Err(PreparedExecutionError::architecture(
                     "Flash-Next transform source changed local state geometry",
                 ));
             }
-            source_model = source_model.with_partition_state(state).map_err(invalid)?;
+            source_model = source_model
+                .with_partition_state(state)
+                .map_err(PreparedExecutionError::architecture)?;
             source_model = source_model
                 .with_global_parameters(
                     source_parameters
                         .with_partition_layout(rank, source_layout.clone())
-                        .map_err(invalid)?,
+                        .map_err(PreparedExecutionError::architecture)?,
                 )
-                .map_err(invalid)?;
-            Some((source_model.into_model().map_err(invalid)?, source_layout))
+                .map_err(PreparedExecutionError::architecture)?;
+            Some((
+                source_model
+                    .into_model()
+                    .map_err(PreparedExecutionError::architecture)?,
+                source_layout,
+            ))
         } else {
             None
         };
@@ -172,18 +185,18 @@ impl PreparedTargetPartition {
                         .cloned(),
                     target.spec().units.len(),
                 )
-                .map_err(invalid)?;
+                .map_err(PreparedExecutionError::architecture)?;
                 Some(
                     plan.clone()
                         .for_units(owned_units, target.spec().units.len())
-                        .map_err(invalid)?
+                        .map_err(PreparedExecutionError::architecture)?
                         .bind(sources)
-                        .map_err(invalid)?,
+                        .map_err(PreparedExecutionError::architecture)?,
                 )
             }
             None if rows.entries().is_empty() => None,
             None => {
-                return Err(invalid(
+                return Err(PreparedExecutionError::architecture(
                     "Flash-Next partition has no retained row selection",
                 ));
             }
@@ -193,10 +206,12 @@ impl PreparedTargetPartition {
             target.artifact().clone(),
             oi_kit_inference_runtime::SourceHandoffScope::Primary,
         )
-        .map_err(|handoff| invalid(handoff.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         // Tasks contain global canonical recipes; the native loader applies the
         // retained layout once. Passing already sliced recipes here would select twice.
-        let model = model.into_partition_model(&partition).map_err(invalid)?;
+        let model = model
+            .into_partition_model(&partition)
+            .map_err(PreparedExecutionError::architecture)?;
         prepare_family_routed_partition::<B, S, _, _, _, _>(
             model,
             source_architecture,
@@ -313,7 +328,7 @@ impl PreparedTargetPartition {
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         visitor: V,
         binding: crate::prepared_execution::RetainedPredictionBinding,
-    ) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+    ) -> Result<V::Output, PreparedExecutionError>
     where
         B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
@@ -327,21 +342,21 @@ impl PreparedTargetPartition {
         V: RoutedPartitionedProductionVisitor<B, S, crate::SelectedRoutedBank>,
     {
         let prediction = self
-            .prediction_weights::<B>(context)
-            .map_err(invalid)?
+            .prediction_weights::<B>(context)?
             .with_discovery_binding(&binding)
-            .map_err(invalid)?;
-        let spec = self.prediction_spec().map_err(invalid)?;
-        let layout = prediction
-            .local_layout()
-            .cloned()
-            .ok_or_else(|| invalid("prediction has no retained tensor layout"))?;
+            .map_err(PreparedExecutionError::architecture)?;
+        let spec = self
+            .prediction_spec()
+            .map_err(PreparedExecutionError::architecture)?;
+        let layout = prediction.local_layout().cloned().ok_or_else(|| {
+            PreparedExecutionError::architecture("prediction has no retained tensor layout")
+        })?;
         let source = prediction_provider_source(
             self.selected().base().text().requirements(),
             self.prepared_target().artifact().clone(),
             prediction.source().clone(),
         )
-        .map_err(invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
         self.visit_with::<B, S, _>(
             context,
             RetainedPredictionVisitor {
@@ -353,10 +368,6 @@ impl PreparedTargetPartition {
                 binding: binding.into_facts(),
             },
         )
-        .map_err(|error| match error {
-            DenseDecoderPartitionedDispatchError::Architecture(error) => invalid(error),
-            DenseDecoderPartitionedDispatchError::Visitor(error) => error,
-        })
     }
 }
 
@@ -384,7 +395,6 @@ where
     P: crate::prediction_extension::PreparedRoutedPrediction<B, TargetModel<B>>,
 {
     type Output = V::Output;
-    type Error = DenseDecoderPartitionedDispatchError<V::Error>;
     fn visit<G>(
         self,
         mut prepared: AdmittedRoutedPartition<
@@ -394,7 +404,7 @@ where
             <TargetModel<B> as oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S>>::Boundary,
         >,
         source: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         G: 'static,
     {
@@ -410,9 +420,11 @@ where
             selected.base().text().auxiliary_materialization_tasks(),
             selected.topology(),
         )
-        .map_err(invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
         if banks.keys().any(|id| prepared.banks.contains_key(id)) {
-            return Err(invalid("prediction and target parameter banks overlap"));
+            return Err(PreparedExecutionError::architecture(
+                "prediction and target parameter banks overlap",
+            ));
         }
         prepared.banks.extend(banks);
         prepared.provider_layout = Some(provider_layout);

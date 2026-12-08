@@ -7733,7 +7733,10 @@ fn replicated_text_contract_mismatch_fails_before_backend_work() {
         )
         .err()
         .expect("inconsistent architecture entered backend construction");
-        assert!(error.contains(expected), "{error}");
+        assert!(
+            matches!(&error, oi_kit_inference_runtime::executable_binding::PreparedExecutionError::Architecture(cause) if cause.to_string().contains(expected)),
+            "{error}"
+        );
         assert_eq!(counters.snapshot(), ReplicatedSessionCounts::default());
     }
 }
@@ -7775,7 +7778,9 @@ fn replicated_text_identity_mismatch_fails_before_backend_work() {
     )
     .err()
     .expect("inconsistent identity entered backend construction");
-    assert!(error.contains("prompt-cache identity differs from selection"));
+    assert!(
+        matches!(error, oi_kit_inference_runtime::executable_binding::PreparedExecutionError::Architecture(cause) if cause.to_string().contains("prompt-cache identity differs from selection"))
+    );
     assert_eq!(counters.snapshot(), ReplicatedSessionCounts::default());
 }
 

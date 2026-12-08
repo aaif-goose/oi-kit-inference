@@ -70,7 +70,7 @@ pub(super) fn safetensors_dtype(
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointMaterializationError {
     /// Backend-neutral catalog, selection, mapping, or checkpoint I/O failure.
-    #[error(transparent)]
+    #[error("{0}")]
     Store(#[from] StoreError),
     /// The stored encoding cannot be materialized by MLX.
     #[error("stored dtype {dtype:?} for tensor {key:?} is unsupported")]

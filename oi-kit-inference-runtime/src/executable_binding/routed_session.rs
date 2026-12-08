@@ -86,7 +86,8 @@ where
     /// Completed backend adapter.
     type Output;
     /// Backend binding failure.
-    type Error: std::fmt::Display + From<oi_kit_inference_core::parameters::ParameterError>;
+    type Error: oi_kit_inference_nn::MechanismError
+        + From<oi_kit_inference_core::parameters::ParameterError>;
 
     /// Called immediately before architecture construction begins.
     /// Supplies native residency data for the paired predictor.
@@ -180,7 +181,6 @@ where
     /// Mechanism binding failure.
     type Error: std::fmt::Display;
 
-    /// Called immediately before architecture construction begins.
     /// Concrete executable for this completed route.
     type BoundRouted<A>: From<BoundRoutedText<B, A, P, Self::Mechanisms<A>, Self, ()>>
         + crate::executable_binding::TextExecutableRoute<Self::Output>
@@ -189,17 +189,6 @@ where
             + RoutedLayeredArchitecture<B, S>
             + 'static,
         A::StaticModules: Clone;
-}
-
-/// Failure while architecture-owned routed dispatch invokes a mechanism visitor.
-#[derive(Debug, thiserror::Error)]
-pub enum RoutedTextDispatchError<E> {
-    /// Architecture admission and selected realization disagreed.
-    #[error("{0}")]
-    Architecture(String),
-    /// Backend mechanism binding failed.
-    #[error("routed text mechanism binding failed: {0}")]
-    Backend(E),
 }
 
 /// Physical inputs for binding a selected shared pool of experts and rows.
@@ -220,11 +209,11 @@ pub fn routed_provider_binding<'a, P: RoutedBankBinding>(
     residency: ParameterBankResidency,
     rows: Option<&'a crate::SelectedRowLookups>,
     row_support: &impl crate::RowLookupMechanismSupport,
-) -> Result<RoutedProviderBinding<'a>, PreparedExecutionError<crate::RowLookupSelectionError>> {
+) -> Result<RoutedProviderBinding<'a>, PreparedExecutionError> {
     let addressable = matches!(residency, ParameterBankResidency::IndependentCache(_));
     if let (Some(rows), ParameterBankResidency::IndependentCache(options)) = (rows, residency) {
         if rows.options() != options {
-            return Err(PreparedExecutionError::Backend(
+            return Err(PreparedExecutionError::architecture(
                 crate::RowLookupSelectionError::PoolMismatch,
             ));
         }
@@ -240,7 +229,7 @@ pub fn routed_provider_binding<'a, P: RoutedBankBinding>(
             };
             std::borrow::Cow::Owned(
                 crate::SelectedRowLookups::select(Default::default(), options, 0, row_support)
-                    .map_err(PreparedExecutionError::Backend)?,
+                    .map_err(PreparedExecutionError::architecture)?,
             )
         }
     };
@@ -426,7 +415,7 @@ impl<A, P: RoutedBankBinding> PreparedRoutedTextArchitecture<A, P> {
             >,
             Option<crate::RoutedBankProviders<P::Resident>>,
         ),
-        String,
+        PreparedExecutionError,
     >
     where
         B: oi_kit_inference_core::SubmissionBackend<
@@ -434,27 +423,30 @@ impl<A, P: RoutedBankBinding> PreparedRoutedTextArchitecture<A, P> {
             > + GroupedNeuralBackend,
         M: crate::ReplicatedTextSessionMechanisms<A, B>,
         A: crate::LayeredArchitecture<B, M::State> + crate::RoutedLayeredArchitecture<B, M::State>,
-        A::Error: std::fmt::Display,
-        M::PolicyError: std::fmt::Display,
-        M::Error: std::fmt::Display,
+        A::Error: oi_kit_inference_nn::MechanismError,
+        M::PolicyError: oi_kit_inference_nn::MechanismError,
+        M::Error: oi_kit_inference_nn::MechanismError,
         P::Resident: crate::ParameterProvider<B>,
         L: crate::RowLookupProvider<B>,
     {
-        self.validate_row_provider::<B, L>(&rows)?;
+        self.validate_row_provider::<B, L>(&rows)
+            .map_err(PreparedExecutionError::architecture)?;
         let (mut modules, residency, banks, _) = self.into_parts();
         if residency != crate::ParameterBankResidency::WithLayer {
-            return Err("selected banks are not resident with their layers".into());
+            return Err(PreparedExecutionError::architecture(
+                "selected banks are not resident with their layers",
+            ));
         }
         let providers = banks
             .into_iter()
             .map(|(id, bank)| bank.bind_resident().map(|p| (id, p)))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        let mut providers =
-            crate::RoutedBankProviders::new(providers).map_err(|e| e.to_string())?;
+            .map_err(PreparedExecutionError::architecture)?;
+        let mut providers = crate::RoutedBankProviders::new(providers)
+            .map_err(PreparedExecutionError::architecture)?;
         let auxiliary = providers
             .split_off(auxiliary_banks)
-            .map_err(|e| e.to_string())?;
+            .map_err(PreparedExecutionError::architecture)?;
         crate::construct_replicated_text_session_with_execution(
             modules.take_architecture(),
             modules.take_source_architecture(),
@@ -468,7 +460,7 @@ impl<A, P: RoutedBankBinding> PreparedRoutedTextArchitecture<A, P> {
             context,
         )
         .map(|session| (session, auxiliary))
-        .map_err(|e| e.to_string())
+        .map_err(PreparedExecutionError::session)
     }
     /// Constructs addressable execution and returns separately owned auxiliary banks.
     /// Native banks must cover the complete selected collection and share the admitted
@@ -496,7 +488,7 @@ impl<A, P: RoutedBankBinding> PreparedRoutedTextArchitecture<A, P> {
             >,
             Option<crate::RoutedBankProviders<P::Addressable<B, Bank, Movement>>>,
         ),
-        String,
+        PreparedExecutionError,
     >
     where
         B: oi_kit_inference_core::SubmissionBackend<
@@ -504,22 +496,27 @@ impl<A, P: RoutedBankBinding> PreparedRoutedTextArchitecture<A, P> {
             > + GroupedNeuralBackend,
         M: crate::ReplicatedTextSessionMechanisms<A, B>,
         A: crate::LayeredArchitecture<B, M::State> + crate::RoutedLayeredArchitecture<B, M::State>,
-        A::Error: std::fmt::Display,
-        M::PolicyError: std::fmt::Display,
-        M::Error: std::fmt::Display,
+        A::Error: oi_kit_inference_nn::MechanismError,
+        M::PolicyError: oi_kit_inference_nn::MechanismError,
+        M::Error: oi_kit_inference_nn::MechanismError,
         L: crate::RowLookupProvider<B>,
         Bank: AddressableGroupedBank<B>,
         Bank::Error: std::fmt::Display,
         Movement: IndexedMovement<B>,
         Movement::Error: std::fmt::Display,
     {
-        self.validate_row_provider::<B, L>(&rows)?;
+        self.validate_row_provider::<B, L>(&rows)
+            .map_err(PreparedExecutionError::architecture)?;
         let (mut modules, residency, banks, _) = self.into_parts();
         let crate::ParameterBankResidency::IndependentCache(options) = residency else {
-            return Err("selected banks are not independently addressable".into());
+            return Err(PreparedExecutionError::architecture(
+                "selected banks are not independently addressable",
+            ));
         };
         if native_banks.keys().ne(banks.keys()) {
-            return Err("materialized bank identities differ from selected banks".into());
+            return Err(PreparedExecutionError::architecture(
+                "materialized bank identities differ from selected banks",
+            ));
         }
         let mut native_banks = native_banks;
         let providers = banks
@@ -531,12 +528,12 @@ impl<A, P: RoutedBankBinding> PreparedRoutedTextArchitecture<A, P> {
                     .map(|p| (id, p))
             })
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        let mut providers =
-            crate::RoutedBankProviders::new(providers).map_err(|e| e.to_string())?;
+            .map_err(PreparedExecutionError::architecture)?;
+        let mut providers = crate::RoutedBankProviders::new(providers)
+            .map_err(PreparedExecutionError::architecture)?;
         let auxiliary = providers
             .split_off(auxiliary_banks)
-            .map_err(|e| e.to_string())?;
+            .map_err(PreparedExecutionError::architecture)?;
         crate::construct_replicated_text_session_with_execution(
             modules.take_architecture(),
             modules.take_source_architecture(),
@@ -550,7 +547,7 @@ impl<A, P: RoutedBankBinding> PreparedRoutedTextArchitecture<A, P> {
             context,
         )
         .map(|session| (session, auxiliary))
-        .map_err(|e| e.to_string())
+        .map_err(PreparedExecutionError::session)
     }
 }
 
@@ -589,7 +586,8 @@ pub trait RoutedStorage<B: GroupedNeuralBackend> {
     /// Native context and decoder for already selected rows.
     type RowBinding;
     /// Native storage binding failure.
-    type StorageError: std::fmt::Display + From<oi_kit_inference_core::parameters::ParameterError>;
+    type StorageError: oi_kit_inference_nn::MechanismError
+        + From<oi_kit_inference_core::parameters::ParameterError>;
 
     /// Supplies exact native row lookup capabilities.
     fn row_lookup_support(
@@ -681,7 +679,7 @@ pub fn bind_routed_providers<B: GroupedNeuralBackend, V: RoutedStorage<B>>(
         BTreeMap<RoutedBankId, (V::Bank, V::Movement)>,
         Option<V::Rows>,
     ),
-    PreparedExecutionError<V::StorageError>,
+    PreparedExecutionError,
 > {
     let prepared = crate::expert::prepare_addressable_bank_members(
         &selection.members,
@@ -690,20 +688,17 @@ pub fn bind_routed_providers<B: GroupedNeuralBackend, V: RoutedStorage<B>>(
         &visitor.row_lookup_support(),
         &visitor.bank_materializer(),
     )
-    .map_err(PreparedExecutionError::Binding)?;
-    let installed = prepared
-        .install::<crate::residency::ResidencyDriver<V::BankMechanisms>>(
-            visitor.bank_residency_context(),
-        )
-        .map_err(oi_kit_inference_core::BackendFailure::from_error)
-        .map_err(PreparedExecutionError::Binding)?;
+    .map_err(PreparedExecutionError::Backend)?;
+    let installed = prepared.install::<crate::residency::ResidencyDriver<V::BankMechanisms>>(
+        visitor.bank_residency_context(),
+    )?;
     use crate::{expert::ScopedParameterBank as _, row_lookup::BindLocalRows as _};
     let pool = V::Bank::from(installed);
     let rows = selection
         .bind_rows
         .then(|| V::Rows::bind_local_rows(&pool, &selection.rows, &visitor.row_binding()))
         .transpose()
-        .map_err(PreparedExecutionError::Backend)?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let banks = selection
         .banks
         .into_iter()
@@ -712,7 +707,9 @@ pub fn bind_routed_providers<B: GroupedNeuralBackend, V: RoutedStorage<B>>(
                 .map(|scope| (id, (scope, visitor.indexed_movement())))
         })
         .collect::<Result<_, _>>()
-        .map_err(|error| PreparedExecutionError::Backend(error.into()))?;
+        .map_err(|error| {
+            PreparedExecutionError::Backend(oi_kit_inference_core::BackendFailure::from(error))
+        })?;
     Ok((banks, rows))
 }
 
@@ -938,7 +935,7 @@ pub fn construct_selected_routed_session<B, S, A, P, V>(
         BoundRoutedSession<B, A, P, V::Mechanisms<A>, V>,
         PreparedTextSessionFacts,
     ),
-    PreparedExecutionError<V::StorageError>,
+    PreparedExecutionError,
 >
 where
     B: SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
@@ -960,8 +957,7 @@ where
             tier,
             prepared.row_lookups(),
             &visitor.row_lookup_support(),
-        )
-        .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?;
+        )?;
         bind_routed_providers(visitor, source, selection)?
     } else {
         (Default::default(), None)
@@ -974,11 +970,9 @@ where
                     "resident grouped weights received addressable banks".into(),
                 ));
             }
-            let (mut session, auxiliary) = prepared
-                .construct_resident_session::<B, _, V::Rows>(
-                    mechanisms, weights, rows, auxiliary, context,
-                )
-                .map_err(PreparedExecutionError::Architecture)?;
+            let (mut session, auxiliary) = prepared.construct_resident_session::<B, _, V::Rows>(
+                mechanisms, weights, rows, auxiliary, context,
+            )?;
             session
                 .install_bank_parameters([])
                 .map_err(parameter_binding_error)?;
@@ -988,8 +982,7 @@ where
             let (mut session, auxiliary) = prepared
                 .construct_addressable_session::<B, _, V::Bank, V::Movement, V::Rows>(
                     mechanisms, weights, banks, rows, auxiliary, context,
-                )
-                .map_err(PreparedExecutionError::Architecture)?;
+                )?;
             let mut members = Vec::new();
             for (_, bank) in
                 addressable_banks::<B, _, V::Bank>(&session.execution_strategy().provider().grouped)
@@ -1005,10 +998,10 @@ where
     Ok((session, facts))
 }
 
-fn parameter_binding_error<E>(
+fn parameter_binding_error(
     error: oi_kit_inference_core::parameters::ParameterError,
-) -> PreparedExecutionError<E> {
-    PreparedExecutionError::Binding(oi_kit_inference_core::BackendFailure::from_error(error))
+) -> PreparedExecutionError {
+    PreparedExecutionError::Backend(oi_kit_inference_core::BackendFailure::from(error))
 }
 
 /// Constructs routed composite execution and retains exact processor and admission facts.
@@ -1024,7 +1017,7 @@ pub fn construct_selected_routed_composite_session<B, S, A, P, Req, V>(
         BoundRoutedSession<B, A, P, V::Mechanisms<A>, V>,
         PreparedCompositeSessionFacts<A::AdmissionConfig>,
     ),
-    PreparedExecutionError<V::StorageError>,
+    PreparedExecutionError,
 >
 where
     B: SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
@@ -1242,7 +1235,8 @@ where
     /// Completed backend adapter.
     type Output;
     /// Backend binding failure.
-    type Error: std::fmt::Display + From<oi_kit_inference_core::parameters::ParameterError>;
+    type Error: oi_kit_inference_nn::MechanismError
+        + From<oi_kit_inference_core::parameters::ParameterError>;
 
     /// Records that validated dispatch is about to construct architecture modules.
     /// Configures native resources for the paired prediction extension.
@@ -1429,10 +1423,7 @@ pub fn construct_retained_routed_prediction<B, S, A, P, W, V, I>(
     provider_source: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     ingress: I,
     binding: super::PredictionBinding,
-) -> Result<
-    BoundRetainedRoutedPrediction<B, S, A, P, W, V, I>,
-    PreparedExecutionError<V::StorageError>,
->
+) -> Result<BoundRetainedRoutedPrediction<B, S, A, P, W, V, I>, PreparedExecutionError>
 where
     B: SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
         + oi_kit_inference_nn::BlockwiseAttentionBackend
@@ -1466,13 +1457,13 @@ where
                 selected, &workers,
             )
         })
-        .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     drop(context);
     let mechanisms = visitor.session_mechanisms(target_source);
     let residency = crate::speculative::prepare_prediction_residency::<A, B, V::Materializer, _>(
         &mut extension,
     )
-    .map_err(PreparedExecutionError::Backend)?;
+    .map_err(PreparedExecutionError::mechanism)?;
 
     let (session, facts) = construct_selected_routed_session(
         visitor,
@@ -1625,7 +1616,7 @@ pub fn construct_retained_composite_prediction<B, S, A, P, Req, W, V>(
     target_source: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     provider_source: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     binding: super::PredictionBinding,
-) -> Result<V::Published, PreparedExecutionError<V::StorageError>>
+) -> Result<V::Published, PreparedExecutionError>
 where
     B: SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
         + oi_kit_inference_nn::BlockwiseAttentionBackend

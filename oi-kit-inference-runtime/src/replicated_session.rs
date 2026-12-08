@@ -3,6 +3,7 @@
 #![allow(clippy::type_complexity)]
 
 use crate::bounded_execution::units::{BindBoundedPolicy, BindResidentPolicy};
+use crate::executable_binding::PreparedExecutionError;
 
 use oi_kit_inference_core::SubmissionBackend;
 
@@ -79,7 +80,7 @@ where
     type StateReport;
 
     /// Classified failure from the session mechanisms.
-    type Error: ClassifiedError;
+    type Error: ClassifiedError + 'static;
 
     /// Preserves a portable failure and its source at the session boundary.
     fn parameter_storage_error(error: oi_kit_inference_core::BackendFailure) -> Self::Error;
@@ -320,7 +321,7 @@ where
     A: LayeredArchitecture<B, Self::State>,
 {
     /// Shared failure type for resident and bounded runtime policies.
-    type PolicyError: ClassifiedError;
+    type PolicyError: ClassifiedError + 'static;
     /// Concrete policy that owns fully resident bound units.
     type ResidentPolicy: LayerwisePolicy<B, A::Unit, Error = Self::PolicyError>
         + BindResidentPolicy<B, A::Unit, Self::UnitStorage>;
@@ -335,7 +336,7 @@ where
     B: SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>,
 {
     /// Failure during resident or bounded traversal.
-    type PolicyError: ClassifiedError;
+    type PolicyError: ClassifiedError + 'static;
     /// Policy composed from the supplied native unit and storage operations.
     type Policy: LayerwisePolicy<B, U, Error = Self::PolicyError>
         + BindResidentPolicy<B, U, Self::UnitStorage>
@@ -1329,13 +1330,25 @@ pub enum PartitionedRuntimeConstructionError<
 > {
     /// Architecture, selection, task, or partition authority disagreed.
     #[error("partitioned runtime contract mismatch: {0}")]
-    Contract(String),
+    Contract(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// Architecture unit construction failed.
     #[error("partitioned runtime architecture construction failed: {0}")]
     Architecture(#[source] A),
     /// The concrete mechanism rejected materialization, state, or policy work.
     #[error("partitioned runtime mechanism failed: {0}")]
     Mechanism(#[source] M),
+}
+
+impl<A: oi_kit_inference_nn::MechanismError, M: oi_kit_inference_nn::MechanismError>
+    From<PartitionedRuntimeConstructionError<A, M>> for PreparedExecutionError
+{
+    fn from(error: PartitionedRuntimeConstructionError<A, M>) -> Self {
+        match error {
+            PartitionedRuntimeConstructionError::Architecture(error) => Self::mechanism(error),
+            PartitionedRuntimeConstructionError::Mechanism(error) => Self::mechanism(error),
+            contract => Self::architecture(contract),
+        }
+    }
 }
 
 /// Runs the reusable cold-path lifecycle for one exact partition.
@@ -1380,13 +1393,18 @@ where
     } = input;
     let invocations = match scope {
         PartitionedUnitScope::All => {
-            let map = architecture.execution_unit_storage_map().map_err(|error| {
-                PartitionedRuntimeConstructionError::Contract(error.to_string())
-            })?;
-            map.validate_layout(partition.unit_layout())
-                .map_err(|error| {
-                    PartitionedRuntimeConstructionError::Contract(error.to_string())
+            let map = architecture
+                .execution_unit_storage_map()
+                .map_err(|error| match error {
+                    crate::ArchitectureExecutionLayoutError::Architecture(error) => {
+                        PartitionedRuntimeConstructionError::Architecture(error)
+                    }
+                    crate::ArchitectureExecutionLayoutError::Layout(error) => {
+                        PartitionedRuntimeConstructionError::Contract(error.into())
+                    }
                 })?;
+            map.validate_layout(partition.unit_layout())
+                .map_err(|error| PartitionedRuntimeConstructionError::Contract(error.into()))?;
             map
         }
         PartitionedUnitScope::Owned => partition.invocations().clone(),
@@ -1398,7 +1416,7 @@ where
     }
     let task_partition =
         crate::plan_replicated_text_materialization_tasks(&tasks, invocations.storage_layout())
-            .map_err(|error| PartitionedRuntimeConstructionError::Contract(error.to_string()))?;
+            .map_err(|error| PartitionedRuntimeConstructionError::Contract(error.into()))?;
     let units = construct_units::<A, B, M::State>(&architecture, &invocations, context)
         .map_err(PartitionedRuntimeConstructionError::Architecture)?;
     let source_units = source_architecture
@@ -1406,11 +1424,16 @@ where
         .map(|source| {
             let source_map = source
                 .execution_unit_storage_map()
-                .map_err(|error| PartitionedRuntimeConstructionError::Contract(error.to_string()))?
+                .map_err(|error| match error {
+                    crate::ArchitectureExecutionLayoutError::Architecture(error) => {
+                        PartitionedRuntimeConstructionError::Architecture(error)
+                    }
+                    crate::ArchitectureExecutionLayoutError::Layout(error) => {
+                        PartitionedRuntimeConstructionError::Contract(error.into())
+                    }
+                })?
                 .select_invocations(invocations.logical_addresses())
-                .map_err(|error| {
-                    PartitionedRuntimeConstructionError::Contract(error.to_string())
-                })?;
+                .map_err(|error| PartitionedRuntimeConstructionError::Contract(error.into()))?;
             if source_map != invocations {
                 return Err(PartitionedRuntimeConstructionError::Contract(
                     "source parameter ownership differs from selected target".into(),
@@ -1424,7 +1447,7 @@ where
     let selected_state = local_state
         .map(|local| selected.state().for_partitioned_geometry(local))
         .transpose()
-        .map_err(|error| PartitionedRuntimeConstructionError::Contract(error.to_string()))?;
+        .map_err(|error| PartitionedRuntimeConstructionError::Contract(error.into()))?;
     let mut bindings = mechanisms
         .parameter_source()
         .map(|store| {
@@ -1509,17 +1532,6 @@ where
     })
 }
 
-/// Failure while consuming architecture authority into a rank-local runtime.
-#[derive(Debug, thiserror::Error)]
-pub enum PartitionedSessionPreparationError<E> {
-    /// Architecture, partition, selection, or payload authority disagreed.
-    #[error("partitioned session authority mismatch: {0}")]
-    Contract(String),
-    /// The rank-local runtime factory rejected the exact handoff.
-    #[error("partitioned session runtime factory failed: {0}")]
-    Factory(#[source] E),
-}
-
 /// Consumes exact architecture authority into a rank-local runtime and state.
 ///
 /// The selected realization, architecture, partition, communication manifest, and optional
@@ -1538,8 +1550,9 @@ pub fn prepare_partitioned_session_runtime<A, B, R, S, G, W, E, F>(
     output_selection: ReplicatedTextOutputSelection,
     context: &<B::Tensor as Tensor>::Context,
     factory: F,
-) -> Result<PreparedPartitionedSessionRuntime<R, S>, PartitionedSessionPreparationError<E>>
+) -> Result<PreparedPartitionedSessionRuntime<R, S>, PreparedExecutionError>
 where
+    E: Into<PreparedExecutionError>,
     B: NeuralBackend,
     S: RuntimeState<B>,
     A: LayeredArchitecture<B, S>,
@@ -1578,8 +1591,9 @@ pub fn prepare_partitioned_session_runtime_with_exclusions<A, B, R, S, G, W, E, 
     output_selection: ReplicatedTextOutputSelection,
     context: &<B::Tensor as Tensor>::Context,
     factory: F,
-) -> Result<PreparedPartitionedSessionRuntime<R, S>, PartitionedSessionPreparationError<E>>
+) -> Result<PreparedPartitionedSessionRuntime<R, S>, PreparedExecutionError>
 where
+    E: Into<PreparedExecutionError>,
     B: NeuralBackend,
     S: RuntimeState<B>,
     A: LayeredArchitecture<B, S>,
@@ -1594,13 +1608,13 @@ where
     selected.bind_cache_workers(&cache_workers);
     partition
         .validate_architecture::<B, S, A>(&architecture)
-        .map_err(|error| PartitionedSessionPreparationError::Contract(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = architecture
         .parameter_description(context)
-        .map_err(|error| PartitionedSessionPreparationError::Contract(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let mut tasks =
         partitioned_replicated_text_materialization_tasks(&selected, &parameters, &partition)
-            .map_err(|error| PartitionedSessionPreparationError::Contract(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
     tasks.retain(|task| !excluded_parameter_targets.contains(task.name()));
     if expected_tasks.is_some_and(|expected| expected != tasks) {
         let derived_names = tasks
@@ -1624,7 +1638,7 @@ where
                 .iter()
                 .find(|group| group.members().iter().any(|member| member.target() == name))
         });
-        return Err(PartitionedSessionPreparationError::Contract(format!(
+        return Err(PreparedExecutionError::architecture(format!(
             "precomputed local materialization tasks differ from consumed partition authority: expected {:?}, derived {:?}, first missing current group {parameter_group:?}, admitted group {partition_group:?}",
             expected_tasks
                 .expect("task proof was checked as present")
@@ -1644,16 +1658,12 @@ where
                 selected
                     .state()
                     .for_partitioned_geometry(partition_state)
-                    .map_err(|error| {
-                        PartitionedSessionPreparationError::Contract(error.to_string())
-                    })?,
+                    .map_err(PreparedExecutionError::architecture)?,
             ),
             Some(
                 partition_state
                     .prompt_cache_identity::<B, A>(&architecture, topology)
-                    .map_err(|error| {
-                        PartitionedSessionPreparationError::Contract(error.to_string())
-                    })?,
+                    .map_err(PreparedExecutionError::architecture)?,
             ),
         ),
         None => (SessionStateRealization::Stateless, None),
@@ -1670,16 +1680,16 @@ where
         &selected,
         context,
     )
-    .map_err(PartitionedSessionPreparationError::Factory)?;
+    .map_err(Into::into)?;
     match selected_state.state() {
         Some(local) if state.optional_layout() != Some(local.layout()) => {
-            return Err(PartitionedSessionPreparationError::Contract(
-                "partition runtime state differs from canonical local geometry".into(),
+            return Err(PreparedExecutionError::architecture(
+                "partition runtime state differs from canonical local geometry",
             ));
         }
         None if state.optional_layout().is_some() => {
-            return Err(PartitionedSessionPreparationError::Contract(
-                "stateless partition binding contains mutable state geometry".into(),
+            return Err(PreparedExecutionError::architecture(
+                "stateless partition binding contains mutable state geometry",
             ));
         }
         _ => {}
@@ -2000,7 +2010,7 @@ pub fn prepare_replicated_text_contract<A, B, S>(
     selected: SelectedReplicatedTextRealization,
     expected_prompt_cache_architecture_identity: &str,
     context: &<B::Tensor as Tensor>::Context,
-) -> Result<PreparedReplicatedTextContract, String>
+) -> Result<PreparedReplicatedTextContract, PreparedExecutionError>
 where
     B: NeuralBackend,
     S: RuntimeState<B>,
@@ -2030,7 +2040,7 @@ pub fn prepare_replicated_text_contract_with_addressable_parameters<'a, A, B, S>
     expected_prompt_cache_architecture_identity: &str,
     addressable_parameters: impl IntoIterator<Item = &'a str>,
     context: &<B::Tensor as Tensor>::Context,
-) -> Result<PreparedReplicatedTextContract, String>
+) -> Result<PreparedReplicatedTextContract, PreparedExecutionError>
 where
     B: NeuralBackend,
     S: RuntimeState<B>,
@@ -2042,12 +2052,14 @@ where
             source.block_refinement_geometry() != architecture.block_refinement_geometry()
         })
     {
-        return Err("cold text invocation geometry differs from constructed architecture".into());
+        return Err(PreparedExecutionError::architecture(
+            "cold text invocation geometry differs from constructed architecture",
+        ));
     }
     if selected.requirements().supports_chunked_prefill() && !A::supports_chunked_prefill() {
-        return Err(
-            "cold chunked-prefill declaration disagrees with constructed architecture".into(),
-        );
+        return Err(PreparedExecutionError::architecture(
+            "cold chunked-prefill declaration disagrees with constructed architecture",
+        ));
     }
     prepare_layered_text_contract_with_addressable_parameters::<A, B, S>(
         architecture,
@@ -2070,7 +2082,7 @@ pub fn prepare_block_refinement_contract<A, B, S>(
     expected_prompt_cache_architecture_identity: &str,
     addressable_parameters: impl IntoIterator<Item = impl AsRef<str>>,
     context: &<B::Tensor as Tensor>::Context,
-) -> Result<PreparedReplicatedTextContract, String>
+) -> Result<PreparedReplicatedTextContract, PreparedExecutionError>
 where
     B: NeuralBackend,
     S: RuntimeState<B>,
@@ -2081,7 +2093,9 @@ where
             source.refinement_geometry() != architecture.refinement_geometry()
         })
     {
-        return Err("cold block-refinement geometry differs from constructed architecture".into());
+        return Err(PreparedExecutionError::architecture(
+            "cold block-refinement geometry differs from constructed architecture",
+        ));
     }
     let names = addressable_parameters
         .into_iter()
@@ -2110,7 +2124,7 @@ pub fn prepare_layered_text_contract<A, B, S>(
     expected_prompt_cache_architecture_identity: &str,
     output_selection: ReplicatedTextOutputSelection,
     context: &<B::Tensor as Tensor>::Context,
-) -> Result<PreparedReplicatedTextContract, String>
+) -> Result<PreparedReplicatedTextContract, PreparedExecutionError>
 where
     B: NeuralBackend,
     S: RuntimeState<B>,
@@ -2137,7 +2151,7 @@ pub fn prepare_layered_text_contract_with_addressable_parameters<'a, A, B, S>(
     output_selection: ReplicatedTextOutputSelection,
     addressable_parameters: impl IntoIterator<Item = &'a str>,
     context: &<B::Tensor as Tensor>::Context,
-) -> Result<PreparedReplicatedTextContract, String>
+) -> Result<PreparedReplicatedTextContract, PreparedExecutionError>
 where
     B: NeuralBackend,
     S: RuntimeState<B>,
@@ -2148,22 +2162,23 @@ where
         .into_iter()
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
-    validate_selected_state(&selected)?;
+    validate_selected_state(&selected).map_err(PreparedExecutionError::architecture)?;
     validate_architecture_geometry::<A, B, S>(architecture, &selected)?;
     if let Some(source) = source_architecture {
         validate_architecture_geometry::<A, B, S>(source, &selected)?;
     }
     let has_transform = selected.uses_weight_transform();
     if has_transform != source_architecture.is_some() {
-        return Err(
-            "selected transform tasks and source-format architecture ownership disagree".into(),
-        );
+        return Err(PreparedExecutionError::architecture(
+            "selected transform tasks and source-format architecture ownership disagree",
+        ));
     }
     let validate_parameters = |architecture: &A, selected_formats| {
         let description = architecture
             .parameter_description(context)
-            .map_err(|error| error.to_string())?;
+            .map_err(PreparedExecutionError::mechanism)?;
         validate_architecture_parameters(&description, &selected, selected_formats)
+            .map_err(PreparedExecutionError::architecture)
     };
     if let Some(source) = source_architecture {
         validate_parameters(source, false)?;
@@ -2173,12 +2188,13 @@ where
         &selected,
         constructed_companions,
         &mut addressable_parameters,
-    )?;
+    )
+    .map_err(PreparedExecutionError::architecture)?;
     let state = PartitionState::new(selected.state().layout().clone(), 0)
-        .map_err(|error| error.to_string())?;
+        .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_identity = state
         .prompt_cache_identity::<B, A>(architecture, Default::default())
-        .map_err(|error| error.to_string())?;
+        .map_err(PreparedExecutionError::architecture)?;
     if prompt_cache_identity.architecture_fingerprint()
         != expected_prompt_cache_architecture_identity
         || prompt_cache_identity.layer_count() != selected.state().layout().len()
@@ -2186,7 +2202,9 @@ where
         || prompt_cache_identity.global_layer_end() != selected.state().layout().len()
         || prompt_cache_identity.topology() != &Default::default()
     {
-        return Err("architecture prompt-cache identity differs from selection".into());
+        return Err(PreparedExecutionError::architecture(
+            "architecture prompt-cache identity differs from selection",
+        ));
     }
     Ok(PreparedReplicatedTextContract {
         selected,
@@ -2403,7 +2421,14 @@ where
     selected.bind_cache_workers(&cache_workers);
     let invocations = architecture
         .execution_unit_storage_map()
-        .map_err(|error| ReplicatedTextSessionError::Contract(error.to_string()))?;
+        .map_err(|error| match error {
+            crate::ArchitectureExecutionLayoutError::Architecture(error) => {
+                ReplicatedTextSessionError::Architecture(error)
+            }
+            crate::ArchitectureExecutionLayoutError::Layout(error) => {
+                ReplicatedTextSessionError::Contract(error.to_string())
+            }
+        })?;
     invocations
         .validate_layout(selected.requirements().execution_units())
         .map_err(|error| ReplicatedTextSessionError::Contract(error.to_string()))?;
@@ -2414,7 +2439,14 @@ where
         .map(|source| {
             let source_map = source
                 .execution_unit_storage_map()
-                .map_err(|error| ReplicatedTextSessionError::Contract(error.to_string()))?;
+                .map_err(|error| match error {
+                    crate::ArchitectureExecutionLayoutError::Architecture(error) => {
+                        ReplicatedTextSessionError::Architecture(error)
+                    }
+                    crate::ArchitectureExecutionLayoutError::Layout(error) => {
+                        ReplicatedTextSessionError::Contract(error.to_string())
+                    }
+                })?;
             if source_map != invocations {
                 return Err(ReplicatedTextSessionError::Contract(
                     "source parameter ownership differs from selected target".into(),
@@ -5608,7 +5640,7 @@ where
 fn validate_architecture_geometry<A, B, S>(
     architecture: &A,
     selected: &SelectedReplicatedTextRealization,
-) -> Result<(), String>
+) -> Result<(), PreparedExecutionError>
 where
     B: NeuralBackend,
     S: RuntimeState<B>,
@@ -5618,28 +5650,41 @@ where
     let requirements = selected.requirements();
     let graph = architecture
         .execution_graph()
-        .map_err(|error| error.to_string())?;
+        .map_err(PreparedExecutionError::mechanism)?;
     if &graph != requirements.execution_graph() {
-        return Err("architecture execution graph differs from selection".into());
+        return Err(PreparedExecutionError::architecture(
+            "architecture execution graph differs from selection",
+        ));
     }
     let units = architecture
         .execution_unit_layout()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| match error {
+            crate::ArchitectureExecutionLayoutError::Architecture(error) => {
+                PreparedExecutionError::mechanism(error)
+            }
+            crate::ArchitectureExecutionLayoutError::Layout(error) => {
+                PreparedExecutionError::architecture(error)
+            }
+        })?;
     if &units != requirements.execution_units() {
-        return Err("architecture execution-unit layout differs from selection".into());
+        return Err(PreparedExecutionError::architecture(
+            "architecture execution-unit layout differs from selection",
+        ));
     }
     for group in 0..graph.groups().len() {
         if architecture.group_transport(group) != requirements.group_transports()[group] {
-            return Err(format!(
+            return Err(PreparedExecutionError::architecture(format!(
                 "architecture execution group {group} differs from selection"
-            ));
+            )));
         }
     }
     let layout = architecture
         .state_layout()
-        .map_err(|error| error.to_string())?;
+        .map_err(PreparedExecutionError::mechanism)?;
     if &layout != selected.state().layout() {
-        return Err("architecture state layout differs from selection".into());
+        return Err(PreparedExecutionError::architecture(
+            "architecture state layout differs from selection",
+        ));
     }
     Ok(())
 }

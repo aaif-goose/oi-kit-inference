@@ -127,6 +127,16 @@ The device pool charges each sealed allocation once across rank-local catalogs, 
 
 MLX settles the device-to-host copies and reclaims their terminal submission records on the submitting thread. Those records retain the native transfer allocation even after the copy event completes. In the reverse direction, Metal copies into an independent device array sized for the tensor payload. This lets the page-rounded host transfer buffer be released when its transfer and host owners finish. [MLX cache transfers](../oi-kit-inference-backend-mlx/src/backend/runtime/cache/native.rs) · [Native host transfer implementation](../safemlx-sys/src/mlx-c/patches/mlx-host-transfer-buffer.patch)
 
+## Model load failures
+
+Direct and planned loading use the core `ModelLoadError` contract. Placement,
+materialization, and installation retain the mechanism's `BackendFailureKind`
+and error source. Portable selection, source preparation, and construction
+report their own causes. Architecture visitors and the runtime exchange a
+single `PreparedExecutionError` across ordinary, routed, partitioned, and
+prediction construction. The facade exposes the core result through
+`LoadedModelLoadError::Load` and adds tokenizer and text metadata failures.
+
 ## Follow one operator from a loaded model to Metal
 
 1. **Load the selected session.** The facade's selected plan calls `realize_text`. The portable model loader installs the prepared text driver and returns a model with its tokenizer and generation configuration. [Selected plan](../oi-kit-inference/src/api/prepared.rs) · [Session installation](../oi-kit-inference/src/runtime/model_loading.rs)

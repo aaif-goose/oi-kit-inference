@@ -202,7 +202,7 @@ impl oi_kit_inference_core::automatic::ExecutionPlanNativeFactory for CandleBack
             ));
         }
         self.open()
-            .map_err(|error| planning_error("open_candle_device", error))
+            .map_err(|error| AutomaticPlanningError::backend("open_candle_device", error))
     }
 
     fn open_draft<D: 'static, P: 'static>(
@@ -219,13 +219,13 @@ impl oi_kit_inference_core::automatic::ExecutionPlanNativeFactory for CandleBack
         }
         target
             .check_healthy()
-            .map_err(|error| planning_error("open_candle_draft", error))?;
+            .map_err(|error| AutomaticPlanningError::backend("open_candle_draft", error))?;
         let device = self.placement.device_plan();
         let draft = self.draft_placement(placement.execution_device(&device))?;
         let context = match placement {
             DraftPlacementPlan::Target => target.clone(),
             DraftPlacementPlan::Device { .. } => CandleContext::open(&draft.device_plan())
-                .map_err(|error| planning_error("open_candle_draft", error))?,
+                .map_err(|error| AutomaticPlanningError::backend("open_candle_draft", error))?,
             _ => {
                 return Err(AutomaticPlanningError::Unsupported {
                     reason: "unsupported draft placement".into(),
@@ -264,19 +264,14 @@ impl<P: 'static> oi_kit_inference_core::automatic::DraftBindingResources for Can
     fn finish_binding(self, payload: P) -> Result<Self::Resources, AutomaticPlanningError> {
         let payload = crate::device::CandleSettlement::new(&self.context, payload)
             .finish()
-            .map_err(|error| planning_error("complete_candle_draft_load", error))?;
+            .map_err(|error| {
+                AutomaticPlanningError::backend("complete_candle_draft_load", error)
+            })?;
         Ok(
             oi_kit_inference_core::eager_completion::EagerRetainedPayload::new(
                 payload,
                 self.context,
             ),
         )
-    }
-}
-
-fn planning_error(operation: &'static str, error: BackendFailure) -> AutomaticPlanningError {
-    AutomaticPlanningError::Backend {
-        operation,
-        message: error.to_string(),
     }
 }

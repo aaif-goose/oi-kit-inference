@@ -152,6 +152,21 @@ pub enum PartitionRankError<A, M, C> {
     CommunicationContract(#[from] PartitionExecutionError),
 }
 
+impl<A, M, C> From<PartitionRankError<A, M, C>> for super::PreparedExecutionError
+where
+    A: oi_kit_inference_nn::MechanismError,
+    M: oi_kit_inference_nn::MechanismError,
+    C: oi_kit_inference_nn::MechanismError,
+{
+    fn from(error: PartitionRankError<A, M, C>) -> Self {
+        match error {
+            PartitionRankError::Runtime(error) => error.into(),
+            PartitionRankError::Communication(error) => Self::mechanism(error),
+            contract => Self::architecture(contract),
+        }
+    }
+}
+
 /// Owns selected facts and the native inputs until the portable session is constructed.
 pub struct PartitionRankPreparation<B, M, C>
 where

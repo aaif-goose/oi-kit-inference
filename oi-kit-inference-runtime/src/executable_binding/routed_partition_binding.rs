@@ -1,5 +1,6 @@
 //! Typed routed partition and its selected storage and execution authority.
 
+use crate::executable_binding::PreparedExecutionError;
 mod assembly;
 mod visitor;
 use assembly::{construct_routed_partition, BoundRoutedPartition};
@@ -11,7 +12,6 @@ use crate::{ArchitecturePartition, LocalModelLayout, PipelinePartitionArchitectu
 use oi_kit_inference_core::communication::CommunicationManifest;
 
 use super::{
-    dense_partition::DenseDecoderPartitionedDispatchError,
     partition_executors::PreparedRoutedExecutionHandoff,
     routed_partition::{
         PartitionBankBinding, PartitionBankPlan, PartitionBankSelection, PreparedPartitionBanks,
@@ -125,15 +125,12 @@ where
     }
 
     /// Consumes this exact routed admission into a rank-local runtime factory handoff.
-    fn prepare_session_runtime<S, R, FactoryError, F>(
+    fn prepare_session_runtime<S, R, F>(
         self,
         topology: oi_kit_inference_core::cache::PromptCacheTopology,
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         factory: F,
-    ) -> Result<
-        crate::PreparedPartitionedSessionRuntime<R, S>,
-        crate::PartitionedSessionPreparationError<FactoryError>,
-    >
+    ) -> Result<crate::PreparedPartitionedSessionRuntime<R, S>, PreparedExecutionError>
     where
         S: crate::LayerRuntimeState<B>,
         A: crate::LayeredArchitecture<B, S>,
@@ -145,7 +142,7 @@ where
             &crate::SelectedReplicatedTextRealization,
             PreparedRoutedExecutionHandoff,
             &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-        ) -> Result<(R, S), FactoryError>,
+        ) -> Result<(R, S), PreparedExecutionError>,
     {
         let Self {
             architecture,
@@ -167,34 +164,20 @@ where
         } = self;
         let parameters = architecture
             .parameter_description(context)
-            .map_err(|error| {
-                crate::PartitionedSessionPreparationError::Contract(error.to_string())
-            })?;
-        crate::validate_retained_parameter_layout(&parameters, &layout).map_err(|error| {
-            crate::PartitionedSessionPreparationError::Contract(error.to_string())
-        })?;
+            .map_err(PreparedExecutionError::mechanism)?;
+        crate::validate_retained_parameter_layout(&parameters, &layout)
+            .map_err(PreparedExecutionError::architecture)?;
         if let Some((source, source_layout)) = source_architecture.as_ref() {
-            let source_parameters = source.parameter_description(context).map_err(|error| {
-                crate::PartitionedSessionPreparationError::Contract(error.to_string())
-            })?;
-            crate::validate_transform_parameter_space(&source_parameters, &parameters).map_err(
-                |error| crate::PartitionedSessionPreparationError::Contract(error.to_string()),
-            )?;
-            crate::validate_retained_parameter_layout(&source_parameters, source_layout).map_err(
-                |error| crate::PartitionedSessionPreparationError::Contract(error.to_string()),
-            )?;
+            let source_parameters = source
+                .parameter_description(context)
+                .map_err(PreparedExecutionError::mechanism)?;
+            crate::validate_transform_parameter_space(&source_parameters, &parameters)
+                .map_err(PreparedExecutionError::architecture)?;
+            crate::validate_retained_parameter_layout(&source_parameters, source_layout)
+                .map_err(PreparedExecutionError::architecture)?;
         }
         let excluded = excluded.iter().map(String::as_str).collect();
-        crate::prepare_partitioned_session_runtime_with_exclusions::<
-            _,
-            B,
-            _,
-            S,
-            _,
-            _,
-            FactoryError,
-            _,
-        >(
+        crate::prepare_partitioned_session_runtime_with_exclusions::<_, B, _, S, _, _, _, _>(
             architecture,
             base,
             partition,
@@ -237,8 +220,6 @@ where
 {
     /// Completed backend binding.
     type Output;
-    /// Backend binding failure.
-    type Error;
 
     /// Binds composite ingress to the shared routed execution schedule.
     /// Without a processor selection only native text ingress is admitted.
@@ -247,7 +228,7 @@ where
         prepared: PreparedRoutedPartitionedArchitecture<B, A, G, A::Boundary, Bank>,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
         processor: Option<crate::SelectedProcessorExecution>,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: PipelinePartitionArchitecture<B, S>
             + crate::ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>
@@ -266,7 +247,7 @@ where
         _target_source: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
         _provider_source: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
         _binding: super::PredictionBinding,
-    ) -> Result<Self::Output, DenseDecoderPartitionedDispatchError<Self::Error>>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         Self: Sized,
         B: oi_kit_inference_nn::BlockwiseAttentionBackend + oi_kit_inference_nn::HyperNeuralBackend,
@@ -278,7 +259,7 @@ where
         G: 'static,
         P: crate::speculative::PreparedRoutedPrediction<B, A>,
     {
-        Err(DenseDecoderPartitionedDispatchError::Architecture(
+        Err(PreparedExecutionError::Architecture(
             "retained partitioned prediction binding is unavailable".into(),
         ))
     }
@@ -294,7 +275,7 @@ where
             Bank,
         >,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: PipelinePartitionArchitecture<B, S>
             + crate::ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>
@@ -316,8 +297,6 @@ where
 {
     /// Completed backend binding.
     type Output;
-    /// Backend binding failure.
-    type Error;
 
     /// Receives one routed target after architecture-owned extension pairing.
     fn visit<A, G>(
@@ -331,7 +310,7 @@ where
         >,
         extension: <A as crate::speculative::PredictionTarget<B>>::Extension<M>,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: PipelinePartitionArchitecture<B, S>
             + crate::ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>

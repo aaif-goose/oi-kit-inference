@@ -678,9 +678,26 @@ impl NativeParameterUnitBinding<CandleNeuralBackend> for CandleContext {
     }
 }
 
+impl oi_kit_inference_nn::ClassifiedError for ParameterReadError {
+    fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
+        use oi_kit_inference_nn::BackendFailureKind;
+        match self {
+            Self::Binding(error) => error.kind(),
+            Self::Tensor(error) => error.kind(),
+            Self::Store(error) => error.failure_kind(),
+            Self::Residency(error) => error.failure_kind(),
+            Self::Retention(error) => error.failure_kind(),
+            Self::Resources(_) => BackendFailureKind::InvalidInput,
+        }
+    }
+}
+
 impl From<ParameterReadError> for BackendFailure {
     fn from(error: ParameterReadError) -> Self {
-        Self::from_error(error)
+        match error {
+            ParameterReadError::Binding(failure) => failure,
+            error => Self::classified(error),
+        }
     }
 }
 

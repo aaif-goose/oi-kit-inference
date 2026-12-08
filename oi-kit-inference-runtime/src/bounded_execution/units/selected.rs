@@ -217,7 +217,8 @@ where
     D: DerefMut<Target = BoundedDenseRun<N::Residency>>,
     E: From<BackendFailure>
         + Into<oi_kit_inference_nn::Error>
-        + oi_kit_inference_nn::ClassifiedError,
+        + oi_kit_inference_nn::ClassifiedError
+        + 'static,
 {
     type Lease = SelectedUnitLease<R::Lease, L>;
     type Error = E;

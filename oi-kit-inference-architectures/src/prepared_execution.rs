@@ -80,9 +80,9 @@ pub struct PreparedConstructionBranch<S, C> {
 }
 
 impl<S, C> PreparedConstructionBranch<S, C> {
-    fn partition_resources<E>(
+    fn partition_resources(
         &mut self,
-    ) -> Result<PreparedPartitionResources<C>, PreparedExecutionError<E>> {
+    ) -> Result<PreparedPartitionResources<C>, PreparedExecutionError> {
         Ok(PreparedPartitionResources::new(
             self.communication
                 .take()
@@ -98,20 +98,17 @@ impl<S, C> PreparedConstructionBranch<S, C> {
 /// This trait is sealed. Backend authors supply visitors to the route values;
 /// they do not implement selected-execution orchestration.
 #[doc(hidden)]
-pub trait PreparedExecutionRoute<S, C, E, F>: sealed::Sealed {
+pub trait PreparedExecutionRoute<S, C, E>: sealed::Sealed {
     /// Consumes a branch whose common source and communication contracts are checked.
     fn construct(
         self,
         branch: PreparedConstructionBranch<S, C>,
-    ) -> Result<E, PreparedExecutionError<F>>;
+    ) -> Result<E, PreparedExecutionError>;
 }
 
 impl sealed::Sealed for Unavailable {}
-impl<S, C, E, F> PreparedExecutionRoute<S, C, E, F> for Unavailable {
-    fn construct(
-        self,
-        _: PreparedConstructionBranch<S, C>,
-    ) -> Result<E, PreparedExecutionError<F>> {
+impl<S, C, E> PreparedExecutionRoute<S, C, E> for Unavailable {
+    fn construct(self, _: PreparedConstructionBranch<S, C>) -> Result<E, PreparedExecutionError> {
         Err(PreparedExecutionError::UnavailableExecution)
     }
 }
@@ -127,17 +124,17 @@ impl PreparedExecutableDiscovery for PreparedModelDiscovery {
     }
 }
 
-impl<C, R, T, X, PD, PT, PX, RX, E, F>
-    PreparedExecutableConstruction<C, E, F, PreparedExecutionRoutes<R, T, X, PD, PT, PX, RX>>
+impl<C, R, T, X, PD, PT, PX, RX, E>
+    PreparedExecutableConstruction<C, E, PreparedExecutionRoutes<R, T, X, PD, PT, PX, RX>>
     for PreparedModelSources
 where
-    R: PreparedExecutionRoute<oi_kit_inference_runtime::SelectedReplicatedTextRealization, C, E, F>,
-    T: PreparedExecutionRoute<crate::SelectedRoutedTextRealization, C, E, F>,
-    X: PreparedExecutionRoute<crate::replicated_text::SelectedCompositeTextRealization, C, E, F>,
-    PD: PreparedExecutionRoute<SelectedDensePartitionedExecution, C, E, F>,
-    PT: PreparedExecutionRoute<SelectedRoutedPartitionedExecution, C, E, F>,
-    PX: PreparedExecutionRoute<SelectedCompositePartitionedExecution, C, E, F>,
-    RX: PreparedExecutionRoute<crate::lfm3::vision::PreparedVlRankGraph, C, E, F>,
+    R: PreparedExecutionRoute<oi_kit_inference_runtime::SelectedReplicatedTextRealization, C, E>,
+    T: PreparedExecutionRoute<crate::SelectedRoutedTextRealization, C, E>,
+    X: PreparedExecutionRoute<crate::replicated_text::SelectedCompositeTextRealization, C, E>,
+    PD: PreparedExecutionRoute<SelectedDensePartitionedExecution, C, E>,
+    PT: PreparedExecutionRoute<SelectedRoutedPartitionedExecution, C, E>,
+    PX: PreparedExecutionRoute<SelectedCompositePartitionedExecution, C, E>,
+    RX: PreparedExecutionRoute<crate::lfm3::vision::PreparedVlRankGraph, C, E>,
 {
     type Processor = PreparedProcessor;
     type Discovery = PreparedModelDiscovery;
@@ -151,10 +148,10 @@ where
         PreparedExecutablePlan<
             Self::Processor,
             Self::Discovery,
-            impl FnOnce(Option<C>) -> Result<E, PreparedExecutionError<F>>
-                + use<C, R, T, X, PD, PT, PX, RX, E, F>,
+            impl FnOnce(Option<C>) -> Result<E, PreparedExecutionError>
+                + use<C, R, T, X, PD, PT, PX, RX, E>,
         >,
-        PreparedExecutionError<F>,
+        PreparedExecutionError,
     > {
         let discovery = self.prepare_discovery(observation, capture);
         let (selected, mut graph, vl_rank) = self.into_parts();
@@ -162,7 +159,7 @@ where
         let topology = selected.execution().parallel_topology().unwrap_or(
             ParallelTopology::new(1, 1, 1, 1)
                 .and_then(|topology| ParallelRankTopology::new(topology, 0))
-                .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?,
+                .map_err(PreparedExecutionError::architecture)?,
         );
         let retained_prediction = match (&retained_construction, selected.prediction_realization())
         {
@@ -260,7 +257,7 @@ where
                     capability: crate::prediction_extension::prediction_extension_capability(
                         extension,
                     )
-                    .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?,
+                    .map_err(PreparedExecutionError::architecture)?,
                     topology,
                     residency: selected.text_realization().residency(),
                 })
@@ -311,14 +308,14 @@ where
         };
         let target = graph
             .execution_target(selected.text_realization().requirements())
-            .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let extension_sources = graph
             .extension()
             .map(|source| source.source_keys().into_iter().collect())
             .unwrap_or_default();
         let inspection = graph.into_inspection();
         let source = crate::preparation::prepared_floating_state_dtype_source(&inspection)
-            .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let expected_dtype = selected.text_realization().state().floating_dtype();
         let mut context = BranchContext {
             retained_construction,
@@ -375,25 +372,25 @@ impl<C> BranchContext<C> {
     }
 }
 
-struct ConstructionDispatcher<R, T, X, PD, PT, PX, RX, C, E, F> {
+struct ConstructionDispatcher<R, T, X, PD, PT, PX, RX, C, E> {
     routes: PreparedExecutionRoutes<R, T, X, PD, PT, PX, RX>,
     context: BranchContext<C>,
-    marker: std::marker::PhantomData<fn() -> (E, F)>,
+    marker: std::marker::PhantomData<fn() -> E>,
 }
 
-impl<R, T, X, PD, PT, PX, RX, C, E, F> SelectedExecutionDispatcher
-    for ConstructionDispatcher<R, T, X, PD, PT, PX, RX, C, E, F>
+impl<R, T, X, PD, PT, PX, RX, C, E> SelectedExecutionDispatcher
+    for ConstructionDispatcher<R, T, X, PD, PT, PX, RX, C, E>
 where
-    R: PreparedExecutionRoute<oi_kit_inference_runtime::SelectedReplicatedTextRealization, C, E, F>,
-    T: PreparedExecutionRoute<crate::SelectedRoutedTextRealization, C, E, F>,
-    X: PreparedExecutionRoute<crate::replicated_text::SelectedCompositeTextRealization, C, E, F>,
-    PD: PreparedExecutionRoute<SelectedDensePartitionedExecution, C, E, F>,
-    PT: PreparedExecutionRoute<SelectedRoutedPartitionedExecution, C, E, F>,
-    PX: PreparedExecutionRoute<SelectedCompositePartitionedExecution, C, E, F>,
-    RX: PreparedExecutionRoute<crate::lfm3::vision::PreparedVlRankGraph, C, E, F>,
+    R: PreparedExecutionRoute<oi_kit_inference_runtime::SelectedReplicatedTextRealization, C, E>,
+    T: PreparedExecutionRoute<crate::SelectedRoutedTextRealization, C, E>,
+    X: PreparedExecutionRoute<crate::replicated_text::SelectedCompositeTextRealization, C, E>,
+    PD: PreparedExecutionRoute<SelectedDensePartitionedExecution, C, E>,
+    PT: PreparedExecutionRoute<SelectedRoutedPartitionedExecution, C, E>,
+    PX: PreparedExecutionRoute<SelectedCompositePartitionedExecution, C, E>,
+    RX: PreparedExecutionRoute<crate::lfm3::vision::PreparedVlRankGraph, C, E>,
 {
     type Output = E;
-    type Error = PreparedExecutionError<F>;
+    type Error = PreparedExecutionError;
     fn replicated(
         self,
         selected: oi_kit_inference_runtime::SelectedReplicatedTextRealization,
@@ -442,43 +439,5 @@ where
         self.routes
             .partitioned_composite
             .construct(self.context.branch(selected))
-    }
-}
-
-fn replicated_error<E>(
-    error: crate::replicated_text::ReplicatedTextDispatchError<E>,
-) -> PreparedExecutionError<E> {
-    use crate::replicated_text::ReplicatedTextDispatchError::*;
-    match error {
-        Backend(error) => PreparedExecutionError::Backend(error),
-        Architecture(error) => PreparedExecutionError::Architecture(error),
-        Ineligible(error) => PreparedExecutionError::Architecture(error.to_string()),
-    }
-}
-fn routed_error<E>(
-    error: crate::routed_text::RoutedTextDispatchError<E>,
-) -> PreparedExecutionError<E> {
-    use crate::routed_text::RoutedTextDispatchError::*;
-    match error {
-        Backend(error) => PreparedExecutionError::Backend(error),
-        Architecture(error) => PreparedExecutionError::Architecture(error),
-    }
-}
-fn partitioned_error<E>(
-    error: crate::partitioned_execution::DenseDecoderPartitionedDispatchError<E>,
-) -> PreparedExecutionError<E> {
-    use crate::partitioned_execution::DenseDecoderPartitionedDispatchError::*;
-    match error {
-        Visitor(error) => PreparedExecutionError::Backend(error),
-        Architecture(error) => PreparedExecutionError::Architecture(error),
-    }
-}
-fn composite_partitioned_error<E>(
-    error: crate::composite_partitioned::CompositePartitionPreparationError<E>,
-) -> PreparedExecutionError<E> {
-    use crate::composite_partitioned::CompositePartitionPreparationError::*;
-    match error {
-        Visitor(error) => PreparedExecutionError::Backend(error),
-        Architecture(error) => PreparedExecutionError::Architecture(error),
     }
 }

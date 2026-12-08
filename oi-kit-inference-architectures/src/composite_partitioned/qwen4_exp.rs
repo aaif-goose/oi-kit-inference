@@ -9,10 +9,6 @@ use crate::qwen4_exp::{
 
 type GatedPlan = crate::ExpertRealizationPlan<oi_kit_inference_nn::GroupedGatedProductSpec>;
 
-fn invalid<E>(error: impl std::fmt::Display) -> CompositePartitionPreparationError<E> {
-    CompositePartitionPreparationError::Architecture(error.to_string())
-}
-
 /// The target authors exact recurrent/GQA/expert selections; shared vision
 /// placement supplies its independent heads and merger channels. The resulting
 /// description retains this authority rather than reconstructing it at binding.
@@ -75,7 +71,7 @@ impl PreparedConditionalPartition {
         self,
         context: &<B::Tensor as Tensor>::Context,
         visitor: V,
-    ) -> Result<V::Output, CompositePartitionPreparationError<V::Error>>
+    ) -> Result<V::Output, PreparedExecutionError>
     where
         B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
             + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -85,13 +81,13 @@ impl PreparedConditionalPartition {
             + oi_kit_inference_runtime::RuntimeAppendStreams<B>,
         V: AuthoritativeCompositePartitionVisitor<B, S, crate::SelectedRoutedBank>,
     {
-        let prepared = self.prepare::<B, S, V::Error>(context)?;
+        let prepared = self.prepare::<B, S>(context)?;
         visitor
             .visit(prepared.into_binding::<B, S>())
-            .map_err(CompositePartitionPreparationError::Visitor)
+            .map_err(Into::into)
     }
 
-    fn prepare<B, S, E>(
+    fn prepare<B, S>(
         self,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<
@@ -100,7 +96,7 @@ impl PreparedConditionalPartition {
             TargetTensorPartition,
             <ConditionalModel<B> as PartitionedLayeredArchitecture<B, S>>::Boundary,
         >,
-        CompositePartitionPreparationError<E>,
+        PreparedExecutionError,
     >
     where
         B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
@@ -118,11 +114,13 @@ impl PreparedConditionalPartition {
         let selected = self.selected().clone();
         let rank = selected.requirements().topology();
         let SelectedCompositeTextRealization::Routed { execution, .. } = selected.base() else {
-            return Err(invalid(
+            return Err(PreparedExecutionError::architecture(
                 "Flash-Next conditional partition lost its routed selection",
             ));
         };
-        let bound = target.selected_bound_spec(execution).map_err(invalid)?;
+        let bound = target
+            .selected_bound_spec(execution)
+            .map_err(PreparedExecutionError::architecture)?;
         let mut vision = ingress.vision().config().clone();
         vision.linear_formats.clear();
         let text = execution.text();
@@ -136,14 +134,15 @@ impl PreparedConditionalPartition {
                 .vision()
                 .scopes()
                 .with_formats(vision)
-                .map_err(invalid)?,
+                .map_err(PreparedExecutionError::architecture)?,
         );
-        let (tensor, parameters, layout, experts) =
-            local_geometry(&bound, &ingress, &vision, rank).map_err(invalid)?;
-        let state = selected
-            .requirements()
-            .state()
-            .ok_or_else(|| invalid("Flash-Next conditional partition has no target state"))?;
+        let (tensor, parameters, layout, experts) = local_geometry(&bound, &ingress, &vision, rank)
+            .map_err(PreparedExecutionError::architecture)?;
+        let state = selected.requirements().state().ok_or_else(|| {
+            PreparedExecutionError::architecture(
+                "Flash-Next conditional partition has no target state",
+            )
+        })?;
         let mut architecture = ConditionalKernel::<B>::new_partitioned(
             bound,
             tensor.clone(),
@@ -154,11 +153,13 @@ impl PreparedConditionalPartition {
             state,
             context,
         )
-        .map_err(invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
         architecture = architecture
             .with_expert_realization(&experts)
-            .map_err(invalid)?;
-        let boundary = architecture.target_boundary_schema().map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
+        let boundary = architecture
+            .target_boundary_schema()
+            .map_err(PreparedExecutionError::architecture)?;
         let partition = ArchitecturePartition::from_description(
             &parameters,
             selected
@@ -172,25 +173,26 @@ impl PreparedConditionalPartition {
             tensor,
             boundary,
         )
-        .map_err(invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
         if partition.state() != selected.requirements().state() {
-            return Err(invalid(
+            return Err(PreparedExecutionError::architecture(
                 "constructed Flash-Next conditional state differs from cold admission",
             ));
         }
         let source_architecture = if execution.text().uses_weight_transform() {
             let source_vision = ingress.vision().scopes().clone();
             let (source_tensor, source_parameters, source_layout, source_experts) =
-                local_geometry(&source_bound, &ingress, &source_vision, rank).map_err(invalid)?;
+                local_geometry(&source_bound, &ingress, &source_vision, rank)
+                    .map_err(PreparedExecutionError::architecture)?;
             if oi_kit_inference_runtime::derive_partitioned_transform_source_layout(
                 &source_parameters,
                 &parameters,
                 rank,
             )
-            .map_err(|error| invalid(error.to_string()))?
+            .map_err(PreparedExecutionError::architecture)?
                 != source_layout
             {
-                return Err(invalid(
+                return Err(PreparedExecutionError::architecture(
                     "Flash-Next conditional transform changed exact source placement",
                 ));
             }
@@ -204,17 +206,21 @@ impl PreparedConditionalPartition {
                 state,
                 context,
             )
-            .map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
             source = source
                 .with_expert_realization(&source_experts)
-                .map_err(invalid)?;
+                .map_err(PreparedExecutionError::architecture)?;
             if source.definition().state_layout() != architecture.definition().state_layout() {
-                return Err(invalid(
+                return Err(PreparedExecutionError::architecture(
                     "Flash-Next conditional transform source changed local state geometry",
                 ));
             }
             Some((
-                Box::new(source.into_model().map_err(invalid)?),
+                Box::new(
+                    source
+                        .into_model()
+                        .map_err(PreparedExecutionError::architecture)?,
+                ),
                 source_layout,
             ))
         } else {
@@ -225,7 +231,11 @@ impl PreparedConditionalPartition {
             .groups()
             .iter()
             .find(|group| group.group().as_str() == crate::decoder::TARGET_EXECUTION_GROUP)
-            .ok_or_else(|| invalid("Flash-Next conditional partition has no target group"))?
+            .ok_or_else(|| {
+                PreparedExecutionError::architecture(
+                    "Flash-Next conditional partition has no target group",
+                )
+            })?
             .units();
         let rows = match execution.row_lookups() {
             Some(plan) => {
@@ -237,25 +247,25 @@ impl PreparedConditionalPartition {
                         .cloned(),
                     target.spec().units.len(),
                 )
-                .map_err(invalid)?;
+                .map_err(PreparedExecutionError::architecture)?;
                 Some(
                     plan.clone()
                         .for_units(owned, target.spec().units.len())
-                        .map_err(invalid)?
+                        .map_err(PreparedExecutionError::architecture)?
                         .bind(sources)
-                        .map_err(invalid)?,
+                        .map_err(PreparedExecutionError::architecture)?,
                 )
             }
             None if row_sources.entries().is_empty() => None,
             None => {
-                return Err(invalid(
+                return Err(PreparedExecutionError::architecture(
                     "Flash-Next conditional partition lost row lookup selection",
                 ));
             }
         };
         let architecture = architecture
             .into_partition_model(&partition)
-            .map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let routed = prepared_gated_composite_execution::<B, S, _>(
             &selected,
             &architecture,
@@ -263,18 +273,18 @@ impl PreparedConditionalPartition {
             target.spec().units.len(),
             target.spec().configuration().hidden_size as usize,
         )
-        .map_err(invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
         let tasks =
             oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
                 selected.materialization_tasks(),
                 &parameters,
                 &partition,
             )
-            .map_err(invalid)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let publication = crate::partitioned_execution::PublicationValueDescriptor::new(
             target.spec().configuration().vocabulary,
         )
-        .map_err(invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
         prepare_composite_partition::<B, S, _, _, _>(
             architecture,
             source_architecture,
@@ -290,7 +300,7 @@ impl PreparedConditionalPartition {
                 rows,
             },
         )
-        .map_err(invalid)
+        .map_err(PreparedExecutionError::architecture)
     }
 }
 
@@ -301,7 +311,7 @@ impl PreparedConditionalPartition {
         context: &<B::Tensor as Tensor>::Context,
         visitor: V,
         binding: crate::prepared_execution::RetainedPredictionBinding,
-    ) -> Result<V::Output, CompositePartitionPreparationError<V::Error>>
+    ) -> Result<V::Output, PreparedExecutionError>
     where
         B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
@@ -315,18 +325,20 @@ impl PreparedConditionalPartition {
         V: AuthoritativeCompositePartitionVisitor<B, S, crate::SelectedRoutedBank>,
     {
         let prediction = self
-            .prediction_weights::<B>(context)
-            .map_err(invalid)?
+            .prediction_weights::<B>(context)?
             .with_discovery_binding(&binding)
-            .map_err(invalid)?;
-        let spec = self.prediction_spec().map_err(invalid)?;
-        let prediction_layout = prediction
-            .local_layout()
-            .cloned()
-            .ok_or_else(|| invalid("prediction has no retained tensor layout"))?;
+            .map_err(PreparedExecutionError::architecture)?;
+        let spec = self
+            .prediction_spec()
+            .map_err(PreparedExecutionError::architecture)?;
+        let prediction_layout = prediction.local_layout().cloned().ok_or_else(|| {
+            PreparedExecutionError::architecture("prediction has no retained tensor layout")
+        })?;
         let selected = self.selected().clone();
         let SelectedCompositeTextRealization::Routed { execution, .. } = selected.base() else {
-            return Err(invalid("prediction requires a routed target"));
+            return Err(PreparedExecutionError::architecture(
+                "prediction requires a routed target",
+            ));
         };
         let source = self.prepared_target().artifact().clone();
         let target_source = oi_kit_inference_runtime::restrict_checkpoint_handoff(
@@ -334,14 +346,14 @@ impl PreparedConditionalPartition {
             source.clone(),
             oi_kit_inference_runtime::SourceHandoffScope::Primary,
         )
-        .map_err(|handoff| invalid(handoff.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let provider_source = crate::partitioned_execution::qwen4_exp::prediction_provider_source(
             execution.text().requirements(),
             source,
             prediction.source().clone(),
         )
-        .map_err(invalid)?;
-        let mut prepared = self.prepare::<B, S, V::Error>(context)?;
+        .map_err(PreparedExecutionError::architecture)?;
+        let mut prepared = self.prepare::<B, S>(context)?;
         let mut provider_layout = prepared.layout.clone();
         for (name, layout) in prediction_layout.tensors() {
             provider_layout.insert(name.to_owned(), layout.clone());
@@ -353,12 +365,15 @@ impl PreparedConditionalPartition {
             execution.text().auxiliary_materialization_tasks(),
             selected.requirements().topology(),
         )
-        .map_err(invalid)?;
-        let retained = prepared
-            .banks
-            .as_mut()
-            .ok_or_else(|| invalid("prediction target has no selected parameter banks"))?;
-        retained.extend_banks(banks).map_err(invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
+        let retained = prepared.banks.as_mut().ok_or_else(|| {
+            PreparedExecutionError::architecture(
+                "prediction target has no selected parameter banks",
+            )
+        })?;
+        retained
+            .extend_banks(banks)
+            .map_err(PreparedExecutionError::architecture)?;
         prepared.provider_layout = Some(provider_layout);
         visitor.visit_prediction(
             prepared.into_binding::<B, S>(),

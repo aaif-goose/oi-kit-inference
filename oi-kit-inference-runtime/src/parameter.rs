@@ -1775,10 +1775,10 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     /// Exact binding inputs failed validation before materialization.
-    #[error(transparent)]
+    #[error("{0}")]
     Preflight(#[from] BindingPreflightError<E>),
     /// Neutral checkpoint access failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Store(#[from] StoreError),
     /// A stable runtime parameter identity was invalid.
     #[error("invalid runtime parameter identity: {0}")]
@@ -1815,7 +1815,21 @@ where
     },
     /// Backend-native realization or binding failed.
     #[error("backend parameter operation failed: {0}")]
-    Backend(E),
+    Backend(#[source] E),
+}
+
+impl<E: oi_kit_inference_nn::MechanismError> oi_kit_inference_nn::ClassifiedError
+    for ParameterOrchestrationError<E>
+{
+    fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
+        use oi_kit_inference_nn::BackendFailureKind;
+        match self {
+            Self::Preflight(error) => error.failure_kind(),
+            Self::Store(error) => error.failure_kind(),
+            Self::Backend(error) => error.failure_kind(),
+            _ => BackendFailureKind::InvalidInput,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -127,9 +127,9 @@ pub use routed_text::{
     PlannedAddressableRelu2, PlannedResidentGatedProduct, PlannedResidentRelu2,
     PreparedRoutedTextArchitecture, Relu2Operation, RoutedBankRequirements, RoutedGroupedOperation,
     RoutedGroupedOperationValidation, RoutedGroupedPlan, RoutedTextArchitectureVisitor,
-    RoutedTextDispatchError, RoutedTextExecutionError, RoutedTextPreparationError,
-    RoutedTextRequirements, RoutedTextRequirementsError, RoutedTextSelectionError,
-    RoutedTextSelectionRequest, SelectedRoutedBank, SelectedRoutedTextRealization,
+    RoutedTextExecutionError, RoutedTextPreparationError, RoutedTextRequirements,
+    RoutedTextRequirementsError, RoutedTextSelectionError, RoutedTextSelectionRequest,
+    SelectedRoutedBank, SelectedRoutedTextRealization,
 };
 
 /// Shared decoder mechanics used by backend-neutral text architectures.

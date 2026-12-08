@@ -85,12 +85,12 @@ impl BoundedQuantizationBackend for MlxBoundedQuantizer<'_> {
         let device = self
             .stream
             .get_device()
-            .map_err(BackendFailure::from_error)?;
+            .map_err(BackendFailure::classified)?;
         Ok(format!(
             "mlx-bounded-quantization-v1:{}:{}:{:?}",
             std::env::consts::OS,
             std::env::consts::ARCH,
-            device.get_type().map_err(BackendFailure::from_error)?,
+            device.get_type().map_err(BackendFailure::classified)?,
         ))
     }
 
@@ -100,7 +100,7 @@ impl BoundedQuantizationBackend for MlxBoundedQuantizer<'_> {
 
     fn begin(&mut self, slots: usize, working_set_bytes: u64) -> Result<(), BackendFailure> {
         if !cfg!(target_endian = "little") {
-            return Err(BackendFailure::from_error(Error::Quantization(
+            return Err(BackendFailure::classified(Error::Quantization(
                 "bounded SafeTensors quantization requires a little-endian host".into(),
             )));
         }
@@ -113,9 +113,9 @@ impl BoundedQuantizationBackend for MlxBoundedQuantizer<'_> {
             let device = self
                 .stream
                 .get_device()
-                .map_err(BackendFailure::from_error)?;
+                .map_err(BackendFailure::classified)?;
             let stream =
-                Stream::try_new_with_device(&device).map_err(BackendFailure::from_error)?;
+                Stream::try_new_with_device(&device).map_err(BackendFailure::classified)?;
             self.contexts
                 .push(MlxParameterMaterializationContext::new(&stream, &stream));
         }
@@ -123,14 +123,14 @@ impl BoundedQuantizationBackend for MlxBoundedQuantizer<'_> {
         self.cleanup = Some(OrdinaryRetirement::new(AllocatorCacheCleanup {
             finished: false,
         }));
-        memory::clear_cache().map_err(BackendFailure::from_error)
+        memory::clear_cache().map_err(BackendFailure::classified)
     }
 
     fn trim(&mut self, available_bytes: u64) -> Result<(), BackendFailure> {
-        let cached_bytes = memory::cache_memory().map_err(BackendFailure::from_error)?;
-        let cached_bytes = u64::try_from(cached_bytes).map_err(BackendFailure::from_error)?;
+        let cached_bytes = memory::cache_memory().map_err(BackendFailure::classified)?;
+        let cached_bytes = u64::try_from(cached_bytes).map_err(BackendFailure::classified)?;
         if cached_bytes > self.retained_cache_bytes.min(available_bytes) {
-            memory::clear_cache().map_err(BackendFailure::from_error)?;
+            memory::clear_cache().map_err(BackendFailure::classified)?;
         }
         Ok(())
     }
@@ -145,14 +145,14 @@ impl BoundedQuantizationBackend for MlxBoundedQuantizer<'_> {
     ) -> Result<Box<dyn QuantizationTileCompletion>, BackendFailure> {
         let pending = self
             .submit_tile(slot, source, recipe, encoding, companion_dtype)
-            .map_err(BackendFailure::from_error)?;
+            .map_err(BackendFailure::classified)?;
         Ok(Box::new(pending))
     }
 
     fn finish(&mut self) -> Result<(), BackendFailure> {
         crate::backend::submission_recovery::reap();
         crate::backend::ordinary_retirement::reclaim_all();
-        memory::clear_cache().map_err(BackendFailure::from_error)?;
+        memory::clear_cache().map_err(BackendFailure::classified)?;
         if let Some(mut cleanup) = self.cleanup.take() {
             cleanup.finished = true;
         }
@@ -165,8 +165,8 @@ impl QuantizationTileCompletion for WeightMaterialization {
     fn complete(self: Box<Self>) -> Result<Box<dyn EncodedQuantizationTile>, BackendFailure> {
         let outputs = self
             .synchronize_many()
-            .map_err(BackendFailure::from_error)?;
-        let evaluated = Array::into_evaluated_batch(outputs).map_err(BackendFailure::from_error)?;
+            .map_err(BackendFailure::classified)?;
+        let evaluated = Array::into_evaluated_batch(outputs).map_err(BackendFailure::classified)?;
         Ok(Box::new(MlxPackedTile(evaluated)))
     }
 }
@@ -181,7 +181,7 @@ impl EncodedQuantizationTile for MlxPackedTile {
     fn output(&self, index: usize) -> Result<(StoredDtype, &[u8]), BackendFailure> {
         let view = self.0[index]
             .safetensors_view()
-            .map_err(BackendFailure::from_error)?;
+            .map_err(BackendFailure::classified)?;
         Ok((stored_dtype_from_safetensors(view.dtype()), view.data()))
     }
 }

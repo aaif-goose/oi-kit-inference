@@ -378,3 +378,8 @@ oi-kit-inference-evaluation.workspace = true
 oi-kit-inference-codec.workspace = true
 clap = { version = "4", features = ["derive"] }
 safetensors = "0.8"
+
+[[test]]
+name = "native_load"
+path = "tests/native_load.rs"
+required-features = ["candle"]

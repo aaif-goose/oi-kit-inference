@@ -427,7 +427,7 @@ impl SelectedConditionalExecution {
         self,
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         visitor: V,
-    ) -> Result<V::Output, crate::prepared_execution::PreparedExecutionError<V::Error>>
+    ) -> Result<V::Output, crate::prepared_execution::PreparedExecutionError>
     where
         B: oi_kit_inference_core::SubmissionBackend<
                 Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -456,11 +456,11 @@ impl SelectedConditionalExecution {
         let processor_requirements = self
             .ingress
             .processor_requirements()
-            .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let admission = self.ingress.admission_config().clone();
         let (prepared, source, processor) = self
             .prepare_composite::<B, S>(context)
-            .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let prepared = crate::replicated_text::prepare_routed_composite_handoff(
             prepared,
             requirements,
@@ -469,7 +469,7 @@ impl SelectedConditionalExecution {
             processor_requirements,
             admission,
         )
-        .map_err(PreparedExecutionError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
         let mechanisms = visitor.session_mechanisms(source.clone());
         let (session, facts) =
             oi_kit_inference_runtime::executable_binding::routed_session::construct_selected_routed_composite_session(
@@ -496,7 +496,7 @@ impl SelectedConditionalExecution {
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         visitor: V,
         binding: crate::prepared_execution::RetainedPredictionBinding,
-    ) -> Result<V::Output, crate::prepared_execution::PreparedExecutionError<V::Error>>
+    ) -> Result<V::Output, crate::prepared_execution::PreparedExecutionError>
     where
         B: oi_kit_inference_core::SubmissionBackend<
                 Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -537,22 +537,22 @@ impl SelectedConditionalExecution {
         let processor_requirements = self
             .ingress
             .processor_requirements()
-            .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let admission = self.ingress.admission_config().clone();
         let provider_source = oi_kit_inference_runtime::restrict_checkpoint_handoff(
             requirements.text(),
             self.selected.plan.target.artifact.clone(),
             oi_kit_inference_runtime::SourceHandoffScope::Complete,
         )
-        .map_err(|handoff| PreparedExecutionError::Architecture(handoff.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let prediction = self
             .selected
-            .prepare_prediction_weights::<B>(context)
-            .and_then(|weights| weights.with_discovery_binding(&binding).map_err(invalid))
-            .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?;
+            .prepare_prediction_weights::<B>(context)?
+            .with_discovery_binding(&binding)
+            .map_err(PreparedExecutionError::architecture)?;
         let (prepared, target_source, processor) = self
             .prepare_composite::<B, S>(context)
-            .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let prepared = crate::replicated_text::prepare_routed_composite_handoff(
             prepared,
             requirements,
@@ -561,7 +561,7 @@ impl SelectedConditionalExecution {
             processor_requirements,
             admission,
         )
-        .map_err(PreparedExecutionError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
         oi_kit_inference_runtime::executable_binding::routed_session::construct_retained_composite_prediction(
             visitor,
             prepared,

@@ -978,7 +978,7 @@ where
         Self: 'a,
         B::Tensor: 'a;
     /// Concrete architecture or backend failure.
-    type Error: std::error::Error + Send + Sync + 'static + oi_kit_inference_nn::ClassifiedError;
+    type Error: oi_kit_inference_nn::MechanismError;
 
     /// Meaning of the complete output for this invocation. Context-only outputs
     /// return `None` and never enter the model-score observation seam.
@@ -2396,7 +2396,7 @@ where
     /// Concrete lease owning one populated unit and all residency guards.
     type Lease: std::ops::DerefMut<Target = U>;
     /// Concrete acquisition or completion failure with its neural classification.
-    type Error: Into<oi_kit_inference_nn::Error> + oi_kit_inference_nn::ClassifiedError;
+    type Error: Into<oi_kit_inference_nn::Error> + oi_kit_inference_nn::ClassifiedError + 'static;
 
     /// Allows dependent groups in a serial graph to remain lazy on the caller's
     /// executor. All unit parameters remain owned through the surrounding

@@ -14,6 +14,17 @@ pub enum ArchitectureExecutionLayoutError<E> {
     Layout(#[from] ExecutionUnitLayoutError),
 }
 
+impl<E: oi_kit_inference_nn::ClassifiedError> oi_kit_inference_nn::ClassifiedError
+    for ArchitectureExecutionLayoutError<E>
+{
+    fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
+        match self {
+            Self::Architecture(error) => error.failure_kind(),
+            Self::Layout(_) => oi_kit_inference_nn::BackendFailureKind::InvalidInput,
+        }
+    }
+}
+
 /// Stable non-empty identity for one architecture execution group.
 /// Clones share the immutable identifier text.
 #[derive(Debug, Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]

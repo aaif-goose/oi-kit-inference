@@ -90,19 +90,16 @@ pub mod routed_session;
 
 /// Failure before publication of a fully constructed executable.
 #[derive(Debug, thiserror::Error)]
-pub enum PreparedExecutionError<E> {
+pub enum PreparedExecutionError {
     /// Selected sources or architecture construction violated their contract.
     #[error("prepared execution construction failed: {0}")]
-    Architecture(String),
+    Architecture(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The constructed executable and retained discovery facts disagree.
     #[error(transparent)]
     Discovery(oi_kit_inference_core::capture::CaptureError),
     /// A native materialization, communication, or publication mechanism failed.
     #[error("prepared execution mechanism failed: {0}")]
-    Backend(#[source] E),
-    /// A native mechanism failed while binding portable components.
-    #[error(transparent)]
-    Binding(oi_kit_inference_core::BackendFailure),
+    Backend(#[source] oi_kit_inference_core::BackendFailure),
     /// The selected manifest does not agree with the native rank placement.
     #[error("communication setup differs from selected model placement")]
     CommunicationPlacementMismatch,
@@ -124,6 +121,53 @@ pub enum PreparedExecutionError<E> {
     /// An embedded extension was selected without a native extension materializer.
     #[error("selected prediction extension has no supplied construction mechanism")]
     UnavailablePrediction,
+}
+
+impl PreparedExecutionError {
+    /// Retains an error produced by a portable construction contract.
+    pub fn architecture(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Architecture(source.into())
+    }
+
+    /// Retains a classified native mechanism error at its first portable boundary.
+    pub fn mechanism(source: impl oi_kit_inference_nn::MechanismError) -> Self {
+        Self::Backend(oi_kit_inference_core::BackendFailure::classified(source))
+    }
+}
+
+impl<E: oi_kit_inference_nn::MechanismError> From<E> for PreparedExecutionError {
+    fn from(error: E) -> Self {
+        Self::mechanism(error)
+    }
+}
+
+impl PreparedExecutionError {
+    fn session<
+        A: oi_kit_inference_nn::MechanismError,
+        P: oi_kit_inference_nn::MechanismError,
+        M: oi_kit_inference_nn::MechanismError,
+    >(
+        error: crate::ReplicatedTextSessionError<A, P, M>,
+    ) -> Self {
+        match error {
+            crate::ReplicatedTextSessionError::Architecture(error) => Self::mechanism(error),
+            crate::ReplicatedTextSessionError::Mechanism(error) => Self::mechanism(error),
+            crate::ReplicatedTextSessionError::Policy(error) => Self::mechanism(error),
+            crate::ReplicatedTextSessionError::ParameterReport(error) => Self::Backend(error),
+            crate::ReplicatedTextSessionError::Contract(_)
+            | crate::ReplicatedTextSessionError::ParameterMemory(_) => Self::architecture(error),
+            other => Self::Backend(other.into()),
+        }
+    }
+}
+
+impl From<PreparedExecutionError> for oi_kit_inference_core::ModelLoadError {
+    fn from(error: PreparedExecutionError) -> Self {
+        match error {
+            PreparedExecutionError::Backend(failure) => Self::Backend(failure),
+            contract => Self::Construction(Box::new(contract)),
+        }
+    }
 }
 
 /// Architecture-resolved source of the dtype used by generic floating runtime
@@ -273,10 +317,10 @@ pub type BoundModelFor<B> = LoadedTextExecutable<
 >;
 
 /// Checks native rank placement against the selected manifest before native setup.
-fn admitted_model_communication<E>(
+fn admitted_model_communication(
     manifest: Option<&CommunicationManifest>,
     distributed: bool,
-) -> Result<Option<&CommunicationManifest>, PreparedExecutionError<E>> {
+) -> Result<Option<&CommunicationManifest>, PreparedExecutionError> {
     if manifest.is_some() == distributed {
         Ok(manifest)
     } else {
@@ -289,7 +333,7 @@ pub fn bind_model_communication<B>(
     backend: &B,
     manifest: Option<&CommunicationManifest>,
     placement: &B::Placement,
-) -> Result<Option<B::Communication>, PreparedExecutionError<B::BindingError>>
+) -> Result<Option<B::Communication>, PreparedExecutionError>
 where
     B: ModelBindingResources,
     B::BindingError: std::error::Error + Send + Sync + 'static,
@@ -300,16 +344,23 @@ where
         .map(|manifest| {
             let transport = backend
                 .open_communication_setup(placement)
-                .map_err(PreparedExecutionError::Backend)?;
-            crate::communication::prepare_world_communication(transport, manifest)
-                .map_err(oi_kit_inference_core::BackendFailure::from_error)
-                .map_err(PreparedExecutionError::Binding)
+                .map_err(PreparedExecutionError::mechanism)?;
+            crate::communication::prepare_world_communication(transport, manifest).map_err(
+                |error| match error {
+                    crate::communication::CommunicationSetupError::Consensus(
+                        crate::communication::CommunicationManifestConsensusError::Transport(
+                            source,
+                        ),
+                    ) => PreparedExecutionError::mechanism(source),
+                    contract => PreparedExecutionError::architecture(contract),
+                },
+            )
         })
         .transpose()?;
     let communication = prepared_communication
         .map(|setup| backend.realize_model_communication(setup))
         .transpose()
-        .map_err(PreparedExecutionError::Backend)?;
+        .map_err(PreparedExecutionError::mechanism)?;
     if communication.as_ref().map(B::bound_communication_manifest) != manifest {
         return Err(PreparedExecutionError::CommunicationRealizationMismatch);
     }
@@ -321,7 +372,7 @@ pub fn construct_prepared_model<'a, B, S, P, D>(
     backend: &'a B,
     sources: S,
     placement: B::Binding,
-) -> Result<oi_kit_inference_core::PreparedModel<BoundModelFor<B>>, PreparedExecutionError<B::Error>>
+) -> Result<oi_kit_inference_core::PreparedModel<BoundModelFor<B>>, PreparedExecutionError>
 where
     B: oi_kit_inference_core::ModelLoadingBackend
         + ModelBindingResources<Placement = B::Binding, BindingError = B::Error>
@@ -343,7 +394,6 @@ where
         + PreparedExecutableConstruction<
             B::Communication,
             BoundExecutableFor<B>,
-            B::Error,
             BoundExecutionRoutes<'a, B>,
             Processor = P,
             Discovery = D,
@@ -354,10 +404,10 @@ where
     let communication =
         bind_model_communication(backend, sources.communication_manifest(), &placement)?;
     crate::automatic_support::initialize_allocator_defaults(backend.allocator_cache_defaults())
-        .map_err(PreparedExecutionError::Binding)?;
+        .map_err(PreparedExecutionError::Backend)?;
     let target = backend
         .open_binding_target(&placement, communication.as_ref())
-        .map_err(PreparedExecutionError::Backend)?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let model = construct_prepared_executable(backend, sources, routes, communication, target)?;
     Ok(oi_kit_inference_core::PreparedModel::new(
         model,
@@ -376,7 +426,7 @@ pub trait PreparedExecutableDiscovery: Sized {
 }
 
 /// The model-owned stage of executable construction.
-pub trait PreparedExecutableConstruction<C, E, F, R>: Sized {
+pub trait PreparedExecutableConstruction<C, E, R>: Sized {
     /// Retained processor selected for raw-media input.
     type Processor;
     /// Discovery projection for the selected execution.
@@ -391,9 +441,9 @@ pub trait PreparedExecutableConstruction<C, E, F, R>: Sized {
         PreparedExecutablePlan<
             Self::Processor,
             Self::Discovery,
-            impl FnOnce(Option<C>) -> Result<E, PreparedExecutionError<F>> + use<Self, C, E, F, R>,
+            impl FnOnce(Option<C>) -> Result<E, PreparedExecutionError> + use<Self, C, E, R>,
         >,
-        PreparedExecutionError<F>,
+        PreparedExecutionError,
     >;
 }
 
@@ -422,7 +472,7 @@ fn construct_prepared_executable<C, A, S, P, D, R, M>(
     target: A::Target,
 ) -> Result<
     LoadedTextExecutable<InstalledTextExecutable<M>, C, PreparedTextProcessor<M>, A::Target>,
-    PreparedExecutionError<A::BindingError>,
+    PreparedExecutionError,
 >
 where
     C: Clone,
@@ -439,7 +489,6 @@ where
     S: PreparedExecutableConstruction<
         C,
         InstalledTextExecutable<M>,
-        A::BindingError,
         R,
         Processor = P,
         Discovery = D,
@@ -460,7 +509,7 @@ where
         Some(Element::F64) => Storage::F64,
         Some(Element::Complex64) => Storage::Complex64,
         _ => {
-            return Err(PreparedExecutionError::Architecture(format!(
+            return Err(PreparedExecutionError::architecture(format!(
             "checkpoint tensor {:?} with dtype {:?} has no native floating state representation",
             plan.floating_source.checkpoint_tensor(),
             plan.floating_source.dtype(),
@@ -492,7 +541,7 @@ where
     }
     backend
         .finish_binding()
-        .map_err(PreparedExecutionError::Backend)?;
+        .map_err(PreparedExecutionError::mechanism)?;
     Ok(LoadedTextExecutable {
         executable,
         layout: crate::text_session_driver::TextSessionLayout::new(
@@ -656,15 +705,13 @@ where
 {
     /// Installed portable executable.
     type Output;
-    /// Backend binding failure.
-    type Error;
     /// Native parameter and state mechanisms for the selected architecture.
     type Mechanisms<A>: ReplicatedTextSessionMechanisms<
         A,
         B,
         State = S,
-        Error: std::fmt::Display,
-        PolicyError: std::fmt::Display,
+        Error: oi_kit_inference_nn::MechanismError,
+        PolicyError: oi_kit_inference_nn::MechanismError,
     >
     where
         A: ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error> + 'static,
@@ -691,24 +738,19 @@ where
     where
         A: ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error> + 'static,
         A::StaticModules: Clone;
-
-    /// Converts a binding failure from portable construction.
-    fn construction_failure(error: String) -> Self::Error;
 }
 
 /// Consumes a checked ordinary text handoff using selected portable construction.
 pub trait PreparedReplicatedTextVisitor<B: SubmissionBackend, S: RuntimeState<B>> {
     /// Installed or prepared result.
     type Output;
-    /// Failure preparing the selected execution.
-    type Error;
 
     /// Binds the checked architecture and its exact checkpoint source.
     fn build<A>(
         self,
         prepared: PreparedReplicatedTextArchitecture<A>,
         source: SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error> + 'static,
         A::StaticModules: Clone;
@@ -721,13 +763,12 @@ where
     V: ReplicatedTextArchitectureVisitor<B, S>,
 {
     type Output = V::Output;
-    type Error = V::Error;
 
     fn build<A>(
         self,
         prepared: PreparedReplicatedTextArchitecture<A>,
         source: SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error> + 'static,
         A::StaticModules: Clone,
@@ -741,7 +782,7 @@ pub fn construct_replicated_text<B, S, A, V>(
     visitor: V,
     prepared: PreparedReplicatedTextArchitecture<A>,
     store: SharedCheckpointSource,
-) -> Result<V::Output, V::Error>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>,
     S: RuntimeState<B>,
@@ -755,8 +796,7 @@ where
         mechanisms,
         Default::default(),
         visitor.context(),
-    )
-    .map_err(V::construction_failure)?;
+    )?;
     let bound = facts.bind(
         session,
         (),
@@ -842,14 +882,14 @@ pub fn construct_selected_text_session<B, A, M>(
     mechanisms: M,
     weights: crate::ReplicatedWeightOptions<M::WeightStorage>,
     context: &<B::Tensor as Tensor>::Context,
-) -> Result<(ReplicatedTextSession<A, B, M>, PreparedTextSessionFacts), String>
+) -> Result<(ReplicatedTextSession<A, B, M>, PreparedTextSessionFacts), PreparedExecutionError>
 where
     B: SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>,
     M: ReplicatedTextSessionMechanisms<A, B>,
     A: LayeredArchitecture<B, M::State>,
-    A::Error: std::fmt::Display,
-    M::PolicyError: std::fmt::Display,
-    M::Error: std::fmt::Display,
+    A::Error: oi_kit_inference_nn::MechanismError,
+    M::PolicyError: oi_kit_inference_nn::MechanismError,
+    M::Error: oi_kit_inference_nn::MechanismError,
 {
     let facts = PreparedTextSessionFacts::from_prepared(&prepared);
     let mut modules = prepared.into_modules();
@@ -861,7 +901,7 @@ where
         weights,
         context,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(PreparedExecutionError::session)?;
     Ok((session, facts))
 }
 
@@ -1002,15 +1042,15 @@ pub fn construct_selected_composite_session<B, A, Admission, R, M>(
         ReplicatedTextSession<A, B, M>,
         PreparedCompositeSessionFacts<Admission>,
     ),
-    String,
+    PreparedExecutionError,
 >
 where
     B: SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>,
     M: ReplicatedTextSessionMechanisms<A, B>,
     A: LayeredArchitecture<B, M::State>,
-    <A as LayeredArchitecture<B, M::State>>::Error: std::fmt::Display,
-    M::PolicyError: std::fmt::Display,
-    M::Error: std::fmt::Display,
+    <A as LayeredArchitecture<B, M::State>>::Error: oi_kit_inference_nn::MechanismError,
+    M::PolicyError: oi_kit_inference_nn::MechanismError,
+    M::Error: oi_kit_inference_nn::MechanismError,
 {
     let facts = PreparedTextSessionFacts::from_parts(
         prepared.capability_estimate().clone(),
@@ -1026,7 +1066,7 @@ where
         weights,
         context,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(PreparedExecutionError::session)?;
     Ok((
         session,
         PreparedCompositeSessionFacts::new(facts, processor, admission),
@@ -1047,14 +1087,15 @@ where
     /// Completed backend adapter.
     type Output;
     /// Backend binding failure.
-    type Error: From<oi_kit_inference_core::parameters::ParameterError>;
+    type Error: oi_kit_inference_nn::MechanismError
+        + From<oi_kit_inference_core::parameters::ParameterError>;
     /// Native parameter and state resources for the selected architecture.
     type Mechanisms<A>: ReplicatedTextSessionMechanisms<
         A,
         B,
         State = S,
-        Error: std::fmt::Display,
-        PolicyError: std::fmt::Display,
+        Error: oi_kit_inference_nn::MechanismError,
+        PolicyError: oi_kit_inference_nn::MechanismError,
     >
     where
         A: ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>

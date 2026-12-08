@@ -42,9 +42,8 @@ use crate::{
     replicated_text::{
         composite_processor_execution_requirements, dispatch_replicated_text_execution_class,
         select_composite_text_realization_with_processor, CompositeTextRequirements,
-        CompositeTextSelectionError, ReplicatedTextDispatchError,
-        ReplicatedTextExecutionClassDispatcher, ReplicatedTextRequirementsError,
-        SelectedCompositeTextRealization,
+        CompositeTextSelectionError, ReplicatedTextExecutionClassDispatcher,
+        ReplicatedTextRequirementsError, SelectedCompositeTextRealization,
     },
     select_routed_text_realization, RoutedTextRequirements, RoutedTextSelectionError,
     SelectedExecution, SelectedPreparation, SelectedRoutedTextRealization,
@@ -174,6 +173,9 @@ pub enum PreparationSelectionError {
     /// Ordinary composite-text selection failed.
     #[error(transparent)]
     Composite(#[from] CompositeTextSelectionError),
+    /// Requirements for the selected execution class are inconsistent.
+    #[error(transparent)]
+    Requirements(#[from] ReplicatedTextRequirementsError),
     /// Architecture execution-class dispatch failed before backend selection.
     #[error("execution-class selection failed: {0}")]
     ExecutionClass(String),
@@ -396,23 +398,22 @@ impl<P: PreparationMechanismProvider> ArchitectureLoadAdmission<P> {
     > {
         let inspection =
             project_text_inspection(inspection.clone(), &self.mechanisms).map_err(|error| {
-                oi_kit_inference_core::AutomaticPlanningError::Backend {
-                    operation: "select_checkpoint_representation",
-                    message: error.to_string(),
-                }
+                oi_kit_inference_core::AutomaticPlanningError::from(
+                    oi_kit_inference_core::ModelLoadError::Selection(error.into()),
+                )
             })?;
         let selected = select_cached_preparation(&inspection, &self.request, &self.mechanisms)
-            .map_err(
-                |error| oi_kit_inference_core::AutomaticPlanningError::Backend {
-                    operation: "select_model_preparation",
-                    message: error.to_string(),
-                },
-            )?;
+            .map_err(|error| {
+                oi_kit_inference_core::AutomaticPlanningError::from(
+                    oi_kit_inference_core::ModelLoadError::Selection(error.into()),
+                )
+            })?;
         let (text, excluded) = selected.selected_bounded_residency();
         oi_kit_inference_runtime::selected_text_bounded_requirement(&text, &excluded).map_err(
-            |error| oi_kit_inference_core::AutomaticPlanningError::Backend {
-                operation: "selected_text_residency",
-                message: error.to_string(),
+            |error| {
+                oi_kit_inference_core::AutomaticPlanningError::from(
+                    oi_kit_inference_core::ModelLoadError::Selection(error.into()),
+                )
             },
         )
     }
@@ -825,8 +826,7 @@ fn select_text_preparation(
                 policy.topology(),
                 mini_media || mini_assistant,
                 base,
-            )
-            .map_err(map_execution_class_error)?;
+            )?;
             SelectedExecution::ordinary(selected)
         }
     };
@@ -1166,18 +1166,4 @@ fn prediction_error(error: impl std::fmt::Display) -> PreparationSelectionError 
         oi_kit_inference_core::artifact::ArtifactError::InvalidArchitecturePlan(error.to_string())
             .into(),
     )
-}
-
-fn map_execution_class_error(
-    error: ReplicatedTextDispatchError<PreparationSelectionError>,
-) -> PreparationSelectionError {
-    match error {
-        ReplicatedTextDispatchError::Backend(error) => error,
-        ReplicatedTextDispatchError::Ineligible(error) => {
-            PreparationSelectionError::ExecutionClass(error.to_string())
-        }
-        ReplicatedTextDispatchError::Architecture(error) => {
-            PreparationSelectionError::ExecutionClass(error)
-        }
-    }
 }

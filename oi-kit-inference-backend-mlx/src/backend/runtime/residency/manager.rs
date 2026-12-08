@@ -111,15 +111,15 @@ impl ResidencyLeaseStorage for ResidentLeaseStorage {
 #[derive(Debug, thiserror::Error)]
 pub enum ResidencyError {
     /// Conversion registration or selection conflicts with its shared authority.
-    #[error(transparent)]
+    #[error("{0}")]
     ConversionRetention(
         #[from] oi_kit_inference_core::residency::conversion_claim::ConversionRetentionError,
     ),
     /// A backend resource observation violates its neutral accounting contract.
-    #[error(transparent)]
+    #[error("{0}")]
     ResourceObservation(#[from] oi_kit_inference_core::resources::ResourceDescriptionError),
     /// A backend-neutral binding or offload-unit declaration was invalid.
-    #[error(transparent)]
+    #[error("{0}")]
     Declaration(
         #[from] oi_kit_inference_core::residency::parameter_binding::ResidencyDeclarationError,
     ),
@@ -127,7 +127,7 @@ pub enum ResidencyError {
     #[error("{0}")]
     Ledger(#[from] ResidencyLedgerError),
     /// Backend-neutral binding selection rewrite failed.
-    #[error(transparent)]
+    #[error("{0}")]
     BindingSelection(
         #[from] oi_kit_inference_core::residency::parameter_binding::WeightBindingSelectionError,
     ),
@@ -214,10 +214,10 @@ pub enum ResidencyError {
         context: &'static str,
     },
     /// Backend-neutral checkpoint inspection or lease acquisition failed.
-    #[error(transparent)]
+    #[error("{0}")]
     CheckpointStore(#[from] oi_kit_inference_checkpoint::store::StoreError),
     /// MLX checkpoint materialization failed.
-    #[error(transparent)]
+    #[error("{0}")]
     CheckpointMaterialization(#[from] CheckpointMaterializationError),
     /// An MLX copy or evaluation failed.
     #[error("MLX {operation} failed for residency unit {id}: {source}")]
@@ -236,6 +236,24 @@ pub enum ResidencyError {
     /// Native storage no longer matches its admitted slots.
     #[error("residency manager state is poisoned")]
     StatePoisoned,
+}
+
+impl oi_kit_inference_nn::ClassifiedError for ResidencyError {
+    fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
+        use oi_kit_inference_nn::BackendFailureKind;
+        match self {
+            Self::Operation(error) => error.kind(),
+            Self::ConversionRetention(error) => error.failure_kind(),
+            Self::Ledger(error) => error.failure_kind(),
+            Self::CheckpointStore(error) => error.failure_kind(),
+            Self::CheckpointMaterialization(error) => error.failure_kind(),
+            Self::Recipe { source, .. } => source.failure_kind(),
+            Self::Mlx { source, .. } => source.failure_kind(),
+            Self::StatePoisoned => BackendFailureKind::InvalidSession,
+            Self::HostCapacityBoundExceeded { .. } => BackendFailureKind::Other,
+            _ => BackendFailureKind::InvalidInput,
+        }
+    }
 }
 
 /// Native resources shared by this residency installation.

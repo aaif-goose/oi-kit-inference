@@ -329,7 +329,7 @@ impl<P: PartitionBankPlan> PreparedPartitionBanks<P> {
 
 /// Realizes retained partition banks through one shared resident/addressable driver.
 /// All addressable banks share the single cache constructed by `make_banks`.
-pub fn construct_partition_bank_providers<B, P, Bank, Movement, Retained, MakeBanks, E>(
+pub fn construct_partition_bank_providers<B, P, Bank, Movement, Retained, MakeBanks>(
     selection: &PreparedPartitionBanks<P>,
     make_banks: MakeBanks,
 ) -> Result<
@@ -337,7 +337,7 @@ pub fn construct_partition_bank_providers<B, P, Bank, Movement, Retained, MakeBa
         PartitionBankProviders<B>,
         BTreeMap<crate::RoutedBankId, Retained>,
     ),
-    PreparedExecutionError<E>,
+    PreparedExecutionError,
 >
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend + 'static,
@@ -351,7 +351,7 @@ where
         ParameterBankLoadOptions,
     ) -> Result<
         BTreeMap<crate::RoutedBankId, PartitionBankMechanisms<Bank, Movement, Retained>>,
-        E,
+        PreparedExecutionError,
     >,
 {
     let options = match selection.residency() {
@@ -360,7 +360,7 @@ where
     };
     let mut mechanisms =
         if let Some(options) = options.filter(|_| !selection.addressable_members().is_empty()) {
-            make_banks(selection, options).map_err(PreparedExecutionError::Backend)?
+            make_banks(selection, options)?
         } else {
             BTreeMap::new()
         };
@@ -375,7 +375,7 @@ where
             Box::new(EmptyPartitionParameterProvider)
         } else if let Some(options) = options {
             let mechanism = mechanisms.remove(id).ok_or_else(|| {
-                PreparedExecutionError::Architecture(format!(
+                PreparedExecutionError::architecture(format!(
                     "missing mechanism for routed bank {id:?}"
                 ))
             })?;
@@ -387,10 +387,10 @@ where
                 mechanism.movement,
                 options,
             )
-            .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?
+            .map_err(PreparedExecutionError::architecture)?
         } else {
             bank.resident(selection.expert_exchange)
-                .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?
+                .map_err(PreparedExecutionError::architecture)?
         };
         providers.insert(*id, provider);
     }
@@ -399,8 +399,8 @@ where
             "unexpected partition bank mechanisms".into(),
         ));
     }
-    let providers = crate::RoutedBankProviders::new(providers)
-        .map_err(|e| PreparedExecutionError::Architecture(e.to_string()))?;
+    let providers =
+        crate::RoutedBankProviders::new(providers).map_err(PreparedExecutionError::architecture)?;
     Ok((providers, retained))
 }
 
@@ -410,7 +410,6 @@ pub fn bind_partition_addressable_banks<
     Movement,
     Retained,
     Pool,
-    E,
     M: oi_kit_inference_core::checkpoint_mechanisms::CheckpointEncodingMaterializer,
 >(
     binding: PartitionBankBinding<'_>,
@@ -420,27 +419,27 @@ pub fn bind_partition_addressable_banks<
     materializer: &M,
     open: impl FnOnce(
         crate::expert::PreparedAddressableBankStorage<M::Parameters>,
-    ) -> Result<Pool, PreparedExecutionError<E>>,
-    scope: impl Fn(&Pool, crate::RoutedBankId) -> Result<(Bank, Movement, Retained), E>,
+    ) -> Result<Pool, PreparedExecutionError>,
+    scope: impl Fn(
+        &Pool,
+        crate::RoutedBankId,
+    ) -> Result<(Bank, Movement, Retained), PreparedExecutionError>,
 ) -> Result<
     BTreeMap<crate::RoutedBankId, PartitionBankMechanisms<Bank, Movement, Retained>>,
-    PreparedExecutionError<E>,
+    PreparedExecutionError,
 > {
-    use oi_kit_inference_core::BackendFailure;
     let members = crate::place_addressable_bank_members(&binding.members, &*source, binding.layout)
-        .map_err(BackendFailure::from_error)
-        .map_err(PreparedExecutionError::Binding)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let rows = match binding.acquiring_rows {
         Some(rows) if rows.options() != options => {
-            return Err(PreparedExecutionError::Binding(BackendFailure::from_error(
+            return Err(PreparedExecutionError::architecture(
                 crate::RowLookupSelectionError::PoolMismatch,
-            )));
+            ));
         }
         Some(rows) => std::borrow::Cow::Borrowed(rows),
         None => std::borrow::Cow::Owned(
             crate::SelectedRowLookups::select(Default::default(), options, 0, support)
-                .map_err(BackendFailure::from_error)
-                .map_err(PreparedExecutionError::Binding)?,
+                .map_err(PreparedExecutionError::architecture)?,
         ),
     };
     let prepared = crate::expert::prepare_addressable_bank_members(
@@ -450,7 +449,7 @@ pub fn bind_partition_addressable_banks<
         support,
         materializer,
     )
-    .map_err(PreparedExecutionError::Binding)?;
+    .map_err(PreparedExecutionError::Backend)?;
     let mut bytes_by_bank = BTreeMap::<usize, BTreeMap<ParameterBankKey, u64>>::new();
     for member in members {
         let key = member.key();
@@ -464,8 +463,7 @@ pub fn bind_partition_addressable_banks<
         .scopes
         .into_iter()
         .map(|id| {
-            let (bank, movement, retained) =
-                scope(&pool, id).map_err(PreparedExecutionError::Backend)?;
+            let (bank, movement, retained) = scope(&pool, id)?;
             let bytes = bytes_by_bank
                 .remove(&(id.value() as usize))
                 .unwrap_or_default();
@@ -480,7 +478,6 @@ pub fn bind_partition_addressable_banks<
 /// Uses the grouped pool or prepares a row-only pool on the admitted owner.
 pub fn bind_partition_row_pool<
     Pool: Clone,
-    E,
     M: oi_kit_inference_core::checkpoint_mechanisms::CheckpointEncodingMaterializer,
 >(
     rank: usize,
@@ -492,8 +489,8 @@ pub fn bind_partition_row_pool<
     materializer: &M,
     open: impl FnOnce(
         crate::expert::PreparedAddressableBankStorage<M::Parameters>,
-    ) -> Result<Pool, PreparedExecutionError<E>>,
-) -> Result<Option<Pool>, PreparedExecutionError<E>> {
+    ) -> Result<Pool, PreparedExecutionError>,
+) -> Result<Option<Pool>, PreparedExecutionError> {
     if rank != owner {
         return Ok(None);
     }
@@ -502,6 +499,6 @@ pub fn bind_partition_row_pool<
     }
     let prepared =
         crate::expert::prepare_addressable_bank_members(&[], source, rows, support, materializer)
-            .map_err(PreparedExecutionError::Binding)?;
+            .map_err(PreparedExecutionError::Backend)?;
     open(prepared).map(Some)
 }

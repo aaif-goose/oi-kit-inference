@@ -13,7 +13,7 @@ use oi_kit_inference_runtime::executable_binding::{
 
 impl<B: NeuralBackend, S, V> sealed::Sealed for KeyValueRoute<'_, B, S, V> {}
 
-impl<B, S, V, C, E, F> PreparedExecutionRoute<SelectedReplicatedTextRealization, C, E, F>
+impl<B, S, V, C, E> PreparedExecutionRoute<SelectedReplicatedTextRealization, C, E>
     for KeyValueRoute<'_, B, S, V>
 where
     B: oi_kit_inference_core::SubmissionBackend<
@@ -21,12 +21,12 @@ where
     >,
     S: LayerRuntimeState<B>,
     S::LayerState: oi_kit_inference_nn::AttentionCache<B::Tensor>,
-    V: ReplicatedTextArchitectureVisitor<B, S, Output = E, Error = F>,
+    V: ReplicatedTextArchitectureVisitor<B, S, Output = E>,
 {
     fn construct(
         self,
         branch: PreparedConstructionBranch<SelectedReplicatedTextRealization, C>,
-    ) -> Result<E, PreparedExecutionError<F>> {
+    ) -> Result<E, PreparedExecutionError> {
         if branch.prediction.is_some() {
             return Err(PreparedExecutionError::UnavailablePrediction);
         }
@@ -37,13 +37,12 @@ where
             self.context,
             self.visitor,
         )
-        .map_err(replicated_error)
     }
 }
 
 impl<B: NeuralBackend, D, P> sealed::Sealed for ReplicatedRoute<'_, B, D, P> {}
 
-impl<B, D, P, C, E, F> PreparedExecutionRoute<SelectedReplicatedTextRealization, C, E, F>
+impl<B, D, P, C, E> PreparedExecutionRoute<SelectedReplicatedTextRealization, C, E>
     for ReplicatedRoute<'_, B, D, P>
 where
     B: oi_kit_inference_nn::BlockwiseAttentionBackend
@@ -52,7 +51,7 @@ where
         + oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
         >,
-    D: ReplicatedTextProfileDispatcher<B, Output = E, Error = F>,
+    D: ReplicatedTextProfileDispatcher<B, Output = E>,
     <D::AttentionState as LayerRuntimeState<B>>::LayerState:
         oi_kit_inference_nn::AttentionCache<B::Tensor>
             + oi_kit_inference_nn::ReadOnlyAttentionCache<B::Tensor>,
@@ -66,12 +65,12 @@ where
     <D::CompressedComponentState as LayerRuntimeState<B>>::LayerState:
         oi_kit_inference_nn::CompressedAttentionCache<B::Tensor>
             + oi_kit_inference_runtime::RuntimeStateComponents<B>,
-    P: PredictionConstruction<B, SelectedReplicatedTextRealization, C, E, F>,
+    P: PredictionConstruction<B, SelectedReplicatedTextRealization, C, E>,
 {
     fn construct(
         self,
         mut branch: PreparedConstructionBranch<SelectedReplicatedTextRealization, C>,
-    ) -> Result<E, PreparedExecutionError<F>> {
+    ) -> Result<E, PreparedExecutionError> {
         if let Some(prediction) = branch.prediction.take() {
             return self.prediction.construct(
                 prediction,
@@ -87,7 +86,6 @@ where
             self.context,
             self.dispatcher,
         )
-        .map_err(replicated_error)
     }
 }
 
@@ -114,7 +112,7 @@ fn construct_retained_routed<B, SS, U>(
     streams: U,
     retained: RetainedArchitectureConstruction,
     prediction: Option<RetainedPredictionBinding>,
-) -> Result<U::Output, PreparedExecutionError<U::Error>>
+) -> Result<U::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -143,12 +141,11 @@ where
             let selected = *selected;
             if let Some(binding) = prediction {
                 let (target, weights, target_source, provider_source) = selected
-                    .prepare_prediction_execution::<B, SS>(context)
-                    .map_err(|e| PreparedExecutionError::Architecture(e.to_string()))?
+                    .prepare_prediction_execution::<B, SS>(context)?
                     .into_parts();
                 let weights = weights
                     .with_discovery_binding(&binding)
-                    .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?;
+                    .map_err(PreparedExecutionError::architecture)?;
                 let executable = construct_retained_routed_prediction(
                     &streams,
                     target,
@@ -172,9 +169,7 @@ where
             if selected.prediction_state().is_some() {
                 return Err(PreparedExecutionError::PredictionSourceMismatch);
             }
-            selected
-                .visit::<B, SS, U>(context, streams)
-                .map_err(routed_error)
+            selected.visit::<B, SS, U>(context, streams)
         }
     }
 }
@@ -184,8 +179,8 @@ impl<B: NeuralBackend, S, PS, SS, G, R, T, U, P> sealed::Sealed
 {
 }
 
-impl<B, S, PS, SS, G, R, T, U, P, C, E, F>
-    PreparedExecutionRoute<SelectedRoutedTextRealization, C, E, F>
+impl<B, S, PS, SS, G, R, T, U, P, C, E>
+    PreparedExecutionRoute<SelectedRoutedTextRealization, C, E>
     for RoutedRoute<'_, B, S, PS, SS, G, R, T, U, P>
 where
     B: oi_kit_inference_core::SubmissionBackend<
@@ -207,17 +202,17 @@ where
     <SS as LayerRuntimeState<B>>::LayerState: oi_kit_inference_nn::AttentionCache<B::Tensor>
         + oi_kit_inference_runtime::RuntimeStateComponents<B>
         + oi_kit_inference_runtime::RuntimeAppendStreams<B>,
-    G: RoutedTextArchitectureVisitor<B, S, SelectedRoutedBank, Output = E, Error = F>,
-    R: RoutedTextArchitectureVisitor<B, S, SelectedRoutedBank, Output = E, Error = F>,
-    T: RoutedTextArchitectureVisitor<B, PS, SelectedRoutedBank, Output = E, Error = F>,
-    U: RoutedTextArchitectureVisitor<B, SS, SelectedRoutedBank, Output = E, Error = F>
+    G: RoutedTextArchitectureVisitor<B, S, SelectedRoutedBank, Output = E>,
+    R: RoutedTextArchitectureVisitor<B, S, SelectedRoutedBank, Output = E>,
+    T: RoutedTextArchitectureVisitor<B, PS, SelectedRoutedBank, Output = E>,
+    U: RoutedTextArchitectureVisitor<B, SS, SelectedRoutedBank, Output = E>
         + RetainedRoutedTextPrediction<B, SS, SelectedRoutedBank>,
-    P: PredictionConstruction<B, SelectedRoutedTextRealization, C, E, F>,
+    P: PredictionConstruction<B, SelectedRoutedTextRealization, C, E>,
 {
     fn construct(
         self,
         mut branch: PreparedConstructionBranch<SelectedRoutedTextRealization, C>,
-    ) -> Result<E, PreparedExecutionError<F>> {
+    ) -> Result<E, PreparedExecutionError> {
         if let Some(retained) = branch.retained_construction.take() {
             if branch.prediction.is_some() {
                 return Err(PreparedExecutionError::UnavailablePrediction);
@@ -249,8 +244,7 @@ where
                 branch.target,
                 self.context,
                 self.relu2,
-            )
-            .map_err(routed_error);
+            );
         }
         let pooling = branch
             .selected
@@ -274,7 +268,6 @@ where
                 self.context,
                 self.pooling,
             )
-            .map_err(routed_error)
         } else {
             visit_routed_text_architecture::<B, S, _>(
                 &branch.inspection,
@@ -283,7 +276,6 @@ where
                 self.context,
                 self.gated,
             )
-            .map_err(routed_error)
         }
     }
 }
@@ -344,7 +336,7 @@ where
 
 impl<B: NeuralBackend, S, V, P> sealed::Sealed for CompositeRoute<'_, B, S, V, P> {}
 
-impl<B, S, V, P, C, E, F> PreparedExecutionRoute<SelectedCompositeTextRealization, C, E, F>
+impl<B, S, V, P, C, E> PreparedExecutionRoute<SelectedCompositeTextRealization, C, E>
     for CompositeRoute<'_, B, S, V, P>
 where
     B: oi_kit_inference_core::SubmissionBackend<
@@ -371,8 +363,7 @@ where
             crate::replicated_text::CompositeTextRequirements,
             crate::replicated_text::RoutedCompositeRequirements,
             Output = E,
-            Error = F,
-        > + RetainedCompositeVisitor<B, S, C, F>
+        > + RetainedCompositeVisitor<B, S, C>
         + oi_kit_inference_runtime::executable_binding::routed_session::RetainedCompositePrediction<
             B,
             S,
@@ -382,15 +373,15 @@ where
     <B::Tensor as oi_kit_inference_nn::Tensor>::Context: Sized + 'static,
     E: From<
         oi_kit_inference_runtime::executable_binding::InstalledTextExecutable<
-            <V as RetainedCompositeVisitor<B, S, C, F>>::RetainedTypes,
+            <V as RetainedCompositeVisitor<B, S, C>>::RetainedTypes,
         >,
     >,
-    P: PredictionConstruction<B, SelectedCompositeTextRealization, C, E, F>,
+    P: PredictionConstruction<B, SelectedCompositeTextRealization, C, E>,
 {
     fn construct(
         self,
         mut branch: PreparedConstructionBranch<SelectedCompositeTextRealization, C>,
-    ) -> Result<E, PreparedExecutionError<F>> {
+    ) -> Result<E, PreparedExecutionError> {
         if let Some(retained) = branch.retained_construction.take() {
             if branch.prediction.is_some() {
                 return Err(PreparedExecutionError::UnavailablePrediction);
@@ -399,20 +390,17 @@ where
                 RetainedArchitectureConstruction::Lfm3Vl(prepared) => {
                     let admission = prepared
                         .prompt_admission()
-                        .map_err(oi_kit_inference_core::BackendFailure::from_error)
-                        .map_err(PreparedExecutionError::Binding)?;
+                        .map_err(PreparedExecutionError::architecture)?;
                     let capabilities = prepared
                         .capabilities()
-                        .map_err(oi_kit_inference_core::BackendFailure::from_error)
-                        .map_err(PreparedExecutionError::Binding)?;
+                        .map_err(PreparedExecutionError::architecture)?;
                     let execution = prepared.selected().execution();
                     if execution.prompt_cache() {
                         return Err(PreparedExecutionError::UnavailableExecution);
                     }
                     oi_kit_inference_core::SessionAdmission::new(execution.session())
                         .validate(crate::lfm3::vision::VL_SESSION_CAPABILITIES)
-                        .map_err(oi_kit_inference_core::BackendFailure::from_error)
-                        .map_err(PreparedExecutionError::Binding)?;
+                        .map_err(PreparedExecutionError::architecture)?;
                     let processor = prepared.selected().processor().clone();
                     let residency = execution.residency();
                     let state = execution.state().clone();
@@ -421,11 +409,11 @@ where
                     use oi_kit_inference_core::checkpoint_mechanisms::unit_binding::ComponentPreparationScope as _;
                     let scope = components
                         .begin_local_preparation()
-                        .map_err(PreparedExecutionError::Binding)?;
+                        .map_err(PreparedExecutionError::Backend)?;
                     let prepared = (|| {
                         let (architecture, component, _, _) = prepared
                             .into_layerwise::<B>(self.context)
-                            .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+                            .map_err(oi_kit_inference_core::BackendFailure::classified)?;
                         oi_kit_inference_runtime::PreparedLocalComponent::new(
                             architecture,
                             component,
@@ -436,14 +424,14 @@ where
                                 conversion_eligibility: oi_kit_inference_core::residency::ParameterConversionRetentionEligibility::Eligible,
                             },
                         )
-                        .map_err(oi_kit_inference_core::BackendFailure::from_error)
+                        .map_err(oi_kit_inference_core::BackendFailure::classified)
                     })();
                     let prepared = scope
                         .finish(prepared)
-                        .map_err(PreparedExecutionError::Binding)?;
+                        .map_err(PreparedExecutionError::Backend)?;
                     let graph = prepared
                         .bind(&components, self.context)
-                        .map_err(PreparedExecutionError::Binding)?;
+                        .map_err(PreparedExecutionError::Backend)?;
                     let session = crate::lfm3::vision::local_vl_session::<B, S, _>(
                         graph,
                         admission,
@@ -451,14 +439,13 @@ where
                         processor,
                         residency,
                     )
-                    .map_err(PreparedExecutionError::Binding)?;
+                    .map_err(PreparedExecutionError::Backend)?;
                     oi_kit_inference_runtime::executable_binding::retained_executable::install::<
                         V::RetainedTypes,
                         _,
                     >(session, None, self.visitor.retained_context())
                     .map(E::from)
-                    .map_err(oi_kit_inference_core::BackendFailure::from_error)
-                    .map_err(PreparedExecutionError::Binding)
+                    .map_err(PreparedExecutionError::architecture)
                 }
                 RetainedArchitectureConstruction::Qwen4Conditional(selected) => {
                     if let Some(binding) = branch.retained_prediction.take() {
@@ -490,7 +477,7 @@ where
             );
         }
         let requirements = composite_text_requirements(&branch.inspection)
-            .map_err(|error| PreparedExecutionError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         visit_composite_text_architecture::<B, S, _>(
             requirements,
             branch.selected,
@@ -498,7 +485,6 @@ where
             self.context,
             self.visitor,
         )
-        .map_err(replicated_error)
     }
 }
 
@@ -507,7 +493,7 @@ use oi_kit_inference_runtime::executable_binding::route_assembly::RetainedCompos
 
 impl<B: NeuralBackend, S, V> sealed::Sealed for RetainedCompositeRank<'_, B, S, V> {}
 
-impl<B, S, V, C, E, F> PreparedExecutionRoute<PreparedVlRankGraph, C, E, F>
+impl<B, S, V, C, E> PreparedExecutionRoute<PreparedVlRankGraph, C, E>
     for RetainedCompositeRank<'_, B, S, V>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
@@ -518,7 +504,7 @@ where
     S::LayerState: oi_kit_inference_nn::AttentionCache<B::Tensor>
         + oi_kit_inference_runtime::RuntimeStateComponents<B>,
     C: 'static,
-    V: RetainedCompositeVisitor<B, S, C, F, Components: ComponentRankMechanisms<B, S, C>>,
+    V: RetainedCompositeVisitor<B, S, C, Components: ComponentRankMechanisms<B, S, C>>,
     <B::Tensor as oi_kit_inference_nn::Tensor>::Context: Sized + 'static,
     E: From<
         oi_kit_inference_runtime::executable_binding::InstalledTextExecutable<V::RetainedTypes>,
@@ -527,7 +513,7 @@ where
     fn construct(
         self,
         mut branch: PreparedConstructionBranch<PreparedVlRankGraph, C>,
-    ) -> Result<E, PreparedExecutionError<F>> {
+    ) -> Result<E, PreparedExecutionError> {
         if branch.prediction.is_some() || branch.retained_prediction.is_some() {
             return Err(PreparedExecutionError::UnavailablePrediction);
         }
@@ -541,7 +527,7 @@ where
             &communication,
             &self.visitor.components(),
         )
-        .map_err(PreparedExecutionError::Binding)?;
+        .map_err(PreparedExecutionError::Backend)?;
         oi_kit_inference_runtime::executable_binding::retained_executable::install::<
             V::RetainedTypes,
             _,
@@ -551,7 +537,6 @@ where
             self.visitor.retained_context(),
         )
         .map(E::from)
-        .map_err(oi_kit_inference_core::BackendFailure::from_error)
-        .map_err(PreparedExecutionError::Binding)
+        .map_err(PreparedExecutionError::architecture)
     }
 }

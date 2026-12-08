@@ -194,7 +194,7 @@ where
     /// Native context and decoder setup for admitted rows.
     type RowBinding: RowDecodeBinding<B, Self::BankMechanisms, Self::Decoder>;
     /// Native storage binding failure.
-    type StorageError: std::fmt::Display + From<crate::parameters::ParameterError>;
+    type StorageError: oi_kit_inference_nn::MechanismError + From<crate::parameters::ParameterError>;
 
     /// Supplies exact native row lookup capabilities.
     fn row_lookup_support(&self) -> impl crate::preparation::rows::NativeRowLookupSupport;

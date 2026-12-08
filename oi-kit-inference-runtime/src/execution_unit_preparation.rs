@@ -361,31 +361,41 @@ pub fn execution_unit_resource_requirements(
 #[derive(Debug, thiserror::Error)]
 pub enum ParameterResourcePreparationError {
     /// A native capacity estimate failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Backend(#[from] oi_kit_inference_core::BackendFailure),
     /// The selected residency policy is invalid.
-    #[error(transparent)]
+    #[error("{0}")]
     Policy(#[from] crate::WeightResidencyPolicyError),
     /// Resource capacity cannot be represented.
-    #[error(transparent)]
+    #[error("{0}")]
     Sizing(#[from] crate::BoundedResidencySizingError),
     /// Resource identities or initial tier policies are invalid.
-    #[error(transparent)]
+    #[error("{0}")]
     Plan(#[from] OffloadError),
     /// An ordinary or pinned parameter binding is invalid.
-    #[error(transparent)]
+    #[error("{0}")]
     Declaration(#[from] ResidencyDeclarationError),
     /// The retained execution units could not be admitted.
-    #[error(transparent)]
+    #[error("{0}")]
     Units(#[from] ExecutionUnitPreparationError),
     /// A restricted source does not contain the retained recipe inputs.
-    #[error(transparent)]
+    #[error("{0}")]
     Source(#[from] StoreError),
     /// Strict loading found unrelated checkpoint tensors.
     #[error("strict layerwise loading found unexpected checkpoint parameters: {unused:?}")]
     UnexpectedCheckpointParameters {
         /// Unexpected keys in stable source order.
         unused: Vec<String>,
+    },
+    /// Two separately bound components exceed a shared residency budget.
+    #[error("combined components require {required} {resource} parameter bytes, exceeding budget {limit}")]
+    CombinedBudget {
+        /// Constrained memory tier.
+        resource: &'static str,
+        /// Total component bytes in this tier.
+        required: u64,
+        /// Configured tier capacity.
+        limit: u64,
     },
     /// Host allocations exceed the selected budget.
     #[error(
@@ -411,6 +421,25 @@ pub enum ParameterResourcePreparationError {
         /// Selected device budget.
         budget: u64,
     },
+}
+
+impl oi_kit_inference_nn::ClassifiedError for ParameterResourcePreparationError {
+    fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
+        use oi_kit_inference_nn::BackendFailureKind;
+        match self {
+            Self::Backend(error) => error.kind(),
+            Self::Source(error) => error.failure_kind(),
+            Self::CombinedBudget { .. } | Self::HostBudget { .. } | Self::DeviceBudget { .. } => {
+                BackendFailureKind::ResourceExhausted
+            }
+            Self::Policy(_)
+            | Self::Sizing(_)
+            | Self::Plan(_)
+            | Self::Declaration(_)
+            | Self::Units(_)
+            | Self::UnexpectedCheckpointParameters { .. } => BackendFailureKind::InvalidInput,
+        }
+    }
 }
 
 /// Additional physical owner with an independently retained source and lease boundary.

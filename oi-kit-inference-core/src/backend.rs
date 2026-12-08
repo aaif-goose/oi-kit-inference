@@ -1046,15 +1046,14 @@ pub trait BindModelSources<B: ModelLoadingBackend> {
         self,
         backend: &B,
         placement: B::Binding,
-    ) -> Result<PreparedModel<Self::Model>, BackendFailure>;
+    ) -> Result<PreparedModel<Self::Model>, ModelLoadError>;
 }
 
 /// Loaded model assembled by the source preparation selected for an artifact.
 pub type LoadedModelFor<B, P, S> =
     <<S as ModelSourcePreparation<P>>::Prepared as BindModelSources<B>>::Model;
 
-type PreparedLoadResult<B, P, S> =
-    Result<PreparedModel<LoadedModelFor<B, P, S>>, ModelLoadError<<B as BackendProvider>::Error>>;
+type PreparedLoadResult<B, P, S> = Result<PreparedModel<LoadedModelFor<B, P, S>>, ModelLoadError>;
 
 /// Portable source preparation paired with opaque native placement.
 #[derive(Debug, Clone)]
@@ -1204,7 +1203,7 @@ impl<B: ModelLoadingBackend, P, S> SelectedModelPreparation<B, P, S> {
 /// Failure while inspecting, planning, or materializing a model artifact.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum ModelLoadError<E: std::error::Error + Send + Sync + 'static> {
+pub enum ModelLoadError {
     /// Portable artifact inspection or preparation planning failed.
     #[error(transparent)]
     Artifact(#[from] ArtifactError),
@@ -1216,10 +1215,10 @@ pub enum ModelLoadError<E: std::error::Error + Send + Sync + 'static> {
     SourcePreparation(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The selected backend failed policy resolution or materialization.
     #[error("selected backend failed to prepare the model: {0}")]
-    Backend(#[source] E),
+    Backend(#[from] BackendFailure),
     /// Constructing the executable from its prepared sources failed.
-    #[error(transparent)]
-    Construction(BackendFailure),
+    #[error("model construction failed: {0}")]
+    Construction(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The inspected architecture/load-policy/topology route lacks a requirement.
     #[error(transparent)]
     SessionCapability(#[from] SessionCapabilityError),
@@ -1274,7 +1273,7 @@ pub fn select_inspected_model<B: ModelLoadingBackend, P, A>(
     backend: &B,
     inspection: ArtifactInspection<P>,
     options: ModelLoadOptions<A::Request, B::LoadPlacement>,
-) -> Result<SelectedModelPreparation<B, P, A::SourcePreparation>, ModelLoadError<B::Error>>
+) -> Result<SelectedModelPreparation<B, P, A::SourcePreparation>, ModelLoadError>
 where
     P: Clone + std::fmt::Debug,
     A: DirectLoadFacts<Mechanisms = B::LoadMechanisms> + ModelLoadAdmission<P>,
@@ -1285,7 +1284,7 @@ where
     let inspection = facts.project_inspection(inspection)?;
     let binding = backend
         .bind_load_placement(rank, placement)
-        .map_err(ModelLoadError::Backend)?;
+        .map_err(BackendFailure::classified)?;
     let selected = facts
         .select(&inspection)
         .map_err(|error| ModelLoadError::Selection(Box::new(error)))?;
@@ -1312,13 +1311,11 @@ where
     let (source_preparation, binding) = selected.into_parts();
     backend
         .validate_model_binding(&binding)
-        .map_err(ModelLoadError::Backend)?;
+        .map_err(BackendFailure::classified)?;
     let sources = source_preparation
         .prepare(plan)
         .map_err(|error| ModelLoadError::SourcePreparation(Box::new(error)))?;
-    sources
-        .construct_model(backend, binding)
-        .map_err(ModelLoadError::Construction)
+    sources.construct_model(backend, binding)
 }
 
 /// Installs an admitted model on an already selected backend.
@@ -4155,7 +4152,7 @@ mod tests {
             self,
             backend: &LoadingMock,
             selected: u32,
-        ) -> Result<PreparedModel<u32>, BackendFailure> {
+        ) -> Result<PreparedModel<u32>, ModelLoadError> {
             backend
                 .materializations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

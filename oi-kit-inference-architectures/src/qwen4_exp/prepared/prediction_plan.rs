@@ -342,7 +342,10 @@ impl SelectedTargetExecution {
     pub fn prepare_prediction_weights<B>(
         &self,
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-    ) -> Result<crate::prediction_extension::PreparedQwen4PredictionWeights<B>, PreparationError>
+    ) -> Result<
+        crate::prediction_extension::PreparedQwen4PredictionWeights<B>,
+        oi_kit_inference_runtime::executable_binding::PreparedExecutionError,
+    >
     where
         B: oi_kit_inference_nn::BlockwiseAttentionBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
@@ -377,7 +380,6 @@ impl SelectedTargetExecution {
             self.selected.text().residency(),
             context,
         )
-        .map_err(invalid)
     }
 }
 
@@ -449,7 +451,10 @@ impl SelectedTargetExecution {
     pub fn prepare_prediction_execution<B, S>(
         self,
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-    ) -> Result<PreparedPredictionExecution<B>, PreparationError>
+    ) -> Result<
+        PreparedPredictionExecution<B>,
+        oi_kit_inference_runtime::executable_binding::PreparedExecutionError,
+    >
     where
         B: oi_kit_inference_nn::BlockwiseAttentionBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
@@ -470,7 +475,9 @@ impl SelectedTargetExecution {
             self.plan.target.artifact.clone(),
             oi_kit_inference_runtime::SourceHandoffScope::Complete,
         )
-        .map_err(|handoff| invalid(handoff.to_string()))?;
+        .map_err(
+            oi_kit_inference_runtime::executable_binding::PreparedExecutionError::architecture,
+        )?;
         let (target, target_source) = self.prepare::<B, S>(context)?;
         Ok(PreparedPredictionExecution {
             target,

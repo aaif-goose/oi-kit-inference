@@ -1,5 +1,6 @@
 //! Typed composite partition and its already selected processor and executor.
 
+use crate::executable_binding::PreparedExecutionError;
 mod driver;
 pub use driver::*;
 
@@ -128,15 +129,12 @@ impl<A, G, W, Bank: PartitionBankPlan> PreparedCompositePartition<A, G, W, Bank>
     /// The prepared-input adapter, typed family partition, selected communication manifest, and
     /// payload tasks remain one authority. The backend factory therefore binds mechanisms only;
     /// it cannot substitute a different family graph or reselect composite placement.
-    fn prepare_session_runtime<B, S, R, E, F>(
+    fn prepare_session_runtime<B, S, R, F>(
         self,
         topology: oi_kit_inference_core::cache::PromptCacheTopology,
         context: &<B::Tensor as Tensor>::Context,
         factory: F,
-    ) -> Result<
-        crate::PreparedPartitionedSessionRuntime<R, S>,
-        crate::PartitionedSessionPreparationError<E>,
-    >
+    ) -> Result<crate::PreparedPartitionedSessionRuntime<R, S>, PreparedExecutionError>
     where
         B: oi_kit_inference_nn::NeuralBackend,
         S: crate::RuntimeState<B>,
@@ -153,7 +151,7 @@ impl<A, G, W, Bank: PartitionBankPlan> PreparedCompositePartition<A, G, W, Bank>
             PreparedCompositeExecutorPlan,
             &crate::SelectedReplicatedTextRealization,
             &<B::Tensor as Tensor>::Context,
-        ) -> Result<(R, S), E>,
+        ) -> Result<(R, S), PreparedExecutionError>,
     {
         let Self {
             architecture,
@@ -168,7 +166,7 @@ impl<A, G, W, Bank: PartitionBankPlan> PreparedCompositePartition<A, G, W, Bank>
             banks,
             ..
         } = self;
-        let executor = executor.map_err(crate::PartitionedSessionPreparationError::Contract)?;
+        let executor = executor.map_err(PreparedExecutionError::architecture)?;
         let excluded = banks
             .as_ref()
             .map(PreparedPartitionBanks::addressable_logical_targets)
@@ -176,23 +174,20 @@ impl<A, G, W, Bank: PartitionBankPlan> PreparedCompositePartition<A, G, W, Bank>
         let excluded = excluded.iter().map(String::as_str).collect();
         let parameters = architecture
             .parameter_description(context)
-            .map_err(|error| {
-                crate::PartitionedSessionPreparationError::Contract(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::mechanism)?;
         let derived_layout = derive_partitioned_local_layout(&parameters, topology_rank)
-            .map_err(crate::PartitionedSessionPreparationError::Contract)?;
+            .map_err(PreparedExecutionError::architecture)?;
         if derived_layout != layout {
-            return Err(crate::PartitionedSessionPreparationError::Contract(
-                "precomputed composite local layout differs from consumed partition authority"
-                    .into(),
+            return Err(PreparedExecutionError::architecture(
+                "precomputed composite local layout differs from consumed partition authority",
             ));
         }
         let source_architecture = source_architecture
             .map(|(source, source_layout)| {
                 let source = Box::new(*source);
-                let source_parameters = source.parameter_description(context).map_err(|error| {
-                    crate::PartitionedSessionPreparationError::Contract(error.to_string())
-                })?;
+                let source_parameters = source
+                    .parameter_description(context)
+                    .map_err(PreparedExecutionError::mechanism)?;
                 if source_parameters.graph() != parameters.graph()
                     || source_parameters.unit_layout() != parameters.unit_layout()
                     || crate::derive_partitioned_transform_source_layout(
@@ -200,19 +195,17 @@ impl<A, G, W, Bank: PartitionBankPlan> PreparedCompositePartition<A, G, W, Bank>
                         &parameters,
                         topology_rank,
                     )
-                    .map_err(|error| {
-                        crate::PartitionedSessionPreparationError::Contract(error.to_string())
-                    })? != source_layout
+                    .map_err(PreparedExecutionError::architecture)?
+                        != source_layout
                 {
-                    return Err(crate::PartitionedSessionPreparationError::Contract(
-                        "composite transform source changed its layout or execution-unit addresses"
-                            .into(),
+                    return Err(PreparedExecutionError::architecture(
+                        "composite transform source changed its layout or execution-unit addresses",
                     ));
                 }
                 Ok((source, source_layout))
             })
             .transpose()?;
-        crate::prepare_partitioned_session_runtime_with_exclusions::<_, B, _, S, _, _, E, _>(
+        crate::prepare_partitioned_session_runtime_with_exclusions::<_, B, _, S, _, _, _, _>(
             architecture,
             base,
             partition,
@@ -248,7 +241,6 @@ where
     /// Completed neutral construction output.
     type Output;
     /// Mechanism-binding failure.
-    type Error;
 
     /// Binds a conditional partition and its independently prepared prediction
     /// owners without reopening or redispatching either retained source.
@@ -259,7 +251,7 @@ where
         _target_source: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
         _provider_source: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
         _binding: super::PredictionBinding,
-    ) -> Result<Self::Output, CompositePartitionPreparationError<Self::Error>>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         B: oi_kit_inference_nn::BlockwiseAttentionBackend + oi_kit_inference_nn::HyperNeuralBackend,
         A: crate::composite_execution::ParallelCompositeArchitecture<
@@ -273,7 +265,7 @@ where
         W: crate::ArchitectureBoundary,
         P: crate::speculative::PreparedRoutedPrediction<B, A>,
     {
-        Err(CompositePartitionPreparationError::Architecture(
+        Err(PreparedExecutionError::Architecture(
             "retained composite partition prediction binding is unavailable".into(),
         ))
     }
@@ -282,7 +274,7 @@ where
     fn visit<A, G, W>(
         self,
         prepared: PreparedCompositePartition<A, G, W, Bank>,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: crate::composite_execution::ParallelCompositeArchitecture<
                 B,
@@ -308,14 +300,13 @@ where
     /// Completed neutral construction output.
     type Output;
     /// Mechanism-binding failure.
-    type Error;
 
     /// Receives the exact target only after architecture-owned extension pairing.
     fn visit<A, G, W>(
         self,
         prepared: PreparedCompositePartition<A, G, W, Bank>,
         extension: <A as crate::speculative::PredictionTarget<B>>::Extension<M>,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: crate::composite_execution::ParallelCompositeArchitecture<
                 B,
@@ -327,17 +318,6 @@ where
         A::Error: std::fmt::Display,
         A: crate::speculative::PredictionTarget<B>,
         W: crate::ArchitectureBoundary;
-}
-
-/// Failure while preparing an already selected composite partition.
-#[derive(Debug, thiserror::Error)]
-pub enum CompositePartitionPreparationError<E> {
-    /// Architecture configuration, geometry, or selected ownership disagreed.
-    #[error("invalid selected composite partition: {0}")]
-    Architecture(String),
-    /// The generic mechanism visitor rejected the typed handoff.
-    #[error("composite partition visitor failed: {0}")]
-    Visitor(E),
 }
 
 /// Text driver for a composite partition with a selected grouped and row provider.
@@ -382,7 +362,7 @@ fn construct_composite_partition<A, B, S, G, W, Bank, M, C, P, F, Movement, Prov
         C::Group,
         PreparedCompositeSessionFacts<A::AdmissionConfig>,
     >,
-    E,
+    PreparedExecutionError,
 >
 where
     B: oi_kit_inference_core::communication::PointToPointBackend<
@@ -426,7 +406,7 @@ where
     Provider: crate::TensorParallelParameterProvider<B>,
     Provider::Error: std::fmt::Display,
     Rows: super::partition_rank::BindPartitionRows<B, C, Error = E>,
-    E: std::error::Error
+    E: oi_kit_inference_nn::MechanismError
         + Send
         + Sync
         + 'static
@@ -445,66 +425,62 @@ where
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let binding = prepared
-        .prepare_session_runtime(
-            rank.topology(),
-            context,
-            |input, source, layout, executor_plan, selected, context| {
-                let bound = rank
-                    .prepare(
-                        input,
-                        source.map(|(architecture, layout)| (*architecture, layout)),
-                        layout,
-                        selected,
-                        &addressable,
-                        weights,
-                        super::partition_rank::PartitionRankGroups {
-                            tensor: executor_plan.communication_tensor_group(),
-                            sampling: session_group,
-                            row_status: executor_plan.row_lookup_status_group(),
-                        },
-                        context,
-                    )
-                    .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                let rows = row_binding
-                    .map(|rows| rows.bind_rows(bound.parallel.as_ref(), bound.row_status.as_ref()))
-                    .transpose()?;
-                if rows.is_some() && provider.is_none() {
-                    return Err(oi_kit_inference_nn::Error::backend(
-                        "row lookup requires a selected composite parameter provider",
-                    )
-                    .into());
-                }
-                let provider = provider.map(|grouped| crate::ParameterProviders { grouped, rows });
-                let executor = executor_plan
-                    .bind_with_provider(
-                        bound.architecture,
-                        bound.policy,
-                        bound.parallel,
-                        allocator,
-                        movement,
-                        provider,
-                    )
-                    .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                let runtime = crate::PartitionedTextRuntime::new(
-                    rank.execution_plan(),
-                    executor,
-                    bound.communication,
-                    bound.communication_executor,
-                    crate::OpaqueBoundaryTransport,
-                    crate::OpaqueOutputPublisher,
-                    crate::OpaqueFailureAgreement,
-                    rank.execution_residency(),
-                    bound.bounded,
+    let binding = prepared.prepare_session_runtime(
+        rank.topology(),
+        context,
+        |input, source, layout, executor_plan, selected, context| {
+            let bound = rank.prepare(
+                input,
+                source.map(|(architecture, layout)| (*architecture, layout)),
+                layout,
+                selected,
+                &addressable,
+                weights,
+                super::partition_rank::PartitionRankGroups {
+                    tensor: executor_plan.communication_tensor_group(),
+                    sampling: session_group,
+                    row_status: executor_plan.row_lookup_status_group(),
+                },
+                context,
+            )?;
+            let rows = row_binding
+                .map(|rows| rows.bind_rows(bound.parallel.as_ref(), bound.row_status.as_ref()))
+                .transpose()?;
+            if rows.is_some() && provider.is_none() {
+                return Err(oi_kit_inference_nn::Error::backend(
+                    "row lookup requires a selected composite parameter provider",
                 )
-                .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                Ok::<_, E>((runtime, bound.state))
-            },
-        )
-        .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+                .into());
+            }
+            let provider = provider.map(|grouped| crate::ParameterProviders { grouped, rows });
+            let executor = executor_plan
+                .bind_with_provider(
+                    bound.architecture,
+                    bound.policy,
+                    bound.parallel,
+                    allocator,
+                    movement,
+                    provider,
+                )
+                .map_err(PreparedExecutionError::architecture)?;
+            let runtime = crate::PartitionedTextRuntime::new(
+                rank.execution_plan(),
+                executor,
+                bound.communication,
+                bound.communication_executor,
+                crate::OpaqueBoundaryTransport,
+                crate::OpaqueOutputPublisher,
+                crate::OpaqueFailureAgreement,
+                rank.execution_residency(),
+                bound.bounded,
+            )
+            .map_err(PreparedExecutionError::architecture)?;
+            Ok::<_, PreparedExecutionError>((runtime, bound.state))
+        },
+    )?;
     let bound = rank
         .finish(binding, crate::PartitionedTextExecution::new())
-        .map_err(oi_kit_inference_core::BackendFailure::from)?;
+        .map_err(PreparedExecutionError::session)?;
     Ok(super::partition_rank::BoundPartitionSession {
         session: bound.session,
         facts: PreparedCompositeSessionFacts::new(bound.facts, processor, admission),

@@ -2372,10 +2372,26 @@ pub enum ResidencyLedgerError {
     },
 }
 
+impl oi_kit_inference_nn::ClassifiedError for ResidencyLedgerError {
+    fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
+        use oi_kit_inference_nn::BackendFailureKind;
+        match self {
+            Self::BudgetExhausted { .. } => BackendFailureKind::ResourceExhausted,
+            Self::InUseEviction { .. } => BackendFailureKind::Busy,
+            Self::InvalidGroupId
+            | Self::DuplicateBatchUnit
+            | Self::UnknownUnit { .. }
+            | Self::InvalidTargetTier { .. }
+            | Self::ZeroReservation { .. } => BackendFailureKind::InvalidInput,
+            _ => BackendFailureKind::Other,
+        }
+    }
+}
+
 /// Native resource retirement for installed storage and in-flight work.
 pub trait UnitRetirement {
     /// Failure reported by the native execution mechanisms.
-    type Error: std::error::Error + Send + Sync + From<crate::BackendFailure> + 'static;
+    type Error: oi_kit_inference_nn::MechanismError + From<crate::BackendFailure>;
     /// Retains resources until native work reaches terminal evidence.
     type RetainedResource<T: 'static>: std::ops::DerefMut<Target = T>;
 

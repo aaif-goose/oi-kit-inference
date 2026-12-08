@@ -52,21 +52,9 @@ use crate::{
 /// Failure while assembling a tokenizer-aware model around a selected backend.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadedModelLoadError {
-    /// Portable artifact inspection or preparation planning failed.
+    /// Core artifact, policy, construction, or mechanism failure.
     #[error(transparent)]
-    Artifact(#[from] oi_kit_inference_core::artifact::ArtifactError),
-    /// Portable cold selection failed.
-    #[error("failed to select model preparation: {0}")]
-    Selection(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The portable source preparation failed.
-    #[error("failed to prepare checkpoint sources: {0}")]
-    SourcePreparation(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// Backend materialization or session creation failed.
-    #[error("selected backend failed to load the model: {0}")]
-    Backend(#[source] oi_kit_inference_core::BackendFailure),
-    /// The inspected model/session route lacks a required capability.
-    #[error(transparent)]
-    SessionCapability(#[from] oi_kit_inference_core::SessionCapabilityError),
+    Load(#[from] oi_kit_inference_core::ModelLoadError),
     /// Portable tokenizer, chat-template, or generation sidecar loading failed.
     #[error(transparent)]
     Metadata(#[from] TextMetadataError),
@@ -75,12 +63,24 @@ pub enum LoadedModelLoadError {
     UnsupportedDraftingPlan,
 }
 
+impl From<oi_kit_inference_core::artifact::ArtifactError> for LoadedModelLoadError {
+    fn from(error: oi_kit_inference_core::artifact::ArtifactError) -> Self {
+        Self::Load(error.into())
+    }
+}
+
 /// Failure while planning, realizing, or loading a model through a backend factory.
 #[derive(Debug, thiserror::Error)]
 pub enum PlannedModelLoadError {
     /// Attaching the requested store to the selected session failed.
     #[error(transparent)]
     PromptCache(Box<PreparedChatError>),
+    /// Resolving the checkpoint identity for persistent prompt caching failed.
+    #[error("could not resolve prompt-cache checkpoint identity: {0}")]
+    PromptCacheIdentity(#[source] std::sync::Arc<oi_kit_inference_core::artifact::ArtifactError>),
+    /// Encoding the exact execution plan for persistent prompt caching failed.
+    #[error("could not encode prompt-cache execution plan: {0}")]
+    PromptCachePlan(#[source] serde_json::Error),
     /// Portable planning or backend/device realization failed.
     #[error(transparent)]
     Planning(#[from] oi_kit_inference_core::AutomaticPlanningError),
@@ -966,7 +966,7 @@ where
         >,
     {
         let inspection = crate::runtime::model_loading::inspect_path(artifact.as_ref())
-            .map_err(LoadedModelLoadError::Artifact)?;
+            .map_err(LoadedModelLoadError::from)?;
         Self::load_inspected_execution_plan_with_prompt_cache(
             factory, inspection, plan, parallel, store,
         )
@@ -1008,16 +1008,11 @@ where
         let model = loaded.model_mut();
         let checkpoint = match B::Installed::prompt_cache_source_identity(model.runtime()) {
             Some(source) => {
-                let identity = source.resolve().map_err(|error| {
-                    LoadedModelLoadError::Backend(
-                        oi_kit_inference_core::BackendFailure::from_error(error),
-                    )
-                })?;
-                let encoded = serde_json::to_vec(&plan).map_err(|error| {
-                    LoadedModelLoadError::Backend(
-                        oi_kit_inference_core::BackendFailure::from_error(error),
-                    )
-                })?;
+                let identity = source
+                    .resolve()
+                    .map_err(PlannedModelLoadError::PromptCacheIdentity)?;
+                let encoded =
+                    serde_json::to_vec(&plan).map_err(PlannedModelLoadError::PromptCachePlan)?;
                 let digest: String = Sha256::digest(encoded)
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
@@ -1063,7 +1058,7 @@ where
     {
         let artifact = artifact.as_ref();
         let inspection = crate::runtime::model_loading::inspect_path(artifact)
-            .map_err(LoadedModelLoadError::Artifact)?;
+            .map_err(LoadedModelLoadError::from)?;
         Self::load_inspected_execution_plan_with_text_options(
             factory,
             inspection,

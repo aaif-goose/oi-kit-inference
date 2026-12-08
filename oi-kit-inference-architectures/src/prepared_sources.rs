@@ -128,7 +128,6 @@ where
     Self: for<'a> PreparedExecutableConstruction<
         B::Communication,
         oi_kit_inference_runtime::executable_binding::BoundExecutableFor<B>,
-        B::Error,
         BoundExecutionRoutes<'a, B>,
         Processor = PreparedProcessor,
         Discovery = PreparedModelDiscovery,
@@ -140,14 +139,9 @@ where
         self,
         backend: &B,
         placement: B::Binding,
-    ) -> Result<oi_kit_inference_core::PreparedModel<Self::Model>, oi_kit_inference_core::BackendFailure> {
+    ) -> Result<oi_kit_inference_core::PreparedModel<Self::Model>, oi_kit_inference_core::ModelLoadError> {
         oi_kit_inference_runtime::executable_binding::construct_prepared_model(backend, self, placement)
-            .map_err(|error| match error {
-                oi_kit_inference_runtime::executable_binding::PreparedExecutionError::Binding(failure) => {
-                    failure
-                }
-                error => oi_kit_inference_core::BackendFailure::from_error(error),
-            })
+            .map_err(Into::into)
     }
 }
 

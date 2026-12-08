@@ -157,7 +157,7 @@ pub(crate) fn preflight_recipe_catalog(
             validate_recipe_node(node, encoding)?;
             // Native byte reinterprets have an exact input and output storage type.
             if let DerivedWeightRecipe::View { input, .. } = node {
-                let input = input.infer(catalog).map_err(Error::invalid_input_source)?;
+                let input = input.infer(catalog).map_err(Error::classified)?;
                 if !matches!(native_dtype(input.dtype())?, DType::U8 | DType::U32) {
                     return Err(Error::backend(
                         "byte reinterpretation requires U8 or U32 storage",
@@ -165,7 +165,7 @@ pub(crate) fn preflight_recipe_catalog(
                 }
             }
             if let DerivedWeightRecipe::Cast { input, .. } = node {
-                let input = input.infer(catalog).map_err(Error::invalid_input_source)?;
+                let input = input.infer(catalog).map_err(Error::classified)?;
                 if matches!(
                     input.dtype(),
                     RecipeDtype::F4 | RecipeDtype::F8E4M3 | RecipeDtype::F8E8M0
@@ -199,7 +199,7 @@ pub(crate) fn preflight_recipe_catalog(
             native_dtype(output.dtype())?;
             check_recipe_shape(output.shape())
         },
-        &Error::invalid_input_source,
+        &Error::classified,
         &|_, validate| validate(),
     )
 }
@@ -593,7 +593,7 @@ impl ExactParameterMaterializer<Self> for CandleNeuralBackend {
     ) -> Result<DerivedWeightRecipe, BackendFailure> {
         recipe
             .lower_mxfp4_words(source)
-            .map_err(BackendFailure::from_error)
+            .map_err(BackendFailure::classified)
     }
 
     fn quantizer(
@@ -614,22 +614,22 @@ impl ExactParameterMaterializer<Self> for CandleNeuralBackend {
 #[derive(Debug, thiserror::Error)]
 pub enum ParameterReadError {
     /// Portable binding rejected the operation.
-    #[error(transparent)]
+    #[error("{0}")]
     Binding(#[from] BackendFailure),
     /// The prepared source could not supply the selected bytes.
-    #[error(transparent)]
+    #[error("{0}")]
     Store(#[from] oi_kit_inference_checkpoint::store::StoreError),
     /// Tensor materialization failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Tensor(#[from] Error),
     /// Portable residency rejected the copy.
-    #[error(transparent)]
+    #[error("{0}")]
     Residency(#[from] oi_kit_inference_core::residency::ResidencyLedgerError),
     /// Conversion retention could not be observed or changed.
-    #[error(transparent)]
+    #[error("{0}")]
     Retention(#[from] oi_kit_inference_core::residency::conversion_claim::ConversionRetentionError),
     /// Resource description is invalid.
-    #[error(transparent)]
+    #[error("{0}")]
     Resources(#[from] oi_kit_inference_core::resources::ResourceDescriptionError),
 }
 
@@ -662,7 +662,7 @@ impl oi_kit_inference_core::checkpoint_mechanisms::ParameterReadScope for Candle
         CandleNeuralBackend::preflight_recipe(recipe, source)?;
         let read = recipe
             .prepare_encoded_read(source)
-            .map_err(Error::invalid_input_source)?;
+            .map_err(Error::classified)?;
         if let Some(read) = &read {
             if read.output().byte_len != binding.expected_bytes() {
                 return Err(Error::backend("direct read extent differs from its binding").into());

@@ -6,6 +6,7 @@
 //! geometry and boundary before the generic partition visitor is
 //! entered.
 
+use oi_kit_inference_runtime::executable_binding::PreparedExecutionError;
 mod boundaries;
 pub(crate) use boundaries::from_config as composite_partition_boundaries;
 
@@ -641,7 +642,6 @@ impl<A, G, W> AdmittedCompositePartition<A, G, W> {
 
 pub use oi_kit_inference_runtime::executable_binding::composite_partition_binding::{
     AuthoritativeCompositePartitionPredictionTargetVisitor, AuthoritativeCompositePartitionVisitor,
-    CompositePartitionPreparationError,
 };
 
 struct CompositePartitionDetails {
@@ -731,7 +731,7 @@ fn finish_composite_partition<B, S, A, G, W, V>(
     partition: ArchitecturePartition<G, W>,
     details: CompositePartitionDetails,
     visitor: V,
-) -> Result<V::Output, CompositePartitionPreparationError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend,
     S: oi_kit_inference_runtime::RuntimeState<B>,
@@ -753,10 +753,10 @@ where
         partition,
         details,
     )
-    .map_err(CompositePartitionPreparationError::Architecture)?;
+    .map_err(PreparedExecutionError::architecture)?;
     visitor
         .visit(prepared.into_binding::<B, S>())
-        .map_err(CompositePartitionPreparationError::Visitor)
+        .map_err(Into::into)
 }
 
 fn prepare_composite_partition<B, S, A, G, W>(
@@ -921,7 +921,7 @@ fn visit_nemotron_composite_partition<B, S, V>(
     >,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, CompositePartitionPreparationError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -933,21 +933,22 @@ where
 {
     use crate::decoder::Config;
     use crate::nemotron_labs_diffusion::{composite::partition, partitioned::TextBoundarySchema};
-    let error = |message: String| CompositePartitionPreparationError::Architecture(message);
     let args = source
         .with_checkpoint_formats(selected.base().execution().quantized_formats())
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let retained = selected
         .base()
         .execution()
         .requirements()
         .shared_component_definition()
-        .ok_or_else(|| error("composite selection has no retained definition".into()))?;
-    let definition =
-        crate::replicated_text::executable_component(selected.base().execution()).map_err(error)?;
+        .ok_or_else(|| {
+            PreparedExecutionError::architecture("composite selection has no retained definition")
+        })?;
+    let definition = crate::replicated_text::executable_component(selected.base().execution())
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let layout = derive_partitioned_local_layout(&parameters, selected.requirements().topology())
-        .map_err(error)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let range = |name: &str| {
         selected
             .requirements()
@@ -963,14 +964,14 @@ where
         range("vision_projection").is_some(),
         range(crate::decoder::TEXT_DECODER_EXECUTION_GROUP),
     )
-    .map_err(|e| error(e.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let definition = crate::nemotron_labs_diffusion::definition::select_composite(
         &args,
         definition,
         geometry.complete_state(),
         Some(geometry.local_layout()),
     )
-    .map_err(|e| error(e.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let partition = selected
         .requirements()
         .construct_partition(
@@ -980,10 +981,10 @@ where
             geometry.clone(),
             TextBoundarySchema::new(args.hidden_size()),
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     if selected.requirements().state() != partition.state() {
-        return Err(error(
-            "constructed shared-backbone partition state differs from cold admission".into(),
+        return Err(PreparedExecutionError::architecture(
+            "constructed shared-backbone partition state differs from cold admission",
         ));
     }
     let architecture = partition::SelectedCompositeKernel::<B>::from_partition(
@@ -992,7 +993,7 @@ where
         &partition,
         context,
     )
-    .map_err(|e| error(e.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let source_architecture = if selected.base().execution().uses_weight_transform() {
         let source_args = source
             .with_checkpoint_formats(
@@ -1002,14 +1003,14 @@ where
                     .execution()
                     .native_quantized_formats(),
             )
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = retained.parameters();
         let source_layout = oi_kit_inference_runtime::derive_partitioned_transform_source_layout(
             source_parameters,
             &parameters,
             selected.requirements().topology(),
         )
-        .map_err(|failure| error(failure.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let source_geometry = partition::geometry(
             &source_args,
             source_layout.clone(),
@@ -1017,10 +1018,10 @@ where
             range("vision_projection").is_some(),
             range(crate::decoder::TEXT_DECODER_EXECUTION_GROUP),
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         if source_geometry.complete_state() != geometry.complete_state() {
-            return Err(error(
-                "shared-backbone transform source changes state geometry".into(),
+            return Err(PreparedExecutionError::architecture(
+                "shared-backbone transform source changes state geometry",
             ));
         }
         let source_definition = crate::nemotron_labs_diffusion::definition::select_composite(
@@ -1029,7 +1030,7 @@ where
             source_geometry.complete_state(),
             Some(source_geometry.local_layout()),
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let source_partition = selected
             .requirements()
             .construct_partition(
@@ -1039,14 +1040,14 @@ where
                 source_geometry,
                 TextBoundarySchema::new(source_args.hidden_size()),
             )
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let model = partition::SelectedCompositeKernel::<B>::from_partition(
             source_args,
             source_definition,
             &source_partition,
             context,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
         Some((Box::new(model), source_layout))
     } else {
         None
@@ -1056,12 +1057,12 @@ where
         &parameters,
         &partition,
     )
-    .map_err(|e| error(e.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let capability = crate::capability::nemotron_labs_diffusion(&args, true)
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let publication =
         crate::partitioned_execution::PublicationValueDescriptor::new(args.vocabulary_size())
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
     finish_composite_partition::<B, S, _, _, _, _>(
         architecture,
         source_architecture,
@@ -1092,7 +1093,7 @@ pub fn visit_authoritative_composite_partition<B, S, V>(
     >,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, CompositePartitionPreparationError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -1109,11 +1110,11 @@ where
             .inspection()
             .architecture_plan(),
     )
-    .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     if let Some(CompositeConfig::NemotronLabsDiffusion(config)) = config {
         let config = config.clone();
         if !matches!(selected.base(), SelectedCompositeTextRealization::Direct(_)) {
-            return Err(CompositePartitionPreparationError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "shared-backbone composite requires its admitted dense text strategy".into(),
             ));
         }
@@ -1129,7 +1130,7 @@ fn visit_other_composite_partition<B, S, V>(
     >,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, CompositePartitionPreparationError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -1150,7 +1151,7 @@ where
             .routed_execution()
             .is_some()
     {
-        return Err(CompositePartitionPreparationError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "selected composite decoder strategy differs from its requirements".into(),
         ));
     }
@@ -1167,9 +1168,9 @@ where
             .inspection()
             .architecture_plan(),
     )
-    .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?
+    .map_err(PreparedExecutionError::architecture)?
     .ok_or_else(|| {
-        CompositePartitionPreparationError::Architecture(
+        PreparedExecutionError::Architecture(
             "selected artifact is not a supported composite architecture".into(),
         )
     })?;
@@ -1185,9 +1186,7 @@ where
                 .unwrap_or_else(|| {
                     let boundary =
                         <_ as PartitionedLayeredArchitecture<B, S>>::boundary_schema(&architecture)
-                            .map_err(|error| {
-                                CompositePartitionPreparationError::Architecture(error.to_string())
-                            })?;
+                            .map_err(PreparedExecutionError::mechanism)?;
                     ArchitecturePartition::from_architecture::<B, S, _, _>(
                         &architecture,
                         selected
@@ -1200,26 +1199,22 @@ where
                         boundary,
                         &$parameters,
                     )
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })
+                    .map_err(PreparedExecutionError::architecture)
                 })?;
             if selected.requirements().state() != partition.state() {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "constructed composite partition state differs from cold admission".into(),
                 ));
             }
-            $foundation(&partition).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+            $foundation(&partition).map_err(PreparedExecutionError::architecture)?;
             let tasks = oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
                 selected.materialization_tasks(),
                 &$parameters,
                 &partition,
             )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let publication = crate::partitioned_execution::PublicationValueDescriptor::new($output_width)
-                .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             finish_composite_partition::<B, S, _, _, _, _>(
                 architecture, source_architecture, selected, partition,
                 CompositePartitionDetails {
@@ -1243,24 +1238,24 @@ where
         CompositeConfig::Diffusion(source) => {
             let args = source
                 .with_checkpoint_formats(target_formats)
-                .map_err(|e| CompositePartitionPreparationError::Architecture(e.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let retained = selected
                 .base()
                 .execution()
                 .requirements()
                 .shared_component_definition()
                 .ok_or_else(|| {
-                    CompositePartitionPreparationError::Architecture(
+                    PreparedExecutionError::Architecture(
                         "composite selection has no retained definition".into(),
                     )
                 })?;
             let definition =
                 crate::replicated_text::executable_component(selected.base().execution())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let parameters = definition.parameters().clone();
             let rank = selected.requirements().topology();
             let layout = derive_partitioned_local_layout(&parameters, rank)
-                .map_err(CompositePartitionPreparationError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let groups = selected.requirements().groups();
             let text_units = groups
                 .iter()
@@ -1282,11 +1277,9 @@ where
                 &layout,
                 text_units.clone(),
             )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let complete_state = crate::diffusion_gemma::parallel::tensor_state_layout(&args, rank)
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let geometry = crate::diffusion_gemma::parallel::CompositeGeometry {
                 text,
                 vision_units: vision_units.clone(),
@@ -1299,11 +1292,9 @@ where
                         Some(&geometry.text),
                         rank,
                     )
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?
+                    .map_err(PreparedExecutionError::mechanism)?
                     .ok_or_else(|| {
-                        CompositePartitionPreparationError::Architecture(
+                        PreparedExecutionError::Architecture(
                             "selected routed shared stack has no expert realization".into(),
                         )
                     })?,
@@ -1313,9 +1304,7 @@ where
             };
             let definition = definition
                 .select_state_layout(&geometry.complete_state)
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let partition = selected
                 .requirements()
                 .construct_partition(
@@ -1325,11 +1314,9 @@ where
                     geometry.clone(),
                     crate::diffusion_gemma::composite::BoundarySchema::new(args.text.hidden_size),
                 )
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             if selected.requirements().state() != partition.state() {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "constructed composite partition state differs from cold admission".into(),
                 ));
             }
@@ -1340,16 +1327,12 @@ where
                     &partition,
                     context,
                 )
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::mechanism)?;
             if let Some(realization) = &realization {
                 architecture
                     .kernel_mut()
                     .set_expert_realization(realization.clone())
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?;
+                    .map_err(PreparedExecutionError::mechanism)?;
             }
             let routed_execution = realization
                 .clone()
@@ -1363,7 +1346,7 @@ where
                     )
                 })
                 .transpose()
-                .map_err(CompositePartitionPreparationError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_architecture = if selected.base().execution().uses_weight_transform() {
                 let source_parameters = retained.parameters();
                 let source_layout =
@@ -1372,19 +1355,15 @@ where
                         &parameters,
                         rank,
                     )
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?;
+                    .map_err(PreparedExecutionError::architecture)?;
                 let source_text = crate::diffusion_gemma::parallel::local_geometry(
                     source,
                     &source_layout,
                     text_units,
                 )
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
                 if source_text.state_layout() != geometry.text.state_layout() {
-                    return Err(CompositePartitionPreparationError::Architecture(
+                    return Err(PreparedExecutionError::Architecture(
                         "transform source changes shared context geometry".into(),
                     ));
                 }
@@ -1400,11 +1379,9 @@ where
                             Some(&source_geometry.text),
                             rank,
                         )
-                        .map_err(|error| {
-                            CompositePartitionPreparationError::Architecture(error.to_string())
-                        })?
+                        .map_err(PreparedExecutionError::mechanism)?
                         .ok_or_else(|| {
-                            CompositePartitionPreparationError::Architecture(
+                            PreparedExecutionError::Architecture(
                                 "source shared stack has no routed realization".into(),
                             )
                         })?,
@@ -1415,9 +1392,7 @@ where
                 let source_definition = retained
                     .clone()
                     .select_state_layout(&source_geometry.complete_state)
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?;
+                    .map_err(PreparedExecutionError::architecture)?;
                 let source_partition = selected
                     .requirements()
                     .construct_partition(
@@ -1429,9 +1404,7 @@ where
                             source.text.hidden_size,
                         ),
                     )
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?;
+                    .map_err(PreparedExecutionError::architecture)?;
                 let mut source_model =
                     crate::diffusion_gemma::composite::CompositeKernel::<B>::from_partition(
                         source.clone(),
@@ -1439,24 +1412,19 @@ where
                         &source_partition,
                         context,
                     )
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?;
+                    .map_err(PreparedExecutionError::mechanism)?;
                 if let Some(source_plan) = source_plan {
                     source_model
                         .kernel_mut()
                         .set_expert_realization(source_plan)
-                        .map_err(|error| {
-                            CompositePartitionPreparationError::Architecture(error.to_string())
-                        })?;
+                        .map_err(PreparedExecutionError::mechanism)?;
                 }
                 Some((Box::new(source_model), source_layout))
             } else {
                 None
             };
-            let capability = crate::capability::diffusion_gemma(&args).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+            let capability = crate::capability::diffusion_gemma(&args)
+                .map_err(PreparedExecutionError::architecture)?;
             prepare!(
                 architecture,
                 parameters,
@@ -1478,26 +1446,25 @@ where
                 ),
             );
             let args = crate::gemma4::with_checkpoint_formats(&exact, target_formats)
-                .map_err(CompositePartitionPreparationError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let sparse = args.text.layer_schedule.iter().any(|policy| {
                 policy.feed_forward == crate::gemma4::FeedForwardPolicy::DenseWithSparseMoe
             });
             if routed != sparse {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "Gemma 4 selected decoder strategy differs from its normalized configuration"
                         .into(),
                 ));
             }
             let definition =
                 crate::replicated_text::executable_component(selected.base().execution())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let parameters = definition.parameters().clone();
             let layout =
                 derive_partitioned_local_layout(&parameters, selected.requirements().topology())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
-            let local = crate::gemma4::local_geometry(&args, &layout).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                    .map_err(PreparedExecutionError::architecture)?;
+            let local = crate::gemma4::local_geometry(&args, &layout)
+                .map_err(PreparedExecutionError::architecture)?;
             let group_ranges = selected
                 .requirements()
                 .groups()
@@ -1525,15 +1492,13 @@ where
                     &ownership,
                 )
             }
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let realization = if routed {
                 Some(
                     crate::gemma4::expert_realization_plan(&args, Some(&local), rank)
-                        .map_err(|error| {
-                            CompositePartitionPreparationError::Architecture(error.to_string())
-                        })?
+                        .map_err(PreparedExecutionError::mechanism)?
                         .ok_or_else(|| {
-                            CompositePartitionPreparationError::Architecture(
+                            PreparedExecutionError::Architecture(
                                 "routed Gemma 4 has no expert realization".into(),
                             )
                         })?,
@@ -1547,14 +1512,11 @@ where
                 local,
                 context,
             )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
             if let Some(plan) = &realization {
-                architecture =
-                    architecture
-                        .with_expert_realization(plan.clone())
-                        .map_err(|error| {
-                            CompositePartitionPreparationError::Architecture(error.to_string())
-                        })?;
+                architecture = architecture
+                    .with_expert_realization(plan.clone())
+                    .map_err(PreparedExecutionError::mechanism)?;
             }
             let partition = selected
                 .requirements()
@@ -1565,14 +1527,10 @@ where
                     geometry.clone(),
                     crate::gemma4::TextBoundarySchema::from_partition_args(&args.text, &geometry),
                 )
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let architecture = architecture
                 .into_partition_model(&partition)
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let routed_execution = realization
                 .clone()
                 .map(|plan| {
@@ -1586,14 +1544,13 @@ where
                     )
                 })
                 .transpose()
-                .map_err(CompositePartitionPreparationError::Architecture)?;
-            let capability = crate::capability::gemma4(&args).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                .map_err(PreparedExecutionError::architecture)?;
+            let capability =
+                crate::capability::gemma4(&args).map_err(PreparedExecutionError::architecture)?;
             let effective = args.effective_model_type().to_owned();
             let source_architecture =
                 gemma4_transform_source::<B, S>(&exact, &selected, &parameters, &geometry, context)
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             prepare!(
                 architecture,
                 parameters,
@@ -1628,23 +1585,22 @@ where
         }
         CompositeConfig::Muse(source) => {
             let args = crate::muse::with_checkpoint_formats(source, target_formats)
-                .map_err(CompositePartitionPreparationError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             if routed != args.is_moe() {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "Muse-Glimmer selected decoder strategy differs from its normalized configuration"
                         .into(),
                 ));
             }
             let definition =
                 crate::replicated_text::executable_component(selected.base().execution())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let parameters = definition.parameters().clone();
             let layout =
                 derive_partitioned_local_layout(&parameters, selected.requirements().topology())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
-            let local = crate::muse::local_geometry(&args, &layout).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                    .map_err(PreparedExecutionError::architecture)?;
+            let local = crate::muse::local_geometry(&args, &layout)
+                .map_err(PreparedExecutionError::architecture)?;
             let group_ranges = selected
                 .requirements()
                 .groups()
@@ -1672,14 +1628,12 @@ where
                     &ownership,
                 )
             }
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let realization = if routed {
                 let realization = crate::muse::expert_realization_plan(&args, Some(&local), rank)
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?
+                    .map_err(PreparedExecutionError::mechanism)?
                     .ok_or_else(|| {
-                        CompositePartitionPreparationError::Architecture(
+                        PreparedExecutionError::Architecture(
                             "routed Muse-Glimmer has no expert realization".into(),
                         )
                     })?;
@@ -1688,9 +1642,7 @@ where
                 None
             };
             let definition = crate::muse::model::select_definition(&args, definition, Some(&local))
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let partition = selected
                 .requirements()
                 .construct_partition(
@@ -1700,17 +1652,14 @@ where
                     geometry.clone(),
                     oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(args.hidden_size),
                 )
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             if selected.requirements().state() != partition.state() {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "constructed Muse partition state differs from cold admission".into(),
                 ));
             }
-            crate::muse::PartitionLocalFoundation::from_partition(&args, &partition).map_err(
-                |error| CompositePartitionPreparationError::Architecture(error.to_string()),
-            )?;
+            crate::muse::PartitionLocalFoundation::from_partition(&args, &partition)
+                .map_err(PreparedExecutionError::architecture)?;
             if let Some(realization) = &realization {
                 routed_muse_partition_foundation(
                     &args,
@@ -1722,7 +1671,7 @@ where
                     rank,
                     realization,
                 )
-                .map_err(CompositePartitionPreparationError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             }
             let mut architecture = crate::muse::MuseKernel::<B>::from_partition(
                 args.clone(),
@@ -1731,14 +1680,12 @@ where
                 &partition,
                 context,
             )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
             if let Some(realization) = &realization {
                 architecture
                     .kernel_mut()
                     .set_expert_realization(realization.clone())
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?;
+                    .map_err(PreparedExecutionError::mechanism)?;
             }
             let routed_execution = realization
                 .clone()
@@ -1754,13 +1701,12 @@ where
                     )
                 })
                 .transpose()
-                .map_err(CompositePartitionPreparationError::Architecture)?;
-            let capability = crate::capability::muse(&args).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                .map_err(PreparedExecutionError::architecture)?;
+            let capability =
+                crate::capability::muse(&args).map_err(PreparedExecutionError::architecture)?;
             let source_architecture =
                 muse_transform_source::<B>(source, &selected, &parameters, &geometry, context)
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let effective = args.identity.text_model_type().to_owned();
             prepare!(
                 architecture,
@@ -1796,23 +1742,22 @@ where
         }
         CompositeConfig::QwenVl(source) => {
             let args = qwen_vl_with_formats(&source, target_linear_formats)
-                .map_err(CompositePartitionPreparationError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             if routed != args.text.is_moe() {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "Qwen VL selected decoder strategy differs from its normalized configuration"
                         .into(),
                 ));
             }
             let definition =
                 crate::replicated_text::executable_component(selected.base().execution())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let parameters = definition.parameters().clone();
             let layout =
                 derive_partitioned_local_layout(&parameters, selected.requirements().topology())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
-            let local = crate::qwen::vl::local_geometry(&args, &layout).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                    .map_err(PreparedExecutionError::architecture)?;
+            let local = crate::qwen::vl::local_geometry(&args, &layout)
+                .map_err(PreparedExecutionError::architecture)?;
             let group_ranges = selected
                 .requirements()
                 .groups()
@@ -1824,11 +1769,9 @@ where
             let realization = if routed {
                 Some(
                     crate::qwen::vl::expert_realization_plan(&args, Some(&local), rank)
-                        .map_err(|error| {
-                            CompositePartitionPreparationError::Architecture(error.to_string())
-                        })?
+                        .map_err(PreparedExecutionError::mechanism)?
                         .ok_or_else(|| {
-                            CompositePartitionPreparationError::Architecture(
+                            PreparedExecutionError::Architecture(
                                 "routed Qwen VL has no expert realization".into(),
                             )
                         })?,
@@ -1856,11 +1799,9 @@ where
                     &ownership,
                 ),
             }
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let definition = crate::qwen::vl::select_definition(&args, definition, Some(&local))
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let partition = selected
                 .requirements()
                 .construct_partition(
@@ -1870,9 +1811,7 @@ where
                     geometry.clone(),
                     crate::qwen::vl::PipelineBoundarySchema::from_args(&args),
                 )
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let architecture = crate::qwen::vl::VlKernel::<B>::from_partition(
                 args.clone(),
                 definition,
@@ -1880,7 +1819,7 @@ where
                 &partition,
                 context,
             )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
             let routed_execution = realization
                 .clone()
                 .map(|plan| {
@@ -1895,10 +1834,9 @@ where
                     )
                 })
                 .transpose()
-                .map_err(CompositePartitionPreparationError::Architecture)?;
-            let capability = crate::capability::qwen_vl(&args).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                .map_err(PreparedExecutionError::architecture)?;
+            let capability =
+                crate::capability::qwen_vl(&args).map_err(PreparedExecutionError::architecture)?;
             let source_architecture = qwen_vl_transform_source::<B, S>(
                 &source,
                 &selected,
@@ -1906,7 +1844,7 @@ where
                 &geometry,
                 context,
             )
-            .map_err(CompositePartitionPreparationError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
             let effective = args.effective_model_type().to_owned();
             prepare!(
                 architecture,
@@ -1925,28 +1863,27 @@ where
         }
         CompositeConfig::QwenHybrid(source) => {
             let args = qwen_hybrid_composite_with_formats(source, target_linear_formats)
-                .map_err(CompositePartitionPreparationError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             if args.text.mtp_num_hidden_layers > 0 {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "partitioned conditional Qwen does not admit embedded prediction".into(),
                 ));
             }
             if routed != args.text.is_moe() {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "conditional Qwen selected decoder strategy differs from its normalized configuration"
                         .into(),
                 ));
             }
             let definition =
                 crate::replicated_text::executable_component(selected.base().execution())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let parameters = definition.parameters().clone();
             let layout =
                 derive_partitioned_local_layout(&parameters, selected.requirements().topology())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
-            let local = crate::qwen::hybrid::conditional_local_geometry(&args, &layout).map_err(
-                |error| CompositePartitionPreparationError::Architecture(error.to_string()),
-            )?;
+                    .map_err(PreparedExecutionError::architecture)?;
+            let local = crate::qwen::hybrid::conditional_local_geometry(&args, &layout)
+                .map_err(PreparedExecutionError::architecture)?;
             let group_ranges = selected
                 .requirements()
                 .groups()
@@ -1962,11 +1899,9 @@ where
                         Some(&local),
                         rank,
                     )
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?
+                    .map_err(PreparedExecutionError::mechanism)?
                     .ok_or_else(|| {
-                        CompositePartitionPreparationError::Architecture(
+                        PreparedExecutionError::Architecture(
                             "routed conditional Qwen has no expert realization".into(),
                         )
                     })?,
@@ -1992,16 +1927,13 @@ where
                     &ownership,
                 ),
             }
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let definition =
                 crate::qwen::hybrid::select_conditional_definition(&args, definition, Some(&local))
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?;
-            let boundary = crate::qwen::hybrid::ConditionalPipelineBoundarySchema::for_config(
-                &args,
-            )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+                    .map_err(PreparedExecutionError::mechanism)?;
+            let boundary =
+                crate::qwen::hybrid::ConditionalPipelineBoundarySchema::for_config(&args)
+                    .map_err(PreparedExecutionError::mechanism)?;
             let partition = selected
                 .requirements()
                 .construct_partition(
@@ -2011,9 +1943,7 @@ where
                     geometry.clone(),
                     boundary,
                 )
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let mut architecture = crate::qwen::hybrid::ConditionalKernel::<B>::from_partition(
                 args.clone(),
                 definition,
@@ -2021,7 +1951,7 @@ where
                 &partition,
                 context,
             )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
             if let Some(plan) = &realization {
                 architecture
                     .kernel_mut()
@@ -2042,10 +1972,9 @@ where
                     )
                 })
                 .transpose()
-                .map_err(CompositePartitionPreparationError::Architecture)?;
-            let capability = crate::capability::qwen_hybrid(&args).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                .map_err(PreparedExecutionError::architecture)?;
+            let capability = crate::capability::qwen_hybrid(&args)
+                .map_err(PreparedExecutionError::architecture)?;
             let effective = args.text.model_type.clone();
             prepare!(
                 architecture,
@@ -2080,32 +2009,31 @@ where
         }
         CompositeConfig::Inkling(source) => {
             let args = crate::inkling::with_checkpoint_formats(source, target_formats)
-                .map_err(CompositePartitionPreparationError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             if args
                 .mtp_config
                 .as_ref()
                 .is_some_and(|prediction| prediction.num_nextn_predict_layers > 0)
             {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "partitioned Inkling does not admit embedded prediction".into(),
                 ));
             }
             if routed != args.text_config.has_sparse_moe_layers() {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "Inkling selected decoder strategy differs from its normalized configuration"
                         .into(),
                 ));
             }
             let definition =
                 crate::replicated_text::executable_component(selected.base().execution())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let parameters = definition.parameters().clone();
             let layout =
                 derive_partitioned_local_layout(&parameters, selected.requirements().topology())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
-            let local = crate::inkling::local_geometry(&args, &layout).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                    .map_err(PreparedExecutionError::architecture)?;
+            let local = crate::inkling::local_geometry(&args, &layout)
+                .map_err(PreparedExecutionError::architecture)?;
             let group_ranges = selected
                 .requirements()
                 .groups()
@@ -2133,19 +2061,16 @@ where
                     &ownership,
                 )
             }
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let definition =
-                crate::inkling::model::select_definition(&args, definition, Some(&local)).map_err(
-                    |error| CompositePartitionPreparationError::Architecture(error.to_string()),
-                )?;
+                crate::inkling::model::select_definition(&args, definition, Some(&local))
+                    .map_err(PreparedExecutionError::architecture)?;
             let realization = if routed {
                 let realization =
                     crate::inkling::expert_realization_plan(&args, Some(&local), rank)
-                        .map_err(|error| {
-                            CompositePartitionPreparationError::Architecture(error.to_string())
-                        })?
+                        .map_err(PreparedExecutionError::mechanism)?
                         .ok_or_else(|| {
-                            CompositePartitionPreparationError::Architecture(
+                            PreparedExecutionError::Architecture(
                                 "routed Inkling has no expert realization".into(),
                             )
                         })?;
@@ -2164,9 +2089,7 @@ where
                         args.text_config.hidden_size,
                     ),
                 )
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let architecture = crate::inkling::InklingKernel::<B>::from_partition_definition(
                 args.clone(),
                 definition,
@@ -2175,7 +2098,7 @@ where
                 realization.clone(),
                 context,
             )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
             let routed_execution = realization
                 .as_ref()
                 .map(|realization| {
@@ -2193,10 +2116,9 @@ where
                     })
                 })
                 .transpose()
-                .map_err(CompositePartitionPreparationError::Architecture)?;
-            let capability = crate::capability::inkling(&args).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                .map_err(PreparedExecutionError::architecture)?;
+            let capability =
+                crate::capability::inkling(&args).map_err(PreparedExecutionError::architecture)?;
             let effective = args.model_type.clone();
             let source_architecture = inkling_transform_source::<B, S>(
                 source,
@@ -2205,7 +2127,7 @@ where
                 &geometry,
                 context,
             )
-            .map_err(CompositePartitionPreparationError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
             prepare!(
                 architecture,
                 parameters,
@@ -2711,7 +2633,7 @@ pub fn visit_authoritative_composite_prediction_target_partition<B, S, M, V>(
     extension: crate::prediction_extension::MaterializedPredictionExtension<B, M>,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, CompositePartitionPreparationError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -2735,7 +2657,7 @@ where
             .routed_execution()
             .is_some()
     {
-        return Err(CompositePartitionPreparationError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "selected composite decoder strategy differs from its requirements".into(),
         ));
     }
@@ -2751,9 +2673,9 @@ where
             .inspection()
             .architecture_plan(),
     )
-    .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?
+    .map_err(PreparedExecutionError::architecture)?
     .ok_or_else(|| {
-        CompositePartitionPreparationError::Architecture(
+        PreparedExecutionError::Architecture(
             "selected artifact is not a supported composite architecture".into(),
         )
     })?;
@@ -2769,9 +2691,7 @@ where
                 .unwrap_or_else(|| {
                     let boundary =
                         <_ as PartitionedLayeredArchitecture<B, S>>::boundary_schema(&architecture)
-                            .map_err(|error| {
-                                CompositePartitionPreparationError::Architecture(error.to_string())
-                            })?;
+                            .map_err(PreparedExecutionError::mechanism)?;
                     ArchitecturePartition::from_architecture::<B, S, _, _>(
                         &architecture,
                         selected
@@ -2784,41 +2704,33 @@ where
                         boundary,
                         &$parameters,
                     )
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })
+                    .map_err(PreparedExecutionError::architecture)
                 })?;
             if selected.requirements().state() != partition.state() {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "constructed composite prediction partition state differs from cold admission"
                         .into(),
                 ));
             }
-            $foundation(&partition).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+            $foundation(&partition).map_err(PreparedExecutionError::architecture)?;
             let mut tasks = oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
                 selected.materialization_tasks(),
                 &$parameters,
                 &partition,
             )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let publication =
                 crate::partitioned_execution::PublicationValueDescriptor::new($output_width)
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?;
+                    .map_err(PreparedExecutionError::mechanism)?;
             let extension = <$target as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension)
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let routed = $routed;
             let banks = prepare_composite_partition_banks(
                 &selected, &partition, &$layout, &mut tasks, routed.as_ref(),
-            ).map_err(CompositePartitionPreparationError::Architecture)?;
+            ).map_err(PreparedExecutionError::architecture)?;
             let prepared =
                 prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             visitor
                 .visit(
                     AdmittedCompositePartition {
@@ -2836,35 +2748,34 @@ where
                     }.into_binding::<B, S>(),
                     extension,
                 )
-                .map_err(CompositePartitionPreparationError::Visitor)
+                .map_err(Into::into)
         }};
     }
 
     match config {
         CompositeConfig::QwenHybrid(source) => {
             let args = qwen_hybrid_composite_with_formats(source, target_linear_formats)
-                .map_err(CompositePartitionPreparationError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             if args.text.mtp_num_hidden_layers > 0 {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "partitioned conditional Qwen target still contains prediction units".into(),
                 ));
             }
             if routed != args.text.is_moe() {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "conditional Qwen selected decoder strategy differs from its normalized configuration"
                         .into(),
                 ));
             }
             let definition =
                 crate::replicated_text::executable_component(selected.base().execution())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let parameters = definition.parameters().clone();
             let layout =
                 derive_partitioned_local_layout(&parameters, selected.requirements().topology())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
-            let local = crate::qwen::hybrid::conditional_local_geometry(&args, &layout).map_err(
-                |error| CompositePartitionPreparationError::Architecture(error.to_string()),
-            )?;
+                    .map_err(PreparedExecutionError::architecture)?;
+            let local = crate::qwen::hybrid::conditional_local_geometry(&args, &layout)
+                .map_err(PreparedExecutionError::architecture)?;
             let group_ranges = selected
                 .requirements()
                 .groups()
@@ -2880,11 +2791,9 @@ where
                         Some(&local),
                         rank,
                     )
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?
+                    .map_err(PreparedExecutionError::mechanism)?
                     .ok_or_else(|| {
-                        CompositePartitionPreparationError::Architecture(
+                        PreparedExecutionError::Architecture(
                             "routed conditional Qwen has no expert realization".into(),
                         )
                     })?,
@@ -2910,16 +2819,13 @@ where
                     &ownership,
                 ),
             }
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let definition =
                 crate::qwen::hybrid::select_conditional_definition(&args, definition, Some(&local))
-                    .map_err(|error| {
-                        CompositePartitionPreparationError::Architecture(error.to_string())
-                    })?;
-            let boundary = crate::qwen::hybrid::ConditionalPipelineBoundarySchema::for_config(
-                &args,
-            )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+                    .map_err(PreparedExecutionError::mechanism)?;
+            let boundary =
+                crate::qwen::hybrid::ConditionalPipelineBoundarySchema::for_config(&args)
+                    .map_err(PreparedExecutionError::mechanism)?;
             let partition = selected
                 .requirements()
                 .construct_partition(
@@ -2929,9 +2835,7 @@ where
                     geometry.clone(),
                     boundary,
                 )
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let mut architecture = crate::qwen::hybrid::ConditionalKernel::<B>::from_partition(
                 args.clone(),
                 definition,
@@ -2939,7 +2843,7 @@ where
                 &partition,
                 context,
             )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
             if let Some(plan) = &realization {
                 architecture
                     .kernel_mut()
@@ -2960,10 +2864,9 @@ where
                     )
                 })
                 .transpose()
-                .map_err(CompositePartitionPreparationError::Architecture)?;
-            let capability = crate::capability::qwen_hybrid(&args).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                .map_err(PreparedExecutionError::architecture)?;
+            let capability = crate::capability::qwen_hybrid(&args)
+                .map_err(PreparedExecutionError::architecture)?;
             let effective = args.text.model_type.clone();
             finish_prediction_target!(
                 crate::qwen::hybrid::ConditionalLayeredModel<B>,
@@ -2999,32 +2902,31 @@ where
         }
         CompositeConfig::Inkling(source) => {
             let args = crate::inkling::with_checkpoint_formats(source, target_formats)
-                .map_err(CompositePartitionPreparationError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             if args
                 .mtp_config
                 .as_ref()
                 .is_some_and(|prediction| prediction.num_nextn_predict_layers > 0)
             {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "partitioned Inkling target still contains prediction units".into(),
                 ));
             }
             if routed != args.text_config.has_sparse_moe_layers() {
-                return Err(CompositePartitionPreparationError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "Inkling selected decoder strategy differs from its normalized configuration"
                         .into(),
                 ));
             }
             let definition =
                 crate::replicated_text::executable_component(selected.base().execution())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let parameters = definition.parameters().clone();
             let layout =
                 derive_partitioned_local_layout(&parameters, selected.requirements().topology())
-                    .map_err(CompositePartitionPreparationError::Architecture)?;
-            let local = crate::inkling::local_geometry(&args, &layout).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                    .map_err(PreparedExecutionError::architecture)?;
+            let local = crate::inkling::local_geometry(&args, &layout)
+                .map_err(PreparedExecutionError::architecture)?;
             let group_ranges = selected
                 .requirements()
                 .groups()
@@ -3052,19 +2954,16 @@ where
                     &ownership,
                 )
             }
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let definition =
-                crate::inkling::model::select_definition(&args, definition, Some(&local)).map_err(
-                    |error| CompositePartitionPreparationError::Architecture(error.to_string()),
-                )?;
+                crate::inkling::model::select_definition(&args, definition, Some(&local))
+                    .map_err(PreparedExecutionError::architecture)?;
             let realization = if routed {
                 let realization =
                     crate::inkling::expert_realization_plan(&args, Some(&local), rank)
-                        .map_err(|error| {
-                            CompositePartitionPreparationError::Architecture(error.to_string())
-                        })?
+                        .map_err(PreparedExecutionError::mechanism)?
                         .ok_or_else(|| {
-                            CompositePartitionPreparationError::Architecture(
+                            PreparedExecutionError::Architecture(
                                 "routed Inkling has no expert realization".into(),
                             )
                         })?;
@@ -3083,9 +2982,7 @@ where
                         args.text_config.hidden_size,
                     ),
                 )
-                .map_err(|error| {
-                    CompositePartitionPreparationError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let architecture = crate::inkling::InklingKernel::<B>::from_partition_definition(
                 args.clone(),
                 definition,
@@ -3094,7 +2991,7 @@ where
                 realization.clone(),
                 context,
             )
-            .map_err(|error| CompositePartitionPreparationError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
             let routed_execution = realization
                 .as_ref()
                 .map(|realization| {
@@ -3112,10 +3009,9 @@ where
                     })
                 })
                 .transpose()
-                .map_err(CompositePartitionPreparationError::Architecture)?;
-            let capability = crate::capability::inkling(&args).map_err(|error| {
-                CompositePartitionPreparationError::Architecture(error.to_string())
-            })?;
+                .map_err(PreparedExecutionError::architecture)?;
+            let capability =
+                crate::capability::inkling(&args).map_err(PreparedExecutionError::architecture)?;
             let effective = args.model_type.clone();
             let source_architecture = inkling_transform_source::<B, S>(
                 source,
@@ -3124,7 +3020,7 @@ where
                 &geometry,
                 context,
             )
-            .map_err(CompositePartitionPreparationError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
             finish_prediction_target!(
                 crate::inkling::LayeredModel<B>,
                 architecture,
@@ -3164,7 +3060,7 @@ where
         | CompositeConfig::Diffusion(_)
         | CompositeConfig::Gemma4(_)
         | CompositeConfig::Muse(_)
-        | CompositeConfig::QwenVl(_) => Err(CompositePartitionPreparationError::Architecture(
+        | CompositeConfig::QwenVl(_) => Err(PreparedExecutionError::Architecture(
             "composite partition does not admit an embedded prediction extension".into(),
         )),
     }

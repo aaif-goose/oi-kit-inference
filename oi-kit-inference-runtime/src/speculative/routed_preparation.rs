@@ -71,3 +71,15 @@ pub enum PredictionConstructionError<E> {
     #[error(transparent)]
     Contract(#[from] oi_kit_inference_nn::Error),
 }
+
+impl<E: oi_kit_inference_nn::MechanismError> From<PredictionConstructionError<E>>
+    for crate::executable_binding::PreparedExecutionError
+{
+    fn from(error: PredictionConstructionError<E>) -> Self {
+        match error {
+            PredictionConstructionError::State(error)
+            | PredictionConstructionError::Weights(error) => Self::mechanism(error),
+            PredictionConstructionError::Contract(error) => Self::architecture(error),
+        }
+    }
+}

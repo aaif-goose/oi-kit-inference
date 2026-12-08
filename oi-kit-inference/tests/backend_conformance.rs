@@ -152,8 +152,30 @@ struct MockSessionCompletion(oi_kit_inference_core::SubmissionLease);
 #[derive(Clone)]
 struct MockToken(u32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadPhase {
+    Placement,
+    Installation,
+}
+
+thread_local! {
+    static REFUSED_LOAD_PHASE: std::cell::Cell<Option<LoadPhase>> = const { std::cell::Cell::new(None) };
+}
+
+fn check_load_phase(phase: LoadPhase) -> Result<(), MockError> {
+    REFUSED_LOAD_PHASE.with(|slot| {
+        if slot.get() == Some(phase) {
+            slot.set(None);
+            return Err(MockError::Refused(phase));
+        }
+        Ok(())
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 enum MockError {
+    #[error("load refused at {0:?}")]
+    Refused(LoadPhase),
     #[error("synthetic capture failure: {0}")]
     Capture(String),
     #[error(transparent)]
@@ -170,6 +192,8 @@ impl oi_kit_inference_nn::ClassifiedError for MockError {
     fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
         use oi_kit_inference_nn::BackendFailureKind;
         match self {
+            Self::Refused(LoadPhase::Placement) => BackendFailureKind::Unsupported,
+            Self::Refused(LoadPhase::Installation) => BackendFailureKind::ResourceExhausted,
             Self::Authority(e) => oi_kit_inference_core::BackendFailure::from(*e).kind(),
             Self::Admission(_) => BackendFailureKind::InvalidSession,
             Self::Capture(_) | Self::Token(_) | Self::Speculative(_) => BackendFailureKind::Other,
@@ -269,6 +293,7 @@ impl oi_kit_inference_core::backend::ModelSessionInstaller<MockBackend> for Mock
             oi_kit_inference_core::residency::conversion_claim::ConversionRetentionBudget,
         >,
     ) -> Result<Self, MockError> {
+        check_load_phase(LoadPhase::Installation)?;
         oi_kit_inference_core::SessionAdmission::new(model.capabilities())
             .validate(SessionCapabilities::new(true, true, false))?;
         Ok(MockSession {
@@ -1098,6 +1123,7 @@ impl ModelLoadingBackend for MockBackend {
         _: Option<oi_kit_inference_core::ParallelRankTopology>,
         _: Option<()>,
     ) -> Result<Self::Binding, Self::Error> {
+        check_load_phase(LoadPhase::Placement)?;
         Ok(Default::default())
     }
 }
@@ -1117,7 +1143,7 @@ impl oi_kit_inference_core::BindModelSources<MockBackend>
         PreparedModel<
             oi_kit_inference_core::residency::conversion_claim::ConversionRetentionBudget,
         >,
-        oi_kit_inference_core::BackendFailure,
+        oi_kit_inference_core::ModelLoadError,
     > {
         assert_eq!(self.inspection().configuration().family(), "llama");
         Ok(fixture_prepared_model(request))
@@ -2494,58 +2520,9 @@ fn assert_single_lane_speculative_cardinality_is_validated(
     }
 }
 
-fn write_loadable_text_artifact(root: &std::path::Path) {
-    let config = r#"{
-          "model_type":"mistral","eos_token_id":0,"hidden_size":16,
-          "num_hidden_layers":2,"intermediate_size":32,
-          "num_attention_heads":4,"rms_norm_eps":0.00001,"vocab_size":64
-        }"#;
-    std::fs::write(root.join("config.json"), config).unwrap();
-    let resolved = oi_kit_inference_architectures::configuration::resolve_model_config(
-        &serde_json::from_str(config).unwrap(),
-    )
-    .unwrap();
-    let checkpoint = resolved.architecture.checkpoint();
-    let mut offset = 0usize;
-    let mut header = serde_json::Map::new();
-    for tensor in checkpoint.common_tensors.iter().chain(
-        checkpoint
-            .layout_groups
-            .iter()
-            .filter_map(|group| group.variants.first())
-            .flat_map(|variant| variant.tensors.iter()),
-    ) {
-        let bytes = tensor.shape.iter().product::<usize>() * std::mem::size_of::<f32>();
-        header.insert(
-            tensor.key.clone(),
-            serde_json::json!({
-                "dtype": "F32",
-                "shape": tensor.shape,
-                "data_offsets": [offset, offset + bytes]
-            }),
-        );
-        offset += bytes;
-    }
-    let header = serde_json::to_vec(&header).unwrap();
-    let mut weights = std::fs::File::create(root.join("model.safetensors")).unwrap();
-    weights
-        .write_all(&(header.len() as u64).to_le_bytes())
-        .unwrap();
-    weights.write_all(&header).unwrap();
-    weights.write_all(&vec![0; offset]).unwrap();
-
-    let vocabulary = [("[UNK]".to_owned(), 0), ("hello".to_owned(), 1)]
-        .into_iter()
-        .collect();
-    let tokenizer = WordLevel::builder()
-        .vocab(vocabulary)
-        .unk_token("[UNK]".into())
-        .build()
-        .unwrap();
-    Tokenizer::new(tokenizer)
-        .save(root.join("tokenizer.json"), false)
-        .unwrap();
-}
+#[path = "support/loadable_text.rs"]
+mod loadable_text;
+use loadable_text::write_loadable_text_artifact;
 
 fn write_loadable_assistant_artifact(root: &std::path::Path) {
     write_loadable_text_artifact(root);
@@ -2727,6 +2704,19 @@ fn assert_automatic_planning_conformance() {
     assert_eq!(
         report.resources.largest_execution_group_bytes.value(),
         Some(&2048)
+    );
+
+    REFUSED_LOAD_PHASE.with(|slot| slot.set(Some(LoadPhase::Installation)));
+    let error = LoadedModel::load_execution_plan(&backend, artifact.path(), &report.plan, None)
+        .err()
+        .unwrap();
+    let oi_kit_inference::api::PlannedModelLoadError::Loading(error) = error else {
+        panic!("unexpected planned load failure: {error:?}")
+    };
+    assert_load_refusal(
+        error,
+        LoadPhase::Installation,
+        oi_kit_inference_nn::BackendFailureKind::ResourceExhausted,
     );
 
     let request = AutomaticPlanRequest::new(artifact.path(), report.plan.device().clone());
@@ -3110,10 +3100,48 @@ fn assert_residency_realization_conformance() {
     );
 }
 
+fn assert_load_refusal(
+    error: oi_kit_inference::api::LoadedModelLoadError,
+    phase: LoadPhase,
+    expected: oi_kit_inference_nn::BackendFailureKind,
+) {
+    use std::error::Error;
+    let oi_kit_inference::api::LoadedModelLoadError::Load(
+        oi_kit_inference_core::ModelLoadError::Backend(failure),
+    ) = error
+    else {
+        panic!("unexpected load failure: {error:?}")
+    };
+    assert_eq!(failure.kind(), expected);
+    assert!(
+        matches!(failure.source().and_then(|cause| cause.downcast_ref::<MockError>()), Some(MockError::Refused(observed)) if *observed == phase)
+    );
+}
+
 fn assert_loading_generation_capability_and_multimodal_conformance() {
     let artifact = TestDirectory::new();
     write_loadable_text_artifact(artifact.path());
 
+    for (phase, expected) in [
+        (
+            LoadPhase::Placement,
+            oi_kit_inference_nn::BackendFailureKind::Unsupported,
+        ),
+        (
+            LoadPhase::Installation,
+            oi_kit_inference_nn::BackendFailureKind::ResourceExhausted,
+        ),
+    ] {
+        REFUSED_LOAD_PHASE.with(|slot| slot.set(Some(phase)));
+        let error = LoadedModel::load::<FixtureLoadSelection>(
+            MockBackend,
+            artifact.path(),
+            Default::default(),
+        )
+        .err()
+        .expect("phase must reject the load");
+        assert_load_refusal(error, phase, expected);
+    }
     let mut model =
         LoadedModel::load::<FixtureLoadSelection>(MockBackend, artifact.path(), Default::default())
             .unwrap();

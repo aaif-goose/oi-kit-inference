@@ -244,7 +244,7 @@ pub fn prepare_selected_addressable_bank<M: CheckpointEncodingMaterializer>(
         .into_parts();
     let (catalog, definitions, row_ranges, plan) = residency.into_parts();
     let residency = PreparedResidency::new(source, BTreeMap::new(), plan, definitions, row_ranges)
-        .map_err(BackendFailure::from_error)?;
+        .map_err(BackendFailure::classified)?;
     Ok(AddressableBankStorage {
         residency,
         catalog,

@@ -254,10 +254,10 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                         Ok(session) => session,
                         Err(
                             error @ (PlannedModelLoadError::PromptCache(_)
-                            | PlannedModelLoadError::Loading(
-                                LoadedModelLoadError::Selection(_)
-                                | LoadedModelLoadError::SessionCapability(_),
-                            )
+                            | PlannedModelLoadError::Loading(LoadedModelLoadError::Load(
+                                oi_kit_inference_core::ModelLoadError::Selection(_)
+                                | oi_kit_inference_core::ModelLoadError::SessionCapability(_),
+                            ))
                             | PlannedModelLoadError::Planning(
                                 oi_kit_inference_core::AutomaticPlanningError::Unsupported {
                                     ..

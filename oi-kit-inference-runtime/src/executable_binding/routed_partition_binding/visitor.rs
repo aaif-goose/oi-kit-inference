@@ -15,9 +15,9 @@ use oi_kit_inference_nn::{
 
 use super::assembly::{LocalExecution, PipelineExecution};
 use super::{
-    construct_routed_partition, BoundRoutedPartition, DenseDecoderPartitionedDispatchError,
-    PartitionBankPlan, PartitionBankSelection, PreparedRoutedPartitionedArchitecture,
-    RoutedPartitionedPredictionTargetProductionVisitor, RoutedPartitionedProductionVisitor,
+    construct_routed_partition, BoundRoutedPartition, PartitionBankPlan, PartitionBankSelection,
+    PreparedRoutedPartitionedArchitecture, RoutedPartitionedPredictionTargetProductionVisitor,
+    RoutedPartitionedProductionVisitor,
 };
 use crate::executable_binding::{
     partition_rank::{
@@ -42,17 +42,6 @@ use crate::{
     LayerRuntimeState, ParallelRoutedLayeredArchitecture, ParameterProviders,
     PipelinePartitionArchitecture, PredictionModelState, ReplicatedTextArchitecture, RoutedBankId,
 };
-
-fn partition_binding_failure<E>(error: PreparedExecutionError<E>) -> E
-where
-    E: std::error::Error + Send + Sync + From<oi_kit_inference_core::BackendFailure> + 'static,
-{
-    match error {
-        PreparedExecutionError::Backend(error) => error,
-        PreparedExecutionError::Binding(error) => error.into(),
-        error => oi_kit_inference_core::BackendFailure::from_error(error).into(),
-    }
-}
 
 /// Native movement and publication for a rank with portable bank and row binding.
 pub trait RoutedPartitionResources<B, S>:
@@ -212,7 +201,7 @@ pub(in crate::executable_binding) fn bind_partition_banks<'a, B, S, Bank, R>(
     selection: &PreparedPartitionBanks<Bank>,
     binding: impl FnOnce() -> Option<PartitionBankBinding<'a>>,
     store: SharedCheckpointSource,
-) -> Result<(PartitionBankProviders<B>, BTreeMap<RoutedBankId, R::Bank>), R::Error>
+) -> Result<(PartitionBankProviders<B>, BTreeMap<RoutedBankId, R::Bank>), PreparedExecutionError>
 where
     B: PointToPointBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
         + BroadcastBackend
@@ -231,11 +220,7 @@ where
 {
     construct_partition_bank_providers(selection, |_, options| {
         let binding = binding().ok_or_else(|| {
-            <R::Error as From<oi_kit_inference_core::BackendFailure>>::from(
-                oi_kit_inference_core::BackendFailure::from_error(std::io::Error::other(
-                    "selected partition has no bank binding",
-                )),
-            )
+            PreparedExecutionError::architecture("selected partition has no bank binding")
         })?;
         bind_partition_addressable_banks(
             binding,
@@ -247,22 +232,18 @@ where
                 let installed = prepared
                     .install::<crate::residency::ResidencyDriver<R::BankMechanisms>>(
                         resources.bank_residency_context(),
-                    )
-                    .map_err(oi_kit_inference_core::BackendFailure::from_error)
-                    .map_err(PreparedExecutionError::Binding)?;
+                    )?;
                 Ok(R::Bank::from(installed))
             },
             |pool, id| {
                 use crate::expert::ScopedParameterBank as _;
                 let bank = pool
                     .scope_to(id.value() as usize)
-                    .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+                    .map_err(PreparedExecutionError::architecture)?;
                 Ok((bank.clone(), resources.indexed_movement(), bank))
             },
         )
-        .map_err(partition_binding_failure::<R::Error>)
     })
-    .map_err(partition_binding_failure::<R::Error>)
 }
 
 type PartitionRows<B, R> = PreparedPartitionRows<
@@ -282,7 +263,7 @@ pub(in crate::executable_binding) fn bind_partition_rows<B, S, R>(
         Option<PartitionRows<B, R>>,
         Option<(R::Bank, crate::SelectedRowLookupRequirements)>,
     ),
-    R::Error,
+    PreparedExecutionError,
 >
 where
     B: PointToPointBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
@@ -313,13 +294,10 @@ where
             let installed = prepared
                 .install::<crate::residency::ResidencyDriver<R::BankMechanisms>>(
                     resources.bank_residency_context(),
-                )
-                .map_err(oi_kit_inference_core::BackendFailure::from_error)
-                .map_err(PreparedExecutionError::Binding)?;
+                )?;
             Ok(R::Bank::from(installed))
         },
-    )
-    .map_err(partition_binding_failure::<R::Error>)?;
+    )?;
     let report = pool
         .as_ref()
         .map(|bank| (bank.clone(), rows.requirements()));
@@ -338,7 +316,7 @@ fn bind_banks<B, S, A, G, Bank, R>(
     resources: &R,
     prepared: &PreparedRoutedPartitionedArchitecture<B, A, G, A::Boundary, Bank>,
     store: SharedCheckpointSource,
-) -> Result<(PartitionBankProviders<B>, BTreeMap<RoutedBankId, R::Bank>), R::Error>
+) -> Result<(PartitionBankProviders<B>, BTreeMap<RoutedBankId, R::Bank>), PreparedExecutionError>
 where
     B: PointToPointBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
         + BroadcastBackend
@@ -373,7 +351,7 @@ fn assemble<B, S, A, G, Bank, R>(
     weights: crate::ReplicatedWeightOptions<R::WeightStorage>,
     provider: PartitionBankProviders<B>,
     banks: BTreeMap<RoutedBankId, R::Bank>,
-) -> Result<RoutedPartitionSession<A, B, S, R>, R::Error>
+) -> Result<RoutedPartitionSession<A, B, S, R>, PreparedExecutionError>
 where
     B: PointToPointBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
         + BroadcastBackend
@@ -415,14 +393,14 @@ where
     for bank in banks.values() {
         members.extend(
             bank.bank_members()
-                .map_err(oi_kit_inference_core::BackendFailure::from_error)?,
+                .map_err(PreparedExecutionError::architecture)?,
         );
     }
     match &mut session {
         BoundRoutedPartition::Local(bound) => bound.session.install_bank_parameters(members),
         BoundRoutedPartition::Pipeline(bound) => bound.session.install_bank_parameters(members),
     }
-    .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+    .map_err(PreparedExecutionError::architecture)?;
     Ok(RoutedPartitionSession {
         session,
         banks,
@@ -494,7 +472,7 @@ fn finalize_prediction<A, B, S, R, P>(
     extension: P,
     binding: PredictionBinding,
     workers: Option<crate::cache::live::CacheExecutionContext>,
-) -> Result<RoutedPartitionExecutable<A, B, S, R, SelectedPrediction<P>>, R::Error>
+) -> Result<RoutedPartitionExecutable<A, B, S, R, SelectedPrediction<P>>, PreparedExecutionError>
 where
     B: PointToPointBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
         + BroadcastBackend
@@ -530,7 +508,7 @@ where
             .install_prediction::<R::Materializer, _>(prediction, capability)
             .map(BoundPartitionExecutable::Pipeline),
     }
-    .map_err(|error| oi_kit_inference_core::BackendFailure::from_error(error).into())
+    .map_err(PreparedExecutionError::architecture)
 }
 
 /// Portable visitor for ordinary and separately retained routed predictors.
@@ -557,7 +535,7 @@ fn assemble_ordinary<B, S, A, G, Bank, R>(
     extension_sources: BTreeSet<String>,
     prepared: PreparedRoutedPartitionedArchitecture<B, A, G, A::Boundary, Bank>,
     store: SharedCheckpointSource,
-) -> Result<RoutedPartitionSession<A, B, S, R>, R::Error>
+) -> Result<RoutedPartitionSession<A, B, S, R>, PreparedExecutionError>
 where
     B: PointToPointBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
         + BroadcastBackend
@@ -620,13 +598,12 @@ where
     R: RoutedPartitionResources<B, S, Communication = C>,
 {
     type Output = InstalledTextExecutable<PartitionTypes<R>>;
-    type Error = R::Error;
 
     fn visit<A, G>(
         self,
         prepared: PreparedRoutedPartitionedArchitecture<B, A, G, A::Boundary, Bank>,
         store: SharedCheckpointSource,
-    ) -> Result<InstalledTextExecutable<PartitionTypes<R>>, R::Error>
+    ) -> Result<InstalledTextExecutable<PartitionTypes<R>>, PreparedExecutionError>
     where
         A: PipelinePartitionArchitecture<B, S>
             + ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>
@@ -650,7 +627,7 @@ where
         prepared: PreparedRoutedPartitionedArchitecture<B, A, G, A::Boundary, Bank>,
         store: SharedCheckpointSource,
         processor: Option<crate::SelectedProcessorExecution>,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: PipelinePartitionArchitecture<B, S>
             + ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>
@@ -702,13 +679,12 @@ where
     >>::LayerState: crate::RuntimeAppendStreams<B>,
 {
     type Output = InstalledTextExecutable<PartitionTypes<R>>;
-    type Error = R::Error;
 
     fn visit<A, G>(
         self,
         prepared: PreparedRoutedPartitionedArchitecture<B, A, G, A::Boundary, Bank>,
         store: SharedCheckpointSource,
-    ) -> Result<InstalledTextExecutable<PartitionTypes<R>>, R::Error>
+    ) -> Result<InstalledTextExecutable<PartitionTypes<R>>, PreparedExecutionError>
     where
         A: PipelinePartitionArchitecture<B, S>
             + ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>
@@ -729,7 +705,7 @@ where
         prepared: PreparedRoutedPartitionedArchitecture<B, A, G, A::Boundary, Bank>,
         store: SharedCheckpointSource,
         processor: Option<crate::SelectedProcessorExecution>,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: PipelinePartitionArchitecture<B, S>
             + ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>
@@ -754,10 +730,7 @@ where
         target_source: SharedCheckpointSource,
         provider_source: SharedCheckpointSource,
         binding: PredictionBinding,
-    ) -> Result<
-        InstalledTextExecutable<PartitionTypes<R>>,
-        DenseDecoderPartitionedDispatchError<R::Error>,
-    >
+    ) -> Result<InstalledTextExecutable<PartitionTypes<R>>, PreparedExecutionError>
     where
         A: PipelinePartitionArchitecture<B, S>
             + ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>
@@ -767,32 +740,23 @@ where
         G: 'static,
         P: PreparedRoutedPrediction<B, A>,
     {
-        use DenseDecoderPartitionedDispatchError::{Architecture, Visitor};
+        use PreparedExecutionError::Architecture;
         let workers = crate::cache::live::CacheExecutionContext::default();
         let auxiliary_ids = prediction.banks();
         let source = prediction.source().clone();
-        let prediction = prediction
-            .materialize::<R::Materializer>(
-                &mut self.resources.prediction_context(source),
-                |_, selected| {
-                    crate::state::allocate_selected_prediction_state::<B, R::Materializer>(
-                        selected, &workers,
-                    )
-                },
-            )
-            .map_err(|error| {
-                Visitor(
-                    oi_kit_inference_core::BackendFailure::from_error(error)
-                        .with_operation("retained routed prediction preparation")
-                        .into(),
+        let prediction = prediction.materialize::<R::Materializer>(
+            &mut self.resources.prediction_context(source),
+            |_, selected| {
+                crate::state::allocate_selected_prediction_state::<B, R::Materializer>(
+                    selected, &workers,
                 )
-            })?;
+            },
+        )?;
         let (mut provider, banks) =
-            bind_banks::<B, S, _, _, _, _>(&self.resources, &prepared, provider_source)
-                .map_err(Visitor)?;
+            bind_banks::<B, S, _, _, _, _>(&self.resources, &prepared, provider_source)?;
         let auxiliary = provider
             .split_off(&auxiliary_ids)
-            .map_err(|error| Architecture(error.to_string()))?
+            .map_err(PreparedExecutionError::architecture)?
             .ok_or_else(|| {
                 Architecture("prediction banks were not retained by partition construction".into())
             })?;
@@ -803,11 +767,9 @@ where
             unowned.extend(self.extension_sources);
             unowned
         };
-        let residency =
-            crate::speculative::prepare_prediction_residency::<A, B, R::Materializer, _>(
-                &mut prediction,
-            )
-            .map_err(Visitor)?;
+        let residency = crate::speculative::prepare_prediction_residency::<A, B, R::Materializer, _>(
+            &mut prediction,
+        )?;
 
         let session = assemble(
             &self.resources,
@@ -821,11 +783,9 @@ where
             },
             provider,
             banks,
-        )
-        .map_err(Visitor)?;
+        )?;
         let executable =
-            finalize_prediction(&self.resources, session, prediction, binding, Some(workers))
-                .map_err(Visitor)?;
+            finalize_prediction(&self.resources, session, prediction, binding, Some(workers))?;
         Ok(executable.install())
     }
 }
@@ -880,14 +840,13 @@ where
     R: RoutedPartitionResources<B, S, Communication = C> + PartitionPredictionResources<B, S>,
 {
     type Output = InstalledTextExecutable<PartitionTypes<R>>;
-    type Error = R::Error;
 
     fn visit<A, G>(
         self,
         prepared: PreparedRoutedPartitionedArchitecture<B, A, G, A::Boundary, Bank>,
         mut prediction: A::Extension<R::Materializer>,
         store: SharedCheckpointSource,
-    ) -> Result<InstalledTextExecutable<PartitionTypes<R>>, R::Error>
+    ) -> Result<InstalledTextExecutable<PartitionTypes<R>>, PreparedExecutionError>
     where
         A: PipelinePartitionArchitecture<B, S>
             + ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>

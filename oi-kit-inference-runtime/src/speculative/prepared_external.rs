@@ -535,10 +535,10 @@ impl<A, S> PreparedExternalDraft<A, S> {
     {
         let construction_error =
             |error: <M::Backend as oi_kit_inference_core::BackendProvider>::Error| {
-                oi_kit_inference_core::AutomaticPlanningError::Backend {
-                    operation: "realize_external_drafter",
-                    message: error.to_string(),
-                }
+                oi_kit_inference_core::AutomaticPlanningError::backend(
+                    "realize_external_drafter",
+                    error,
+                )
             };
         let execution = match self {
             Self::Assistant(prepared) => ExternalDraftExecution::Assistant(
@@ -549,14 +549,7 @@ impl<A, S> PreparedExternalDraft<A, S> {
             Self::Autoregressive(prepared) => {
                 let (sources, selected, tokenizer) = prepared.into_parts();
                 let (backend, placement) = mechanisms.model_binding();
-                let model = sources
-                    .construct_model(backend, placement)
-                    .map_err(
-                        |error| oi_kit_inference_core::AutomaticPlanningError::Backend {
-                            operation: "realize_external_drafter",
-                            message: error.to_string(),
-                        },
-                    )?;
+                let model = sources.construct_model(backend, placement)?;
                 ExternalDraftExecution::Autoregressive {
                     model: Box::new(model.into_inner()),
                     selected,

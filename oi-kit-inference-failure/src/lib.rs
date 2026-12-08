@@ -28,6 +28,11 @@ pub trait ClassifiedError {
     fn failure_kind(&self) -> BackendFailureKind;
 }
 
+/// A classified mechanism error that can be retained as a portable failure source.
+pub trait MechanismError: ClassifiedError + std::error::Error + Send + Sync + 'static {}
+
+impl<T: ClassifiedError + std::error::Error + Send + Sync + 'static> MechanismError for T {}
+
 impl ClassifiedError for std::io::Error {
     fn failure_kind(&self) -> BackendFailureKind {
         self.kind().into()

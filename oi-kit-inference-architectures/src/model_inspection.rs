@@ -146,12 +146,8 @@ impl<M: PreparationMechanismProvider>
         oi_kit_inference_core::AutomaticPlanningError,
     > {
         let request = NormalizedLoadRequest::default();
-        let inspection = crate::configuration::inspect_artifact(path).map_err(|error| {
-            oi_kit_inference_core::AutomaticPlanningError::Backend {
-                operation: "inspect_resources",
-                message: error.to_string(),
-            }
-        })?;
+        let inspection = crate::configuration::inspect_artifact(path)
+            .map_err(oi_kit_inference_core::ModelLoadError::Artifact)?;
         let report =
             inspect_selected_model(inspection.clone(), &request, &self.mechanisms, self.media)
                 .into_report();
@@ -181,12 +177,7 @@ impl<M: PreparationMechanismProvider>
         oi_kit_inference_core::BoundedResidencyRequirement,
         oi_kit_inference_core::AutomaticPlanningError,
     > {
-        let request = self.preparation.normalize(plan).map_err(|error| {
-            oi_kit_inference_core::AutomaticPlanningError::Backend {
-                operation: "bounded_residency_options",
-                message: error.to_string(),
-            }
-        })?;
+        let request = self.preparation.normalize(plan)?;
         crate::preparation_selection::ArchitectureLoadAdmission::new(request, self.mechanisms)
             .bounded_residency_requirement(artifact)
     }

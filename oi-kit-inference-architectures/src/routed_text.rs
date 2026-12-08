@@ -1,5 +1,6 @@
 //! Architecture-owned routed execution over generic grouped-bank mechanisms.
 
+use oi_kit_inference_runtime::executable_binding::PreparedExecutionError;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -49,6 +50,12 @@ pub enum RoutedTextPreparationError {
     /// Requirements, artifact provenance, selected formats, or modules disagreed.
     #[error("invalid replicated routed text preparation: {0}")]
     Invalid(String),
+}
+
+impl From<RoutedTextPreparationError> for PreparedExecutionError {
+    fn from(error: RoutedTextPreparationError) -> Self {
+        Self::architecture(error)
+    }
 }
 
 fn selected_member_geometry(
@@ -412,7 +419,10 @@ fn prepare_diffusion_text_architecture<B, S>(
     selected: SelectedRoutedTextRealization,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
-) -> Result<PreparedRoutedTextArchitecture<crate::diffusion_gemma::model::TextModel<B>>, String>
+) -> Result<
+    PreparedRoutedTextArchitecture<crate::diffusion_gemma::model::TextModel<B>>,
+    PreparedExecutionError,
+>
 where
     B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend,
     S: oi_kit_inference_runtime::LayerRuntimeState<B>,
@@ -420,29 +430,35 @@ where
 {
     let crate::replicated_text::ReplicatedTextExecutionClass::Routed(expected) =
         crate::replicated_text::replicated_text_execution_class(inspection)
-            .map_err(|error| error.to_string())?
+            .map_err(PreparedExecutionError::architecture)?
     else {
-        return Err("iterative routed construction requires grouped-bank selection".into());
+        return Err(PreparedExecutionError::architecture(
+            "iterative routed construction requires grouped-bank selection",
+        ));
     };
-    validate_selected_routed_handoff(&expected, &selected).map_err(|error| error.to_string())?;
+    validate_selected_routed_handoff(&expected, &selected)
+        .map_err(PreparedExecutionError::architecture)?;
     oi_kit_inference_runtime::validate_checkpoint_handoff(
         expected.text(),
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|error| error.to_string())?;
-    let config = diffusion_args(inspection).ok_or("missing admitted diffusion geometry")?;
+    .map_err(PreparedExecutionError::architecture)?;
+    let config = diffusion_args(inspection)
+        .ok_or("missing admitted diffusion geometry")
+        .map_err(PreparedExecutionError::architecture)?;
     let target = config
         .with_text_formats(selected.text().quantized_formats())
-        .map_err(|e| e.to_string())?;
+        .map_err(PreparedExecutionError::architecture)?;
     let identity = target.architecture_fingerprint();
-    let capability =
-        crate::capability::diffusion_gemma(&target).map_err(|error| error.to_string())?;
+    let capability = crate::capability::diffusion_gemma(&target)
+        .map_err(PreparedExecutionError::architecture)?;
     let retained = selected
         .text()
         .requirements()
         .shared_component_definition()
-        .ok_or("shared iterative selection has no retained definition")?;
+        .ok_or("shared iterative selection has no retained definition")
+        .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = selected
         .text()
         .uses_weight_transform()
@@ -454,18 +470,21 @@ where
             )
         })
         .transpose()
-        .map_err(|error| error.to_string())?;
-    let definition = crate::replicated_text::executable_component(selected.text())?;
+        .map_err(PreparedExecutionError::mechanism)?;
+    let definition = crate::replicated_text::executable_component(selected.text())
+        .map_err(PreparedExecutionError::architecture)?;
     let architecture = crate::diffusion_gemma::model::TextKernel::<B>::from_definition(
         target, definition, context,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(PreparedExecutionError::mechanism)?;
     if expected.text().block_refinement()
         != oi_kit_inference_runtime::ReplicatedTextArchitecture::<B, S>::block_refinement_geometry(
             &architecture,
         )
     {
-        return Err("selected refinement geometry differs from constructed text equations".into());
+        return Err(PreparedExecutionError::architecture(
+            "selected refinement geometry differs from constructed text equations",
+        ));
     }
     prepare_routed_architecture_handoff::<B, S, _>(
         architecture,
@@ -487,29 +506,41 @@ fn prepare_k2_horizon_routed_text_architecture<B, S>(
     selected: SelectedRoutedTextRealization,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
-) -> Result<PreparedRoutedTextArchitecture<crate::k2_horizon::LayeredModel<B>>, String>
+) -> Result<
+    PreparedRoutedTextArchitecture<crate::k2_horizon::LayeredModel<B>>,
+    PreparedExecutionError,
+>
 where
     B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend,
     S: oi_kit_inference_runtime::LayerRuntimeState<B>,
     S::LayerState: oi_kit_inference_nn::AttentionCache<B::Tensor>,
 {
-    let expected = routed_text_requirements(inspection).map_err(|error| error.to_string())?;
-    validate_selected_routed_handoff(&expected, &selected).map_err(|error| error.to_string())?;
+    let expected =
+        routed_text_requirements(inspection).map_err(PreparedExecutionError::architecture)?;
+    validate_selected_routed_handoff(&expected, &selected)
+        .map_err(PreparedExecutionError::architecture)?;
     oi_kit_inference_runtime::validate_checkpoint_handoff(
         expected.text(),
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|error| error.to_string())?;
-    let args = k2_horizon_args(inspection).ok_or("expected K2 Horizon configuration")?;
-    let selected_args = crate::replicated_text::selected_k2_horizon_args(args, selected.text())?;
+    .map_err(PreparedExecutionError::architecture)?;
+    let args = k2_horizon_args(inspection)
+        .ok_or("expected K2 Horizon configuration")
+        .map_err(PreparedExecutionError::architecture)?;
+    let selected_args = crate::replicated_text::selected_k2_horizon_args(args, selected.text())
+        .map_err(PreparedExecutionError::architecture)?;
     let identity = crate::k2_horizon::prompt_cache_architecture_fingerprint(&selected_args);
-    let source_declaration = inspection.architecture_plan().k2_declaration(args)?;
+    let source_declaration = inspection
+        .architecture_plan()
+        .k2_declaration(args)
+        .map_err(PreparedExecutionError::architecture)?;
     let target_declaration = inspection
         .architecture_plan()
-        .k2_declaration(&selected_args)?;
-    let capability =
-        crate::capability::k2_horizon(&target_declaration).map_err(|error| error.to_string())?;
+        .k2_declaration(&selected_args)
+        .map_err(PreparedExecutionError::architecture)?;
+    let capability = crate::capability::k2_horizon(&target_declaration)
+        .map_err(PreparedExecutionError::architecture)?;
     let (architecture, source_architecture) = crate::replicated_text::materialize_decoder::<
         B,
         crate::k2_horizon::ModelArgs,
@@ -528,7 +559,7 @@ where
         selected.text(),
         context,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(PreparedExecutionError::mechanism)?;
     prepare_routed_architecture_handoff::<B, S, _>(
         architecture,
         source_architecture,
@@ -570,7 +601,7 @@ fn prepare_qwen_routed_text_architecture<B, S>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
 ) -> Result<
     PreparedRoutedTextArchitecture<crate::qwen::RoutedLayeredModel<B>>,
-    RoutedTextPreparationError,
+    PreparedExecutionError,
 >
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend,
@@ -587,29 +618,29 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| RoutedTextPreparationError::Invalid(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = qwen_routed_args(inspection.architecture_plan())
         .ok_or(RoutedTextPreparationError::Ineligible)?;
     let (text, bank_residency, banks, rows) = selected.into_parts();
-    let rows = bind_row_sources(rows, None).map_err(RoutedTextPreparationError::Invalid)?;
+    let rows = bind_row_sources(rows, None).map_err(PreparedExecutionError::architecture)?;
     let SelectedRoutedBank { plan, catalog, .. } = banks[&RoutedBankId::new(0)].clone();
     let RoutedGroupedPlan::Gated(plan) = plan else {
-        return Err(RoutedTextPreparationError::Invalid(
-            "selected grouped equation differs from the admitted architecture".into(),
+        return Err(PreparedExecutionError::architecture(
+            "selected grouped equation differs from the admitted architecture",
         ));
     };
     let selected_args = crate::replicated_text::selected_qwen_args(args, &text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
         crate::qwen::prompt_cache_architecture_fingerprint(&selected_args);
     let source_declaration = inspection
         .architecture_plan()
         .qwen_declaration(args)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let target_declaration = inspection
         .architecture_plan()
         .qwen_declaration(&selected_args)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let (architecture, source_architecture) = crate::replicated_text::materialize_decoder::<
         B,
         crate::qwen::ModelArgs,
@@ -632,24 +663,22 @@ where
         &text,
         context,
     )
-    .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let capability_estimate = crate::capability::qwen(&source_declaration)
-        .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let targets =
         addressable_parameter_targets::<GatedProductOperation>(bank_residency, &plan, &catalog);
-    let prepared =
-        crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
-            architecture,
-            source_architecture,
-            expected.text,
-            text,
-            capability_estimate,
-            args.model_type.clone(),
-            prompt_cache_architecture_identity,
-            targets.iter().map(String::as_str),
-            context,
-        )
-        .map_err(RoutedTextPreparationError::Invalid)?;
+    let prepared = crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
+        architecture,
+        source_architecture,
+        expected.text,
+        text,
+        capability_estimate,
+        args.model_type.clone(),
+        prompt_cache_architecture_identity,
+        targets.iter().map(String::as_str),
+        context,
+    )?;
     Ok(PreparedRoutedTextArchitecture::new(
         prepared,
         bank_residency,
@@ -665,10 +694,7 @@ fn prepare_gpt_oss_routed_text_architecture<B, S>(
     selected: SelectedRoutedTextRealization,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-) -> Result<
-    PreparedRoutedTextArchitecture<crate::gpt_oss::LayeredModel<B>>,
-    RoutedTextPreparationError,
->
+) -> Result<PreparedRoutedTextArchitecture<crate::gpt_oss::LayeredModel<B>>, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend,
     S: oi_kit_inference_runtime::LayerRuntimeState<B>,
@@ -684,41 +710,53 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| RoutedTextPreparationError::Invalid(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = match (
         inspection.architecture_plan().safetensors_architecture(),
         inspection.architecture_plan().gguf_plan(),
     ) {
         (Some(plan), None) => match plan.model() {
             crate::configuration::SafetensorsModelConfig::GptOss(args) => args,
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
         (None, Some(plan)) => match plan.model() {
             crate::configuration::GgufModelConfig::GptOss(args) => args,
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
-        _ => return Err(RoutedTextPreparationError::Ineligible),
+        _ => {
+            return Err(PreparedExecutionError::architecture(
+                RoutedTextPreparationError::Ineligible,
+            ))
+        }
     };
     let (text, bank_residency, banks, rows) = selected.into_parts();
-    let rows = bind_row_sources(rows, None).map_err(RoutedTextPreparationError::Invalid)?;
+    let rows = bind_row_sources(rows, None).map_err(PreparedExecutionError::architecture)?;
     let SelectedRoutedBank { plan, catalog, .. } = banks[&RoutedBankId::new(0)].clone();
     let RoutedGroupedPlan::Gated(plan) = plan else {
-        return Err(RoutedTextPreparationError::Invalid(
-            "selected grouped equation differs from the admitted architecture".into(),
+        return Err(PreparedExecutionError::architecture(
+            "selected grouped equation differs from the admitted architecture",
         ));
     };
     let selected_args = crate::replicated_text::selected_gpt_oss_args(args, &text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
         crate::gpt_oss::prompt_cache_architecture_fingerprint(&selected_args);
     let source_declaration = inspection
         .architecture_plan()
         .gpt_oss_declaration(args)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let target_declaration = inspection
         .architecture_plan()
         .gpt_oss_declaration(&selected_args)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let (architecture, source_architecture) = crate::replicated_text::materialize_decoder::<
         B,
         crate::gpt_oss::ModelArgs,
@@ -737,24 +775,22 @@ where
         &text,
         context,
     )
-    .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let capability_estimate = crate::capability::gpt_oss(&source_declaration)
-        .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let targets =
         addressable_parameter_targets::<GatedProductOperation>(bank_residency, &plan, &catalog);
-    let prepared =
-        crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
-            architecture,
-            source_architecture,
-            expected.text,
-            text,
-            capability_estimate,
-            args.model_type.clone(),
-            prompt_cache_architecture_identity,
-            targets.iter().map(String::as_str),
-            context,
-        )
-        .map_err(RoutedTextPreparationError::Invalid)?;
+    let prepared = crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
+        architecture,
+        source_architecture,
+        expected.text,
+        text,
+        capability_estimate,
+        args.model_type.clone(),
+        prompt_cache_architecture_identity,
+        targets.iter().map(String::as_str),
+        context,
+    )?;
     Ok(PreparedRoutedTextArchitecture::new(
         prepared,
         bank_residency,
@@ -770,7 +806,7 @@ fn prepare_lfm2_routed_text_architecture<B, S>(
     selected: SelectedRoutedTextRealization,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-) -> Result<PreparedRoutedTextArchitecture<crate::lfm2::LayeredModel<B>>, RoutedTextPreparationError>
+) -> Result<PreparedRoutedTextArchitecture<crate::lfm2::LayeredModel<B>>, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend,
     S: oi_kit_inference_runtime::LayerRuntimeState<B>,
@@ -787,7 +823,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| RoutedTextPreparationError::Invalid(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = match (
         inspection.architecture_plan().safetensors_architecture(),
         inspection.architecture_plan().gguf_plan(),
@@ -798,22 +834,34 @@ where
             {
                 args
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
         (None, Some(plan)) => match plan.model() {
             crate::configuration::GgufModelConfig::Lfm2(args) if args.has_sparse_moe_layers() => {
                 args
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
-        _ => return Err(RoutedTextPreparationError::Ineligible),
+        _ => {
+            return Err(PreparedExecutionError::architecture(
+                RoutedTextPreparationError::Ineligible,
+            ))
+        }
     };
     let (text, bank_residency, banks, rows) = selected.into_parts();
-    let rows = bind_row_sources(rows, None).map_err(RoutedTextPreparationError::Invalid)?;
+    let rows = bind_row_sources(rows, None).map_err(PreparedExecutionError::architecture)?;
     let SelectedRoutedBank { plan, catalog, .. } = banks[&RoutedBankId::new(0)].clone();
     let RoutedGroupedPlan::Gated(plan) = plan else {
-        return Err(RoutedTextPreparationError::Invalid(
-            "selected grouped equation differs from the admitted architecture".into(),
+        return Err(PreparedExecutionError::architecture(
+            "selected grouped equation differs from the admitted architecture",
         ));
     };
     let retained = text
@@ -839,46 +887,44 @@ where
             )
         })
         .transpose()
-        .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let selected_args = crate::replicated_text::selected_lfm2_args(args, &text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
         crate::lfm2::prompt_cache_architecture_fingerprint(&selected_args);
     let definition = crate::replicated_text::executable_component(&text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let architecture = crate::lfm2::CompleteLfm2Kernel::<B>::from_selected_declaration(
         inspection
             .architecture_plan()
             .lfm2_declaration(&selected_args)
-            .map_err(RoutedTextPreparationError::Invalid)?,
+            .map_err(PreparedExecutionError::architecture)?,
         definition,
         None,
         context,
     )
-    .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let capability_estimate = crate::capability::lfm2(
         inspection
             .architecture_plan()
             .lfm2_declaration(args)
-            .map_err(RoutedTextPreparationError::Invalid)?
+            .map_err(PreparedExecutionError::architecture)?
             .as_ref(),
     )
-    .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let targets =
         addressable_parameter_targets::<GatedProductOperation>(bank_residency, &plan, &catalog);
-    let prepared =
-        crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
-            architecture,
-            source_architecture,
-            expected.text,
-            text,
-            capability_estimate,
-            args.model_type.clone(),
-            prompt_cache_architecture_identity,
-            targets.iter().map(String::as_str),
-            context,
-        )
-        .map_err(RoutedTextPreparationError::Invalid)?;
+    let prepared = crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
+        architecture,
+        source_architecture,
+        expected.text,
+        text,
+        capability_estimate,
+        args.model_type.clone(),
+        prompt_cache_architecture_identity,
+        targets.iter().map(String::as_str),
+        context,
+    )?;
     Ok(PreparedRoutedTextArchitecture::new(
         prepared,
         bank_residency,
@@ -896,7 +942,7 @@ fn prepare_kimi_linear_routed_text_architecture<B, S>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
 ) -> Result<
     PreparedRoutedTextArchitecture<crate::kimi_linear::LayeredModel<B>>,
-    RoutedTextPreparationError,
+    PreparedExecutionError,
 >
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend
@@ -916,7 +962,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| RoutedTextPreparationError::Invalid(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = match (
         inspection.architecture_plan().safetensors_architecture(),
         inspection.architecture_plan().gguf_plan(),
@@ -927,7 +973,11 @@ where
             {
                 args
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
         (None, Some(plan)) => match plan.model() {
             crate::configuration::GgufModelConfig::KimiLinear(args)
@@ -935,16 +985,24 @@ where
             {
                 args
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
-        _ => return Err(RoutedTextPreparationError::Ineligible),
+        _ => {
+            return Err(PreparedExecutionError::architecture(
+                RoutedTextPreparationError::Ineligible,
+            ))
+        }
     };
     let (text, bank_residency, banks, rows) = selected.into_parts();
-    let rows = bind_row_sources(rows, None).map_err(RoutedTextPreparationError::Invalid)?;
+    let rows = bind_row_sources(rows, None).map_err(PreparedExecutionError::architecture)?;
     let SelectedRoutedBank { plan, catalog, .. } = banks[&RoutedBankId::new(0)].clone();
     let RoutedGroupedPlan::Gated(plan) = plan else {
-        return Err(RoutedTextPreparationError::Invalid(
-            "selected grouped equation differs from the admitted architecture".into(),
+        return Err(PreparedExecutionError::architecture(
+            "selected grouped equation differs from the admitted architecture",
         ));
     };
     let retained = text
@@ -972,46 +1030,44 @@ where
             )
         })
         .transpose()
-        .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let selected_args = crate::replicated_text::selected_kimi_linear_args(args, &text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
         crate::kimi_linear::prompt_cache_architecture_fingerprint(&selected_args);
     let definition = crate::replicated_text::executable_component(&text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let architecture = crate::kimi_linear::CompleteKimiKernel::<B>::from_selected_declaration(
         inspection
             .architecture_plan()
             .kimi_declaration(&selected_args)
-            .map_err(RoutedTextPreparationError::Invalid)?,
+            .map_err(PreparedExecutionError::architecture)?,
         definition,
         None,
         context,
     )
-    .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let capability_estimate = crate::capability::kimi_linear(
         inspection
             .architecture_plan()
             .kimi_declaration(args)
-            .map_err(RoutedTextPreparationError::Invalid)?
+            .map_err(PreparedExecutionError::architecture)?
             .as_ref(),
     )
-    .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let targets =
         addressable_parameter_targets::<GatedProductOperation>(bank_residency, &plan, &catalog);
-    let prepared =
-        crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
-            architecture,
-            source_architecture,
-            expected.text,
-            text,
-            capability_estimate,
-            args.model_type.clone(),
-            prompt_cache_architecture_identity,
-            targets.iter().map(String::as_str),
-            context,
-        )
-        .map_err(RoutedTextPreparationError::Invalid)?;
+    let prepared = crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
+        architecture,
+        source_architecture,
+        expected.text,
+        text,
+        capability_estimate,
+        args.model_type.clone(),
+        prompt_cache_architecture_identity,
+        targets.iter().map(String::as_str),
+        context,
+    )?;
     Ok(PreparedRoutedTextArchitecture::new(
         prepared,
         bank_residency,
@@ -1029,7 +1085,7 @@ fn prepare_qwen_hybrid_routed_text_architecture<B, S>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
 ) -> Result<
     PreparedRoutedTextArchitecture<crate::qwen::hybrid::LayeredModel<B>>,
-    RoutedTextPreparationError,
+    PreparedExecutionError,
 >
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -1047,7 +1103,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| RoutedTextPreparationError::Invalid(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = match (
         inspection.architecture_plan().safetensors_architecture(),
         inspection.architecture_plan().gguf_plan(),
@@ -1060,7 +1116,11 @@ where
             {
                 &args.text
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
         (None, Some(plan)) => match plan.model() {
             crate::configuration::GgufModelConfig::QwenHybrid(args)
@@ -1070,16 +1130,24 @@ where
             {
                 &args.text
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
-        _ => return Err(RoutedTextPreparationError::Ineligible),
+        _ => {
+            return Err(PreparedExecutionError::architecture(
+                RoutedTextPreparationError::Ineligible,
+            ))
+        }
     };
     let (text, bank_residency, banks, rows) = selected.into_parts();
-    let rows = bind_row_sources(rows, None).map_err(RoutedTextPreparationError::Invalid)?;
+    let rows = bind_row_sources(rows, None).map_err(PreparedExecutionError::architecture)?;
     let SelectedRoutedBank { plan, catalog, .. } = banks[&RoutedBankId::new(0)].clone();
     let RoutedGroupedPlan::Gated(plan) = plan else {
-        return Err(RoutedTextPreparationError::Invalid(
-            "selected grouped equation differs from the admitted architecture".into(),
+        return Err(PreparedExecutionError::architecture(
+            "selected grouped equation differs from the admitted architecture",
         ));
     };
     let retained = text
@@ -1097,33 +1165,31 @@ where
             crate::qwen::hybrid::QwenKernel::<B>::from_definition(args.clone(), definition, context)
         })
         .transpose()
-        .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let selected_args = crate::replicated_text::selected_qwen_hybrid_args(args, &text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
         crate::qwen::hybrid::prompt_cache_architecture_fingerprint(&selected_args);
     let definition = crate::replicated_text::executable_component(&text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let architecture =
         crate::qwen::hybrid::QwenKernel::<B>::from_definition(selected_args, definition, context)
-            .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
-    let capability_estimate = crate::capability::qwen_hybrid_text(args)
-        .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
+    let capability_estimate =
+        crate::capability::qwen_hybrid_text(args).map_err(PreparedExecutionError::architecture)?;
     let targets =
         addressable_parameter_targets::<GatedProductOperation>(bank_residency, &plan, &catalog);
-    let prepared =
-        crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
-            architecture,
-            source_architecture,
-            expected.text,
-            text,
-            capability_estimate,
-            args.model_type.clone(),
-            prompt_cache_architecture_identity,
-            targets.iter().map(String::as_str),
-            context,
-        )
-        .map_err(RoutedTextPreparationError::Invalid)?;
+    let prepared = crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
+        architecture,
+        source_architecture,
+        expected.text,
+        text,
+        capability_estimate,
+        args.model_type.clone(),
+        prompt_cache_architecture_identity,
+        targets.iter().map(String::as_str),
+        context,
+    )?;
     Ok(PreparedRoutedTextArchitecture::new(
         prepared,
         bank_residency,
@@ -1139,7 +1205,7 @@ fn prepare_deepseek_v3_routed_text_architecture<B, S>(
     selected: SelectedRoutedTextRealization,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-) -> Result<PreparedRoutedTextArchitecture<crate::deepseek::v3::Model<B>>, RoutedTextPreparationError>
+) -> Result<PreparedRoutedTextArchitecture<crate::deepseek::v3::Model<B>>, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -1157,7 +1223,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| RoutedTextPreparationError::Invalid(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = match (
         inspection.architecture_plan().safetensors_architecture(),
         inspection.architecture_plan().gguf_plan(),
@@ -1168,7 +1234,11 @@ where
             {
                 args
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
         (None, Some(plan)) => match plan.model() {
             crate::configuration::GgufModelConfig::DeepSeekV3(args)
@@ -1176,16 +1246,24 @@ where
             {
                 args
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
-        _ => return Err(RoutedTextPreparationError::Ineligible),
+        _ => {
+            return Err(PreparedExecutionError::architecture(
+                RoutedTextPreparationError::Ineligible,
+            ))
+        }
     };
     let (text, bank_residency, banks, rows) = selected.into_parts();
-    let rows = bind_row_sources(rows, None).map_err(RoutedTextPreparationError::Invalid)?;
+    let rows = bind_row_sources(rows, None).map_err(PreparedExecutionError::architecture)?;
     let SelectedRoutedBank { plan, catalog, .. } = banks[&RoutedBankId::new(0)].clone();
     let RoutedGroupedPlan::Gated(plan) = plan else {
-        return Err(RoutedTextPreparationError::Invalid(
-            "selected grouped equation differs from the admitted architecture".into(),
+        return Err(PreparedExecutionError::architecture(
+            "selected grouped equation differs from the admitted architecture",
         ));
     };
     let retained = text
@@ -1202,34 +1280,32 @@ where
                 .and_then(|kernel| kernel.into_model())
         })
         .transpose()
-        .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let selected_args = crate::replicated_text::selected_deepseek_v3_args(args, &text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
         crate::deepseek::v3_architecture_fingerprint(&selected_args);
     let definition = crate::replicated_text::executable_component(&text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let architecture =
         crate::deepseek::v3::V3Kernel::<B>::from_definition(selected_args, definition, context)
             .and_then(|kernel| kernel.into_model())
-            .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
-    let capability_estimate = crate::capability::deepseek_v3(args)
-        .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
+    let capability_estimate =
+        crate::capability::deepseek_v3(args).map_err(PreparedExecutionError::architecture)?;
     let targets =
         addressable_parameter_targets::<GatedProductOperation>(bank_residency, &plan, &catalog);
-    let prepared =
-        crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
-            architecture,
-            source_architecture,
-            expected.text,
-            text,
-            capability_estimate,
-            args.model_type.clone(),
-            prompt_cache_architecture_identity,
-            targets.iter().map(String::as_str),
-            context,
-        )
-        .map_err(RoutedTextPreparationError::Invalid)?;
+    let prepared = crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
+        architecture,
+        source_architecture,
+        expected.text,
+        text,
+        capability_estimate,
+        args.model_type.clone(),
+        prompt_cache_architecture_identity,
+        targets.iter().map(String::as_str),
+        context,
+    )?;
     Ok(PreparedRoutedTextArchitecture::new(
         prepared,
         bank_residency,
@@ -1245,7 +1321,7 @@ fn prepare_deepseek_v4_routed_text_architecture<B, S>(
     selected: SelectedRoutedTextRealization,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-) -> Result<PreparedRoutedTextArchitecture<crate::deepseek::v4::Model<B>>, RoutedTextPreparationError>
+) -> Result<PreparedRoutedTextArchitecture<crate::deepseek::v4::Model<B>>, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::HyperNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -1263,7 +1339,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| RoutedTextPreparationError::Invalid(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = match (
         inspection.architecture_plan().safetensors_architecture(),
         inspection.architecture_plan().gguf_plan(),
@@ -1274,7 +1350,11 @@ where
             {
                 args
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
         (None, Some(plan)) => match plan.model() {
             crate::configuration::GgufModelConfig::DeepSeekV4(args)
@@ -1282,16 +1362,24 @@ where
             {
                 args
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
-        _ => return Err(RoutedTextPreparationError::Ineligible),
+        _ => {
+            return Err(PreparedExecutionError::architecture(
+                RoutedTextPreparationError::Ineligible,
+            ))
+        }
     };
     let (text, bank_residency, banks, rows) = selected.into_parts();
-    let rows = bind_row_sources(rows, None).map_err(RoutedTextPreparationError::Invalid)?;
+    let rows = bind_row_sources(rows, None).map_err(PreparedExecutionError::architecture)?;
     let SelectedRoutedBank { plan, catalog, .. } = banks[&RoutedBankId::new(0)].clone();
     let RoutedGroupedPlan::Gated(plan) = plan else {
-        return Err(RoutedTextPreparationError::Invalid(
-            "selected grouped equation differs from the admitted architecture".into(),
+        return Err(PreparedExecutionError::architecture(
+            "selected grouped equation differs from the admitted architecture",
         ));
     };
     let retained = text
@@ -1308,34 +1396,32 @@ where
                 .and_then(|kernel| kernel.into_model())
         })
         .transpose()
-        .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let selected_args = crate::replicated_text::selected_deepseek_v4_args(args, &text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
         crate::deepseek::v4_architecture_fingerprint(&selected_args);
     let definition = crate::replicated_text::executable_component(&text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let architecture =
         crate::deepseek::v4::V4Kernel::<B>::from_definition(selected_args, definition, context)
             .and_then(|kernel| kernel.into_model())
-            .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
-    let capability_estimate = crate::capability::deepseek_v4(args)
-        .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
+    let capability_estimate =
+        crate::capability::deepseek_v4(args).map_err(PreparedExecutionError::architecture)?;
     let targets =
         addressable_parameter_targets::<GatedProductOperation>(bank_residency, &plan, &catalog);
-    let prepared =
-        crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
-            architecture,
-            source_architecture,
-            expected.text,
-            text,
-            capability_estimate,
-            args.model_type.clone(),
-            prompt_cache_architecture_identity,
-            targets.iter().map(String::as_str),
-            context,
-        )
-        .map_err(RoutedTextPreparationError::Invalid)?;
+    let prepared = crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
+        architecture,
+        source_architecture,
+        expected.text,
+        text,
+        capability_estimate,
+        args.model_type.clone(),
+        prompt_cache_architecture_identity,
+        targets.iter().map(String::as_str),
+        context,
+    )?;
     Ok(PreparedRoutedTextArchitecture::new(
         prepared,
         bank_residency,
@@ -1353,7 +1439,7 @@ fn prepare_nemotron_h_routed_text_architecture<B, S>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
 ) -> Result<
     PreparedRoutedTextArchitecture<crate::nemotron_h::LayeredModel<B>>,
-    RoutedTextPreparationError,
+    PreparedExecutionError,
 >
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -1371,7 +1457,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| RoutedTextPreparationError::Invalid(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = match (
         inspection.architecture_plan().safetensors_architecture(),
         inspection.architecture_plan().gguf_plan(),
@@ -1382,7 +1468,11 @@ where
             {
                 args
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
         (None, Some(plan)) => match plan.model() {
             crate::configuration::GgufModelConfig::NemotronH(args)
@@ -1390,16 +1480,24 @@ where
             {
                 args
             }
-            _ => return Err(RoutedTextPreparationError::Ineligible),
+            _ => {
+                return Err(PreparedExecutionError::architecture(
+                    RoutedTextPreparationError::Ineligible,
+                ))
+            }
         },
-        _ => return Err(RoutedTextPreparationError::Ineligible),
+        _ => {
+            return Err(PreparedExecutionError::architecture(
+                RoutedTextPreparationError::Ineligible,
+            ))
+        }
     };
     let (text, bank_residency, banks, rows) = selected.into_parts();
-    let rows = bind_row_sources(rows, None).map_err(RoutedTextPreparationError::Invalid)?;
+    let rows = bind_row_sources(rows, None).map_err(PreparedExecutionError::architecture)?;
     let SelectedRoutedBank { plan, catalog, .. } = banks[&RoutedBankId::new(0)].clone();
     let RoutedGroupedPlan::Relu2(plan) = plan else {
-        return Err(RoutedTextPreparationError::Invalid(
-            "selected grouped equation differs from the admitted architecture".into(),
+        return Err(PreparedExecutionError::architecture(
+            "selected grouped equation differs from the admitted architecture",
         ));
     };
     let retained = text
@@ -1427,45 +1525,43 @@ where
             )
         })
         .transpose()
-        .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let selected_args = crate::replicated_text::selected_nemotron_h_args(args, &text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
         crate::nemotron_h::prompt_cache_architecture_fingerprint(&selected_args);
     let definition = crate::replicated_text::executable_component(&text)
-        .map_err(RoutedTextPreparationError::Invalid)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let architecture = crate::nemotron_h::CompleteNemotronKernel::<B>::from_selected_declaration(
         inspection
             .architecture_plan()
             .nemotron_declaration(&selected_args)
-            .map_err(RoutedTextPreparationError::Invalid)?,
+            .map_err(PreparedExecutionError::architecture)?,
         definition,
         None,
         context,
     )
-    .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let capability_estimate = crate::capability::nemotron_h(
         inspection
             .architecture_plan()
             .nemotron_declaration(args)
-            .map_err(RoutedTextPreparationError::Invalid)?
+            .map_err(PreparedExecutionError::architecture)?
             .as_ref(),
     )
-    .map_err(|error| RoutedTextPreparationError::Invalid(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let targets = addressable_parameter_targets::<Relu2Operation>(bank_residency, &plan, &catalog);
-    let prepared =
-        crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
-            architecture,
-            source_architecture,
-            expected.text,
-            text,
-            capability_estimate,
-            args.model_type.clone(),
-            prompt_cache_architecture_identity,
-            targets.iter().map(String::as_str),
-            context,
-        )
-        .map_err(RoutedTextPreparationError::Invalid)?;
+    let prepared = crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
+        architecture,
+        source_architecture,
+        expected.text,
+        text,
+        capability_estimate,
+        args.model_type.clone(),
+        prompt_cache_architecture_identity,
+        targets.iter().map(String::as_str),
+        context,
+    )?;
     Ok(PreparedRoutedTextArchitecture::new(
         prepared,
         bank_residency,
@@ -1481,7 +1577,7 @@ pub fn visit_relu2_routed_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, RoutedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -1496,32 +1592,19 @@ where
         selected,
         store.clone(),
         context,
-    )
-    .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))?;
+    )?;
     bind_selected_routed_text(prepared, store, visitor)
 }
 
 pub use oi_kit_inference_runtime::executable_binding::routed_session::{
-    RoutedPredictionProfileDispatcher, RoutedPredictionTargetVisitor,
-    RoutedTextArchitectureVisitor, RoutedTextDispatchError,
+    RoutedPredictionProfileDispatcher, RoutedPredictionTargetVisitor, RoutedTextArchitectureVisitor,
 };
-
-fn routed_session_error<E: std::fmt::Display>(
-    error: oi_kit_inference_runtime::executable_binding::PreparedExecutionError<E>,
-) -> RoutedTextDispatchError<E> {
-    use oi_kit_inference_runtime::executable_binding::PreparedExecutionError;
-    match error {
-        PreparedExecutionError::Backend(error) => RoutedTextDispatchError::Backend(error),
-        PreparedExecutionError::Architecture(error) => RoutedTextDispatchError::Architecture(error),
-        error => RoutedTextDispatchError::Architecture(error.to_string()),
-    }
-}
 
 pub(crate) fn bind_selected_routed_text<B, S, A, V>(
     prepared: PreparedRoutedTextArchitecture<A>,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     visitor: V,
-) -> Result<V::Output, RoutedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -1542,8 +1625,7 @@ where
             Default::default(),
             store,
             &[],
-        )
-        .map_err(routed_session_error)?;
+        )?;
     let executable = oi_kit_inference_runtime::executable_binding::routed_session::bind_routed_text(
         &visitor,
         session,
@@ -1566,7 +1648,7 @@ pub fn dispatch_routed_prediction_target_architecture<B, M, D>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     dispatcher: D,
-) -> Result<D::Output, RoutedTextDispatchError<D::Error>>
+) -> Result<D::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -1624,8 +1706,7 @@ where
                 selected,
                 store.clone(),
                 context,
-            )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))?;
+            )?;
             visit_routed_prediction_target_architecture(prepared, extension, store, visitor)
         }
         (Some(crate::configuration::SafetensorsModelConfig::NemotronH(_)), None)
@@ -1636,11 +1717,10 @@ where
                 selected,
                 store.clone(),
                 context,
-            )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))?;
+            )?;
             visit_routed_prediction_target_architecture(prepared, extension, store, visitor)
         }
-        _ => Err(RoutedTextDispatchError::Architecture(
+        _ => Err(PreparedExecutionError::Architecture(
             "routed prediction target has no admitted family construction".into(),
         )),
     }
@@ -1654,7 +1734,7 @@ pub fn visit_gated_routed_prediction_target_architecture<B, S, M, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, RoutedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -1674,8 +1754,7 @@ where
         selected,
         store.clone(),
         context,
-    )
-    .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))?;
+    )?;
     visit_routed_prediction_target_architecture(prepared, extension, store, visitor)
 }
 
@@ -1687,7 +1766,7 @@ pub fn visit_pooling_routed_prediction_target_architecture<B, S, M, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, RoutedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -1705,8 +1784,7 @@ where
         selected,
         store.clone(),
         context,
-    )
-    .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))?;
+    )?;
     visit_routed_prediction_target_architecture(prepared, extension, store, visitor)
 }
 
@@ -1716,7 +1794,7 @@ pub fn visit_routed_prediction_target_architecture<B, S, M, A, V>(
     extension: crate::prediction_extension::MaterializedPredictionExtension<B, M>,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     visitor: V,
-) -> Result<V::Output, RoutedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -1734,12 +1812,10 @@ where
     A::Error: std::fmt::Display,
     V: RoutedPredictionTargetVisitor<B, S, M, SelectedRoutedBank>,
 {
-    let mut extension = A::pair_prediction_extension(extension)
-        .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))?;
+    let mut extension =
+        A::pair_prediction_extension(extension).map_err(PreparedExecutionError::architecture)?;
     let mechanisms = visitor.session_mechanisms(store.clone());
-    let weights = visitor
-        .prediction_weight_options::<A>(&mut extension)
-        .map_err(RoutedTextDispatchError::Backend)?;
+    let weights = visitor.prediction_weight_options::<A>(&mut extension)?;
     let (session, facts) =
         oi_kit_inference_runtime::executable_binding::routed_session::construct_selected_routed_session(
             &visitor,
@@ -1748,8 +1824,7 @@ where
             weights,
             store,
             &[],
-        )
-        .map_err(routed_session_error)?;
+        )?;
     use oi_kit_inference_runtime::executable_binding::routed_session::{
         bind_routed_text, install_routed_prediction,
     };
@@ -1759,7 +1834,7 @@ where
         extension,
         visitor.into_prediction_binding(),
     )
-    .map_err(|error| RoutedTextDispatchError::Backend(error.into()))?;
+    .map_err(|error| PreparedExecutionError::Backend(error.into()))?;
     Ok(
         oi_kit_inference_runtime::executable_binding::install_text_route::<
             V::BoundRoutedPrediction<A>,
@@ -1776,7 +1851,7 @@ pub fn visit_pooling_routed_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, RoutedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -1792,8 +1867,7 @@ where
         selected,
         store.clone(),
         context,
-    )
-    .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))?;
+    )?;
     bind_selected_routed_text(prepared, store, visitor)
 }
 
@@ -1804,7 +1878,7 @@ pub fn visit_routed_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, RoutedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -1825,7 +1899,6 @@ where
             store.clone(),
             context,
         )
-        .map_err(RoutedTextDispatchError::Architecture)
         .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor));
     }
     if diffusion_args(inspection).is_some() {
@@ -1834,8 +1907,7 @@ where
             selected,
             store.clone(),
             context,
-        )
-        .map_err(RoutedTextDispatchError::Architecture)?;
+        )?;
         return bind_selected_routed_text(prepared, store, visitor);
     }
     if k2_horizon_args(inspection).is_some() {
@@ -1844,8 +1916,7 @@ where
             selected,
             store.clone(),
             context,
-        )
-        .map_err(RoutedTextDispatchError::Architecture)?;
+        )?;
         return bind_selected_routed_text(prepared, store, visitor);
     }
 
@@ -1865,7 +1936,6 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
         (None, Some(plan))
@@ -1880,7 +1950,6 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
         (Some(plan), None)
@@ -1895,7 +1964,6 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
         (None, Some(plan))
@@ -1910,7 +1978,6 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
         (Some(plan), None)
@@ -1926,7 +1993,6 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
         (None, Some(plan))
@@ -1942,7 +2008,6 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
         (Some(plan), None)
@@ -1958,7 +2023,6 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
         (None, Some(plan))
@@ -1974,7 +2038,6 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
         (Some(plan), None)
@@ -1992,7 +2055,6 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
         (None, Some(plan))
@@ -2010,7 +2072,6 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
         (Some(plan), None)
@@ -2026,7 +2087,6 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
         (None, Some(plan))
@@ -2042,11 +2102,10 @@ where
                 store.clone(),
                 context,
             )
-            .map_err(|error| RoutedTextDispatchError::Architecture(error.to_string()))
             .and_then(|prepared| bind_selected_routed_text(prepared, store, visitor))
         }
-        _ => Err(RoutedTextDispatchError::Architecture(
-            RoutedTextPreparationError::Ineligible.to_string(),
+        _ => Err(PreparedExecutionError::architecture(
+            RoutedTextPreparationError::Ineligible,
         )),
     }
 }
@@ -2273,7 +2332,7 @@ pub fn prepare_routed_architecture_handoff<B, S, A>(
     effective_model_type: String,
     prompt_cache_architecture_identity: String,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-) -> Result<PreparedRoutedTextArchitecture<A>, String>
+) -> Result<PreparedRoutedTextArchitecture<A>, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend,
     S: oi_kit_inference_runtime::LayerRuntimeState<B>,
@@ -2281,9 +2340,10 @@ where
         + oi_kit_inference_runtime::RoutedLayeredArchitecture<B, S>,
     A::StaticModules: Clone,
 {
-    validate_selected_routed_handoff(&expected, &selected).map_err(|error| error.to_string())?;
+    validate_selected_routed_handoff(&expected, &selected)
+        .map_err(PreparedExecutionError::architecture)?;
     let (text, bank_residency, banks, rows) = selected.into_parts();
-    let rows = bind_row_sources(rows, row_sources)?;
+    let rows = bind_row_sources(rows, row_sources).map_err(PreparedExecutionError::architecture)?;
     let targets = if matches!(
         bank_residency,
         oi_kit_inference_runtime::ParameterBankResidency::IndependentCache(_)

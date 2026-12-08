@@ -511,14 +511,14 @@ where
         tasks: &[ReplicatedTextMaterializationTask],
         residency: oi_kit_inference_runtime::LayerWeightResidency,
         context: &<B::Tensor as Tensor>::Context,
-    ) -> Result<Self, oi_kit_inference_core::artifact::ArtifactError> {
+    ) -> Result<Self, PreparedExecutionError> {
         let source_parameters = source_spec
             .parameter_description()
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let mut bindings = PredictionBindingIndex::for_qwen4(&source_parameters, tasks)?;
         let parameters = std::sync::Arc::new(
             spec.parameter_description()
-                .map_err(|error| invalid(error.to_string()))?,
+                .map_err(PreparedExecutionError::architecture)?,
         );
         let global_spec = std::sync::Arc::new(spec.clone());
         let (layout, source_layout) = match partitions {
@@ -526,17 +526,17 @@ where
                 if source_partition.rank() != partition.rank()
                     || source_partition.ranks() != partition.ranks()
                 {
-                    return Err(invalid(
+                    return Err(PreparedExecutionError::architecture(
                         "prediction source and executable tensor coordinates differ",
                     ));
                 }
                 let local = partition
                     .local_spec()
                     .parameter_description()
-                    .map_err(|error| invalid(error.to_string()))?;
+                    .map_err(PreparedExecutionError::architecture)?;
                 let layout = partition
                     .local_layout(&parameters, &local)
-                    .map_err(|error| invalid(error.to_string()))?;
+                    .map_err(PreparedExecutionError::architecture)?;
                 let source_layout = oi_kit_inference_runtime::prepare_transform_source_layout(
                     tasks.iter().map(|task| task.lowering()),
                     || {
@@ -546,9 +546,9 @@ where
                                 &source_partition
                                     .local_spec()
                                     .parameter_description()
-                                    .map_err(|error| invalid(error.to_string()))?,
+                                    .map_err(PreparedExecutionError::architecture)?,
                             )
-                            .map_err(|error| invalid(error.to_string()))
+                            .map_err(PreparedExecutionError::architecture)
                     },
                 )?;
                 (Some(std::sync::Arc::new(layout)), source_layout)
@@ -557,19 +557,26 @@ where
         };
         let spec = partitions.map_or(spec, |(_, partition)| partition.local_spec().clone());
         if source_spec.units.len() != spec.units.len() {
-            return Err(invalid("prediction source and executable depths differ"));
+            return Err(PreparedExecutionError::architecture(
+                "prediction source and executable depths differ",
+            ));
         }
-        if &spec.state_layout().map_err(|e| invalid(e.to_string()))? != state.layout() {
-            return Err(invalid(
+        if &spec
+            .state_layout()
+            .map_err(PreparedExecutionError::architecture)?
+            != state.layout()
+        {
+            return Err(PreparedExecutionError::architecture(
                 "selected prediction state geometry differs from its weights",
             ));
         }
         B::require_operator_capabilities("qwen4_exp prediction", spec.required_operators())
-            .map_err(|e| invalid(e.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
         let shared = super::prepare_prediction_unit(
             mtp::PredictionShared::<B>::new(source_spec, context)
-                .map_err(|e| invalid(e.to_string()))?,
-            mtp::PredictionShared::<B>::new(&spec, context).map_err(|e| invalid(e.to_string()))?,
+                .map_err(PreparedExecutionError::mechanism)?,
+            mtp::PredictionShared::<B>::new(&spec, context)
+                .map_err(PreparedExecutionError::mechanism)?,
             bindings.take(None)?,
         )?
         .with_source_layout(source_layout.clone())
@@ -586,19 +593,19 @@ where
                     }
                     None => mtp::PredictionUnit::<B>::new(source.clone(), context),
                 }
-                .map_err(|error| invalid(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
                 let local = match partitions {
                     Some((_, partition)) => partition.construct_unit::<B>(depth, context),
                     None => mtp::PredictionUnit::<B>::new(local.clone(), context),
                 }
-                .map_err(|error| invalid(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
                 Ok(
                     super::prepare_prediction_unit(source, local, bindings.take(Some(depth))?)?
                         .with_source_layout(source_layout.clone())
                         .with_residency(residency),
                 )
             })
-            .collect::<Result<_, oi_kit_inference_core::artifact::ArtifactError>>()?;
+            .collect::<Result<_, PreparedExecutionError>>()?;
         bindings.finish()?;
         Ok(Self {
             source,

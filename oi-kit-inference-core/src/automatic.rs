@@ -1287,10 +1287,6 @@ pub struct ExecutionPlanTarget<B: ModelLoadingBackend, P, S> {
     selected: SelectedExecutionPlanTarget<B, P, S>,
 }
 
-/// Failure while preparing the model retained by an execution-plan target.
-pub type ExecutionPlanTargetLoadError<B> =
-    crate::backend::ModelLoadError<<B as BackendProvider>::Error>;
-
 impl<B: ModelLoadingBackend, P, S> ExecutionPlanTarget<B, P, S>
 where
     P: Clone + std::fmt::Debug,
@@ -1306,7 +1302,7 @@ where
     }
 
     /// Materializes the retained selection and creates its inseparably paired runtime.
-    pub fn install<I>(self) -> Result<ModelRuntime<B, I::Session>, ExecutionPlanTargetLoadError<B>>
+    pub fn install<I>(self) -> Result<ModelRuntime<B, I::Session>, crate::ModelLoadError>
     where
         I: crate::backend::ModelSessionInstaller<
             B,
@@ -1317,7 +1313,8 @@ where
         let preparation = self.selected.into_preparation();
         let prepared = crate::backend::prepare_selected_model(&self.backend, preparation)?;
         ModelRuntime::install_with_target::<I>(self.backend, prepared, Some(target_id))
-            .map_err(crate::backend::ModelLoadError::Backend)
+            .map_err(crate::BackendFailure::classified)
+            .map_err(Into::into)
     }
 }
 
@@ -1940,12 +1937,9 @@ pub fn realize_execution_plan_target<
             descriptor.name()
         )));
     }
-    let devices = backend
-        .devices()
-        .map_err(|error| AutomaticPlanningError::Backend {
-            operation: "realize_execution_plan_devices",
-            message: error.to_string(),
-        })?;
+    let devices = backend.devices().map_err(|error| {
+        AutomaticPlanningError::backend("realize_execution_plan_devices", error)
+    })?;
     let capabilities = devices
         .iter()
         .find_map(|(device, capabilities)| {
@@ -2054,7 +2048,7 @@ pub fn select_execution_plan_drafting<
 }
 
 /// Failure produced by portable planning or its selected backend adapter.
-#[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum AutomaticPlanningError {
     /// A portable request or policy invariant is invalid.
     #[error("automatic planning error: {0}")]
@@ -2071,14 +2065,32 @@ pub enum AutomaticPlanningError {
         /// Capability or policy rejection details.
         reason: String,
     },
-    /// A selected backend observation or admission operation failed.
-    #[error("automatic planning backend failed during {operation}: {message}")]
-    Backend {
-        /// Stable high-level operation name.
+    /// Native device observation or realization failed.
+    #[error("{0}")]
+    Backend(#[source] std::sync::Arc<crate::BackendFailure>),
+    /// Target or draft source preparation failed.
+    #[error("{0}")]
+    Load(#[source] std::sync::Arc<crate::ModelLoadError>),
+}
+
+impl AutomaticPlanningError {
+    /// Retains a native cause and the planning operation that observed it.
+    pub fn backend(
         operation: &'static str,
-        /// Backend-provided context.
-        message: String,
-    },
+        source: impl oi_kit_inference_nn::MechanismError,
+    ) -> Self {
+        Self::Backend(
+            crate::BackendFailure::classified(source)
+                .with_operation(operation)
+                .into(),
+        )
+    }
+}
+
+impl From<crate::ModelLoadError> for AutomaticPlanningError {
+    fn from(error: crate::ModelLoadError) -> Self {
+        Self::Load(error.into())
+    }
 }
 
 /// A discovered assistant admitted against the exact target and tokenizer.

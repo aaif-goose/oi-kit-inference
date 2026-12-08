@@ -309,10 +309,12 @@ impl<Dispatch: 'static, P: 'static> oi_kit_inference_core::automatic::DraftBindi
         self.recovery.seal();
         let status = self.recovery.wait();
         if !status.settled || status.failed || status.blocked {
-            return Err(oi_kit_inference_core::AutomaticPlanningError::Backend {
-                operation: "realize_external_drafter",
-                message: "native drafter materialization failed or remains unresolved".into(),
-            });
+            return Err(oi_kit_inference_core::AutomaticPlanningError::backend(
+                "realize_external_drafter",
+                oi_kit_inference_nn::Error::backend(
+                    "native drafter materialization failed or remains unresolved",
+                ),
+            ));
         }
         drop(self.recovery);
         self.retained.borrow_mut().take();
@@ -322,10 +324,10 @@ impl<Dispatch: 'static, P: 'static> oi_kit_inference_core::automatic::DraftBindi
             _retirement: ordinary_retirement::ReclaimOnDrop,
         };
         stream.synchronize().map_err(|error| {
-            oi_kit_inference_core::AutomaticPlanningError::Backend {
-                operation: "complete_external_drafter_load",
-                message: error.to_string(),
-            }
+            oi_kit_inference_core::AutomaticPlanningError::backend(
+                "complete_external_drafter_load",
+                error,
+            )
         })?;
         Ok(retained)
     }

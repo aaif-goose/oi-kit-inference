@@ -6,7 +6,7 @@ use crate::{composite_partitioned::*, partitioned_execution::*};
 
 impl<B: NeuralBackend, S, V, P> sealed::Sealed for PartitionedDenseRoute<'_, B, S, V, P> {}
 
-impl<B, S, VF, V, P, C, E, F> PreparedExecutionRoute<SelectedDensePartitionedExecution, C, E, F>
+impl<B, S, VF, V, P, C, E> PreparedExecutionRoute<SelectedDensePartitionedExecution, C, E>
     for PartitionedDenseRoute<'_, B, S, VF, P>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
@@ -17,13 +17,13 @@ where
         + oi_kit_inference_nn::CompressedAttentionCache<B::Tensor>
         + oi_kit_inference_runtime::RuntimeStateComponents<B>,
     VF: FnOnce(PreparedPartitionResources<C>) -> V,
-    V: PartitionedArchitectureVisitor<B, S, Output = E, Error = F>,
-    P: PredictionConstruction<B, SelectedDensePartitionedExecution, C, E, F>,
+    V: PartitionedArchitectureVisitor<B, S, Output = E>,
+    P: PredictionConstruction<B, SelectedDensePartitionedExecution, C, E>,
 {
     fn construct(
         self,
         mut branch: PreparedConstructionBranch<SelectedDensePartitionedExecution, C>,
-    ) -> Result<E, PreparedExecutionError<F>> {
+    ) -> Result<E, PreparedExecutionError> {
         if let Some(prediction) = branch.prediction.take() {
             return self.prediction.construct(
                 prediction,
@@ -40,7 +40,6 @@ where
             self.context,
             (self.visitor)(resources),
         )
-        .map_err(partitioned_error)
     }
 }
 
@@ -49,8 +48,8 @@ impl<B: NeuralBackend, S, PS, SS, G, T, U, P> sealed::Sealed
 {
 }
 
-impl<B, S, PS, SS, GF, TF, UF, G, T, U, P, C, E, F>
-    PreparedExecutionRoute<SelectedRoutedPartitionedExecution, C, E, F>
+impl<B, S, PS, SS, GF, TF, UF, G, T, U, P, C, E>
+    PreparedExecutionRoute<SelectedRoutedPartitionedExecution, C, E>
     for PartitionedRoutedRoute<'_, B, S, PS, SS, GF, TF, UF, P>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
@@ -71,15 +70,15 @@ where
     GF: FnOnce(PreparedPartitionResources<C>) -> G,
     TF: FnOnce(PreparedPartitionResources<C>) -> T,
     UF: FnOnce(PreparedPartitionResources<C>) -> U,
-    G: RoutedPartitionedProductionVisitor<B, S, crate::SelectedRoutedBank, Output = E, Error = F>,
-    T: RoutedPartitionedProductionVisitor<B, PS, crate::SelectedRoutedBank, Output = E, Error = F>,
-    U: RoutedPartitionedProductionVisitor<B, SS, crate::SelectedRoutedBank, Output = E, Error = F>,
-    P: PredictionConstruction<B, SelectedRoutedPartitionedExecution, C, E, F>,
+    G: RoutedPartitionedProductionVisitor<B, S, crate::SelectedRoutedBank, Output = E>,
+    T: RoutedPartitionedProductionVisitor<B, PS, crate::SelectedRoutedBank, Output = E>,
+    U: RoutedPartitionedProductionVisitor<B, SS, crate::SelectedRoutedBank, Output = E>,
+    P: PredictionConstruction<B, SelectedRoutedPartitionedExecution, C, E>,
 {
     fn construct(
         self,
         mut branch: PreparedConstructionBranch<SelectedRoutedPartitionedExecution, C>,
-    ) -> Result<E, PreparedExecutionError<F>> {
+    ) -> Result<E, PreparedExecutionError> {
         if let Some(prediction) = branch.prediction.take() {
             return self.prediction.construct(
                 prediction,
@@ -98,7 +97,6 @@ where
                     } else {
                         prepared.visit::<B, SS, U>(self.context, visitor)
                     }
-                    .map_err(partitioned_error)
                 }
                 _ => Err(PreparedExecutionError::Architecture(
                     "partitioned route received nonpartitioned construction authority".into(),
@@ -117,7 +115,6 @@ where
                     self.context,
                     gated(resources),
                 )
-                .map_err(partitioned_error)
             },
             |(target, resources, gated, _), inspection, selected| {
                 visit_relu2_routed_partitioned_production::<B, S, _>(
@@ -127,7 +124,6 @@ where
                     self.context,
                     gated(resources),
                 )
-                .map_err(partitioned_error)
             },
             |(target, resources, _, pooling), inspection, selected| {
                 visit_pooling_routed_partitioned_production::<B, PS, _>(
@@ -137,7 +133,6 @@ where
                     self.context,
                     pooling(resources),
                 )
-                .map_err(partitioned_error)
             },
         )
     }
@@ -145,7 +140,7 @@ where
 
 impl<B: NeuralBackend, S, V, P> sealed::Sealed for PartitionedCompositeRoute<'_, B, S, V, P> {}
 
-impl<B, S, VF, V, P, C, E, F> PreparedExecutionRoute<SelectedCompositePartitionedExecution, C, E, F>
+impl<B, S, VF, V, P, C, E> PreparedExecutionRoute<SelectedCompositePartitionedExecution, C, E>
     for PartitionedCompositeRoute<'_, B, S, VF, P>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
@@ -159,19 +154,13 @@ where
         + oi_kit_inference_runtime::RuntimeAppendStreams<B>
         + oi_kit_inference_nn::AuxiliaryConvolutionState<B::Tensor>,
     VF: FnOnce(PreparedPartitionResources<C>) -> V,
-    V: AuthoritativeCompositePartitionVisitor<
-        B,
-        S,
-        crate::SelectedRoutedBank,
-        Output = E,
-        Error = F,
-    >,
-    P: PredictionConstruction<B, SelectedCompositePartitionedExecution, C, E, F>,
+    V: AuthoritativeCompositePartitionVisitor<B, S, crate::SelectedRoutedBank, Output = E>,
+    P: PredictionConstruction<B, SelectedCompositePartitionedExecution, C, E>,
 {
     fn construct(
         self,
         mut branch: PreparedConstructionBranch<SelectedCompositePartitionedExecution, C>,
-    ) -> Result<E, PreparedExecutionError<F>> {
+    ) -> Result<E, PreparedExecutionError> {
         if let Some(retained) = branch.retained_construction.take() {
             if branch.prediction.is_some() {
                 return Err(PreparedExecutionError::UnavailablePrediction);
@@ -184,7 +173,7 @@ where
                 branch.target,
                 oi_kit_inference_runtime::SourceHandoffScope::Primary,
             )
-            .map_err(|handoff| PreparedExecutionError::Architecture(handoff.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let resources = branch.partition_resources()?;
             return match retained {
                 RetainedArchitectureConstruction::Qwen4ConditionalPartition(prepared) => {
@@ -194,7 +183,6 @@ where
                     } else {
                         prepared.visit::<B, S, V>(self.context, visitor)
                     }
-                    .map_err(composite_partitioned_error)
                 }
                 _ => Err(PreparedExecutionError::Architecture(
                     "composite partition route received incompatible construction authority".into(),
@@ -215,6 +203,5 @@ where
             self.context,
             (self.visitor)(resources),
         )
-        .map_err(composite_partitioned_error)
     }
 }

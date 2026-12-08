@@ -678,7 +678,7 @@ pub enum WeightRecipeError {
     #[error("{0}")]
     Preflight(String),
     /// Backend-neutral recipe validation or shape inference failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Neutral(#[from] oi_kit_inference_checkpoint::recipe::RecipeError),
     /// A source key was empty.
     #[error("derived-weight source key must not be empty")]
@@ -787,15 +787,15 @@ pub enum WeightRecipeError {
     #[error("F32 scaling requires a finite positive scalar")]
     InvalidF32Scale,
     /// Backend-neutral checkpoint inspection or lease acquisition failed.
-    #[error(transparent)]
+    #[error("{0}")]
     CheckpointStore(#[from] oi_kit_inference_checkpoint::store::StoreError),
     /// MLX checkpoint materialization failed.
-    #[error(transparent)]
+    #[error("{0}")]
     CheckpointMaterialization(
         #[from] crate::backend::runtime::checkpoint::store::CheckpointMaterializationError,
     ),
     /// MLX transformation or synchronization failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Mlx(#[from] safemlx::error::Exception),
 }
 
@@ -803,6 +803,7 @@ impl oi_kit_inference_nn::ClassifiedError for WeightRecipeError {
     fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
         use oi_kit_inference_nn::BackendFailureKind;
         match self {
+            Self::Neutral(e) => e.failure_kind(),
             Self::CheckpointStore(e) => e.failure_kind(),
             Self::CheckpointMaterialization(e) => e.failure_kind(),
             Self::UnsupportedDtype { .. } | Self::SelectionPushdownUnsupported { .. } => {

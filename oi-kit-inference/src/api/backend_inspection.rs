@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use oi_kit_inference_core::{BackendFailure, ExecutionPlan};
+use oi_kit_inference_core::{AutomaticPlanningError, ExecutionPlan};
 
 pub use oi_kit_inference_runtime::BackendInspection;
 
@@ -13,6 +13,6 @@ pub fn inspect_execution(
     path: impl AsRef<Path>,
     plan: &ExecutionPlan,
     parallel: Option<oi_kit_inference_runtime::ParallelLoadRequest>,
-) -> Result<oi_kit_inference_architectures::ModelInspectionOutcome, BackendFailure> {
+) -> Result<oi_kit_inference_architectures::ModelInspectionOutcome, AutomaticPlanningError> {
     crate::runtime::model_loading::inspect_execution(backend, path.as_ref(), plan, parallel)
 }

@@ -1,5 +1,6 @@
 //! Portable construction of the executor selected for an admitted routed rank.
 
+use crate::executable_binding::PreparedExecutionError;
 use oi_kit_inference_core::communication::RankCommunication;
 use oi_kit_inference_core::communication::{
     BroadcastBackend, EvenGatherBackend, FailureAgreementBackend, PartitionTensorAllocator,
@@ -19,9 +20,9 @@ use crate::executable_binding::{
 use crate::{
     LayerRuntimeState, LayerwisePolicy, LayerwiseRuntime, NoBoundaryTransport,
     OpaqueBoundaryTransport, OpaqueFailureAgreement, OpaqueOutputPublisher,
-    ParallelRoutedLayeredArchitecture, ParameterProviders, PartitionedSessionPreparationError,
-    PartitionedTextExecution, PartitionedTextRuntime, PipelinePartitionArchitecture,
-    PipelinePartitionExecutor, ReplicatedTextSessionMechanisms, TensorParallelParameterProvider,
+    ParallelRoutedLayeredArchitecture, ParameterProviders, PartitionedTextExecution,
+    PartitionedTextRuntime, PipelinePartitionArchitecture, PipelinePartitionExecutor,
+    ReplicatedTextSessionMechanisms, TensorParallelParameterProvider,
 };
 use oi_kit_inference_nn::tensor_movement::ExpertRouteTensorMovement;
 
@@ -131,7 +132,7 @@ pub(super) fn construct_routed_partition<
         ParameterProviders<Provider, Option<Rows::Rows>>,
         Movement,
     >,
-    E,
+    PreparedExecutionError,
 >
 where
     B: PointToPointBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
@@ -159,13 +160,16 @@ where
     Provider::Error: std::fmt::Display,
     Rows: BindPartitionRows<B, C, Error = E>,
     Movement: ExpertRouteTensorMovement<B::Tensor>,
-    E: std::error::Error + Send + Sync + 'static + From<oi_kit_inference_core::BackendFailure>,
+    E: oi_kit_inference_nn::MechanismError
+        + Send
+        + Sync
+        + 'static
+        + From<oi_kit_inference_core::BackendFailure>,
 {
     let pipeline = prepared.execution.is_pipeline();
     let facts = prepared
         .session_facts()
-        .map_err(PartitionedSessionPreparationError::<E>::Contract)
-        .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let activation_dtype = facts.activation_dtype();
     let mut rank = PartitionRankPreparation::new(facts, mechanisms, communication);
     let addressable = prepared
@@ -181,26 +185,24 @@ where
                         selected: &crate::SelectedReplicatedTextRealization,
                         execution: &super::PreparedRoutedExecutionHandoff,
                         context: &B::Executor| {
-        let bound = rank
-            .prepare(
-                input,
-                source,
-                layout,
-                selected,
-                &addressable,
-                weights,
-                PartitionRankGroups {
-                    tensor: execution.communication_tensor_group(),
-                    sampling: execution.sampling_group(),
-                    row_status: execution.row_lookup_status_group(),
-                },
-                context,
-            )
-            .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+        let bound = rank.prepare(
+            input,
+            source,
+            layout,
+            selected,
+            &addressable,
+            weights,
+            PartitionRankGroups {
+                tensor: execution.communication_tensor_group(),
+                sampling: execution.sampling_group(),
+                row_status: execution.row_lookup_status_group(),
+            },
+            context,
+        )?;
         let rows = row_binding
             .map(|rows| rows.bind_rows(bound.parallel.as_ref(), bound.row_status.as_ref()))
             .transpose()?;
-        Ok::<_, E>((
+        Ok::<_, PreparedExecutionError>((
             bound,
             ParameterProviders {
                 grouped: provider,
@@ -210,87 +212,80 @@ where
     };
 
     if pipeline {
-        let binding = prepared
-            .prepare_session_runtime(
-                topology,
-                context,
-                |input, source, layout, selected, execution, context| {
-                    let (bound, provider) =
-                        prepare_rank(input, source, layout, selected, &execution, context)?;
-                    let parallel = execution
-                        .select_parallel(bound.parallel)
-                        .map_err(PartitionedSessionPreparationError::<E>::Contract)
-                        .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                    let strategy = execution
-                        .pipeline_unit_strategy(provider, movement)
-                        .map_err(PartitionedSessionPreparationError::<E>::Contract)
-                        .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                    let executor = PipelinePartitionExecutor::new_with_unit_strategy(
-                        bound.architecture,
-                        bound.policy,
-                        bound.partition.units().collect(),
-                        parallel,
-                        allocator,
-                        activation_dtype,
-                        strategy,
-                    )
-                    .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                    let runtime = PartitionedTextRuntime::new(
-                        plan,
-                        executor,
-                        bound.communication,
-                        bound.communication_executor,
-                        OpaqueBoundaryTransport,
-                        OpaqueOutputPublisher,
-                        OpaqueFailureAgreement,
-                        residency,
-                        bound.bounded,
-                    )
-                    .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                    Ok::<_, E>((runtime, bound.state))
-                },
-            )
-            .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-        return Ok(BoundRoutedPartition::Pipeline(
-            rank.finish(binding, PartitionedTextExecution::new())
-                .map_err(oi_kit_inference_core::BackendFailure::from)?,
-        ));
-    }
-
-    let binding = prepared
-        .prepare_session_runtime(
+        let binding = prepared.prepare_session_runtime(
             topology,
             context,
             |input, source, layout, selected, execution, context| {
                 let (bound, provider) =
                     prepare_rank(input, source, layout, selected, &execution, context)?;
-                let executor = execution
-                    .local_executor(
-                        LayerwiseRuntime::new(bound.architecture, bound.policy),
-                        bound.parallel,
-                        provider,
-                        movement,
-                    )
-                    .map_err(PartitionedSessionPreparationError::<E>::Contract)
-                    .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+                let parallel = execution
+                    .select_parallel(bound.parallel)
+                    .map_err(PreparedExecutionError::architecture)?;
+                let strategy = execution
+                    .pipeline_unit_strategy(provider, movement)
+                    .map_err(PreparedExecutionError::architecture)?;
+                let executor = PipelinePartitionExecutor::new_with_unit_strategy(
+                    bound.architecture,
+                    bound.policy,
+                    bound.partition.units().collect(),
+                    parallel,
+                    allocator,
+                    activation_dtype,
+                    strategy,
+                )
+                .map_err(PreparedExecutionError::architecture)?;
                 let runtime = PartitionedTextRuntime::new(
                     plan,
                     executor,
                     bound.communication,
                     bound.communication_executor,
-                    NoBoundaryTransport,
+                    OpaqueBoundaryTransport,
                     OpaqueOutputPublisher,
                     OpaqueFailureAgreement,
                     residency,
                     bound.bounded,
                 )
-                .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                Ok::<_, E>((runtime, bound.state))
+                .map_err(PreparedExecutionError::architecture)?;
+                Ok::<_, PreparedExecutionError>((runtime, bound.state))
             },
-        )
-        .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+        )?;
+        return Ok(BoundRoutedPartition::Pipeline(
+            rank.finish(binding, PartitionedTextExecution::new())
+                .map_err(PreparedExecutionError::session)?,
+        ));
+    }
+
+    let binding = prepared.prepare_session_runtime(
+        topology,
+        context,
+        |input, source, layout, selected, execution, context| {
+            let (bound, provider) =
+                prepare_rank(input, source, layout, selected, &execution, context)?;
+            let executor = execution
+                .local_executor(
+                    LayerwiseRuntime::new(bound.architecture, bound.policy),
+                    bound.parallel,
+                    provider,
+                    movement,
+                )
+                .map_err(PreparedExecutionError::architecture)?;
+            let runtime = PartitionedTextRuntime::new(
+                plan,
+                executor,
+                bound.communication,
+                bound.communication_executor,
+                NoBoundaryTransport,
+                OpaqueOutputPublisher,
+                OpaqueFailureAgreement,
+                residency,
+                bound.bounded,
+            )
+            .map_err(PreparedExecutionError::architecture)?;
+            Ok::<_, PreparedExecutionError>((runtime, bound.state))
+        },
+    )?;
     Ok(BoundRoutedPartition::Local(
         rank.finish(binding, PartitionedTextExecution::new())
-            .map_err(oi_kit_inference_core::BackendFailure::from)?,
+            .map_err(PreparedExecutionError::session)?,
     ))
 }

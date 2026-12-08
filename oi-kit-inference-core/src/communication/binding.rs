@@ -206,7 +206,7 @@ pub trait RankCommunication: Sized {
     /// Native tensor metadata reader.
     type Metadata: super::CommunicationTensorMetadata<Self::Backend> + 'static;
     /// Failure to supply the retained native resources.
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: oi_kit_inference_nn::MechanismError;
 
     /// Borrows one exact group by manifest identity, including singleton groups.
     fn bound_group(&self, id: crate::CollectiveGroupId) -> Option<&Self::Group>;

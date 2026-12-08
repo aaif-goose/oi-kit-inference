@@ -1,7 +1,7 @@
 //! Portable local visitors over native resource factories.
 
 use oi_kit_inference_checkpoint::store::SharedCheckpointSource;
-use oi_kit_inference_core::{BackendFailure, SubmissionBackend};
+use oi_kit_inference_core::SubmissionBackend;
 use oi_kit_inference_nn::{DistributedNeuralBackend, GroupedNeuralBackend, NeuralBackend, Tensor};
 
 use crate::executable_binding::{
@@ -31,7 +31,6 @@ where
         TextPredictionLane<S, Error = <LocalTextTypes<N> as TextExecutableTypes>::Error>,
 {
     type Output = InstalledTextExecutable<LocalTextTypes<N>>;
-    type Error = <LocalTextTypes<N> as TextExecutableTypes>::Error;
     type Mechanisms<A>
         = N::Mechanisms<A>
     where
@@ -60,10 +59,6 @@ where
     where
         A: ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error> + 'static,
         A::StaticModules: Clone;
-
-    fn construction_failure(error: String) -> Self::Error {
-        BackendFailure::from_error(std::io::Error::other(error)).into()
-    }
 }
 
 pub(super) type Failure<N> = <LocalTextTypes<N> as TextExecutableTypes>::Error;

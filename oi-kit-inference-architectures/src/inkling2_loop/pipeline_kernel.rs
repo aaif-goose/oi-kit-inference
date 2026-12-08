@@ -56,19 +56,25 @@ pub(crate) fn prepare_selected_partition<B: GroupedNeuralBackend>(
         ArchitecturePartition<(), Inkling2PipelineBoundarySchema>,
         oi_kit_inference_runtime::ArchitectureParameterDescription,
     ),
-    String,
+    oi_kit_inference_runtime::executable_binding::PreparedExecutionError,
 > {
+    use oi_kit_inference_runtime::executable_binding::PreparedExecutionError;
     let (text, layout) = inspection
         .architecture_plan()
         .inkling2_decoder_geometry()
-        .ok_or("missing admitted Inkling 2 decoder geometry")?;
+        .ok_or_else(|| {
+            PreparedExecutionError::architecture("missing admitted Inkling 2 decoder geometry")
+        })?;
     let requirements = selected.requirements();
     let rank = requirements.topology();
     let [owned] = requirements.groups() else {
-        return Err("Inkling 2 pipeline rank must own one decoder group".into());
+        return Err(PreparedExecutionError::architecture(
+            "Inkling 2 pipeline rank must own one decoder group",
+        ));
     };
     let visits = owned.units();
-    let definition = crate::replicated_text::executable_component(selected.base().text())?;
+    let definition = crate::replicated_text::executable_component(selected.base().text())
+        .map_err(PreparedExecutionError::architecture)?;
     let cut = match (
         requirements.ownership().owns_input(),
         requirements.ownership().owns_output(),
@@ -81,15 +87,16 @@ pub(crate) fn prepare_selected_partition<B: GroupedNeuralBackend>(
     };
     let boundary = text
         .pipeline_boundary_schema(cut)
-        .map_err(|error| error.to_string())?;
+        .map_err(PreparedExecutionError::architecture)?;
     let state = text
         .tensor_state_layout(rank.tensor_parallel_size())
-        .map_err(|error| error.to_string())?;
+        .map_err(PreparedExecutionError::architecture)?;
     let definition = definition
         .select_state_layout(&state)
-        .map_err(|error| error.to_string())?;
+        .map_err(PreparedExecutionError::architecture)?;
     let local =
-        oi_kit_inference_runtime::derive_partitioned_local_layout(definition.parameters(), rank)?;
+        oi_kit_inference_runtime::derive_partitioned_local_layout(definition.parameters(), rank)
+            .map_err(PreparedExecutionError::architecture)?;
     let partition = requirements
         .construct_partition(
             definition.parameters(),
@@ -98,11 +105,11 @@ pub(crate) fn prepare_selected_partition<B: GroupedNeuralBackend>(
             (),
             boundary,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(PreparedExecutionError::architecture)?;
     let weights = super::super::component::prepare_decoder_component(definition.clone(), source)
         .and_then(|component| component.select(&local).map_err(Error::from))
         .and_then(|component| component.select_partition(&partition).map_err(Error::from))
-        .map_err(|error| error.to_string())?;
+        .map_err(PreparedExecutionError::architecture)?;
     let independent = matches!(
         selected.base().bank_residency(),
         oi_kit_inference_runtime::ParameterBankResidency::IndependentCache(_)
@@ -121,8 +128,11 @@ pub(crate) fn prepare_selected_partition<B: GroupedNeuralBackend>(
     };
     let image = if selected.ingress().is_some() {
         Some(
-            super::image::image_config(inspection)?
-                .ok_or("missing admitted Inkling 2 vision tower")?,
+            super::image::image_config(inspection)
+                .map_err(PreparedExecutionError::architecture)?
+                .ok_or_else(|| {
+                    PreparedExecutionError::architecture("missing admitted Inkling 2 vision tower")
+                })?,
         )
     } else {
         None
@@ -139,12 +149,11 @@ pub(crate) fn prepare_selected_partition<B: GroupedNeuralBackend>(
                 kernel.tensor_size = rank.tensor_parallel_size();
                 kernel.local_experts = local_experts;
                 kernel.with_pipeline_stage(&partition, stage)
-            })
-            .map_err(|error| error.to_string())?;
+            })?;
     let parameters = definition.parameters().clone();
     let component =
         ComponentAdapter::with_partition_resources::<B, _, _>(definition, kernel, &partition)
-            .map_err(|error| error.to_string())?;
+            .map_err(PreparedExecutionError::architecture)?;
     Ok((component, partition, parameters))
 }
 

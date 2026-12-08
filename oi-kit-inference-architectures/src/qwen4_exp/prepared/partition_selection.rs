@@ -393,7 +393,10 @@ impl SelectedPartitionPrediction {
         source: &TargetExecutionPlan,
         selected: &crate::routed_text::SelectedRoutedTextRealization,
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-    ) -> Result<crate::prediction_extension::PreparedQwen4PredictionWeights<B>, PreparationError>
+    ) -> Result<
+        crate::prediction_extension::PreparedQwen4PredictionWeights<B>,
+        oi_kit_inference_runtime::executable_binding::PreparedExecutionError,
+    >
     where
         B: oi_kit_inference_nn::BlockwiseAttentionBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
@@ -414,7 +417,6 @@ impl SelectedPartitionPrediction {
             selected.text().residency(),
             context,
         )
-        .map_err(|error| PreparationError::Contract(error.to_string()))
     }
 }
 impl TargetPartitionExecutionPlan {
@@ -533,7 +535,10 @@ impl PreparedTargetPartition {
     pub fn prediction_weights<B>(
         &self,
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-    ) -> Result<crate::prediction_extension::PreparedQwen4PredictionWeights<B>, PreparationError>
+    ) -> Result<
+        crate::prediction_extension::PreparedQwen4PredictionWeights<B>,
+        oi_kit_inference_runtime::executable_binding::PreparedExecutionError,
+    >
     where
         B: oi_kit_inference_nn::BlockwiseAttentionBackend
             + oi_kit_inference_nn::DistributedNeuralBackend

@@ -60,6 +60,21 @@ pub enum ConversionRetentionError {
     Invalidated,
 }
 
+impl oi_kit_inference_nn::ClassifiedError for ConversionRetentionError {
+    fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
+        use oi_kit_inference_nn::BackendFailureKind;
+        match self {
+            Self::Capacity => BackendFailureKind::ResourceExhausted,
+            Self::Busy => BackendFailureKind::Busy,
+            Self::Disabled => BackendFailureKind::Unsupported,
+            Self::InvalidIdentity | Self::ConflictingIdentity | Self::Overflow => {
+                BackendFailureKind::InvalidInput
+            }
+            Self::Invalidated => BackendFailureKind::Other,
+        }
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }

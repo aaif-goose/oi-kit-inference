@@ -37,7 +37,7 @@ impl oi_kit_inference_core::checkpoint_mechanisms::ExactParameterMaterializer<Ml
     ) -> Result<DerivedWeightRecipe, oi_kit_inference_core::BackendFailure> {
         recipe
             .lower_mxfp4_words(source)
-            .map_err(oi_kit_inference_core::BackendFailure::from_error)
+            .map_err(oi_kit_inference_core::BackendFailure::classified)
     }
 
     fn quantizer(
@@ -175,17 +175,28 @@ fn mlx_parameter_binding_target(parameter: &crate::MlxTensor) -> Option<Paramete
 #[derive(Debug, thiserror::Error)]
 pub enum ModuleBindingError {
     /// Portable materialization failure.
-    #[error(transparent)]
+    #[error("{0}")]
     Operation(#[from] oi_kit_inference_core::BackendFailure),
     /// Backend-neutral checkpoint inspection or lease acquisition failed.
-    #[error(transparent)]
+    #[error("{0}")]
     CheckpointStore(#[from] oi_kit_inference_checkpoint::store::StoreError),
     /// MLX checkpoint materialization failed.
-    #[error(transparent)]
+    #[error("{0}")]
     CheckpointMaterialization(
         #[from] crate::backend::runtime::checkpoint::store::CheckpointMaterializationError,
     ),
     /// Derived-weight metadata validation failed.
-    #[error(transparent)]
+    #[error("{0}")]
     WeightRecipe(#[from] crate::backend::runtime::checkpoint::recipe::WeightRecipeError),
+}
+
+impl oi_kit_inference_nn::ClassifiedError for ModuleBindingError {
+    fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
+        match self {
+            Self::Operation(error) => error.kind(),
+            Self::CheckpointStore(error) => error.failure_kind(),
+            Self::CheckpointMaterialization(error) => error.failure_kind(),
+            Self::WeightRecipe(error) => error.failure_kind(),
+        }
+    }
 }

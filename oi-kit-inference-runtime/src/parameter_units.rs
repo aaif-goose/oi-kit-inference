@@ -85,14 +85,16 @@ pub fn split_parameter_budgets(
         ("host", ordinary.1, auxiliary.1, limits.host_budget_bytes()),
     ] {
         let required = first.checked_add(second).ok_or_else(|| {
-            BackendFailure::from_error(std::io::Error::other(
-                "combined component parameter bytes overflow",
-            ))
+            BackendFailure::invalid_input("combined component parameter bytes overflow")
         })?;
         if let Some(limit) = limit.filter(|&limit| required > limit) {
-            return Err(BackendFailure::from_error(std::io::Error::other(format!(
-                "combined components require {required} {resource} parameter bytes, exceeding budget {limit}",
-            ))));
+            return Err(BackendFailure::classified(
+                crate::ParameterResourcePreparationError::CombinedBudget {
+                    resource,
+                    required,
+                    limit,
+                },
+            ));
         }
     }
     let policy = |(device, host)| {
@@ -176,11 +178,7 @@ impl ComponentParameterGeometry {
         let device = self
             .pinned
             .checked_add(limits.required_device_bytes)
-            .ok_or_else(|| {
-                BackendFailure::from_error(std::io::Error::other(
-                    "component parameter bytes overflow",
-                ))
-            })?;
+            .ok_or_else(|| BackendFailure::invalid_input("component parameter bytes overflow"))?;
         Ok((device, limits.required_host_bytes))
     }
 }
@@ -257,7 +255,7 @@ where
         ignored,
         |bindings| mechanisms.unit_host_capacity(bindings),
     )
-    .map_err(BackendFailure::from_error)?;
+    .map_err(BackendFailure::classified)?;
     materialize_parameter_units(
         mechanisms,
         source,
@@ -329,10 +327,10 @@ where
 {
     let declared = architecture
         .execution_unit_storage_map()
-        .map_err(BackendFailure::from_error)?;
+        .map_err(BackendFailure::classified)?;
     let logical = architecture
         .execution_unit_layout()
-        .map_err(BackendFailure::from_error)?;
+        .map_err(BackendFailure::classified)?;
     declared
         .validate_layout(&logical)
         .map_err(BackendFailure::from_error)?;
@@ -390,7 +388,7 @@ where
 {
     let source = resources
         .restrict_primary_source(source)
-        .map_err(BackendFailure::from_error)?;
+        .map_err(BackendFailure::classified)?;
     let PreparedParameterResources {
         residency: options,
         plan,
@@ -410,7 +408,7 @@ where
         definitions,
         Vec::new(),
     )
-    .map_err(BackendFailure::from_error)?;
+    .map_err(BackendFailure::classified)?;
     let prepared = match conversion_retention {
         Some((requested, eligibility)) => {
             prepared.select_conversion_retention(requested, eligibility)
@@ -421,13 +419,13 @@ where
         .install::<UnitResidency<B, M>>(
             mechanisms.unit_residency_context(options.dense().is_some())?,
         )
-        .map_err(BackendFailure::from_error)?;
-    residency.initialize().map_err(BackendFailure::from_error)?;
+        .map_err(BackendFailure::classified)?;
+    residency.initialize().map_err(BackendFailure::classified)?;
     let pinned = static_id
         .map(|id| {
             let lease = residency
                 .acquire(&id, MemoryTier::Device)
-                .map_err(BackendFailure::from_error)?;
+                .map_err(BackendFailure::classified)?;
             let unit = crate::parameter::resident_parameter_values::<M::Parameters, _>(
                 &lease,
                 M::retain_parameter,
@@ -437,7 +435,7 @@ where
                 unit,
                 |id| !static_parameters.contains(id.as_str()),
             )
-            .map_err(BackendFailure::from_error)?;
+            .map_err(BackendFailure::classified)?;
             Ok::<_, BackendFailure>(lease)
         })
         .transpose()?;
@@ -451,7 +449,7 @@ where
         .map_err(BackendFailure::from_error)?;
     let pinned_units = residency
         .pinned_unit_ids(&layout.unit_ids)
-        .map_err(BackendFailure::from_error)?;
+        .map_err(BackendFailure::classified)?;
     let resident_transfer = if options.is_fully_resident() {
         let requests = layout
             .unit_ids
@@ -462,7 +460,7 @@ where
         Some(
             residency
                 .acquire_many_with_transfer(&requests, MemoryTier::Device)
-                .map_err(BackendFailure::from_error)?,
+                .map_err(BackendFailure::classified)?,
         )
     } else {
         None
@@ -482,7 +480,7 @@ where
         population,
         pinned,
     )
-    .map_err(BackendFailure::from_error)?;
+    .map_err(BackendFailure::classified)?;
     if let (Some(supplementary), Some(owner)) = (supplementary, supplementary_owner) {
         supplementary.attach(&owner)?;
     }
@@ -557,9 +555,7 @@ where
         A: crate::LayeredArchitecture<B, S>,
     {
         let prepared = prepared.ok_or_else(|| {
-            BackendFailure::from_error(std::io::Error::other(
-                "parameter binding requires a retained checkpoint source",
-            ))
+            BackendFailure::invalid_input("parameter binding requires a retained checkpoint source")
         })?;
         let population = crate::bounded_execution::units::SelectiveUnitParameters::new(
             prepared.excluded_parameters.clone(),
@@ -605,7 +601,7 @@ where
             |key| ignored_sources.contains(key),
             |bindings| self.unit_host_capacity(bindings),
         )
-        .map_err(BackendFailure::from_error)?;
+        .map_err(BackendFailure::classified)?;
         let eligibility = if selected.topology().is_replicated() {
             ParameterConversionRetentionEligibility::Eligible
         } else {
@@ -646,7 +642,7 @@ where
                 .expect("admitted physical storage ordinal");
             architecture
                 .build_storage_unit(storage, context)
-                .map_err(BackendFailure::from_error)
+                .map_err(BackendFailure::classified)
         })
         .collect()
 }

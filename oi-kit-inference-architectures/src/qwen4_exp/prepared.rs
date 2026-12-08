@@ -88,6 +88,18 @@ pub enum PreparationError {
     Parameters(#[from] oi_kit_inference_runtime::RecipeBindingError),
 }
 
+impl From<PreparationError>
+    for oi_kit_inference_runtime::executable_binding::PreparedExecutionError
+{
+    fn from(error: PreparationError) -> Self {
+        match error {
+            PreparationError::Neural(error) => Self::mechanism(error),
+            PreparationError::Store(error) => Self::mechanism(error),
+            contract => Self::architecture(contract),
+        }
+    }
+}
+
 /// A complete target's source-format construction and retained artifact ownership.
 /// Table payloads are never concatenated or decoded during this preparation.
 #[derive(Clone)]

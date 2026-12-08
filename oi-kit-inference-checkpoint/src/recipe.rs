@@ -2492,6 +2492,19 @@ pub enum RecipeError {
     Store(#[from] StoreError),
 }
 
+impl oi_kit_inference_failure::ClassifiedError for RecipeError {
+    fn failure_kind(&self) -> oi_kit_inference_failure::BackendFailureKind {
+        use oi_kit_inference_failure::BackendFailureKind;
+        match self {
+            Self::Store(error) => error.failure_kind(),
+            Self::UnsupportedDtype { .. } | Self::SelectionPushdownUnsupported { .. } => {
+                BackendFailureKind::Unsupported
+            }
+            _ => BackendFailureKind::InvalidInput,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -183,7 +183,7 @@ pub trait ModelBindingResources {
     /// Native placement retained by the installed model.
     type Target;
     /// Native binding failure.
-    type BindingError;
+    type BindingError: oi_kit_inference_nn::MechanismError;
 
     /// Reports whether the placement includes a native rank.
     fn has_native_rank(placement: &Self::Placement) -> bool;

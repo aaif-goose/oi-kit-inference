@@ -1,10 +1,6 @@
 //! Qwen hybrid partitions consume retained selection and exact prepared tasks.
 use super::*;
 
-fn architecture<E>(error: impl std::fmt::Display) -> DenseDecoderPartitionedDispatchError<E> {
-    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-}
-
 pub(super) fn prepare<B, S, V>(
     args: &crate::qwen::hybrid::HybridConfig,
     selected: SelectedPartitionedAdmission<
@@ -14,7 +10,7 @@ pub(super) fn prepare<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -38,8 +34,9 @@ fn prepare_with<B, S, F, O, E>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     finish: F,
-) -> Result<O, DenseDecoderPartitionedDispatchError<E>>
+) -> Result<O, PreparedExecutionError>
 where
+    E: Into<PreparedExecutionError>,
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
         + oi_kit_inference_nn::BlockwiseAttentionBackend,
@@ -57,34 +54,37 @@ where
     ) -> Result<O, E>,
 {
     if args.is_moe() || args.mtp_num_hidden_layers != 0 {
-        return Err(architecture(
+        return Err(PreparedExecutionError::architecture(
             "direct Qwen hybrid partition requires a dense prediction-free schedule",
         ));
     }
     let selected_args = crate::replicated_text::selected_qwen_hybrid_args(args, selected.base())
-        .map_err(architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let retained = selected
         .base()
         .requirements()
         .shared_component_definition()
-        .ok_or_else(|| architecture("Qwen hybrid selection has no retained definition"))?;
-    let definition =
-        crate::replicated_text::executable_component(selected.base()).map_err(architecture)?;
+        .ok_or_else(|| {
+            PreparedExecutionError::architecture("Qwen hybrid selection has no retained definition")
+        })?;
+    let definition = crate::replicated_text::executable_component(selected.base())
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let rank = selected.requirements().topology();
-    let layout = derive_partitioned_local_layout(&parameters, rank).map_err(architecture)?;
+    let layout = derive_partitioned_local_layout(&parameters, rank)
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(architecture(
+        return Err(PreparedExecutionError::architecture(
             "dense Qwen hybrid partition must own one target group",
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-        return Err(architecture(
+        return Err(PreparedExecutionError::architecture(
             "dense Qwen hybrid admission names another execution group",
         ));
     }
-    let geometry =
-        crate::qwen::hybrid::local_geometry(&selected_args, &layout).map_err(architecture)?;
+    let geometry = crate::qwen::hybrid::local_geometry(&selected_args, &layout)
+        .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
     let partition = selected
@@ -96,25 +96,25 @@ where
             geometry.clone(),
             oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(selected_args.hidden_size),
         )
-        .map_err(architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let tasks = oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
         selected.materialization_tasks(),
         &parameters,
         &partition,
     )
-    .map_err(architecture)?;
+    .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = if selected.base().uses_weight_transform() {
         let source_args = args.clone();
         let source_definition = crate::qwen::hybrid::project_parameters(&source_args, &retained)
-            .map_err(architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = source_definition.parameters().clone();
         let source_layout =
             derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
-                .map_err(|error| architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
         let source_geometry = crate::qwen::hybrid::local_geometry(&source_args, &source_layout)
-            .map_err(architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         if source_geometry.state_layout() != &complete_state {
-            return Err(architecture(
+            return Err(PreparedExecutionError::architecture(
                 "dense Qwen hybrid transform source changed local state geometry",
             ));
         }
@@ -127,20 +127,20 @@ where
                 source_geometry.clone(),
                 oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(source_args.hidden_size),
             )
-            .map_err(architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let model = crate::qwen::hybrid::QwenKernel::<B>::from_partition(
             source_args,
             source_definition,
             &source_partition,
             context,
         )
-        .map_err(architecture)?;
+        .map_err(PreparedExecutionError::mechanism)?;
         Some((model, source_layout))
     } else {
         None
     };
-    let capability_estimate =
-        crate::capability::qwen_hybrid_text(&selected_args).map_err(architecture)?;
+    let capability_estimate = crate::capability::qwen_hybrid_text(&selected_args)
+        .map_err(PreparedExecutionError::architecture)?;
     let effective_model_type = selected_args.model_type.clone();
     let model = crate::qwen::hybrid::QwenKernel::<B>::from_partition(
         selected_args,
@@ -148,9 +148,9 @@ where
         &partition,
         context,
     )
-    .map_err(architecture)?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(model, selected, partition)
-        .map_err(architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     finish(
         prepare_dense_partition_binding(
             prepared,
@@ -162,7 +162,7 @@ where
         ),
         store,
     )
-    .map_err(DenseDecoderPartitionedDispatchError::Visitor)
+    .map_err(Into::into)
 }
 
 pub(super) fn prepare_prediction<B, S, M, V>(
@@ -175,7 +175,7 @@ pub(super) fn prepare_prediction<B, S, M, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -187,7 +187,7 @@ where
     M: crate::prediction_extension::PredictionExtensionMaterializer<B>,
     V: PartitionedPredictionTargetVisitor<B, S, M>,
 {
-    let extension = <crate::qwen::hybrid::LayeredModel<B> as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension).map_err(architecture)?;
+    let extension = <crate::qwen::hybrid::LayeredModel<B> as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension).map_err(PreparedExecutionError::architecture)?;
     prepare_with::<B, S, _, _, _>(args, selected, store, context, |prepared, store| {
         visitor.visit(prepared, extension, store)
     })
@@ -199,7 +199,7 @@ pub(super) fn prepare_routed<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -210,39 +210,44 @@ where
     V: FamilyRoutedPartitionVisitor<B, S, crate::qwen::hybrid::LayeredModel<B>>,
 {
     if !args.is_moe() || args.mtp_num_hidden_layers != 0 {
-        return Err(architecture(
+        return Err(PreparedExecutionError::architecture(
             "routed Qwen hybrid requires a prediction-free target",
         ));
     }
     let selected_args =
         crate::replicated_text::selected_qwen_hybrid_args(args, selected.base().text())
-            .map_err(architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
     let retained = selected
         .base()
         .text()
         .requirements()
         .shared_component_definition()
-        .ok_or_else(|| architecture("Qwen hybrid selection has no retained definition"))?;
+        .ok_or_else(|| {
+            PreparedExecutionError::architecture("Qwen hybrid selection has no retained definition")
+        })?;
     let definition = crate::replicated_text::executable_component(selected.base().text())
-        .map_err(architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let rank = selected.requirements().topology();
-    let layout = derive_partitioned_local_layout(&parameters, rank).map_err(architecture)?;
+    let layout = derive_partitioned_local_layout(&parameters, rank)
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(architecture(
+        return Err(PreparedExecutionError::architecture(
             "routed Qwen hybrid partition must own one target group",
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-        return Err(architecture(
+        return Err(PreparedExecutionError::architecture(
             "routed Qwen hybrid admission names another execution group",
         ));
     }
-    let geometry =
-        crate::qwen::hybrid::local_geometry(&selected_args, &layout).map_err(architecture)?;
+    let geometry = crate::qwen::hybrid::local_geometry(&selected_args, &layout)
+        .map_err(PreparedExecutionError::architecture)?;
     let plan = crate::qwen::hybrid::expert_realization_plan(&selected_args, Some(&geometry), rank)
-        .map_err(architecture)?
-        .ok_or_else(|| architecture("Qwen partition has no routed units"))?;
+        .map_err(PreparedExecutionError::architecture)?
+        .ok_or_else(|| {
+            PreparedExecutionError::architecture("Qwen partition has no routed units")
+        })?;
     let complete_state = geometry.state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
     let partition = selected
@@ -254,25 +259,29 @@ where
             geometry.clone(),
             oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(selected_args.hidden_size),
         )
-        .map_err(architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = if selected.base().text().uses_weight_transform() {
-        let source_definition =
-            crate::qwen::hybrid::project_parameters(args, &retained).map_err(architecture)?;
+        let source_definition = crate::qwen::hybrid::project_parameters(args, &retained)
+            .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = source_definition.parameters().clone();
         let source_layout =
             derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
-                .map_err(|error| architecture(error.to_string()))?;
-        let source_geometry =
-            crate::qwen::hybrid::local_geometry(args, &source_layout).map_err(architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
+        let source_geometry = crate::qwen::hybrid::local_geometry(args, &source_layout)
+            .map_err(PreparedExecutionError::architecture)?;
         if source_geometry.state_layout() != &complete_state {
-            return Err(architecture(
+            return Err(PreparedExecutionError::architecture(
                 "routed Qwen hybrid transform source changed state geometry",
             ));
         }
         let source_plan =
             crate::qwen::hybrid::expert_realization_plan(args, Some(&source_geometry), rank)
-                .map_err(architecture)?
-                .ok_or_else(|| architecture("Qwen source partition has no routed units"))?;
+                .map_err(PreparedExecutionError::architecture)?
+                .ok_or_else(|| {
+                    PreparedExecutionError::architecture(
+                        "Qwen source partition has no routed units",
+                    )
+                })?;
         let source_partition = selected
             .requirements()
             .construct_partition(
@@ -282,21 +291,21 @@ where
                 source_geometry.clone(),
                 oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(args.hidden_size),
             )
-            .map_err(architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let mut model = crate::qwen::hybrid::QwenKernel::<B>::from_partition(
             args.clone(),
             source_definition,
             &source_partition,
             context,
         )
-        .map_err(architecture)?;
+        .map_err(PreparedExecutionError::mechanism)?;
         model.kernel_mut().install_expert_realization(source_plan);
         Some((model, source_layout))
     } else {
         None
     };
-    let capability_estimate =
-        crate::capability::qwen_hybrid_text(&selected_args).map_err(architecture)?;
+    let capability_estimate = crate::capability::qwen_hybrid_text(&selected_args)
+        .map_err(PreparedExecutionError::architecture)?;
     let effective_model_type = selected_args.model_type.clone();
     let mut model = crate::qwen::hybrid::QwenKernel::<B>::from_partition(
         selected_args,
@@ -304,7 +313,7 @@ where
         &partition,
         context,
     )
-    .map_err(architecture)?;
+    .map_err(PreparedExecutionError::mechanism)?;
     model.kernel_mut().install_expert_realization(plan.clone());
     prepare_family_routed_partition::<B, S, _, _, _, _>(
         model,

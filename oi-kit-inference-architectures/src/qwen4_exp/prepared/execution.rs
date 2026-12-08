@@ -5,12 +5,12 @@ use crate::{
     qwen4_exp::target::{TargetKernel, TargetModel},
     routed_text::{
         prepare_routed_architecture_handoff, select_routed_text_realization,
-        validate_selected_routed_handoff, RoutedTextArchitectureVisitor, RoutedTextDispatchError,
-        RoutedTextRequirements, RoutedTextSelectionError, RoutedTextSelectionRequest,
-        SelectedRoutedTextRealization,
+        validate_selected_routed_handoff, RoutedTextArchitectureVisitor, RoutedTextRequirements,
+        RoutedTextSelectionError, RoutedTextSelectionRequest, SelectedRoutedTextRealization,
     },
 };
 use oi_kit_inference_nn::{AttentionCache, DistributedNeuralBackend, GroupedNeuralBackend, Tensor};
+use oi_kit_inference_runtime::executable_binding::PreparedExecutionError;
 use oi_kit_inference_runtime::{
     BackendMechanismCapabilities, LayerRuntimeState, RuntimeAppendStreams, RuntimeStateComponents,
 };
@@ -200,7 +200,7 @@ impl SelectedTargetExecution {
         self,
         context: &<B::Tensor as Tensor>::Context,
         visitor: V,
-    ) -> Result<V::Output, RoutedTextDispatchError<V::Error>>
+    ) -> Result<V::Output, PreparedExecutionError>
     where
         B: oi_kit_inference_core::SubmissionBackend<
                 Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -211,9 +211,7 @@ impl SelectedTargetExecution {
             AttentionCache<B::Tensor> + RuntimeStateComponents<B> + RuntimeAppendStreams<B>,
         V: RoutedTextArchitectureVisitor<B, S, crate::SelectedRoutedBank>,
 {
-        let (prepared, source) = self
-            .prepare::<B, S>(context)
-            .map_err(|e| RoutedTextDispatchError::Architecture(e.to_string()))?;
+        let (prepared, source) = self.prepare::<B, S>(context)?;
         crate::routed_text::bind_selected_routed_text(prepared, source, visitor)
     }
 
@@ -226,7 +224,7 @@ impl SelectedTargetExecution {
             crate::routed_text::PreparedRoutedTextArchitecture<TargetModel<B>>,
             SharedCheckpointSource,
         ),
-        PreparationError,
+        PreparedExecutionError,
     >
     where
         B: GroupedNeuralBackend + DistributedNeuralBackend,
@@ -236,18 +234,21 @@ impl SelectedTargetExecution {
     {
         let Self { plan, selected, .. } = self;
         validate_selected_routed_handoff(&plan.requirements, &selected)
-            .map_err(|e| PreparationError::Contract(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let execution_source = oi_kit_inference_runtime::restrict_checkpoint_handoff(
             plan.requirements.text(),
             plan.target.artifact.clone(),
             oi_kit_inference_runtime::SourceHandoffScope::Primary,
         )
-        .map_err(|handoff| PreparationError::Contract(handoff.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let spec = plan
             .target
             .selected_spec(&selected)
-            .map_err(|e| PreparationError::Contract(e.to_string()))?;
-        let spec = plan.target.bind_spec(spec)?;
+            .map_err(PreparedExecutionError::mechanism)?;
+        let spec = plan
+            .target
+            .bind_spec(spec)
+            .map_err(PreparedExecutionError::mechanism)?;
         let identity = spec.state_fingerprint().to_owned();
         let source_architecture = selected
             .text()
@@ -258,10 +259,10 @@ impl SelectedTargetExecution {
                 })
             })
             .transpose()
-            .map_err(|e| PreparationError::Contract(e.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
         let architecture = TargetKernel::<B>::new(spec, context)
             .and_then(TargetKernel::into_model)
-            .map_err(|e| PreparationError::Contract(e.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
         let prepared = prepare_routed_architecture_handoff::<B, S, _>(
             architecture,
             source_architecture,
@@ -272,8 +273,7 @@ impl SelectedTargetExecution {
             "qwen4_exp_text".into(),
             identity,
             context,
-        )
-        .map_err(PreparationError::Contract)?;
+        )?;
         Ok((prepared, execution_source))
     }
 }

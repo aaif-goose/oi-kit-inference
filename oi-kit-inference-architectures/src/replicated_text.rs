@@ -1,5 +1,6 @@
 //! Architecture-owned admission for replicated text execution.
 
+use oi_kit_inference_runtime::executable_binding::PreparedExecutionError;
 pub mod artifact;
 mod lfm3_vl;
 use artifact::{safetensors_inspection_recipe_source, safetensors_parameters};
@@ -775,31 +776,9 @@ pub use oi_kit_inference_runtime::executable_binding::{
     ReplicatedTextArchitectureVisitor,
 };
 
-/// Failure before or during the checked architecture/backend handoff.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum ReplicatedTextDispatchError<E> {
-    /// The normalized architecture belongs to a different execution class.
-    #[error(transparent)]
-    Ineligible(#[from] ReplicatedTextIneligibility),
-    /// Selected formats could not construct the normalized architecture.
-    #[error("replicated text architecture construction failed: {0}")]
-    Architecture(String),
-    /// The backend visitor rejected the checked architecture.
-    #[error("replicated text backend binding failed: {0}")]
-    Backend(E),
-}
-
-fn routed_composite_dispatch_error<E: std::fmt::Display>(
-    error: oi_kit_inference_runtime::executable_binding::PreparedExecutionError<E>,
-) -> ReplicatedTextDispatchError<E> {
-    use oi_kit_inference_runtime::executable_binding::PreparedExecutionError;
-    match error {
-        PreparedExecutionError::Backend(error) => ReplicatedTextDispatchError::Backend(error),
-        PreparedExecutionError::Architecture(error) => {
-            ReplicatedTextDispatchError::Architecture(error)
-        }
-        error => ReplicatedTextDispatchError::Architecture(error.to_string()),
+impl From<ReplicatedTextIneligibility> for PreparedExecutionError {
+    fn from(error: ReplicatedTextIneligibility) -> Self {
+        Self::architecture(error)
     }
 }
 
@@ -811,7 +790,7 @@ pub fn visit_replicated_prediction_target_architecture<B, S, M, A, V>(
     extension: crate::prediction_extension::MaterializedPredictionExtension<B, M>,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -828,23 +807,20 @@ where
     A::Error: std::fmt::Display,
     V: ReplicatedPredictionTargetVisitor<B, S, M>,
 {
-    let mut extension = A::pair_prediction_extension(extension)
-        .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
-    let (mechanisms, weights) = visitor
-        .prediction_mechanisms::<A>(&mut extension, store)
-        .map_err(ReplicatedTextDispatchError::Backend)?;
+    let mut extension =
+        A::pair_prediction_extension(extension).map_err(PreparedExecutionError::architecture)?;
+    let (mechanisms, weights) = visitor.prediction_mechanisms::<A>(&mut extension, store)?;
     let (session, facts) =
         oi_kit_inference_runtime::executable_binding::construct_selected_text_session(
             prepared,
             mechanisms,
             weights,
             visitor.context(),
-        )
-        .map_err(ReplicatedTextDispatchError::Architecture)?;
+        )?;
     oi_kit_inference_runtime::executable_binding::bind_local_replicated_prediction::<B, S, M, A, V>(
         visitor, session, extension, facts,
     )
-    .map_err(ReplicatedTextDispatchError::Backend)
+    .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -857,7 +833,7 @@ fn prepare_architecture_handoff<B, S, A>(
     effective_model_type: String,
     prompt_cache_architecture_identity: String,
     context: &<B::Tensor as Tensor>::Context,
-) -> Result<PreparedReplicatedTextArchitecture<A>, String>
+) -> Result<PreparedReplicatedTextArchitecture<A>, PreparedExecutionError>
 where
     B: NeuralBackend,
     S: LayerRuntimeState<B>,
@@ -892,7 +868,7 @@ pub fn visit_replicated_text_extension_architecture<B, S, A, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -910,7 +886,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| ReplicatedTextDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let prepared = prepare_architecture_handoff::<B, S, A>(
         architecture,
         source_architecture,
@@ -920,12 +896,11 @@ where
         effective_model_type.into(),
         prompt_cache_architecture_identity.into(),
         context,
-    )
-    .map_err(ReplicatedTextDispatchError::Architecture)?;
+    )?;
     oi_kit_inference_runtime::executable_binding::construct_replicated_text::<B, S, _, _>(
         visitor, prepared, store,
     )
-    .map_err(ReplicatedTextDispatchError::Backend)
+    .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -939,7 +914,7 @@ pub(crate) fn prepare_architecture_handoff_with_addressable<'a, B, S, A>(
     prompt_cache_architecture_identity: String,
     addressable_parameters: impl IntoIterator<Item = &'a str>,
     context: &<B::Tensor as Tensor>::Context,
-) -> Result<PreparedReplicatedTextArchitecture<A>, String>
+) -> Result<PreparedReplicatedTextArchitecture<A>, PreparedExecutionError>
 where
     B: NeuralBackend,
     S: LayerRuntimeState<B>,
@@ -983,7 +958,7 @@ pub fn visit_replicated_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -995,26 +970,24 @@ where
     let requirements = selected.requirements().clone();
     let eligible = ordinary_eligible_config(plan)?;
     validate_plan_identity(&requirements, &eligible)
-        .map_err(ReplicatedTextDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     oi_kit_inference_runtime::validate_checkpoint_handoff(
         &requirements,
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| ReplicatedTextDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     match eligible {
         EligibleConfig::Gemma2(args, declaration) => {
             let capability_estimate = crate::capability::gemma2(args, &declaration)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = "gemma2".to_owned();
             let selected_args = selected_gemma2_args(args, &selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let decoder_scopes = DecoderConstructionScopes {
                 selected: Arc::new(
                     crate::gemma2::project_declaration_formats(&declaration, args, &selected_args)
-                        .map_err(|error| {
-                            ReplicatedTextDispatchError::Architecture(error.to_string())
-                        })?,
+                        .map_err(PreparedExecutionError::mechanism)?,
                 ),
                 source: declaration,
             };
@@ -1036,16 +1009,14 @@ where
         }
         EligibleConfig::Llama(args, declaration) => {
             let capability_estimate = crate::capability::llama(args, &declaration)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = args.model_type.clone();
             let selected_args = selected_llama_args(args, &selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let decoder_scopes = DecoderConstructionScopes {
                 selected: Arc::new(
                     crate::llama::project_declaration_formats(&declaration, args, &selected_args)
-                        .map_err(|error| {
-                        ReplicatedTextDispatchError::Architecture(error.to_string())
-                    })?,
+                        .map_err(PreparedExecutionError::mechanism)?,
                 ),
                 source: declaration,
             };
@@ -1067,10 +1038,10 @@ where
         }
         EligibleConfig::Nanbeige(args, declaration) => {
             let capability_estimate = crate::capability::nanbeige(args, &declaration)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = "nanbeige".to_owned();
             let selected_args = selected_nanbeige_args(args, &selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let decoder_scopes = DecoderConstructionScopes {
                 selected: Arc::new(
                     crate::nanbeige::project_declaration_formats(
@@ -1078,9 +1049,7 @@ where
                         args,
                         &selected_args,
                     )
-                    .map_err(|error| {
-                        ReplicatedTextDispatchError::Architecture(error.to_string())
-                    })?,
+                    .map_err(PreparedExecutionError::mechanism)?,
                 ),
                 source: declaration,
             };
@@ -1102,13 +1071,13 @@ where
         }
         EligibleConfig::K2Horizon(args, declaration) => {
             let capability_estimate = crate::capability::k2_horizon(&declaration)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = args.model_type.clone();
             let selected_args = selected_k2_horizon_args(args, &selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let target = declaration
                 .with_formats(selected_args.clone())
-                .map_err(|e| ReplicatedTextDispatchError::Architecture(e.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let decoder_scopes = DecoderConstructionScopes {
                 source: declaration.common().clone(),
                 selected: target.common().clone(),
@@ -1131,13 +1100,13 @@ where
         }
         EligibleConfig::Qwen(args, declaration) => {
             let capability_estimate = crate::capability::qwen(&declaration)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = args.model_type.clone();
             let selected_args = selected_qwen_args(args, &selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let selected_declaration = declaration
                 .with_formats(selected_args.clone())
-                .map_err(|e| ReplicatedTextDispatchError::Architecture(e.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let decoder_scopes = DecoderConstructionScopes {
                 source: declaration.common().clone(),
                 selected: selected_declaration.common().clone(),
@@ -1195,7 +1164,7 @@ fn visit_prepared_decoder<B, S, C, P, V>(
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -1214,7 +1183,7 @@ where
         &selected,
         context,
     )
-    .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_architecture_handoff::<B, S, _>(
         architecture,
         source,
@@ -1224,11 +1193,8 @@ where
         model_type,
         identity,
         context,
-    )
-    .map_err(ReplicatedTextDispatchError::Architecture)?;
-    visitor
-        .build(prepared, store)
-        .map_err(ReplicatedTextDispatchError::Backend)
+    )?;
+    visitor.build(prepared, store).map_err(Into::into)
 }
 
 /// Materializes the selected resource pair from retained declarations through one typed boundary.
@@ -1826,7 +1792,7 @@ fn visit_fixed_profile<B, S, V, P>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -1842,24 +1808,24 @@ where
     let access = selected.state().access();
     let requirements = selected.requirements().clone();
     let retained = requirements.shared_component_definition().ok_or_else(|| {
-        ReplicatedTextDispatchError::Architecture(
+        PreparedExecutionError::Architecture(
             "replicated selection has no retained definition".into(),
         )
     })?;
     let eligible = eligible_config(plan)?;
     validate_plan_identity(&requirements, &eligible)
-        .map_err(ReplicatedTextDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     oi_kit_inference_runtime::validate_checkpoint_handoff(
         &requirements,
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| ReplicatedTextDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     match eligible {
         EligibleConfig::Lfm2(declaration) => {
             let args = declaration.args();
             let capability_estimate = crate::capability::lfm2(&declaration)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = args.model_type.clone();
             let source_architecture = selected
                 .uses_weight_transform()
@@ -1872,22 +1838,22 @@ where
                     )
                 })
                 .transpose()
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let args = selected_lfm2_args(args, &selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let prompt_cache_architecture_identity =
                 crate::lfm2::prompt_cache_architecture_fingerprint(&args);
-            let definition = executable_component(&selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+            let definition =
+                executable_component(&selected).map_err(PreparedExecutionError::architecture)?;
             let architecture =
                 FixedReplicatedKernel::<B, Lfm2Replicated, P>::model_from_definition(
                     access,
                     plan.lfm2_declaration(&args)
-                        .map_err(ReplicatedTextDispatchError::Architecture)?,
+                        .map_err(PreparedExecutionError::architecture)?,
                     definition,
                     context,
                 )
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let prepared = prepare_architecture_handoff::<B, S, _>(
                 architecture,
                 source_architecture,
@@ -1897,16 +1863,13 @@ where
                 effective_model_type,
                 prompt_cache_architecture_identity,
                 context,
-            )
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
-            visitor
-                .build(prepared, store)
-                .map_err(ReplicatedTextDispatchError::Backend)
+            )?;
+            visitor.build(prepared, store).map_err(Into::into)
         }
         EligibleConfig::Lfm3(declaration) => {
             let args = declaration.args();
             let capability_estimate = crate::capability::lfm3(&declaration)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = args.model_type.clone();
             let source_architecture = selected
                 .uses_weight_transform()
@@ -1919,22 +1882,22 @@ where
                     )
                 })
                 .transpose()
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let args = selected_lfm3_args(args, &selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let prompt_cache_architecture_identity =
                 crate::lfm3::prompt_cache_architecture_fingerprint(&args);
-            let definition = executable_component(&selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+            let definition =
+                executable_component(&selected).map_err(PreparedExecutionError::architecture)?;
             let architecture =
                 FixedReplicatedKernel::<B, Lfm3Replicated, P>::model_from_definition(
                     access,
                     plan.lfm3_declaration(&args)
-                        .map_err(ReplicatedTextDispatchError::Architecture)?,
+                        .map_err(PreparedExecutionError::architecture)?,
                     definition,
                     context,
                 )
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let prepared = prepare_architecture_handoff::<B, S, _>(
                 architecture,
                 source_architecture,
@@ -1944,16 +1907,13 @@ where
                 effective_model_type,
                 prompt_cache_architecture_identity,
                 context,
-            )
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
-            visitor
-                .build(prepared, store)
-                .map_err(ReplicatedTextDispatchError::Backend)
+            )?;
+            visitor.build(prepared, store).map_err(Into::into)
         }
         EligibleConfig::NemotronH(declaration) => {
             let args = declaration.args();
             let capability_estimate = crate::capability::nemotron_h(&declaration)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = args.model_type.clone();
             let source_architecture = selected
                 .uses_weight_transform()
@@ -1967,22 +1927,22 @@ where
                     )
                 })
                 .transpose()
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let args = selected_nemotron_h_args(args, &selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let prompt_cache_architecture_identity =
                 crate::nemotron_h::prompt_cache_architecture_fingerprint(&args);
-            let definition = executable_component(&selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+            let definition =
+                executable_component(&selected).map_err(PreparedExecutionError::architecture)?;
             let architecture =
                 FixedReplicatedKernel::<B, NemotronHReplicated, P>::model_from_definition(
                     access,
                     plan.nemotron_declaration(&args)
-                        .map_err(ReplicatedTextDispatchError::Architecture)?,
+                        .map_err(PreparedExecutionError::architecture)?,
                     definition,
                     context,
                 )
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let prepared = prepare_architecture_handoff::<B, S, _>(
                 architecture,
                 source_architecture,
@@ -1992,15 +1952,12 @@ where
                 effective_model_type,
                 prompt_cache_architecture_identity,
                 context,
-            )
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
-            visitor
-                .build(prepared, store)
-                .map_err(ReplicatedTextDispatchError::Backend)
+            )?;
+            visitor.build(prepared, store).map_err(Into::into)
         }
         EligibleConfig::QwenHybrid(args) => {
             let capability_estimate = crate::capability::qwen_hybrid_text(args)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = args.model_type.clone();
             let source_architecture = selected
                 .uses_weight_transform()
@@ -2013,18 +1970,18 @@ where
                     )
                 })
                 .transpose()
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let args = selected_qwen_hybrid_args(args, &selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let prompt_cache_architecture_identity =
                 crate::qwen::hybrid::prompt_cache_architecture_fingerprint(&args);
-            let definition = executable_component(&selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+            let definition =
+                executable_component(&selected).map_err(PreparedExecutionError::architecture)?;
             let architecture =
                 FixedReplicatedKernel::<B, QwenHybridReplicated, P>::model_from_definition(
                     access, args, definition, context,
                 )
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let prepared = prepare_architecture_handoff::<B, S, _>(
                 architecture,
                 source_architecture,
@@ -2034,20 +1991,17 @@ where
                 effective_model_type,
                 prompt_cache_architecture_identity,
                 context,
-            )
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
-            visitor
-                .build(prepared, store)
-                .map_err(ReplicatedTextDispatchError::Backend)
+            )?;
+            visitor.build(prepared, store).map_err(Into::into)
         }
         EligibleConfig::KimiLinear(declaration) => {
             let args = declaration.args();
             let capability_estimate = crate::capability::kimi_linear(
                 plan.kimi_declaration(args)
-                    .map_err(ReplicatedTextDispatchError::Architecture)?
+                    .map_err(PreparedExecutionError::architecture)?
                     .as_ref(),
             )
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = args.model_type.clone();
             let source_architecture = selected
                 .uses_weight_transform()
@@ -2061,22 +2015,22 @@ where
                     )
                 })
                 .transpose()
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let args = selected_kimi_linear_args(args, &selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let prompt_cache_architecture_identity =
                 crate::kimi_linear::prompt_cache_architecture_fingerprint(&args);
-            let definition = executable_component(&selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+            let definition =
+                executable_component(&selected).map_err(PreparedExecutionError::architecture)?;
             let architecture =
                 FixedReplicatedKernel::<B, KimiLinearReplicated, P>::model_from_definition(
                     access,
                     plan.kimi_declaration(&args)
-                        .map_err(ReplicatedTextDispatchError::Architecture)?,
+                        .map_err(PreparedExecutionError::architecture)?,
                     definition,
                     context,
                 )
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let prepared = prepare_architecture_handoff::<B, S, _>(
                 architecture,
                 source_architecture,
@@ -2086,11 +2040,8 @@ where
                 effective_model_type,
                 prompt_cache_architecture_identity,
                 context,
-            )
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
-            visitor
-                .build(prepared, store)
-                .map_err(ReplicatedTextDispatchError::Backend)
+            )?;
+            visitor.build(prepared, store).map_err(Into::into)
         }
         EligibleConfig::Gemma2(_, _)
         | EligibleConfig::Llama(_, _)
@@ -2119,7 +2070,7 @@ pub fn visit_replicated_fixed_state_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2138,7 +2089,7 @@ pub fn visit_replicated_attention_state_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2157,7 +2108,7 @@ pub fn visit_replicated_component_state_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2176,7 +2127,7 @@ pub fn visit_replicated_stateless_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2247,7 +2198,7 @@ fn visit_compressed_profile<B, S, V, P>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2260,25 +2211,25 @@ where
 {
     let requirements = selected.requirements().clone();
     let retained = requirements.shared_component_definition().ok_or_else(|| {
-        ReplicatedTextDispatchError::Architecture(
+        PreparedExecutionError::Architecture(
             "replicated selection has no retained definition".into(),
         )
     })?;
     let eligible = eligible_config(plan)?;
     validate_plan_identity(&requirements, &eligible)
-        .map_err(ReplicatedTextDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     oi_kit_inference_runtime::validate_checkpoint_handoff(
         &requirements,
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| ReplicatedTextDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     macro_rules! visit_family {
         ($family:ty, $args:expr, $capability:expr, $select:path, $identity:path, $prepare:expr) => {{
             let args = $args;
             let prepare = $prepare;
-            let capability_estimate = ($capability)(args)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            let capability_estimate =
+                ($capability)(args).map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = args.model_type.clone();
             let source_architecture = selected
                 .uses_weight_transform()
@@ -2290,18 +2241,17 @@ where
                     )
                 })
                 .transpose()
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
-            let args =
-                $select(args, &selected).map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::mechanism)?;
+            let args = $select(args, &selected).map_err(PreparedExecutionError::architecture)?;
             let prompt_cache_architecture_identity = $identity(&args);
-            let definition = executable_component(&selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+            let definition =
+                executable_component(&selected).map_err(PreparedExecutionError::architecture)?;
             let architecture = <P as CompressedProfile<B, S, $family>>::from_definition(
-                prepare(&args).map_err(ReplicatedTextDispatchError::Architecture)?,
+                prepare(&args).map_err(PreparedExecutionError::architecture)?,
                 definition,
                 context,
             )
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
             let prepared = prepare_architecture_handoff::<B, S, _>(
                 architecture,
                 source_architecture,
@@ -2311,12 +2261,11 @@ where
                 effective_model_type,
                 prompt_cache_architecture_identity,
                 context,
-            )
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            )?;
             oi_kit_inference_runtime::executable_binding::construct_replicated_text::<B, S, _, _>(
                 visitor, prepared, store,
             )
-            .map_err(ReplicatedTextDispatchError::Backend)
+            .map_err(Into::into)
         }};
     }
     match eligible {
@@ -2352,7 +2301,7 @@ pub fn visit_replicated_compressed_state_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2375,7 +2324,7 @@ pub fn visit_replicated_compressed_only_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2397,7 +2346,7 @@ pub(crate) fn dispatch_replicated_key_value_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2407,7 +2356,7 @@ where
     V: ReplicatedTextArchitectureVisitor<B, S>,
 {
     if selected.state().access() != ReplicatedTextStateAccess::KeyValue {
-        return Err(ReplicatedTextDispatchError::Architecture(format!(
+        return Err(PreparedExecutionError::architecture(format!(
             "selected state profile {:?} is not ordinary key/value attention",
             selected.state().access()
         )));
@@ -2435,7 +2384,7 @@ fn visit_replicated_block_refinement_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2475,7 +2424,7 @@ fn visit_nemotron_labs_diffusion<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2490,15 +2439,15 @@ where
         &requirements,
         &EligibleConfig::NemotronLabsDiffusion(config),
     )
-    .map_err(ReplicatedTextDispatchError::Architecture)?;
+    .map_err(PreparedExecutionError::architecture)?;
     oi_kit_inference_runtime::validate_checkpoint_handoff(
         &requirements,
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| ReplicatedTextDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let retained = requirements.shared_component_definition().ok_or_else(|| {
-        ReplicatedTextDispatchError::Architecture(
+        PreparedExecutionError::Architecture(
             "shared-backbone selection has no retained definition".into(),
         )
     })?;
@@ -2512,20 +2461,20 @@ where
             )
         })
         .transpose()
-        .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let target = config
         .with_checkpoint_formats(selected.quantized_formats())
-        .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let identity = target.architecture_fingerprint();
     let capability = crate::capability::nemotron_labs_diffusion(&target, false)
-        .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let effective_model_type = target.model_identity().to_owned();
     let definition =
-        executable_component(&selected).map_err(ReplicatedTextDispatchError::Architecture)?;
+        executable_component(&selected).map_err(PreparedExecutionError::architecture)?;
     let architecture = crate::nemotron_labs_diffusion::model::TextKernel::<B>::from_definition(
         target, definition, context,
     )
-    .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_architecture_handoff::<B, S, _>(
         architecture,
         source,
@@ -2535,12 +2484,11 @@ where
         effective_model_type,
         identity,
         context,
-    )
-    .map_err(ReplicatedTextDispatchError::Architecture)?;
+    )?;
     oi_kit_inference_runtime::executable_binding::construct_replicated_text::<B, S, _, _>(
         visitor, prepared, store,
     )
-    .map_err(ReplicatedTextDispatchError::Backend)
+    .map_err(Into::into)
 }
 
 fn visit_diffusion_gemma<B, S, V>(
@@ -2549,7 +2497,7 @@ fn visit_diffusion_gemma<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2561,15 +2509,15 @@ where
 {
     let requirements = selected.requirements().clone();
     validate_plan_identity(&requirements, &EligibleConfig::DiffusionGemma(config))
-        .map_err(ReplicatedTextDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     oi_kit_inference_runtime::validate_checkpoint_handoff(
         &requirements,
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| ReplicatedTextDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let retained = requirements.shared_component_definition().ok_or_else(|| {
-        ReplicatedTextDispatchError::Architecture(
+        PreparedExecutionError::Architecture(
             "shared iterative selection has no retained definition".into(),
         )
     })?;
@@ -2583,19 +2531,19 @@ where
             )
         })
         .transpose()
-        .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let target = config
         .with_text_formats(selected.quantized_formats())
-        .map_err(|e| ReplicatedTextDispatchError::Architecture(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let identity = target.architecture_fingerprint();
     let capability = crate::capability::diffusion_gemma(&target)
-        .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let definition =
-        executable_component(&selected).map_err(ReplicatedTextDispatchError::Architecture)?;
+        executable_component(&selected).map_err(PreparedExecutionError::architecture)?;
     let architecture = crate::diffusion_gemma::model::TextKernel::<B>::from_definition(
         target, definition, context,
     )
-    .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_architecture_handoff::<B, S, _>(
         architecture,
         source,
@@ -2605,12 +2553,11 @@ where
         "diffusion_gemma".into(),
         identity,
         context,
-    )
-    .map_err(ReplicatedTextDispatchError::Architecture)?;
+    )?;
     oi_kit_inference_runtime::executable_binding::construct_replicated_text::<B, S, _, _>(
         visitor, prepared, store,
     )
-    .map_err(ReplicatedTextDispatchError::Backend)
+    .map_err(Into::into)
 }
 
 /// Dispatches one selected replicated-text architecture through its exact typed state profile.
@@ -2620,7 +2567,7 @@ pub fn dispatch_replicated_text_architecture<B, D>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     dispatcher: D,
-) -> Result<D::Output, ReplicatedTextDispatchError<D::Error>>
+) -> Result<D::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
         Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2731,7 +2678,7 @@ where
             context,
             dispatcher.into_compressed_component_visitor(),
         ),
-        _ => Err(ReplicatedTextDispatchError::Architecture(format!(
+        _ => Err(PreparedExecutionError::architecture(format!(
             "selected state profile {access:?} does not match the dispatched architecture"
         ))),
     }
@@ -2747,7 +2694,7 @@ pub fn dispatch_replicated_prediction_target_architecture<B, M, D>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     dispatcher: D,
-) -> Result<D::Output, ReplicatedTextDispatchError<D::Error>>
+) -> Result<D::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context,
@@ -2762,23 +2709,23 @@ where
 {
     let requirements = selected.requirements().clone();
     let retained = requirements.shared_component_definition().ok_or_else(|| {
-        ReplicatedTextDispatchError::Architecture(
+        PreparedExecutionError::Architecture(
             "replicated selection has no retained definition".into(),
         )
     })?;
     let eligible = eligible_config(plan)?;
     validate_plan_identity(&requirements, &eligible)
-        .map_err(ReplicatedTextDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     oi_kit_inference_runtime::validate_checkpoint_handoff(
         &requirements,
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| ReplicatedTextDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let declaration = match eligible {
         EligibleConfig::QwenHybrid(args) => {
             let capability_estimate = crate::capability::qwen_hybrid_text(args)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = args.model_type.clone();
             let source_architecture = selected
                 .uses_weight_transform()
@@ -2791,13 +2738,13 @@ where
                     )
                 })
                 .transpose()
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let args = selected_qwen_hybrid_args(args, &selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let prompt_cache_architecture_identity =
                 crate::qwen::hybrid::prompt_cache_architecture_fingerprint(&args);
-            let definition = executable_component(&selected)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+            let definition =
+                executable_component(&selected).map_err(PreparedExecutionError::architecture)?;
             let mut architecture =
                 FixedReplicatedKernel::<B, QwenHybridReplicated>::model_from_definition(
                     selected.state().access(),
@@ -2805,7 +2752,7 @@ where
                     definition,
                     context,
                 )
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             architecture.kernel_mut().enable_prediction_capture();
             let prepared = prepare_architecture_handoff::<B, D::State, _>(
                 architecture,
@@ -2816,8 +2763,7 @@ where
                 effective_model_type,
                 prompt_cache_architecture_identity,
                 context,
-            )
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            )?;
             return visit_replicated_prediction_target_architecture(
                 prepared,
                 extension,
@@ -2830,7 +2776,7 @@ where
     };
     let args = declaration.args();
     let capability_estimate = crate::capability::nemotron_h(&declaration)
-        .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let effective_model_type = args.model_type.clone();
     let source_architecture = selected
         .uses_weight_transform()
@@ -2844,21 +2790,21 @@ where
             )
         })
         .transpose()
-        .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
-    let args = selected_nemotron_h_args(args, &selected)
-        .map_err(ReplicatedTextDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::mechanism)?;
+    let args =
+        selected_nemotron_h_args(args, &selected).map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
         crate::nemotron_h::prompt_cache_architecture_fingerprint(&args);
     let definition =
-        executable_component(&selected).map_err(ReplicatedTextDispatchError::Architecture)?;
+        executable_component(&selected).map_err(PreparedExecutionError::architecture)?;
     let mut architecture = FixedReplicatedKernel::<B, NemotronHReplicated>::model_from_definition(
         selected.state().access(),
         plan.nemotron_declaration(&args)
-            .map_err(ReplicatedTextDispatchError::Architecture)?,
+            .map_err(PreparedExecutionError::architecture)?,
         definition,
         context,
     )
-    .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     architecture.kernel_mut().enable_prediction_capture();
     let prepared = prepare_architecture_handoff::<B, D::State, _>(
         architecture,
@@ -2869,8 +2815,7 @@ where
         effective_model_type,
         prompt_cache_architecture_identity,
         context,
-    )
-    .map_err(ReplicatedTextDispatchError::Architecture)?;
+    )?;
     visit_replicated_prediction_target_architecture(
         prepared,
         extension,
@@ -6910,7 +6855,7 @@ pub fn visit_composite_prediction_target_architecture<B, S, M, A, V>(
     extension: crate::prediction_extension::MaterializedPredictionExtension<B, M>,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -6941,19 +6886,16 @@ where
     let mut extension = <Target<A> as crate::prediction_extension::MaterializedPredictionTarget<
         B,
     >>::pair_prediction_extension(extension)
-    .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let mechanisms = visitor.session_mechanisms(store);
-    let weights = visitor
-        .prediction_weight_options::<A>(&mut extension)
-        .map_err(ReplicatedTextDispatchError::Backend)?;
+    let weights = visitor.prediction_weight_options::<A>(&mut extension)?;
     let (session, facts) =
         oi_kit_inference_runtime::executable_binding::construct_selected_composite_session(
             prepared,
             mechanisms,
             weights,
             visitor.session_context(),
-        )
-        .map_err(ReplicatedTextDispatchError::Architecture)?;
+        )?;
     oi_kit_inference_runtime::executable_binding::routed_session::bind_local_composite_prediction::<
         B,
         S,
@@ -6964,7 +6906,7 @@ where
         A,
         V,
     >(visitor, session, extension, facts)
-    .map_err(ReplicatedTextDispatchError::Backend)
+    .map_err(Into::into)
 }
 
 /// Pairs one materialized extension with an exact routed composite target.
@@ -6976,7 +6918,7 @@ pub fn visit_routed_composite_prediction_target_architecture<B, S, M, A, V>(
     extension: crate::prediction_extension::MaterializedPredictionExtension<B, M>,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -7007,16 +6949,13 @@ where
     let mut extension = <Target<A> as crate::prediction_extension::MaterializedPredictionTarget<
         B,
     >>::pair_prediction_extension(extension)
-    .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let mechanisms = visitor.session_mechanisms(store.clone());
-    let weights = visitor
-        .prediction_weight_options::<A>(&mut extension)
-        .map_err(ReplicatedTextDispatchError::Backend)?;
+    let weights = visitor.prediction_weight_options::<A>(&mut extension)?;
     let (session, facts) =
         oi_kit_inference_runtime::executable_binding::routed_session::construct_selected_routed_composite_session(
             &visitor, prepared, mechanisms, weights, store, &[],
-        )
-        .map_err(routed_composite_dispatch_error)?;
+        )?;
     use oi_kit_inference_runtime::executable_binding::routed_session::{
         bind_routed_composite, install_routed_prediction,
     };
@@ -7026,7 +6965,7 @@ where
         extension,
         visitor.into_prediction_binding(),
     )
-    .map_err(|error| ReplicatedTextDispatchError::Backend(error.into()))?;
+    .map_err(|error| PreparedExecutionError::Backend(error.into()))?;
     Ok(
         oi_kit_inference_runtime::executable_binding::install_text_route::<
             V::BoundCompositeRoutedPrediction<A>,
@@ -7869,7 +7808,7 @@ fn prepare_composite_architecture_handoff<B, S, A>(
         A,
         <A as crate::composite_execution::CompositeArchitecture<B, S>>::AdmissionConfig,
     >,
-    String,
+    PreparedExecutionError,
 >
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend
@@ -7881,10 +7820,14 @@ where
     A::InputPartPlan: 'static,
 {
     if selected.requirements() != requirements.execution() {
-        return Err("selected composite execution differs from exact requirements".into());
+        return Err(PreparedExecutionError::architecture(
+            "selected composite execution differs from exact requirements",
+        ));
     }
     if processor.requirements() != requirements.processor_execution() {
-        return Err("selected composite processor differs from exact requirements".into());
+        return Err(PreparedExecutionError::architecture(
+            "selected composite processor differs from exact requirements",
+        ));
     }
     let admission = architecture.admission_config();
     let contract = oi_kit_inference_runtime::prepare_layered_text_contract::<_, B, S>(
@@ -7927,7 +7870,7 @@ fn prepare_routed_composite_architecture_handoff<B, S, A>(
         A,
         <A as crate::composite_execution::CompositeArchitecture<B, S>>::AdmissionConfig,
     >,
-    String,
+    PreparedExecutionError,
 >
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend
@@ -7941,12 +7884,15 @@ where
     A::StaticModules: Clone,
 {
     if processor.requirements() != requirements.processor_execution() {
-        return Err("selected composite processor differs from exact requirements".into());
+        return Err(PreparedExecutionError::architecture(
+            "selected composite processor differs from exact requirements",
+        ));
     }
-    let routed_requirements = requirements
-        .routed_execution()
-        .cloned()
-        .ok_or_else(|| "routed composite selection has no grouped-bank requirements".to_owned())?;
+    let routed_requirements = requirements.routed_execution().cloned().ok_or_else(|| {
+        PreparedExecutionError::architecture(
+            "routed composite selection has no grouped-bank requirements",
+        )
+    })?;
     let admission = architecture.admission_config();
     let routed = crate::routed_text::prepare_routed_architecture_handoff::<B, S, _>(
         architecture,
@@ -7967,6 +7913,7 @@ where
         requirements.processor_execution().clone(),
         admission,
     )
+    .map_err(PreparedExecutionError::architecture)
 }
 
 fn gemma4_with_selected_audio_bias(
@@ -7994,7 +7941,7 @@ pub fn visit_composite_text_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -8018,7 +7965,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| ReplicatedTextDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let retained = requirements.inspection.clone();
     let source_linear_formats = requirements.execution().native_matrix_formats();
     let target_linear_formats = selected
@@ -8043,7 +7990,7 @@ where
     if retained.architecture_plan().model_kind() == crate::ModelKind::Inkling2Loop {
         let SelectedCompositeTextRealization::Routed { execution, .. } = &construction.selected
         else {
-            return Err(ReplicatedTextDispatchError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "Inkling 2 image input requires its routed decoder".into(),
             ));
         };
@@ -8053,7 +8000,7 @@ where
             construction.store.clone(),
             context,
         )
-        .map_err(ReplicatedTextDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
         return construction.visit(
             component,
             None,
@@ -8063,7 +8010,7 @@ where
         );
     }
     let config = composite_config(retained.architecture_plan())
-        .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?
+        .map_err(PreparedExecutionError::architecture)?
         .ok_or(ReplicatedTextIneligibility::Unrelated)?;
     match config {
         CompositeConfig::NemotronLabsDiffusion(args) => construction.nemotron_labs_diffusion(args),
@@ -8120,7 +8067,7 @@ where
         capability: crate::capability::CapabilityEstimate,
         model_type: String,
         cache_identity: String,
-    ) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+    ) -> Result<V::Output, PreparedExecutionError>
     where
         A: crate::composite_execution::CompositeArchitecture<B, S, Error = oi_kit_inference_nn::Error>
             + oi_kit_inference_runtime::RoutedLayeredArchitecture<B, S>
@@ -8141,8 +8088,7 @@ where
                     model_type,
                     cache_identity,
                     self.context,
-                )
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                )?;
                 let mechanisms = self.visitor.session_mechanisms(self.store);
                 let (session, facts) =
                     oi_kit_inference_runtime::executable_binding::construct_selected_composite_session(
@@ -8150,8 +8096,7 @@ where
                         mechanisms,
                         Default::default(),
                         self.visitor.session_context(),
-                    )
-                    .map_err(ReplicatedTextDispatchError::Architecture)?;
+                    )?;
                 Ok(oi_kit_inference_runtime::executable_binding::install_text_route::<
                     V::BoundComposite<A>,
                     _,
@@ -8176,14 +8121,12 @@ where
                     model_type,
                     cache_identity,
                     self.context,
-                )
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                )?;
                 let mechanisms = self.visitor.session_mechanisms(self.store.clone());
                 let (session, facts) =
                     oi_kit_inference_runtime::executable_binding::routed_session::construct_selected_routed_composite_session(
                         &self.visitor, prepared, mechanisms, Default::default(), self.store, &[],
-                    )
-                    .map_err(routed_composite_dispatch_error)?;
+                    )?;
                 let executable =
                     oi_kit_inference_runtime::executable_binding::routed_session::bind_routed_composite(
                         &self.visitor,
@@ -8203,15 +8146,15 @@ where
     fn qwen_vl(
         self,
         args: &crate::qwen::vl::Declaration,
-    ) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>> {
+    ) -> Result<V::Output, PreparedExecutionError> {
         let capability = crate::capability::qwen_vl(args)
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let retained = self
             .requirements
             .execution()
             .shared_component_definition()
             .ok_or_else(|| {
-                ReplicatedTextDispatchError::Architecture(
+                PreparedExecutionError::Architecture(
                     "composite selection has no retained definition".into(),
                 )
             })?;
@@ -8219,22 +8162,22 @@ where
             .has_transform
             .then(|| qwen_vl_with_formats(args, self.source_linear_formats.clone()))
             .transpose()
-            .map_err(ReplicatedTextDispatchError::Architecture)?
+            .map_err(PreparedExecutionError::architecture)?
             .map(|args| {
                 let definition = crate::qwen::vl::project_parameters(&args, &retained)?;
                 crate::qwen::vl::VlKernel::<B>::from_definition(args, definition, self.context)
             })
             .transpose()
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
         let target = qwen_vl_with_formats(args, self.target_linear_formats.clone())
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let effective_model_type = target.effective_model_type().to_owned();
         let cache_identity = crate::qwen::vl::prompt_cache_architecture_fingerprint(&target);
         let definition = executable_component(self.selected.execution())
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let architecture =
             crate::qwen::vl::VlKernel::<B>::from_definition(target, definition, self.context)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
         self.visit(
             architecture,
             source,
@@ -8248,15 +8191,15 @@ where
     fn nemotron_labs_diffusion(
         self,
         args: &crate::nemotron_labs_diffusion::FamilyConfig,
-    ) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>> {
+    ) -> Result<V::Output, PreparedExecutionError> {
         let capability = crate::capability::nemotron_labs_diffusion(args, true)
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let retained = self
             .requirements
             .execution()
             .shared_component_definition()
             .ok_or_else(|| {
-                ReplicatedTextDispatchError::Architecture(
+                PreparedExecutionError::Architecture(
                     "composite selection has no retained definition".into(),
                 )
             })?;
@@ -8264,31 +8207,29 @@ where
             .has_transform
             .then(|| {
                 args.with_checkpoint_formats(self.source_formats.clone())
-                    .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))
+                    .map_err(PreparedExecutionError::architecture)
                     .and_then(|config| {
                         let definition = retained.clone();
                         crate::nemotron_labs_diffusion::composite::CompositeKernel::<B>::from_definition(
                             config, definition, self.context,
                         )
-                        .map_err(|error| {
-                            ReplicatedTextDispatchError::Architecture(error.to_string())
-                        })
+                        .map_err(PreparedExecutionError::mechanism)
                     })
             })
             .transpose()?;
         let target = args
             .with_checkpoint_formats(self.target_formats.clone())
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let identity = target.architecture_fingerprint();
         let definition = executable_component(self.selected.execution())
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let architecture =
             crate::nemotron_labs_diffusion::composite::CompositeKernel::<B>::from_definition(
                 target,
                 definition,
                 self.context,
             )
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
         self.visit(
             architecture,
             source,
@@ -8302,18 +8243,18 @@ where
     fn diffusion(
         self,
         args: &crate::diffusion_gemma::FamilyConfig,
-    ) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+    ) -> Result<V::Output, PreparedExecutionError>
     where
         S::LayerState: oi_kit_inference_nn::ReadOnlyAttentionCache<B::Tensor>,
     {
         let capability = crate::capability::diffusion_gemma(args)
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let retained = self
             .requirements
             .execution()
             .shared_component_definition()
             .ok_or_else(|| {
-                ReplicatedTextDispatchError::Architecture(
+                PreparedExecutionError::Architecture(
                     "composite selection has no retained definition".into(),
                 )
             })?;
@@ -8332,20 +8273,20 @@ where
                 )
             })
             .transpose()
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
         let target = args
             .with_checkpoint_formats(self.target_formats.clone())
-            .map_err(|e| ReplicatedTextDispatchError::Architecture(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let identity = target.architecture_fingerprint();
         let definition = executable_component(self.selected.execution())
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let architecture =
             crate::diffusion_gemma::composite::CompositeKernel::<B>::from_definition(
                 target,
                 definition,
                 self.context,
             )
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
         self.visit(
             architecture,
             source,
@@ -8358,16 +8299,16 @@ where
     fn gemma4(
         self,
         args: &crate::gemma4::FamilyConfig,
-    ) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>> {
+    ) -> Result<V::Output, PreparedExecutionError> {
         let exact_args = gemma4_with_selected_audio_bias(args, &self.requirements);
         let capability = crate::capability::gemma4(&exact_args)
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let retained = self
             .requirements
             .execution()
             .shared_component_definition()
             .ok_or_else(|| {
-                ReplicatedTextDispatchError::Architecture(
+                PreparedExecutionError::Architecture(
                     "composite selection has no retained definition".into(),
                 )
             })?;
@@ -8380,27 +8321,27 @@ where
                 )
             })
             .transpose()
-            .map_err(ReplicatedTextDispatchError::Architecture)?
+            .map_err(PreparedExecutionError::architecture)?
             .map(|args| {
                 let definition = crate::gemma4::model::project_parameters(&args, &retained)?;
                 crate::gemma4::GemmaKernel::<B>::from_definition(args, definition, self.context)
                     .and_then(|kernel| kernel.into_model())
             })
             .transpose()
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
         let target = crate::gemma4::checkpoint::with_matrix_formats(
             &exact_args,
             self.target_linear_formats.clone(),
         )
-        .map_err(ReplicatedTextDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
         let effective_model_type = target.effective_model_type().to_owned();
         let cache_identity = target.architecture_fingerprint();
         let definition = executable_component(self.selected.execution())
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let architecture =
             crate::gemma4::GemmaKernel::<B>::from_definition(target, definition, self.context)
                 .and_then(|kernel| kernel.into_model())
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
         self.visit(
             architecture,
             source,
@@ -8414,15 +8355,15 @@ where
     fn muse(
         self,
         args: &crate::muse::DecoderConfig,
-    ) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>> {
+    ) -> Result<V::Output, PreparedExecutionError> {
         let capability = crate::capability::muse(args)
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let retained = self
             .requirements
             .execution()
             .shared_component_definition()
             .ok_or_else(|| {
-                ReplicatedTextDispatchError::Architecture(
+                PreparedExecutionError::Architecture(
                     "composite selection has no retained definition".into(),
                 )
             })?;
@@ -8430,21 +8371,21 @@ where
             .has_transform
             .then(|| crate::muse::with_checkpoint_formats(args, self.source_formats.clone()))
             .transpose()
-            .map_err(ReplicatedTextDispatchError::Architecture)?
+            .map_err(PreparedExecutionError::architecture)?
             .map(|args| {
                 crate::muse::MuseKernel::<B>::from_definition(args, retained.clone(), self.context)
             })
             .transpose()
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
         let target = crate::muse::with_checkpoint_formats(args, self.target_formats.clone())
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let effective_model_type = target.identity.text_model_type().to_owned();
         let cache_identity = target.architecture_fingerprint();
         let definition = executable_component(self.selected.execution())
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let architecture =
             crate::muse::MuseKernel::<B>::from_definition(target, definition, self.context)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
         self.visit(
             architecture,
             source,
@@ -8458,15 +8399,15 @@ where
     fn inkling(
         self,
         args: &crate::inkling::ModelArgs,
-    ) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>> {
+    ) -> Result<V::Output, PreparedExecutionError> {
         let capability = crate::capability::inkling(args)
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let parent_definition = self
             .requirements
             .execution()
             .shared_component_definition()
             .ok_or_else(|| {
-                ReplicatedTextDispatchError::Architecture(
+                PreparedExecutionError::Architecture(
                     "composite selection has no retained definition".into(),
                 )
             })?;
@@ -8474,7 +8415,7 @@ where
             .has_transform
             .then(|| crate::inkling::with_checkpoint_formats(args, self.source_formats.clone()))
             .transpose()
-            .map_err(ReplicatedTextDispatchError::Architecture)?
+            .map_err(PreparedExecutionError::architecture)?
             .map(|args| {
                 let definition =
                     crate::inkling::model::project_parameters(&args, &parent_definition)?;
@@ -8482,17 +8423,17 @@ where
                     .and_then(crate::inkling::InklingKernel::into_model)
             })
             .transpose()
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
         let target = crate::inkling::with_checkpoint_formats(args, self.target_formats.clone())
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let effective_model_type = target.model_type.clone();
         let cache_identity = target.architecture_fingerprint();
         let definition = executable_component(self.selected.execution())
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let architecture =
             crate::inkling::InklingKernel::<B>::from_definition(target, definition, self.context)
                 .and_then(crate::inkling::InklingKernel::into_model)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
         self.visit(
             architecture,
             source,
@@ -8506,15 +8447,15 @@ where
     fn qwen_hybrid(
         self,
         args: &crate::qwen::hybrid::ParsedHybridConfig,
-    ) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>> {
+    ) -> Result<V::Output, PreparedExecutionError> {
         let capability = crate::capability::qwen_hybrid(args)
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let retained = self
             .requirements
             .execution()
             .shared_component_definition()
             .ok_or_else(|| {
-                ReplicatedTextDispatchError::Architecture(
+                PreparedExecutionError::Architecture(
                     "composite selection has no retained definition".into(),
                 )
             })?;
@@ -8522,7 +8463,7 @@ where
             .has_transform
             .then(|| qwen_hybrid_composite_with_formats(args, self.source_linear_formats.clone()))
             .transpose()
-            .map_err(ReplicatedTextDispatchError::Architecture)?
+            .map_err(PreparedExecutionError::architecture)?
             .map(|args| {
                 let definition =
                     crate::qwen::hybrid::project_conditional_parameters(&args, &retained)?;
@@ -8533,20 +8474,20 @@ where
                 )
             })
             .transpose()
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
         let target = qwen_hybrid_composite_with_formats(args, self.target_linear_formats.clone())
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let effective_model_type = target.text.model_type.clone();
         let cache_identity =
             crate::qwen::hybrid::conditional_prompt_cache_architecture_fingerprint(&target);
         let definition = executable_component(self.selected.execution())
-            .map_err(ReplicatedTextDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let architecture = crate::qwen::hybrid::ConditionalKernel::<B>::from_definition(
             target,
             definition,
             self.context,
         )
-        .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
         self.visit(
             architecture,
             source,
@@ -8565,7 +8506,7 @@ pub fn visit_composite_prediction_target_text_architecture<B, S, M, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, ReplicatedTextDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_core::SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -8593,10 +8534,10 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| ReplicatedTextDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let retained = requirements.inspection.clone();
     let config = composite_config(retained.architecture_plan())
-        .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?
+        .map_err(PreparedExecutionError::architecture)?
         .ok_or(ReplicatedTextIneligibility::Unrelated)?;
     let source_linear_formats = requirements.execution().native_matrix_formats();
     let target_linear_formats = selected
@@ -8620,8 +8561,7 @@ where
                         $model_type,
                         $cache_identity,
                         context,
-                    )
-                    .map_err(ReplicatedTextDispatchError::Architecture)?;
+                    )?;
                     visit_composite_prediction_target_architecture(
                         prepared, extension, store, visitor,
                     )
@@ -8640,8 +8580,7 @@ where
                         $model_type,
                         $cache_identity,
                         context,
-                    )
-                    .map_err(ReplicatedTextDispatchError::Architecture)?;
+                    )?;
                     visit_routed_composite_prediction_target_architecture(
                         prepared, extension, store, visitor,
                     )
@@ -8651,20 +8590,20 @@ where
     }
     match config {
         CompositeConfig::Inkling(args) => {
-            let capability = crate::capability::inkling(args)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            let capability =
+                crate::capability::inkling(args).map_err(PreparedExecutionError::architecture)?;
             let parent_definition = requirements
                 .execution()
                 .shared_component_definition()
                 .ok_or_else(|| {
-                    ReplicatedTextDispatchError::Architecture(
+                    PreparedExecutionError::Architecture(
                         "composite selection has no retained definition".into(),
                     )
                 })?;
             let source = has_transform
                 .then(|| crate::inkling::with_checkpoint_formats(args, source_formats))
                 .transpose()
-                .map_err(ReplicatedTextDispatchError::Architecture)?
+                .map_err(PreparedExecutionError::architecture)?
                 .map(|args| {
                     let definition =
                         crate::inkling::model::project_parameters(&args, &parent_definition)?;
@@ -8672,19 +8611,17 @@ where
                         .and_then(crate::inkling::InklingKernel::into_model)
                 })
                 .transpose()
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let target = crate::inkling::with_checkpoint_formats(args, target_formats)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = target.model_type.clone();
             let cache_identity = target.architecture_fingerprint();
             let definition = executable_component(selected.execution())
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let architecture =
                 crate::inkling::InklingKernel::<B>::from_definition(target, definition, context)
                     .and_then(crate::inkling::InklingKernel::into_model)
-                    .map_err(|error| {
-                        ReplicatedTextDispatchError::Architecture(error.to_string())
-                    })?;
+                    .map_err(PreparedExecutionError::mechanism)?;
             visit_constructed_prediction_target!(
                 architecture,
                 source,
@@ -8695,19 +8632,19 @@ where
         }
         CompositeConfig::QwenHybrid(args) => {
             let capability = crate::capability::qwen_hybrid(args)
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             let retained = requirements
                 .execution()
                 .shared_component_definition()
                 .ok_or_else(|| {
-                    ReplicatedTextDispatchError::Architecture(
+                    PreparedExecutionError::Architecture(
                         "composite selection has no retained definition".into(),
                     )
                 })?;
             let source = has_transform
                 .then(|| qwen_hybrid_composite_with_formats(args, source_linear_formats))
                 .transpose()
-                .map_err(ReplicatedTextDispatchError::Architecture)?
+                .map_err(PreparedExecutionError::architecture)?
                 .map(|args| {
                     let definition =
                         crate::qwen::hybrid::project_conditional_parameters(&args, &retained)?;
@@ -8716,18 +8653,18 @@ where
                     )
                 })
                 .transpose()
-                .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+                .map_err(PreparedExecutionError::mechanism)?;
             let target = qwen_hybrid_composite_with_formats(args, target_linear_formats)
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = target.text.model_type.clone();
             let cache_identity =
                 crate::qwen::hybrid::conditional_prompt_cache_architecture_fingerprint(&target);
             let definition = executable_component(selected.execution())
-                .map_err(ReplicatedTextDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let architecture = crate::qwen::hybrid::ConditionalKernel::<B>::from_definition(
                 target, definition, context,
             )
-            .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::mechanism)?;
             visit_constructed_prediction_target!(
                 architecture,
                 source,
@@ -8740,7 +8677,7 @@ where
         | CompositeConfig::Diffusion(_)
         | CompositeConfig::Gemma4(_)
         | CompositeConfig::Muse(_)
-        | CompositeConfig::QwenVl(_) => Err(ReplicatedTextDispatchError::Architecture(
+        | CompositeConfig::QwenVl(_) => Err(PreparedExecutionError::Architecture(
             "composite architecture does not admit an embedded prediction extension".into(),
         )),
     }
@@ -8870,43 +8807,40 @@ pub fn dispatch_replicated_text_execution_class<D>(
     topology: Option<oi_kit_inference_core::topology::ParallelTopology>,
     image_composite: bool,
     dispatcher: D,
-) -> Result<
-    SelectedReplicatedTextExecution<D::Replicated, D::Routed, D::Composite>,
-    ReplicatedTextDispatchError<D::Error>,
->
+) -> Result<SelectedReplicatedTextExecution<D::Replicated, D::Routed, D::Composite>, D::Error>
 where
     D: ReplicatedTextExecutionClassDispatcher,
+    D::Error: From<ReplicatedTextRequirementsError>,
 {
     if topology.is_some_and(|topology| !topology.is_replicated()) {
-        return Err(ReplicatedTextDispatchError::Architecture(
+        return Err(ReplicatedTextRequirementsError::InvalidArchitecture(
             "non-replicated topology requires partitioned admission".into(),
-        ));
+        )
+        .into());
     }
     let class = if image_composite {
         composite_text_requirements(inspection).map(ReplicatedTextExecutionClass::Composite)
     } else {
         replicated_text_execution_class(inspection)
-    }
-    .map_err(|error| ReplicatedTextDispatchError::Architecture(error.to_string()))?;
+    }?;
     match class {
         ReplicatedTextExecutionClass::Replicated(requirements) => dispatcher
             .replicated(requirements)
             .map(|selected| SelectedReplicatedTextExecution {
                 kind: SelectedReplicatedTextExecutionKind::Replicated(selected),
-            })
-            .map_err(ReplicatedTextDispatchError::Backend),
-        ReplicatedTextExecutionClass::Routed(requirements) => dispatcher
-            .routed(requirements)
-            .map(|selected| SelectedReplicatedTextExecution {
-                kind: SelectedReplicatedTextExecutionKind::Routed(selected),
-            })
-            .map_err(ReplicatedTextDispatchError::Backend),
+            }),
+        ReplicatedTextExecutionClass::Routed(requirements) => {
+            dispatcher
+                .routed(requirements)
+                .map(|selected| SelectedReplicatedTextExecution {
+                    kind: SelectedReplicatedTextExecutionKind::Routed(selected),
+                })
+        }
         ReplicatedTextExecutionClass::Composite(requirements) => dispatcher
             .composite(requirements)
             .map(|selected| SelectedReplicatedTextExecution {
                 kind: SelectedReplicatedTextExecutionKind::Composite(selected),
-            })
-            .map_err(ReplicatedTextDispatchError::Backend),
+            }),
     }
 }
 

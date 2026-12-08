@@ -1,5 +1,6 @@
 //! Architecture-owned admission and typed handoff for partitioned execution.
 
+use oi_kit_inference_runtime::executable_binding::PreparedExecutionError;
 mod deepseek_dense;
 mod diffusion;
 mod nemotron_labs_diffusion;
@@ -2466,17 +2467,6 @@ impl<A, R, Q, G, W> PreparedPartitionedAdmission<A, R, Q, G, W> {
     }
 }
 
-/// Failure while a typed architecture is paired with an admitted partition.
-#[derive(Debug, thiserror::Error)]
-pub enum PartitionedDispatchError<E> {
-    /// The concrete architecture or partition disagreed with admission.
-    #[error("invalid selected architecture partition: {0}")]
-    Architecture(String),
-    /// The generic partition constructor rejected the typed handoff.
-    #[error("partitioned architecture binding failed: {0}")]
-    Visitor(E),
-}
-
 pub(crate) fn prepare_partitioned<B, S, A, R, Q, G, W>(
     architecture: A,
     selected: SelectedPartitionedAdmission<R, Q>,
@@ -2701,8 +2691,8 @@ impl TextRequirements for CompositeTextRequirements {
 }
 
 pub use oi_kit_inference_runtime::executable_binding::dense_partition::{
-    DenseDecoderPartitionedDispatchError, PartitionedArchitectureVisitor,
-    PartitionedPredictionTargetVisitor, PreparedPartitionedArchitecture,
+    PartitionedArchitectureVisitor, PartitionedPredictionTargetVisitor,
+    PreparedPartitionedArchitecture,
 };
 
 fn prepare_dense_partition_binding<B, A, G, W>(
@@ -2771,7 +2761,7 @@ fn visit_dense_decoder_partitioned_architecture_internal<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -2783,9 +2773,9 @@ where
     V: PartitionedArchitectureVisitor<B, S>,
 {
     let expected = crate::replicated_text::replicated_text_requirements(inspection)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     if &expected != selected.requirements().execution() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "partitioned admission belongs to a different architecture or artifact".into(),
         ));
     }
@@ -2794,7 +2784,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     match (
         inspection
             .architecture_plan()
@@ -2832,29 +2822,25 @@ where
                 .uses_weight_transform()
                 .then(|| crate::replicated_text::source_nanbeige_args(args, selected.base()))
                 .transpose()
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let selected_args =
                 crate::replicated_text::selected_nanbeige_args(args, selected.base())
-                    .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let admitted = inspection
                 .architecture_plan()
                 .dense_declaration()
                 .ok_or_else(|| {
-                    DenseDecoderPartitionedDispatchError::Architecture(
-                        "missing admitted dense scopes".into(),
-                    )
+                    PreparedExecutionError::Architecture("missing admitted dense scopes".into())
                 })?;
             let dense_scopes = crate::replicated_text::DecoderConstructionScopes {
                 source: std::sync::Arc::clone(admitted),
                 selected: std::sync::Arc::new(
                     crate::nanbeige::project_declaration_formats(admitted, args, &selected_args)
-                        .map_err(|e| {
-                            DenseDecoderPartitionedDispatchError::Architecture(e.to_string())
-                        })?,
+                        .map_err(PreparedExecutionError::mechanism)?,
                 ),
             };
             let estimate = crate::capability::nanbeige(&selected_args, &dense_scopes.selected)
-                .map_err(|e| DenseDecoderPartitionedDispatchError::Architecture(e.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             prepare_dense_decoder_partition::<B, S, _, crate::decoder::DenseBlockFactory, V>(
                 "nanbeige".into(),
                 selected_args,
@@ -2874,24 +2860,20 @@ where
                 .uses_weight_transform()
                 .then(|| crate::replicated_text::source_gemma2_args(args, selected.base()))
                 .transpose()
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let selected_args = crate::replicated_text::selected_gemma2_args(args, selected.base())
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
 
             let admitted = inspection
                 .architecture_plan()
                 .dense_declaration()
                 .ok_or_else(|| {
-                    DenseDecoderPartitionedDispatchError::Architecture(
-                        "missing admitted dense scopes".into(),
-                    )
+                    PreparedExecutionError::Architecture("missing admitted dense scopes".into())
                 })?;
             let dense_scopes = crate::replicated_text::DecoderConstructionScopes {
                 selected: std::sync::Arc::new(
                     crate::gemma2::project_declaration_formats(admitted, args, &selected_args)
-                        .map_err(|error| {
-                            DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                        })?,
+                        .map_err(PreparedExecutionError::mechanism)?,
                 ),
                 source: std::sync::Arc::new(
                     crate::gemma2::project_declaration_formats(
@@ -2899,15 +2881,12 @@ where
                         args,
                         source_args.as_ref().unwrap_or(args),
                     )
-                    .map_err(|error| {
-                        DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                    })?,
+                    .map_err(PreparedExecutionError::mechanism)?,
                 ),
             };
             let capability_estimate =
-                crate::capability::gemma2(&selected_args, &dense_scopes.selected).map_err(
-                    |error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()),
-                )?;
+                crate::capability::gemma2(&selected_args, &dense_scopes.selected)
+                    .map_err(PreparedExecutionError::architecture)?;
             prepare_dense_decoder_partition::<B, S, _, crate::decoder::DenseBlockFactory, V>(
                 "gemma2".to_owned(),
                 selected_args,
@@ -2927,24 +2906,20 @@ where
                 .uses_weight_transform()
                 .then(|| crate::replicated_text::source_llama_args(args, selected.base()))
                 .transpose()
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let selected_args = crate::replicated_text::selected_llama_args(args, selected.base())
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
 
             let admitted = inspection
                 .architecture_plan()
                 .dense_declaration()
                 .ok_or_else(|| {
-                    DenseDecoderPartitionedDispatchError::Architecture(
-                        "missing admitted dense scopes".into(),
-                    )
+                    PreparedExecutionError::Architecture("missing admitted dense scopes".into())
                 })?;
             let dense_scopes = crate::replicated_text::DecoderConstructionScopes {
                 selected: std::sync::Arc::new(
                     crate::llama::project_declaration_formats(admitted, args, &selected_args)
-                        .map_err(|error| {
-                            DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                        })?,
+                        .map_err(PreparedExecutionError::mechanism)?,
                 ),
                 source: std::sync::Arc::new(
                     crate::llama::project_declaration_formats(
@@ -2952,15 +2927,12 @@ where
                         args,
                         source_args.as_ref().unwrap_or(args),
                     )
-                    .map_err(|error| {
-                        DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                    })?,
+                    .map_err(PreparedExecutionError::mechanism)?,
                 ),
             };
             let capability_estimate =
-                crate::capability::llama(&selected_args, &dense_scopes.selected).map_err(
-                    |error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()),
-                )?;
+                crate::capability::llama(&selected_args, &dense_scopes.selected)
+                    .map_err(PreparedExecutionError::architecture)?;
             prepare_dense_decoder_partition::<B, S, _, crate::decoder::DenseBlockFactory, V>(
                 selected_args.model_type.clone(),
                 selected_args,
@@ -2982,23 +2954,23 @@ where
                 .uses_weight_transform()
                 .then(|| crate::replicated_text::source_qwen_args(args, selected.base()))
                 .transpose()
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let selected_args = crate::replicated_text::selected_qwen_args(args, selected.base())
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_declaration = inspection
                 .architecture_plan()
                 .qwen_declaration(source_args.as_ref().unwrap_or(args))
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let declaration = inspection
                 .architecture_plan()
                 .qwen_declaration(&selected_args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let dense_scopes = crate::replicated_text::DecoderConstructionScopes {
                 source: source_declaration.common().clone(),
                 selected: declaration.common().clone(),
             };
             let capability_estimate = crate::capability::qwen(&declaration)
-                .map_err(|e| DenseDecoderPartitionedDispatchError::Architecture(e.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             prepare_dense_decoder_partition::<B, S, _, crate::qwen::QwenBlockFactory, V>(
                 selected_args.model_type.clone(),
                 selected_args,
@@ -3020,24 +2992,24 @@ where
                 .uses_weight_transform()
                 .then(|| crate::replicated_text::source_k2_horizon_args(args, selected.base()))
                 .transpose()
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let selected_args =
                 crate::replicated_text::selected_k2_horizon_args(args, selected.base())
-                    .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let source_declaration = inspection
                 .architecture_plan()
                 .k2_declaration(source_args.as_ref().unwrap_or(args))
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let declaration = inspection
                 .architecture_plan()
                 .k2_declaration(&selected_args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let dense_scopes = crate::replicated_text::DecoderConstructionScopes {
                 source: source_declaration.common().clone(),
                 selected: declaration.common().clone(),
             };
             let capability = crate::capability::k2_horizon(&declaration)
-                .map_err(|e| DenseDecoderPartitionedDispatchError::Architecture(e.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             prepare_dense_decoder_partition::<B, S, _, crate::k2_horizon::DenseBlockFactory, V>(
                 "k2_horizon".to_owned(),
                 selected_args,
@@ -3050,7 +3022,7 @@ where
                 capability,
             )
         }
-        _ => Err(DenseDecoderPartitionedDispatchError::Architecture(
+        _ => Err(PreparedExecutionError::Architecture(
             "partitioned architecture is not a supported dense decoder".into(),
         )),
     }
@@ -3069,7 +3041,7 @@ pub fn visit_resident_partitioned_architecture<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -3099,12 +3071,10 @@ where
         }
         _ => None,
     } {
-        let expected =
-            crate::replicated_text::replicated_text_requirements(inspection).map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+        let expected = crate::replicated_text::replicated_text_requirements(inspection)
+            .map_err(PreparedExecutionError::architecture)?;
         if &expected != selected.requirements().execution() {
-            return Err(DenseDecoderPartitionedDispatchError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "partitioned admission belongs to a different architecture or artifact".into(),
             ));
         }
@@ -3113,9 +3083,7 @@ where
             store.as_ref(),
             oi_kit_inference_runtime::SourceHandoffScope::Primary,
         )
-        .map_err(|handoff| {
-            DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string())
-        })?;
+        .map_err(PreparedExecutionError::architecture)?;
         return qwen_hybrid::prepare::<B, S, V>(args, selected, store, context, visitor);
     }
     if let Some(args) = match (safetensors, gguf) {
@@ -3123,12 +3091,10 @@ where
         | (None, Some(crate::configuration::GgufModelConfig::NemotronH(args))) => Some(args),
         _ => None,
     } {
-        let expected =
-            crate::replicated_text::replicated_text_requirements(inspection).map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+        let expected = crate::replicated_text::replicated_text_requirements(inspection)
+            .map_err(PreparedExecutionError::architecture)?;
         if &expected != selected.requirements().execution() {
-            return Err(DenseDecoderPartitionedDispatchError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "partitioned admission belongs to a different architecture or artifact".into(),
             ));
         }
@@ -3137,11 +3103,9 @@ where
             store.as_ref(),
             oi_kit_inference_runtime::SourceHandoffScope::Primary,
         )
-        .map_err(|handoff| {
-            DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string())
-        })?;
+        .map_err(PreparedExecutionError::architecture)?;
         let selected_args = crate::replicated_text::selected_nemotron_h_args(args, selected.base())
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_args = selected
             .base()
             .uses_weight_transform()
@@ -3150,10 +3114,10 @@ where
             inspection
                 .architecture_plan()
                 .nemotron_declaration(&selected_args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?
+                .map_err(PreparedExecutionError::architecture)?
                 .as_ref(),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         return prepare_nemotron_h_partition::<B, S, _>(
             inspection.architecture_plan(),
             selected_args.model_type.clone(),
@@ -3171,12 +3135,10 @@ where
         | (None, Some(crate::configuration::GgufModelConfig::KimiLinear(args))) => Some(args),
         _ => None,
     } {
-        let expected =
-            crate::replicated_text::replicated_text_requirements(inspection).map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+        let expected = crate::replicated_text::replicated_text_requirements(inspection)
+            .map_err(PreparedExecutionError::architecture)?;
         if &expected != selected.requirements().execution() {
-            return Err(DenseDecoderPartitionedDispatchError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "partitioned admission belongs to a different architecture or artifact".into(),
             ));
         }
@@ -3185,12 +3147,10 @@ where
             store.as_ref(),
             oi_kit_inference_runtime::SourceHandoffScope::Primary,
         )
-        .map_err(|handoff| {
-            DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string())
-        })?;
+        .map_err(PreparedExecutionError::architecture)?;
         let selected_args =
             crate::replicated_text::selected_kimi_linear_args(args, selected.base())
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
         let source_args = selected
             .base()
             .uses_weight_transform()
@@ -3199,10 +3159,10 @@ where
             inspection
                 .architecture_plan()
                 .kimi_declaration(&selected_args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?
+                .map_err(PreparedExecutionError::architecture)?
                 .as_ref(),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         return prepare_kimi_linear_partition::<B, S, V>(
             inspection.architecture_plan(),
             selected_args.model_type.clone(),
@@ -3222,12 +3182,10 @@ where
             None
         ) | (None, Some(crate::configuration::GgufModelConfig::Lfm3(_)))
     ) {
-        let expected =
-            crate::replicated_text::replicated_text_requirements(inspection).map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+        let expected = crate::replicated_text::replicated_text_requirements(inspection)
+            .map_err(PreparedExecutionError::architecture)?;
         if &expected != selected.requirements().execution() {
-            return Err(DenseDecoderPartitionedDispatchError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "partitioned admission belongs to a different architecture or artifact".into(),
             ));
         }
@@ -3236,16 +3194,14 @@ where
             store.as_ref(),
             oi_kit_inference_runtime::SourceHandoffScope::Primary,
         )
-        .map_err(|handoff| {
-            DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string())
-        })?;
+        .map_err(PreparedExecutionError::architecture)?;
         let args = match (safetensors, gguf) {
             (Some(crate::configuration::SafetensorsModelConfig::Lfm3(args)), None)
             | (None, Some(crate::configuration::GgufModelConfig::Lfm3(args))) => args,
             _ => unreachable!("LFM3 partitioned dispatch was classified above"),
         };
         let selected_args = crate::replicated_text::selected_lfm3_args(args, selected.base())
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_args = selected
             .base()
             .uses_weight_transform()
@@ -3254,10 +3210,10 @@ where
             inspection
                 .architecture_plan()
                 .lfm3_declaration(&selected_args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?
+                .map_err(PreparedExecutionError::architecture)?
                 .as_ref(),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         return prepare_lfm3_partition::<B, S, V>(
             inspection.architecture_plan(),
             selected_args.model_type.clone(),
@@ -3283,9 +3239,9 @@ where
         );
     }
     let expected = crate::replicated_text::replicated_text_requirements(inspection)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     if &expected != selected.requirements().execution() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "partitioned admission belongs to a different architecture or artifact".into(),
         ));
     }
@@ -3294,14 +3250,14 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = match (safetensors, gguf) {
         (Some(crate::configuration::SafetensorsModelConfig::Lfm2(args)), None)
         | (None, Some(crate::configuration::GgufModelConfig::Lfm2(args))) => args,
         _ => unreachable!("LFM2 partitioned dispatch was classified above"),
     };
     let selected_args = crate::replicated_text::selected_lfm2_args(args, selected.base())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let source_args = selected
         .base()
         .uses_weight_transform()
@@ -3310,10 +3266,10 @@ where
         inspection
             .architecture_plan()
             .lfm2_declaration(&selected_args)
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?
+            .map_err(PreparedExecutionError::architecture)?
             .as_ref(),
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     prepare_lfm2_partition::<B, S, V>(
         inspection.architecture_plan(),
         selected_args.model_type.clone(),
@@ -3338,7 +3294,7 @@ pub fn visit_resident_partitioned_prediction_target_architecture<B, S, M, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -3369,12 +3325,10 @@ where
         }
         _ => None,
     } {
-        let expected =
-            crate::replicated_text::replicated_text_requirements(inspection).map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+        let expected = crate::replicated_text::replicated_text_requirements(inspection)
+            .map_err(PreparedExecutionError::architecture)?;
         if &expected != selected.requirements().execution() {
-            return Err(DenseDecoderPartitionedDispatchError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "Qwen prediction target admission belongs to another artifact".into(),
             ));
         }
@@ -3383,16 +3337,14 @@ where
             store.as_ref(),
             oi_kit_inference_runtime::SourceHandoffScope::Primary,
         )
-        .map_err(|handoff| {
-            DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string())
-        })?;
+        .map_err(PreparedExecutionError::architecture)?;
         return qwen_hybrid::prepare_prediction::<B, S, M, V>(
             args, selected, extension, store, context, visitor,
         );
     }
 
     let extension = <crate::nemotron_h::PartitionedLayeredModel<B> as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let args = match (
         inspection
             .architecture_plan()
@@ -3406,15 +3358,15 @@ where
         (Some(crate::configuration::SafetensorsModelConfig::NemotronH(args)), None)
         | (None, Some(crate::configuration::GgufModelConfig::NemotronH(args))) => args,
         _ => {
-            return Err(DenseDecoderPartitionedDispatchError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "resident prediction target requires Nemotron-H".into(),
             ));
         }
     };
     let expected = crate::replicated_text::replicated_text_requirements(inspection)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     if &expected != selected.requirements().execution() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "partitioned admission belongs to a different architecture or artifact".into(),
         ));
     }
@@ -3423,9 +3375,9 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let selected_args = crate::replicated_text::selected_nemotron_h_args(args, selected.base())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let source_args = selected
         .base()
         .uses_weight_transform()
@@ -3434,10 +3386,10 @@ where
         inspection
             .architecture_plan()
             .nemotron_declaration(&selected_args)
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?
+            .map_err(PreparedExecutionError::architecture)?
             .as_ref(),
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     prepare_nemotron_h_partition::<B, S, _>(
         inspection.architecture_plan(),
         selected_args.model_type.clone(),
@@ -3464,7 +3416,6 @@ where
         + oi_kit_inference_runtime::RuntimeStateComponents<B>,
 {
     type Output;
-    type Error;
 
     fn visit(
         self,
@@ -3475,7 +3426,7 @@ where
             crate::nemotron_h::TargetBoundarySchema,
         >,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>;
+    ) -> Result<Self::Output, PreparedExecutionError>;
 }
 
 struct OrdinaryNemotronPartitionVisitor<V>(V);
@@ -3490,7 +3441,6 @@ where
     V: PartitionedArchitectureVisitor<B, S>,
 {
     type Output = V::Output;
-    type Error = V::Error;
 
     fn visit(
         self,
@@ -3501,7 +3451,7 @@ where
             crate::nemotron_h::TargetBoundarySchema,
         >,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error> {
+    ) -> Result<Self::Output, PreparedExecutionError> {
         self.0.visit(prepared, store)
     }
 }
@@ -3532,7 +3482,6 @@ where
     V: PartitionedPredictionTargetVisitor<B, S, M>,
 {
     type Output = V::Output;
-    type Error = V::Error;
 
     fn visit(
         self,
@@ -3543,7 +3492,7 @@ where
             crate::nemotron_h::TargetBoundarySchema,
         >,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error> {
+    ) -> Result<Self::Output, PreparedExecutionError> {
         self.visitor.visit(prepared, self.extension, store)
     }
 }
@@ -3562,7 +3511,7 @@ fn prepare_nemotron_h_partition<B, S, V>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -3574,7 +3523,7 @@ where
     V: NemotronPartitionVisitor<B, S>,
 {
     if selected_args.has_sparse_moe_layers() || selected_args.num_nextn_predict_layers != 0 {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "resident Nemotron-H requires a dense prediction-free target schedule".into(),
         ));
     }
@@ -3583,33 +3532,32 @@ where
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
+            PreparedExecutionError::Architecture(
                 "Nemotron-H selection has no retained definition".into(),
             )
         })?;
     let definition = crate::replicated_text::executable_component(selected.base())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let rank = selected.requirements().topology();
     let layout = derive_partitioned_local_layout(&parameters, rank)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "dense Nemotron-H must own exactly one execution group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "Nemotron-H admission names a different execution group".into(),
         ));
     }
     let declaration = architecture
         .nemotron_declaration(&selected_args)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let geometry =
-        crate::nemotron_h::partition_local_geometry(&declaration, &layout, owned.units()).map_err(
-            |error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()),
-        )?;
+        crate::nemotron_h::partition_local_geometry(&declaration, &layout, owned.units())
+            .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.complete_state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
     let partition = selected
@@ -3621,39 +3569,33 @@ where
             geometry,
             crate::nemotron_h::TargetBoundarySchema::from_declaration(&declaration),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let tasks = oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
         selected.materialization_tasks(),
         &parameters,
         &partition,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = source_args
         .map(|source_args| {
             let source_declaration = architecture
                 .nemotron_declaration(&source_args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_definition = retained
                 .project_parameters(source_declaration.definition().parameters().clone())
-                .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_parameters = source_definition.parameters().clone();
             let source_layout =
                 derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
-                    .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let source_geometry = crate::nemotron_h::partition_local_geometry(
                 &source_declaration,
                 &source_layout,
                 owned.units(),
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::architecture)?;
             if source_geometry.complete_state_layout() != &complete_state {
-                return Err(DenseDecoderPartitionedDispatchError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "Nemotron-H transform source changed rank-local state geometry".into(),
                 ));
             }
@@ -3666,18 +3608,14 @@ where
                     source_geometry,
                     crate::nemotron_h::TargetBoundarySchema::from_declaration(&source_declaration),
                 )
-                .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_architecture = crate::nemotron_h::NemotronKernel::<B>::from_partition(
                 source_declaration,
                 source_definition,
                 &source_partition,
                 context,
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::mechanism)?;
             Ok((source_architecture, source_layout))
         })
         .transpose()?;
@@ -3687,9 +3625,9 @@ where
         &partition,
         context,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     visitor
         .visit(
             prepare_dense_partition_binding(
@@ -3702,7 +3640,7 @@ where
             ),
             store,
         )
-        .map_err(DenseDecoderPartitionedDispatchError::Visitor)
+        .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3719,7 +3657,7 @@ fn prepare_kimi_linear_partition<B, S, V>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -3731,7 +3669,7 @@ where
     V: PartitionedArchitectureVisitor<B, S>,
 {
     if selected_args.has_sparse_moe_layers() || selected_args.num_nextn_predict_layers != 0 {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "resident Kimi Linear requires a dense prediction-free schedule".into(),
         ));
     }
@@ -3740,34 +3678,32 @@ where
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
+            PreparedExecutionError::Architecture(
                 "Kimi Linear selection has no retained definition".into(),
             )
         })?;
     let definition = crate::replicated_text::executable_component(selected.base())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let rank = selected.requirements().topology();
     let layout = derive_partitioned_local_layout(&parameters, rank)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "dense Kimi Linear must own exactly one execution group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "Kimi Linear admission names a different execution group".into(),
         ));
     }
     let declaration = architecture
         .kimi_declaration(&selected_args)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let geometry =
         crate::kimi_linear::partition_local_geometry(&declaration, &layout, owned.units())
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.complete_state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
     let partition = selected
@@ -3779,44 +3715,38 @@ where
             geometry,
             oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(selected_args.hidden_size),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let tasks = oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
         selected.materialization_tasks(),
         &parameters,
         &partition,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = source_args
         .map(|source_args| {
             let source_args = crate::kimi_linear::with_checkpoint_formats(
                 &source_args,
                 selected.base().requirements().native_quantized_formats(),
             )
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
             let source_declaration = architecture
                 .kimi_declaration(&source_args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_definition = retained
                 .project_parameters(source_declaration.definition().parameters().clone())
-                .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_parameters = source_definition.parameters().clone();
             let source_layout =
                 derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
-                    .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let source_geometry = crate::kimi_linear::partition_local_geometry(
                 &source_declaration,
                 &source_layout,
                 owned.units(),
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::architecture)?;
             if source_geometry.complete_state_layout() != &complete_state {
-                return Err(DenseDecoderPartitionedDispatchError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "Kimi Linear transform source changed rank-local state geometry".into(),
                 ));
             }
@@ -3831,18 +3761,14 @@ where
                         source_args.hidden_size,
                     ),
                 )
-                .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_architecture = crate::kimi_linear::KimiKernel::<B>::from_partition(
                 source_declaration,
                 source_definition,
                 &source_partition,
                 context,
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::mechanism)?;
             Ok((source_architecture, source_layout))
         })
         .transpose()?;
@@ -3852,9 +3778,9 @@ where
         &partition,
         context,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     visitor
         .visit(
             prepare_dense_partition_binding(
@@ -3867,7 +3793,7 @@ where
             ),
             store,
         )
-        .map_err(DenseDecoderPartitionedDispatchError::Visitor)
+        .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3884,7 +3810,7 @@ fn prepare_lfm2_partition<B, S, V>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -3894,7 +3820,7 @@ where
     V: PartitionedArchitectureVisitor<B, S>,
 {
     if selected_args.has_sparse_moe_layers() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "dense LFM2 parameter topology does not accept routed layers".into(),
         ));
     }
@@ -3903,31 +3829,29 @@ where
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
-                "LFM2 selection has no retained definition".into(),
-            )
+            PreparedExecutionError::Architecture("LFM2 selection has no retained definition".into())
         })?;
     let definition = crate::replicated_text::executable_component(selected.base())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let rank = selected.requirements().topology();
     let layout = derive_partitioned_local_layout(&parameters, rank)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "dense LFM2 must own exactly one execution group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "LFM2 admission names a different execution group".into(),
         ));
     }
     let declaration = architecture
         .lfm2_declaration(&selected_args)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let geometry = crate::lfm2::partition_local_geometry(&declaration, &layout, owned.units())
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.complete_state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
     let partition = selected
@@ -3939,44 +3863,38 @@ where
             geometry,
             oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(selected_args.hidden_size),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let tasks = oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
         selected.materialization_tasks(),
         &parameters,
         &partition,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = source_args
         .map(|source_args| {
             let source_args = crate::lfm2::with_checkpoint_formats(
                 &source_args,
                 selected.base().requirements().native_quantized_formats(),
             )
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
             let source_declaration = architecture
                 .lfm2_declaration(&source_args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_definition = retained
                 .project_parameters(source_declaration.definition().parameters().clone())
-                .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_parameters = source_definition.parameters().clone();
             let source_layout =
                 derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
-                    .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let source_geometry = crate::lfm2::partition_local_geometry(
                 &source_declaration,
                 &source_layout,
                 owned.units(),
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::architecture)?;
             if source_geometry.complete_state_layout() != &complete_state {
-                return Err(DenseDecoderPartitionedDispatchError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "LFM2 transform source changed rank-local state geometry".into(),
                 ));
             }
@@ -3991,32 +3909,28 @@ where
                         source_args.hidden_size,
                     ),
                 )
-                .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_architecture = crate::lfm2::Lfm2Kernel::<B>::from_partition(
                 source_declaration,
                 source_definition,
                 &source_partition,
                 context,
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::mechanism)?;
             Ok((source_architecture, source_layout))
         })
         .transpose()?;
     let architecture = crate::lfm2::Lfm2Kernel::<B>::from_partition(
         architecture
             .lfm2_declaration(&selected_args)
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?,
+            .map_err(PreparedExecutionError::architecture)?,
         definition,
         &partition,
         context,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     visitor
         .visit(
             prepare_dense_partition_binding(
@@ -4029,7 +3943,7 @@ where
             ),
             store,
         )
-        .map_err(DenseDecoderPartitionedDispatchError::Visitor)
+        .map_err(Into::into)
 }
 #[allow(clippy::too_many_arguments)]
 fn prepare_lfm3_partition<B, S, V>(
@@ -4045,7 +3959,7 @@ fn prepare_lfm3_partition<B, S, V>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -4059,31 +3973,29 @@ where
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
-                "LFM3 selection has no retained definition".into(),
-            )
+            PreparedExecutionError::Architecture("LFM3 selection has no retained definition".into())
         })?;
     let definition = crate::replicated_text::executable_component(selected.base())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let rank = selected.requirements().topology();
     let layout = derive_partitioned_local_layout(&parameters, rank)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "dense LFM3 must own exactly one execution group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "LFM3 admission names a different execution group".into(),
         ));
     }
     let declaration = architecture
         .lfm3_declaration(&selected_args)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let geometry = crate::lfm3::partition_local_geometry(&declaration, &layout, owned.units())
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.complete_state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
     let partition = selected
@@ -4095,44 +4007,38 @@ where
             geometry,
             oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(selected_args.hidden_size),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let tasks = oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
         selected.materialization_tasks(),
         &parameters,
         &partition,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = source_args
         .map(|source_args| {
             let source_args = crate::lfm3::with_checkpoint_formats(
                 &source_args,
                 selected.base().requirements().native_quantized_formats(),
             )
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
             let source_declaration = architecture
                 .lfm3_declaration(&source_args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_definition = retained
                 .project_parameters(source_declaration.definition().parameters().clone())
-                .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_parameters = source_definition.parameters().clone();
             let source_layout =
                 derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
-                    .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let source_geometry = crate::lfm3::partition_local_geometry(
                 &source_declaration,
                 &source_layout,
                 owned.units(),
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::architecture)?;
             if source_geometry.complete_state_layout() != &complete_state {
-                return Err(DenseDecoderPartitionedDispatchError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "LFM3 transform source changed rank-local state geometry".into(),
                 ));
             }
@@ -4147,32 +4053,28 @@ where
                         source_args.hidden_size,
                     ),
                 )
-                .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_architecture = crate::lfm3::Lfm3Kernel::<B>::from_partition(
                 source_declaration,
                 source_definition,
                 &source_partition,
                 context,
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::mechanism)?;
             Ok((source_architecture, source_layout))
         })
         .transpose()?;
     let architecture = crate::lfm3::Lfm3Kernel::<B>::from_partition(
         architecture
             .lfm3_declaration(&selected_args)
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?,
+            .map_err(PreparedExecutionError::architecture)?,
         definition,
         &partition,
         context,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     visitor
         .visit(
             prepare_dense_partition_binding(
@@ -4185,7 +4087,7 @@ where
             ),
             store,
         )
-        .map_err(DenseDecoderPartitionedDispatchError::Visitor)
+        .map_err(Into::into)
 }
 
 fn prepare_dense_decoder_partition<B, S, C, P, V>(
@@ -4201,7 +4103,7 @@ fn prepare_dense_decoder_partition<B, S, C, P, V>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -4214,18 +4116,18 @@ where
     V: PartitionedArchitectureVisitor<B, S>,
 {
     let definition = crate::replicated_text::executable_component(selected.base())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters();
     let rank = selected.requirements().topology();
     let layout = derive_partitioned_local_layout(parameters, rank)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "dense decoder must own exactly one execution group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TEXT_DECODER_EXECUTION_GROUP {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "dense-decoder admission names a different execution group".into(),
         ));
     }
@@ -4236,7 +4138,7 @@ where
         &layout,
         owned.units(),
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.complete_state_layout().clone();
     let state_plan = definition.state_partition_plan();
     let partition = selected
@@ -4248,13 +4150,13 @@ where
             geometry,
             oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(selected_args.hidden_size()),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let tasks = oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
         selected.materialization_tasks(),
         parameters,
         &partition,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = source_args
         .map(|source_args| {
             let source_definition = selected
@@ -4262,16 +4164,14 @@ where
                 .requirements()
                 .shared_component_definition()
                 .ok_or_else(|| {
-                    DenseDecoderPartitionedDispatchError::Architecture(
+                    PreparedExecutionError::Architecture(
                         "decoder selection has no retained source definition".into(),
                     )
                 })?;
             let source_parameters = source_definition.parameters();
             let source_layout =
                 derive_partitioned_transform_source_layout(source_parameters, parameters, rank)
-                    .map_err(|error| {
-                        DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                    })?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let source_geometry = crate::decoder::partition_local_geometry(
                 &source_args,
                 dense_scopes.source.as_ref(),
@@ -4279,11 +4179,9 @@ where
                 &source_layout,
                 owned.units(),
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::architecture)?;
             if source_geometry.complete_state_layout() != &complete_state {
-                return Err(DenseDecoderPartitionedDispatchError::Architecture(
+                return Err(PreparedExecutionError::Architecture(
                     "source and target transform state geometry differs before local construction"
                         .into(),
                 ));
@@ -4299,17 +4197,13 @@ where
                         source_args.hidden_size(),
                     ),
                 )
-                .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             partition
                 .validate_transform_parameter_owners(
                     &source_partition,
                     tasks.iter().map(|task| task.name()),
                 )
-                .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?;
+                .map_err(PreparedExecutionError::architecture)?;
             let source_architecture = crate::decoder::DecoderKernel::<B, C, P>::from_partition(
                 source_args,
                 source_definition,
@@ -4318,9 +4212,7 @@ where
                 &source_partition,
                 context,
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::mechanism)?;
             Ok((source_architecture, source_layout))
         })
         .transpose()?;
@@ -4332,9 +4224,9 @@ where
         &partition,
         context,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     visitor
         .visit(
             prepare_dense_partition_binding(
@@ -4347,7 +4239,7 @@ where
             ),
             store,
         )
-        .map_err(DenseDecoderPartitionedDispatchError::Visitor)
+        .map_err(Into::into)
 }
 
 /// Returns whether the normalized architecture has an exact partition constructor.
@@ -4567,7 +4459,7 @@ pub fn visit_routed_partitioned_production<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -4588,7 +4480,7 @@ where
     } else {
         crate::routed_text::routed_text_requirements(inspection)
     }
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     if inspection.architecture_plan().model_kind() == crate::ModelKind::Inkling2Loop {
         expected = expected
             .with_inkling2_pipeline_boundaries(
@@ -4596,12 +4488,10 @@ where
                 selected.requirements().activation_dtype(),
                 selected.requirements().topology().pipeline_parallel_size(),
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::mechanism)?;
     }
     if &expected != selected.requirements().execution() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "routed partition admission belongs to a different architecture or artifact".into(),
         ));
     }
@@ -4610,26 +4500,29 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     if inspection.architecture_plan().model_kind() == crate::ModelKind::Inkling2Loop {
-        let fail = |reason: String| DenseDecoderPartitionedDispatchError::Architecture(reason);
         let rank = selected.requirements().topology();
         let (text, _) = inspection
             .architecture_plan()
             .inkling2_decoder_geometry()
-            .ok_or_else(|| fail("missing admitted Inkling 2 decoder geometry".into()))?;
+            .ok_or_else(|| {
+                PreparedExecutionError::architecture("missing admitted Inkling 2 decoder geometry")
+            })?;
         let expert_partitions = text.expert_tensor_partitions(rank.tensor_parallel_size());
         let bank = selected
             .base()
             .bank(oi_kit_inference_runtime::RoutedBankId::new(0))
             .and_then(|bank| bank.plan().gated())
-            .ok_or_else(|| fail("Inkling 2 has no selected gated expert bank".into()))?;
+            .ok_or_else(|| {
+                PreparedExecutionError::architecture("Inkling 2 has no selected gated expert bank")
+            })?;
         let plan = crate::ExpertRealizationPlan::balanced(
             bank.global_expert_count(),
             rank,
             bank.unit_specs().clone(),
         )
-        .map_err(|error| fail(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let local_experts = plan.local_global_group_indices().len();
         let plan = plan
             .try_map_unit_specs(|spec| {
@@ -4640,7 +4533,7 @@ where
                 )
                 .map_err(|error| error.to_string())
             })
-            .map_err(fail)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let (component, partition, parameters) =
             crate::inkling2_loop::prepare_selected_partition::<B>(
                 inspection,
@@ -4648,9 +4541,9 @@ where
                 local_experts,
                 store.clone(),
                 context,
-            )
-            .map_err(fail)?;
-        let layout = derive_partitioned_local_layout(&parameters, rank).map_err(fail)?;
+            )?;
+        let layout = derive_partitioned_local_layout(&parameters, rank)
+            .map_err(PreparedExecutionError::architecture)?;
         let capability = crate::capability::inkling2_loop_with_modalities(
             text,
             oi_kit_inference_core::InputModalities {
@@ -4658,7 +4551,7 @@ where
                 ..oi_kit_inference_core::InputModalities::TEXT
             },
         )
-        .map_err(|error| fail(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let ingress = selected.ingress().cloned();
         return prepare_family_routed_partition::<B, S, _, _, _, _>(
             component,
@@ -4714,13 +4607,13 @@ where
         {
             let args =
                 crate::replicated_text::selected_k2_horizon_args(args, selected.base().text())
-                    .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let declaration = inspection
                 .architecture_plan()
                 .k2_declaration(&args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                .map_err(PreparedExecutionError::architecture)?;
             let capability = crate::capability::k2_horizon(&declaration)
-                .map_err(|e| DenseDecoderPartitionedDispatchError::Architecture(e.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
             prepare_routed_decoder_partition::<B, S, _, crate::k2_horizon::BlockFactory, V>(
                 args.model_type.clone(),
                 declaration.common().clone(),
@@ -4739,14 +4632,13 @@ where
         {
             let selected_args =
                 crate::replicated_text::selected_qwen_args(args, selected.base().text())
-                    .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let declaration = inspection
                 .architecture_plan()
                 .qwen_declaration(&selected_args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
-            let capability = crate::capability::qwen(&declaration).map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+                .map_err(PreparedExecutionError::architecture)?;
+            let capability = crate::capability::qwen(&declaration)
+                .map_err(PreparedExecutionError::architecture)?;
             prepare_routed_decoder_partition::<B, S, _, crate::qwen::RoutedQwenBlockFactory, V>(
                 selected_args.model_type.clone(),
                 declaration.common().clone(),
@@ -4763,14 +4655,13 @@ where
         | (None, Some(crate::configuration::GgufModelConfig::GptOss(args))) => {
             let selected_args =
                 crate::replicated_text::selected_gpt_oss_args(args, selected.base().text())
-                    .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let declaration = inspection
                 .architecture_plan()
                 .gpt_oss_declaration(&selected_args)
-                .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
-            let capability = crate::capability::gpt_oss(&declaration).map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+                .map_err(PreparedExecutionError::architecture)?;
+            let capability = crate::capability::gpt_oss(&declaration)
+                .map_err(PreparedExecutionError::architecture)?;
             prepare_routed_decoder_partition::<B, S, _, crate::gpt_oss::GptOssBlockFactory, V>(
                 selected_args.model_type.clone(),
                 declaration.common().clone(),
@@ -4789,17 +4680,15 @@ where
         {
             let selected_args =
                 crate::replicated_text::selected_lfm2_args(args, selected.base().text())
-                    .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let capability = crate::capability::lfm2(
                 inspection
                     .architecture_plan()
                     .lfm2_declaration(&selected_args)
-                    .map_err(DenseDecoderPartitionedDispatchError::Architecture)?
+                    .map_err(PreparedExecutionError::architecture)?
                     .as_ref(),
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::architecture)?;
             prepare_lfm2_routed_partition::<B, S, V>(
                 inspection.architecture_plan(),
                 selected_args.model_type.clone(),
@@ -4818,17 +4707,15 @@ where
         {
             let selected_args =
                 crate::replicated_text::selected_kimi_linear_args(args, selected.base().text())
-                    .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+                    .map_err(PreparedExecutionError::architecture)?;
             let capability = crate::capability::kimi_linear(
                 inspection
                     .architecture_plan()
                     .kimi_declaration(&selected_args)
-                    .map_err(DenseDecoderPartitionedDispatchError::Architecture)?
+                    .map_err(PreparedExecutionError::architecture)?
                     .as_ref(),
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+            .map_err(PreparedExecutionError::architecture)?;
             prepare_kimi_linear_routed_partition::<B, S, V>(
                 inspection.architecture_plan(),
                 selected_args.model_type.clone(),
@@ -4847,10 +4734,9 @@ where
         {
             let selected_args =
                 crate::replicated_text::selected_deepseek_v3_args(args, selected.base().text())
-                    .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
-            let capability = crate::capability::deepseek_v3(&selected_args).map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+                    .map_err(PreparedExecutionError::architecture)?;
+            let capability = crate::capability::deepseek_v3(&selected_args)
+                .map_err(PreparedExecutionError::architecture)?;
             prepare_deepseek_v3_routed_partition::<B, S, _>(
                 selected_args.model_type.clone(),
                 selected_args,
@@ -4861,7 +4747,7 @@ where
                 capability,
             )
         }
-        _ => Err(DenseDecoderPartitionedDispatchError::Architecture(
+        _ => Err(PreparedExecutionError::Architecture(
             "routed partition architecture has no gated-product partition constructor".into(),
         )),
     }
@@ -4874,7 +4760,7 @@ pub fn visit_pooling_routed_partitioned_production<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -4884,9 +4770,9 @@ where
     V: RoutedPartitionedProductionVisitor<B, S, crate::SelectedRoutedBank>,
 {
     let expected = crate::routed_text::routed_text_requirements(inspection)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     if &expected != selected.requirements().execution() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V4 routed admission belongs to a different artifact".into(),
         ));
     }
@@ -4895,26 +4781,26 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let Some(crate::configuration::SafetensorsModelConfig::DeepSeekV4(args)) = inspection
         .architecture_plan()
         .safetensors_architecture()
         .map(|plan| plan.model())
     else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V4 routed production requires indexed SafeTensors".into(),
         ));
     };
     if args.num_nextn_predict_layers != 0 {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V4 routed target still contains prediction units".into(),
         ));
     }
     let selected_args =
         crate::replicated_text::selected_deepseek_v4_args(args, selected.base().text())
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
     let capability = crate::capability::deepseek_v4(&selected_args)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     prepare_deepseek_v4_routed_partition::<B, S, _>(
         selected_args.model_type.clone(),
         selected_args,
@@ -4934,7 +4820,7 @@ pub fn visit_pooling_routed_partitioned_prediction_target_production<B, S, M, V>
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -4946,11 +4832,11 @@ where
     V: RoutedPartitionedPredictionTargetProductionVisitor<B, S, M, crate::SelectedRoutedBank>,
 {
     let extension = <crate::deepseek::v4::Model<B> as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let expected = crate::routed_text::routed_text_requirements(inspection)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     if &expected != selected.requirements().execution() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V4 routed admission belongs to a different artifact".into(),
         ));
     }
@@ -4959,21 +4845,21 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let Some(crate::configuration::SafetensorsModelConfig::DeepSeekV4(args)) = inspection
         .architecture_plan()
         .safetensors_architecture()
         .map(|plan| plan.model())
     else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V4 routed production requires indexed SafeTensors".into(),
         ));
     };
     let selected_args =
         crate::replicated_text::selected_deepseek_v4_args(args, selected.base().text())
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
     let capability = crate::capability::deepseek_v4(&selected_args)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     prepare_deepseek_v4_routed_partition::<B, S, _>(
         selected_args.model_type.clone(),
         selected_args,
@@ -4997,7 +4883,7 @@ pub fn visit_routed_partitioned_prediction_target_production<B, S, M, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -5028,12 +4914,10 @@ where
         }
         _ => None,
     } {
-        let expected =
-            crate::routed_text::routed_text_requirements(inspection).map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?;
+        let expected = crate::routed_text::routed_text_requirements(inspection)
+            .map_err(PreparedExecutionError::architecture)?;
         if &expected != selected.requirements().execution() {
-            return Err(DenseDecoderPartitionedDispatchError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "Qwen prediction target admission belongs to another artifact".into(),
             ));
         }
@@ -5042,11 +4926,9 @@ where
             store.as_ref(),
             oi_kit_inference_runtime::SourceHandoffScope::Primary,
         )
-        .map_err(|handoff| {
-            DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string())
-        })?;
+        .map_err(PreparedExecutionError::architecture)?;
         let extension = <crate::qwen::hybrid::LayeredModel<B> as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension)
-            .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         return qwen_hybrid::prepare_routed::<B, S, _>(
             args,
             selected,
@@ -5061,11 +4943,11 @@ where
     }
 
     let extension = <crate::deepseek::v3::Model<B> as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let expected = crate::routed_text::routed_text_requirements(inspection)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     if &expected != selected.requirements().execution() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V3 routed admission belongs to a different artifact".into(),
         ));
     }
@@ -5074,7 +4956,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = match (
         inspection
             .architecture_plan()
@@ -5088,16 +4970,16 @@ where
         (Some(crate::configuration::SafetensorsModelConfig::DeepSeekV3(args)), None)
         | (None, Some(crate::configuration::GgufModelConfig::DeepSeekV3(args))) => args,
         _ => {
-            return Err(DenseDecoderPartitionedDispatchError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "routed prediction target requires DeepSeek-V3".into(),
             ));
         }
     };
     let selected_args =
         crate::replicated_text::selected_deepseek_v3_args(args, selected.base().text())
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
     let capability = crate::capability::deepseek_v3(&selected_args)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     prepare_deepseek_v3_routed_partition::<B, S, _>(
         selected_args.model_type.clone(),
         selected_args,
@@ -5124,7 +5006,7 @@ pub fn visit_relu2_routed_partitioned_production<B, S, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -5134,9 +5016,9 @@ where
     V: RoutedPartitionedProductionVisitor<B, S, crate::SelectedRoutedBank>,
 {
     let expected = crate::routed_text::routed_text_requirements(inspection)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     if &expected != selected.requirements().execution() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "ReLU-squared routed admission belongs to a different architecture or artifact".into(),
         ));
     }
@@ -5145,7 +5027,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = match (
         inspection
             .architecture_plan()
@@ -5159,13 +5041,13 @@ where
         (Some(crate::configuration::SafetensorsModelConfig::NemotronH(args)), None)
         | (None, Some(crate::configuration::GgufModelConfig::NemotronH(args))) => args,
         _ => {
-            return Err(DenseDecoderPartitionedDispatchError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "ReLU-squared partition production requires Nemotron-H".into(),
             ));
         }
     };
     if args.num_nextn_predict_layers != 0 || !args.has_sparse_moe_layers() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "ReLU-squared partition production requires prediction-free sparse Nemotron-H".into(),
         ));
     }
@@ -5177,21 +5059,21 @@ where
         .relu2()
         .is_none()
     {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "Nemotron-H selected a non-ReLU-squared expert equation".into(),
         ));
     }
     let selected_args =
         crate::replicated_text::selected_nemotron_h_args(args, selected.base().text())
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
     let capability_estimate = crate::capability::nemotron_h(
         inspection
             .architecture_plan()
             .nemotron_declaration(&selected_args)
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?
+            .map_err(PreparedExecutionError::architecture)?
             .as_ref(),
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     prepare_nemotron_h_routed_partition::<B, S, _>(
         inspection.architecture_plan(),
         selected_args.model_type.clone(),
@@ -5213,7 +5095,7 @@ pub fn visit_relu2_routed_partitioned_prediction_target_production<B, S, M, V>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -5226,11 +5108,11 @@ where
     V: RoutedPartitionedPredictionTargetProductionVisitor<B, S, M, crate::SelectedRoutedBank>,
 {
     let extension = <crate::nemotron_h::PartitionedLayeredModel<B> as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let expected = crate::routed_text::routed_text_requirements(inspection)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     if &expected != selected.requirements().execution() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "ReLU-squared routed prediction admission belongs to a different artifact".into(),
         ));
     }
@@ -5239,7 +5121,7 @@ where
         store.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|handoff| DenseDecoderPartitionedDispatchError::Architecture(handoff.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let args = match (
         inspection
             .architecture_plan()
@@ -5253,7 +5135,7 @@ where
         (Some(crate::configuration::SafetensorsModelConfig::NemotronH(args)), None)
         | (None, Some(crate::configuration::GgufModelConfig::NemotronH(args))) => args,
         _ => {
-            return Err(DenseDecoderPartitionedDispatchError::Architecture(
+            return Err(PreparedExecutionError::Architecture(
                 "ReLU-squared routed prediction requires Nemotron-H".into(),
             ));
         }
@@ -5261,21 +5143,21 @@ where
     // The retained target inspection excludes prediction units; the paired
     // extension above owns their depth, parameters and mutable state.
     if !args.has_sparse_moe_layers() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "ReLU-squared routed prediction requires a sparse Nemotron-H target".into(),
         ));
     }
     let selected_args =
         crate::replicated_text::selected_nemotron_h_args(args, selected.base().text())
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
     let capability_estimate = crate::capability::nemotron_h(
         inspection
             .architecture_plan()
             .nemotron_declaration(&selected_args)
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?
+            .map_err(PreparedExecutionError::architecture)?
             .as_ref(),
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     prepare_nemotron_h_routed_partition::<B, S, _>(
         inspection.architecture_plan(),
         selected_args.model_type.clone(),
@@ -5309,7 +5191,7 @@ fn prepare_routed_decoder_partition<B, S, C, P, V>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -5322,18 +5204,18 @@ where
     V: RoutedPartitionedProductionVisitor<B, S, crate::SelectedRoutedBank>,
 {
     let definition = crate::replicated_text::executable_component(selected.base().text())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters();
     let rank = selected.requirements().topology();
     let layout = derive_partitioned_local_layout(parameters, rank)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "routed decoder must own exactly one execution group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TEXT_DECODER_EXECUTION_GROUP {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "routed decoder admission names a different execution group".into(),
         ));
     }
@@ -5344,9 +5226,9 @@ where
             &layout,
             rank,
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     if plans.keys().ne(selected.base().banks().keys()) {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "partition bank identities differ from admission".into(),
         ));
     }
@@ -5359,7 +5241,7 @@ where
             rank,
             &plans,
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.complete_state_layout().clone();
     let state_plan = definition.state_partition_plan();
     let partition = selected
@@ -5371,14 +5253,14 @@ where
             geometry,
             oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(selected_args.hidden_size()),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let mut tasks =
         oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
             selected.materialization_tasks(),
             parameters,
             &partition,
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let mut banks = BTreeMap::new();
     for (id, plan) in plans {
         let selected_bank = &selected.base().banks()[&id];
@@ -5388,7 +5270,7 @@ where
             selected.base().text(),
             &tasks,
         )
-        .map_err(|e| DenseDecoderPartitionedDispatchError::Architecture(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let local_experts = plan.local_global_group_indices();
         members.retain(|member| {
             local_banks.contains(&member.key().unit())
@@ -5402,9 +5284,7 @@ where
             id,
             selected_bank
                 .with_partition_geometry(plan, selected_bank.catalog().clone(), members, &layout)
-                .map_err(|error| {
-                    DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-                })?,
+                .map_err(PreparedExecutionError::architecture)?,
         );
     }
     let bank_residency = selected.base().bank_residency();
@@ -5426,11 +5306,11 @@ where
         &partition,
         context,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let execution = prepare_routed_execution::<B, S, _, _, _>(&prepared, &banks)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     visitor
         .visit(
             AdmittedRoutedPartition {
@@ -5450,7 +5330,7 @@ where
             .into_binding(),
             store,
         )
-        .map_err(DenseDecoderPartitionedDispatchError::Visitor)
+        .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5464,7 +5344,7 @@ fn prepare_lfm2_routed_partition<B, S, V>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -5479,35 +5359,33 @@ where
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
-                "LFM2 selection has no retained definition".into(),
-            )
+            PreparedExecutionError::Architecture("LFM2 selection has no retained definition".into())
         })?;
     let definition = crate::replicated_text::executable_component(selected.base().text())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let rank = selected.requirements().topology();
     let layout = derive_partitioned_local_layout(&parameters, rank)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "routed LFM2 must own exactly one execution group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "routed LFM2 admission names a different execution group".into(),
         ));
     }
     let declaration = architecture
         .lfm2_declaration(&selected_args)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let plan_geometry = crate::lfm2::local_geometry(&declaration, &layout)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let plan = crate::lfm2::expert_realization_plan(&declaration, Some(&plan_geometry), rank)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?
+        .map_err(PreparedExecutionError::mechanism)?
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
+            PreparedExecutionError::Architecture(
                 "routed LFM2 has no selected expert realization".into(),
             )
         })?;
@@ -5518,7 +5396,7 @@ where
         rank,
         &plan,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.complete_state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
     let partition = selected
@@ -5530,9 +5408,8 @@ where
             geometry,
             oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(selected_args.hidden_size),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = if selected.base().text().uses_weight_transform() {
-        let error = |error: String| DenseDecoderPartitionedDispatchError::Architecture(error);
         let source_args = crate::lfm2::with_checkpoint_formats(
             &source_args,
             selected
@@ -5541,29 +5418,31 @@ where
                 .requirements()
                 .native_quantized_formats(),
         )
-        .map_err(error)?;
+        .map_err(PreparedExecutionError::architecture)?;
         let source_declaration = architecture
             .lfm2_declaration(&source_args)
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_definition = retained
             .project_parameters(source_declaration.definition().parameters().clone())
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = source_definition.parameters().clone();
         let source_layout =
             derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
-                .map_err(|failure| error(failure.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
         let source_local = crate::lfm2::local_geometry(&source_declaration, &source_layout)
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         if source_local.state_layout() != &complete_state {
-            return Err(error(
-                "routed LFM2 transform source changed local state geometry".into(),
+            return Err(PreparedExecutionError::architecture(
+                "routed LFM2 transform source changed local state geometry",
             ));
         }
         let source_plan =
             crate::lfm2::expert_realization_plan(&source_declaration, Some(&source_local), rank)
-                .map_err(|e| error(e.to_string()))?
+                .map_err(PreparedExecutionError::architecture)?
                 .ok_or_else(|| {
-                    error("routed LFM2 transform source has no expert realization".into())
+                    PreparedExecutionError::architecture(
+                        "routed LFM2 transform source has no expert realization",
+                    )
                 })?;
         let source_geometry = crate::lfm2::partition_local_routed_geometry(
             &source_declaration,
@@ -5572,7 +5451,7 @@ where
             rank,
             &source_plan,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let source_partition = selected
             .requirements()
             .construct_partition(
@@ -5582,23 +5461,21 @@ where
                 source_geometry,
                 oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(source_args.hidden_size),
             )
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source = crate::lfm2::Lfm2Kernel::<B>::from_partition(
             source_declaration,
             source_definition,
             &source_partition,
             context,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
         Some((source, source_layout))
     } else {
         None
     };
     prepare_family_routed_partition::<B, S, _, _, _, _>(
         crate::lfm2::Lfm2Kernel::<B>::from_partition(declaration, definition, &partition, context)
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?,
+            .map_err(PreparedExecutionError::mechanism)?,
         source_architecture,
         selected,
         partition,
@@ -5624,7 +5501,7 @@ fn prepare_kimi_linear_routed_partition<B, S, V>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -5640,36 +5517,36 @@ where
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
+            PreparedExecutionError::Architecture(
                 "Kimi Linear selection has no retained definition".into(),
             )
         })?;
     let definition = crate::replicated_text::executable_component(selected.base().text())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let rank = selected.requirements().topology();
     let layout = derive_partitioned_local_layout(&parameters, rank)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "routed Kimi Linear must own exactly one execution group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "routed Kimi Linear admission names a different execution group".into(),
         ));
     }
     let declaration = architecture
         .kimi_declaration(&selected_args)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let plan_geometry = crate::kimi_linear::local_geometry(&declaration, &layout)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let plan =
         crate::kimi_linear::expert_realization_plan(&declaration, Some(&plan_geometry), rank)
-            .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?
+            .map_err(PreparedExecutionError::mechanism)?
             .ok_or_else(|| {
-                DenseDecoderPartitionedDispatchError::Architecture(
+                PreparedExecutionError::Architecture(
                     "routed Kimi Linear has no selected expert realization".into(),
                 )
             })?;
@@ -5680,7 +5557,7 @@ where
         rank,
         &plan,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.complete_state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
     let partition = selected
@@ -5692,9 +5569,8 @@ where
             geometry,
             oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(selected_args.hidden_size),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = if selected.base().text().uses_weight_transform() {
-        let error = |error: String| DenseDecoderPartitionedDispatchError::Architecture(error);
         let source_args = crate::kimi_linear::with_checkpoint_formats(
             &source_args,
             selected
@@ -5703,22 +5579,22 @@ where
                 .requirements()
                 .native_quantized_formats(),
         )
-        .map_err(error)?;
+        .map_err(PreparedExecutionError::architecture)?;
         let source_declaration = architecture
             .kimi_declaration(&source_args)
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_definition = retained
             .project_parameters(source_declaration.definition().parameters().clone())
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = source_definition.parameters().clone();
         let source_layout =
             derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
-                .map_err(|failure| error(failure.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
         let source_local = crate::kimi_linear::local_geometry(&source_declaration, &source_layout)
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         if source_local.state_layout() != &complete_state {
-            return Err(error(
-                "routed Kimi Linear transform source changed local state geometry".into(),
+            return Err(PreparedExecutionError::architecture(
+                "routed Kimi Linear transform source changed local state geometry",
             ));
         }
         let source_plan = crate::kimi_linear::expert_realization_plan(
@@ -5726,9 +5602,11 @@ where
             Some(&source_local),
             rank,
         )
-        .map_err(|e| error(e.to_string()))?
+        .map_err(PreparedExecutionError::architecture)?
         .ok_or_else(|| {
-            error("routed Kimi Linear transform source has no expert realization".into())
+            PreparedExecutionError::architecture(
+                "routed Kimi Linear transform source has no expert realization",
+            )
         })?;
         let source_geometry = crate::kimi_linear::partition_local_routed_geometry(
             &source_declaration,
@@ -5737,7 +5615,7 @@ where
             rank,
             &source_plan,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let source_partition = selected
             .requirements()
             .construct_partition(
@@ -5747,14 +5625,14 @@ where
                 source_geometry,
                 oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(source_args.hidden_size),
             )
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source = crate::kimi_linear::KimiKernel::<B>::from_partition(
             source_declaration,
             source_definition,
             &source_partition,
             context,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
         Some((source, source_layout))
     } else {
         None
@@ -5766,7 +5644,7 @@ where
             &partition,
             context,
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?,
+        .map_err(PreparedExecutionError::mechanism)?,
         source_architecture,
         selected,
         partition,
@@ -5792,7 +5670,7 @@ fn prepare_nemotron_h_routed_partition<B, S, V>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -5807,35 +5685,35 @@ where
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
+            PreparedExecutionError::Architecture(
                 "Nemotron-H selection has no retained definition".into(),
             )
         })?;
     let definition = crate::replicated_text::executable_component(selected.base().text())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let rank = selected.requirements().topology();
     let layout = derive_partitioned_local_layout(&parameters, rank)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "routed Nemotron-H must own exactly one execution group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "routed Nemotron-H admission names a different execution group".into(),
         ));
     }
     let declaration = architecture
         .nemotron_declaration(&selected_args)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let plan_geometry = crate::nemotron_h::local_geometry(&declaration, &layout)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let plan = crate::nemotron_h::expert_realization_plan(&declaration, Some(&plan_geometry), rank)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?
+        .map_err(PreparedExecutionError::mechanism)?
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
+            PreparedExecutionError::Architecture(
                 "routed Nemotron-H has no selected expert realization".into(),
             )
         })?;
@@ -5846,7 +5724,7 @@ where
         rank,
         &plan,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.complete_state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
     let partition = selected
@@ -5858,24 +5736,23 @@ where
             geometry,
             crate::nemotron_h::TargetBoundarySchema::from_declaration(&declaration),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = if selected.base().text().uses_weight_transform() {
-        let error = |error: String| DenseDecoderPartitionedDispatchError::Architecture(error);
         let source_declaration = architecture
             .nemotron_declaration(&source_args)
-            .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_definition = retained
             .project_parameters(source_declaration.definition().parameters().clone())
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = source_definition.parameters().clone();
         let source_layout =
             derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
-                .map_err(|failure| error(failure.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
         let source_local = crate::nemotron_h::local_geometry(&source_declaration, &source_layout)
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         if source_local.state_layout() != &complete_state {
-            return Err(error(
-                "routed Nemotron transform source changed local state geometry".into(),
+            return Err(PreparedExecutionError::architecture(
+                "routed Nemotron transform source changed local state geometry",
             ));
         }
         let source_plan = crate::nemotron_h::expert_realization_plan(
@@ -5883,9 +5760,11 @@ where
             Some(&source_local),
             rank,
         )
-        .map_err(|e| error(e.to_string()))?
+        .map_err(PreparedExecutionError::architecture)?
         .ok_or_else(|| {
-            error("routed Nemotron transform source has no expert realization".into())
+            PreparedExecutionError::architecture(
+                "routed Nemotron transform source has no expert realization",
+            )
         })?;
         let source_geometry = crate::nemotron_h::partition_local_routed_geometry(
             &source_declaration,
@@ -5894,7 +5773,7 @@ where
             rank,
             &source_plan,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let source_partition = selected
             .requirements()
             .construct_partition(
@@ -5904,14 +5783,14 @@ where
                 source_geometry,
                 crate::nemotron_h::TargetBoundarySchema::from_declaration(&source_declaration),
             )
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source = crate::nemotron_h::NemotronKernel::<B>::from_partition(
             source_declaration,
             source_definition,
             &source_partition,
             context,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
         Some((source, source_layout))
     } else {
         None
@@ -5923,7 +5802,7 @@ where
             &partition,
             context,
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?,
+        .map_err(PreparedExecutionError::mechanism)?,
         source_architecture,
         selected,
         partition,
@@ -5947,7 +5826,7 @@ fn prepare_deepseek_v3_routed_partition<B, S, V>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -5958,7 +5837,7 @@ where
     V: FamilyRoutedPartitionVisitor<B, S, crate::deepseek::v3::Model<B>>,
 {
     if selected_args.num_nextn_predict_layers != 0 || !selected_args.has_sparse_moe_layers() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V3 routed partition requires sparse target units without prediction".into(),
         ));
     }
@@ -5970,7 +5849,7 @@ where
         .gated()
         .is_none()
     {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V3 selected a non-gated expert equation".into(),
         ));
     }
@@ -5980,34 +5859,30 @@ where
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
-                "V3 selection has no retained definition".into(),
-            )
+            PreparedExecutionError::Architecture("V3 selection has no retained definition".into())
         })?;
     let definition = crate::replicated_text::executable_component(selected.base().text())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let rank = selected.requirements().topology();
     let layout = derive_partitioned_local_layout(&parameters, rank)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "prediction-free DeepSeek-V3 must own exactly one target group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V3 admission names a different execution group".into(),
         ));
     }
     let local = crate::deepseek::parallel::v3_local_geometry(&selected_args, &layout)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let plan = crate::deepseek::v3_expert_realization_plan(&selected_args, Some(&local), rank)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?
+        .map_err(PreparedExecutionError::mechanism)?
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
-                "V3 partition has no routed units".into(),
-            )
+            PreparedExecutionError::Architecture("V3 partition has no routed units".into())
         })?;
     let geometry = crate::deepseek::v3_partition_local_geometry(
         &selected_args,
@@ -6017,7 +5892,7 @@ where
         rank,
         &plan,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let complete_state = local.state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
     let partition = selected
@@ -6029,32 +5904,33 @@ where
             geometry,
             crate::deepseek::v3::TargetBoundarySchema::from_args(&selected_args),
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     crate::deepseek::V3PartitionLocalFoundation::from_partition(&selected_args, &partition)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = if selected.base().text().uses_weight_transform() {
-        let error = |error: String| DenseDecoderPartitionedDispatchError::Architecture(error);
         let source_args =
             crate::replicated_text::source_deepseek_v3_args(&selected_args, selected.base().text())
-                .map_err(error)?;
+                .map_err(PreparedExecutionError::architecture)?;
         let source_definition = crate::deepseek::v3::project_parameters(&source_args, &retained)
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = source_definition.parameters().clone();
         let source_layout =
             derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
-                .map_err(|failure| error(failure.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
         let source_local =
             crate::deepseek::parallel::v3_local_geometry(&source_args, &source_layout)
-                .map_err(|e| error(e.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
         if source_local.state_layout() != &complete_state {
-            return Err(error(
-                "routed V3 transform source changed local state geometry".into(),
+            return Err(PreparedExecutionError::architecture(
+                "routed V3 transform source changed local state geometry",
             ));
         }
         let source_plan =
             crate::deepseek::v3_expert_realization_plan(&source_args, Some(&source_local), rank)
-                .map_err(|e| error(e.to_string()))?
-                .ok_or_else(|| error("V3 source partition has no routed units".into()))?;
+                .map_err(PreparedExecutionError::architecture)?
+                .ok_or_else(|| {
+                    PreparedExecutionError::architecture("V3 source partition has no routed units")
+                })?;
         let source_geometry = crate::deepseek::v3_partition_local_geometry(
             &source_args,
             &source_layout,
@@ -6063,7 +5939,7 @@ where
             rank,
             &source_plan,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let source_partition = selected
             .requirements()
             .construct_partition(
@@ -6073,12 +5949,12 @@ where
                 source_geometry,
                 crate::deepseek::v3::TargetBoundarySchema::from_args(&source_args),
             )
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         crate::deepseek::V3PartitionLocalFoundation::from_partition(
             &source_args,
             &source_partition,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let mut source = crate::deepseek::v3::V3Kernel::<B>::from_partition_definition(
             source_args,
             source_definition,
@@ -6086,7 +5962,7 @@ where
             &source_partition,
             context,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
         source.kernel_mut().install_expert_realization(source_plan);
         Some((source, source_layout))
     } else {
@@ -6099,7 +5975,7 @@ where
         &partition,
         context,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     architecture
         .kernel_mut()
         .install_expert_realization(plan.clone());
@@ -6128,7 +6004,7 @@ fn prepare_deepseek_v4_routed_partition<B, S, V>(
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -6138,7 +6014,7 @@ where
     V: FamilyRoutedPartitionVisitor<B, S, crate::deepseek::v4::Model<B>>,
 {
     if selected_args.num_nextn_predict_layers != 0 || selected_args.dspark.is_some() {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V4 routed partition requires sparse target units without prediction".into(),
         ));
     }
@@ -6150,7 +6026,7 @@ where
         .gated()
         .is_none()
     {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V4 selected a non-gated expert equation".into(),
         ));
     }
@@ -6160,30 +6036,28 @@ where
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            DenseDecoderPartitionedDispatchError::Architecture(
-                "V4 selection has no retained definition".into(),
-            )
+            PreparedExecutionError::Architecture("V4 selection has no retained definition".into())
         })?;
     let definition = crate::replicated_text::executable_component(selected.base().text())
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let parameters = definition.parameters().clone();
     let rank = selected.requirements().topology();
     let layout = derive_partitioned_local_layout(&parameters, rank)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "prediction-free DeepSeek-V4 must own exactly one target group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
-        return Err(DenseDecoderPartitionedDispatchError::Architecture(
+        return Err(PreparedExecutionError::Architecture(
             "DeepSeek-V4 admission names a different execution group".into(),
         ));
     }
     let local = crate::deepseek::parallel::v4_local_geometry(&selected_args, &layout)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let plan = crate::deepseek::v4_expert_realization_plan(&selected_args, Some(&local), rank)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let geometry = crate::deepseek::v4_partition_local_geometry(
         &selected_args,
         &layout,
@@ -6192,11 +6066,11 @@ where
         rank,
         &plan,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let complete_state = local.state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
     let boundary = crate::deepseek::v4::TargetBoundarySchema::from_args(&selected_args)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let partition = selected
         .requirements()
         .construct_partition(
@@ -6206,31 +6080,30 @@ where
             geometry,
             boundary,
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     crate::deepseek::V4PartitionLocalFoundation::from_partition(&selected_args, &partition)
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = if selected.base().text().uses_weight_transform() {
-        let error = |error: String| DenseDecoderPartitionedDispatchError::Architecture(error);
         let source_args =
             crate::replicated_text::source_deepseek_v4_args(&selected_args, selected.base().text())
-                .map_err(error)?;
+                .map_err(PreparedExecutionError::architecture)?;
         let source_definition = crate::deepseek::v4::project_parameters(&source_args, &retained)
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = source_definition.parameters().clone();
         let source_layout =
             derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
-                .map_err(|failure| error(failure.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
         let source_local =
             crate::deepseek::parallel::v4_local_geometry(&source_args, &source_layout)
-                .map_err(|e| error(e.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
         if source_local.state_layout() != &complete_state {
-            return Err(error(
-                "routed V4 transform source changed local state geometry".into(),
+            return Err(PreparedExecutionError::architecture(
+                "routed V4 transform source changed local state geometry",
             ));
         }
         let source_plan =
             crate::deepseek::v4_expert_realization_plan(&source_args, Some(&source_local), rank)
-                .map_err(|e| error(e.to_string()))?;
+                .map_err(PreparedExecutionError::architecture)?;
         let source_geometry = crate::deepseek::v4_partition_local_geometry(
             &source_args,
             &source_layout,
@@ -6239,7 +6112,7 @@ where
             rank,
             &source_plan,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let source_partition = selected
             .requirements()
             .construct_partition(
@@ -6248,14 +6121,14 @@ where
                 &state_plan,
                 source_geometry,
                 crate::deepseek::v4::TargetBoundarySchema::from_args(&source_args)
-                    .map_err(|e| error(e.to_string()))?,
+                    .map_err(PreparedExecutionError::architecture)?,
             )
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(PreparedExecutionError::architecture)?;
         crate::deepseek::V4PartitionLocalFoundation::from_partition(
             &source_args,
             &source_partition,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
         let mut source = crate::deepseek::v4::V4Kernel::<B>::from_partition_definition(
             source_args,
             source_definition,
@@ -6263,7 +6136,7 @@ where
             &source_partition,
             context,
         )
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(PreparedExecutionError::mechanism)?;
         source.kernel_mut().install_expert_realization(source_plan);
         Some((source, source_layout))
     } else {
@@ -6276,7 +6149,7 @@ where
         &partition,
         context,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::mechanism)?;
     architecture
         .kernel_mut()
         .install_expert_realization(plan.clone());
@@ -6310,7 +6183,7 @@ fn prepare_family_routed_partition<B, S, A, G, E, V>(
     visitor: V,
     capability_estimate: crate::capability::CapabilityEstimate,
     effective_model_type: String,
-) -> Result<V::Output, DenseDecoderPartitionedDispatchError<V::Error>>
+) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend,
@@ -6330,14 +6203,14 @@ where
     selected
         .requirements()
         .validate_binding(&partition)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let mut tasks =
         oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
             selected.materialization_tasks(),
             &parameters,
             &partition,
         )
-        .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+        .map_err(PreparedExecutionError::architecture)?;
     let bank = selected
         .base()
         .bank(oi_kit_inference_runtime::RoutedBankId::new(0))
@@ -6347,7 +6220,7 @@ where
         selected.base().text(),
         &tasks,
     )
-    .map_err(|error| DenseDecoderPartitionedDispatchError::Architecture(error.to_string()))?;
+    .map_err(PreparedExecutionError::architecture)?;
     let local_banks = bank
         .invocations()
         .select(partition.units().filter_map(|address| {
@@ -6394,7 +6267,7 @@ where
         .catalog()
         .clone();
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     let banks = BTreeMap::from([(
         oi_kit_inference_runtime::RoutedBankId::new(0),
         prepared
@@ -6408,12 +6281,10 @@ where
                 addressable_members,
                 &layout,
             )
-            .map_err(|error| {
-                DenseDecoderPartitionedDispatchError::Architecture(error.to_string())
-            })?,
+            .map_err(PreparedExecutionError::architecture)?,
     )]);
     let execution = prepare_routed_execution::<B, S, _, _, _>(&prepared, &banks)
-        .map_err(DenseDecoderPartitionedDispatchError::Architecture)?;
+        .map_err(PreparedExecutionError::architecture)?;
     visitor
         .visit(
             AdmittedRoutedPartition {
@@ -6432,7 +6303,7 @@ where
             },
             store,
         )
-        .map_err(DenseDecoderPartitionedDispatchError::Visitor)
+        .map_err(Into::into)
 }
 
 trait RoutedPartitionedConfig<S>: crate::decoder::PartitionedConfig {
@@ -6908,150 +6779,6 @@ pub fn dense_decoder_partitioned_production_route(
     )
 }
 
-/// Backend-generic visitor for an exact direct partition.
-pub trait DirectPartitionedArchitectureVisitor<B, S, G, W>
-where
-    B: oi_kit_inference_nn::NeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-{
-    /// Completed neutral construction output.
-    type Output;
-    /// Mechanism binding failure.
-    type Error;
-
-    /// Receives one statically known direct architecture and exact partition proof.
-    fn visit<A>(
-        self,
-        prepared: PreparedPartitionedAdmission<
-            A,
-            oi_kit_inference_runtime::SelectedReplicatedTextRealization,
-            oi_kit_inference_runtime::ReplicatedTextRequirements,
-            G,
-            W,
-        >,
-    ) -> Result<Self::Output, Self::Error>
-    where
-        A: oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>,
-        A::Error: std::fmt::Display;
-}
-
-/// Pairs and dispatches one direct architecture without re-selecting its realization.
-pub fn visit_direct_partitioned_architecture<B, S, A, G, W, V>(
-    architecture: A,
-    selected: SelectedPartitionedAdmission<
-        oi_kit_inference_runtime::SelectedReplicatedTextRealization,
-        oi_kit_inference_runtime::ReplicatedTextRequirements,
-    >,
-    partition: ArchitecturePartition<G, W>,
-    visitor: V,
-) -> Result<V::Output, PartitionedDispatchError<V::Error>>
-where
-    B: oi_kit_inference_nn::NeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-    A: oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>,
-    A::Error: std::fmt::Display,
-    V: DirectPartitionedArchitectureVisitor<B, S, G, W>,
-{
-    let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(PartitionedDispatchError::Architecture)?;
-    visitor
-        .visit(prepared)
-        .map_err(PartitionedDispatchError::Visitor)
-}
-
-/// Family-blind backend visitor for an exact direct partitioned prediction target.
-pub trait DirectPartitionedPredictionTargetVisitor<B, S, M, G, W>
-where
-    B: oi_kit_inference_nn::BlockwiseAttentionBackend
-        + oi_kit_inference_nn::DistributedNeuralBackend
-        + oi_kit_inference_nn::GroupedNeuralBackend
-        + oi_kit_inference_nn::HyperNeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-    M: crate::prediction_extension::PredictionExtensionMaterializer<B>,
-{
-    /// Completed neutral construction output.
-    type Output;
-    /// Mechanism binding failure.
-    type Error;
-
-    /// Receives a direct partition only after exact extension pairing.
-    fn visit<A>(
-        self,
-        prepared: PreparedPartitionedAdmission<
-            A,
-            oi_kit_inference_runtime::SelectedReplicatedTextRealization,
-            oi_kit_inference_runtime::ReplicatedTextRequirements,
-            G,
-            W,
-        >,
-        extension: <A as oi_kit_inference_runtime::speculative::PredictionTarget<B>>::Extension<M>,
-    ) -> Result<Self::Output, Self::Error>
-    where
-        A: oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>
-            + crate::prediction_extension::MaterializedPredictionTarget<B>,
-        A::Error: std::fmt::Display;
-}
-
-/// Pairs and dispatches one direct partitioned prediction target.
-pub fn visit_direct_partitioned_prediction_target_architecture<B, S, M, A, G, W, V>(
-    architecture: A,
-    extension: crate::prediction_extension::MaterializedPredictionExtension<B, M>,
-    selected: SelectedPartitionedAdmission<
-        oi_kit_inference_runtime::SelectedReplicatedTextRealization,
-        oi_kit_inference_runtime::ReplicatedTextRequirements,
-    >,
-    partition: ArchitecturePartition<G, W>,
-    visitor: V,
-) -> Result<V::Output, PartitionedDispatchError<V::Error>>
-where
-    B: oi_kit_inference_nn::BlockwiseAttentionBackend
-        + oi_kit_inference_nn::DistributedNeuralBackend
-        + oi_kit_inference_nn::GroupedNeuralBackend
-        + oi_kit_inference_nn::HyperNeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-    M: crate::prediction_extension::PredictionExtensionMaterializer<B>,
-    A: oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>
-        + crate::prediction_extension::MaterializedPredictionTarget<B>,
-    A::Error: std::fmt::Display,
-    V: DirectPartitionedPredictionTargetVisitor<B, S, M, G, W>,
-{
-    let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(PartitionedDispatchError::Architecture)?;
-    let extension = A::pair_prediction_extension(extension)
-        .map_err(|error| PartitionedDispatchError::Architecture(error.to_string()))?;
-    visitor
-        .visit(prepared, extension)
-        .map_err(PartitionedDispatchError::Visitor)
-}
-
-/// Backend-generic visitor for an exact routed partition.
-pub trait RoutedPartitionedArchitectureVisitor<B, S, G, W>
-where
-    B: oi_kit_inference_nn::GroupedNeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-{
-    /// Completed neutral construction output.
-    type Output;
-    /// Mechanism binding failure.
-    type Error;
-
-    /// Receives one statically known routed architecture and exact partition proof.
-    fn visit<A>(
-        self,
-        prepared: PreparedPartitionedAdmission<
-            A,
-            SelectedRoutedTextRealization,
-            RoutedTextRequirements,
-            G,
-            W,
-        >,
-    ) -> Result<Self::Output, Self::Error>
-    where
-        A: oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>
-            + oi_kit_inference_runtime::ParallelRoutedLayeredArchitecture<B, S>,
-        A::Error: std::fmt::Display;
-}
-
 /// Exact routed decoder partition constructed from a selected admission.
 pub(crate) struct AdmittedRoutedPartition<B, A, G, W>
 where
@@ -7327,13 +7054,12 @@ where
     A::StaticModules: Clone,
 {
     type Output;
-    type Error;
 
     fn visit<G>(
         self,
         prepared: AdmittedRoutedPartition<B, A, G, A::Boundary>,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         G: 'static;
 }
@@ -7356,13 +7082,12 @@ where
     V: RoutedPartitionedProductionVisitor<B, S, crate::SelectedRoutedBank>,
 {
     type Output = V::Output;
-    type Error = V::Error;
 
     fn visit<G>(
         self,
         prepared: AdmittedRoutedPartition<B, A, G, A::Boundary>,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         G: 'static,
     {
@@ -7392,13 +7117,12 @@ where
     V: RoutedPartitionedProductionVisitor<B, S, crate::SelectedRoutedBank>,
 {
     type Output = V::Output;
-    type Error = V::Error;
 
     fn visit<G>(
         self,
         prepared: AdmittedRoutedPartition<B, A, G, A::Boundary>,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         G: 'static,
     {
@@ -7442,247 +7166,16 @@ where
     V: RoutedPartitionedPredictionTargetProductionVisitor<B, S, M, crate::SelectedRoutedBank>,
 {
     type Output = V::Output;
-    type Error = V::Error;
 
     fn visit<G>(
         self,
         prepared: AdmittedRoutedPartition<B, A, G, A::Boundary>,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         G: 'static,
     {
         self.visitor
             .visit(prepared.into_binding(), self.extension, store)
     }
-}
-
-/// Pairs and dispatches one routed architecture without re-selecting its realization.
-pub fn visit_routed_partitioned_architecture<B, S, A, G, W, V>(
-    architecture: A,
-    selected: SelectedPartitionedAdmission<SelectedRoutedTextRealization, RoutedTextRequirements>,
-    partition: ArchitecturePartition<G, W>,
-    visitor: V,
-) -> Result<V::Output, PartitionedDispatchError<V::Error>>
-where
-    B: oi_kit_inference_nn::GroupedNeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-    A: oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>
-        + oi_kit_inference_runtime::ParallelRoutedLayeredArchitecture<B, S>,
-    A::Error: std::fmt::Display,
-    V: RoutedPartitionedArchitectureVisitor<B, S, G, W>,
-{
-    let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(PartitionedDispatchError::Architecture)?;
-    visitor
-        .visit(prepared)
-        .map_err(PartitionedDispatchError::Visitor)
-}
-
-/// Family-blind backend visitor for an exact routed partitioned prediction target.
-pub trait RoutedPartitionedPredictionTargetVisitor<B, S, M, G, W>
-where
-    B: oi_kit_inference_nn::BlockwiseAttentionBackend
-        + oi_kit_inference_nn::DistributedNeuralBackend
-        + oi_kit_inference_nn::GroupedNeuralBackend
-        + oi_kit_inference_nn::HyperNeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-    M: crate::prediction_extension::PredictionExtensionMaterializer<B>,
-{
-    /// Completed neutral construction output.
-    type Output;
-    /// Mechanism binding failure.
-    type Error;
-
-    /// Receives a routed partition only after exact extension pairing.
-    fn visit<A>(
-        self,
-        prepared: PreparedPartitionedAdmission<
-            A,
-            SelectedRoutedTextRealization,
-            RoutedTextRequirements,
-            G,
-            W,
-        >,
-        extension: <A as oi_kit_inference_runtime::speculative::PredictionTarget<B>>::Extension<M>,
-    ) -> Result<Self::Output, Self::Error>
-    where
-        A: oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>
-            + oi_kit_inference_runtime::ParallelRoutedLayeredArchitecture<B, S>
-            + crate::prediction_extension::MaterializedPredictionTarget<B>,
-        A::Error: std::fmt::Display;
-}
-
-/// Pairs and dispatches one routed partitioned prediction target.
-pub fn visit_routed_partitioned_prediction_target_architecture<B, S, M, A, G, W, V>(
-    architecture: A,
-    extension: crate::prediction_extension::MaterializedPredictionExtension<B, M>,
-    selected: SelectedPartitionedAdmission<SelectedRoutedTextRealization, RoutedTextRequirements>,
-    partition: ArchitecturePartition<G, W>,
-    visitor: V,
-) -> Result<V::Output, PartitionedDispatchError<V::Error>>
-where
-    B: oi_kit_inference_nn::BlockwiseAttentionBackend
-        + oi_kit_inference_nn::DistributedNeuralBackend
-        + oi_kit_inference_nn::GroupedNeuralBackend
-        + oi_kit_inference_nn::HyperNeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-    M: crate::prediction_extension::PredictionExtensionMaterializer<B>,
-    A: oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>
-        + oi_kit_inference_runtime::ParallelRoutedLayeredArchitecture<B, S>
-        + crate::prediction_extension::MaterializedPredictionTarget<B>,
-    A::Error: std::fmt::Display,
-    V: RoutedPartitionedPredictionTargetVisitor<B, S, M, G, W>,
-{
-    let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(PartitionedDispatchError::Architecture)?;
-    let extension = A::pair_prediction_extension(extension)
-        .map_err(|error| PartitionedDispatchError::Architecture(error.to_string()))?;
-    visitor
-        .visit(prepared, extension)
-        .map_err(PartitionedDispatchError::Visitor)
-}
-
-/// Backend-generic visitor for an exact composite partition.
-pub trait CompositePartitionedArchitectureVisitor<B, S, G, W>
-where
-    B: oi_kit_inference_nn::GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-    W: oi_kit_inference_runtime::ArchitectureBoundary,
-{
-    /// Completed neutral construction output.
-    type Output;
-    /// Mechanism binding failure.
-    type Error;
-
-    /// Receives one statically known composite architecture and exact partition proof.
-    fn visit<A>(
-        self,
-        prepared: PreparedPartitionedAdmission<
-            A,
-            SelectedCompositeTextRealization,
-            CompositeTextRequirements,
-            G,
-            W,
-        >,
-    ) -> Result<Self::Output, Self::Error>
-    where
-        A: crate::composite_execution::ParallelCompositeArchitecture<
-                B,
-                S,
-                Error = oi_kit_inference_nn::Error,
-            > + oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>
-            + oi_kit_inference_runtime::ParallelRoutedLayeredArchitecture<B, S>
-            + 'static,
-        A::Error: std::fmt::Display;
-}
-
-/// Pairs and dispatches one composite architecture without re-selecting its realization.
-pub fn visit_composite_partitioned_architecture<B, S, A, G, W, V>(
-    architecture: A,
-    selected: SelectedPartitionedAdmission<
-        SelectedCompositeTextRealization,
-        CompositeTextRequirements,
-    >,
-    partition: ArchitecturePartition<G, W>,
-    visitor: V,
-) -> Result<V::Output, PartitionedDispatchError<V::Error>>
-where
-    B: oi_kit_inference_nn::GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-    A: crate::composite_execution::ParallelCompositeArchitecture<
-            B,
-            S,
-            Error = oi_kit_inference_nn::Error,
-        > + oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>
-        + oi_kit_inference_runtime::ParallelRoutedLayeredArchitecture<B, S>
-        + 'static,
-    A::Error: std::fmt::Display,
-    W: oi_kit_inference_runtime::ArchitectureBoundary,
-    V: CompositePartitionedArchitectureVisitor<B, S, G, W>,
-{
-    let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(PartitionedDispatchError::Architecture)?;
-    visitor
-        .visit(prepared)
-        .map_err(PartitionedDispatchError::Visitor)
-}
-
-/// Family-blind backend visitor for an exact composite partitioned prediction target.
-pub trait CompositePartitionedPredictionTargetVisitor<B, S, M, G, W>
-where
-    B: oi_kit_inference_nn::BlockwiseAttentionBackend
-        + oi_kit_inference_nn::DistributedNeuralBackend
-        + oi_kit_inference_nn::GroupedNeuralBackend
-        + oi_kit_inference_nn::HyperNeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-    M: crate::prediction_extension::PredictionExtensionMaterializer<B>,
-    W: oi_kit_inference_runtime::ArchitectureBoundary,
-{
-    /// Completed neutral construction output.
-    type Output;
-    /// Mechanism binding failure.
-    type Error;
-
-    /// Receives a composite partition only after exact extension pairing.
-    fn visit<A>(
-        self,
-        prepared: PreparedPartitionedAdmission<
-            A,
-            SelectedCompositeTextRealization,
-            CompositeTextRequirements,
-            G,
-            W,
-        >,
-        extension: <A as oi_kit_inference_runtime::speculative::PredictionTarget<B>>::Extension<M>,
-    ) -> Result<Self::Output, Self::Error>
-    where
-        A: crate::composite_execution::ParallelCompositeArchitecture<
-                B,
-                S,
-                Error = oi_kit_inference_nn::Error,
-            > + oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>
-            + oi_kit_inference_runtime::ParallelRoutedLayeredArchitecture<B, S>
-            + crate::prediction_extension::MaterializedPredictionTarget<B>
-            + 'static,
-        A::Error: std::fmt::Display;
-}
-
-/// Pairs and dispatches one composite partitioned prediction target.
-pub fn visit_composite_partitioned_prediction_target_architecture<B, S, M, A, G, W, V>(
-    architecture: A,
-    extension: crate::prediction_extension::MaterializedPredictionExtension<B, M>,
-    selected: SelectedPartitionedAdmission<
-        SelectedCompositeTextRealization,
-        CompositeTextRequirements,
-    >,
-    partition: ArchitecturePartition<G, W>,
-    visitor: V,
-) -> Result<V::Output, PartitionedDispatchError<V::Error>>
-where
-    B: oi_kit_inference_nn::BlockwiseAttentionBackend
-        + oi_kit_inference_nn::DistributedNeuralBackend
-        + oi_kit_inference_nn::GroupedNeuralBackend
-        + oi_kit_inference_nn::HyperNeuralBackend,
-    S: oi_kit_inference_runtime::RuntimeState<B>,
-    M: crate::prediction_extension::PredictionExtensionMaterializer<B>,
-    A: crate::composite_execution::ParallelCompositeArchitecture<
-            B,
-            S,
-            Error = oi_kit_inference_nn::Error,
-        > + oi_kit_inference_runtime::PartitionedLayeredArchitecture<B, S, Boundary = W>
-        + oi_kit_inference_runtime::ParallelRoutedLayeredArchitecture<B, S>
-        + crate::prediction_extension::MaterializedPredictionTarget<B>
-        + 'static,
-    A::Error: std::fmt::Display,
-    W: oi_kit_inference_runtime::ArchitectureBoundary,
-    V: CompositePartitionedPredictionTargetVisitor<B, S, M, G, W>,
-{
-    let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
-        .map_err(PartitionedDispatchError::Architecture)?;
-    let extension = A::pair_prediction_extension(extension)
-        .map_err(|error| PartitionedDispatchError::Architecture(error.to_string()))?;
-    visitor
-        .visit(prepared, extension)
-        .map_err(PartitionedDispatchError::Visitor)
 }

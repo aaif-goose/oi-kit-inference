@@ -1,5 +1,6 @@
 //! Looped text equations over shared component-owned resources.
 
+use oi_kit_inference_runtime::executable_binding::PreparedExecutionError;
 use std::{collections::BTreeMap, sync::Arc};
 
 use oi_kit_inference_checkpoint::store::TensorSelection;
@@ -354,7 +355,10 @@ pub(crate) fn prepare_routed_text<B, S>(
     selected: crate::SelectedRoutedTextRealization,
     source: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as Tensor>::Context,
-) -> Result<crate::routed_text::PreparedRoutedTextArchitecture<TextComponent<B::Tensor>>, String>
+) -> Result<
+    crate::routed_text::PreparedRoutedTextArchitecture<TextComponent<B::Tensor>>,
+    PreparedExecutionError,
+>
 where
     B: GroupedNeuralBackend,
     S: LayerRuntimeState<B>,
@@ -364,22 +368,24 @@ where
     let (text, layout) = inspection
         .architecture_plan()
         .inkling2_decoder_geometry()
-        .ok_or("missing admitted Inkling 2 decoder geometry")?;
-    let expected =
-        crate::routed_text_requirements(inspection).map_err(|error| error.to_string())?;
+        .ok_or("missing admitted Inkling 2 decoder geometry")
+        .map_err(PreparedExecutionError::architecture)?;
+    let expected = crate::routed_text_requirements(inspection)
+        .map_err(PreparedExecutionError::architecture)?;
     oi_kit_inference_runtime::validate_checkpoint_handoff(
         expected.text(),
         source.as_ref(),
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
-    .map_err(|error| error.to_string())?;
-    let definition = crate::replicated_text::executable_component(selected.text())?;
+    .map_err(PreparedExecutionError::architecture)?;
+    let definition = crate::replicated_text::executable_component(selected.text())
+        .map_err(PreparedExecutionError::architecture)?;
     let independent = matches!(
         selected.bank_residency(),
         oi_kit_inference_runtime::ParameterBankResidency::IndependentCache(_)
     );
     let component = super::component::prepare_decoder_component(definition, source)
-        .map_err(|error| error.to_string())?;
+        .map_err(PreparedExecutionError::mechanism)?;
     let identity = crate::inkling2_loop::prompt_cache_fingerprint(text);
     let kernel = TextKernel::from_component::<B>(
         text,
@@ -389,11 +395,12 @@ where
         identity.clone(),
         context,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(PreparedExecutionError::mechanism)?;
     let adapter =
         ComponentAdapter::with_pinned_resources::<B>(component.declaration().clone(), kernel)
-            .map_err(|error| error.to_string())?;
-    let capability = crate::capability::inkling2_loop(text).map_err(|error| error.to_string())?;
+            .map_err(PreparedExecutionError::architecture)?;
+    let capability =
+        crate::capability::inkling2_loop(text).map_err(PreparedExecutionError::architecture)?;
     crate::routed_text::prepare_routed_architecture_handoff::<B, S, _>(
         adapter,
         None,

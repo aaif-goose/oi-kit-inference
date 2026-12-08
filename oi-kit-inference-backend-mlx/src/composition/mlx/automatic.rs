@@ -276,7 +276,7 @@ impl ColdPlanPlacement for MlxBackendFactory {
             return Ok(Self::Placement::direct(None));
         };
         if !cfg!(feature = "distributed") {
-            return Err(planning_backend_error(
+            return Err(AutomaticPlanningError::backend(
                 "bind_parallel_device",
                 super::Error::DistributedModelExecutionDisabled,
             ));
@@ -303,7 +303,7 @@ impl ColdPlanPlacement for MlxBackendFactory {
             index as usize,
         );
         let rank_context = crate::backend::MlxRankContext::new(world_size, global_rank, assignment)
-            .map_err(|error| planning_backend_error("bind_parallel_device", error))?;
+            .map_err(|error| AutomaticPlanningError::backend("bind_parallel_device", error))?;
         Ok(Self::Placement {
             rank_context: Some(rank_context),
             world_backend: Some(backend),
@@ -330,7 +330,7 @@ impl ExecutionPlanNativeFactory for MlxBackendFactory {
                     )
                 })?;
                 let world = safemlx::distributed::init(true, backend).map_err(|error| {
-                    planning_backend_error("initialize_distributed_world", error)
+                    AutomaticPlanningError::backend("initialize_distributed_world", error)
                 })?;
                 oi_kit_inference_core::automatic::validate_realized_world(
                     (rank.world_size(), rank.global_rank()),
@@ -341,9 +341,9 @@ impl ExecutionPlanNativeFactory for MlxBackendFactory {
             None => None,
         };
         let stream = Stream::try_new_with_device(&realized.device)
-            .map_err(|error| planning_backend_error("create_execution_stream", error))?;
+            .map_err(|error| AutomaticPlanningError::backend("create_execution_stream", error))?;
         let weights_stream = Stream::try_new_with_device(&Device::new(DeviceType::Cpu, 0))
-            .map_err(|error| planning_backend_error("create_weights_stream", error))?;
+            .map_err(|error| AutomaticPlanningError::backend("create_weights_stream", error))?;
         Ok(MlxBackend::for_execution_plan(
             &stream,
             &weights_stream,
@@ -362,7 +362,7 @@ impl ExecutionPlanNativeFactory for MlxBackendFactory {
             DraftPlacementPlan::Device { device } => {
                 let realized = mlx_device(device)?;
                 Stream::try_new_with_device(&realized.device).map_err(|error| {
-                    planning_backend_error("create_draft_execution_stream", error)
+                    AutomaticPlanningError::backend("create_draft_execution_stream", error)
                 })?
             }
             _ => {
@@ -372,7 +372,7 @@ impl ExecutionPlanNativeFactory for MlxBackendFactory {
             }
         };
         MlxDraftBinding::begin(&draft_stream, backend.weights_stream())
-            .map_err(|error| planning_backend_error("realize_external_drafter", error))
+            .map_err(|error| AutomaticPlanningError::backend("realize_external_drafter", error))
     }
 }
 
@@ -415,7 +415,7 @@ fn mlx_device(device: &DevicePlan) -> Result<RealizedMlxDevice, AutomaticPlannin
     let (accelerator_family, index) = parse_mlx_device(device)?;
     if let Some(family) = accelerator_family {
         let available = family.is_available().map_err(|error| {
-            planning_backend_error("discover_accelerator_family_availability", error)
+            AutomaticPlanningError::backend("discover_accelerator_family_availability", error)
         })?;
         if !available {
             return Err(AutomaticPlanningError::Unsupported {
@@ -432,17 +432,9 @@ fn mlx_device(device: &DevicePlan) -> Result<RealizedMlxDevice, AutomaticPlannin
         DeviceType::Cpu
     };
     let device = Device::new(kind, index);
-    let identity = MlxDeviceIdentity::from_realized_device(&device, accelerator_family)
-        .map_err(|error| planning_backend_error("derive_realized_device_identity", error))?;
+    let identity =
+        MlxDeviceIdentity::from_realized_device(&device, accelerator_family).map_err(|error| {
+            AutomaticPlanningError::backend("derive_realized_device_identity", error)
+        })?;
     Ok(RealizedMlxDevice { device, identity })
-}
-
-fn planning_backend_error(
-    operation: &'static str,
-    error: impl std::fmt::Display,
-) -> AutomaticPlanningError {
-    AutomaticPlanningError::Backend {
-        operation,
-        message: error.to_string(),
-    }
 }

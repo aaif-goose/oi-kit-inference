@@ -488,6 +488,19 @@ pub enum BindingPreflightError<E: std::error::Error + 'static> {
     Backend(#[source] E),
 }
 
+impl<E: oi_kit_inference_nn::MechanismError> oi_kit_inference_nn::ClassifiedError
+    for BindingPreflightError<E>
+{
+    fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
+        use oi_kit_inference_nn::BackendFailureKind;
+        match self {
+            Self::Backend(error) => error.failure_kind(),
+            Self::Recipe(error) => error.failure_kind(),
+            Self::Declaration(_) | Self::ByteMismatch { .. } => BackendFailureKind::InvalidInput,
+        }
+    }
+}
+
 /// Failure while rewriting a binding into bounded physical selections.
 #[derive(Debug, thiserror::Error)]
 pub enum WeightBindingSelectionError {

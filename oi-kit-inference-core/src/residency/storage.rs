@@ -72,9 +72,7 @@ pub trait ResidencyStorage: Send + 'static {
     /// A submitted transfer retained through native completion.
     type Transfer;
     /// Native storage failure.
-    type Error: std::error::Error
-        + Send
-        + Sync
+    type Error: oi_kit_inference_nn::MechanismError
         + From<crate::BackendFailure>
         + From<oi_kit_inference_checkpoint::store::StoreError>
         + 'static;
@@ -134,9 +132,7 @@ pub trait ResidencyStorageMechanisms: Sized {
     /// Native transfer retaining the portable lease until settlement.
     type Transfer;
     /// Native storage, submission, or completion failure.
-    type Error: std::error::Error
-        + Send
-        + Sync
+    type Error: oi_kit_inference_nn::MechanismError
         + 'static
         + From<crate::BackendFailure>
         + From<super::conversion_claim::ConversionRetentionError>

@@ -20,12 +20,12 @@ impl PredictionBindingIndex {
         namespace: PredictionModuleNamespace,
         declarations: impl IntoIterator<Item = (&'a str, &'a AuxiliaryModuleResidency)>,
         tasks: &[ReplicatedTextMaterializationTask],
-    ) -> Result<Self, oi_kit_inference_core::artifact::ArtifactError> {
+    ) -> Result<Self, PreparedExecutionError> {
         let mut owners = BTreeMap::new();
         let mut groups = BTreeMap::<_, (&AuxiliaryModuleResidency, BTreeSet<&str>)>::new();
         for (name, owner) in declarations {
             if owners.insert(name, owner).is_some() {
-                return Err(invalid(format!(
+                return Err(PreparedExecutionError::architecture(format!(
                     "duplicate prediction binding identity {name:?}"
                 )));
             }
@@ -33,14 +33,16 @@ impl PredictionBindingIndex {
                 .entry(owner.module().clone())
                 .or_insert_with(|| (owner, BTreeSet::new()));
             if *previous != owner {
-                return Err(invalid(
+                return Err(PreparedExecutionError::architecture(
                     "prediction module has conflicting residency declarations",
                 ));
             }
             members.insert(name);
         }
         if groups.is_empty() {
-            return Err(invalid("prediction has no declared binding modules"));
+            return Err(PreparedExecutionError::architecture(
+                "prediction has no declared binding modules",
+            ));
         }
         let mut modules = groups
             .iter()
@@ -61,13 +63,13 @@ impl PredictionBindingIndex {
         let mut covered = BTreeSet::new();
         for task in tasks {
             let owner = owners.get(task.name()).copied().ok_or_else(|| {
-                invalid(format!(
+                PreparedExecutionError::architecture(format!(
                     "undeclared prediction materialization task {:?}",
                     task.name()
                 ))
             })?;
             if task.auxiliary_residency() != Some(owner) {
-                return Err(invalid(format!(
+                return Err(PreparedExecutionError::architecture(format!(
                     "prediction task {:?} differs from its declared physical owner",
                     task.name()
                 )));
@@ -78,12 +80,12 @@ impl PredictionBindingIndex {
                     .map(ReplicatedTextOutputCompanion::name),
             ) {
                 if owners.get(name).copied() != Some(owner) {
-                    return Err(invalid(format!(
+                    return Err(PreparedExecutionError::architecture(format!(
                         "prediction output {name:?} is not declared in its producer's physical module"
                     )));
                 }
                 if !covered.insert(name) {
-                    return Err(invalid(format!(
+                    return Err(PreparedExecutionError::architecture(format!(
                         "prediction output {name:?} has duplicate materialization producers"
                     )));
                 }
@@ -97,7 +99,7 @@ impl PredictionBindingIndex {
         for (id, (_, members)) in groups {
             let missing = members.difference(&covered).collect::<Vec<_>>();
             if !missing.is_empty() {
-                return Err(invalid(format!(
+                return Err(PreparedExecutionError::architecture(format!(
                     "declared prediction module {id:?} has no exact materialization tasks for {missing:?}"
                 )));
             }
@@ -108,7 +110,7 @@ impl PredictionBindingIndex {
     pub(super) fn for_extension(
         extension: &PredictionExtensionPlan,
         tasks: &[ReplicatedTextMaterializationTask],
-    ) -> Result<Self, oi_kit_inference_core::artifact::ArtifactError> {
+    ) -> Result<Self, PreparedExecutionError> {
         Self::new(
             PredictionModuleNamespace::Embedded,
             extension
@@ -122,7 +124,7 @@ impl PredictionBindingIndex {
     pub(super) fn for_qwen4(
         declaration: &oi_kit_inference_runtime::ArchitectureParameterDescription,
         tasks: &[ReplicatedTextMaterializationTask],
-    ) -> Result<Self, oi_kit_inference_core::artifact::ArtifactError> {
+    ) -> Result<Self, PreparedExecutionError> {
         let mut owners = BTreeMap::new();
         for group in declaration.groups() {
             let ordinal = match group.owner() {
@@ -139,15 +141,16 @@ impl PredictionBindingIndex {
                     Some(*global_unit)
                 }
                 _ => {
-                    return Err(invalid(
+                    return Err(PreparedExecutionError::architecture(
                         "Qwen4 prediction binding has an undeclared module owner",
                     ));
                 }
             };
-            let owner = module_residency(PredictionModuleNamespace::Qwen4Exp, ordinal)?;
+            let owner = module_residency(PredictionModuleNamespace::Qwen4Exp, ordinal)
+                .map_err(PreparedExecutionError::architecture)?;
             for member in group.members() {
                 if owners.insert(member.target(), owner.clone()).is_some() {
-                    return Err(invalid(
+                    return Err(PreparedExecutionError::architecture(
                         "Qwen4 prediction binding identity has duplicate owners",
                     ));
                 }
@@ -163,19 +166,20 @@ impl PredictionBindingIndex {
     pub(super) fn take(
         &mut self,
         ordinal: Option<usize>,
-    ) -> Result<PreparedPredictionBindings, oi_kit_inference_core::artifact::ArtifactError> {
-        let owner = module_residency(self.namespace, ordinal)?;
+    ) -> Result<PreparedPredictionBindings, PreparedExecutionError> {
+        let owner = module_residency(self.namespace, ordinal)
+            .map_err(PreparedExecutionError::architecture)?;
         self.modules.remove(owner.module()).ok_or_else(|| {
-            invalid(format!(
+            PreparedExecutionError::architecture(format!(
                 "prediction module {:?} has no unconsumed declared bindings",
                 owner.module(),
             ))
         })
     }
 
-    pub(super) fn finish(self) -> Result<(), oi_kit_inference_core::artifact::ArtifactError> {
+    pub(super) fn finish(self) -> Result<(), PreparedExecutionError> {
         if !self.modules.is_empty() {
-            return Err(invalid(format!(
+            return Err(PreparedExecutionError::architecture(format!(
                 "prediction construction omitted declared modules {:?}",
                 self.modules.keys().collect::<Vec<_>>()
             )));

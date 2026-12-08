@@ -68,7 +68,20 @@ pub enum PreparedResidencyError {
     Controller(#[from] ResidencyControllerError),
     /// A backend cannot materialize a selected owner from its exact source.
     #[error("residency binding preflight failed: {0}")]
-    BindingPreflight(String),
+    BindingPreflight(#[source] oi_kit_inference_core::BackendFailure),
+}
+
+impl oi_kit_inference_nn::ClassifiedError for PreparedResidencyError {
+    fn failure_kind(&self) -> oi_kit_inference_nn::BackendFailureKind {
+        use oi_kit_inference_nn::BackendFailureKind;
+        match self {
+            Self::BindingPreflight(error) => error.kind(),
+            Self::Controller(ResidencyControllerError::Recipe { source, .. }) => {
+                source.failure_kind()
+            }
+            Self::Controller(_) => BackendFailureKind::InvalidInput,
+        }
+    }
 }
 
 /// Exact sources, unit declarations and reservation ledger admitted for native storage.
@@ -134,8 +147,11 @@ impl<B: CheckpointParameterBackend> PreparedResidency<B> {
                 .filter(|binding| !binding.is_alias())
                 .cloned()
                 .collect::<Vec<_>>();
-            preflight_bindings::<B>(sources.source(unit.id()), &owners)
-                .map_err(|error| PreparedResidencyError::BindingPreflight(error.to_string()))?;
+            preflight_bindings::<B>(sources.source(unit.id()), &owners).map_err(|error| {
+                PreparedResidencyError::BindingPreflight(
+                    oi_kit_inference_core::BackendFailure::classified(error),
+                )
+            })?;
         }
         Ok(Self {
             sources,

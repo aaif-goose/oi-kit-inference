@@ -104,7 +104,7 @@ pub fn capture_media_shape(
 }
 
 /// Final executable adaptation after portable composite construction.
-pub trait RetainedCompositeVisitor<B, S, C: 'static, F>: Sized
+pub trait RetainedCompositeVisitor<B, S, C: 'static>: Sized
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -125,7 +125,6 @@ where
         Tensor = B::Tensor,
         State = S,
         Communication = C,
-        Error = F,
         Context = <B::Tensor as Tensor>::Context,
     >;
 
@@ -133,7 +132,7 @@ where
     fn retained_context(&self) -> <Self::RetainedTypes as super::TextExecutableTypes>::Context;
 }
 
-impl<B, S, C, F, N, Q> RetainedCompositeVisitor<B, S, C, F> for N
+impl<B, S, C, N, Q> RetainedCompositeVisitor<B, S, C> for N
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -152,7 +151,6 @@ where
         Tensor = B::Tensor,
         State = S,
         Communication = C,
-        Error = F,
         Context = Q,
     >,
 {

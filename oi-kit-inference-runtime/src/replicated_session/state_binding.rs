@@ -31,7 +31,7 @@ where
     /// Portable state owner selected for the route.
     type Owner: PortableTextState<B, Self::CacheStorage>;
     /// Error at the concrete session boundary.
-    type NativeError: oi_kit_inference_nn::ClassifiedError;
+    type NativeError: oi_kit_inference_nn::ClassifiedError + 'static;
 
     /// Converts a state operation failure while preserving its cause.
     fn state_failure(error: BackendFailure) -> Self::NativeError;
@@ -83,9 +83,12 @@ where
         context: &Context<B>,
     ) -> Result<Self::State, Self::Error> {
         if let Some(manager) = &cache {
-            manager
-                .bind_transfer_device(context)
-                .map_err(|error| N::state_failure(BackendFailure::from_error(error)))?;
+            manager.bind_transfer_device(context).map_err(|error| {
+                N::state_failure(match error {
+                    crate::cache::live::CacheResidencyError::Payload(failure) => failure,
+                    cause => BackendFailure::new(cause.failure_kind(), cause),
+                })
+            })?;
         }
         N::Owner::allocate(selected, cache, rank, global_layer_start).map_err(N::state_failure)
     }

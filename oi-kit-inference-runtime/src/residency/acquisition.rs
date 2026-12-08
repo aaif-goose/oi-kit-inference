@@ -203,9 +203,7 @@ pub type ResidentLease<M> = ResidencyLease<<M as ResidencyStorage>::Copy>;
 /// Native progress and completion retention for the shared residency driver.
 pub trait ResidencyAccess {
     /// Error shared by storage access and acquisition.
-    type Error: std::error::Error
-        + Send
-        + Sync
+    type Error: oi_kit_inference_nn::MechanismError
         + From<ResidencyLedgerError>
         + From<BackendFailure>
         + 'static;
@@ -651,9 +649,8 @@ where
 {
     for id in new {
         let unit = mechanisms.controller().unit(id).expect("prepared unit");
-        preflight_bindings::<M::Backend>(sources.source(id), unit.bindings()).map_err(|error| {
-            BackendFailure::from_error(PreparedResidencyError::BindingPreflight(error.to_string()))
-        })?;
+        preflight_bindings::<M::Backend>(sources.source(id), unit.bindings())
+            .map_err(BackendFailure::classified)?;
         mechanisms.native_mut().prepare_storage(id);
     }
 

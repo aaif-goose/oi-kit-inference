@@ -512,7 +512,10 @@ impl PreparedConditionalPartition {
     pub fn prediction_weights<B>(
         &self,
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-    ) -> Result<crate::prediction_extension::PreparedQwen4PredictionWeights<B>, PreparationError>
+    ) -> Result<
+        crate::prediction_extension::PreparedQwen4PredictionWeights<B>,
+        oi_kit_inference_runtime::executable_binding::PreparedExecutionError,
+    >
     where
         B: oi_kit_inference_nn::BlockwiseAttentionBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
@@ -521,9 +524,7 @@ impl PreparedConditionalPartition {
     {
         let SelectedCompositeTextRealization::Routed { execution, .. } = self.selected.base()
         else {
-            return Err(invalid(
-                "conditional prediction requires routed target execution",
-            ));
+            return Err(invalid("conditional prediction requires routed target execution").into());
         };
         self.prediction
             .as_ref()

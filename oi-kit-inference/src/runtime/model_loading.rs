@@ -64,7 +64,7 @@ pub(crate) fn inspect_execution(
     parallel: Option<oi_kit_inference_runtime::ParallelLoadRequest>,
 ) -> Result<
     oi_kit_inference_architectures::ModelInspectionOutcome,
-    oi_kit_inference_core::BackendFailure,
+    oi_kit_inference_core::AutomaticPlanningError,
 > {
     use oi_kit_inference_runtime::execution_plan::{
         execution_plan_world_rank, ExecutionPlanPreparation,
@@ -77,10 +77,7 @@ pub(crate) fn inspect_execution(
             .plan_placement(plan.device(), execution_plan_world_rank(parallel))
             .map(|_| ()),
     }
-    .normalize(plan)
-    .map_err(|error| {
-        oi_kit_inference_core::BackendFailure::from_error(error).with_operation("model inspection")
-    })?;
+    .normalize(plan)?;
     Ok(oi_kit_inference_architectures::inspect_model(
         path,
         &request,
@@ -106,10 +103,12 @@ where
         >,
 {
     let prepared =
-        oi_kit_inference_core::prepare_inspected_model::<B, _, A>(&backend, inspection, options)
-            .map_err(map_model_load_error)?;
+        oi_kit_inference_core::prepare_inspected_model::<B, _, A>(&backend, inspection, options)?;
     ModelRuntime::install::<B::Installer>(backend, prepared).map_err(|error| {
-        LoadedModelLoadError::Backend(oi_kit_inference_core::BackendFailure::from_error(error))
+        oi_kit_inference_core::ModelLoadError::Backend(
+            oi_kit_inference_core::BackendFailure::classified(error),
+        )
+        .into()
     })
 }
 
@@ -148,7 +147,7 @@ where
     let external = match plan.drafting() {
         DraftingPlan::External { model, .. } => {
             let mut preparation = oi_kit_inference_architectures::prepare_external_draft(model)
-                .map_err(LoadedModelLoadError::Artifact)?;
+                .map_err(LoadedModelLoadError::from)?;
             let compatibility = prove_draft_tokenizer(tokenizer, &preparation)?;
             if let oi_kit_inference_architectures::ExternalDraftPreparation::Autoregressive(
                 artifact,
@@ -311,7 +310,7 @@ where
     let realized = oi_kit_inference_core::realize_execution_plan_target(factory, &plan, target)?;
     let runtime = realized
         .install::<<F::Backend as TextSessionComposition>::Installer>()
-        .map_err(map_model_load_error)?;
+        .map_err(LoadedModelLoadError::from)?;
     let model = LoadedModel::from_runtime(runtime, tokenizer, config);
     let drafting = oi_kit_inference_core::realize_execution_plan_drafting(
         factory,
@@ -320,34 +319,4 @@ where
         drafting,
     )?;
     Ok(PlannedModel::new(model, drafting, plan.drafting().clone()))
-}
-
-pub(crate) fn map_model_load_error<E: std::error::Error + Send + Sync + 'static>(
-    error: oi_kit_inference_core::ModelLoadError<E>,
-) -> LoadedModelLoadError {
-    match error {
-        oi_kit_inference_core::ModelLoadError::Artifact(error) => {
-            LoadedModelLoadError::Artifact(error)
-        }
-        oi_kit_inference_core::ModelLoadError::Selection(error) => {
-            LoadedModelLoadError::Selection(error)
-        }
-        oi_kit_inference_core::ModelLoadError::SourcePreparation(error) => {
-            LoadedModelLoadError::SourcePreparation(error)
-        }
-        oi_kit_inference_core::ModelLoadError::Backend(error) => {
-            LoadedModelLoadError::Backend(oi_kit_inference_core::BackendFailure::from_error(error))
-        }
-        oi_kit_inference_core::ModelLoadError::Construction(error) => {
-            LoadedModelLoadError::Backend(error)
-        }
-        oi_kit_inference_core::ModelLoadError::SessionCapability(error) => {
-            LoadedModelLoadError::SessionCapability(error)
-        }
-        error => LoadedModelLoadError::Artifact(
-            oi_kit_inference_core::artifact::ArtifactError::InvalidArtifact(format!(
-                "unsupported model-loading failure: {error}"
-            )),
-        ),
-    }
 }

@@ -1,6 +1,7 @@
 //! Typed dense-partition session inputs and mechanism binding.
 
 use super::session_erasure::TextErasureResources;
+use super::PreparedExecutionError;
 use oi_kit_inference_core::communication::RankCommunication;
 use oi_kit_inference_core::communication::{
     BroadcastBackend, FailureAgreementBackend, PartitionTensorAllocator, PointToPointBackend,
@@ -18,8 +19,8 @@ use super::{
 use crate::{
     LayerRuntimeState, LayerwisePolicy, LayerwiseRuntime, NoBoundaryTransport,
     OpaqueBoundaryTransport, OpaqueFailureAgreement, OpaqueOutputPublisher,
-    PartitionedSessionPreparationError, PartitionedTextExecution, PartitionedTextRuntime,
-    PipelinePartitionArchitecture, PipelinePartitionExecutor, ReplicatedTextSessionMechanisms,
+    PartitionedTextExecution, PartitionedTextRuntime, PipelinePartitionArchitecture,
+    PipelinePartitionExecutor, ReplicatedTextSessionMechanisms,
 };
 
 /// Architecture, checkpoint work and rank-local execution facts from one admitted partition.
@@ -67,22 +68,20 @@ where
         }
     }
 
-    fn rank_facts<E>(
+    fn rank_facts(
         &self,
-    ) -> Result<
-        (super::PreparedPartitionSessionFacts, PartitionRankGroups),
-        PartitionedSessionPreparationError<E>,
-    > {
+    ) -> Result<(super::PreparedPartitionSessionFacts, PartitionRankGroups), PreparedExecutionError>
+    {
         let facts = self
             .session_facts
             .clone()
-            .map_err(PartitionedSessionPreparationError::Contract)?;
+            .map_err(PreparedExecutionError::architecture)?;
         let (tensor, sampling) = if self.pipeline {
             (facts.tensor_group(), facts.session_group())
         } else {
             let group = facts
                 .required_tensor_group()
-                .map_err(PartitionedSessionPreparationError::Contract)?;
+                .map_err(PreparedExecutionError::architecture)?;
             (Some(group), group)
         };
         let groups = PartitionRankGroups {
@@ -99,15 +98,12 @@ where
     /// consumed architecture/partition authority before the factory runs. The factory receives
     /// the architecture, partition, communication manifest, layout, and derived tasks together;
     /// no independently constructed architecture can be substituted afterward.
-    fn prepare_session_runtime<S, R, FactoryError, F>(
+    fn prepare_session_runtime<S, R, F>(
         self,
         topology: oi_kit_inference_core::cache::PromptCacheTopology,
         context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
         factory: F,
-    ) -> Result<
-        crate::PreparedPartitionedSessionRuntime<R, S>,
-        crate::PartitionedSessionPreparationError<FactoryError>,
-    >
+    ) -> Result<crate::PreparedPartitionedSessionRuntime<R, S>, PreparedExecutionError>
     where
         S: crate::LayerRuntimeState<B>,
         A: crate::LayeredArchitecture<B, S>,
@@ -118,7 +114,7 @@ where
             crate::LocalModelLayout,
             &crate::SelectedReplicatedTextRealization,
             &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-        ) -> Result<(R, S), FactoryError>,
+        ) -> Result<(R, S), PreparedExecutionError>,
     {
         let Self {
             architecture,
@@ -134,28 +130,24 @@ where
         } = self;
         let parameters = architecture
             .parameter_description(context)
-            .map_err(|error| {
-                crate::PartitionedSessionPreparationError::Contract(error.to_string())
-            })?;
-        crate::validate_retained_parameter_layout(&parameters, &layout).map_err(|error| {
-            crate::PartitionedSessionPreparationError::Contract(error.to_string())
-        })?;
+            .map_err(PreparedExecutionError::mechanism)?;
+        crate::validate_retained_parameter_layout(&parameters, &layout)
+            .map_err(PreparedExecutionError::architecture)?;
         if let Some((source, source_layout)) = source_architecture.as_ref() {
-            let source_parameters = source.parameter_description(context).map_err(|error| {
-                crate::PartitionedSessionPreparationError::Contract(error.to_string())
-            })?;
+            let source_parameters = source
+                .parameter_description(context)
+                .map_err(PreparedExecutionError::mechanism)?;
             if source_parameters.graph() != parameters.graph()
                 || source_parameters.unit_layout() != parameters.unit_layout()
             {
-                return Err(crate::PartitionedSessionPreparationError::Contract(
-                    "selected transform source changed the execution-unit address space".into(),
+                return Err(PreparedExecutionError::architecture(
+                    "selected transform source changed the execution-unit address space",
                 ));
             }
-            crate::validate_retained_parameter_layout(&source_parameters, source_layout).map_err(
-                |error| crate::PartitionedSessionPreparationError::Contract(error.to_string()),
-            )?;
+            crate::validate_retained_parameter_layout(&source_parameters, source_layout)
+                .map_err(PreparedExecutionError::architecture)?;
         }
-        crate::prepare_partitioned_session_runtime::<_, B, _, S, _, _, FactoryError, _>(
+        crate::prepare_partitioned_session_runtime::<_, B, _, S, _, _, _, _>(
             architecture,
             base,
             partition,
@@ -180,8 +172,6 @@ where
 {
     /// Completed backend binding.
     type Output;
-    /// Backend binding failure.
-    type Error;
 
     /// Receives one immutable architecture-selected partition and exact payload work.
     fn visit<A, G>(
@@ -193,7 +183,7 @@ where
             <A as crate::PartitionedLayeredArchitecture<B, S>>::Boundary,
         >,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: crate::PipelinePartitionArchitecture<B, S>
             + crate::ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>
@@ -214,8 +204,6 @@ where
 {
     /// Completed backend binding.
     type Output;
-    /// Backend binding failure.
-    type Error;
 
     /// Receives one exact resident target after architecture-owned extension pairing.
     fn visit<A, G>(
@@ -228,7 +216,7 @@ where
         >,
         extension: <A as crate::speculative::PredictionTarget<B>>::Extension<M>,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: crate::PipelinePartitionArchitecture<B, S>
             + crate::ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>
@@ -236,17 +224,6 @@ where
             + 'static,
         A::StaticModules: Clone,
         G: 'static;
-}
-
-/// Failure while selecting, constructing, or binding one dense-decoder partition.
-#[derive(Debug, thiserror::Error)]
-pub enum DenseDecoderPartitionedDispatchError<E> {
-    /// Architecture-owned selection or construction failed.
-    #[error("dense-decoder partitioned construction failed: {0}")]
-    Architecture(String),
-    /// Backend mechanism binding failed after exact selection.
-    #[error("dense-decoder partitioned backend binding failed: {0}")]
-    Visitor(E),
 }
 
 type DirectExecution<A, B, S, P, C> = PartitionedTextExecution<
@@ -300,7 +277,7 @@ fn construct_dense_partition<A, B, S, G, R>(
     mechanisms: R::Mechanisms<A::Unit>,
     weights: crate::ReplicatedWeightOptions<R::WeightStorage>,
     resources: &R,
-) -> Result<DensePartitionSession<A, B, S, R>, R::Error>
+) -> Result<DensePartitionSession<A, B, S, R>, PreparedExecutionError>
 where
     B: PointToPointBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
         + BroadcastBackend
@@ -316,99 +293,91 @@ where
     let activation_dtype = facts.activation_dtype();
     let mut rank = PartitionRankPreparation::new(facts, mechanisms, communication);
     if prepared.pipeline {
-        let binding = prepared
-            .prepare_session_runtime(
-                rank.topology(),
-                context,
-                |input, source, layout, selected, context| {
-                    let bound = rank
-                        .prepare(
-                            input,
-                            source,
-                            layout,
-                            selected,
-                            &[],
-                            weights,
-                            groups,
-                            context,
-                        )
-                        .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                    let executor = PipelinePartitionExecutor::new(
-                        bound.architecture,
-                        bound.policy,
-                        bound.partition.units().collect(),
-                        bound.parallel,
-                        resources.allocator(),
-                        activation_dtype,
-                    )
-                    .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                    let runtime = PartitionedTextRuntime::new(
-                        rank.execution_plan(),
-                        executor,
-                        bound.communication,
-                        bound.communication_executor,
-                        OpaqueBoundaryTransport,
-                        OpaqueOutputPublisher,
-                        OpaqueFailureAgreement,
-                        rank.execution_residency(),
-                        bound.bounded,
-                    )
-                    .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                    Ok::<_, R::Error>((runtime, bound.state))
-                },
-            )
-            .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-        return Ok(BoundDensePartition::Pipeline(
-            rank.finish(binding, PartitionedTextExecution::new())
-                .map_err(oi_kit_inference_core::BackendFailure::from)?,
-        ));
-    }
-
-    let binding = prepared
-        .prepare_session_runtime(
+        let binding = prepared.prepare_session_runtime(
             rank.topology(),
             context,
             |input, source, layout, selected, context| {
-                let bound = rank
-                    .prepare(
-                        input,
-                        source,
-                        layout,
-                        selected,
-                        &[],
-                        weights,
-                        groups,
-                        context,
-                    )
-                    .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                let parallel = bound.parallel.ok_or_else(|| {
-                    oi_kit_inference_core::BackendFailure::from_error(std::io::Error::other(
-                        "direct partition has no realized tensor group",
-                    ))
-                })?;
-                let executor = crate::partitioned_execution::DirectPartitionExecutor::new(
-                    LayerwiseRuntime::new(bound.architecture, bound.policy),
-                    parallel,
-                );
+                let bound = rank.prepare(
+                    input,
+                    source,
+                    layout,
+                    selected,
+                    &[],
+                    weights,
+                    groups,
+                    context,
+                )?;
+                let executor = PipelinePartitionExecutor::new(
+                    bound.architecture,
+                    bound.policy,
+                    bound.partition.units().collect(),
+                    bound.parallel,
+                    resources.allocator(),
+                    activation_dtype,
+                )
+                .map_err(PreparedExecutionError::architecture)?;
                 let runtime = PartitionedTextRuntime::new(
                     rank.execution_plan(),
                     executor,
                     bound.communication,
                     bound.communication_executor,
-                    NoBoundaryTransport,
+                    OpaqueBoundaryTransport,
                     OpaqueOutputPublisher,
                     OpaqueFailureAgreement,
                     rank.execution_residency(),
                     bound.bounded,
                 )
-                .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-                Ok::<_, R::Error>((runtime, bound.state))
+                .map_err(PreparedExecutionError::architecture)?;
+                Ok::<_, PreparedExecutionError>((runtime, bound.state))
             },
-        )
-        .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+        )?;
+        return Ok(BoundDensePartition::Pipeline(
+            rank.finish(binding, PartitionedTextExecution::new())
+                .map_err(PreparedExecutionError::session)?,
+        ));
+    }
+
+    let binding = prepared.prepare_session_runtime(
+        rank.topology(),
+        context,
+        |input, source, layout, selected, context| {
+            let bound = rank.prepare(
+                input,
+                source,
+                layout,
+                selected,
+                &[],
+                weights,
+                groups,
+                context,
+            )?;
+            let parallel = bound.parallel.ok_or_else(|| {
+                PreparedExecutionError::architecture(
+                    "direct partition has no realized tensor group",
+                )
+            })?;
+            let executor = crate::partitioned_execution::DirectPartitionExecutor::new(
+                LayerwiseRuntime::new(bound.architecture, bound.policy),
+                parallel,
+            );
+            let runtime = PartitionedTextRuntime::new(
+                rank.execution_plan(),
+                executor,
+                bound.communication,
+                bound.communication_executor,
+                NoBoundaryTransport,
+                OpaqueOutputPublisher,
+                OpaqueFailureAgreement,
+                rank.execution_residency(),
+                bound.bounded,
+            )
+            .map_err(PreparedExecutionError::architecture)?;
+            Ok::<_, PreparedExecutionError>((runtime, bound.state))
+        },
+    )?;
     Ok(BoundDensePartition::Direct(
         rank.finish(binding, PartitionedTextExecution::new())
-            .map_err(oi_kit_inference_core::BackendFailure::from)?,
+            .map_err(PreparedExecutionError::session)?,
     ))
 }
 
@@ -511,13 +480,12 @@ where
     R: PartitionTextMechanisms<B, S, Communication = C>,
 {
     type Output = InstalledTextExecutable<PartitionTypes<R>>;
-    type Error = R::Error;
 
     fn visit<A, G>(
         self,
         prepared: PreparedPartitionedArchitecture<B, A, G, A::Boundary>,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: PipelinePartitionArchitecture<B, S>
             + crate::ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>
@@ -525,9 +493,7 @@ where
         A::StaticModules: Clone,
         G: 'static,
     {
-        let rank_facts = prepared
-            .rank_facts::<R::Error>()
-            .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+        let rank_facts = prepared.rank_facts()?;
         let session = construct_dense_partition::<A, B, S, G, R>(
             prepared,
             rank_facts,
@@ -597,14 +563,13 @@ where
     R: PartitionTextMechanisms<B, S, Communication = C> + PartitionPredictionResources<B, S>,
 {
     type Output = InstalledTextExecutable<PartitionTypes<R>>;
-    type Error = R::Error;
 
     fn visit<A, G>(
         self,
         prepared: PreparedPartitionedArchitecture<B, A, G, A::Boundary>,
         mut extension: A::Extension<R::Materializer>,
         store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Result<Self::Output, PreparedExecutionError>
     where
         A: PipelinePartitionArchitecture<B, S>
             + crate::ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error>
@@ -613,9 +578,7 @@ where
         A::StaticModules: Clone,
         G: 'static,
     {
-        let rank_facts = prepared
-            .rank_facts::<R::Error>()
-            .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+        let rank_facts = prepared.rank_facts()?;
         let mechanisms = self.resources.mechanisms(store);
         let residency = crate::speculative::prepare_prediction_residency::<A, B, R::Materializer, _>(
             &mut extension,
@@ -646,7 +609,7 @@ where
                 .install_prediction::<R::Materializer, _>(prediction, capability)
                 .map(Route::Pipeline),
         }
-        .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+        .map_err(PreparedExecutionError::architecture)?;
         Ok(bound.install())
     }
 }
