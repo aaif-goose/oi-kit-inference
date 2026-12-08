@@ -13,7 +13,9 @@
 //! decoded F32 weight up to summation order.
 //!
 //! Blocks of the other formats `BlockDecoder` reads (the IQ types, MXFP4,
-//! NVFP4) are refused with `Unsupported` in every loading mode (see
+//! NVFP4) have no kernel: planning reports no direct support for them, so
+//! a model with such tensors is rejected while it is planned, and the
+//! loading operators refuse them with `Unsupported` (see
 //! [`refuse_decoded`]).
 
 use oi_kit_inference_checkpoint::{Endian, GgmlType, LinearFormat};
@@ -69,17 +71,6 @@ pub(crate) fn decodes(format: GgmlType, endian: Endian) -> bool {
     cfg!(target_endian = "little")
         && endian == Endian::Little
         && device_format(format).is_some()
-        && BlockDecoder::new(format, endian).is_ok()
-}
-
-/// Whether `BlockDecoder` reads GGUF blocks of `format` stored with
-/// `endian`: the formats this backend loads and those it refuses with
-/// [`refuse_decoded`]. Planning admits both, so that a refused format
-/// reaches loading and is reported with its reason.
-pub(crate) fn known_blocks(format: GgmlType, endian: Endian) -> bool {
-    cfg!(target_endian = "little")
-        && endian == Endian::Little
-        && format.block_and_bytes().is_ok_and(|(block, _)| block > 1)
         && BlockDecoder::new(format, endian).is_ok()
 }
 

@@ -66,10 +66,9 @@ typed error.
 
 Rejected with a typed error (`Unsupported` or an invalid plan) instead of running:
 GGUF files with tensors in the IQ types (IQ1_S to IQ4_XS), MXFP4 or NVFP4,
-in every loading mode, while the model loads, when such a tensor's source
-is validated and before it is read (through the facade the load fails
-with kind `Other`, whose source chain holds a failure of kind `Io` with
-the refusal's message as text). The backend has no kernels for these
+in every loading mode, while the model is planned: the backend reports
+neither direct support nor a conversion for such tensors, so planning
+rejects the file before any tensor is read. The backend has no kernels for these
 formats and would have to decode them to F32, several times their
 encoded size, while loading plans parameter memory, residency
 reservations and the budgets of the bounded modes from the encoded
