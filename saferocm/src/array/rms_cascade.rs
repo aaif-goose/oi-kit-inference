@@ -336,7 +336,7 @@ impl Array {
             }
         }
         let source = kernel.source()?;
-        let out = Array::empty(stream.device(), self.dtype, self.shape())?;
+        let out = Array::empty_on(stream, self.dtype, self.shape())?;
         if out.element_count() == 0 {
             return Ok(out);
         }
