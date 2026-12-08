@@ -379,12 +379,14 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
     }
 
     fn supports_block_refinement(&self) -> bool {
-        self.local_refinement_policy::<B>().is_some()
+        self.eligible_refinement_policy().is_some()
     }
 
     fn decoding_capabilities(&self) -> oi_kit_inference_core::decoding::DecodingCapabilities {
-        let policy = self.local_refinement_policy::<B>();
-        let shared = self.local_shared_policy::<B>();
+        let policy = self.eligible_refinement_policy();
+        let shared = self
+            .local_shared_policy::<B>()
+            .filter(|_| self.selects_without_exchange());
         oi_kit_inference_core::decoding::DecodingCapabilities {
             speculation: shared.is_some(),
             draft_adapter: shared.is_some_and(|policy| policy.adapter_available()),
@@ -424,7 +426,7 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
         &self,
         policy: oi_kit_inference_core::refinement::RefinementPolicy,
     ) -> bool {
-        self.local_refinement_policy::<B>()
+        self.eligible_refinement_policy()
             .is_some_and(|retained| retained.prepare(Some(policy), 0.0).is_ok())
     }
 
@@ -600,23 +602,37 @@ const UNEXCHANGED_DECODING: &str =
     "block refinement and shared-backbone drafting select tokens without the partition's token exchange";
 
 impl<B: LocalCausalBackend> LocalCausalSession<B> {
-    /// Refuses a token selection that only this rank would make.
+    /// Whether this session may select tokens outside the partition's token
+    /// exchange, as block refinement, shared-backbone drafting and the batch
+    /// routes do.
     ///
     /// Under a partition only the sampling rank holds the final scores, and
     /// [`TextOperationDriver::sample_causal_submission`] is the only selection
     /// that hands its token to the other ranks. A session without a partition
-    /// has no sampling context and is never refused.
-    pub(crate) fn refuse_unexchanged_selection(
-        &self,
-        selection: &'static str,
-    ) -> Result<(), BackendFailure> {
-        if self
-            .resources()
+    /// has no sampling context and is always eligible.
+    fn selects_without_exchange(&self) -> bool {
+        self.resources()
             .model
             .as_ref()
             .partition_sampling_context()
             .is_none()
-        {
+    }
+
+    /// The refinement policy this session can run and therefore advertises.
+    fn eligible_refinement_policy(
+        &self,
+    ) -> Option<crate::generation::refinement::architecture::RefinementExecutionPolicy> {
+        self.local_refinement_policy::<B>()
+            .filter(|_| self.selects_without_exchange())
+    }
+
+    /// Refuses a token selection that only this rank would make, as reported
+    /// by [`Self::selects_without_exchange`].
+    pub(crate) fn refuse_unexchanged_selection(
+        &self,
+        selection: &'static str,
+    ) -> Result<(), BackendFailure> {
+        if self.selects_without_exchange() {
             return Ok(());
         }
         Err(BackendFailure::from_error(
