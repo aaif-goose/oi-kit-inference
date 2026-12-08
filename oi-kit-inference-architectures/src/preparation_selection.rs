@@ -447,24 +447,14 @@ impl<P: PreparationMechanismProvider>
     }
 }
 
-/// Draft capacity of the prediction head a Qwen4 GGUF target embeds, read
-/// from its cold projection without a drafting request. `None` for other
-/// artifacts.
-pub(crate) fn qwen4_gguf_embedded_draft_capacity(
+/// Physical layer count of the prediction head admitted with a Qwen4 target,
+/// read from its cold projection without a drafting request: the head of a
+/// SafeTensors configuration or the head a GGUF target embeds, zero without
+/// one. `None` for other artifacts and refused targets.
+pub(crate) fn qwen4_embedded_head_layers(
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
 ) -> Option<usize> {
-    (inspection.format() == ArtifactFormat::Gguf
-        && inspection.architecture_plan().model_kind() == crate::ModelKind::Qwen4Exp)
-        .then(|| qwen4::embedded_draft_capacity(inspection))
-}
-
-/// Physical layer count of the prediction head a Qwen4 GGUF target embeds,
-/// zero without one. `None` for other artifacts and refused targets.
-pub(crate) fn qwen4_gguf_embedded_head_layers(
-    inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
-) -> Option<usize> {
-    (inspection.format() == ArtifactFormat::Gguf
-        && inspection.architecture_plan().model_kind() == crate::ModelKind::Qwen4Exp)
+    (inspection.architecture_plan().model_kind() == crate::ModelKind::Qwen4Exp)
         .then(|| qwen4::embedded_head_layers(inspection))
         .flatten()
 }

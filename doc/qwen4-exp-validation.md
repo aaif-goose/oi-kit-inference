@@ -196,9 +196,9 @@ prompt IDs, including a prompt crossing the QSA selection budget for released va
 The MTP reference is the pinned SGLang implementation below. CLI MTP setup has these limits:
 manual `--no-auto` detection uses a projection hook that excludes retained Flash-Next construction, and a GGUF target's matching
 prediction companion (SafeTensors or head-only GGUF) has no CLI flag; the public execution plan supports it.
-Inspection reports the draft capacity of a head that a GGUF file embeds, so the automatic
-planner can enable embedded drafting for it, as for SafeTensors heads; a load without a drafting
-request leaves it off. A head-only GGUF file is named per request and drafts only through an
+Inspection reports the depth and draft capacity of the admitted head, from a SafeTensors
+configuration or embedded in a GGUF file (one layer: depth 1, capacity 3), so the automatic
+planner can enable embedded drafting for either; a load without a drafting request leaves it off. A head-only GGUF file is named per request and drafts only through an
 explicit `DraftingPlan::Embedded`.
 
 ## Candle CPU GGUF embedding precision

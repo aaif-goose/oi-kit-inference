@@ -1447,6 +1447,17 @@ fn qwen4_prediction_heads_reuse_only_a_single_layer() {
             "{}",
             issues(&outcome)
         );
+        // Inspection without drafting reports the head's depth and the
+        // capacity that drafting admits.
+        let outcome = oi_kit_inference_architectures::inspect_model(
+            root.path(),
+            &NormalizedLoadRequest::default(),
+            &Qwen4Mechanisms,
+            MEDIA,
+        );
+        let resources = &outcome.report().resources;
+        assert_eq!(resources.embedded_draft_layers.value(), Some(&layers));
+        assert_eq!(resources.embedded_draft_capacity.value(), Some(&capacity));
     }
 }
 
@@ -1476,6 +1487,10 @@ fn qwen4_gguf_prediction_heads_draft_up_to_three_tokens_with_one_layer() {
         issues(&outcome)
     );
     let outcome = inspect(&embedded, &NormalizedLoadRequest::default());
+    assert_eq!(
+        outcome.report().resources.embedded_draft_layers.value(),
+        Some(&1)
+    );
     assert_eq!(
         outcome.report().resources.embedded_draft_capacity.value(),
         Some(&3)
