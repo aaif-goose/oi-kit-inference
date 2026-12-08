@@ -77,6 +77,10 @@ pub(super) struct Args {
     /// Maximum completion tokens allowed per request, also used when omitted.
     #[arg(long, default_value = "1024")]
     max_completion_tokens: NonZeroUsize,
+    /// Maximum tokens per eligible prefill pass. Omit for automatic sizing.
+    /// Zero disables caller-imposed chunking and prompt-cache reuse.
+    #[arg(long, value_name = "TOKENS")]
+    prefill_chunk_size: Option<usize>,
     /// Log per-generation token rates, prompt cache usage, and memory to stderr.
     #[arg(short, long)]
     verbose: bool,
@@ -374,6 +378,7 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                 preload,
                 args.listen,
                 &planning.common,
+                super::prefill_chunk_policy(args.prefill_chunk_size, 0),
                 args.verbose.then_some(&factory),
                 ServerMemory {
                     admission: &admission,
@@ -698,6 +703,7 @@ fn serve<
     preload: bool,
     listen: SocketAddr,
     defaults: &super::common::CommonOptions,
+    prefill: oi_kit_inference::api::PrefillChunkPolicy,
     diagnostics: Option<&(impl BackendInspection + Sync)>,
     memory: ServerMemory<'a>,
     load: impl Fn(&ResolvedModel, usize) -> Result<ResidentModel<'a, B, S>, ApiError> + Sync,
@@ -786,6 +792,7 @@ fn serve<
                         if let Err(error) = generate(
                             model,
                             defaults,
+                            prefill,
                             diagnostics,
                             memory,
                             job.chat,
@@ -850,6 +857,7 @@ fn generate<
 >(
     resident: &mut ResidentModel<'_, B, S>,
     defaults: &super::common::CommonOptions,
+    prefill: oi_kit_inference::api::PrefillChunkPolicy,
     diagnostics: Option<&impl BackendInspection>,
     memory: &ServerMemory<'_>,
     chat: Chat,
@@ -958,6 +966,7 @@ fn generate<
                 ..Default::default()
             },
             seed: chat.seed.or(defaults.seed).unwrap_or_else(rand::random),
+            prefill,
             ..Default::default()
         },
         caller_stop_sequences: chat.stop.as_ref().map_or(&[], Stop::sequences),
