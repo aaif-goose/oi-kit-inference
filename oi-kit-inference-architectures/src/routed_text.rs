@@ -2401,7 +2401,7 @@ impl RoutedTextSelectionRequest {
         weights: oi_kit_inference_runtime::WeightResidency,
     ) -> Result<Self, RoutedTextSelectionError> {
         if text.residency() != weights.layers() {
-            return Err(RoutedTextSelectionError {
+            return Err(RoutedTextSelectionError::Unsupported {
                 issues: vec![
                     "ordinary weight residency differs between text and banked policy".into(),
                 ],
@@ -2410,7 +2410,7 @@ impl RoutedTextSelectionRequest {
         if let Some(options) = weights.parameter_bank_cache() {
             options
                 .validate()
-                .map_err(|error| RoutedTextSelectionError {
+                .map_err(|error| RoutedTextSelectionError::Unsupported {
                     issues: vec![error.to_string()],
                 })?;
         }
@@ -2560,15 +2560,26 @@ impl SelectedRoutedTextRealization {
 
 /// Complete fail-closed routed selection diagnostic.
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
-#[error("replicated routed text realization is unsupported: {issues}", issues = .issues.join("; "))]
-pub struct RoutedTextSelectionError {
-    issues: Vec<String>,
+pub enum RoutedTextSelectionError {
+    /// Required text or routed-bank mechanisms are unavailable.
+    #[error("replicated routed text realization is unsupported: {issues}", issues = .issues.join("; "))]
+    Unsupported {
+        /// Missing mechanisms in stable order.
+        issues: Vec<String>,
+    },
+    /// Selected text tasks violate the retained contract.
+    #[error(transparent)]
+    Contract(#[from] oi_kit_inference_runtime::ReplicatedTextContractError),
 }
 
 impl RoutedTextSelectionError {
-    /// Returns every missing mechanism in stable order.
-    pub fn issues(&self) -> &[String] {
-        &self.issues
+    pub(crate) fn into_issues(
+        self,
+    ) -> Result<Vec<String>, oi_kit_inference_runtime::ReplicatedTextContractError> {
+        match self {
+            Self::Unsupported { issues } => Ok(issues),
+            Self::Contract(error) => Err(error),
+        }
     }
 }
 
@@ -2637,7 +2648,8 @@ pub fn select_routed_text_realization(
     let mut issues = text
         .as_ref()
         .err()
-        .map(|error| error.issues().to_vec())
+        .map(|error| error.clone().into_issues())
+        .transpose()?
         .unwrap_or_default();
     let rows = requirements.rows.clone();
     if let (
@@ -2701,53 +2713,54 @@ pub fn select_routed_text_realization(
         }
     }
     if !issues.is_empty() {
-        return Err(RoutedTextSelectionError { issues });
+        return Err(RoutedTextSelectionError::Unsupported { issues });
     }
     let text = text.expect("an empty diagnostic implies successful text selection");
-    let banks =
-        requirements
-            .banks
-            .iter()
-            .map(|(id, bank)| {
-                let invocations =
-                    oi_kit_inference_runtime::expert_residency::ExpertBankInvocations::new(
-                        &bank.owner_group,
-                        requirements
-                            .text()
-                            .component_definition()
-                            .map(|definition| definition.parameters().invocations()),
-                        bank.catalog
-                            .units()
-                            .iter()
-                            .map(|unit| (unit.owner_unit(), unit.identity().unit())),
-                    )
-                    .map_err(|issue| RoutedTextSelectionError {
-                        issues: vec![format!("bank {id:?}: {issue}")],
-                    })?;
-                let plan = select_grouped_formats(bank.plan.clone(), &text).map_err(|issue| {
-                    RoutedTextSelectionError {
-                        issues: vec![format!("bank {id:?}: {issue}")],
+    let banks = requirements
+        .banks
+        .iter()
+        .map(|(id, bank)| {
+            let invocations =
+                oi_kit_inference_runtime::expert_residency::ExpertBankInvocations::new(
+                    &bank.owner_group,
+                    requirements
+                        .text()
+                        .component_definition()
+                        .map(|definition| definition.parameters().invocations()),
+                    bank.catalog
+                        .units()
+                        .iter()
+                        .map(|unit| (unit.owner_unit(), unit.identity().unit())),
+                )
+                .map_err(|issue| RoutedTextSelectionError::Unsupported {
+                    issues: vec![format!("bank {id:?}: {issue}")],
+                })?;
+            let plan = select_grouped_formats(bank.plan.clone(), &text).map_err(|issue| {
+                RoutedTextSelectionError::Unsupported {
+                    issues: vec![format!("bank {id:?}: {issue}")],
+                }
+            })?;
+            let addressable_members =
+                project_addressable_members(&bank.catalog, &text).map_err(|error| {
+                    RoutedTextSelectionError::Unsupported {
+                        issues: vec![format!("bank {id:?}: {error}")],
                     }
                 })?;
-                let addressable_members = project_addressable_members(&bank.catalog, &text)
-                    .map_err(|error| RoutedTextSelectionError {
-                        issues: vec![format!("bank {id:?}: {error}")],
-                    })?;
-                Ok((
-                    *id,
-                    SelectedRoutedBank {
-                        owner_group: bank.owner_group.clone(),
-                        plan,
-                        catalog: bank.catalog.clone(),
-                        invocations,
-                        addressable_members,
-                        routes_per_token: bank.routes_per_token,
-                        routes_by_unit: bank.routes_by_unit.clone(),
-                        partition_unit_coordinates: BTreeMap::new(),
-                    },
-                ))
-            })
-            .collect::<Result<_, RoutedTextSelectionError>>()?;
+            Ok((
+                *id,
+                SelectedRoutedBank {
+                    owner_group: bank.owner_group.clone(),
+                    plan,
+                    catalog: bank.catalog.clone(),
+                    invocations,
+                    addressable_members,
+                    routes_per_token: bank.routes_per_token,
+                    routes_by_unit: bank.routes_by_unit.clone(),
+                    partition_unit_coordinates: BTreeMap::new(),
+                },
+            ))
+        })
+        .collect::<Result<_, RoutedTextSelectionError>>()?;
     Ok(SelectedRoutedTextRealization {
         text,
         bank_residency,

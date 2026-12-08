@@ -331,7 +331,8 @@ fn standalone_state_selection_preserves_text_admission_and_rejects_missing_lifec
         ] {
             assert!(select_state_realization(&state, &request, &facts)
                 .unwrap_err()
-                .issues()
+                .into_issues()
+                .unwrap()
                 .iter()
                 .any(|i| i == expected));
         }
@@ -341,7 +342,8 @@ fn standalone_state_selection_preserves_text_admission_and_rejects_missing_lifec
         assert!(
             select_state_realization(&state, &observed, capabilities.state())
                 .unwrap_err()
-                .issues()
+                .into_issues()
+                .unwrap()
                 .iter()
                 .any(|i| i == "state observation retention")
         );
@@ -349,7 +351,8 @@ fn standalone_state_selection_preserves_text_admission_and_rejects_missing_lifec
         assert!(
             select_state_realization(&state, &persistent, capabilities.state())
                 .unwrap_err()
-                .issues()
+                .into_issues()
+                .unwrap()
                 .iter()
                 .any(|i| i == "state prompt-cache persistence")
         );

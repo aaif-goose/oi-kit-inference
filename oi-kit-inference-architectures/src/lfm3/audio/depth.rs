@@ -215,6 +215,7 @@ impl DepthDeclaration {
                 let root = format!("{ROOT}.depth_embeddings.{i}");
                 Ok(CodebookSpec {
                     table: oi_kit_inference_nn::EmbeddingSpec {
+                        f32_lookup: false,
                         vocabulary,
                         dimensions: width,
                         weight: parameter(format!("{root}.embedding.weight"))?,
@@ -235,6 +236,7 @@ impl DepthDeclaration {
             blocks,
             codebooks,
             feedback: oi_kit_inference_nn::EmbeddingSpec {
+                f32_lookup: false,
                 vocabulary: books * vocabulary,
                 dimensions: input,
                 weight: parameter(FEEDBACK)?,

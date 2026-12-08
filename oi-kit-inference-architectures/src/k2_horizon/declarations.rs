@@ -19,6 +19,17 @@ pub struct Declaration {
     projections: Option<Arc<ProjectionDeclarations<ProjectionParameters>>>,
 }
 impl Declaration {
+    pub(crate) fn with_gguf_lookup(mut self) -> Self {
+        Arc::make_mut(&mut self.common).set_f32_lookup();
+        let scopes = self
+            .args
+            .retained_scopes
+            .as_mut()
+            .expect("validated K2 scopes");
+        Arc::make_mut(scopes).common = self.common.clone();
+        self
+    }
+
     /// Declares every logical slot once, separating parameter owners from invocation state.
     pub fn new(args: ModelArgs) -> Result<Self, Error> {
         if let Some(retained) = args.retained_scopes.clone() {

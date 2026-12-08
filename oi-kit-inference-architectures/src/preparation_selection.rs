@@ -176,6 +176,9 @@ pub enum PreparationSelectionError {
     /// Requirements for the selected execution class are inconsistent.
     #[error(transparent)]
     Requirements(#[from] ReplicatedTextRequirementsError),
+    /// The selected materialization and architecture declaration disagree.
+    #[error(transparent)]
+    Contract(#[from] oi_kit_inference_runtime::ReplicatedTextContractError),
     /// Architecture execution-class dispatch failed before backend selection.
     #[error("execution-class selection failed: {0}")]
     ExecutionClass(String),
@@ -236,7 +239,7 @@ where
             &capabilities,
         )?;
         crate::replicated_text::retain_executable_component(self.inspection, selected)
-            .map_err(PreparationSelectionError::ExecutionClass)
+            .map_err(PreparationSelectionError::Contract)
     }
 
     fn routed(self, requirements: RoutedTextRequirements) -> Result<Self::Routed, Self::Error> {
@@ -249,7 +252,7 @@ where
         let mut selected = select_routed_text_realization(&requirements, &request, &capabilities)?;
         selected.text =
             crate::replicated_text::retain_executable_component(self.inspection, selected.text)
-                .map_err(PreparationSelectionError::ExecutionClass)?;
+                .map_err(PreparationSelectionError::Contract)?;
         Ok(selected)
     }
 

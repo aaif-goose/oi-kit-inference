@@ -4047,6 +4047,10 @@ impl DeclareLogicalParameters for StaticModuleConstruction {
 }
 
 impl StaticModuleConstruction {
+    pub(crate) fn set_f32_lookup(&mut self) {
+        self.embedding.f32_lookup = true;
+    }
+
     pub(crate) fn embedding_spec(&self) -> &EmbeddingSpec {
         &self.embedding
     }
@@ -4238,6 +4242,7 @@ impl StaticModuleSpec {
         reduction: oi_kit_inference_nn::NormalizationReduction,
     ) -> Result<StaticModuleConstruction, Error> {
         let embedding = EmbeddingSpec {
+            f32_lookup: false,
             vocabulary: self.vocabulary,
             dimensions: self.hidden_size,
             weight: ParameterSpec::trainable(&self.embedding_weight).map_err(Error::backend)?,

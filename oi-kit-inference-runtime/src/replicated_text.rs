@@ -1074,9 +1074,23 @@ impl ReplicatedTextParameterRequirement {
 
 /// Invalid public replicated-text contract construction.
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
-#[error("invalid replicated text contract: {message}")]
-pub struct ReplicatedTextContractError {
-    message: String,
+#[non_exhaustive]
+pub enum ReplicatedTextContractError {
+    /// An executable declaration violates its retained architecture contract.
+    #[error("invalid replicated text contract: {0}")]
+    Invalid(String),
+    /// Declared companion roles disagree with materialization.
+    #[error("invalid replicated text contract: {tensor} ({encoding:?}) expects companions {expected:?}, found {actual:?}")]
+    CompanionRoles {
+        /// Canonical primary parameter.
+        tensor: String,
+        /// Selected executable storage format.
+        encoding: LinearFormat,
+        /// Companion roles declared by the executable.
+        expected: Vec<oi_kit_inference_nn::LinearCompanionRole>,
+        /// Companion roles produced by materialization.
+        actual: Vec<oi_kit_inference_nn::LinearCompanionRole>,
+    },
 }
 
 /// Static state-access semantics required by an admitted replicated text graph.
@@ -1101,14 +1115,7 @@ pub enum ReplicatedTextStateAccess {
 
 impl ReplicatedTextContractError {
     fn invalid(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-
-    /// Returns the stable semantic diagnostic.
-    pub fn message(&self) -> &str {
-        &self.message
+        Self::Invalid(message.into())
     }
 }
 
@@ -2539,41 +2546,32 @@ impl ReplicatedTextMaterializationTask {
             .iter()
             .map(|companion| companion.role)
             .collect::<Vec<_>>();
-        let expected = if companions.is_empty()
-            && matches!(
-                self.lowering,
-                WeightLoweringKind::Direct | WeightLoweringKind::Derived
-            ) {
-            Vec::new()
-        } else {
-            match self.executable {
-                LinearFormat::GgufIQuant {
-                    ggml_type: oi_kit_inference_gguf::GgmlType::NvFp4,
-                    ..
-                } => {
-                    vec![oi_kit_inference_nn::LinearCompanionRole::GlobalScale]
-                }
-                LinearFormat::Dense | LinearFormat::GgufIQuant { .. } => Vec::new(),
-                LinearFormat::MxFp4 | LinearFormat::E4M3BlockFp8(_) => {
-                    vec![oi_kit_inference_nn::LinearCompanionRole::Scale]
-                }
-                LinearFormat::NvFp4 => vec![
-                    oi_kit_inference_nn::LinearCompanionRole::Scale,
-                    oi_kit_inference_nn::LinearCompanionRole::GlobalScale,
-                ],
-                LinearFormat::Affine(_) => vec![
-                    oi_kit_inference_nn::LinearCompanionRole::Scale,
-                    oi_kit_inference_nn::LinearCompanionRole::AffineBias,
-                ],
+        use oi_kit_inference_nn::LinearCompanionRole::{AffineBias, GlobalScale, Scale};
+        let expected: &[oi_kit_inference_nn::LinearCompanionRole] = match self.executable {
+            LinearFormat::GgufIQuant {
+                ggml_type: oi_kit_inference_gguf::GgmlType::NvFp4,
+                ..
+            } => &[GlobalScale],
+            _ if companions.is_empty()
+                && matches!(
+                    self.lowering,
+                    WeightLoweringKind::Direct | WeightLoweringKind::Derived
+                ) =>
+            {
+                &[]
             }
+            LinearFormat::Dense | LinearFormat::GgufIQuant { .. } => &[],
+            LinearFormat::MxFp4 | LinearFormat::E4M3BlockFp8(_) => &[Scale],
+            LinearFormat::NvFp4 => &[Scale, GlobalScale],
+            LinearFormat::Affine(_) => &[Scale, AffineBias],
         };
-        let mut expected = expected;
-        expected.sort();
         if roles != expected {
-            return Err(ReplicatedTextContractError::invalid(format!(
-                "materialization task {:?} executable {:?} requires companion roles {:?}, got {:?}",
-                self.name, self.executable, expected, roles
-            )));
+            return Err(ReplicatedTextContractError::CompanionRoles {
+                tensor: self.name.clone(),
+                encoding: self.executable,
+                expected: expected.to_vec(),
+                actual: roles,
+            });
         }
         self.output_companions = companions;
         Ok(())
@@ -3642,7 +3640,7 @@ pub fn select_state_realization(
         issues.push("state observation retention".into());
     }
     if !issues.is_empty() {
-        return Err(ReplicatedTextSelectionError { issues });
+        return Err(ReplicatedTextSelectionError::Unsupported { issues });
     }
     let mut selected = SelectedStateRealization {
         floating_dtype,
@@ -3660,7 +3658,7 @@ pub fn select_state_realization(
     };
     selected.append_streams =
         crate::resolve_append_stream_allocations(&selected, &requirements.append_streams).map_err(
-            |error| ReplicatedTextSelectionError {
+            |error| ReplicatedTextSelectionError::Unsupported {
                 issues: vec![format!("append-stream binding: {error}")],
             },
         )?;
@@ -4103,14 +4101,25 @@ pub fn validate_executable_component_projection(
                     task.name(),
                 )));
             }
-            let companion_count = usize::from(format.scale().is_some())
-                + usize::from(format.affine_bias().is_some())
-                + usize::from(format.global_scale().is_some());
-            if companion_count != task.output_companions().len() {
-                return Err(ReplicatedTextContractError::invalid(format!(
-                    "executable declaration has different companions for {}",
-                    task.name(),
-                )));
+            use oi_kit_inference_nn::LinearCompanionRole;
+            let expected = [
+                (LinearCompanionRole::Scale, format.scale()),
+                (LinearCompanionRole::AffineBias, format.affine_bias()),
+                (LinearCompanionRole::GlobalScale, format.global_scale()),
+            ];
+            let declared = expected
+                .iter()
+                .filter_map(|(role, spec)| spec.map(|_| *role));
+            if !declared
+                .clone()
+                .eq(task.output_companions().iter().map(|c| c.role()))
+            {
+                return Err(ReplicatedTextContractError::CompanionRoles {
+                    tensor: task.name().into(),
+                    encoding: task.executable(),
+                    expected: declared.collect(),
+                    actual: task.output_companions().iter().map(|c| c.role()).collect(),
+                });
             }
             for companion in task.output_companions() {
                 let declared = members.get(companion.name()).ok_or_else(|| {
@@ -4324,15 +4333,25 @@ impl SelectedReplicatedTextRealization {
 
 /// Complete fail-closed selection diagnostic.
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
-#[error("replicated text realization is unsupported: {issues}", issues = .issues.join("; "))]
-pub struct ReplicatedTextSelectionError {
-    issues: Vec<String>,
+pub enum ReplicatedTextSelectionError {
+    /// Required backend mechanisms are unavailable.
+    #[error("replicated text realization is unsupported: {issues}", issues = .issues.join("; "))]
+    Unsupported {
+        /// Missing semantic or mechanism requirements in stable order.
+        issues: Vec<String>,
+    },
+    /// Selected tasks violate the retained materialization contract.
+    #[error(transparent)]
+    Contract(#[from] ReplicatedTextContractError),
 }
 
 impl ReplicatedTextSelectionError {
-    /// Every missing semantic or mechanism requirement in stable order.
-    pub fn issues(&self) -> &[String] {
-        &self.issues
+    /// Aggregates missing mechanisms while preserving a failed contract.
+    pub fn into_issues(self) -> Result<Vec<String>, ReplicatedTextContractError> {
+        match self {
+            Self::Unsupported { issues } => Ok(issues),
+            Self::Contract(error) => Err(error),
+        }
     }
 }
 
@@ -4380,7 +4399,7 @@ pub fn select_replicated_text_realization(
         &capabilities.state,
     );
     if let Err(error) = &state {
-        issues.extend(error.issues().iter().cloned());
+        issues.extend(error.clone().into_issues()?);
     }
     for (required, supported, name) in [
         (
@@ -4495,7 +4514,7 @@ pub fn select_replicated_text_realization(
         }
     }
     if !issues.is_empty() {
-        return Err(ReplicatedTextSelectionError { issues });
+        return Err(ReplicatedTextSelectionError::Unsupported { issues });
     }
     let mut selected = SelectedReplicatedTextRealization {
         parameter_conversion_retention: request.parameter_conversion_retention,
@@ -4518,18 +4537,12 @@ pub fn select_replicated_text_realization(
         exact_completion_available: capabilities.exact_completion,
         grouped_operations: requirements.grouped_operations.clone(),
     };
-    selected.materialization_tasks = build_replicated_text_materialization_tasks(&selected)
-        .map_err(|error| ReplicatedTextSelectionError {
-            issues: vec![error.to_string()],
-        })?;
+    selected.materialization_tasks = build_replicated_text_materialization_tasks(&selected)?;
     selected.auxiliary_materialization_tasks = build_materialization_tasks(
         selected.requirements(),
         selected.requirements().auxiliary_parameters(),
         &selected.auxiliary_parameters,
-    )
-    .map_err(|error| ReplicatedTextSelectionError {
-        issues: vec![error.to_string()],
-    })?;
+    )?;
     Ok(selected)
 }
 
@@ -5783,12 +5796,10 @@ mod tests {
             &capabilities,
         )
         .unwrap_err();
-        assert!(error.issues().len() >= 7, "{:?}", error.issues());
-        assert!(error.issues().iter().any(|issue| issue.contains("exp")));
-        assert!(error
-            .issues()
-            .iter()
-            .any(|issue| issue.contains("weight lowering")));
+        let issues = error.into_issues().unwrap();
+        assert!(issues.len() >= 7, "{issues:?}");
+        assert!(issues.iter().any(|issue| issue.contains("exp")));
+        assert!(issues.iter().any(|issue| issue.contains("weight lowering")));
     }
 
     #[test]
@@ -5847,7 +5858,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(error
-            .issues()
+            .into_issues()
+            .unwrap()
             .iter()
             .any(|issue| issue.contains("incompatible Paged placement")));
     }
@@ -6103,7 +6115,7 @@ mod tests {
             base.parameters,
         )
         .unwrap_err();
-        assert!(error.message().contains("does not match component roles"));
+        assert!(error.to_string().contains("does not match component roles"));
     }
 
     #[test]
@@ -6141,7 +6153,8 @@ mod tests {
             )
             .unwrap_err();
             assert!(error
-                .issues()
+                .into_issues()
+                .unwrap()
                 .iter()
                 .any(|issue| issue.contains("invalid replicated text contract")));
         }
@@ -6156,7 +6169,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(error
-            .issues()
+            .into_issues()
+            .unwrap()
             .iter()
             .any(|issue| issue.contains("MXFP4 packed extent 48")));
     }
@@ -6181,7 +6195,8 @@ mod tests {
             );
             let error = selected.unwrap_err();
             assert!(error
-                .issues()
+                .into_issues()
+                .unwrap()
                 .iter()
                 .any(|issue| issue.contains("weight lowering")));
         }
@@ -6202,7 +6217,8 @@ mod tests {
         );
         let error = selected.unwrap_err();
         assert!(error
-            .issues()
+            .into_issues()
+            .unwrap()
             .iter()
             .any(|issue| { issue.contains("GatedProductTensorParallelPartial") }));
     }

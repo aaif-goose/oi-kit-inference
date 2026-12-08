@@ -1750,6 +1750,40 @@ pub enum ArtifactError {
         /// Required semantic role.
         role: ArtifactCompanionRole,
     },
+    /// A separately stored GGUF matrix scale is absent or has invalid geometry or type.
+    #[error(
+        "GGUF {encoding:?} weight {weight:?} requires an F32 scalar {scale:?}, found {actual:?}"
+    )]
+    GgufMatrixScale {
+        /// Physical matrix identity.
+        weight: String,
+        /// Stored matrix encoding.
+        encoding: oi_kit_inference_gguf::GgmlType,
+        /// Physical scale tensor identity.
+        scale: String,
+        /// Actual stored type and dimensions, or absence.
+        actual: Option<(oi_kit_inference_gguf::GgmlType, Vec<u64>)>,
+    },
+    /// The reference format supports a per-row weight scale; this matrix contract is per-tensor.
+    #[error("unsupported GGUF {encoding:?} per-row scale {scale:?} for {weight:?} ({rows} rows)")]
+    UnsupportedGgufRowScale {
+        /// Physical matrix identity.
+        weight: String,
+        /// Stored matrix encoding.
+        encoding: oi_kit_inference_gguf::GgmlType,
+        /// Physical scale identity.
+        scale: String,
+        /// Number of independently scaled output rows.
+        rows: u64,
+    },
+    /// The stored token table requires a lookup representation unavailable to this family.
+    #[error("unsupported GGUF {encoding:?} token lookup table {tensor:?}")]
+    UnsupportedGgufLookup {
+        /// Physical vocabulary table.
+        tensor: String,
+        /// Stored table encoding.
+        encoding: oi_kit_inference_gguf::GgmlType,
+    },
     /// Header/catalog content is contradictory.
     #[error("invalid model artifact: {0}")]
     InvalidArtifact(String),

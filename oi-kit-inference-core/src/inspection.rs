@@ -171,7 +171,16 @@ pub fn reject_portable_artifact_inspection(
             InspectionReadiness::Unverified,
             None,
         ),
-        ArtifactError::InvalidArtifact(_)
+        ArtifactError::UnsupportedGgufRowScale { encoding, .. }
+        | ArtifactError::UnsupportedGgufLookup { encoding, .. } => (
+            InspectionIssueCode::UnsupportedTensorEncoding,
+            InspectionReadiness::Ready,
+            InspectionReadiness::Ready,
+            InspectionReadiness::Unsupported,
+            Some(encoding.code()),
+        ),
+        ArtifactError::GgufMatrixScale { .. }
+        | ArtifactError::InvalidArtifact(_)
         | ArtifactError::InvalidArchitecturePlan(_)
         | ArtifactError::DuplicateTensor(_)
         | ArtifactError::Catalog(_) => (
@@ -208,7 +217,9 @@ pub fn reject_portable_artifact_inspection(
     report.structural_binding = structural;
     report.model_loadability = if missing_media_projector {
         InspectionReadiness::Missing
-    } else if architecture == InspectionReadiness::Unsupported {
+    } else if architecture == InspectionReadiness::Unsupported
+        || structural == InspectionReadiness::Unsupported
+    {
         InspectionReadiness::Unsupported
     } else {
         InspectionReadiness::Invalid

@@ -763,6 +763,8 @@ pub struct GgufTensorConstraint {
     pub encoding: GgufTypeConstraint,
     pub requirement: TensorRequirement,
     pub role: TensorRole,
+    /// Physical primary and role for a separately stored matrix companion.
+    pub linear_companion: Option<LinearCompanionConstraint>,
 }
 
 impl GgufTensorConstraint {
@@ -780,6 +782,7 @@ impl GgufTensorConstraint {
             encoding,
             requirement: TensorRequirement::Required,
             role: TensorRole::Tensor,
+            linear_companion: None,
         }
     }
 

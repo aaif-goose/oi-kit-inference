@@ -383,3 +383,7 @@ safetensors = "0.8"
 name = "native_load"
 path = "tests/native_load.rs"
 required-features = ["candle"]
+
+[[example]]
+name = "candle_gguf_reference"
+required-features = ["candle"]

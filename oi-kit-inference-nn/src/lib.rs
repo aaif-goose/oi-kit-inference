@@ -929,6 +929,8 @@ pub struct LinearSpec {
 /// Complete construction specification for a token embedding table.
 #[derive(Debug, Clone)]
 pub struct EmbeddingSpec {
+    /// Emit F32 lookup activations while retaining the stored table for tied readout.
+    pub f32_lookup: bool,
     /// Vocabulary row count.
     pub vocabulary: i32,
     /// Embedding width.
@@ -1113,13 +1115,21 @@ impl LinearFormatSpec {
         endian: oi_kit_inference_checkpoint::Endian,
         mut global_scale: ParameterSpec,
     ) -> Result<Self, Error> {
-        let mut spec = Self::unscaled(LinearFormat::GgufIQuant {
-            ggml_type: oi_kit_inference_checkpoint::GgmlType::NvFp4,
-            endian,
-        })?;
         global_scale.linear_companion = Some(LinearCompanionRole::GlobalScale);
         global_scale.linear_companion_of = None;
-        spec.global_scale = Some(global_scale);
+        let spec = Self {
+            format: LinearFormat::GgufIQuant {
+                ggml_type: oi_kit_inference_checkpoint::GgmlType::NvFp4,
+                endian,
+            },
+            scale: None,
+            affine_bias: None,
+            global_scale: Some(global_scale),
+            row_layout: LinearRowLayout::Contiguous,
+            arithmetic: LinearArithmetic::Native,
+            exact_zero_inputs: false,
+            nvfp4_outer_factor: false,
+        };
         spec.validate()?;
         Ok(spec)
     }
@@ -1289,16 +1299,7 @@ impl LinearFormatSpec {
                 (self.scale.is_some(), self.affine_bias.is_some())
             )));
         }
-        let gguf_nvfp4 = matches!(
-            self.format,
-            LinearFormat::GgufIQuant {
-                ggml_type: oi_kit_inference_checkpoint::GgmlType::NvFp4,
-                ..
-            }
-        );
-        if (self.format == LinearFormat::NvFp4 && self.global_scale.is_none())
-            || (self.global_scale.is_some() && self.format != LinearFormat::NvFp4 && !gguf_nvfp4)
-        {
+        if self.global_scale.is_some() != self.format.requires_global_scale() {
             return Err(Error::backend("invalid NVFP4 global scale companion"));
         }
         if let Some(global) = &self.global_scale {

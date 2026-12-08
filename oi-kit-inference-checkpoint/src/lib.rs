@@ -321,6 +321,18 @@ pub enum LinearFormat {
 }
 
 impl LinearFormat {
+    /// Whether a matrix projection requires a separate F32 global multiplier.
+    pub const fn requires_global_scale(self) -> bool {
+        matches!(
+            self,
+            Self::NvFp4
+                | Self::GgufIQuant {
+                    ggml_type: GgmlType::NvFp4,
+                    ..
+                }
+        )
+    }
+
     /// Validates the selected physical encoding and its geometry.
     pub fn validate(self) -> Result<(), Error> {
         match self {

@@ -777,8 +777,7 @@ fn resolve_gguf_architecture(
     architecture: GgufArchitecture,
     checkpoint: &GgufCheckpoint,
 ) -> Result<GgufArchitecturePlan, ArtifactError> {
-    let (plan, validation) = crate::gguf_admission::resolve(architecture, checkpoint)
-        .map_err(ArtifactError::InvalidArtifact)?;
+    let (plan, validation) = crate::gguf_admission::resolve(architecture, checkpoint)?;
     validation
         .into_loader_result()
         .map_err(checkpoint_validation_error)?;

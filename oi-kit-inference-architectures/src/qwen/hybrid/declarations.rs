@@ -34,6 +34,11 @@ impl DeclareLogicalParameters for Parameters {
     }
 }
 impl HybridConfig {
+    pub(crate) fn with_gguf_lookup(mut self) -> Self {
+        Arc::make_mut(&mut self.scopes).statics.set_f32_lookup();
+        self
+    }
+
     /// Declares each source owner once after normalizing external configuration.
     pub fn new(policy: HybridPolicy) -> Result<Self, Error> {
         policy.validate().map_err(Error::invalid_input_source)?;

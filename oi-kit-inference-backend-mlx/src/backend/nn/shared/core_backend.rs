@@ -184,14 +184,6 @@ impl NeuralBackend for MlxNeuralBackend {
             spec.format.encoding(),
             context,
         ))?;
-        if spec.format.global_scale().is_some() && module.global_scale.as_ref().is_none() {
-            module.global_scale = crate::backend::nn::module::PhysicalParam::unloaded_some(
-                &[],
-                safemlx::Dtype::Float32,
-                context,
-            )
-            .map_err(ComputeError::classified)?;
-        }
         module.exact_zero_inputs = spec.format.exact_zero_inputs()
             && spec
                 .format
@@ -243,6 +235,7 @@ impl NeuralBackend for MlxNeuralBackend {
         }
         let topology = parameter_topology(&module, spec.weight, None, &spec.format)?;
         Ok(MlxEmbedding {
+            f32_lookup: spec.f32_lookup,
             module,
             topology,
             vocabulary: spec.vocabulary,
@@ -1460,6 +1453,7 @@ impl oi_kit_inference_nn::DistributedNeuralBackend for MlxNeuralBackend {
         }
         let topology = parameter_topology(&module, spec.weight, None, &spec.format)?;
         Ok(MlxEmbedding {
+            f32_lookup: spec.f32_lookup,
             module,
             topology,
             vocabulary: global,

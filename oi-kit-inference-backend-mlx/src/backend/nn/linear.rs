@@ -364,7 +364,7 @@ impl PhysicalLinear {
             } else {
                 PhysicalParam::new(None)
             },
-            global_scale: if format == LinearFormat::NvFp4 {
+            global_scale: if format.requires_global_scale() {
                 PhysicalParam::<Option<Array>>::unloaded_some(&[], Dtype::Float32, stream)?
             } else {
                 PhysicalParam::new(None)

@@ -50,6 +50,7 @@ impl DepthConstruction {
         let input_name = format!("{prefix}.linear_in.weight");
         let output_name = format!("{prefix}.linear_out.weight");
         let embedding = EmbeddingSpec {
+            f32_lookup: false,
             vocabulary: input_vocabulary,
             dimensions: transformer.hidden_size(),
             weight: ParameterSpec::trainable(&embedding_name).map_err(Error::backend)?,

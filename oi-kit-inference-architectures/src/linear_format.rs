@@ -153,18 +153,10 @@ pub(crate) fn standard_linear_format(
     weight_name: &str,
     format: LinearFormat,
 ) -> Result<LinearFormatSpec, Error> {
-    if matches!(
-        format,
-        LinearFormat::Dense | LinearFormat::GgufIQuant { .. }
-    ) {
-        return LinearFormatSpec::unscaled(format);
+    if let Some(prefix) = weight_name.strip_suffix(".weight") {
+        return matrix_linear_format(weight_name, prefix, format);
     }
-    let prefix = weight_name.strip_suffix(".weight").ok_or_else(|| {
-        Error::backend(format!(
-            "encoded ordinary linear parameter {weight_name:?} must end in .weight"
-        ))
-    })?;
-    matrix_linear_format(weight_name, prefix, format)
+    LinearFormatSpec::unscaled(format)
 }
 
 /// Declares a matrix whose companion prefix is explicit, including named codebooks.
@@ -320,6 +312,17 @@ pub(crate) fn selected_linear_format(
     };
     let encoding = task.executable();
     let format = match encoding {
+        LinearFormat::GgufIQuant {
+            ggml_type: oi_kit_inference_gguf::GgmlType::NvFp4,
+            endian,
+        } => {
+            if scale.is_some() || bias.is_some() {
+                return Err(Error::backend(
+                    "GGUF NVFP4 requires only the global weight scale",
+                ));
+            }
+            LinearFormatSpec::gguf_nvfp4(endian, required(global)?)
+        }
         LinearFormat::Dense | LinearFormat::GgufIQuant { .. } => {
             if scale.is_some() || bias.is_some() || global.is_some() {
                 return Err(Error::backend(
