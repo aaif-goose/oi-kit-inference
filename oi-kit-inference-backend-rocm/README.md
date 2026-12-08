@@ -39,6 +39,37 @@ ROCM_PATH=/opt/rocm cargo run --release -p oi-kit-inference-cli \
   --temperature 0 --max-tokens 32 "What is the capital of France?"
 ```
 
+## Serving chat completions
+
+The CLI's OpenAI-compatible server runs on this backend in a build with the
+`openai-server` feature:
+
+```sh
+ROCM_PATH=/opt/rocm cargo run --release -p oi-kit-inference-cli \
+  --no-default-features --features rocm,openai-server -- \
+  serve --backend rocm --device gpu:0 --model /path/to/model.gguf \
+  --prefill-chunk-size 512
+```
+
+The server holds one model on one card in one session and generates for
+one request at a time, in arrival order; up to 8 further requests wait,
+and a request arriving while 8 wait is answered with HTTP 429. Each
+request starts from `reset()`. The server's prompt cache keeps snapshots of
+earlier prompts in host memory and restores the longest one the new prompt
+starts with. A client that closes its connection cancels its request at
+the next prompt chunk or decode step.
+
+With `--prefill-chunk-size`, a served completion equals the text
+command's for the same messages, sampler settings, seed and chunk size,
+with or without a restored prefix, because restored prefixes end on chunk
+boundaries. Without it the chunk is chosen per request from the free
+memory and the prompt cache's alignment, so prompt results can differ
+between requests (see Reproducibility). A device out-of-memory fails the
+request with HTTP 500 and the server keeps serving; a failure that fences
+the context (see Limitations) fails every later request until the server
+is restarted. Everything the text command refuses on ROCm is refused here
+too.
+
 ## Contexts and API stability
 
 One `RocmContext` is one execution timeline (a `saferocm` stream) on one
