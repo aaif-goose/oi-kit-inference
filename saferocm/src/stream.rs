@@ -209,7 +209,6 @@ impl StreamInner {
         self.id
     }
 
-    #[allow(dead_code)]
     pub(crate) fn raw(&self) -> sys::hipStream_t {
         self.raw
     }
