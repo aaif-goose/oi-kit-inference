@@ -23,9 +23,9 @@ an absent ordinal are reported as typed `BackendFailure`s of kind
 `Unsupported`; the runtime failure names the paths that were searched.
 Device out-of-memory is classified as `ResourceExhausted`, and callers of
 the backend's own operations (tensors, operators, checkpoint loading,
-weight residency) receive that kind, as do callers of the facade's
-generation and session API when it happens inside a forward of a text
-session; the message says that device memory ran out. Hardware discovery
+weight residency) receive that kind, as do callers of the facade when it
+happens while a model loads or inside a forward of a text session; the
+message says that device memory ran out. Hardware discovery
 lists every visible card, the configured one first; only the configured one
 is opened, the others are described from their static properties.
 `RocmBackendFactory::probe` checks that the HIP runtime and hipRTC load and
