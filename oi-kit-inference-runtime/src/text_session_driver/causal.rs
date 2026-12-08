@@ -1,5 +1,7 @@
 //! Portable submission and observation for ordinary text generation.
 
+mod exchange;
+
 use crate::text_session_driver::TextSessionResourcesFor;
 
 use oi_kit_inference_core::{backend::TextTransactionMechanisms, sampling::SamplingBackend};
@@ -143,21 +145,29 @@ where
     use crate::executable_binding::ErasedTextExecutable as _;
 
     let context = N::context(backend);
-    let scope = N::begin_sampling(&submission.completion)?;
+    let setup = N::begin_sampling(&submission.completion);
+    let Submission { output, completion } = submission;
     let sample = || {
-        let scores = N::last_score_row(&submission.output, context)?.ok_or_else(|| {
+        let scores = N::last_score_row(&output, context)?.ok_or_else(|| {
             N::preparation_error(oi_kit_inference_core::BackendFailure::from_error(
                 std::io::Error::other("sampling rank requires its submitted text scores"),
             ))
         })?;
         sample_row(scores, context)
     };
-    let token = match model.as_ref().partition_sampling_context() {
-        Some((group, authority, exchange_context, rank)) => (|| {
-            authority.ensure_active().map_err(|error| {
-                N::preparation_error(oi_kit_inference_core::BackendFailure::classified(error))
-            })?;
-            let (local, count) = N::sampling_group_coordinates(group);
+    let finish = |scope, token| N::finish_sampling(scope, completion, token, context);
+    let Some((group, authority, exchange_context, rank)) =
+        model.as_ref().partition_sampling_context()
+    else {
+        return finish(setup?, sample());
+    };
+    let (local, count) = N::sampling_group_coordinates(group);
+    let admitted = authority
+        .ensure_active()
+        .map_err(|error| {
+            N::preparation_error(oi_kit_inference_core::BackendFailure::classified(error))
+        })
+        .and_then(|()| {
             if rank >= count {
                 return Err(N::preparation_error(
                     oi_kit_inference_core::BackendFailure::from_error(std::io::Error::other(
@@ -165,27 +175,24 @@ where
                     )),
                 ));
             }
-            use oi_kit_inference_core::backend::SampledTokenContribution as Contribution;
-            use oi_kit_inference_nn::ClassifiedError as _;
-            let (contribution, failure) = match (local == rank).then(sample) {
-                None => (Contribution::Receive, None),
-                Some(Ok(token)) => (Contribution::Sampled(token), None),
-                Some(Err(error)) => (Contribution::Failed(error.failure_kind()), Some(error)),
-            };
-            let exchanged =
-                N::exchange_sampled_token(contribution, rank, group, authority, exchange_context);
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            let exchanged = exchanged?;
-            if local != rank {
-                received(&exchanged);
-            }
-            Ok(exchanged)
-        })(),
-        None => sample(),
-    };
-    N::finish_sampling(scope, submission.completion, token, context)
+            Ok(())
+        });
+    if let Err(error) = admitted {
+        return finish(setup?, Err(error));
+    }
+    exchange::sample_and_exchange(
+        setup,
+        local == rank,
+        sample,
+        |contribution| {
+            N::exchange_sampled_token(contribution, rank, group, authority, exchange_context)
+        },
+        received,
+        finish,
+    )
+    .map_err(|failure| match failure {
+        exchange::StepFailure::Report(error) => error,
+    })
 }
 
 /// Failure updating the request cursor after a successful native submission.
