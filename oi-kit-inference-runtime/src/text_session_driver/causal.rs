@@ -123,6 +123,9 @@ where
 
 /// Samples on the partition's sampling rank and passes the token that any
 /// other rank receives from the exchange to `received` before completion.
+/// A failed selection still enters the exchange, so every other rank returns
+/// a failure instead of waiting for a token, and the sampling rank returns
+/// its own error.
 pub(super) fn sample_or_receive_causal<B, N>(
     model: &N::Model,
     backend: &B,
@@ -162,9 +165,19 @@ where
                     )),
                 ));
             }
-            let token = (local == rank).then(sample).transpose()?;
+            use oi_kit_inference_core::backend::SampledTokenContribution as Contribution;
+            use oi_kit_inference_nn::ClassifiedError as _;
+            let (contribution, failure) = match (local == rank).then(sample) {
+                None => (Contribution::Receive, None),
+                Some(Ok(token)) => (Contribution::Sampled(token), None),
+                Some(Err(error)) => (Contribution::Failed(error.failure_kind()), Some(error)),
+            };
             let exchanged =
-                N::exchange_sampled_token(token, rank, group, authority, exchange_context)?;
+                N::exchange_sampled_token(contribution, rank, group, authority, exchange_context);
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            let exchanged = exchanged?;
             if local != rank {
                 received(&exchanged);
             }

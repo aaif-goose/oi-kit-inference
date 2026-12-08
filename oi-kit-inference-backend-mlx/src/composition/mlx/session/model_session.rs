@@ -519,13 +519,13 @@ impl<'a, Dispatch> oi_kit_inference_core::backend::TextSamplingNative<MlxBackend
     }
 
     fn exchange_sampled_token(
-        token: Option<MlxTensor>,
+        contribution: oi_kit_inference_core::backend::SampledTokenContribution<MlxTensor>,
         rank: usize,
         group: &crate::backend::runtime::distributed::Group,
         authority: &oi_kit_inference_core::communication::CommunicationAuthority,
         stream: &Stream,
     ) -> Result<MlxTensor, Error> {
-        super::generation::exchange_sampled_token(token, rank, group, authority, stream)
+        super::generation::exchange_sampled_token(contribution, rank, group, authority, stream)
     }
 
     fn finish_sampling(
