@@ -10,8 +10,11 @@ license.workspace = true
 rust-version.workspace = true
 description = "Candle backend mechanisms for oi-kit-inference"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+chunks_exact_to_as_chunks = "allow"
 
 [features]
 metal = ["candle-core/metal", "candle-nn/metal", "dep:candle-metal-kernels", "dep:objc2-metal"]

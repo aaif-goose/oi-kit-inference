@@ -126,6 +126,13 @@ impl CandleSelector {
                 .apply(&projected, context);
         }
         match self.spec.selection().scoring() {
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+            GroupScoring::Softmax if dtype == DType::F32 && !context.placement().is_cpu() => {
+                CandleTensor::wrap(crate::row_kernels::softmax(&projected.value))
+            }
+            GroupScoring::Softmax if dtype == DType::F32 => {
+                oi_kit_inference_nn::arithmetic::four_lane_f32_softmax(&projected, context)
+            }
             GroupScoring::Softmax => Self::softmax(&projected),
             GroupScoring::SelectedSoftmax => Ok(projected),
             GroupScoring::Sigmoid | GroupScoring::SqrtSoftplus => {
@@ -156,9 +163,20 @@ impl CandleSelector {
         context: &CandleContext,
     ) -> Result<CandleTensor, Error> {
         match &self.correction {
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+            Some(bias) if self.device_softmax(scores, context) => {
+                device::binary(scores, &bias.as_ref().value, false)
+            }
             Some(bias) => scores.add(bias.as_ref(), context),
             None => Ok(scores.clone()),
         }
+    }
+
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    fn device_softmax(&self, scores: &CandleTensor, context: &CandleContext) -> bool {
+        self.spec.selection().scoring() == GroupScoring::Softmax
+            && scores.value.dtype() == DType::F32
+            && !context.placement().is_cpu()
     }
 
     fn softmax(projected: &CandleTensor) -> Result<CandleTensor, Error> {
@@ -194,6 +212,13 @@ impl CandleSelector {
     }
 
     fn rank(&self, scores: &CandleTensor, context: &CandleContext) -> Result<CandleTensor, Error> {
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+        if self.device_softmax(scores, context) {
+            return CandleTensor::wrap(crate::row_kernels::rank(
+                &scores.value,
+                self.spec.selection(),
+            ));
+        }
         let output_shape = self.output_shape(scores)?;
         let ids = self.rank_rows(&scores.to_f32_vec(context)?, scores.value.dtype())?;
         CandleTensor::wrap(NativeTensor::from_vec(
@@ -217,6 +242,23 @@ impl CandleSelector {
         Ok(ids)
     }
 
+    fn checked_selection_shape(
+        &self,
+        scores: &CandleTensor,
+        ids: &CandleTensor,
+    ) -> Result<[usize; 2], Error> {
+        let shape = self.output_shape(scores)?;
+        if ids.value.dtype() != DType::I32
+            || ids.value.dims().last() != Some(&shape[1])
+            || ids.value.elem_count() != shape[0] * shape[1]
+        {
+            return Err(Error::backend(
+                "group indices do not match the selector shape or I32 dtype",
+            ));
+        }
+        Ok(shape)
+    }
+
     fn weights(
         &self,
         scores: &CandleTensor,
@@ -224,13 +266,11 @@ impl CandleSelector {
         input_dtype: DType,
         context: &CandleContext,
     ) -> Result<GroupSelection<CandleTensor>, Error> {
-        let output_shape = self.output_shape(scores)?;
-        let [rows, slots] = output_shape;
-        if ids.value.dims().last() != Some(&slots) || ids.value.elem_count() != rows * slots {
-            return Err(Error::backend(
-                "group indices do not match the selector shape",
-            ));
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+        if self.device_softmax(scores, context) {
+            return device::weights(self, scores, ids, input_dtype, false);
         }
+        self.checked_selection_shape(scores, &ids)?;
         self.weight_rows(
             scores,
             &scores.to_f32_vec(context)?,
@@ -275,6 +315,16 @@ impl CandleSelector {
         }
         let mut coefficients = Vec::with_capacity(selected_ids.len());
         for row in selected_scores.chunks_exact(slots) {
+            if dtype == DType::F32 && spec.scoring() == GroupScoring::Softmax {
+                let start = coefficients.len();
+                coefficients.resize(start + row.len(), 0.);
+                oi_kit_inference_nn::routing_selection::write_selected_f32_weights(
+                    row,
+                    spec,
+                    &mut coefficients[start..],
+                )?;
+                continue;
+            }
             let denominator = if spec.normalize_selected() {
                 let sum = if self.spec.uses_ordered_f32_routing() {
                     oi_kit_inference_nn::arithmetic::ordered_f32::sum_row(row)
@@ -339,15 +389,60 @@ impl CandleSelector {
     ) -> Result<GroupSelection<CandleTensor>, Error> {
         let dtype = input.value.dtype();
         let raw = self.project_logits(input, context)?;
+        let score_dtype = routing_dtype(self.spec.arithmetic().scores, dtype, raw.value.dtype());
+        if context.placement().is_cpu()
+            && self.spec.selection().scoring() == GroupScoring::Softmax
+            && score_dtype == DType::F32
+            && self.correction.is_none()
+            && self.coefficient_scale.is_none()
+            && indices.is_none()
+        {
+            let raw = CandleTensor::wrap(raw.value.to_dtype(DType::F32))?;
+            let shape = self.output_shape(&raw)?;
+            let selected = oi_kit_inference_nn::routing_selection::select_softmax_rows(
+                &raw.to_f32_vec(context)?,
+                self.spec.selection(),
+            )?;
+            let weights =
+                NativeTensor::from_vec(selected.weights, shape.as_slice(), &context.device)
+                    .and_then(|w| {
+                        w.to_dtype(routing_dtype(
+                            self.spec.arithmetic().coefficients,
+                            dtype,
+                            DType::F32,
+                        ))
+                    });
+            return Ok(GroupSelection::new(
+                CandleTensor::wrap(NativeTensor::from_vec(
+                    selected.indices,
+                    shape.as_slice(),
+                    &context.device,
+                ))?,
+                CandleTensor::wrap(NativeTensor::from_vec(
+                    selected.scores,
+                    shape.as_slice(),
+                    &context.device,
+                ))?,
+                CandleTensor::wrap(weights)?,
+            ));
+        }
         let scores = self.score(&raw, dtype, context)?;
         let ids = match indices {
-            Some(ids) => ids.clone(),
+            Some(ids) => {
+                #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+                if self.device_softmax(&scores, context) {
+                    return device::weights(self, &scores, ids.clone(), dtype, true);
+                }
+                ids.clone()
+            }
             None => self.rank(&self.ranking(&scores, context)?, context)?,
         };
         self.weights(&scores, ids, dtype, context)
     }
 }
 
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+mod device;
 mod routing;
 
 impl GroupSelectionOperator<CandleTensor> for CandleSelector {

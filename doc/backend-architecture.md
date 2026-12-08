@@ -2,6 +2,11 @@
 
 oi-kit-inference has one portable model driver. A model family supplies the equations and parameter layout. A backend implements the operations on native tensors. This lets the same model use resident or streamed weights, run on one or several ranks, and advance through an ordinary or controlled session.
 
+The Candle backend denies unsafe Rust except for submitting its binary32 routing
+kernels to CUDA. The launcher checks the input extent and strides, allocates a
+distinct output of the declared row stride, and passes tracked views on the
+owning stream. Each device thread accesses a single bounded row.
+
 ## Dependency direction
 
 Arrows point from the consumer to its dependency. The driver accesses native mechanisms through the contracts implemented by the backend selected at the facade.

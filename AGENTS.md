@@ -239,8 +239,9 @@ Prefer semantic enforcement that survives refactors:
 - Cargo manifests and feature-gated builds for crate and optional-dependency
   boundaries;
 - the workspace `unsafe_code = "forbid"` lint, inherited by every package except
-  the `safemlx` native wrapper, the raw `safemlx-sys` bindings, and the
-  `oi-kit-inference-ios` C-ABI example;
+  the `safemlx` native wrapper, the raw `safemlx-sys` bindings, the
+  `oi-kit-inference-ios` C-ABI example, and the Candle backend, which denies
+  unsafe code except at the checked CUDA routing-kernel launch;
 - compiler type checking and visibility for ownership boundaries;
 - backend-neutral conformance tests for public behavior; and
 - family-level acceptance against pinned independent references.

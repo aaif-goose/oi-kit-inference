@@ -12,17 +12,17 @@ impl RoutedReadout<CandleTensor> for NativeRoutedReadout<'_> {
         tensor: &CandleTensor,
         indices: Option<&[u64]>,
     ) -> Result<Vec<u32>, BackendFailure> {
-        let flat = tensor
-            .value
-            .flatten_all()
-            .map_err(BackendFailure::from_error)?;
+        let source = &tensor.value;
+        let flat = if !source.device().is_cpu()
+            && source.dtype() == DType::I32
+            && (indices.is_some() || !source.is_contiguous())
+        {
+            crate::tensor::widen_i32(source).and_then(|v| v.flatten_all())
+        } else {
+            source.flatten_all()
+        }
+        .map_err(BackendFailure::from_error)?;
         let tensor = if let Some(indices) = indices {
-            #[cfg(all(feature = "metal", target_os = "macos"))]
-            let flat = if flat.device().is_metal() && flat.dtype() == DType::I32 {
-                crate::metal_f32::widen_i32(&flat).map_err(BackendFailure::from_error)?
-            } else {
-                flat
-            };
             flat.index_select(&native_indices(indices, self.0)?, 0)
                 .map_err(BackendFailure::from_error)?
         } else {

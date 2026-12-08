@@ -41,7 +41,7 @@ pub(super) fn ranked_short(
                 ["scores", "sorted"],
                 ["out"],
                 include_str!("ranked_short.metal"),
-                include_str!("partition.metal"),
+                oi_kit_inference_nn::routing_selection::PARTITION_SOURCE,
                 true,
                 false,
             )?);
@@ -115,7 +115,7 @@ pub(super) fn repair(
                     route_partition(values, ids, COUNT-1, WIDTH);
                     for (int i=0; i<COUNT; ++i) out[row*COUNT+i]=ids[i];
                     "#,
-                    include_str!("partition.metal"),
+                    oi_kit_inference_nn::routing_selection::PARTITION_SOURCE,
                     true,
                     false,
                 )?);
@@ -191,7 +191,11 @@ pub(super) fn unranked(scores: &Array, count: i32, stream: &Stream) -> Result<Ar
                     ["scores"],
                     ["out"],
                     include_str!("unranked.metal"),
-                    include_str!("partition.metal"),
+                    [
+                        oi_kit_inference_nn::routing_selection::PARTITION_SOURCE,
+                        include_str!("cooperative.metal"),
+                    ]
+                    .concat(),
                     true,
                     false,
                 )?);

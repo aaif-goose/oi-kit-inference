@@ -36,18 +36,15 @@ impl MechanismInvocation {
             }
             Self::GroupIndexSelection {
                 rows,
-                groups,
-                selected,
+                selection,
                 element,
-                ..
             } => {
-                if selected == 0
-                    || selected > groups
-                    || !matches!(
-                        element,
-                        TensorElementType::F32 | TensorElementType::F16 | TensorElementType::Bf16
-                    )
-                {
+                let groups = selection.group_count() as u64;
+                let selected = selection.top_k() as u64;
+                if !matches!(
+                    element,
+                    TensorElementType::F32 | TensorElementType::F16 | TensorElementType::Bf16
+                ) {
                     return Err(Error::backend(
                         "group index selection requires floating score rows and a valid selected extent",
                     ));

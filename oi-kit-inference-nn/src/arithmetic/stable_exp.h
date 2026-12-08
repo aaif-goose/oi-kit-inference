@@ -29,11 +29,12 @@
 
 // Stable one-ULP exponential for maximum-subtracted scores and activation functions.
 // Explicit rounding keeps rare BF16 halfway cases independent of libm/SIMD ABI.
-inline float stable_exp_f32(float d) {
-  if (d != d) return d;
-  if (d > 100.0f) return INFINITY;
-  if (d < -104.0f) return 0.0f;
-  int q = static_cast<int>(rint(d * 1.44269504088896340736f));
+#ifdef __CUDACC__
+#define EXP_INLINE __device__ inline
+#else
+#define EXP_INLINE inline
+#endif
+EXP_INLINE float stable_exp_mantissa(float d, int q) {
   float s = fma(float(q), -0.693145751953125f, d);
   s = fma(float(q), -1.428606765330187045e-06f, s);
   float u = 0.000198527617612853646278381f;
@@ -42,6 +43,14 @@ inline float stable_exp_f32(float d) {
   u = fma(u, s, 0.0416664853692054748535156f);
   u = fma(u, s, 0.166666671633720397949219f);
   u = fma(u, s, 0.5f);
-  u = 1.0f + fma(s * s, u, s);
+  return 1.0f + fma(s * s, u, s);
+}
+
+EXP_INLINE float stable_exp_f32(float d) {
+  if (d != d) return d;
+  if (d > 100.0f) return INFINITY;
+  if (d < -104.0f) return 0.0f;
+  int q = static_cast<int>(rint(d * 1.44269504088896340736f));
+  float u = stable_exp_mantissa(d, q);
   return ldexp(ldexp(u, q >> 1), q - (q >> 1));
 }

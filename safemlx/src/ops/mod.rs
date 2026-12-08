@@ -3,6 +3,7 @@
 mod arithmetic;
 mod conversion;
 mod convolution;
+mod cpu_rows;
 mod cumulative;
 mod factory;
 #[cfg(target_vendor = "apple")]
@@ -20,6 +21,7 @@ pub mod indexing;
 pub use arithmetic::*;
 pub use conversion::*;
 pub use convolution::*;
+pub use cpu_rows::*;
 pub use cumulative::*;
 pub use factory::*;
 #[cfg(target_vendor = "apple")]

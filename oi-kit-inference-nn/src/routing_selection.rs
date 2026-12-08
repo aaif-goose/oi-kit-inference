@@ -1,8 +1,14 @@
 //! Value-only median partition, retaining the selected prefix's internal order.
-// Adapted from libc++ __algorithm/nth_element.h and sort.h, as in partition.metal.
+// Adapted from libc++ __algorithm/nth_element.h and sort.h, as in arithmetic/partition.h.
 // Copyright (c) the LLVM Project contributors.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // See LICENSE-LLVM.txt in this directory.
+
+/// Value-only median partition for native device kernels.
+pub const PARTITION_SOURCE: &str = include_str!("arithmetic/partition.h");
+
+/// Row arithmetic for device-native binary32 softmax routing.
+pub const F32_ROUTING_SOURCE: &str = include_str!("arithmetic/routing_f32.h");
 
 fn less(scores: &[f32], a: usize, b: usize) -> bool {
     let (x, y) = (scores[a], scores[b]);
@@ -186,7 +192,9 @@ pub fn softplus(value: f32) -> f32 {
 
 /// Selects one host score row, optionally restricting eligibility to the
 /// partitions with the largest two-score sums. Native backends own score
-/// formation and the rounding of those partition sums.
+/// formation and the rounding of those partition sums. Positive F32
+/// subnormals rank above zero. Full-row softmax resolves equal cutoff scores
+/// using the value-only partition before ordering the selected prefix.
 pub fn select_row(
     scores: &[f32],
     spec: crate::TopKGroupSelectionSpec,
@@ -229,14 +237,83 @@ pub fn select_row(
         }
     }
     let mut ids: Vec<_> = (0..groups).collect();
-    match spec.order() {
-        GroupSelectionOrder::Partition => {
-            let descending: Vec<_> = eligible.iter().map(|&x| -x).collect();
-            partition_ids(&descending, &mut ids, count - 1);
-        }
-        GroupSelectionOrder::Ranked => {
-            ids.sort_unstable_by(|&a, &b| eligible[b].total_cmp(&eligible[a]).then(a.cmp(&b)));
+    if spec.order() == GroupSelectionOrder::Ranked && spec.scoring() != crate::GroupScoring::Softmax
+    {
+        ids.sort_unstable_by(|&a, &b| eligible[b].total_cmp(&eligible[a]).then(a.cmp(&b)));
+    } else {
+        let descending: Vec<_> = eligible.iter().map(|&x| -x).collect();
+        partition_ids(&descending, &mut ids, count - 1);
+        if spec.order() == GroupSelectionOrder::Ranked {
+            ids[..count].sort_by(|&a, &b| eligible[b].partial_cmp(&eligible[a]).unwrap());
         }
     }
     Ok(ids[..count].iter().map(|&id| id as i32).collect())
+}
+
+/// Selected IDs, probabilities, and mixture coefficients for CPU-resident F32 rows.
+pub struct SoftmaxSelection {
+    /// Row-major selected expert IDs.
+    pub indices: Vec<i32>,
+    /// Full-row softmax probabilities gathered at the selected IDs.
+    pub scores: Vec<f32>,
+    /// Selected probabilities after the declared normalization and scale.
+    pub weights: Vec<f32>,
+}
+
+/// Evaluates full-row softmax, selection and normalization together on a CPU.
+pub fn select_softmax_rows(
+    logits: &[f32],
+    spec: crate::TopKGroupSelectionSpec,
+) -> Result<SoftmaxSelection, crate::Error> {
+    let width = spec.group_count() as usize;
+    if spec.scoring() != crate::GroupScoring::Softmax || !logits.len().is_multiple_of(width) {
+        return Err(crate::Error::backend(
+            "invalid full-row softmax selection geometry",
+        ));
+    }
+    let count = logits.len() / width * spec.top_k() as usize;
+    let mut output = SoftmaxSelection {
+        indices: Vec::with_capacity(count),
+        scores: Vec::with_capacity(count),
+        weights: Vec::with_capacity(count),
+    };
+    let mut row = vec![0.; width];
+    for values in logits.chunks_exact(width) {
+        row.copy_from_slice(values);
+        crate::arithmetic::four_lane_f32_softmax_row(&mut row);
+        let ids = select_row(&row, spec, |x| x)?;
+        let start = output.scores.len();
+        output.scores.extend(ids.iter().map(|&id| row[id as usize]));
+        output.weights.resize(output.scores.len(), 0.);
+        write_selected_f32_weights(&output.scores[start..], spec, &mut output.weights[start..])?;
+        output.indices.extend(ids);
+    }
+    Ok(output)
+}
+
+/// Writes the normalized and scaled coefficients for one selected F32 row.
+pub fn write_selected_f32_weights(
+    row: &[f32],
+    spec: crate::TopKGroupSelectionSpec,
+    weights: &mut [f32],
+) -> Result<(), crate::Error> {
+    if row.len() != weights.len() {
+        return Err(crate::Error::backend(
+            "selected score and coefficient widths differ",
+        ));
+    }
+    let denominator = if spec.normalize_selected() {
+        crate::arithmetic::four_lane_sum(row) + spec.normalization_epsilon()
+    } else {
+        1.
+    };
+    if !denominator.is_finite() || denominator <= 0. {
+        return Err(crate::Error::backend(
+            "invalid group selection normalization",
+        ));
+    }
+    for (weight, &score) in weights.iter_mut().zip(row) {
+        *weight = (score / denominator) * spec.coefficient_scale();
+    }
+    Ok(())
 }

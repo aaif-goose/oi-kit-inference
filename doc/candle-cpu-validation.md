@@ -90,6 +90,25 @@ disk-streamed execution meet the BF16 thresholds above.
 | Prefill | 0.005185 | 0.999987 | 4/5 |
 | Cached decode | 0.006817 | 0.999977 | 5/5 |
 
+With fully resident weights, Candle and MLX on CPU and Metal select the same
+two experts as Transformers at all 13 positions and generate all five reference
+IDs. Replaying each placement's captured `model.layers.1.feed_forward.input`
+through the upstream BF16 gate reproduces its ordered IDs and BF16 coefficients
+at every position. The third prompt position has equal coefficients on MLX CPU,
+MLX Metal and Candle Metal. Transformers' own hidden state gives the two experts
+unequal coefficients there.
+
+| Resident placement | Maximum relative L2 over 13 logit rows |
+| --- | ---: |
+| Candle CPU | 0.006159 |
+| MLX CPU | 0.012131 |
+| Candle Metal | 0.023696 |
+| MLX Metal | 0.018093 |
+
+Candle Metal exceeds the `0.02` limit at the seventh prompt position.
+All four placements have minimum cosine similarity above `0.999` and
+minimum top-five overlap of 4/5.
+
 Generate the reference outside the repository with the pinned Python packages.
 
 ```sh

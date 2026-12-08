@@ -305,10 +305,8 @@ impl crate::TopKGroupSelectionSpec {
     ) -> Result<MechanismInvocation, Error> {
         checked(MechanismInvocation::GroupIndexSelection {
             rows,
-            groups: positive(self.group_count())?,
-            selected: positive(self.top_k())?,
+            selection: self,
             element,
-            order: self.order(),
         })
     }
 }

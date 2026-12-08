@@ -50,10 +50,7 @@ impl TopKGroupSelector {
             Ok::<_, Exception>(GroupSelectionOutput {
                 indices,
                 scores,
-                weights: weights.as_dtype(
-                    routing_dtype(self.arithmetic.coefficients, input.dtype(), weights.dtype()),
-                    stream,
-                )?,
+                weights: self.cast_coefficients(weights, input.dtype(), stream)?,
             })
         };
         Ok((
@@ -165,7 +162,7 @@ impl RoutingMechanism for NativeRouting<'_> {
     }
     fn ranking(&self, scores: &Array) -> Result<Array, Exception> {
         match self.selector.e_score_correction_bias.as_ref() {
-            Some(bias) => scores.add(bias, self.stream),
+            Some(bias) => self.selector.add_ranking_bias(scores, bias, self.stream),
             None => Ok(scores.clone()),
         }
     }
@@ -211,7 +208,7 @@ impl RoutingMechanism for NativeRouting<'_> {
             .as_dtype(value.dtype(), self.stream)?;
         r#where(
             &rows.mask,
-            value.add(bias, self.stream)?,
+            self.selector.add_ranking_bias(value, &bias, self.stream)?,
             value,
             self.stream,
         )
@@ -272,9 +269,28 @@ impl RoutingMechanism for NativeRouting<'_> {
         self.all(value.is_finite(self.stream)?)
     }
     fn nonnegative(&self, value: &Array) -> Result<bool, Exception> {
+        if value.dtype() == Dtype::Float32 {
+            let bits = value.view_dtype(Dtype::Int32, self.stream)?;
+            return self.all(
+                bits.ge(Array::from(0i32), self.stream)?
+                    .logical_or(bits.eq(Array::from(i32::MIN), self.stream)?, self.stream)?,
+            );
+        }
         self.all(value.ge(Array::from_f32(0.0), self.stream)?)
     }
     fn positive_row_sums(&self, value: &Array) -> Result<bool, Exception> {
+        if self.selector.score_function == TopKGroupScoring::Softmax
+            && value.dtype() == Dtype::Float32
+        {
+            // The caller has validated nonnegative finite scores. Comparing the
+            // payload distinguishes positive subnormals from signed zero.
+            return self.all(
+                value
+                    .view_dtype(Dtype::Int32, self.stream)?
+                    .gt(Array::from(0i32), self.stream)?
+                    .any_axis(-1, false, self.stream)?,
+            );
+        }
         self.all(
             value
                 .sum_axis(-1, false, self.stream)?

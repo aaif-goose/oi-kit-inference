@@ -2,19 +2,25 @@
 // Copyright (c) the LLVM Project contributors.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // https://llvm.org/LICENSE.txt
-// MLX binds small score arrays in constant memory and larger ones in device
-// memory. Deduce address spaces for serial thread-local and cooperative on-chip storage.
-template <typename Scores>
-inline bool route_less(Scores scores, uint a, uint b) {
-    float x = scores[a], y = scores[b];
+#ifdef __CUDACC__
+#define ROUTE_INLINE __device__ inline
+#else
+#define ROUTE_INLINE inline
+#endif
+ROUTE_INLINE bool route_value_less(float x, float y) {
     return isnan(x) ? false : (isnan(y) || x < y);
 }
+ROUTE_INLINE bool route_value_less(unsigned x, unsigned y) { return x < y; }
+template <typename Scores>
+ROUTE_INLINE bool route_less(Scores scores, uint a, uint b) {
+    return route_value_less(scores[a], scores[b]);
+}
 template <typename Indices>
-inline void route_swap(Indices ids, int a, int b) {
+ROUTE_INLINE void route_swap(Indices ids, int a, int b) {
     uint tmp = ids[a]; ids[a] = ids[b]; ids[b] = tmp;
 }
 template <typename Scores, typename Indices>
-inline bool route_sort3(Scores scores, Indices ids, int x, int y, int z) {
+ROUTE_INLINE bool route_sort3(Scores scores, Indices ids, int x, int y, int z) {
     if (!route_less(scores, ids[y], ids[x])) {
         if (!route_less(scores, ids[z], ids[y])) return false;
         route_swap(ids, y, z);
@@ -29,7 +35,7 @@ inline bool route_sort3(Scores scores, Indices ids, int x, int y, int z) {
     return true;
 }
 template <typename Scores, typename Indices>
-inline void route_partition(Scores scores, Indices ids, int nth, int last) {
+ROUTE_INLINE void route_partition(Scores scores, Indices ids, int nth, int last) {
     int first = 0;
     while (true) {
         int len = last - first;

@@ -1,6 +1,8 @@
 use super::*;
 use oi_kit_inference_nn::{GroupSelectionOrder, RoutingArithmetic, RoutingPrecision};
 
+#[cfg(any(feature = "cuda", feature = "metal"))]
+mod f32;
 mod intervention;
 mod partition;
 
@@ -30,6 +32,23 @@ impl TopKGroupScoring {
 
     fn apply(self, logits: Array, stream: &Stream) -> Result<Array, Exception> {
         match self {
+            #[cfg(any(feature = "cuda", feature = "metal"))]
+            Self::Softmax
+                if logits.dtype() == Dtype::Float32
+                    && stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu =>
+            {
+                f32::softmax(&logits, stream)
+            }
+            Self::Softmax
+                if logits.dtype() == Dtype::Float32
+                    && stream.get_device()?.get_type()? == safemlx::DeviceType::Cpu =>
+            {
+                safemlx::ops::map_cpu_rows(&logits, logits.dim(-1), stream, |src, dst| {
+                    dst.copy_from_slice(src);
+                    oi_kit_inference_nn::arithmetic::four_lane_f32_softmax_row(dst);
+                    Ok(())
+                })
+            }
             Self::Softmax => softmax_axis(logits, -1, true, stream),
             Self::SelectedSoftmax => Ok(logits),
             Self::Sigmoid => super::super::layers::sigmoid(logits, stream),
@@ -405,13 +424,19 @@ impl TopKGroupSelector {
         stream: &Stream,
     ) -> Result<GroupSelectionOutput, Exception> {
         let logits = self.project_logits(hidden_states, stream)?;
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        if selection_bias.is_none() {
+            if let Some(output) = f32::select(self, &logits, hidden_states.dtype(), stream)? {
+                return Ok(output);
+            }
+        }
         let scores = self.apply_scores(logits, hidden_states.dtype(), stream)?;
         let mut scores_for_choice = scores.clone();
         if let Some(bias) = self.e_score_correction_bias.as_ref() {
-            scores_for_choice = scores_for_choice.add(bias, stream)?;
+            scores_for_choice = self.add_ranking_bias(&scores_for_choice, bias, stream)?;
         }
         if let Some(bias) = selection_bias {
-            scores_for_choice = scores_for_choice.add(bias, stream)?;
+            scores_for_choice = self.add_ranking_bias(&scores_for_choice, bias, stream)?;
         }
 
         let top_k_index = self.topk_indices(&scores_for_choice, stream)?;
@@ -426,14 +451,7 @@ impl TopKGroupSelector {
         } else {
             self.weights_for_indices(&scores, top_k_index, stream)?
         };
-        output.weights = output.weights.as_dtype(
-            routing_dtype(
-                self.arithmetic.coefficients,
-                hidden_states.dtype(),
-                output.weights.dtype(),
-            ),
-            stream,
-        )?;
+        output.weights = self.cast_coefficients(output.weights, hidden_states.dtype(), stream)?;
         Ok(output)
     }
 
@@ -449,14 +467,7 @@ impl TopKGroupSelector {
         let scores = self.apply_scores(logits, hidden_states.dtype(), stream)?;
         let group_indices = group_indices.reshape(&[-1, self.top_k], stream)?;
         let mut output = self.weights_for_indices(&scores, group_indices, stream)?;
-        output.weights = output.weights.as_dtype(
-            routing_dtype(
-                self.arithmetic.coefficients,
-                hidden_states.dtype(),
-                output.weights.dtype(),
-            ),
-            stream,
-        )?;
+        output.weights = self.cast_coefficients(output.weights, hidden_states.dtype(), stream)?;
         Ok(output)
     }
 
@@ -550,6 +561,39 @@ impl TopKGroupSelector {
         }
     }
 
+    fn cast_coefficients(
+        &self,
+        weights: Array,
+        input: Dtype,
+        stream: &Stream,
+    ) -> Result<Array, Exception> {
+        let dtype = routing_dtype(self.arithmetic.coefficients, input, weights.dtype());
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        if weights.dtype() == Dtype::Float32
+            && dtype == Dtype::Bfloat16
+            && stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu
+        {
+            return f32::to_bfloat16(&weights, stream);
+        }
+        weights.as_dtype(dtype, stream)
+    }
+
+    fn add_ranking_bias(
+        &self,
+        scores: &Array,
+        bias: &Array,
+        stream: &Stream,
+    ) -> Result<Array, Exception> {
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        if self.score_function == TopKGroupScoring::Softmax
+            && scores.dtype() == Dtype::Float32
+            && stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu
+        {
+            return f32::binary(scores, bias, false, stream);
+        }
+        scores.add(bias, stream)
+    }
+
     fn weights_for_indices(
         &self,
         scores: &Array,
@@ -561,25 +605,65 @@ impl TopKGroupSelector {
             top_k_weights = softmax_axis(&top_k_weights, -1, true, stream)?;
         }
         let selected_scores = top_k_weights.clone();
-        if self.norm_topk_prob {
-            let mut denominator = if self.ordered_f32_routing {
-                ordered_routing_op(
-                    top_k_weights.clone(),
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        if self.score_function == TopKGroupScoring::Softmax
+            && scores.dtype() == Dtype::Float32
+            && stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu
+        {
+            let mut weights = f32::weights(self, &selected_scores, stream)?;
+            if let Some(scale) = self.learned_coefficient_scale.as_ref() {
+                weights = f32::binary(
+                    &weights,
+                    &scale.take_axis(&top_k_index, 0, stream)?,
+                    true,
                     stream,
-                    <crate::MlxTensor as oi_kit_inference_nn::Tensor>::ordered_f32_sum_last,
-                )?
-            } else {
-                routing_sum_last(&top_k_weights, stream)?
-            };
-            if self.normalization_epsilon != 0.0 {
-                denominator =
-                    denominator.add(Array::from_f32(self.normalization_epsilon), stream)?;
+                )?;
             }
-            top_k_weights = top_k_weights.divide(denominator, stream)?;
+            return Ok(GroupSelectionOutput {
+                indices: top_k_index,
+                scores: selected_scores,
+                weights,
+            });
         }
-        if self.coefficient_scale != 1.0 {
-            top_k_weights =
-                top_k_weights.multiply(Array::from_f32(self.coefficient_scale), stream)?;
+        if self.score_function == TopKGroupScoring::Softmax
+            && scores.dtype() == Dtype::Float32
+            && stream.get_device()?.get_type()? == safemlx::DeviceType::Cpu
+        {
+            if self.norm_topk_prob || self.coefficient_scale != 1.0 {
+                let spec = self.selection_spec()?;
+                top_k_weights = safemlx::ops::map_cpu_rows(
+                    &selected_scores,
+                    self.top_k,
+                    stream,
+                    move |src, dst| {
+                        oi_kit_inference_nn::routing_selection::write_selected_f32_weights(
+                            src, spec, dst,
+                        )
+                        .map_err(|_| "invalid group selection normalization")
+                    },
+                )?;
+            }
+        } else {
+            if self.norm_topk_prob {
+                let mut denominator = if self.ordered_f32_routing {
+                    ordered_routing_op(
+                        top_k_weights.clone(),
+                        stream,
+                        <crate::MlxTensor as oi_kit_inference_nn::Tensor>::ordered_f32_sum_last,
+                    )?
+                } else {
+                    routing_sum_last(&top_k_weights, stream)?
+                };
+                if self.normalization_epsilon != 0.0 {
+                    denominator =
+                        denominator.add(Array::from_f32(self.normalization_epsilon), stream)?;
+                }
+                top_k_weights = top_k_weights.divide(denominator, stream)?;
+            }
+            if self.coefficient_scale != 1.0 {
+                top_k_weights =
+                    top_k_weights.multiply(Array::from_f32(self.coefficient_scale), stream)?;
+            }
         }
         if let Some(scale) = self.learned_coefficient_scale.as_ref() {
             top_k_weights =
@@ -686,6 +770,32 @@ impl TopKGroupSelector {
     }
 
     fn topk_indices(&self, scores_for_choice: &Array, stream: &Stream) -> Result<Array, Exception> {
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        if self.score_function == TopKGroupScoring::Softmax
+            && scores_for_choice.dtype() == Dtype::Float32
+            && stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu
+        {
+            return f32::rank(self, scores_for_choice, stream);
+        }
+        if self.score_function == TopKGroupScoring::Softmax
+            && scores_for_choice.dtype() == Dtype::Float32
+            && stream.get_device()?.get_type()? == safemlx::DeviceType::Cpu
+        {
+            let spec = self.selection_spec()?;
+            return safemlx::ops::map_cpu_rows(
+                scores_for_choice,
+                self.top_k,
+                stream,
+                move |src, dst| {
+                    let ids = oi_kit_inference_nn::routing_selection::select_row(src, spec, |x| x)
+                        .map_err(|_| "invalid group ranking scores")?;
+                    for (target, id) in dst.iter_mut().zip(ids) {
+                        *target = id as u32;
+                    }
+                    Ok(())
+                },
+            );
+        }
         if self.n_group == 1 && self.topk_group == 1 {
             return self.ordered_topk_indices(scores_for_choice, stream);
         }

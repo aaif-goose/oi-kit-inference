@@ -26,14 +26,10 @@ pub enum MechanismInvocation {
     GroupIndexSelection {
         /// Independent score rows.
         rows: u64,
-        /// Available groups in each score row.
-        groups: u64,
-        /// Selected group IDs per row.
-        selected: u64,
+        /// Selection policy, including group masking, transformed score semantics and order.
+        selection: crate::TopKGroupSelectionSpec,
         /// Physical score representation.
         element: TensorElementType,
-        /// Order retained before coefficient normalization.
-        order: crate::GroupSelectionOrder,
     },
     /// RMS normalization with an explicit physical-reference reduction policy.
     RmsNormalization {

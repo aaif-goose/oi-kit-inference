@@ -224,12 +224,10 @@ fn describe_selected(
         }
         GroupIndexSelection {
             rows,
-            groups,
-            selected,
+            selection,
             element,
-            order,
         } => {
-            describe_group_indices(&mut result, rows, groups, selected, element, order, device)?;
+            describe_group_indices(&mut result, rows, selection, element, device)?;
         }
         RmsNormalization {
             batch,
@@ -933,10 +931,8 @@ pub(crate) fn element_type(dtype: safemlx::Dtype) -> Option<TensorElementType> {
 fn describe_group_indices(
     result: &mut MechanismMemoryContract,
     rows: u64,
-    groups: u64,
-    selected: u64,
+    selection: oi_kit_inference_nn::TopKGroupSelectionSpec,
     element: TensorElementType,
-    order: oi_kit_inference_nn::GroupSelectionOrder,
     device: Option<safemlx::DeviceType>,
 ) -> Result<(), Error> {
     let mut scratch = |name: &str, size: u64, placement: MechanismPlacement, detail: &str| {
@@ -953,7 +949,41 @@ fn describe_group_indices(
         storage.detail = detail.into();
         result.storage.push(storage);
     };
-    if order == oi_kit_inference_nn::GroupSelectionOrder::Ranked {
+    let groups = selection.group_count() as u64;
+    let selected = selection.top_k() as u64;
+    if cfg!(any(feature = "cuda", feature = "metal"))
+        && device == Some(safemlx::DeviceType::Gpu)
+        && selection.scoring() == oi_kit_inference_nn::GroupScoring::Softmax
+        && element == TensorElementType::F32
+    {
+        let masks = if selection.selected_groups() < selection.selection_partitions() {
+            2 * selection.selection_partitions() as u64
+        } else {
+            0
+        };
+        scratch("selection_partition_workspace", bytes(&[rows, groups + masks],4)?,MechanismPlacement::Execution,
+            "Value-only partition IDs and optional group keys and eligibility flags. Small rows use kernel-local storage; larger rows retain the backing of the selected prefix.");
+        result.missing.push(
+            "kernel-private backing, SIMD exchange positions and fused score/weight overlap".into(),
+        );
+        return Ok(());
+    }
+    if device == Some(safemlx::DeviceType::Cpu)
+        && selection.scoring() == oi_kit_inference_nn::GroupScoring::Softmax
+        && element == TensorElementType::F32
+    {
+        scratch(
+            "selection_row_workspace",
+            bytes(&[groups], 2 * 4 + std::mem::size_of::<usize>() as u64)?,
+            MechanismPlacement::Host,
+            "One row of eligible scores, negated scores and partition indices.",
+        );
+        result
+            .missing
+            .push("partition eligibility and contiguous CPU input backing".into());
+        return Ok(());
+    }
+    if selection.order() == oi_kit_inference_nn::GroupSelectionOrder::Ranked {
         scratch("selection_descending_scores", bytes(&[rows, groups], element_bytes(element))?, MechanismPlacement::Execution,
             "native score negation preserves the selected score representation; backing and fusion are unknown");
         scratch(

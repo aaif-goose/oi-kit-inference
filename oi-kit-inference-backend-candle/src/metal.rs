@@ -31,6 +31,9 @@ fn pipeline(device: &MetalDevice, name: &'static str) -> Result<ComputePipeline>
                     &[
                         "#include <metal_stdlib>\nusing namespace metal;\n",
                         oi_kit_inference_nn::arithmetic::STABLE_EXP_SOURCE,
+                        oi_kit_inference_nn::routing_selection::PARTITION_SOURCE,
+                        oi_kit_inference_nn::routing_selection::F32_ROUTING_SOURCE,
+                        include_str!("grouped/routing.metal"),
                         include_str!("metal_bf16.metal"),
                         include_str!("metal_quantized.metal"),
                         include_str!("metal_f32.metal"),

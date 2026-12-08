@@ -256,27 +256,36 @@ pub fn four_lane_f32_softmax<T: Tensor>(input: &T, context: &T::Context) -> Resu
     }
     let mut values = input.to_f32_vec(context)?;
     for row in values.chunks_exact_mut(width as usize) {
-        let maximum = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        for value in row.iter_mut() {
-            *value = stable_exp_f32(*value - maximum);
-        }
-        let sum = if row.len() < 4 {
-            row.iter().copied().sum::<f32>()
-        } else {
-            let mut lanes = [0.0; 4];
-            for group in row.chunks(4) {
-                for (lane, &value) in lanes.iter_mut().zip(group) {
-                    *lane += value;
-                }
-            }
-            (lanes[0] + lanes[2]) + (lanes[1] + lanes[3])
-        };
-        let inverse = sum.recip();
-        for value in row {
-            *value *= inverse;
-        }
+        four_lane_f32_softmax_row(row);
     }
     T::from_f32_slice(&values, input.shape(), context)
+}
+
+/// Normalizes a nonempty host row with the four-lane FP32 softmax.
+pub fn four_lane_f32_softmax_row(row: &mut [f32]) {
+    let maximum = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    for value in row.iter_mut() {
+        *value = stable_exp_f32(*value - maximum);
+    }
+    let sum = four_lane_sum(row);
+    let inverse = sum.recip();
+    for value in row {
+        *value *= inverse;
+    }
+}
+
+pub(crate) fn four_lane_sum(row: &[f32]) -> f32 {
+    if row.len() < 4 {
+        row.iter().copied().sum::<f32>()
+    } else {
+        let mut lanes = [0.0; 4];
+        for group in row.chunks(4) {
+            for (lane, &value) in lanes.iter_mut().zip(group) {
+                *lane += value;
+            }
+        }
+        (lanes[0] + lanes[2]) + (lanes[1] + lanes[3])
+    }
 }
 
 /// FP32 exponential used before rounding input-precision attention probabilities.

@@ -123,26 +123,28 @@ fn product_operands(
 }
 
 // Candle accelerator kernels use I64 for signed arithmetic and indexing.
-fn widen_i32(input: &NativeTensor) -> candle_core::Result<NativeTensor> {
+pub(crate) fn widen_i32(input: &NativeTensor) -> candle_core::Result<NativeTensor> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if input.device().is_metal() {
         return crate::metal_f32::widen_i32(input);
     }
-    input
-        .to_device(&candle_core::Device::Cpu)?
-        .to_dtype(DType::I64)?
-        .to_device(input.device())
+    #[cfg(feature = "cuda")]
+    if input.device().is_cuda() {
+        return crate::row_kernels::cast_indices(input, DType::I64);
+    }
+    input.to_dtype(DType::I64)
 }
 
-fn narrow_i64(input: &NativeTensor) -> candle_core::Result<NativeTensor> {
+pub(crate) fn narrow_i64(input: &NativeTensor) -> candle_core::Result<NativeTensor> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if input.device().is_metal() {
         return crate::metal_f32::narrow_i64(input);
     }
-    input
-        .to_device(&candle_core::Device::Cpu)?
-        .to_dtype(DType::I32)?
-        .to_device(input.device())
+    #[cfg(feature = "cuda")]
+    if input.device().is_cuda() {
+        return crate::row_kernels::cast_indices(input, DType::I32);
+    }
+    input.to_dtype(DType::I32)
 }
 
 fn device_binary(

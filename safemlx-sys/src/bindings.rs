@@ -5071,3 +5071,26 @@ unsafe extern "C" {
         join_deferrals: *mut u64,
     );
 }
+
+pub type mlx_cpu_row_fn = Option<
+    unsafe extern "C" fn(
+        context: *const std::ffi::c_void,
+        input: *const f32,
+        width: usize,
+        output: *mut std::ffi::c_void,
+        output_width: usize,
+        error_len: *mut usize,
+    ) -> *const std::ffi::c_char,
+>;
+unsafe extern "C" {
+    pub fn mlx_map_cpu_rows(
+        result: *mut mlx_array,
+        input: mlx_array,
+        output_width: i32,
+        dtype: mlx_dtype,
+        stream: mlx_stream,
+        context: *mut std::ffi::c_void,
+        apply: mlx_cpu_row_fn,
+        release: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    ) -> i32;
+}

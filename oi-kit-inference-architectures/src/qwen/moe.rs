@@ -158,7 +158,12 @@ pub(crate) fn routed_spec(
             args.weight_quantization_for(&router_name).into(),
         )?,
         args.routing_spec()?,
-    )?;
+    )?
+    .with_arithmetic(oi_kit_inference_nn::RoutingArithmetic {
+        projection: oi_kit_inference_nn::RoutingPrecision::Preserve,
+        scores: oi_kit_inference_nn::RoutingPrecision::Float32,
+        coefficients: oi_kit_inference_nn::RoutingPrecision::Input,
+    });
     let experts_prefix = format!("{}.layers.{layer}.mlp.experts", args.parameter_root);
     let gate_up_name = format!("{experts_prefix}.gate_up_proj");
     let down_name = format!("{experts_prefix}.down_proj");

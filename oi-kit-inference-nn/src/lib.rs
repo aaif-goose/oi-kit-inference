@@ -2598,7 +2598,9 @@ impl<T> Clone for RotaryPosition<'_, T> {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum GroupScoring {
-    /// Apply softmax across all group logits before selection.
+    /// Apply softmax across all group logits before selection. With F32 scores,
+    /// representable subnormal probabilities participate in ranking and selected
+    /// weight normalization. Coefficients round to their declared dtype last.
     Softmax,
     /// Select the largest raw logits, then softmax only the selected entries.
     SelectedSoftmax,
@@ -2619,7 +2621,8 @@ pub enum GroupSelectionOrder {
     Partition,
 }
 
-/// Backend-neutral top-k group-selection semantics.
+/// Backend-neutral top-k group-selection semantics. Full-row F32 softmax ranks
+/// the rounded probabilities, including positive subnormals, before any coefficient cast.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TopKGroupSelectionSpec {
     order: GroupSelectionOrder,

@@ -1,4 +1,4 @@
-//! Host-indexed operations over the regular Candle router projection.
+//! Row and column controls over the regular Candle router projection.
 use super::*;
 use oi_kit_inference_nn::routing_intervention::{RoutingMechanism, RoutingRows};
 use oi_kit_inference_nn::TopKGroupSelectionSpec;
@@ -10,26 +10,64 @@ pub(super) struct NativeRouting<'a> {
 }
 
 impl NativeRouting<'_> {
-    fn edit_scores(
-        &self,
-        value: &CandleTensor,
-        selected: &[usize],
-        edit: impl Fn(&mut [f32], DType),
-    ) -> Result<CandleTensor, Error> {
-        let mut scores = value.to_f32_vec(self.context)?;
-        let width = value
-            .value
-            .dim(candle_core::D::Minus1)
-            .map_err(Error::other_source)?;
-        let dtype = value.value.dtype();
-        for &row in selected {
-            edit(&mut scores[row * width..][..width], dtype);
+    fn row_mask(&self, tokens: usize, rows: &[usize]) -> candle_core::Result<NativeTensor> {
+        let mut mask = vec![0u8; tokens];
+        for &row in rows {
+            mask[row] = 1;
         }
-        CandleTensor::wrap(
-            NativeTensor::from_vec(scores, value.value.shape(), &self.context.device)
-                .and_then(|value| value.to_dtype(dtype)),
-        )
+        NativeTensor::from_vec(mask, (tokens, 1), &self.context.device)
     }
+
+    fn columns(&self, ids: &[u32]) -> candle_core::Result<NativeTensor> {
+        let width = self.selector.spec.selection().group_count() as usize;
+        let mut mask = vec![0u8; width];
+        for &id in ids {
+            mask[id as usize] = 1;
+        }
+        NativeTensor::from_vec(mask, width, &self.context.device)
+    }
+
+    fn gathered_mask(
+        &self,
+        indices: &CandleTensor,
+        ids: &[u32],
+        rows: &[usize],
+    ) -> candle_core::Result<NativeTensor> {
+        let (tokens, _) = indices.value.dims2()?;
+        let index = crate::tensor::widen_i32(&indices.value)?;
+        let columns = self
+            .columns(ids)?
+            .to_dtype(DType::F32)?
+            .index_select(&index.flatten_all()?, 0)?
+            .reshape(indices.value.shape())?;
+        columns
+            .to_dtype(DType::U8)?
+            .broadcast_mul(&self.row_mask(tokens, rows)?)
+    }
+
+    fn signs(&self, value: &CandleTensor) -> candle_core::Result<NativeTensor> {
+        let value = value.value.to_dtype(DType::F32)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if value.device().is_metal() {
+            return crate::metal::Launch {
+                kernel: "router_sign",
+                shape: value.shape(),
+                dtype: DType::F32,
+                grid: crate::metal::size(value.elem_count()),
+                group: 32,
+            }
+            .unary(&value, []);
+        }
+        Ok(value)
+    }
+}
+
+fn all(predicate: NativeTensor) -> candle_core::Result<bool> {
+    Ok(predicate
+        .to_dtype(DType::F32)?
+        .min_all()?
+        .to_scalar::<f32>()?
+        == 1.)
 }
 
 impl RoutingMechanism for NativeRouting<'_> {
@@ -94,11 +132,26 @@ impl RoutingMechanism for NativeRouting<'_> {
         additions: &[f32],
         rows: &Self::Rows,
     ) -> Result<CandleTensor, Error> {
-        self.edit_scores(value, rows, |row, dtype| {
-            for (&id, &add) in ids.iter().zip(additions) {
-                row[id as usize] += round_float(add, dtype);
-            }
-        })
+        let (tokens, width) = value.value.dims2().map_err(Error::other_source)?;
+        let mut bias = vec![0f32; width];
+        for (&id, &amount) in ids.iter().zip(additions) {
+            bias[id as usize] = amount;
+        }
+        let bias = NativeTensor::from_vec(bias, width, &self.context.device)
+            .and_then(|b| b.to_dtype(value.value.dtype()))
+            .map_err(Error::other_source)?;
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+        let result = if self.selector.device_softmax(value, self.context) {
+            device::binary(value, &bias, false)?
+        } else {
+            CandleTensor::wrap(value.value.broadcast_add(&bias))?
+        };
+        #[cfg(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))))]
+        let result = CandleTensor::wrap(value.value.broadcast_add(&bias))?;
+        CandleTensor::wrap(self.row_mask(tokens, rows).and_then(|m| {
+            m.broadcast_as(value.value.shape())?
+                .where_cond(&result.value, &value.value)
+        }))
     }
 
     fn fill_columns(
@@ -108,11 +161,16 @@ impl RoutingMechanism for NativeRouting<'_> {
         fill: f32,
         rows: &Self::Rows,
     ) -> Result<CandleTensor, Error> {
-        self.edit_scores(value, rows, |row, _| {
-            for &id in ids {
-                row[id as usize] = fill;
-            }
-        })
+        CandleTensor::wrap((|| {
+            let (tokens, _) = value.value.dims2()?;
+            let mask = self
+                .row_mask(tokens, rows)?
+                .broadcast_mul(&self.columns(ids)?)?;
+            let fill = NativeTensor::new(fill, value.value.device())?
+                .to_dtype(value.value.dtype())?
+                .broadcast_as(value.value.shape())?;
+            mask.where_cond(&fill, &value.value)
+        })())
     }
 
     fn replace_rows(
@@ -121,18 +179,21 @@ impl RoutingMechanism for NativeRouting<'_> {
         ids: &[u32],
         rows: &Self::Rows,
     ) -> Result<CandleTensor, Error> {
-        let mut positions = indices.to_i32_vec(self.context)?;
-        let width = self.selector.spec.selection().top_k() as usize;
-        for (&row, ids) in rows.iter().zip(ids.chunks_exact(width)) {
-            for (out, &id) in positions[row * width..][..width].iter_mut().zip(ids) {
-                *out = id as i32;
+        CandleTensor::wrap((|| {
+            let (tokens, width) = indices.value.dims2()?;
+            let mut forced = vec![0i64; tokens * width];
+            for (&row, values) in rows.iter().zip(ids.chunks_exact(width)) {
+                for (target, &id) in forced[row * width..][..width].iter_mut().zip(values) {
+                    *target = i64::from(id);
+                }
             }
-        }
-        CandleTensor::wrap(NativeTensor::from_vec(
-            positions,
-            indices.value.shape(),
-            &self.context.device,
-        ))
+            let forced = NativeTensor::from_vec(forced, (tokens, width), &self.context.device)?;
+            let chosen = self
+                .row_mask(tokens, rows)?
+                .broadcast_as(forced.shape())?
+                .where_cond(&forced, &crate::tensor::widen_i32(&indices.value)?)?;
+            crate::tensor::narrow_i64(&chosen)
+        })())
     }
 
     fn fill_gathered(
@@ -143,21 +204,14 @@ impl RoutingMechanism for NativeRouting<'_> {
         fill: f32,
         rows: &Self::Rows,
     ) -> Result<CandleTensor, Error> {
-        let indices = indices.to_i32_vec(self.context)?;
-        let width = self.selector.spec.selection().top_k() as usize;
-        let mut scores = value.to_f32_vec(self.context)?;
-        for &row in rows {
-            let span = row * width..(row + 1) * width;
-            for (&index, score) in indices[span.clone()].iter().zip(&mut scores[span]) {
-                if ids.contains(&(index as u32)) {
-                    *score = fill;
-                }
-            }
-        }
-        CandleTensor::wrap(
-            NativeTensor::from_vec(scores, value.value.shape(), &self.context.device)
-                .and_then(|scores| scores.to_dtype(value.value.dtype())),
-        )
+        CandleTensor::wrap(self.gathered_mask(indices, ids, rows).and_then(|m| {
+            m.where_cond(
+                &NativeTensor::new(fill, value.value.device())?
+                    .to_dtype(value.value.dtype())?
+                    .broadcast_as(value.value.shape())?,
+                &value.value,
+            )
+        }))
     }
 
     fn excludes(
@@ -166,34 +220,28 @@ impl RoutingMechanism for NativeRouting<'_> {
         ids: &[u32],
         rows: &Self::Rows,
     ) -> Result<bool, Error> {
-        let indices = indices.to_i32_vec(self.context)?;
-        let width = self.selector.spec.selection().top_k() as usize;
-        Ok(rows.iter().all(|&row| {
-            indices[row * width..][..width]
-                .iter()
-                .all(|&index| !ids.contains(&(index as u32)))
-        }))
+        self.gathered_mask(indices, ids, rows)
+            .and_then(|m| all(m.eq(0u8)?))
+            .map_err(Error::other_source)
     }
 
     fn finite(&self, value: &CandleTensor) -> Result<bool, Error> {
-        Ok(value
-            .to_f32_vec(self.context)?
-            .into_iter()
-            .all(f32::is_finite))
+        value
+            .value
+            .to_dtype(DType::F32)
+            .and_then(|v| all(v.abs()?.le(f32::MAX)?))
+            .map_err(Error::other_source)
     }
 
     fn nonnegative(&self, value: &CandleTensor) -> Result<bool, Error> {
-        Ok(value
-            .to_f32_vec(self.context)?
-            .into_iter()
-            .all(|value| value >= 0.))
+        self.signs(value)
+            .and_then(|v| all(v.ge(0f32)?))
+            .map_err(Error::other_source)
     }
 
     fn positive_row_sums(&self, value: &CandleTensor) -> Result<bool, Error> {
-        let width = self.selector.spec.selection().top_k() as usize;
-        Ok(value
-            .to_f32_vec(self.context)?
-            .chunks_exact(width)
-            .all(|row| row.iter().any(|&value| value > 0.)))
+        self.signs(value)
+            .and_then(|v| all(v.max(1)?.gt(0f32)?))
+            .map_err(Error::other_source)
     }
 }
