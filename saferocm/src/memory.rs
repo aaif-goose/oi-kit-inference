@@ -1066,55 +1066,70 @@ impl Stream {
             .map(|(completion, ())| completion)
     }
 
-    /// Waits for a copy from or to pageable memory. If the submission or
-    /// the wait fails, the stream is synchronized as a last resort: a failed
-    /// call may still have enqueued part of the copy, and the host memory
-    /// must not be reused while it might run.
-    fn finish_pageable(&self, completion: Result<Completion>) -> Result<()> {
-        completion
-            .and_then(|completion| completion.wait())
-            .inspect_err(|_| {
-                self.device().count_host_wait();
-                if let Ok(hip) = self.device().activate() {
-                    // SAFETY: the stream is live.
-                    unsafe {
-                        hip.hipStreamSynchronize(self.inner.raw());
-                    }
-                }
-            })
+    /// Waits for a copy between a device buffer and `staging`, pageable
+    /// memory owned by the call, and returns the staging once the copy
+    /// completed. If the submission or the wait fails, the copy may still be
+    /// queued or running, so the staging goes to the device's deferred queue
+    /// until the stream's work up to the copy is releasable, and is
+    /// quarantined like any value retained there if that work failed.
+    fn finish_staged(
+        &self,
+        submitted: Result<Completion>,
+        staging: Box<[u8]>,
+    ) -> Result<Box<[u8]>> {
+        let completion = match submitted {
+            Ok(completion) => completion,
+            Err(error) => {
+                self.device().retain_until(&self.completion(), staging);
+                return Err(error);
+            }
+        };
+        match completion.wait() {
+            Ok(()) => Ok(staging),
+            Err(error) => {
+                self.device().retain_until(&completion, staging);
+                Err(error)
+            }
+        }
     }
 
-    /// Copies `values` into `dst` from pageable memory and waits for the copy,
-    /// so `values` need not outlive the call.
+    /// Copies `values` into `dst` from pageable memory and waits for the
+    /// copy. The copy reads a staging copy of `values` owned by the call,
+    /// so `values` need not outlive the call, also when it fails.
     pub fn upload<T: Pod>(&self, values: &[T], dst: &DeviceBuffer) -> Result<()> {
         self.check_device(dst)?;
         let bytes = as_bytes(values);
         let d = dst.range(0, bytes.len())?;
+        let staging: Box<[u8]> = bytes.into();
         let completion = self.memcpy(
             None,
             Some(dst),
             d,
-            bytes.as_ptr() as usize,
-            bytes.len(),
+            staging.as_ptr() as usize,
+            staging.len(),
             sys::hipMemcpyHostToDevice,
         );
-        self.finish_pageable(completion)
+        self.finish_staged(completion, staging).map(drop)
     }
 
-    /// Copies the start of `src` into `values` and waits for the copy.
+    /// Copies the start of `src` into `values` and waits for the copy. The
+    /// copy writes a staging buffer owned by the call, which is copied into
+    /// `values` once it completed; a failed call leaves `values` unchanged.
     pub fn download<T: Pod>(&self, src: &DeviceBuffer, values: &mut [T]) -> Result<()> {
         self.check_device(src)?;
         let bytes = as_bytes_mut(values);
         let s = src.range(0, bytes.len())?;
+        let mut staging = vec![0u8; bytes.len()].into_boxed_slice();
         let completion = self.memcpy(
             Some(src),
             None,
-            bytes.as_mut_ptr() as usize,
+            staging.as_mut_ptr() as usize,
             s,
-            bytes.len(),
+            staging.len(),
             sys::hipMemcpyDeviceToHost,
         );
-        self.finish_pageable(completion)
+        bytes.copy_from_slice(&self.finish_staged(completion, staging)?);
+        Ok(())
     }
 }
 
