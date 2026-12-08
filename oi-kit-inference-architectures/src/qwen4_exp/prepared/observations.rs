@@ -77,14 +77,25 @@ impl SelectedTargetExecution {
             let path = format!("model.layers.{}", unit.layer());
             match unit {
                 UnitSpec::Lexical { .. } => {
-                    for suffix in ["input", "write", "residual"] {
-                        declaration.point(
-                            &format!("{path}.lexical.{suffix}"),
-                            true,
+                    for (suffix, meaning) in crate::qwen4_exp::ple::OBSERVATIONS {
+                        declaration.tensor_point(
+                            &format!("{path}.{suffix}"),
+                            crate::discovery::residual_stream_axes(
+                                declaration.geometry.hidden_size() as usize,
+                                declaration.geometry.streams() as usize,
+                            ),
+                            ObservationDtype::Floating,
                             scope,
                             false,
-                            None,
+                            meaning,
                         );
+                        let effective = crate::discovery::effective_observation(
+                            declaration
+                                .points
+                                .last()
+                                .expect("declared lexical observation"),
+                        );
+                        declaration.register(effective, scope);
                     }
                 }
                 UnitSpec::Decoder {
@@ -302,7 +313,6 @@ impl Declaration {
         meaning: &str,
     ) {
         let node = self.owner.clone();
-        self.bindings.insert(node.clone(), scope);
         if !readonly {
             self.edits.push(InterventionPoint {
                 path: path.into(),
@@ -330,28 +340,36 @@ impl Declaration {
                 routed_units: None,
             });
         }
-        let mut requirements = vec![ObservationRequirement::ActivationHooks];
-        if scope != SpeculativeCaptureScope::Target {
-            requirements.push(ObservationRequirement::PredictionExecution);
-        }
-        self.points.push(ObservationPoint {
-            path: path.into(),
-            node_id: node,
-            meaning: meaning.into(),
-            value_type: ObservationValueType::Tensor,
-            dtype,
-            axes: Some(axes),
-            prefill: true,
-            decode: true,
-            requirements,
-            position: if readonly {
-                ObservationPosition::ReadOnly
-            } else {
-                ObservationPosition::BeforeIntervention
+        self.register(
+            ObservationPoint {
+                path: path.into(),
+                node_id: node,
+                meaning: meaning.into(),
+                value_type: ObservationValueType::Tensor,
+                dtype,
+                axes: Some(axes),
+                prefill: true,
+                decode: true,
+                requirements: vec![ObservationRequirement::ActivationHooks],
+                position: if readonly {
+                    ObservationPosition::ReadOnly
+                } else {
+                    ObservationPosition::BeforeIntervention
+                },
+                retained_bytes: None,
+                host_bytes: None,
             },
-            retained_bytes: None,
-            host_bytes: None,
-        });
+            scope,
+        );
+    }
+    fn register(&mut self, mut point: ObservationPoint, scope: SpeculativeCaptureScope) {
+        self.bindings.insert(point.node_id.clone(), scope);
+        if scope != SpeculativeCaptureScope::Target {
+            point
+                .requirements
+                .push(ObservationRequirement::PredictionExecution);
+        }
+        self.points.push(point);
     }
     fn decoder(
         &mut self,
@@ -407,20 +425,13 @@ impl Declaration {
                         readonly,
                     );
                 }
-                // Validated QSA geometry includes the complete-block budget plus
-                // its incomplete tail, even when most slots are padding.
-                let selection = spec.selection;
-                self.tensor_point(
-                    &format!("{path}.attention.selected_positions"),
-                    Self::sequence_axes(
-                        "selected_position",
-                        selection.token_budget + selection.ratio - 1,
-                    ),
-                    ObservationDtype::Integer,
-                    scope,
-                    true,
-                    "Original causal K/V positions; unused slots contain -1",
+                let point = crate::qwen4_exp::indexed::selected_positions_observation(
+                    &self.owner,
+                    path,
+                    spec.selection.token_budget,
+                    spec.selection.ratio,
                 );
+                self.register(point, scope);
             }
         }
         let mixer = match mixer {
@@ -448,20 +459,7 @@ impl Declaration {
         }
     }
     fn sequence_axes(axis: &str, width: i32) -> Vec<TensorAxis> {
-        vec![
-            TensorAxis {
-                name: "batch".into(),
-                dimension: SymbolicDimension::Batch,
-            },
-            TensorAxis {
-                name: "sequence".into(),
-                dimension: SymbolicDimension::Sequence,
-            },
-            TensorAxis {
-                name: axis.into(),
-                dimension: SymbolicDimension::Known(width as usize),
-            },
-        ]
+        crate::discovery::sequence_axes(axis, width as usize)
     }
     fn channels(
         &mut self,

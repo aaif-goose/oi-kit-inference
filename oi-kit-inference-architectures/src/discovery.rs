@@ -192,6 +192,10 @@ impl ArtifactArchitecturePlan {
 }
 
 fn axes(width: usize) -> Vec<TensorAxis> {
+    sequence_axes("hidden", width)
+}
+
+pub(crate) fn sequence_axes(axis: &str, width: usize) -> Vec<TensorAxis> {
     vec![
         TensorAxis {
             name: "batch".into(),
@@ -202,10 +206,23 @@ fn axes(width: usize) -> Vec<TensorAxis> {
             dimension: SymbolicDimension::Sequence,
         },
         TensorAxis {
-            name: "hidden".into(),
+            name: axis.into(),
             dimension: SymbolicDimension::Known(width),
         },
     ]
+}
+
+/// Read-only value actually consumed after intervention at a component hook.
+pub(crate) fn effective_observation(original: &ObservationPoint) -> ObservationPoint {
+    ObservationPoint {
+        path: format!("{}.effective", original.path),
+        meaning: format!(
+            "Effective {}; consumed after all interventions at this boundary",
+            original.meaning
+        ),
+        position: ObservationPosition::AfterIntervention,
+        ..original.clone()
+    }
 }
 
 /// Complete residual at a multi-stream decoder boundary, before collapse to hidden width.
@@ -438,8 +455,7 @@ impl Builder {
                 routing: None,
             });
         }
-        self.get_mut(node).observation_paths.push(path.clone());
-        self.descriptor.observations.points.push(ObservationPoint {
+        self.push_observation(ObservationPoint {
             path,
             node_id: node.into(),
             meaning: meaning.into(),
@@ -474,27 +490,27 @@ impl Builder {
     ) {
         self.observation(
             node,
-            path.clone(),
+            path,
             meaning,
             ObservationDtype::Floating,
             Some(shape),
             false,
         );
-        let mut effective = self
-            .descriptor
-            .observations
-            .points
-            .last()
-            .expect("inserted observation")
-            .clone();
-        effective.path = format!("{path}.effective");
-        effective.meaning =
-            format!("Effective {meaning}; consumed after all interventions at this boundary");
-        effective.position = ObservationPosition::AfterIntervention;
-        self.get_mut(node)
+        let effective = effective_observation(
+            self.descriptor
+                .observations
+                .points
+                .last()
+                .expect("inserted observation"),
+        );
+        self.push_observation(effective);
+    }
+
+    fn push_observation(&mut self, point: ObservationPoint) {
+        self.get_mut(&point.node_id)
             .observation_paths
-            .push(effective.path.clone());
-        self.descriptor.observations.points.push(effective);
+            .push(point.path.clone());
+        self.descriptor.observations.points.push(point);
     }
 
     fn start(&mut self, embedding: &str, width: usize) -> String {
@@ -915,8 +931,7 @@ impl Builder {
         meaning: &str,
         shape: Vec<TensorAxis>,
     ) {
-        self.get_mut(node).observation_paths.push(path.clone());
-        self.descriptor.observations.points.push(ObservationPoint {
+        self.push_observation(ObservationPoint {
             path,
             node_id: node.into(),
             meaning: meaning.into(),

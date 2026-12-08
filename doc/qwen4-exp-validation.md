@@ -45,6 +45,23 @@ the complete uncollapsed residual as `[batch, sequence, stream, hidden]` during 
 and cached decode. Captures and interventions can select individual streams by name.
 Mask, replacement and additive payloads must match the selected shape exactly.
 
+Ordinary and controlled target-only sessions expose per-layer expert IDs, scores,
+coefficients and branch outputs under `model.layers.N.mlp.routing`. The
+`RoutedUnits` transform at `model.layers.N.mlp.units` and `.units.effective`
+retains token, route slot and expert identity before and after intervention.
+Indexed layers expose `model.layers.N.attention.selected_positions` as a
+read-only integer tensor with axes `[batch, sequence, selected_position]`.
+Its last extent is the complete-block token budget plus the compression ratio
+minus one. Unused slots contain `-1`. Lexical injection layers expose
+`model.layers.N.lexical.input`, `.write` and `.residual`, each with the full
+stream-shaped value and its `.effective` companion.
+
+On Candle CPU, the two-layer target-only GGUF fixture
+(`f8a92ef022d9b378a39861d3a9ac4ba54988f5b2bea541852413cd21f252df16`)
+delivers 23 captures per step for prompt IDs `[1, 2, 3, 4, 5]`. Ordinary
+generation and explicit controlled steps agree on every capture record and
+produce `[14, 15, 8]` over prefill and two cached decode steps.
+
 ## Support boundaries
 
 - The Candle CPU Q4_K_M score comparisons below exceed the reference tolerances.

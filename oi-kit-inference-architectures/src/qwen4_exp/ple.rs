@@ -16,6 +16,20 @@ use oi_kit_inference_nn::{
 };
 use oi_kit_inference_runtime::{ParameterBankAccess, ParameterProvider, RuntimeStateComponents};
 
+const INPUT: &str = "lexical.input";
+const WRITE: &str = "lexical.write";
+const RESIDUAL: &str = "lexical.residual";
+
+/// Each hook carries the complete stream-shaped lexical operand.
+pub(crate) const OBSERVATIONS: [(&str, &str); 3] = [
+    (INPUT, "Residual streams entering lexical injection"),
+    (
+        WRITE,
+        "Additive lexical contribution to each residual stream",
+    ),
+    (RESIDUAL, "Residual streams after lexical injection"),
+];
+
 /// Shared logical lexical parameter declarations.
 pub mod specs;
 pub use specs::LexicalParameters;
@@ -155,7 +169,7 @@ impl<B: GroupedNeuralBackend> LexicalSublayer<B> {
         }
         // Missing IDs fail before observations, lookup or mutable history publication.
         let ids = input.ids.ok_or(NGramError::MissingTokenIds)?;
-        let residual = instrumentation.apply("lexical.input", input.residual.clone())?;
+        let residual = instrumentation.apply(INPUT, input.residual.clone())?;
         let contribution = self.injection.forward(
             &residual,
             Some(ids),
@@ -165,9 +179,8 @@ impl<B: GroupedNeuralBackend> LexicalSublayer<B> {
             access,
             context,
         )?;
-        let contribution = instrumentation.apply("lexical.write", contribution)?;
-        let output =
-            instrumentation.apply("lexical.residual", residual.add(&contribution, context)?)?;
+        let contribution = instrumentation.apply(WRITE, contribution)?;
+        let output = instrumentation.apply(RESIDUAL, residual.add(&contribution, context)?)?;
         state.advance_fixed(tokens)?;
         Ok(output)
     }
