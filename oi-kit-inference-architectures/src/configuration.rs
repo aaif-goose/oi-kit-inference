@@ -1226,7 +1226,7 @@ impl GgufArchitecturePlan {
     ) -> Result<Option<Self>, String> {
         if let GgufModelConfig::Qwen4Exp(plan) = &self.model {
             let Some(plan) = plan
-                .for_recurrent_output_shard(admitted, rank)
+                .for_recurrent_output_shard(rank)
                 .map_err(|e| e.to_string())?
             else {
                 return Ok(None);

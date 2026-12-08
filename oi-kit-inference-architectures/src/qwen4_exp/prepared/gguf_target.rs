@@ -61,19 +61,18 @@ impl GgufTargetPlan {
         Ok(Self { text, parameters })
     }
 
-    /// Selects this header's representations for one tensor rank of `admitted`.
-    /// A rank whose column ranges cut stored recurrent output blocks reads those
-    /// projections decoded to F32; `None` keeps the admitted plan.
+    /// Selects this header's representations for one tensor rank. A rank whose
+    /// column ranges cut stored recurrent output blocks reads those projections
+    /// decoded to F32; `None` keeps the admitted plan.
     pub(crate) fn for_recurrent_output_shard(
         &self,
-        admitted: &oi_kit_inference_gguf::Checkpoint,
         rank: Option<oi_kit_inference_core::ParallelRankTopology>,
     ) -> Result<Option<Self>, PreparationError> {
         let Some(rank) = rank else {
             return Ok(None);
         };
         self.text
-            .for_tensor_rank(admitted, rank)?
+            .for_tensor_rank(rank)?
             .map(Self::from_text)
             .transpose()
     }
@@ -232,17 +231,23 @@ impl GgufTargetPlan {
 
     /// Projects bounded normalized load policy using headers alone, selecting row
     /// mechanisms before any source is bound. The exact request remains authoritative
-    /// through subsequent ordinary mechanism selection and source binding.
+    /// through subsequent ordinary mechanism selection and source binding. A
+    /// tensor-parallel request uses the representations selected for its rank.
     pub fn execution_plan_for_load(
         &self,
         request: &oi_kit_inference_runtime::NormalizedLoadRequest,
         support: &impl oi_kit_inference_runtime::RowLookupMechanismSupport,
     ) -> Result<TargetPreparationPlan, TargetLoadError> {
-        self.normalize()?.execution_plan_for_load(
-            request,
-            oi_kit_inference_nn::TensorElementType::F32,
-            support,
-        )
+        let projected = self.for_recurrent_output_shard(request.parallel_topology())?;
+        projected
+            .as_ref()
+            .unwrap_or(self)
+            .normalize()?
+            .execution_plan_for_load(
+                request,
+                oi_kit_inference_nn::TensorElementType::F32,
+                support,
+            )
     }
 
     /// Retains a normalized TP/PP request through source-free mechanism selection.

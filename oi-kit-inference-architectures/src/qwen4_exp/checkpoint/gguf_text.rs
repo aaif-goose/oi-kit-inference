@@ -624,6 +624,7 @@ pub struct GgufTextPlan {
     config: Config,
     pub(in crate::qwen4_exp) table: super::GgufTableSourcePlan,
     checkpoint: Checkpoint,
+    admitted: Checkpoint,
     checkpoint_plan: GgufCheckpointPlan,
     mapping: Vec<oi_kit_inference_gguf::TranslatedTensorLayout>,
     resolution: ResolvedCheckpointPlan,
@@ -644,7 +645,6 @@ impl GgufTextPlan {
     /// `None` when the rank keeps every admitted representation.
     pub(crate) fn for_tensor_rank(
         &self,
-        admitted: &Checkpoint,
         rank: oi_kit_inference_core::ParallelRankTopology,
     ) -> Result<Option<Self>, PreparationError> {
         let cuts = recurrent_output_shard_cuts(&self.parameters, &self.checkpoint, rank)
@@ -652,7 +652,7 @@ impl GgufTextPlan {
         if cuts.is_empty() {
             return Ok(None);
         }
-        Self::with_config(admitted, self.config.clone(), cuts).map(Some)
+        Self::with_config(&self.admitted, self.config.clone(), cuts).map(Some)
     }
     fn with_config(
         checkpoint: &Checkpoint,
@@ -660,6 +660,7 @@ impl GgufTextPlan {
         mut decoded: Vec<String>,
     ) -> Result<Self, PreparationError> {
         let fail = |e: String| PreparationError::Contract(e);
+        let admitted = checkpoint.clone();
         let table = super::GgufTableSourcePlan::prepare(checkpoint, &config)?;
         let checkpoint = table.checkpoint();
         // Reject oversized geometry before forming projection dimensions. Header
@@ -741,6 +742,7 @@ impl GgufTextPlan {
             config,
             table,
             checkpoint,
+            admitted,
             checkpoint_plan: plan,
             mapping,
             resolution,
