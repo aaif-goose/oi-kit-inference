@@ -58,6 +58,7 @@ mod norm;
 mod rank;
 mod reduce;
 mod reduce_kernels;
+mod rms_cascade;
 mod rotary;
 mod scalar;
 
@@ -80,6 +81,7 @@ pub use reduce::{ReduceOrder, AUTO_LANES, AUTO_ROW, AUTO_SEGMENT, AUTO_SEGMENTS,
 pub use reduce_kernels::{
     accumulator_dtype, ArgOp, ReduceKernel, ReduceKind, ReduceOp, ARG_INDEX_DTYPES, REDUCED_BUCKETS,
 };
+pub use rms_cascade::{CascadedRmsKernel, CASCADED_RMS_DTYPES};
 pub use rotary::{RotaryAngles, RotaryKernel, RotaryParams, RotaryRounding, ROTARY_DTYPES};
 pub use scalar::Scalar;
 
