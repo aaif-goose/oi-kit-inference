@@ -127,6 +127,7 @@ jobs:
         run: |
           python3 -m unittest discover -s validation -p 'test_release_*.py'
           python3 -m unittest discover -s validation -p 'test_native_ring_batches.py'
+          python3 -m unittest discover -s validation -p 'test_qwen4_prediction_*.py'
       - name: Test native integration and documentation targets
         if: inputs.full && matrix.suite == 'backend'
         run: |

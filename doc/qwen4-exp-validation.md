@@ -221,8 +221,9 @@ done
   -m "$TARGET" -md "$HEAD" --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-n-min 0 \
   --spec-draft-p-min 0 --spec-draft-sampling greedy -c 256 -b 256 -ub 256 -t 8 \
   -ctk f32 -ctv f32 -fa off -ngl 0 -ngld 0
-python3 validation/qwen4_prediction_compare.py "$SCORES/candle-k0.rows" "$SCORES/llama.rows" --role target
 python3 validation/qwen4_prediction_compare.py "$SCORES/candle-k1.rows" "$SCORES/llama.rows" --role draft
+python3 validation/qwen4_prediction_compare.py "$SCORES/candle-k0.rows" "$SCORES/llama.rows" --role target \
+  --positions 16
 ```
 
 The two prompts are raw token IDs without a chat template:
@@ -242,7 +243,9 @@ runs:
 
 - Target rows: the GGUF profile of the shared comparator, per row relative L2 at
   most 0.02, cosine at least 0.999, top-5 overlap at least 4 and equal argmax where
-  the reference margin is positive. Gated.
+  the reference margin is positive. All 16 positions must be present in both files
+  with equal widths. Gated: the comparator exits with status 1 on a missing or
+  failing row.
 - Generated IDs with one to three drafts equal the target-only IDs. A difference
   passes only at a position whose target-only top-two margin is below 0.25 logits,
   where the committed token is the argmax of its own verification row. Gated.
@@ -264,10 +267,11 @@ Measured on a 16-thread x86-64 CPU with AVX-512, at this revision, with these fi
 | Head rows: min cosine, mean top-5 overlap | 0.969, 4.6 | 0.973, 4.0 |
 | Head rows: mean / max KL | 0.035 / 0.223 | 0.0002 / 0.0006 |
 
-The generated-ID gate passes. The target-row gate fails: no row meets the relative
-L2 and cosine limits, and the one top-1 difference (PS, position 5) has a reference
-margin of 0.055 logits. Head rows agree on every top-1 token and differ from the
-reference by about as much as the target rows, plus the equation difference.
+The generated-ID gate passes. The target-row gate fails, and the target comparison
+exits with status 1 for both prompts: no row meets the relative L2 and cosine
+limits, and the one top-1 difference (PS, position 5) has a reference margin of
+0.055 logits. Head rows agree on every top-1 token and differ from the reference
+by about as much as the target rows, plus the equation difference.
 
 Outstanding:
 
