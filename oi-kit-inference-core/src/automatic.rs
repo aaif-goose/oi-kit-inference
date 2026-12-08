@@ -2276,9 +2276,50 @@ impl AutomaticPlanner {
         let mut selected = None;
         let mut provisional_resident = false;
         let mut rejected_device_minima = Vec::new();
-        for candidate in candidates {
+        let mut drafting_admitted = false;
+        for (index, mut candidate) in candidates.iter().cloned().enumerate() {
             validate_candidate(&candidate, request)?;
             let mut admission = backend.admit_candidate(&inspection, &candidate)?;
+            let planned_drafting = matches!(drafting, DraftingPlan::Embedded { .. })
+                && candidate.drafting() == &drafting;
+            drafting_admitted |= planned_drafting && admission.supported;
+            // Embedded drafting planned from the architecture's capacity is
+            // optional: a backend that admits it for no candidate executes
+            // the target alone. Drafting that the overrides request is never
+            // dropped.
+            if !admission.supported
+                && planned_drafting
+                && !drafting_admitted
+                && !candidates[index + 1..].iter().any(|later| {
+                    later.drafting() == &drafting
+                        && validate_candidate(later, request).is_ok()
+                        && backend
+                            .admit_candidate(&inspection, later)
+                            .is_ok_and(|admission| admission.supported)
+                })
+            {
+                let target_only = overrides(
+                    &candidate.clone().with_drafting(DraftingPlan::Disabled),
+                    &resources,
+                )?;
+                if matches!(target_only.drafting(), DraftingPlan::Disabled) {
+                    validate_candidate(&target_only, request)?;
+                    let target_admission = backend.admit_candidate(&inspection, &target_only)?;
+                    if target_admission.supported {
+                        entries.push(PlanExplanationEntry {
+                            level: PlanExplanationLevel::Decision,
+                            code: "embedded_mtp_not_admitted".into(),
+                            detail: format!(
+                                "{:?}: the backend does not admit embedded drafting ({}); planned without drafting",
+                                candidate.residency(),
+                                rejection(&admission)
+                            ),
+                        });
+                        candidate = target_only;
+                        admission = target_admission;
+                    }
+                }
+            }
             let peaks = admission
                 .supported
                 .then(|| {
@@ -2990,6 +3031,8 @@ mod tests {
         embedded_layers: usize,
         embedded_capacity: Option<usize>,
         required_cached_shards: Option<usize>,
+        drafting_supported: bool,
+        resident_drafting_supported: bool,
     }
 
     impl Default for MockPlanningBackend {
@@ -2999,6 +3042,8 @@ mod tests {
                 embedded_layers: 0,
                 embedded_capacity: Some(0),
                 required_cached_shards: None,
+                drafting_supported: true,
+                resident_drafting_supported: true,
             }
         }
     }
@@ -3083,6 +3128,12 @@ mod tests {
             let rejection = if matches!(plan.drafting(), DraftingPlan::Embedded { max_draft_tokens, .. } if *max_draft_tokens > self.embedded_capacity.unwrap_or(0))
             {
                 Some("draft capacity exceeded".into())
+            } else if (!self.drafting_supported
+                || !self.resident_drafting_supported
+                    && matches!(plan.residency(), ResidencyPlan::FullyResident))
+                && matches!(plan.drafting(), DraftingPlan::Embedded { .. })
+            {
+                Some("missing speculative mechanism".into())
             } else if self
                 .required_cached_shards
                 .is_some_and(|required| plan.max_cached_shards() != required)
@@ -3137,6 +3188,93 @@ mod tests {
             observed_u64(&report.resources.pinned_parameter_bytes),
             Some(1 << 20)
         );
+    }
+
+    #[test]
+    fn automatic_embedded_drafting_falls_back_to_target_only_on_backends_without_it() {
+        let request = AutomaticPlanRequest::new("model", DevicePlan::new("mock", "gpu:0").unwrap());
+        let backend = MockPlanningBackend {
+            embedded_layers: 1,
+            embedded_capacity: Some(3),
+            drafting_supported: false,
+            ..MockPlanningBackend::default()
+        };
+        let report = AutomaticPlanner::default()
+            .plan(&backend, &request)
+            .unwrap();
+        assert!(matches!(
+            report.plan.residency(),
+            ResidencyPlan::FullyResident
+        ));
+        assert_eq!(report.plan.drafting(), &DraftingPlan::Disabled);
+        assert!(report
+            .explanation
+            .entries
+            .iter()
+            .any(|entry| entry.code == "embedded_mtp_not_admitted"));
+        assert!(!report
+            .explanation
+            .entries
+            .iter()
+            .any(|entry| entry.code == "embedded_mtp_selected"));
+
+        // Drafting that the caller requests is refused, not dropped.
+        let requested = DraftingPlan::Embedded {
+            max_draft_tokens: 2,
+            lookahead: false,
+            adaptive_lookahead: false,
+        };
+        let refused = AutomaticPlanner::default().plan_retained_with_overrides(
+            &backend,
+            &request,
+            |plan, _| Ok(plan.clone().with_drafting(requested.clone())),
+        );
+        assert!(matches!(
+            refused,
+            Err(AutomaticPlanningError::Unsupported { .. })
+        ));
+
+        // A backend that drafts at another residency keeps drafting there.
+        let partial = MockPlanningBackend {
+            drafting_supported: true,
+            resident_drafting_supported: false,
+            ..backend
+        };
+        let report = AutomaticPlanner::default()
+            .plan(&partial, &request)
+            .unwrap();
+        assert!(
+            matches!(
+                report.plan.drafting(),
+                DraftingPlan::Embedded {
+                    max_draft_tokens: 3,
+                    ..
+                }
+            ),
+            "{:?} {:?}",
+            report.plan.residency(),
+            report.plan.drafting()
+        );
+        assert!(!report
+            .explanation
+            .entries
+            .iter()
+            .any(|entry| entry.code == "embedded_mtp_not_admitted"));
+
+        let capable = MockPlanningBackend {
+            drafting_supported: true,
+            ..partial
+        };
+        let report = AutomaticPlanner::default()
+            .plan(&capable, &request)
+            .unwrap();
+        assert!(matches!(
+            report.plan.drafting(),
+            DraftingPlan::Embedded {
+                max_draft_tokens: 3,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3380,6 +3518,8 @@ mod tests {
                 embedded_layers: 1,
                 embedded_capacity: Some(1),
                 required_cached_shards: Some(7),
+                drafting_supported: true,
+                resident_drafting_supported: true,
             },
             inspections: std::cell::Cell::new(0),
             admissions: std::cell::RefCell::new(Vec::new()),
