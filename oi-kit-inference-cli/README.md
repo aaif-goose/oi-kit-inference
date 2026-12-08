@@ -322,9 +322,10 @@ ROCM_PATH=/opt/rocm cargo run --release -p oi-kit-inference-cli \
   --backend rocm --device gpu:0 --model /path/to/model.gguf "Tell me about the ocean."
 ```
 
-ROCm runs autoregressive text models only: audio subcommands, `serve`, image
-and video inputs, speculative drafting and block-refinement (diffusion)
-decoding, including `--decisions` on such models, are rejected as unsupported.
+ROCm runs autoregressive text models only: audio subcommands, image and video
+inputs, speculative drafting and block-refinement (diffusion) decoding,
+including `--decisions` on such models, are rejected as unsupported. `serve`
+runs on one card with the `openai-server` feature (see the backend README).
 
 The `metal` and `cuda` features select MLX accelerators, and `nccl` implies
 `cuda`. A bare `--no-default-features` build omits the executable.
