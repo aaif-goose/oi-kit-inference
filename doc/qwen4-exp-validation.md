@@ -100,6 +100,8 @@ bounded/accounted inference is not a support requirement.
 | [GGUF prediction-head graph](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/src/models/qwen4exp.cpp) | `1579b02545274244eb159d204218d8dfab37baf0` | `8b6400ba9ceea98338c6d567d5ae2c18aa6882e1c3ee540cde639bfb1edf174c` |
 | [GGUF head-only file detection](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/src/llama-model.cpp) | `1579b02545274244eb159d204218d8dfab37baf0` | `ce1c0d2e26052582f0a2ef0a2cdbe7f9e5a5397b46ff3ace5ae2da681ab56547` |
 | [GGUF prediction block count](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/src/llama-hparams.cpp) | `1579b02545274244eb159d204218d8dfab37baf0` | `3a43ddd1103479f2f1f06a3c53a0725183f97dfbbae75e4ad563bb7824a245f5` |
+| [GGUF draft-mtp driver](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/common/speculative.cpp) | `1579b02545274244eb159d204218d8dfab37baf0` | `2aa4b3b954c9658b276a3e4476b167fc8643bfb49e45e36b251cf333ed681e8e` |
+| [GGUF speculative example](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/examples/speculative-simple/speculative-simple.cpp) | `1579b02545274244eb159d204218d8dfab37baf0` | `de57a352ab2f6f6256a70bde71783c448db721e8387d069d7d94c5873e260634` |
 | [SGLang prediction equations](https://github.com/sgl-project/sglang/blob/7bdd8fe6ec2a94d6a0d11b885ca9fe6a9f610d53/python/sglang/srt/models/qwen4_exp_mtp.py) | `7bdd8fe6ec2a94d6a0d11b885ca9fe6a9f610d53` | `81610c54803cc45d3093c1d2db285fb0b9031c2ee896282ddda18f62eb50c0f2` |
 
 The GGUF prediction head (`nextn_predict_layers`, `blk.N.nextn.*`, embedded or head-only
@@ -153,12 +155,130 @@ and several cached decode steps against an independent implementation at the
 revisions above. The CLI route below provides the text probe and common
 comparison engine. The Candle CPU measurements below cover one short GGUF text prompt. Released
 SafeTensors, image/video and embedded prediction score comparisons remain open.
+[Prediction head acceptance](#prediction-head-acceptance) records a CPU comparison of an
+encoded GGUF target and prediction head; it does not close these gaps.
 
 Execution state, controlled advancement, cancellation, speculation, snapshot
 isolation and consumed budgets use the shared conformance drivers described in
 [shared execution conformance](../validation/VALIDATION.md#shared-execution-conformance). Numerical acceptance uses a complete
 model and an independent pinned reference. Native distributed released-checkpoint
 parity is unvalidated unless explicitly recorded below.
+
+## Prediction head acceptance
+
+The only runnable independent reference for the prediction head is llama.cpp
+`1579b02545274244eb159d204218d8dfab37baf0`. Its equations match the family's except in
+one place. The family normalizes the head's hidden input with one RMS over the
+flattened `hc_count × hidden` residual, as
+[SGLang](https://github.com/sgl-project/sglang/blob/436aaf05c23fb61b8ad17316c3a376a6334896c8/python/sglang/srt/models/qwen4_exp_mtp.py#L82-L116)
+and vLLM 0.34.0 do. llama.cpp
+[normalizes each residual stream](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/src/models/qwen4exp.cpp#L639-L649)
+separately. The checkpoint's 8,192 `pre_fc_norm_hidden` (`nextn.hnorm`) weights fit
+both equations, and no public source states which one trained the head.
+Verification keeps generated IDs independent of the head, so the equation changes
+only which drafts are accepted. Head score rows are therefore reported against
+llama.cpp, not gated; target rows and generated IDs are gated.
+
+All files are from the Hugging Face repository `ggml-org/Qwen4-35B-A3B-GGUF` at
+revision `a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11`. Both stacks open the split target
+through its first shard. The head-only file carries the updated prediction weights of
+`Qwen/Qwen4-35B-A3B` revision `e45bb9529f2e6c3f4c2c91984926a3e1619f296d`; the
+repository's main branch moves, so cite the revision.
+
+| Role | File | Bytes | SHA-256 |
+| --- | --- | --- | --- |
+| Target | `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf` | 10,948,032 | `3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c` |
+| Target | `Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf` | 27,989,660,224 | `5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634` |
+| Target | `Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf` | 4,897,230,240 | `70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7` |
+| Head | `mtp-Qwen4-35B-A3B-BF16.gguf` | 3,763,560,128 | `1897fef74c257e268b30741b90b53437ffeaaab75fc1b25edfb3aebbf67520b9` |
+
+The reference is a CPU build of `1579b02` (Release, shared libraries,
+`GGML_NATIVE=ON`, `GGML_CPU_REPACK=ON`, `GGML_LLAMAFILE=OFF`, `GGML_OPENMP=ON`)
+with F32 K/V, flash attention off and eight threads. The
+[head exporter](../validation/qwen4_prediction_reference.cpp) drives llama.cpp's own
+`draft-mtp` implementation as `examples/speculative-simple` does, teacher-forced:
+each round drafts one token, discards it and lets the target evaluate the next
+forced token alone. Draft sampling stays on the host, so every row is complete.
+The runner is Candle CPU at this revision, fully resident, with eight Rayon
+threads. The [Candle driver](../validation/qwen4_prediction_candle.rs) names the head
+file as the prediction source, drafts with `DraftingPlan::Embedded` and captures
+every `model.logits` row of the target and the head. Build it as an external Cargo
+project, like the [speculation driver](candle-cpu-validation.md#smollm2-independent-drafting-and-control),
+with `oi-kit-inference` (features `candle`, `tensor-capture`) and
+`oi-kit-inference-core` (feature `tensor-capture`) as dependencies.
+
+```sh
+c++ -O2 -std=c++17 validation/qwen4_prediction_reference.cpp -I "$LLAMA_SOURCE/common" \
+  -I "$LLAMA_SOURCE/include" -I "$LLAMA_SOURCE/ggml/include" -I "$LLAMA_SOURCE/vendor" \
+  -L "$LLAMA_LIB" -Wl,-rpath,"$LLAMA_LIB" -lllama-common -lllama -lggml -lggml-base \
+  -o "$SCORES/qwen4-prediction-reference"
+for k in 0 1 2 3; do
+  RAYON_NUM_THREADS=8 cargo run --release --manifest-path "$PROBE/Cargo.toml" -- \
+    "$TARGET" "$HEAD" $k "$PROMPT" 16 "$SCORES/candle-k$k.rows"
+done
+# FORCED: the 16 IDs printed by the k = 0 run
+"$SCORES/qwen4-prediction-reference" "$PROMPT" "$FORCED" "$SCORES/llama.rows" \
+  -m "$TARGET" -md "$HEAD" --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-n-min 0 \
+  --spec-draft-p-min 0 --spec-draft-sampling greedy -c 256 -b 256 -ub 256 -t 8 \
+  -ctk f32 -ctv f32 -fa off -ngl 0 -ngld 0
+python3 validation/qwen4_prediction_compare.py "$SCORES/candle-k0.rows" "$SCORES/llama.rows" --role target
+python3 validation/qwen4_prediction_compare.py "$SCORES/candle-k1.rows" "$SCORES/llama.rows" --role draft
+```
+
+The two prompts are raw token IDs without a chat template:
+
+```text
+PS: 1000,381,264,1603,4374,310,599,264,1353,506,279,1970,321,1436,413,488,628,1423,279,3377,13,271,40,599,264,4283,3377,440,821,220,17,15,15,22,13,353,599,264,220,17,15,15,22,440,279,220,21,13,15
+LG: 1638,4114,72396,622,50556,30383,11752,198,5015,5889,220,17,13,16,11,7165,220,16,24,24,24,271,2861,318,34,8,220,16,24,24,16,11,220,16,24,24,24,3455,4236,4846,11,4693,13,198,361,2349,1074,3720
+```
+
+Target rows are the last prefill row and 15 cached steps of the target-only run,
+compared at the same positions with the reference's target rows; the reference
+evaluates the last prompt token as its own one-token step. Head rows are the
+one-draft run's proposals from the target's state: the prefill proposal, which
+predicts generated token 1, and every later round start. Chained proposals, which
+consume the head's own residual, are not compared. Tolerances, declared before the
+runs:
+
+- Target rows: the GGUF profile of the shared comparator, per row relative L2 at
+  most 0.02, cosine at least 0.999, top-5 overlap at least 4 and equal argmax where
+  the reference margin is positive. Gated.
+- Generated IDs with one to three drafts equal the target-only IDs. A difference
+  passes only at a position whose target-only top-two margin is below 0.25 logits,
+  where the committed token is the argmax of its own verification row. Gated.
+- Head rows: relative L2, cosine, top-1 agreement, top-5 overlap and
+  KL(reference ‖ Candle) per row. Reported.
+
+Measured on a 16-thread x86-64 CPU with AVX-512, at this revision, with these files:
+
+| | PS (49 prompt IDs) | LG (48 prompt IDs) |
+| --- | --- | --- |
+| Generated IDs, 1/2/3 drafts vs target-only | equal 3/3 | equal 3/3 |
+| Drafts accepted, 1/2/3 drafts | 7/8, 10/12, 11/14 | 8/8, 9/13, 10/17 |
+| Target rows: mean / max relative L2 | 0.108 / 0.221 | 0.063 / 0.132 |
+| Target rows: min cosine, top-1 equal | 0.975, 15/16 | 0.992, 16/16 |
+| Target rows: mean / max KL | 0.010 / 0.033 | 0.0003 / 0.004 |
+| Target rows within the profile | 0/16 | 0/16 |
+| Head rows: count, top-1 equal | 8, 8/8 | 8, 8/8 |
+| Head rows: mean / max relative L2 | 0.133 / 0.251 | 0.162 / 0.231 |
+| Head rows: min cosine, mean top-5 overlap | 0.969, 4.6 | 0.973, 4.0 |
+| Head rows: mean / max KL | 0.035 / 0.223 | 0.0002 / 0.0006 |
+
+The generated-ID gate passes. The target-row gate fails: no row meets the relative
+L2 and cosine limits, and the one top-1 difference (PS, position 5) has a reference
+margin of 0.055 logits. Head rows agree on every top-1 token and differ from the
+reference by about as much as the target rows, plus the equation difference.
+
+Outstanding:
+
+- Encoded target rows of this checkpoint on Candle CPU are outside the GGUF
+  profile, so released numerical parity stays unverified, as stated above. This
+  route does not change that and does not depend on the prediction head.
+- A head-row gate requires a reference that uses the family's equation, or
+  evidence of the trained equation.
+- Not run: a GGUF file that embeds the head, quantized head files, the SafeTensors
+  head, chained proposal rows, sampled decoding, prompts beyond 49 tokens,
+  chat-templated prompts, and MLX or other backends.
 
 ## CLI and released-reference tools
 
