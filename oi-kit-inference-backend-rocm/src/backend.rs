@@ -31,9 +31,9 @@ pub struct RocmNeuralBackend;
 impl RocmNeuralBackend {
     /// Optional operators with a device implementation (the multi-axis
     /// rotary tables and the FFTs are the contract's host fallbacks). The
-    /// two ordered layer normalizations run on the device in a fixed lane
-    /// order and agree with the neutral equations within the accumulating
-    /// tolerance, not bit for bit.
+    /// two ordered layer normalizations are not among them: the device runs
+    /// them in a fixed lane order that agrees with the neutral equations
+    /// within the accumulating tolerance, not bit for bit.
     pub const OPERATORS: NeuralOperatorCapabilities = NeuralOperatorCapabilities::GELU_APPROXIMATE
         .union(NeuralOperatorCapabilities::SEGMENTED_ATTENTION)
         .union(NeuralOperatorCapabilities::MULTI_AXIS_ROTARY_EMBEDDINGS)
@@ -60,8 +60,6 @@ impl RocmNeuralBackend {
         .union(NeuralOperatorCapabilities::SIGN)
         .union(NeuralOperatorCapabilities::SQRT)
         .union(NeuralOperatorCapabilities::CAST_FLOAT)
-        .union(NeuralOperatorCapabilities::CASCADED_LAYER_NORM)
-        .union(NeuralOperatorCapabilities::BLOCKED_LAYER_NORM)
         .union(NeuralOperatorCapabilities::CONV2D)
         .union(NeuralOperatorCapabilities::EQUAL_I32)
         .union(NeuralOperatorCapabilities::ATTENTION_SOFTCAP)
