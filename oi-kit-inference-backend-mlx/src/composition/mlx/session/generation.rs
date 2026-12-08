@@ -41,30 +41,44 @@ pub(super) fn exchange_sampled_token(
 ) -> Result<MlxTensor, Error> {
     let size = group.size();
     let width = size + 2;
-    let local = match contribution {
+    let failure_words = |kind| {
+        let mut words = vec![0.0; width];
+        words[group.rank()] = 1.0 + SampledTokenFailure::kind_code(kind) as f32;
+        Array::from_slice(&words, &[1, width as i32])
+    };
+    // A token that cannot be prepared for the exchange is sent as this
+    // member's failure, so no member waits for it; its error is returned
+    // once the exchange completed.
+    let (local, unsent) = match contribution {
         SampledTokenContribution::Sampled(token) => {
             let mut words = vec![0.0; size + 1];
             words[size] = EXCHANGED_TOKEN;
-            safemlx::ops::concatenate_axis(
-                &[
-                    Array::from_slice(&words, &[1, words.len() as i32]),
-                    token
-                        .into_array()
-                        .reshape(&[1, 1], stream)?
-                        .as_dtype(Dtype::Float32, stream)?,
-                ],
-                1,
-                stream,
-            )?
+            match token
+                .into_array()
+                .reshape(&[1, 1], stream)
+                .and_then(|token| token.as_dtype(Dtype::Float32, stream))
+                .and_then(|token| {
+                    safemlx::ops::concatenate_axis(
+                        &[Array::from_slice(&words, &[1, words.len() as i32]), token],
+                        1,
+                        stream,
+                    )
+                }) {
+                Ok(local) => (local, None),
+                Err(error) => {
+                    let error = Error::from(error);
+                    (
+                        failure_words(oi_kit_inference_nn::ClassifiedError::failure_kind(&error)),
+                        Some(error),
+                    )
+                }
+            }
         }
-        SampledTokenContribution::Failed(kind) => {
-            let mut words = vec![0.0; width];
-            words[group.rank()] = 1.0 + SampledTokenFailure::kind_code(kind) as f32;
-            Array::from_slice(&words, &[1, width as i32])
-        }
-        SampledTokenContribution::Receive => {
-            safemlx::ops::zeros::<f32>(&[1, width as i32], stream)?
-        }
+        SampledTokenContribution::Failed(kind) => (failure_words(kind), None),
+        SampledTokenContribution::Receive => (
+            Array::from_slice(&vec![0.0f32; width], &[1, width as i32]),
+            None,
+        ),
     };
     let operation = CommunicationOperation::AllReduceSum;
     let submission =
@@ -90,6 +104,9 @@ pub(super) fn exchange_sampled_token(
             .map(|member| (member, (words[member] as u32).saturating_sub(1)));
         (failure, words[size] == EXCHANGED_TOKEN)
     };
+    if let Some(error) = unsent {
+        return Err(error);
+    }
     if let Some((member, code)) = failure {
         // The exchange completed and delivered the failure to every member:
         // no token is published and the token operation changed no model
