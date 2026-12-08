@@ -125,9 +125,9 @@ where
 
 /// Samples on the partition's sampling rank and passes the token that any
 /// other rank receives from the exchange to `received` before completion.
-/// A failed selection still enters the exchange, so every other rank returns
-/// a failure instead of waiting for a token, and the sampling rank returns
-/// its own error.
+/// A rank whose sampling setup or selection failed still enters the
+/// exchange, so every rank fails in the same step instead of waiting for
+/// it, and the failed rank returns its own error.
 pub(super) fn sample_or_receive_causal<B, N>(
     model: &N::Model,
     backend: &B,
@@ -162,6 +162,9 @@ where
         return finish(setup?, sample());
     };
     let (local, count) = N::sampling_group_coordinates(group);
+    // Neither refusal enters the exchange: a fenced authority admits no
+    // further collective, and the sampling rank and group size are the
+    // same on every member, which therefore all refuse alike.
     let admitted = authority
         .ensure_active()
         .map_err(|error| {
