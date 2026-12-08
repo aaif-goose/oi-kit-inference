@@ -94,6 +94,14 @@ impl RocmLinear {
                 "the ROCm backend does not execute Q8 block projections",
             ));
         }
+        if matches!(
+            arithmetic,
+            LinearArithmetic::RowMajorAffine | LinearArithmetic::ChannelMajorAffine
+        ) {
+            return Err(unsupported(format!(
+                "the ROCm backend does not execute the {arithmetic:?} reduction"
+            )));
+        }
         let bias = spec
             .bias
             .map(|specification| {
@@ -121,9 +129,8 @@ impl RocmLinear {
             | LinearArithmetic::GgmlBlockDot
             | LinearArithmetic::Q8Blocks(_) => None,
             LinearArithmetic::Compute(element) => Some(element),
-            LinearArithmetic::RowMajorAffine | LinearArithmetic::ChannelMajorAffine => {
-                Some(TensorElementType::F32)
-            }
+            // Refused by `new`.
+            LinearArithmetic::RowMajorAffine | LinearArithmetic::ChannelMajorAffine => None,
         }
     }
 }
@@ -152,16 +159,6 @@ impl LinearOperator<RocmTensor> for RocmLinear {
         context: &RocmContext,
         observer: Option<&mut dyn ProjectionInputObserver<RocmTensor>>,
     ) -> Result<RocmTensor, Error> {
-        if self.arithmetic == LinearArithmetic::ChannelMajorAffine {
-            let &[batch, time, channels] = input.shape() else {
-                return Err(invalid(
-                    "channel-major affine requires [batch, time, channel]",
-                ));
-            };
-            if batch <= 0 || time <= 0 || channels <= 0 {
-                return Err(invalid("channel-major affine requires positive extents"));
-            }
-        }
         let compute_element = self.compute_element();
         let compute = compute_element
             .map(|element| input.cast_float(element, context))
