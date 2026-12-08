@@ -184,25 +184,12 @@ pub(crate) fn partition_unit_observations(
     spec: &TargetSpec,
     descriptor: &oi_kit_inference_core::ArchitectureDescriptor,
 ) -> Result<Vec<crate::partitioned_execution::PartitionedUnitObservation>, String> {
-    use oi_kit_inference_core::{SymbolicDimension as D, TensorAxis, UnitObservation};
-    let expected = vec![
-        TensorAxis {
-            name: "batch".into(),
-            dimension: D::Batch,
-        },
-        TensorAxis {
-            name: "sequence".into(),
-            dimension: D::Sequence,
-        },
-        TensorAxis {
-            name: "stream".into(),
-            dimension: D::Known(spec.static_parameters.readout.geometry.streams() as usize),
-        },
-        TensorAxis {
-            name: "hidden".into(),
-            dimension: D::Known(spec.static_parameters.readout.geometry.hidden_size() as usize),
-        },
-    ];
+    use oi_kit_inference_core::UnitObservation;
+    let geometry = spec.static_parameters.readout.geometry;
+    let expected = crate::discovery::residual_stream_axes(
+        geometry.hidden_size() as usize,
+        geometry.streams() as usize,
+    );
     let group =
         oi_kit_inference_runtime::ExecutionGroupId::new(crate::decoder::TARGET_EXECUTION_GROUP)
             .map_err(|error| error.to_string())?;

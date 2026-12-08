@@ -36,6 +36,11 @@ Metadata-only catalogs support cold preparation without payload reads. Binding v
 source metadata and provenance before deferred SafeTensors hash controls and scalar table
 scales are read; GGUF hash controls retain their admitted integer values.
 
+Block input and output hooks (`model.layers.N.input` and `model.layers.N.output`) expose
+the complete uncollapsed residual as `[batch, sequence, stream, hidden]` during prefill
+and cached decode. Captures and interventions can select individual streams by name.
+Mask, replacement and additive payloads must match the selected shape exactly.
+
 ## Support boundaries
 
 - Full released-checkpoint numerical parity and throughput are unverified. Small fixtures
