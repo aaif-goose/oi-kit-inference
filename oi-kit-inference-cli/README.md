@@ -128,6 +128,13 @@ Set `--prompt-cache-bytes BYTES` to override the ceiling, or zero to disable
 reuse. Manual planning uses a 256 MiB fallback. Use
 `--speculative-draft-tokens 0` to select target-only generation.
 
+By default the prefill chunk is chosen per request from free memory and, with
+a prompt cache, aligned for reuse, so prompt chunk boundaries can differ
+between requests and from the text command. `--prefill-chunk-size TOKENS`
+fixes the chunk as the text command's option does; reused prefixes then end
+on chunk boundaries, and a request is chunked as it would be without a cache.
+Zero processes each prompt in one pass and disables prompt-cache reuse.
+
 Use `serve --verbose` (or `-v`) to log one JSON record to stderr for each
 generation that returns token statistics, including streaming requests. The
 record includes the completion ID, model, finish reason, and generation time.
