@@ -192,6 +192,11 @@ where
     )
     .map_err(|failure| match failure {
         exchange::StepFailure::Report(error) => error,
+        exchange::StepFailure::Undelivered { own, communication } => {
+            N::preparation_error(oi_kit_inference_core::BackendFailure::classified(
+                oi_kit_inference_core::backend::UndeliveredSamplingFailure::new(own, communication),
+            ))
+        }
     })
 }
 

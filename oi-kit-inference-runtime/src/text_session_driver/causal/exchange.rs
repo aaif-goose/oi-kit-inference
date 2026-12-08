@@ -1,6 +1,8 @@
 //! One member's part in a partition's exchange of a sampled token.
 
-use oi_kit_inference_core::backend::SampledTokenContribution as Contribution;
+use oi_kit_inference_core::backend::{
+    SampledTokenContribution as Contribution, SampledTokenFailure,
+};
 use oi_kit_inference_nn::ClassifiedError;
 
 /// Failure of one member's sampling step.
@@ -8,6 +10,14 @@ use oi_kit_inference_nn::ClassifiedError;
 pub(super) enum StepFailure<E> {
     /// The error this member reports.
     Report(E),
+    /// This member failed before the exchange, and the exchange that was
+    /// to carry its failure to the other members failed as well.
+    Undelivered {
+        /// This member's own failure.
+        own: E,
+        /// The exchange's failure, as the sampling completion returned it.
+        communication: E,
+    },
 }
 
 /// Runs one member's sampling step on a partition: the sampling member
@@ -16,6 +26,10 @@ pub(super) enum StepFailure<E> {
 ///
 /// `samples` tells whether this member is the sampling rank. A receiving
 /// member passes the token it received to `received` before `finish`.
+///
+/// A member whose selection failed reports that failure when the exchange
+/// delivered it, and [`StepFailure::Undelivered`] when the exchange itself
+/// failed, so a fenced communication authority is never hidden behind it.
 pub(super) fn sample_and_exchange<S, E, Scope, T>(
     setup: Result<Scope, E>,
     samples: bool,
@@ -25,7 +39,7 @@ pub(super) fn sample_and_exchange<S, E, Scope, T>(
     finish: impl FnOnce(Scope, Result<S, E>) -> Result<T, E>,
 ) -> Result<T, StepFailure<E>>
 where
-    E: ClassifiedError,
+    E: ClassifiedError + std::error::Error + 'static,
 {
     let scope = setup.map_err(StepFailure::Report)?;
     let (contribution, failure) = match samples.then(sample) {
@@ -34,15 +48,34 @@ where
         Some(Err(error)) => (Contribution::Failed(error.failure_kind()), Some(error)),
     };
     let exchanged = exchange(contribution);
-    let token = match failure {
-        Some(error) => Err(error),
-        None => exchanged.inspect(|token| {
+    let token = match (failure, exchanged) {
+        (Some(own), Err(communication)) if !delivered(&communication) => {
+            return Err(match finish(scope, Err(communication)) {
+                Err(communication) => StepFailure::Undelivered { own, communication },
+                Ok(_) => StepFailure::Report(own),
+            });
+        }
+        (Some(own), _) => Err(own),
+        (None, exchanged) => exchanged.inspect(|token| {
             if !samples {
                 received(token);
             }
         }),
     };
     finish(scope, token).map_err(StepFailure::Report)
+}
+
+/// Whether an exchange's failure is a member's failure that the exchange
+/// delivered, rather than a failure of the exchange itself.
+fn delivered(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(error);
+    while let Some(current) = source {
+        if current.is::<SampledTokenFailure>() {
+            return true;
+        }
+        source = current.source();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -254,5 +287,37 @@ mod tests {
         assert_eq!(sampler.kind(), Kind::InvalidInput);
         assert_eq!(sampled_token_failure(sampler), None, "{sampler}");
         assert_eq!(outcomes[0].received, None);
+    }
+
+    #[test]
+    fn undelivered_selection_failure_surfaces_the_communication_error() {
+        let sampling = Member {
+            setup: None,
+            selection: Err(Kind::InvalidInput),
+        };
+        let outcome = run_member(&FakeExchange::default(), SAMPLING, sampling, |_, _, _| {
+            Err(failure(Kind::InvalidSession, "broadcast timed out"))
+        });
+        let Err(StepFailure::Undelivered { own, communication }) = &outcome.result else {
+            panic!(
+                "expected the communication failure, got {:?}",
+                outcome.result.as_ref().map(|_| ())
+            );
+        };
+        assert_eq!(own.kind(), Kind::InvalidInput, "{own}");
+        assert_eq!(
+            communication.kind(),
+            Kind::InvalidSession,
+            "{communication}"
+        );
+        // The completion sees the failed exchange, not a settled selection
+        // failure, so a backend keeps its unresolved work fenced.
+        let finished = outcome.finished.expect("the scope is finished");
+        assert!(
+            finished
+                .as_ref()
+                .is_err_and(|error| error.contains("broadcast timed out")),
+            "{finished:?}"
+        );
     }
 }
