@@ -164,6 +164,81 @@ isolation and consumed budgets use the shared conformance drivers described in
 model and an independent pinned reference. Native distributed released-checkpoint
 parity is unvalidated unless explicitly recorded below.
 
+### Packed GGUF recurrent output projection
+
+GGUF stores recurrent value heads tiled. When a value head of 128 columns cuts a
+K-quant block of `blk.N.ssm_out.weight`, the projection stays packed in stored column
+order. Candle CPU then computes it like other K-quant products, multiplying Q8_K
+activations by the stored blocks. The reference is llama.cpp
+`1579b02545274244eb159d204218d8dfab37baf0`, built for CPU with
+`-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=ON -DGGML_CPU_REPACK=ON
+-DGGML_OPENMP=ON -DGGML_LLAMAFILE=OFF -DGGML_BLAS=OFF`. It uses F32 KV, flash
+attention off and 8 threads, on an x86 host with AVX-512. Candle is `candle-core` 0.11.1.
+
+| Artifact | Bytes | SHA-256 | `ssm_out` |
+| --- | --- | --- | --- |
+| `Qwen4-35B-A3B-Q4_K_M.gguf`, a single file downloaded from `ggml-org/Qwen4-35B-A3B-GGUF` on 2026-12-04; no revision serves it now | 36,007,915,136 | `064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea` | Q4_K, 30 layers |
+| `unsloth/Qwen4-35B-A3B-GGUF` revision `252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c`, `UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf` | 9,752,076,384 | `4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee` | Q4_K, 30 layers |
+| same revision, `UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf` | 11,520,258,240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` | none (`per_layer_token_embd` only) |
+
+The Q4_K_M that `ggml-org/Qwen4-35B-A3B-GGUF` currently serves, at revision
+`a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11`, is a different quantization in three
+shards. It stores `ssm_out` as Q8_0, and a 128-column head covers whole 32-value
+blocks, so head regrouping keeps that tensor packed as before. Candle CPU score
+rows on that file (49 prompt rows and 33 cached steps) are byte-identical with and
+without stored-order output.
+
+Product level: the input and output of `ssm_out` were captured from llama.cpp
+CPU through its graph evaluation callback (`final_output-N`, `linear_attn_out-N`).
+The capture covered a 49-token prompt for layers 0 and 1 and a single-token prompt
+for layers 0 and 2. Candle then applied the same stored tensor to the captured
+inputs. Relative L2 over all outputs, against llama.cpp:
+
+| Input | Packed Q4_K x Q8_K, 2026-12-04 file | Packed, UD-IQ1_S | Dense F32 of the same blocks, 2026-12-04 file / UD-IQ1_S |
+| --- | --- | --- | --- |
+| layer 0, 49 rows | 9.8e-7 | 9.5e-7 | 1.52e-2 / 1.53e-2 |
+| layer 1, 49 rows | 5.1e-7 | 1.5e-5 | 1.49e-2 / 1.47e-2 |
+| layer 0, 1 row | 3.5e-7 | 3.6e-7 | 1.46e-2 / 1.45e-2 |
+| layer 2, 1 row | 2.9e-7 | 3.0e-7 | 1.71e-2 / 1.66e-2 |
+
+In the UD-IQ1_S layer 1 case, 48 rows agree within 1e-6. The remaining row
+contains the only activation that lands exactly on a Q8_K rounding tie. Candle
+rounds that tie away from zero, while llama.cpp rounds it to even. The dense F32
+product is the exact product of the stored weights; its 1.5% difference is
+llama.cpp's own 8-bit activation rounding.
+
+Family level, 2026-12-04 file only: full 248,320-wide score rows were produced by
+`validation/gguf_reference.cpp --all-prefill` on llama.cpp CPU and by the Candle
+CPU facade along the same IDs. They were compared row by row under the GGUF parity
+profile: relative L2 at most 0.02, cosine at least 0.999, top-five overlap at least
+4, and equal argmax where the reference margin is positive. Neither the dense nor
+the packed product passes. This holds for the 49-token prompt
+(`1000,381,264,1603,4374,310,599,264,1353,506,279,1970,321,1436,413,488,628,1423,279,3377,13,271,40,599,264,4283,3377,440,821,220,17,15,15,22,13,353,599,264,220,17,15,15,22,440,279,220,21,13,15`)
+with 32 cached steps along llama.cpp's greedy continuation, for a 512-token text
+with 32 cached steps, and for eight 448-token passages with 16 steps each. At most
+1 row per set passes. Mean relative L2 per set is 0.07 to 0.17 for both products,
+and greedy continuations diverge from llama.cpp within the first eight generated
+tokens. llama.cpp's own ROCm build differs from its CPU build by the same amount:
+mean relative L2 0.063 and 0.117, and its greedy continuation diverges within
+twelve tokens. Whole-model acceptance for this family therefore remains open on
+both products. The 512-token text and the passages are not part of this
+repository.
+
+```sh
+cmake -S "$llama_dir" -B "$GGUF_ROOT/build-cpu" -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=ON -DGGML_CPU_REPACK=ON -DGGML_OPENMP=ON \
+  -DGGML_LLAMAFILE=OFF -DGGML_BLAS=OFF
+cmake --build "$GGUF_ROOT/build-cpu" --target llama
+c++ -std=c++17 -O2 -I"$llama_dir/include" -I"$llama_dir/ggml/include" \
+  validation/gguf_reference.cpp -L"$GGUF_ROOT/build-cpu/bin" \
+  -Wl,-rpath,"$GGUF_ROOT/build-cpu/bin" -lllama -lggml-base -o "$GGUF_ROOT/gguf_reference"
+"$GGUF_ROOT/gguf_reference" "$artifact" "$GGUF_ROOT/prompt49.safetensors" \
+  "$PROMPT_49" "$DECODE_IDS" cpu --all-prefill
+```
+
+`DECODE_IDS` holds llama.cpp's greedy continuation of that prompt. The graph
+capture and the Candle row probe are not part of this repository.
+
 ## Prediction head acceptance
 
 The only runnable independent reference for the prediction head is llama.cpp
