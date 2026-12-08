@@ -312,7 +312,10 @@ fn target_schedule(
             } else {
                 4
             } as usize;
-            (0..declared).map(|i| (i + 1) % interval != 0).collect()
+            // Trailing prediction blocks are indexed layers.
+            (0..declared)
+                .map(|i| i < declared - predicted && (i + 1) % interval != 0)
+                .collect()
         }
     };
     let ratios = f.integers("attention.compress_ratios", declared)?;

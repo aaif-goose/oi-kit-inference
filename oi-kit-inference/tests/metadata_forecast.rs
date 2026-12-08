@@ -792,6 +792,60 @@ impl PreparationMechanismProvider for Qwen4Mechanisms {
     }
 }
 
+/// A copy of the GGUF file at `path` without the metadata key `key`.
+fn gguf_without_key(path: &std::path::Path, key: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let mut reader = oi_kit_inference_gguf::Reader::open(path).unwrap();
+    let mut metadata = reader.metadata().clone();
+    assert!(metadata.remove(key).is_some(), "{key} is not declared");
+    let tensors = reader.tensors().to_vec();
+    let data = tensors
+        .iter()
+        .map(|tensor| reader.read_raw(tensor).unwrap())
+        .collect::<Vec<_>>();
+    let inputs = tensors
+        .iter()
+        .zip(&data)
+        .map(|(tensor, data)| oi_kit_inference_gguf::TensorInput {
+            name: &tensor.name,
+            dimensions: &tensor.dimensions,
+            ggml_type: tensor.ggml_type,
+            data,
+        })
+        .collect::<Vec<_>>();
+    let root = tempfile::tempdir().unwrap();
+    let copy = root.path().join("model.gguf");
+    oi_kit_inference_gguf::Writer::default()
+        .write(std::fs::File::create(&copy).unwrap(), &metadata, &inputs)
+        .unwrap();
+    (root, copy)
+}
+
+/// Without `recurrent_layers` the full-attention interval schedules the
+/// target layers only; trailing prediction blocks stay indexed, as in the
+/// pinned llama.cpp schedule.
+#[test]
+fn qwen4_gguf_interval_schedules_admit_an_embedded_head() {
+    let request = NormalizedLoadRequest::default();
+    for head in [Qwen4Head::None, Qwen4Head::Embedded] {
+        let (_root, declared, _) = qwen4_gguf_fixture(head);
+        let (_copy_root, interval) =
+            gguf_without_key(&declared, "qwen4exp.attention.recurrent_layers");
+        let inspect = |path: &std::path::Path| {
+            oi_kit_inference_architectures::inspect_model(path, &request, &Qwen4Mechanisms, MEDIA)
+        };
+        let (declared, interval) = (inspect(&declared), inspect(&interval));
+        assert!(
+            interval.report().is_loadable(),
+            "{:?}",
+            interval.report().issues
+        );
+        assert_eq!(
+            interval.report().resources.materialized_parameter_bytes,
+            declared.report().resources.materialized_parameter_bytes
+        );
+    }
+}
+
 /// Shapes of a qwen4exp GGUF: the plain target, the target with its
 /// prediction head embedded, and a head-only file.
 #[derive(Clone, Copy, PartialEq, Eq)]
