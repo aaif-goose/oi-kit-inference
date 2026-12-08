@@ -206,6 +206,72 @@ RAYON_NUM_THREADS=16 cargo run --release -p oi-kit-inference --no-default-featur
   --example candle_gguf_reference -- --all-prefill "$artifact" "$scores"
 ```
 
+### First divergence on the original Q4_K control
+
+On arm64 CPU, all 40,960 F32 values in the five prompt tokens' four residual
+streams agree bit for bit after embedding lookup and again after the first
+grouped RMS normalization. The first difference is the layer-zero attention
+hyperconnection projection, before SiLU, sigmoid, recurrent state or expert
+selection. Its GGUF tensor, `blk.0.hc_attn_down_inject.weight`, contains 256
+down-projection rows and four injection rows of 8,192 BF16 weights each.
+
+The normalized input `X` is independently reproducible from the file. Decode
+the five Q4_K embedding rows, scale each row by `1 / sqrt(mean(row²) + 1e-6)`,
+and multiply each copy by its 2,048 entries from `blk.0.hc_attn_norm.weight`.
+Flattening the four streams reproduces the captured F32 input bit for bit.
+The table uses the stored BF16 weight rows, a float64 dot product and one F32
+result rounding after division by four. Relative L2 covers all 1,300 outputs.
+
+| Input to the dot product | First scaled down value | First scaled injection value | Relative L2 vs Candle CPU | Relative L2 vs llama.cpp CPU |
+| --- | ---: | ---: | ---: | ---: |
+| F32 `X` | −6.6966653 | −34.014626 | 4.00e−7 | 3.74e−4 |
+| `X` rounded to nearest-even BF16 | −6.695918 | −33.985134 | 3.74e−4 | 0 (bit-exact) |
+
+Candle widens the stored BF16 weights and preserves the F32 activation. The
+pinned ggml CPU kernel packs the activation into its weight-specific dot
+operand type, BF16 here. The control file declares no activation precision for
+this projection. The model equation applies a linear projection to the
+normalized streams. [Model equation](https://github.com/huggingface/transformers/blob/27166ea03f12c940f23176a904ab1d2ff1a3dcbb/src/transformers/models/qwen4_exp/modular_qwen4_exp.py#L531-L559) · [ggml CPU dot types](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/ggml/src/ggml-cpu/ggml-cpu.c#L404-L409)
+
+Two interventions isolate the policy. Rounding the hyperconnection inputs on
+Candle reproduces all 1,300 reference values exactly. A llama.cpp CPU
+BF16-weight × F32-input dot prototype reproduces the unrounded calculation
+exactly. Changing that kernel alone in llama.cpp moves its own final score
+rows by up to 0.15162 relative L2 in prefill and 0.14855 in decode against the
+stock build, with the same GGUF and forced token IDs.
+
+The recurrent output projection, `blk.0.ssm_out.weight`, introduces a separate
+difference. Replaying each engine's own layer-zero inputs against the decoded
+Q4_K weights gives 4.88e−7 relative L2 for Candle with F32 inputs and 1.86e−7
+for llama.cpp with Q8_K-rounded inputs. Using the other input precision gives
+about 0.0145 on each engine. At the third prompt token the resulting inputs to
+the first F32 expert router already select different eighth experts in a
+float64 replay, 116 on Candle and 117 on llama.cpp.
+
+| Candle CPU arithmetic on the control | Maximum prefill relative L2 vs stock llama.cpp | Maximum decode relative L2 | Top-one matches |
+| --- | ---: | ---: | ---: |
+| Default | 0.12425 | 0.15739 | 8/9 |
+| Round hyperconnection projection inputs | 0.12082 | 0.15187 | 7/9 |
+| Keep recurrent output weights packed in stored head order | 0.14859 | 0.14929 | 7/9 |
+| Apply both | 0.09806 | 0.17635 | 8/9 |
+| Packed recurrent output and rounded inputs for all dense BF16 projections | 0.11965 | 0.14662 | 8/9 |
+| Also round the input to the BF16 per-layer embedding convolution | 0.12152 | 0.14608 | 8/9 |
+
+These comparisons use identical tokens and the same acceptance thresholds as
+above. All nine rows exceed 0.02 in each comparison. The stored-head-order
+measurements use the packed recurrent projection at commit
+[`5b4b836a`](https://github.com/aaif-goose/oi-kit-inference/pull/180/commits/5b4b836ad1f2d150897f3e1a0e4043ef1d0a8280).
+
+The last two controls agree with stock llama.cpp to 2.20e−7 relative L2
+at the layer-zero feed-forward output. The per-layer embedding lookup in
+layer one is bit-exact. Rounding the convolution input reduces its output
+error from 0.00101 to 3.26e−8 and the layer-one attention output error to
+2.85e−7. Differences accumulate again in the feed-forward path. Some normalized
+F32 values fall on opposite sides of a BF16 rounding boundary. The layer-one
+feed-forward output differs by 0.00201 even though the router replay selects
+the same eight experts for each prompt position. Whole-model score parity
+remains open.
+
 ## Resident GGUF decode measurement
 
 An M5 Max with 128 GiB unified memory runs
