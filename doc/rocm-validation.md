@@ -244,9 +244,10 @@ loading admits, on both cards with both SDKs.
   GGUF files with IQ, MXFP4 or NVFP4 tensors are refused (see the backend
   README); only the refusal is checked, on a SmolLM2-135M file with IQ4_NL
   projections in all three weight residency modes.
-- Failure kinds through the facade: of the failures inside a forward,
-  only a device out-of-memory during prefill was provoked; it reaches
-  facade callers as `ResourceExhausted` (see the backend README).
+- Failure kinds through the facade: only device out-of-memory was
+  provoked, inside a forward (during prefill) and while a model loads
+  (weights placed on a filled card, resident and host-layerwise); both
+  reach facade callers as `ResourceExhausted` (see the backend README).
 - hipBLASLt can end the process if device memory is taken between the
   backend's free-memory check and handle creation (see the backend
   README); this window is not exercised.
