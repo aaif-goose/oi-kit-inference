@@ -80,7 +80,7 @@ score dumps for every checkpoint and SDK.
 
 | Checkpoint | SDK | Rows | Max abs | Max rel L2 | Mean rel L2 | Min cosine | Min top-5 | Argmax equal | Rows within limits | Tokens equal |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| SmolLM2-135M BF16 | 10.2.0 | 40 | 1.16 | 0.113 | 0.0311 | 0.993787 | 4 | 38/40 | 17/40 | yes |
+| SmolLM2-135M BF16 | 10.2.0 | 40 | 1.09 | 0.174 | 0.0318 | 0.985874 | 4 | 38/40 | 14/40 | yes |
 | SmolLM2-135M BF16 | 7.14.0 | 40 | 1.27 | 0.0728 | 0.0288 | 0.997795 | 4 | 37/40 | 14/40 | yes |
 | SmolLM2-135M F32 | 10.2.0 | 40 | 0.000147 | 1.30e-05 | 3.70e-06 | 1.000000 | 5 | 40/40 | 40/40 | yes |
 | SmolLM2-135M F32 | 7.14.0 | 40 | 0.000132 | 8.59e-06 | 2.50e-06 | 1.000000 | 5 | 40/40 | 40/40 | yes |
@@ -90,8 +90,8 @@ score dumps for every checkpoint and SDK.
 | SmolLM2-135M Q4_K_M | 7.14.0 | 40 | 2.01 | 0.153 | 0.0551 | 0.988973 | 3 | 37/40 | 3/40 | yes |
 | Qwen3-0.6B Q4_K_M | 10.2.0 | 18 | 2.64 | 0.171 | 0.0891 | 0.986039 | 4 | 17/18 | 0/18 | yes |
 | Qwen3-0.6B Q4_K_M | 7.14.0 | 18 | 2.64 | 0.171 | 0.0891 | 0.986039 | 4 | 17/18 | 0/18 | yes |
-| MiniCPM5-1B BF16 | 10.2.0 | 30 | 0.453 | 0.0357 | 0.0165 | 0.999453 | 4 | 28/30 | 22/30 | yes |
-| MiniCPM5-1B BF16 | 7.14.0 | 30 | 0.406 | 0.0436 | 0.0175 | 0.999420 | 4 | 29/30 | 21/30 | yes |
+| MiniCPM5-1B BF16 | 10.2.0 | 30 | 0.391 | 0.0337 | 0.0152 | 0.999473 | 4 | 30/30 | 24/30 | yes |
+| MiniCPM5-1B BF16 | 7.14.0 | 30 | 0.414 | 0.0354 | 0.0142 | 0.999427 | 4 | 29/30 | 26/30 | yes |
 | MiniCPM5-1B F32 | 10.2.0 | 30 | 8.61e-05 | 7.25e-06 | 2.54e-06 | 1.000000 | 5 | 30/30 | 30/30 | yes |
 | MiniCPM5-1B F32 | 7.14.0 | 30 | 0.000122 | 1.09e-05 | 3.33e-06 | 1.000000 | 5 | 30/30 | 30/30 | yes |
 
@@ -115,10 +115,10 @@ sequence:
 
 | Model | SDK | Rows | Candle BF16 mean rel L2 | ROCm BF16 mean rel L2 | Ratio | Rows with F32 margin above two BF16 steps | ROCm argmax equal there |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| SmolLM2-135M | 10.2.0 | 40 | 0.0272 | 0.0329 | 1.21 | 34 | 34/34 |
-| SmolLM2-135M | 7.14.0 | 40 | 0.0272 | 0.0309 | 1.14 | 34 | 34/34 |
-| MiniCPM5-1B | 10.2.0 | 30 | 0.0124 | 0.0113 | 0.91 | 28 | 28/28 |
-| MiniCPM5-1B | 7.14.0 | 30 | 0.0124 | 0.0139 | 1.12 | 28 | 28/28 |
+| SmolLM2-135M | 10.2.0 | 40 | 0.0272 | 0.0353 | 1.30 | 34 | 34/34 |
+| SmolLM2-135M | 7.14.0 | 40 | 0.0272 | 0.0312 | 1.15 | 34 | 34/34 |
+| MiniCPM5-1B | 10.2.0 | 30 | 0.0124 | 0.0122 | 0.99 | 28 | 28/28 |
+| MiniCPM5-1B | 7.14.0 | 30 | 0.0124 | 0.0114 | 0.92 | 28 | 28/28 |
 
 Relative error of every decoder layer's output (the residual stream after
 the feed-forward block) over the prefill, ROCm BF16 and Candle BF16 each
@@ -128,10 +128,10 @@ inputs, outputs and residuals):
 
 | Model | SDK | Layers | Largest layer-output ratio | Mean layer-output ratio | Largest ratio at any point |
 | --- | --- | ---: | ---: | ---: | --- |
-| SmolLM2-135M | 10.2.0 | 30 | 1.016 | 0.989 | `model.layers.23.attention.output` 1.45 |
+| SmolLM2-135M | 10.2.0 | 30 | 1.020 | 0.989 | `model.layers.23.attention.output` 1.47 |
 | SmolLM2-135M | 7.14.0 | 30 | 7.338 | 2.138 | `model.layers.11.feed_forward.residual` 7.34 |
-| MiniCPM5-1B | 10.2.0 | 24 | 1.003 | 0.979 | `model.layers.2.feed_forward.output` 1.01 |
-| MiniCPM5-1B | 7.14.0 | 24 | 1.002 | 0.977 | `logits` 1.21 |
+| MiniCPM5-1B | 10.2.0 | 24 | 1.002 | 0.981 | `logits` 1.06 |
+| MiniCPM5-1B | 7.14.0 | 24 | 1.002 | 0.975 | `model.layers.5.feed_forward.residual` 1.00 |
 
 The proposed mean score-row limit (at most 1.5 times Candle's error) and
 the argmax rule hold on both models with both SDKs. The proposed
@@ -140,7 +140,7 @@ output of MiniCPM5-1B with both SDKs and of SmolLM2-135M with SDK 10.2.0,
 but not for SmolLM2-135M with SDK 7.14.0: from layer 11 on, Candle's BF16
 layer outputs come within 7e-4 to 9e-3 of the F32 model while ROCm's stay
 near 5e-3 to 6.5e-2, ratios of 1.27 to 7.3 for layers 11 to 29 (and
-1.10 at layer 3); the logits' ratio is 1.25. Single intermediate points
+1.10 at layer 3); the logits' ratio is 1.28. Single intermediate points
 also exceed 1.1 where Candle's own error is small. The per-layer limit is
 therefore not met as proposed, and none of the three derived limits is
 used as a gate.
@@ -168,10 +168,10 @@ prefill):
 
 | Layer | ROCm BF16, SDK 10.2.0 | ROCm BF16, SDK 7.14.0 | Candle BF16 |
 | ---: | ---: | ---: | ---: |
-| 10 | 10.4 | 10.3 | 12.2 |
-| 11 | 16.8 | 131.8 | 18.0 |
-| 20 | 110.5 | 235.2 | 110.5 |
-| 29 | 358.9 | 449.1 | 353.9 |
+| 10 | 10.5 | 10.3 | 12.2 |
+| 11 | 16.9 | 131.8 | 18.0 |
+| 20 | 110.4 | 235.2 | 110.5 |
+| 29 | 358.6 | 449.3 | 353.9 |
 
 ## Execution control
 
@@ -209,7 +209,7 @@ Decoder layers and caches are also compared with Candle on generated and
 released inputs: when each of SmolLM2's 30 layers receives Candle's input
 of that layer, through 64 cached decode steps with resident and with
 16-position paged caches, every layer output stays within relative L2
-`1.55e-3` and cosine `0.9999988` of Candle's in BF16 and within
+`1.48e-3` and cosine `0.9999989` of Candle's in BF16 and within
 `4.3e-7` relative L2 in F32, on both cards with both SDKs. Randomised
 programs of tensor operations, operators, decoder layers, checkpoint
 recipes, activation captures and interventions, cache operations and
