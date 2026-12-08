@@ -445,6 +445,30 @@ pub struct PinnedBuffer {
     uses: Uses,
 }
 
+/// The number of `T` in `len` bytes at `address`, or an error when `T` is
+/// zero-sized, `address` is not aligned for `T` or `len` is not a multiple
+/// of its size.
+fn element_count<T: Pod>(address: usize, len: usize) -> Result<usize> {
+    let size = std::mem::size_of::<T>();
+    if size == 0 {
+        return Err(Error::InvalidArgument(
+            "pinned buffers have no view of zero-sized elements".into(),
+        ));
+    }
+    if !address.is_multiple_of(std::mem::align_of::<T>()) {
+        return Err(Error::InvalidArgument(format!(
+            "pinned buffer at {address:#x} is not aligned to the {}-byte alignment of the element",
+            std::mem::align_of::<T>()
+        )));
+    }
+    if !len.is_multiple_of(size) {
+        return Err(Error::InvalidArgument(
+            "pinned buffer length is not a multiple of the element size".into(),
+        ));
+    }
+    Ok(len / size)
+}
+
 impl PinnedBuffer {
     /// Allocates `len` zero-initialized bytes of pinned memory, accessible
     /// from `device`.
@@ -489,35 +513,24 @@ impl PinnedBuffer {
         Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) })
     }
 
-    /// The contents as elements of `T`; `len` must be a multiple of its size.
+    /// The contents as elements of `T`. `T` must not be zero-sized, the
+    /// buffer must be aligned for it and `len` must be a multiple of its
+    /// size.
     pub fn as_elements<T: Pod>(&self) -> Result<&[T]> {
         let bytes = self.as_slice()?;
-        let size = std::mem::size_of::<T>();
-        if bytes.len() % size != 0 {
-            return Err(Error::InvalidArgument(
-                "pinned buffer length is not a multiple of the element size".into(),
-            ));
-        }
-        // SAFETY: `hipHostMalloc` returns page-aligned memory and `T: Pod`
-        // accepts every bit pattern.
-        Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / size) })
+        let count = element_count::<T>(bytes.as_ptr() as usize, bytes.len())?;
+        // SAFETY: `element_count` checked that the bytes are aligned for `T`
+        // and hold `count` whole elements, and `T: Pod` accepts every bit
+        // pattern.
+        Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), count) })
     }
 
     /// Mutable element view, see [`Self::as_elements`].
     pub fn as_elements_mut<T: Pod>(&mut self) -> Result<&mut [T]> {
         let bytes = self.as_mut_slice()?;
-        let size = std::mem::size_of::<T>();
-        if bytes.len() % size != 0 {
-            return Err(Error::InvalidArgument(
-                "pinned buffer length is not a multiple of the element size".into(),
-            ));
-        }
+        let count = element_count::<T>(bytes.as_ptr() as usize, bytes.len())?;
         // SAFETY: as in `as_elements`.
-        Ok(
-            unsafe {
-                std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len() / size)
-            },
-        )
+        Ok(unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), count) })
     }
 
     fn range(&self, offset: usize, bytes: usize) -> Result<usize> {
