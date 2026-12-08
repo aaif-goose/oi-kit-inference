@@ -206,9 +206,12 @@ impl ResourceOperation {
         })
     }
 
+    /// With `allow_preservation`, an error whose owner proved that model
+    /// state was preserved retires the scope without poisoning the session.
     pub(crate) fn finish<T>(
         mut self,
         result: Result<T, Error>,
+        allow_preservation: bool,
     ) -> Result<(T, Recovery<ScopeRetention>), Error> {
         let recovery = self.recovery.as_mut().expect("live resource operation");
         recovery.seal();
@@ -221,7 +224,18 @@ impl ResourceOperation {
                 "native resource operation failed or is unobservable".into(),
             ));
         }
-        Ok((result?, self.recovery.take().unwrap()))
+        let value = match result {
+            Err(error) if allow_preservation && error.model_state_preserved() => {
+                // As for a model call that preserved its state: the node
+                // retires without blocking, its ticket keeps the owner's
+                // lease until it settles, and a later failed or blocked
+                // observation still poisons the owner.
+                self.recovery.take();
+                return Err(error);
+            }
+            result => result?,
+        };
+        Ok((value, self.recovery.take().unwrap()))
     }
 }
 

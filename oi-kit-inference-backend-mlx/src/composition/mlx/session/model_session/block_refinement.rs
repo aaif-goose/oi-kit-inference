@@ -124,7 +124,7 @@ impl<Dispatch> TextRefinementNative for MlxBackend<'_, Dispatch> {
     ) -> Result<Submission<P, MlxTextCompletion>, Error> {
         let completed =
             result.and_then(|(output, root)| Ok((output, MlxCompletion::submission(root)?)));
-        let ((output, tail), recovery) = scope.finish(completed)?;
+        let ((output, tail), recovery) = scope.finish(completed, false)?;
         Ok(Submission {
             output,
             completion: MlxTextCompletion::submitted(
