@@ -146,6 +146,17 @@ Set `--prompt-cache-bytes BYTES` to override the ceiling, or zero to disable
 reuse. Manual planning uses a 256 MiB fallback. Use
 `--speculative-draft-tokens 0` to select target-only generation.
 
+By default the server sizes prefill chunks automatically. On backends that
+use free memory for sizing, boundaries can vary between requests. For
+target-only generation that supports chunking, a positive
+`--prefill-chunk-size TOKENS` sets the same limit as the text command.
+Cached prefixes then end on chunk boundaries. Speculative generation
+chooses its own prefix boundaries independently of this limit.
+
+`--prefill-chunk-size 0` removes the caller's chunk limit and disables both
+target-only and speculative prompt caches, even with an explicit
+`--prompt-cache-bytes` budget. Architecture-required limits still apply.
+
 Use `serve --verbose` (or `-v`) to log one JSON record to stderr for each
 generation that returns token statistics, including streaming requests. The
 record includes the completion ID, model, finish reason, and generation time.

@@ -31,7 +31,7 @@ use oi_kit_inference::{
         forecast_model_residency_for_admission, forecast_request_memory_for_admission,
         BackendInspection, GenerationForecastError, GenerationForecastOptions,
         GenerationMemoryOptions, GenerationOutput, MemoryAdmissionCapacity, MemoryFit,
-        PlannedModel, PreparedChatError, SpeculativeForecastSession,
+        PlannedModel, PrefillChunkPolicy, PreparedChatError, SpeculativeForecastSession,
     },
     runtime::speculative::SpeculativeBatchBackend,
 };
@@ -77,6 +77,10 @@ pub(super) struct Args {
     /// Maximum completion tokens allowed per request, also used when omitted.
     #[arg(long, default_value = "1024")]
     max_completion_tokens: NonZeroUsize,
+    /// Maximum tokens per eligible target-only prefill pass. Omit for automatic sizing.
+    /// Zero removes the caller's limit and disables all prompt-cache reuse.
+    #[arg(long, value_name = "TOKENS")]
+    prefill_chunk_size: Option<usize>,
     /// Log per-generation token rates, prompt cache usage, and memory to stderr.
     #[arg(short, long)]
     verbose: bool,
@@ -154,6 +158,7 @@ fn prompt_cache_budget(
 
 pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
     let mut planning = args.planning;
+    let prefill = super::prefill_chunk_policy(args.prefill_chunk_size, 0);
     if planning.no_auto {
         planning.auto = None;
     }
@@ -223,13 +228,17 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                         &model.path,
                     )?,
                 };
-                let budget = prompt_cache_budget(
-                    &factory,
-                    &selected.execution_plan,
-                    selected.automatic_report.as_ref(),
-                    &inspection,
-                    args.prompt_cache_bytes,
-                );
+                let budget = if prefill == PrefillChunkPolicy::Unchunked {
+                    (0, "disabled by --prefill-chunk-size 0")
+                } else {
+                    prompt_cache_budget(
+                        &factory,
+                        &selected.execution_plan,
+                        selected.automatic_report.as_ref(),
+                        &inspection,
+                        args.prompt_cache_bytes,
+                    )
+                };
                 Ok(Some((selected, inspection, budget)))
             };
             if planning.auto != Some(super::AutoMode::Plan) {
@@ -377,6 +386,7 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                 args.verbose.then_some(&factory),
                 ServerMemory {
                     admission: &admission,
+                    prefill,
                     workers: args.workers,
                     max_completion_tokens: args.max_completion_tokens,
                 },
@@ -683,6 +693,7 @@ struct ResidentModel<'a, B: SpeculativeBatchBackend<S>, S: TextExecutionSession<
 
 struct ServerMemory<'a> {
     admission: &'a Admission,
+    prefill: PrefillChunkPolicy,
     workers: NonZeroUsize,
     max_completion_tokens: NonZeroUsize,
 }
@@ -958,6 +969,7 @@ fn generate<
                 ..Default::default()
             },
             seed: chat.seed.or(defaults.seed).unwrap_or_else(rand::random),
+            prefill: memory.prefill,
             ..Default::default()
         },
         caller_stop_sequences: chat.stop.as_ref().map_or(&[], Stop::sequences),
@@ -1030,7 +1042,8 @@ fn generate<
             if forecast.estimate.fit == MemoryFit::LikelyShortfall {
                 return Err(ApiError::from(AdmissionError::Busy));
             }
-            if forecast.execution.full_pass_reason.is_none()
+            if request.settings.prefill.automatic_reserve_bytes().is_some()
+                && forecast.execution.full_pass_reason.is_none()
                 && forecast.speculative.is_none()
                 && forecast.refinement.is_none()
             {
@@ -1040,8 +1053,7 @@ fn generate<
                     .ok()
                     .and_then(NonZeroUsize::new)
                     .ok_or_else(|| ApiError::internal("invalid forecast prefill chunk"))?;
-                request.settings.prefill =
-                    oi_kit_inference_core::PrefillChunkPolicy::Bounded(chunk);
+                request.settings.prefill = PrefillChunkPolicy::Bounded(chunk);
             }
             let peaks =
                 forecast_request_memory_for_admission(&forecast).map_err(ApiError::internal)?;
