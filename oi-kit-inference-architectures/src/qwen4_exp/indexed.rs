@@ -17,6 +17,34 @@ use oi_kit_inference_runtime::{RuntimeAppendStreams, RuntimeStateComponents};
 mod parameters;
 pub use parameters::IndexedParameters;
 
+const SELECTED_POSITIONS: &str = "attention.selected_positions";
+
+/// The selector publishes the complete block budget plus the incomplete tail,
+/// before the attention kernel narrows its view to the available prefix.
+pub(crate) fn selected_positions_observation(
+    node: &str,
+    path: &str,
+    token_budget: i32,
+    ratio: i32,
+) -> oi_kit_inference_core::ObservationPoint {
+    use oi_kit_inference_core::*;
+    let slots = token_budget as usize + ratio as usize - 1;
+    ObservationPoint {
+        path: format!("{path}.{SELECTED_POSITIONS}"),
+        node_id: node.into(),
+        meaning: "Original causal K/V positions; unused slots contain -1".into(),
+        value_type: ObservationValueType::Tensor,
+        dtype: ObservationDtype::Integer,
+        axes: Some(crate::discovery::sequence_axes("selected_position", slots)),
+        prefill: true,
+        decode: true,
+        requirements: vec![ObservationRequirement::ActivationHooks],
+        position: ObservationPosition::ReadOnly,
+        retained_bytes: None,
+        host_bytes: None,
+    }
+}
+
 /// Complete architecture-owned parameters, state and workspace for an indexed sublayer.
 #[derive(Debug, Clone)]
 pub struct IndexedSublayerSpec {
@@ -219,7 +247,7 @@ impl<B: NeuralBackend> IndexedSublayer<B> {
             state,
             context,
         )?;
-        instrumentation.observe("attention.selected_positions", &selected)?;
+        instrumentation.observe(SELECTED_POSITIONS, &selected)?;
         // QSA packs unique causal positions before its -1 padding. No query in
         // this invocation can use more slots than the entire prefix contains.
         let prefix = offset

@@ -2289,6 +2289,14 @@ fn qwen4_exp(
                 recurrent: true,
                 convolution_width: Some(lexical.convolution.kernel_size as usize),
             });
+            for (suffix, meaning) in crate::qwen4_exp::ple::OBSERVATIONS {
+                g.component_observation(
+                    &id,
+                    format!("{path}.{suffix}"),
+                    meaning,
+                    residual_axes.clone(),
+                );
+            }
             let table = format!("{id}.table");
             g.node(
                 &table,
@@ -2367,18 +2375,37 @@ fn qwen4_exp(
             if suffix == "feed_forward" {
                 let parameters = &feed_forward.feed_forward.parameters;
                 let selection = parameters.routed.selector.selection();
-                g.moe(
+                let mut attributes =
+                    declared_routing(selection, 1).expect("validated Qwen4 routing equation");
+                attributes.shared_expert_width = Some(parameters.shared.gate.output as usize);
+                attributes.shared_expert_gated = Some(true);
+                g.moe(&op, &op_path, attributes, Some(&op_path), hidden);
+                g.routing_control(
                     &op,
                     &op_path,
-                    moe(
-                        parameters.routed.experts.group_count(),
-                        selection.top_k(),
-                        1,
-                        selection.normalize_selected(),
-                        RoutingScoreTransform::Softmax,
-                    ),
-                    None,
-                    hidden,
+                    selection,
+                    1,
+                    parameters.routed.selector.coefficient_scale().is_some(),
+                );
+                // The shared and routed branches consume the same collapsed, normalized input.
+                let input_path = format!("{path}.feed_forward.input");
+                g.component_observation(
+                    &collapse,
+                    input_path.clone(),
+                    "Input to expert routing and evaluation",
+                    axes(hidden),
+                );
+                routed_units::gated(
+                    g,
+                    RoutedUnitSite {
+                        node: &op,
+                        layer,
+                        routing: &op_path,
+                        input: Some(format!("{input_path}.effective")),
+                        normalization: None,
+                        residual_scale: None,
+                    },
+                    Ok(parameters.routed.experts.clone()),
                 );
             } else if recurrent {
                 let MixerParameters::Recurrent(spec) = mixer else {
@@ -2419,6 +2446,13 @@ fn qwen4_exp(
                     positional_encoding: Some(PositionalEncoding::Rotary),
                     ..Default::default()
                 });
+                let positions = crate::qwen4_exp::indexed::selected_positions_observation(
+                    &op,
+                    &path,
+                    c.attention.budget,
+                    c.attention.ratio,
+                );
+                g.push_observation(positions);
                 qwen4_state(
                     g,
                     &op,
@@ -2480,7 +2514,9 @@ fn qwen4_exp(
         media(g, "vision");
     }
     g.partial("Residual and state ownership are described; component decomposition and prediction internals require retained execution specifications");
-    g.catalog_partial("Configuration discovery declares unit boundaries and logits; internal capture and intervention points require retained execution discovery");
+    g.catalog_partial(
+        "Internal recurrent mixer, shared expert, and readout hooks are not fully enumerated",
+    );
 }
 
 fn qwen4_state(g: &mut Builder, owner: &str, label: &str) {
