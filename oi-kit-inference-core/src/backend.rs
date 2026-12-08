@@ -3142,6 +3142,69 @@ impl oi_kit_inference_nn::ClassifiedError for SampledTokenFailure {
     }
 }
 
+/// This member failed before the exchange of a sampled token, and the
+/// exchange that was to carry its failure to the other members failed too.
+///
+/// The exchange's failure is the source and sets the classification, since
+/// the communication authority is fenced by it; this member's own failure is
+/// kept for diagnosis.
+#[derive(Debug)]
+pub struct UndeliveredSamplingFailure {
+    own: Box<dyn std::error::Error + Send + Sync>,
+    communication: Box<dyn std::error::Error + Send + Sync>,
+    kind: crate::BackendFailureKind,
+}
+
+impl UndeliveredSamplingFailure {
+    /// Records this member's failure and the exchange's failure.
+    pub fn new(
+        own: impl std::error::Error + Send + Sync + 'static,
+        communication: impl oi_kit_inference_nn::ClassifiedError
+            + std::error::Error
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self {
+            kind: communication.failure_kind(),
+            own: Box::new(own),
+            communication: Box::new(communication),
+        }
+    }
+
+    /// This member's own failure, which did not reach the other members.
+    pub fn own(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self.own.as_ref()
+    }
+
+    /// The exchange's failure.
+    pub fn communication(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self.communication.as_ref()
+    }
+}
+
+impl std::fmt::Display for UndeliveredSamplingFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the sampled-token exchange failed ({}) after this member's own failure ({})",
+            self.communication, self.own
+        )
+    }
+}
+
+impl std::error::Error for UndeliveredSamplingFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.communication.as_ref())
+    }
+}
+
+impl oi_kit_inference_nn::ClassifiedError for UndeliveredSamplingFailure {
+    fn failure_kind(&self) -> crate::BackendFailureKind {
+        self.kind
+    }
+}
+
 /// Numerical and completion mechanisms for sampling an admitted text submission.
 pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
     /// Native cancellation behavior for an outstanding text submission.
