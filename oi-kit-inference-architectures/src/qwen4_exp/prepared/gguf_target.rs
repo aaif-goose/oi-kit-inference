@@ -30,7 +30,6 @@ impl GgufTargetPlan {
     pub fn conditional_execution_plan_for_load(
         &self,
         request: &oi_kit_inference_runtime::NormalizedLoadRequest,
-        element: oi_kit_inference_nn::TensorElementType,
         support: &impl oi_kit_inference_runtime::RowLookupMechanismSupport,
         vision: VisionPlan,
     ) -> Result<ConditionalHeaderExecutionPlan, TargetLoadError> {
@@ -41,7 +40,7 @@ impl GgufTargetPlan {
         let target_request = request
             .clone()
             .with_media_execution(oi_kit_inference_runtime::MediaLoadRequest::Disabled);
-        let target = self.execution_plan_for_load(&target_request, element, support)?;
+        let target = self.execution_plan_for_load(&target_request, support)?;
         Ok(target
             .with_vision(vision)?
             .with_load_processor(media.processor().clone(), media.processor_budget()))
@@ -217,23 +216,24 @@ impl GgufTargetPlan {
     pub fn execution_plan_for_load(
         &self,
         request: &oi_kit_inference_runtime::NormalizedLoadRequest,
-        element: oi_kit_inference_nn::TensorElementType,
         support: &impl oi_kit_inference_runtime::RowLookupMechanismSupport,
     ) -> Result<TargetPreparationPlan, TargetLoadError> {
-        self.normalize()?
-            .execution_plan_for_load(request, element, support)
+        self.normalize()?.execution_plan_for_load(
+            request,
+            oi_kit_inference_nn::TensorElementType::F32,
+            support,
+        )
     }
 
     /// Retains a normalized TP/PP request through source-free mechanism selection.
     pub fn partition_execution_plan_for_load(
         &self,
         request: &oi_kit_inference_runtime::NormalizedLoadRequest,
-        element: oi_kit_inference_nn::TensorElementType,
         support: &impl oi_kit_inference_runtime::RowLookupMechanismSupport,
     ) -> Result<TargetPartitionExecutionPlan, TargetLoadError> {
         let partition = super::partition_selection::load_partition_request(request)?;
         Ok(self
-            .execution_plan_for_load(request, element, support)?
+            .execution_plan_for_load(request, support)?
             .partition(partition)?)
     }
 

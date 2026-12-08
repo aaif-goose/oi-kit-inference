@@ -273,6 +273,13 @@ impl TargetSpec {
         parameters: declarations::TargetParameters,
     ) -> Result<Self, Error> {
         limits.validate_for_config(&config)?;
+        if parameters.static_parameters.embedding.f32_lookup
+            && limits.element != TensorElementType::F32
+        {
+            return Err(Error::backend(
+                "F32 embedding lookup requires F32 target state",
+            ));
+        }
         if tables.len() != config.ngram.layers.len()
             || tables.keys().any(|l| !config.ngram.layers.contains(l))
         {

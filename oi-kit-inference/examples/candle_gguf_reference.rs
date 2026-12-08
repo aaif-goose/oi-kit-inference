@@ -3,13 +3,15 @@ use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use oi_kit_inference_backend_candle::{CandleBackendFactory, CandleContext, CandleTensor};
 use oi_kit_inference_core::{
-    DevicePlan, ExecutionPlan, InputModality, PreparedInputPart, PreparedInputPayload,
+    BackendFailure, DevicePlan, ExecutionPlan, InputModality, PreparedInputPart,
+    PreparedInputPayload, MODEL_LOGITS_OBSERVATION_PATH,
 };
 use oi_kit_inference_evaluation::compare_checkpoint_logit_rows;
 use oi_kit_inference_nn::Tensor;
 use oi_kit_inference_runtime::text_session_driver::{
     PreparedTextDriver, PreparedTextPrompt, TextPromptView,
 };
+use oi_kit_inference_runtime::ActivationObserver;
 use safetensors::{Dtype, SafeTensors};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -19,6 +21,9 @@ struct Args {
     checkpoint: PathBuf,
     /// Reference scores with the runner's adjacent JSON token manifest.
     reference: PathBuf,
+    /// Compare every prompt position to a reference exported with --all-prefill.
+    #[arg(long)]
+    all_prefill: bool,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +39,22 @@ struct Input {
 struct Output {
     fed_token_ids: Vec<i32>,
     greedy_token_ids: Vec<usize>,
+}
+
+#[derive(Default)]
+struct PrefillLogits(Option<CandleTensor>);
+
+impl ActivationObserver<CandleTensor, BackendFailure> for PrefillLogits {
+    fn wants_tensor(&self, path: &str) -> bool {
+        path == MODEL_LOGITS_OBSERVATION_PATH
+    }
+
+    fn observe(&mut self, path: &str, value: &CandleTensor) -> Result<(), BackendFailure> {
+        if self.wants_tensor(path) {
+            self.0 = Some(value.clone());
+        }
+        Ok(())
+    }
 }
 
 fn main() -> Result<()> {
@@ -68,9 +89,17 @@ fn main() -> Result<()> {
         [],
         [],
     )?];
-    let mut output = runtime
-        .prefill(PreparedTextPrompt::from(TextPromptView::new(&parts)))?
-        .wait()?;
+    let input = PreparedTextPrompt::from(TextPromptView::new(&parts));
+    let mut output = if args.all_prefill {
+        let (backend, session) = runtime.parts_mut();
+        let mut logits = PrefillLogits::default();
+        session
+            .advance_observed_prefill(backend, Ok(input), None, &mut logits)?
+            .wait()?;
+        logits.0
+    } else {
+        runtime.prefill(input)?.wait()?
+    };
     let mut passed = true;
     for (step, &expected_id) in report.output.greedy_token_ids.iter().enumerate() {
         let expected = reference.tensor(if step == 0 {
@@ -99,11 +128,27 @@ fn main() -> Result<()> {
             .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
             .unwrap()
             .0;
-        let scores = expected.data()[reference_row * vocab * 4..(reference_row + 1) * vocab * 4]
+        let compared_rows = if step == 0 && args.all_prefill {
+            ensure!(
+                rows == prompt.len() && actual.len() == rows * vocab,
+                "full prefill scores are required from both engines"
+            );
+            rows
+        } else {
+            1
+        };
+        let end = (reference_row + 1) * vocab;
+        let values = compared_rows * vocab;
+        let scores = expected.data()[(end - values) * 4..end * 4]
             .chunks_exact(4)
             .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
             .collect();
-        let parity = compare_checkpoint_logit_rows(row.to_vec(), scores, 1, vocab)?;
+        let parity = compare_checkpoint_logit_rows(
+            actual[actual.len() - values..].to_vec(),
+            scores,
+            compared_rows,
+            vocab,
+        )?;
         println!(
             "step {step} greedy {id} {}",
             serde_json::to_string(&parity)?

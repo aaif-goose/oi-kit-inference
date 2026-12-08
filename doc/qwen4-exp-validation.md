@@ -5,6 +5,10 @@ Flash-Next is the distinct `ModelKind::Qwen4Exp` family. SafeTensors admission a
 checkpoint recipes, equations, state geometry and parallel plans belong to
 `oi-kit-inference-architectures`. MLX supplies generic native mechanisms and typed binding.
 
+GGUF token lookup emits F32 for dense and quantized vocabulary tables. The target uses
+that activation dtype for its floating state, including partial QSA blocks and summary
+streams. The vocabulary weights retain their admitted encoding.
+
 ## Execution coverage
 
 | Surface | Implementation and evidence |
@@ -43,8 +47,8 @@ Mask, replacement and additive payloads must match the selected shape exactly.
 
 ## Support boundaries
 
-- Full released-checkpoint numerical parity and throughput are unverified. Small fixtures
-  and metadata inspection do not establish released-payload parity or payload hashes.
+- The Candle CPU Q4_K_M score comparisons below exceed the reference tolerances.
+  Released SafeTensors numerical parity remains unverified.
 - Partial-chunk interventions return a typed rejection because mask/replacement payloads
   lack absolute-span projection. Single-invocation interventions are supported.
 - Direct low-level composite calls with one full-request observer reject chunked capture;
@@ -121,10 +125,8 @@ identities and physical sizes, caps every response, and reads only bounded const
 The published BF16/FP8 and GGUF layouts require complete-model prefill score rows
 and several cached decode steps against an independent implementation at the
 revisions above. The CLI route below provides the text probe and common
-comparison engine. No released full-vocabulary acceptance result is recorded
-here for Flash-Next. Text, image/video, embedded prediction and encoded GGUF
-parity remain validation gaps; miniature equations and local rank agreement do
-not establish them.
+comparison engine. The Candle CPU measurements below cover one short GGUF text prompt. Released
+SafeTensors, image/video and embedded prediction score comparisons remain open.
 
 Execution state, controlled advancement, cancellation, speculation, snapshot
 isolation and consumed budgets use the shared conformance drivers described in
@@ -168,6 +170,41 @@ prompt IDs, including a prompt crossing the QSA selection budget for released va
 The MTP reference is the pinned SGLang implementation below. CLI MTP setup has these limits:
 manual `--no-auto` detection uses a projection hook that excludes retained Flash-Next construction, and a GGUF target's matching
 SafeTensors prediction companion has no CLI flag; the public execution plan supports it.
+
+## Candle CPU GGUF embedding precision
+
+The released Q4_K_M control is the single-file checkpoint identified under
+[Q4_K_M automatic residency forecast](#q4_k_m-automatic-residency-forecast).
+The BF16 and F16 variants replace only `token_embd.weight`. The conversion decodes
+the Q4_K blocks with `dequantize_row_q4_K` and rounds the resulting F32 values
+with `ggml_fp32_to_bf16_row` or `ggml_fp32_to_fp16_row`. Each artifact retains
+the original tensor order and metadata, with offsets adjusted for the larger table.
+
+Candle CPU and [llama.cpp at `1579b025`](https://github.com/ggml-org/llama.cpp/tree/1579b02545274244eb159d204218d8dfab37baf0)
+read the same file for each comparison. The five-token prompt crosses the four-token
+QSA block boundary. Greedy generation yields `11751,13,561,6511,314` on all three
+artifacts in both engines. The score comparison covers five prefill positions and
+four cached decode steps, each with 248,320 vocabulary entries.
+
+| Embedding | Artifact SHA-256 | Maximum prefill relative L2 | Maximum decode relative L2 | Minimum cosine | Top-one matches across all nine rows |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Q4_K | `064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea` | 0.12425 | 0.15739 | 0.987545 | 8/9 |
+| BF16 | `0a091d6785dfd65dd770129408100e5444070c95ebabbce92b0d3122ddd0f265` | 0.14762 | 0.12407 | 0.989502 | 8/9 |
+| F16 | `4730525f0ea590b3405cca1eb0fb3d303ed0c90554a9d449bc2d5dfec9aaa835` | 0.12754 | 0.13406 | 0.991441 | 7/9 |
+
+Every row exceeds the repository's 0.02 relative-L2 limit. The minimum top-five
+overlap is 4/5 for each artifact. Top-one disagreements occur at intermediate
+prompt positions. These measurements cover resident text execution on CPU.
+
+Build `validation/gguf_reference.cpp` against the pinned llama.cpp revision with
+the CPU backend and Accelerate enabled. Set `artifact` to each GGUF in turn and
+`scores` to a separate temporary path ending in `.safetensors` for each run.
+
+```sh
+"$GGUF_ROOT/gguf_reference" "$artifact" "$scores" 760,6511,314,9338,369 11751,13,561,6511 cpu --all-prefill
+RAYON_NUM_THREADS=16 cargo run --release -p oi-kit-inference --no-default-features --features candle \
+  --example candle_gguf_reference -- --all-prefill "$artifact" "$scores"
+```
 
 ## Resident GGUF decode measurement
 
