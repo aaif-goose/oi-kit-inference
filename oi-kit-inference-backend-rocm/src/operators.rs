@@ -88,7 +88,9 @@ pub(crate) fn native_projection(
     }
 }
 
-/// [`native_projection`] with a packed weight, whose values are F32.
+/// [`native_projection`] with a packed weight, whose values are F32. The
+/// packed kernels take F32 activations, so an F64 activation, which would
+/// promote the product to F64, is refused rather than narrowed.
 fn packed_native(
     input: &RocmTensor,
     weight: &RocmTensor,
@@ -96,17 +98,12 @@ fn packed_native(
     context: &RocmContext,
 ) -> Result<RocmTensor, Error> {
     require_float(input, "packed projection")?;
-    match promotion(input.dtype(), DType::F32) {
-        Some(DType::F64) => {
-            let product =
-                packed_projection(input, weight, None, context)?.cast_dtype(DType::F64, context)?;
-            match bias {
-                Some(bias) => product.add(bias, context),
-                None => Ok(product),
-            }
-        }
-        _ => packed_projection(input, weight, bias, context),
+    if promotion(input.dtype(), DType::F32) == Some(DType::F64) {
+        return Err(unsupported(
+            "packed GGUF projections take F32 or narrower activations, not F64",
+        ));
     }
+    packed_projection(input, weight, bias, context)
 }
 
 /// Affine projection with dense weights or weights loaded from GGUF blocks.
