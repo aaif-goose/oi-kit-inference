@@ -1,5 +1,8 @@
 use super::*;
-use oi_kit_inference_runtime::execution_topology::TextExecutionTopology;
+use oi_kit_inference_runtime::execution_topology::{
+    FeedForwardTopology, ProjectionTopology, TextExecutionTopology, TextLayerTopology,
+    TokenMixerTopology,
+};
 use oi_kit_inference_runtime::memory_forecast::{
     SpeculativeForecastSession, SpeculativeMemoryProfile,
 };
@@ -13,23 +16,62 @@ use oi_kit_inference_runtime::{
 pub(super) struct EmbeddedFixture;
 
 pub(super) fn topology() -> EmbeddedPredictionTopology {
-    let projection = |name, input, output| {
-        serde_json::json!({
-            "input": input, "output": output, "format": {"kind":"dense"}, "bias":false, "parameter":name,
-        })
+    let projection = |name: &str, input, output| ProjectionTopology {
+        input,
+        output,
+        format: oi_kit_inference_checkpoint::LinearFormat::Dense,
+        arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
+        bias: false,
+        parameter: name.into(),
     };
-    let execution: TextExecutionTopology = serde_json::from_value(serde_json::json!({
-        "hidden_size":32, "vocabulary_size":128, "missing":[],
-        "output":projection("shared-output",32,128),
-        "layers":[{
-            "normalization_count":2,
-            "mixer":{"kind":"attention","query_heads":4,"kv_heads":1,"key_width":8,"value_width":8,
-                "input_scores":false,"softcap":false,"sinks":false,"query_key_normalization":false,"rotary":true,
-                "projections":[projection("query",32,32),projection("key",32,8),projection("value",32,8),projection("out",32,32)]},
-            "feed_forward":{"kind":"gated","intermediate_size":64,
-                "projections":[projection("gate",32,64),projection("up",32,64),projection("down",64,32)]}
-        }]
-    })).unwrap();
+    let execution = TextExecutionTopology {
+        eager_layer_workspace: false,
+        iterative: None,
+        hidden_size: 32,
+        vocabulary_size: 128,
+        layers: vec![TextLayerTopology {
+            auxiliary_row_elements: 0,
+            auxiliary_projections: vec![],
+            input_projections: vec![],
+            normalization_count: 2,
+            mixer: TokenMixerTopology::Attention {
+                query_heads: 4,
+                kv_heads: 1,
+                key_width: 8,
+                value_width: 8,
+                input_scores: false,
+                float32_attention: false,
+                softcap: false,
+                sinks: false,
+                output_gate: false,
+                query_key_normalization: false,
+                rotary: true,
+                projections: vec![
+                    projection("query", 32, 32),
+                    projection("key", 32, 8),
+                    projection("value", 32, 8),
+                    projection("out", 32, 32),
+                ],
+            },
+            feed_forward: FeedForwardTopology::Gated {
+                intermediate_size: 64,
+                projections: vec![
+                    projection("gate", 32, 64),
+                    projection("up", 32, 64),
+                    projection("down", 64, 32),
+                ],
+            },
+        }],
+        output: projection("shared-output", 32, 128),
+        output_invocations: 1,
+        output_softcap: false,
+        selected_parameter_promotion_bytes: None,
+        selected_parameter_promotion_payloads: Default::default(),
+        projection_input_normalizations: Default::default(),
+        f32_rms_normalization_gains: Default::default(),
+        projection_storage: Default::default(),
+        missing: vec![],
+    };
     let id = |s| SpeculativeIdentity::new(s).unwrap();
     EmbeddedPredictionTopology {
         execution_topology: Some(execution),
