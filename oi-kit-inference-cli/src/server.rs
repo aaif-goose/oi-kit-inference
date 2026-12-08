@@ -1,4 +1,10 @@
 //! OpenAI-compatible text chat over local checkpoints.
+// A build whose only backend is ROCm refuses to serve, so the server's
+// code is compiled but never reached there.
+#![cfg_attr(
+    not(any(feature = "mlx", feature = "candle")),
+    allow(dead_code, unused_imports, unused_macros, unused_variables)
+)]
 mod catalog;
 mod response_format;
 mod tools;
