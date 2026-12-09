@@ -2465,8 +2465,8 @@ impl AutomaticPlanner {
         // memory fit or probing, those candidates are retried without it.
         // Drafting that the overrides request is never dropped. When the
         // target alone fits nowhere either, the drafted rejections are
-        // reported, together with the target-only rejections if the drafted
-        // candidates established no memory shortfall and the retry did.
+        // reported, together with the target-only rejections if the retry lowers
+        // the known memory requirement.
         if selected.is_none() && matches!(drafting, DraftingPlan::Embedded { .. }) {
             let (drafted_entries, drafted_minima) = (entries.len(), rejected_device_minima.len());
             for candidate in candidates
@@ -2501,9 +2501,14 @@ impl AutomaticPlanner {
                     break;
                 }
             }
-            let shortfall_established =
-                drafted_minima == 0 && rejected_device_minima.len() > drafted_minima;
-            if selected.is_none() && !shortfall_established {
+            let drafted_minimum = rejected_device_minima[..drafted_minima].iter().min();
+            let retry_minimum = rejected_device_minima[drafted_minima..].iter().min();
+            let lowers_requirement = match (retry_minimum, drafted_minimum) {
+                (Some(retry), Some(drafted)) => retry < drafted,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if selected.is_none() && !lowers_requirement {
                 entries.truncate(drafted_entries);
                 rejected_device_minima.truncate(drafted_minima);
             }
@@ -3416,7 +3421,23 @@ mod tests {
             panic!("an oversized target must exhaust the planning budget");
         };
         assert_eq!(reason.matches("missing speculative mechanism").count(), 2);
-        assert_eq!(reason.matches("FullyResident").count(), 1, "{reason}");
+        assert_eq!(reason.matches("FullyResident").count(), 2, "{reason}");
+
+        // A drafted shortfall above the target-only one reports the lower
+        // minimum, together with the target-only rejection.
+        let (drafted, target_only) = (44u64 << 30, 40u64 << 30);
+        assert!(
+            reason.contains(&format!("needs at least {target_only} bytes")),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&format!("device minimum {target_only} bytes")),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&format!("device minimum {drafted} bytes")),
+            "{reason}"
+        );
 
         // When the backend rejects drafting at every residency, no drafted
         // candidate establishes a memory shortfall; the target-only retry's
