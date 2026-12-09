@@ -3084,12 +3084,12 @@ pub enum SampledTokenContribution<S> {
 
 /// Width of the row that exchanges a sampled token as one sum over a
 /// sampling group of `members`: a failure word per member, a word marking a
-/// selected token, and the token.
+/// selected token, and the token's high and low 16 bits.
 pub const fn sampled_token_exchange_width(members: usize) -> usize {
-    members + 2
+    members + 3
 }
 
-/// The exact sum reduction that exchanges a sampled token as one F32 row of
+/// The exact sum reduction that exchanges a sampled token as one I32 row of
 /// [`sampled_token_exchange_width`] words over a sampling group of
 /// `members`, for a backend that declares this exchange through
 /// [`crate::preparation::NativePreparation::sampled_token_exchange_requirements`].
@@ -3104,10 +3104,59 @@ pub fn sampled_token_exchange_requirement(
     };
     CommunicationOperationRequirement::tensors(
         CommunicationOperation::AllReduceSum,
-        [crate::checkpoint::TensorDtype::F32],
+        [crate::checkpoint::TensorDtype::I32],
         CommunicationTensorLimits::new(1, 2, sampled_token_exchange_width(members), None)?,
         true,
     )
+}
+
+/// The row that member `member` of a sampling group of `members` sums into
+/// the exchange of [`sampled_token_exchange_requirement`].
+///
+/// Every word is below 2^16 and at most one member contributes each word,
+/// so the summed row carries every `u32` token exactly.
+pub fn sampled_token_exchange_row(
+    members: usize,
+    member: usize,
+    contribution: SampledTokenContribution<u32>,
+) -> Vec<i32> {
+    let mut words = vec![0; sampled_token_exchange_width(members)];
+    match contribution {
+        SampledTokenContribution::Sampled(token) => {
+            words[members] = 1;
+            words[members + 1] = (token >> 16) as i32;
+            words[members + 2] = (token & 0xffff) as i32;
+        }
+        SampledTokenContribution::Failed(kind) => {
+            words[member] = 1 + SampledTokenFailure::kind_code(kind) as i32;
+        }
+        SampledTokenContribution::Receive => {}
+    }
+    words
+}
+
+/// Reads the summed row of [`sampled_token_exchange_row`]s for the token
+/// that member `rank` selected: the failure of `rank` when it failed, of the
+/// lowest failed member otherwise, or the token, `None` when `rank`
+/// contributed none.
+pub fn read_sampled_token_exchange(
+    words: &[i32],
+    rank: usize,
+) -> Result<Option<u32>, SampledTokenFailure> {
+    let Some(members) = words.len().checked_sub(3) else {
+        return Ok(None);
+    };
+    if let Some(member) = std::iter::once(rank)
+        .chain(0..members)
+        .find(|&member| member < members && words[member] != 0)
+    {
+        return Err(SampledTokenFailure::from_kind_code(
+            member,
+            (words[member] as u32).saturating_sub(1),
+        ));
+    }
+    Ok((words[members] == 1)
+        .then(|| ((words[members + 1] as u32) << 16) | words[members + 2] as u32))
 }
 
 /// A member of the partition's sampling group could not take its part in
