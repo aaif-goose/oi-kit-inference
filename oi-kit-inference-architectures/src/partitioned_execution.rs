@@ -1559,6 +1559,21 @@ fn with_sampled_token_exchange(
         if admitted == declared {
             continue;
         }
+        if admitted.limits().is_none() && declared.limits().is_none() {
+            let exact = admitted.exact_completion() || declared.exact_completion();
+            *admitted = match declared.operation() {
+                CommunicationOperation::Barrier => CommunicationOperationRequirement::barrier(exact),
+                CommunicationOperation::FailureAgreement => {
+                    CommunicationOperationRequirement::failure_agreement(exact)
+                }
+                operation => {
+                    return Err(format!(
+                        "the sampled-token exchange's {operation:?} conflicts with the sampling group's"
+                    ))
+                }
+            };
+            continue;
+        }
         let (Some(current), Some(required)) = (admitted.limits(), declared.limits()) else {
             return Err(format!(
                 "the sampled-token exchange's {:?} conflicts with the sampling group's",
