@@ -1637,6 +1637,20 @@ fn recognize_remaining_protocols(
         );
     }
 
+    if supports(&mapping, &[
+        "<tool_call>oi_kit_inference_probe_7c91<arg_key>value</arg_key><arg_value>__oi_kit_inference_mapping_argument_probe__</arg_value></tool_call>",
+        r#"<|observation|><tool_response>"__oi_kit_inference_tool_result_probe__"</tool_response>"#,
+    ]) {
+        return recognized_tool_profile(
+            tokenizer,
+            "glm.tagged-tools.v1",
+            &DECLARATIVE_DIALECT,
+            DialectParameters::Declarative(&crate::runtime::chat::GLM_TOOL_SPEC),
+            true,
+            false,
+        );
+    }
+
     let qwen_markers = [
         "<tool_call>",
         "oi_kit_inference_probe_7c91",
@@ -2041,6 +2055,11 @@ pub(super) fn prepare_chat_from_parts_with_history(
             if spec == &crate::runtime::chat::TAGGED_PARAMETER_TOOL_SPEC)
     {
         validate_tagged_history(&request.messages, "</parameter>", "XML")?;
+    } else if matches!(profile.tool_dialect_parameters,
+        Some(crate::runtime::chat::dialect::DialectParameters::Declarative(spec))
+            if spec == &crate::runtime::chat::GLM_TOOL_SPEC)
+    {
+        validate_tagged_history(&request.messages, "</arg_value>", "GLM")?;
     }
     if let crate::runtime::chat::ReasoningTemplateControl::RequiredEffort { kwarg, .. } =
         profile.reasoning_template_control

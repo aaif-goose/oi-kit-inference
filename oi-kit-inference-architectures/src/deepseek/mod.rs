@@ -1,4 +1,4 @@
-//! Shared backend-neutral DeepSeek architecture policy.
+//! Decoder policy for DeepSeek-V3/R1, GLM-4.7-Flash, and DeepSeek-V4.
 
 /// Stable segment identity for target decoder state.
 pub const TARGET_STATE_SEGMENT: &str = "target";
@@ -12,48 +12,48 @@ pub mod block;
 /// Pure SafeTensors/GGUF schemas and canonical name translation.
 pub mod checkpoint;
 mod component;
-/// Strict V3/R1 and V4 configuration normalization.
+/// Strict MLA/MoE and V4 configuration normalization.
 pub mod config;
 mod encoded_expert_residency;
+/// Thin MLA/MoE architecture policy.
+pub mod mla_moe;
+mod mla_moe_declarations;
+pub(crate) mod mla_moe_specs;
 /// Shared routed-plus-shared expert block.
 pub mod moe;
 /// Shared embedded-prediction layers and outputs.
 pub mod mtp;
 /// Semantic tensor/expert/hyper-stream placement plans.
 pub mod parallel;
-/// Thin V3/R1 architecture policy.
-pub mod v3;
-mod v3_declarations;
-pub(crate) mod v3_specs;
 /// Thin V4 architecture policy.
 pub mod v4;
 mod v4_declarations;
 pub(crate) mod v4_specs;
 
 pub use checkpoint::{
-    expert_unit_recipes, normalize_v3_weight_formats, normalize_v4_weight_formats,
-    translate_v3_gguf_weight_name, translate_v4_gguf_weight_name, v3_expert_recipes,
-    v3_expert_residency_catalog, v3_gguf_kv_b_recipe, v3_gguf_plan, v3_load_time_quantization,
-    v3_safetensors_plan, v3_unit_recipes, v3_with_checkpoint_formats, v4_expert_recipes,
-    v4_expert_residency_catalog, v4_gguf_plan, v4_load_time_quantization, v4_safetensors_plan,
-    v4_with_checkpoint_formats, ExpertUnitRecipes,
+    expert_unit_recipes, mla_moe_expert_recipes, mla_moe_expert_residency_catalog,
+    mla_moe_gguf_plan, mla_moe_load_time_quantization, mla_moe_safetensors_plan,
+    mla_moe_unit_recipes, mla_moe_with_checkpoint_formats, normalize_mla_moe_weight_formats,
+    normalize_v4_weight_formats, translate_mla_moe_gguf_weight_name, translate_v4_gguf_weight_name,
+    v4_expert_recipes, v4_expert_residency_catalog, v4_gguf_plan, v4_load_time_quantization,
+    v4_safetensors_plan, v4_with_checkpoint_formats, ExpertUnitRecipes,
 };
 pub use config::{
-    parse_v3_config, parse_v3_gguf, parse_v4_config, parse_v4_gguf, v3_architecture_fingerprint,
-    v3_uses_split_kv, v4_architecture_fingerprint, ConfigError, DeepSeekQuantizationConfig,
-    DsparkConfig, ExpertFormat, Fp8QuantizationConfig, LayerPolicy, V3Args, V4Args,
-    V4AttentionPolicy, YarnConfig,
+    mla_moe_architecture_fingerprint, mla_moe_uses_split_kv, parse_mla_moe_config,
+    parse_mla_moe_gguf, parse_v4_config, parse_v4_gguf, v4_architecture_fingerprint, ConfigError,
+    DsparkConfig, ExpertFormat, Fp8QuantizationConfig, LayerPolicy, MlaMoeArgs,
+    MlaMoeQuantizationConfig, V4Args, V4AttentionPolicy, YarnConfig,
 };
 pub use parallel::{
-    v3_partition_local_geometry, v4_partition_local_geometry, PartitionExpertBankOwnership,
-    V3PartitionLocalFoundation, V3PartitionLocalGeometry, V4PartitionLocalFoundation,
+    mla_moe_partition_local_geometry, v4_partition_local_geometry, MlaMoePartitionLocalFoundation,
+    MlaMoePartitionLocalGeometry, PartitionExpertBankOwnership, V4PartitionLocalFoundation,
     V4PartitionLocalGeometry,
 };
 
-/// Derives complete V3 expert ownership from declarations and optional admitted local geometry.
-pub fn v3_expert_realization_plan(
-    args: &V3Args,
-    geometry: Option<&parallel::V3LocalGeometry>,
+/// Derives complete MLA/MoE expert ownership from declarations and optional admitted local geometry.
+pub fn mla_moe_expert_realization_plan(
+    args: &MlaMoeArgs,
+    geometry: Option<&parallel::MlaMoeLocalGeometry>,
     topology: oi_kit_inference_core::ParallelRankTopology,
 ) -> Result<
     Option<crate::ExpertRealizationPlan<oi_kit_inference_nn::GroupedGatedProductSpec>>,
@@ -66,7 +66,7 @@ pub fn v3_expert_realization_plan(
             .validate_for(args)
             .map_err(oi_kit_inference_nn::Error::invalid_input_source)?;
     }
-    let banks = v3::expert_bank_specs(args)?;
+    let banks = mla_moe::expert_bank_specs(args)?;
     if banks.is_empty() {
         return Ok(None);
     }
@@ -120,12 +120,12 @@ fn expert_unit_owner(
     layout: &oi_kit_inference_runtime::ExecutionUnitLayout,
     layer: usize,
 ) -> Result<(oi_kit_inference_runtime::ExecutionGroupId, usize), oi_kit_inference_nn::Error> {
-    let address = layout.address(layer).ok_or_else(|| {
-        oi_kit_inference_nn::Error::backend("unresolved DeepSeek expert invocation")
-    })?;
+    let address = layout
+        .address(layer)
+        .ok_or_else(|| oi_kit_inference_nn::Error::backend("unresolved expert invocation"))?;
     let owner = layout
         .group_id(address.group())
-        .ok_or_else(|| oi_kit_inference_nn::Error::backend("unresolved DeepSeek expert owner"))?;
+        .ok_or_else(|| oi_kit_inference_nn::Error::backend("unresolved expert owner"))?;
     Ok((owner.clone(), address.index()))
 }
 

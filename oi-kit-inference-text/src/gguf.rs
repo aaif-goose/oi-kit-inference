@@ -123,7 +123,7 @@ fn build_gpt(
             metadata
                 .get("tokenizer.ggml.pre")
                 .and_then(GgufMetadataValue::as_str),
-            Some("gpt-4o" | "inkling2" | "qwen4"),
+            Some("gpt-4o" | "inkling2" | "qwen4" | "glm4"),
         ))
         .fuse_unk(true);
     if let Some(unknown) = special_token(metadata, tokens, "unknown_token_id")? {
@@ -185,15 +185,17 @@ fn build_gpt(
                 false,
             )),
         ])));
-    } else if pre_tokenizer == "lfm2" || matches!(architecture, "lfm2" | "lfm2moe" | "phi3") {
-        const LFM2_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    } else if matches!(pre_tokenizer, "lfm2" | "glm4")
+        || matches!(architecture, "lfm2" | "lfm2moe" | "phi3")
+    {
+        const THREE_DIGIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
         tokenizer.with_pre_tokenizer(Some(PreTokenizerSequence::new(vec![
             PreTokenizerWrapper::Split(Split::new(
-                SplitPattern::Regex(LFM2_PATTERN.into()),
+                SplitPattern::Regex(THREE_DIGIT_PATTERN.into()),
                 SplitDelimiterBehavior::Isolated,
                 false,
             )?),
-            PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)),
+            PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, pre_tokenizer == "glm4", false)),
         ])));
     } else if matches!(pre_tokenizer, "qwen2" | "qwen35" | "qwen4")
         || matches!(architecture, "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe")

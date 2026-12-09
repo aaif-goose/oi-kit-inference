@@ -1,6 +1,6 @@
-//! Family-specific DeepSeek attention equations.
+//! Family-specific attention equations.
 
-/// DeepSeek-V3/R1 multi-head latent attention.
-pub mod v3;
+/// Multi-head latent attention.
+pub mod mla_moe;
 /// V4 local, compressed, and indexed attention.
 pub mod v4;

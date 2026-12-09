@@ -305,6 +305,8 @@ pub fn gguf_companion_requirements(
 pub enum ModelKind {
     /// DeepSeek-V3/R1 MLA and MoE architecture.
     DeepSeekV3,
+    /// Z.ai GLM-4.7-Flash with latent attention and routed experts.
+    Glm4MoeLite,
     /// DeepSeek-V4 compressed sparse-attention and mHC architecture.
     DeepSeekV4,
     /// DiffusionGemma shared context and iterative block refinement.
@@ -384,8 +386,9 @@ impl<'de> Deserialize<'de> for ModelKind {
 
 impl ModelKind {
     /// Every architecture family implemented by this crate.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::DeepSeekV3,
+        Self::Glm4MoeLite,
         Self::DeepSeekV4,
         Self::DiffusionGemma,
         Self::Gemma4,
@@ -420,6 +423,7 @@ impl ModelKind {
     pub const fn canonical_name(self) -> &'static str {
         match self {
             Self::DeepSeekV3 => "deepseek_v3",
+            Self::Glm4MoeLite => "glm4_moe_lite",
             Self::DeepSeekV4 => "deepseek_v4",
             Self::DiffusionGemma => "diffusion_gemma",
             Self::Gemma4 => "gemma4",
@@ -455,6 +459,7 @@ impl ModelKind {
     /// Membership is a source boundary, not proof that every upload is supported.
     pub const fn official_hf_organisations(self) -> &'static [&'static str] {
         match self {
+            Self::Glm4MoeLite => &["zai-org"],
             Self::DeepSeekV3 | Self::DeepSeekV4 => &["deepseek-ai"],
             Self::DiffusionGemma | Self::Gemma2 | Self::Gemma4 => &["google"],
             Self::GptOss => &["openai"],
@@ -505,6 +510,7 @@ impl ModelKind {
     pub fn resolve_model_type(model_type: &str) -> Result<Self, ArtifactError> {
         match model_type {
             "deepseek_v3" => Ok(Self::DeepSeekV3),
+            "glm4_moe_lite" => Ok(Self::Glm4MoeLite),
             "deepseek_v4" => Ok(Self::DeepSeekV4),
             "diffusion_gemma" | "diffusion_gemma_text" => Ok(Self::DiffusionGemma),
             "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => Ok(Self::Gemma4),
@@ -650,13 +656,16 @@ impl GgufArchitecture {
         }
     }
 
-    /// General model family implemented by this GGUF architecture.
-    pub const fn model_kind(self) -> ModelKind {
+    /// Resolves shared container tags against their admitted decoder equations.
+    fn admitted_family(self, model: &GgufModelConfig) -> ModelKind {
         match self {
             Self::NemotronLabsDiffusion => ModelKind::NemotronLabsDiffusion,
             Self::K2Horizon => ModelKind::K2Horizon,
             Self::KimiLinear => ModelKind::KimiLinear,
-            Self::DeepSeek2 => ModelKind::DeepSeekV3,
+            Self::DeepSeek2 => match model {
+                GgufModelConfig::MlaMoe(args) => args.layout.family(),
+                _ => unreachable!("deepseek2 admission constructs a latent-attention decoder"),
+            },
             Self::DeepSeek4 => ModelKind::DeepSeekV4,
             Self::GptOss => ModelKind::GptOss,
             Self::Inkling => ModelKind::Inkling,
@@ -760,7 +769,7 @@ fn resolve_gguf_configuration(
     Ok((
         ModelConfiguration::new(
             name,
-            if kind == ModelKind::Lfm3Vl {
+            if matches!(kind, ModelKind::Lfm3Vl | ModelKind::Glm4MoeLite) {
                 kind.canonical_name()
             } else {
                 name
@@ -958,8 +967,8 @@ fn invalid_configuration(kind: ModelKind, error: impl std::fmt::Display) -> Arti
 pub enum SafetensorsModelConfig {
     /// Exact shared-backbone and optional Pixtral geometry.
     NemotronLabsDiffusion(crate::nemotron_labs_diffusion::FamilyConfig),
-    /// DeepSeek-V3/R1 family geometry.
-    DeepSeekV3(crate::deepseek::V3Args),
+    /// Latent-attention decoder geometry for DeepSeek-V3/R1 and GLM-4.7-Flash.
+    MlaMoe(crate::deepseek::MlaMoeArgs),
     /// DeepSeek-V4 family geometry.
     DeepSeekV4(crate::deepseek::V4Args),
     /// Shared context/refinement and optional image geometry.
@@ -1035,8 +1044,8 @@ pub struct SafetensorsArchitecturePlan {
 pub enum GgufModelConfig {
     /// Pinned normalized text conversion and its already-open source projection.
     NemotronLabsDiffusion(crate::nemotron_labs_diffusion::gguf::TextGgufPlan),
-    /// DeepSeek-V3/R1 family geometry.
-    DeepSeekV3(crate::deepseek::V3Args),
+    /// Latent-attention decoder geometry for DeepSeek-V3/R1 and GLM-4.7-Flash.
+    MlaMoe(crate::deepseek::MlaMoeArgs),
     /// DeepSeek-V4 family geometry.
     DeepSeekV4(crate::deepseek::V4Args),
     /// Shared context/refinement and optional image geometry.
@@ -1081,7 +1090,7 @@ impl SafetensorsModelConfig {
     /// Whether this exact normalized configuration constructs grouped routed experts.
     pub fn uses_grouped_routed_experts(&self) -> bool {
         match self {
-            Self::DeepSeekV3(args) => args.n_routed_experts > 0,
+            Self::MlaMoe(args) => args.n_routed_experts > 0,
             Self::DeepSeekV4(args) => args.n_routed_experts > 0,
             Self::DiffusionGemma(args) => matches!(args.text.num_experts, Some(count) if count > 0),
             Self::Gemma4(args) => matches!(args.text.num_experts, Some(count) if count > 0),
@@ -1113,7 +1122,7 @@ impl GgufModelConfig {
     pub fn uses_grouped_routed_experts(&self) -> bool {
         match self {
             Self::NemotronLabsDiffusion(_) => false,
-            Self::DeepSeekV3(args) => args.n_routed_experts > 0,
+            Self::MlaMoe(args) => args.n_routed_experts > 0,
             Self::DeepSeekV4(args) => args.n_routed_experts > 0,
             Self::DiffusionGemma(args) => matches!(args.text.num_experts, Some(count) if count > 0),
             Self::Gemma4(args) => matches!(args.text.num_experts, Some(count) if count > 0),
@@ -1202,7 +1211,7 @@ impl GgufArchitecturePlan {
     ) -> Self {
         Self {
             architecture,
-            model_kind: architecture.model_kind(),
+            model_kind: architecture.admitted_family(&model),
             model,
             checkpoint,
             prepared: None,
@@ -1363,21 +1372,17 @@ impl SafetensorsArchitecturePlan {
         &self,
     ) -> Result<Option<(Self, PredictionExtensionPlan)>, ArtifactError> {
         let (model, extension) = match &self.model {
-            SafetensorsModelConfig::DeepSeekV3(args) if args.num_nextn_predict_layers > 0 => {
+            SafetensorsModelConfig::MlaMoe(args) if args.num_nextn_predict_layers > 0 => {
                 let depth = usize::try_from(args.num_nextn_predict_layers).map_err(|_| {
                     ArtifactError::InvalidArchitecturePlan(
-                        "DeepSeek-V3 prediction depth exceeds usize".into(),
+                        "MLA/MoE prediction depth exceeds usize".into(),
                     )
                 })?;
                 (
-                    SafetensorsModelConfig::DeepSeekV3(args.prediction_target().map_err(
-                        |error| ArtifactError::InvalidArchitecturePlan(error.to_string()),
-                    )?),
-                    PredictionExtensionPlan::new(
-                        PredictionExtensionKind::DeepSeekV3Mtp,
-                        depth,
-                        self,
-                    )?,
+                    SafetensorsModelConfig::MlaMoe(args.prediction_target().map_err(|error| {
+                        ArtifactError::InvalidArchitecturePlan(error.to_string())
+                    })?),
+                    PredictionExtensionPlan::new(PredictionExtensionKind::MlaMoeMtp, depth, self)?,
                 )
             }
             SafetensorsModelConfig::DeepSeekV4(args) if args.num_nextn_predict_layers > 0 => {
@@ -1471,8 +1476,8 @@ impl SafetensorsArchitecturePlan {
             _ => None,
         };
         let checkpoint = match &model {
-            SafetensorsModelConfig::DeepSeekV3(args) => {
-                crate::deepseek::v3_safetensors_plan(args, true)
+            SafetensorsModelConfig::MlaMoe(args) => {
+                crate::deepseek::mla_moe_safetensors_plan(args, true)
             }
             SafetensorsModelConfig::DeepSeekV4(args) => crate::deepseek::v4_safetensors_plan(args),
             SafetensorsModelConfig::Inkling(args) => crate::inkling::safetensors_plan(args),
@@ -1638,8 +1643,8 @@ impl SafetensorsArchitecturePlan {
 /// Architecture identity of an adapter-owned prediction extension.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum PredictionExtensionKind {
-    /// DeepSeek-V3/R1 embedded multi-token prediction.
-    DeepSeekV3Mtp,
+    /// Embedded multi-token prediction for latent-attention MoE families.
+    MlaMoeMtp,
     /// DeepSeek-V4 embedded multi-token prediction or DSpark proposal extension.
     DeepSeekV4Embedded,
     /// Inkling embedded multi-token prediction.
@@ -1702,10 +1707,9 @@ impl PredictionExtensionPlan {
                 )?)
             } else {
                 let definition = match (kind, complete_architecture.model()) {
-                    (
-                        PredictionExtensionKind::DeepSeekV3Mtp,
-                        SafetensorsModelConfig::DeepSeekV3(args),
-                    ) => crate::deepseek::v3::component_definition(args, None),
+                    (PredictionExtensionKind::MlaMoeMtp, SafetensorsModelConfig::MlaMoe(args)) => {
+                        crate::deepseek::mla_moe::component_definition(args, None)
+                    }
                     (
                         PredictionExtensionKind::DeepSeekV4Embedded,
                         SafetensorsModelConfig::DeepSeekV4(args),
@@ -1884,7 +1888,7 @@ impl PredictionExtensionPlan {
             ));
         }
         let (rank, dimensions) = match self.complete_architecture.model() {
-            SafetensorsModelConfig::DeepSeekV3(args) => (3, vec![args.hidden_size]),
+            SafetensorsModelConfig::MlaMoe(args) => (3, vec![args.hidden_size]),
             SafetensorsModelConfig::DeepSeekV4(args) if args.dspark.is_none() => {
                 (4, vec![args.hc_mult, args.hidden_size])
             }
@@ -2011,9 +2015,11 @@ fn resolve_safetensors_architecture(
                 .map(SafetensorsModelConfig::NemotronLabsDiffusion)
                 .map_err(|error| invalid_configuration(kind, error))
         }
-        ModelKind::DeepSeekV3 => crate::deepseek::parse_v3_config(json)
-            .map(SafetensorsModelConfig::DeepSeekV3)
-            .map_err(|error| invalid_configuration(kind, error)),
+        ModelKind::DeepSeekV3 | ModelKind::Glm4MoeLite => {
+            crate::deepseek::parse_mla_moe_config(json)
+                .map(SafetensorsModelConfig::MlaMoe)
+                .map_err(|error| invalid_configuration(kind, error))
+        }
         ModelKind::DeepSeekV4 => crate::deepseek::parse_v4_config(json)
             .map(SafetensorsModelConfig::DeepSeekV4)
             .map_err(|error| invalid_configuration(kind, error)),
@@ -2213,8 +2219,8 @@ fn resolve_safetensors_architecture(
             crate::qwen4_exp::checkpoint::schema::safetensors_config_plan(config, encoding)
                 .map_err(|error| invalid_configuration(kind, error))?
         }
-        SafetensorsModelConfig::DeepSeekV3(args) => {
-            crate::deepseek::v3_safetensors_plan(args, true)
+        SafetensorsModelConfig::MlaMoe(args) => {
+            crate::deepseek::mla_moe_safetensors_plan(args, true)
                 .map_err(|error| invalid_configuration(kind, error))?
         }
         SafetensorsModelConfig::DeepSeekV4(args) => crate::deepseek::v4_safetensors_plan(args)

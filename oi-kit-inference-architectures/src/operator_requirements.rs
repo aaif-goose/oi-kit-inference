@@ -36,8 +36,8 @@ pub const QWEN_VL: C = QWEN_VISION
     .union(C::LOGICAL_OR)
     .union(C::MASKED_SCATTER);
 
-/// DeepSeek-V3 target and MTP execution requirements.
-pub const DEEPSEEK_V3: C = C::BROADCAST_TO;
+/// MLA/MoE target and MTP execution requirements.
+pub const MLA_MOE: C = C::BROADCAST_TO;
 
 /// DeepSeek-V4 sparse/compressed attention execution requirements.
 pub const DEEPSEEK_V4: C = C::INDEXED_ATTENTION

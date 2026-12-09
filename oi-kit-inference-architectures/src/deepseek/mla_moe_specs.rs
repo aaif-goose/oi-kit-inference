@@ -1,13 +1,13 @@
-//! Typed construction declarations for V3/R1 target and prediction invocations.
+//! Typed construction declarations for MLA/MoE target and prediction invocations.
 
-use super::V3Args;
+use super::MlaMoeArgs;
 use oi_kit_inference_nn::{
     DeclareLogicalParameters, Error, LinearSpec, LogicalParameterDeclaration,
     LowRankProjectionSpec, NormalizationConstructionSpec, ParameterSpec, RotarySpec,
 };
 
 fn declare_linear_spec(
-    args: &V3Args,
+    args: &MlaMoeArgs,
     name: &str,
     input: i32,
     output: i32,
@@ -24,21 +24,33 @@ fn declare_linear_spec(
 }
 
 pub(super) fn declare_normalization_spec(
-    args: &V3Args,
+    args: &MlaMoeArgs,
     name: &str,
     dimensions: i32,
 ) -> Result<NormalizationConstructionSpec, Error> {
-    let spec = NormalizationConstructionSpec::learned(
+    learned_norm(args, name, dimensions, args.rms_norm_eps)
+}
+
+fn learned_norm(
+    args: &MlaMoeArgs,
+    name: &str,
+    dimensions: i32,
+    epsilon: f32,
+) -> Result<NormalizationConstructionSpec, Error> {
+    let mut spec = NormalizationConstructionSpec::learned(
         dimensions,
-        args.rms_norm_eps,
+        epsilon,
         ParameterSpec::trainable(name).map_err(Error::backend)?,
     );
+    if args.layout == super::config::MlaLayout::GlmSafeTensors {
+        spec.reduction = oi_kit_inference_nn::NormalizationReduction::EightLaneInputPrecision;
+    }
     spec.logical_parameters()?;
     Ok(spec)
 }
 
 pub(super) fn declare_dense_parameters(
-    args: &V3Args,
+    args: &MlaMoeArgs,
     root: &str,
 ) -> Result<oi_kit_inference_nn::SplitGatedProductSpec, Error> {
     oi_kit_inference_nn::SplitGatedProductSpec::new(
@@ -79,11 +91,34 @@ impl DeclareLogicalParameters for QuerySpec {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum LatentProjectionSpec {
+    Reconstruct(LinearSpec),
+    Absorbed {
+        query: LinearSpec,
+        value: LinearSpec,
+    },
+}
+
+impl DeclareLogicalParameters for LatentProjectionSpec {
+    fn logical_parameters(&self) -> Result<Vec<LogicalParameterDeclaration<'_>>, Error> {
+        match self {
+            Self::Reconstruct(kv) => kv.logical_parameters(),
+            Self::Absorbed { query, value } => {
+                let mut parameters = query.logical_parameters()?;
+                parameters.extend(value.logical_parameters()?);
+                Ok(parameters)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct AttentionSpec {
+    pub arithmetic: oi_kit_inference_nn::AttentionArithmetic,
     pub query: QuerySpec,
     pub kv_a: LinearSpec,
     pub kv_norm: NormalizationConstructionSpec,
-    pub kv_b: LinearSpec,
+    pub kv_b: LatentProjectionSpec,
     pub output: LinearSpec,
     pub geometry: oi_kit_inference_nn::LatentAttentionGeometry,
     pub rotary: RotarySpec,
@@ -97,25 +132,37 @@ impl DeclareLogicalParameters for AttentionSpec {
                 query
                     .first
                     .as_ref()
-                    .ok_or_else(|| Error::backend("V3 MLA requires its query input projection"))?
+                    .ok_or_else(|| Error::backend("MLA requires its query input projection"))?
                     .input,
                 query.second.output,
             ),
         };
         let geometry = self.geometry;
-        if query_input != self.kv_a.input
+        let reconstruction_matches = match &self.kv_b {
+            LatentProjectionSpec::Reconstruct(kv) => {
+                kv.input == geometry.latent_dimensions()
+                    && kv.output == geometry.reconstruction_width()?
+            }
+            LatentProjectionSpec::Absorbed { query, value } => {
+                query.input == geometry.non_positional_dimensions()
+                    && Some(query.output)
+                        == geometry.heads().checked_mul(geometry.latent_dimensions())
+                    && value.input == geometry.latent_dimensions()
+                    && value.output == geometry.value_width()
+            }
+        };
+        if !reconstruction_matches
+            || query_input != self.kv_a.input
             || query_output != geometry.query_width()
             || self.kv_a.output != geometry.ingress_width()
             || self.kv_norm.dimensions != geometry.latent_dimensions()
-            || self.kv_b.input != geometry.latent_dimensions()
-            || self.kv_b.output != geometry.reconstruction_width()?
             || self.output.input != geometry.value_width()
             || self.output.output != query_input
             || self.rotary.dimensions != geometry.positional_dimensions()
             || self.rotary.dimensions <= 0
         {
             return Err(Error::backend(
-                "V3 MLA query, ingress, reconstruction, residual or rotary geometry mismatch",
+                "MLA query, ingress, reconstruction, residual or rotary geometry mismatch",
             ));
         }
         let mut parameters = self.query.logical_parameters()?;
@@ -129,7 +176,10 @@ impl DeclareLogicalParameters for AttentionSpec {
     }
 }
 
-pub(super) fn declare_attention_spec(args: &V3Args, root: &str) -> Result<AttentionSpec, Error> {
+pub(super) fn declare_attention_spec(
+    args: &MlaMoeArgs,
+    root: &str,
+) -> Result<AttentionSpec, Error> {
     let geometry = oi_kit_inference_nn::LatentAttentionGeometry::new(
         args.num_attention_heads,
         args.qk_nope_head_dim,
@@ -140,13 +190,18 @@ pub(super) fn declare_attention_spec(args: &V3Args, root: &str) -> Result<Attent
     let linear = |field: &str, input, output| {
         declare_linear_spec(args, &format!("{root}.{field}.weight"), input, output)
     };
+    let rank_epsilon = match args.layout {
+        super::config::MlaLayout::GlmSafeTensors => 1e-6,
+        _ => args.rms_norm_eps,
+    };
     let query = if let Some(rank) = args.q_lora_rank {
         QuerySpec::LowRank(LowRankProjectionSpec {
             first: Some(linear("q_a_proj", args.hidden_size, rank)?),
-            normalization: declare_normalization_spec(
+            normalization: learned_norm(
                 args,
                 &format!("{root}.q_a_layernorm.weight"),
                 rank,
+                rank_epsilon,
             )?,
             second: linear("q_b_proj", rank, geometry.query_width())?,
         })
@@ -154,29 +209,57 @@ pub(super) fn declare_attention_spec(args: &V3Args, root: &str) -> Result<Attent
         QuerySpec::Direct(linear("q_proj", args.hidden_size, geometry.query_width())?)
     };
     let spec = AttentionSpec {
+        arithmetic: if args.layout == super::config::MlaLayout::GlmSafeTensors {
+            oi_kit_inference_nn::AttentionArithmetic::InputScores
+        } else {
+            oi_kit_inference_nn::AttentionArithmetic::Fused
+        },
         query,
         kv_a: linear(
             "kv_a_proj_with_mqa",
             args.hidden_size,
             geometry.ingress_width(),
         )?,
-        kv_norm: declare_normalization_spec(
+        kv_norm: learned_norm(
             args,
             &format!("{root}.kv_a_layernorm.weight"),
             geometry.latent_dimensions(),
+            rank_epsilon,
         )?,
-        kv_b: linear(
-            "kv_b_proj",
-            geometry.latent_dimensions(),
-            geometry.reconstruction_width()?,
-        )?,
+        kv_b: if args.split_kv {
+            LatentProjectionSpec::Absorbed {
+                query: linear(
+                    "k_b_proj",
+                    geometry.non_positional_dimensions(),
+                    geometry
+                        .heads()
+                        .checked_mul(geometry.latent_dimensions())
+                        .ok_or_else(|| Error::backend("MLA absorbed query width overflow"))?,
+                )?,
+                value: linear(
+                    "v_b_proj",
+                    geometry.latent_dimensions(),
+                    geometry.value_width(),
+                )?,
+            }
+        } else {
+            LatentProjectionSpec::Reconstruct(linear(
+                "kv_b_proj",
+                geometry.latent_dimensions(),
+                geometry.reconstruction_width()?,
+            )?)
+        },
         output: linear("o_proj", geometry.value_width(), args.hidden_size)?,
         geometry,
         rotary: RotarySpec {
-            arithmetic: oi_kit_inference_nn::RotaryArithmetic::Native,
+            arithmetic: if args.layout == super::config::MlaLayout::GlmSafeTensors {
+                oi_kit_inference_nn::RotaryArithmetic::InputProducts
+            } else {
+                oi_kit_inference_nn::RotaryArithmetic::Native
+            },
             dimensions: geometry.positional_dimensions(),
             base: args.rope_theta,
-            traditional: false,
+            traditional: args.rope_interleave,
             algorithm: args
                 .rope_scaling
                 .as_ref()
@@ -196,6 +279,7 @@ pub(super) fn declare_attention_spec(args: &V3Args, root: &str) -> Result<Attent
 
 #[derive(Debug, Clone)]
 pub(crate) struct PredictionSpec {
+    pub token_embedding: Option<oi_kit_inference_nn::EmbeddingSpec>,
     pub embedding_norm: NormalizationConstructionSpec,
     pub hidden_norm: NormalizationConstructionSpec,
     pub fusion: LinearSpec,
@@ -205,6 +289,9 @@ pub(crate) struct PredictionSpec {
 impl DeclareLogicalParameters for PredictionSpec {
     fn logical_parameters(&self) -> Result<Vec<LogicalParameterDeclaration<'_>>, Error> {
         let mut parameters = self.embedding_norm.logical_parameters()?;
+        if let Some(embedding) = &self.token_embedding {
+            parameters.extend(embedding.logical_parameters()?);
+        }
         parameters.extend(self.hidden_norm.logical_parameters()?);
         parameters.extend(self.fusion.logical_parameters()?);
         parameters.extend(self.output_norm.logical_parameters()?);
@@ -215,12 +302,31 @@ impl DeclareLogicalParameters for PredictionSpec {
     }
 }
 
-pub(super) fn declare_prediction_spec(args: &V3Args, root: &str) -> Result<PredictionSpec, Error> {
+pub(super) fn declare_prediction_spec(
+    args: &MlaMoeArgs,
+    root: &str,
+) -> Result<PredictionSpec, Error> {
     let input = args
         .hidden_size
         .checked_mul(2)
-        .ok_or_else(|| Error::backend("V3 prediction fusion width overflowed"))?;
+        .ok_or_else(|| Error::backend("MLA/MoE prediction fusion width overflowed"))?;
+    let token_embedding = if args.layout == super::config::MlaLayout::GlmSafeTensors {
+        let name = format!("{root}.embed_tokens.weight");
+        Some(oi_kit_inference_nn::EmbeddingSpec {
+            f32_lookup: false,
+            vocabulary: args.vocab_size,
+            dimensions: args.hidden_size,
+            weight: ParameterSpec::trainable(&name).map_err(Error::backend)?,
+            format: crate::linear_format::standard_linear_format(
+                &name,
+                args.linear_format_for(&name),
+            )?,
+        })
+    } else {
+        None
+    };
     let spec = PredictionSpec {
+        token_embedding,
         embedding_norm: declare_normalization_spec(
             args,
             &format!("{root}.enorm.weight"),
@@ -254,41 +360,41 @@ pub(super) fn declare_prediction_spec(args: &V3Args, root: &str) -> Result<Predi
 }
 
 /// Projects retained scope identities; construction factories are used only at the source boundary.
-pub(crate) fn attention_spec(args: &V3Args, root: &str) -> Result<AttentionSpec, Error> {
+pub(crate) fn attention_spec(args: &MlaMoeArgs, root: &str) -> Result<AttentionSpec, Error> {
     Ok(args
         .parameters()
         .block(
             root.strip_suffix(".self_attn")
-                .ok_or_else(|| Error::backend("unknown V3 attention root"))?,
+                .ok_or_else(|| Error::backend("unknown MLA/MoE attention root"))?,
         )?
         .attention
         .clone())
 }
 pub(crate) fn dense_parameters(
-    args: &V3Args,
+    args: &MlaMoeArgs,
     root: &str,
 ) -> Result<oi_kit_inference_nn::SplitGatedProductSpec, Error> {
     args.parameters()
         .block(
             root.strip_suffix(".mlp")
-                .ok_or_else(|| Error::backend("unknown V3 MLP root"))?,
+                .ok_or_else(|| Error::backend("unknown MLA/MoE MLP root"))?,
         )?
         .dense
         .clone()
-        .ok_or_else(|| Error::backend("V3 invocation has no dense scope"))
+        .ok_or_else(|| Error::backend("MLA/MoE invocation has no dense scope"))
 }
-pub(crate) fn prediction_spec(args: &V3Args, root: &str) -> Result<PredictionSpec, Error> {
+pub(crate) fn prediction_spec(args: &MlaMoeArgs, root: &str) -> Result<PredictionSpec, Error> {
     args.parameters().prediction(root).cloned()
 }
 pub(crate) fn normalization_spec(
-    args: &V3Args,
+    args: &MlaMoeArgs,
     name: &str,
     dimensions: i32,
 ) -> Result<NormalizationConstructionSpec, Error> {
     let spec = args.parameters().normalization(name)?;
     if spec.dimensions != dimensions {
         return Err(Error::backend(
-            "V3 normalization geometry differs from retained slot",
+            "MLA/MoE normalization geometry differs from retained slot",
         ));
     }
     Ok(spec.clone())

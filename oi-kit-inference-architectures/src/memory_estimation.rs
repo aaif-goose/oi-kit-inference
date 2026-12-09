@@ -184,8 +184,8 @@ fn architecture_capability(
                     detail: "missing admitted dense scopes".into(),
                 })?,
         )?,
-        (Some(SafetensorsModelConfig::DeepSeekV3(args)), None)
-        | (None, Some(GgufModelConfig::DeepSeekV3(args))) => crate::capability::deepseek_v3(args)?,
+        (Some(SafetensorsModelConfig::MlaMoe(args)), None)
+        | (None, Some(GgufModelConfig::MlaMoe(args))) => crate::capability::mla_moe(args)?,
         (Some(SafetensorsModelConfig::DeepSeekV4(args)), None)
         | (None, Some(GgufModelConfig::DeepSeekV4(args))) => crate::capability::deepseek_v4(args)?,
         (Some(SafetensorsModelConfig::DiffusionGemma(args)), None)

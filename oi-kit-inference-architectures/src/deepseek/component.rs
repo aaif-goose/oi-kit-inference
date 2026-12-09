@@ -1,4 +1,4 @@
-//! Shared DeepSeek semantic declarations; no backend resources are constructed here.
+//! Shared semantic declarations; no backend resources are constructed here.
 use oi_kit_inference_nn::Error;
 use oi_kit_inference_runtime::{
     ArchitectureParameterDescription, ComponentDefinition, ComponentUnit, ExecutionUnitAddress,
@@ -36,7 +36,7 @@ fn units(
     let layout = parameters.unit_layout();
     (0..layout.len())
         .map(|ordinal| {
-            let address = layout.address(ordinal).expect("declared DeepSeek unit");
+            let address = layout.address(ordinal).expect("declared unit");
             ComponentUnit {
                 path: path(address, ordinal),
                 state: ordinal..ordinal + 1,
@@ -117,7 +117,7 @@ pub(super) fn state_partition_plan(
     let targets = parameters
         .unit_layout()
         .group_range(0)
-        .expect("declared DeepSeek target group")
+        .expect("declared target group")
         .len();
     crate::transport::pipeline_with_output_state(0, targets, state)
 }

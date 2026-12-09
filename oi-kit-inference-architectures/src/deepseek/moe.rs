@@ -1,4 +1,4 @@
-//! Typed routed/shared declarations and execution for DeepSeek V3 and V4.
+//! Typed routed/shared declarations and execution for MLA/MoE and DeepSeek V4 decoders.
 
 use oi_kit_inference_nn::{
     DeclareLogicalParameters, Error, GatedProductPolicy, GroupSelectionOperator,
@@ -25,9 +25,7 @@ impl DeclareLogicalParameters for RoutedSpec {
         if self.shared.gate.input != self.parameters.experts.input_dimensions()
             || self.shared.down.output != self.parameters.experts.output_dimensions()
         {
-            return Err(Error::backend(
-                "incompatible DeepSeek routed/shared branch geometry",
-            ));
+            return Err(Error::backend("incompatible routed/shared branch geometry"));
         }
         let mut parameters = self.parameters.logical_parameters()?;
         parameters.extend(self.shared.logical_parameters()?);
@@ -442,7 +440,7 @@ fn restore_routed_precision<T: Tensor>(
 ) -> Result<T, Error> {
     let element = input
         .element_type()
-        .ok_or_else(|| Error::backend("unknown DeepSeek routed input precision"))?;
+        .ok_or_else(|| Error::backend("unknown routed input precision"))?;
     if routed.element_type() == Some(element) {
         Ok(routed)
     } else {

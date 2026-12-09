@@ -419,7 +419,7 @@ pub fn prepared_safetensors_floating_state_dtype_source(
         }
         SafetensorsModelConfig::Lfm3Vl(_) => "model.language_model.embed_tokens.weight".into(),
         SafetensorsModelConfig::DeepSeekV4(_) => "embed.weight".into(),
-        SafetensorsModelConfig::DeepSeekV3(_)
+        SafetensorsModelConfig::MlaMoe(_)
         | SafetensorsModelConfig::K2Horizon(_)
         | SafetensorsModelConfig::KimiLinear(_)
         | SafetensorsModelConfig::Gemma2(_)
@@ -447,7 +447,7 @@ pub fn prepared_gguf_floating_state_dtype_source(
                 "Realtime floating-state dtype belongs to the realtime loader contract",
             ));
         }
-        GgufModelConfig::DeepSeekV3(_)
+        GgufModelConfig::MlaMoe(_)
         | GgufModelConfig::DeepSeekV4(_)
         | GgufModelConfig::DiffusionGemma(_)
         | GgufModelConfig::Gemma4(_)
@@ -537,7 +537,7 @@ pub fn prepared_safetensors_capabilities(
                 },
                 0,
             ),
-            SafetensorsModelConfig::DeepSeekV3(args) => {
+            SafetensorsModelConfig::MlaMoe(args) => {
                 let mut capabilities = routed_text(args.has_sparse_moe_layers());
                 capabilities.3 = usize::try_from(args.num_nextn_predict_layers).map_err(invalid)?;
                 capabilities
@@ -758,7 +758,7 @@ pub fn prepared_gguf_capabilities(
         GgufModelConfig::DiffusionGemma(family) => family.text.num_experts.is_some(),
         GgufModelConfig::Gemma4(family) => family.text.num_experts.is_some(),
         GgufModelConfig::Muse(args) => args.is_moe(),
-        GgufModelConfig::DeepSeekV3(args) => args.has_sparse_moe_layers(),
+        GgufModelConfig::MlaMoe(args) => args.has_sparse_moe_layers(),
         GgufModelConfig::DeepSeekV4(_) | GgufModelConfig::GptOss(_) => true,
         GgufModelConfig::Inkling(args) => args.text_config.has_sparse_moe_layers(),
         GgufModelConfig::Inkling2Loop(_) => true,

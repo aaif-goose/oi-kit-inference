@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn prepare<B, S, V>(
-    args: &crate::deepseek::V3Args,
+    args: &crate::deepseek::MlaMoeArgs,
     selected: SelectedPartitionedAdmission<
         oi_kit_inference_runtime::SelectedReplicatedTextRealization,
         oi_kit_inference_runtime::ReplicatedTextRequirements,
@@ -22,17 +22,17 @@ where
 {
     if args.has_sparse_moe_layers() || args.num_nextn_predict_layers != 0 {
         return Err(PreparedExecutionError::architecture(
-            "direct V3 partition requires a dense prediction-free schedule",
+            "direct MLA/MoE partition requires a dense prediction-free schedule",
         ));
     }
-    let selected_args = crate::replicated_text::selected_deepseek_v3_args(args, selected.base())
+    let selected_args = crate::replicated_text::selected_mla_moe_args(args, selected.base())
         .map_err(PreparedExecutionError::architecture)?;
     let retained = selected
         .base()
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            PreparedExecutionError::architecture("V3 selection has no retained definition")
+            PreparedExecutionError::architecture("MLA/MoE selection has no retained definition")
         })?;
     let definition = crate::replicated_text::executable_component(selected.base())
         .map_err(PreparedExecutionError::architecture)?;
@@ -42,15 +42,15 @@ where
         .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
         return Err(PreparedExecutionError::architecture(
-            "dense V3 partition must own one target group",
+            "dense MLA/MoE partition must own one target group",
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
         return Err(PreparedExecutionError::architecture(
-            "dense V3 admission names another execution group",
+            "dense MLA/MoE admission names another execution group",
         ));
     }
-    let geometry = crate::deepseek::parallel::v3_local_geometry(&selected_args, &layout)
+    let geometry = crate::deepseek::parallel::mla_moe_local_geometry(&selected_args, &layout)
         .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
@@ -61,7 +61,7 @@ where
             &complete_state,
             &state_plan,
             geometry.clone(),
-            crate::deepseek::v3::TargetBoundarySchema::from_args(&selected_args),
+            crate::deepseek::mla_moe::TargetBoundarySchema::from_args(&selected_args),
         )
         .map_err(PreparedExecutionError::architecture)?;
     let tasks = oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
@@ -71,20 +71,21 @@ where
     )
     .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = if selected.base().uses_weight_transform() {
-        let source_args = crate::replicated_text::source_deepseek_v3_args(args, selected.base())
+        let source_args = crate::replicated_text::source_mla_moe_args(args, selected.base())
             .map_err(PreparedExecutionError::architecture)?;
-        let source_definition = crate::deepseek::v3::project_parameters(&source_args, &retained)
-            .map_err(PreparedExecutionError::architecture)?;
+        let source_definition =
+            crate::deepseek::mla_moe::project_parameters(&source_args, &retained)
+                .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = source_definition.parameters().clone();
         let source_layout =
             derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
                 .map_err(PreparedExecutionError::architecture)?;
         let source_geometry =
-            crate::deepseek::parallel::v3_local_geometry(&source_args, &source_layout)
+            crate::deepseek::parallel::mla_moe_local_geometry(&source_args, &source_layout)
                 .map_err(PreparedExecutionError::architecture)?;
         if source_geometry.state_layout() != &complete_state {
             return Err(PreparedExecutionError::architecture(
-                "dense V3 transform source changed local state geometry",
+                "dense MLA/MoE transform source changed local state geometry",
             ));
         }
         let source_partition = selected
@@ -94,10 +95,10 @@ where
                 &complete_state,
                 &state_plan,
                 source_geometry.clone(),
-                crate::deepseek::v3::TargetBoundarySchema::from_args(&source_args),
+                crate::deepseek::mla_moe::TargetBoundarySchema::from_args(&source_args),
             )
             .map_err(PreparedExecutionError::architecture)?;
-        let model = crate::deepseek::v3::V3Kernel::<B>::from_partition_definition(
+        let model = crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
             source_args,
             source_definition,
             source_geometry,
@@ -109,10 +110,10 @@ where
     } else {
         None
     };
-    let capability_estimate = crate::capability::deepseek_v3(&selected_args)
-        .map_err(PreparedExecutionError::architecture)?;
+    let capability_estimate =
+        crate::capability::mla_moe(&selected_args).map_err(PreparedExecutionError::architecture)?;
     let effective_model_type = selected_args.model_type.clone();
-    let model = crate::deepseek::v3::V3Kernel::<B>::from_partition_definition(
+    let model = crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
         selected_args,
         definition,
         geometry,

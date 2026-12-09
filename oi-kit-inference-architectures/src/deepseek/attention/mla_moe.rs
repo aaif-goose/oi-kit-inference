@@ -1,12 +1,13 @@
-//! Backend-neutral DeepSeek-V3/R1 multi-head latent attention.
+//! Multi-head latent attention for DeepSeek-V3/R1 and GLM-4.7-Flash.
 
 use oi_kit_inference_nn::{
-    AttentionMask, BlockwiseAttentionBackend, BlockwiseAttentionSpec, CompressedAttentionCache,
-    CompressedAttentionState, Error, Index, LinearOperator, LowRankProjection,
-    NormalizationOperator, Parameterized, RotaryOperator, RotaryPosition, Tensor,
+    AttentionArithmetic, AttentionMask, AttentionRequest, BlockwiseAttentionBackend,
+    BlockwiseAttentionSpec, CompressedAttentionCache, CompressedAttentionState, Error, Index,
+    LinearOperator, LowRankProjection, NormalizationOperator, Parameterized, RotaryOperator,
+    RotaryPosition, Tensor,
 };
 
-use crate::{decoder::ComponentInstrumentation, deepseek::V3Args};
+use crate::{decoder::ComponentInstrumentation, deepseek::MlaMoeArgs};
 
 /// Direct or normalized low-rank query projection.
 #[derive(Debug, Clone, Parameterized)]
@@ -36,8 +37,76 @@ impl<B: BlockwiseAttentionBackend> QueryProjection<B> {
     }
 }
 
-/// Canonical V3 MLA module. Fused and split physical KV-B layouts bind to the
-/// same `kv_b` parameter identity and therefore share this execution path.
+/// Projection on either side of the attention sum. Absorbed banks retain
+/// their packed rows and project each query head into the common cache space.
+#[derive(Debug, Clone, Parameterized)]
+#[parameterized(tensor = "B::Tensor")]
+enum LatentProjection<B: BlockwiseAttentionBackend> {
+    Reconstruct(B::Linear),
+    Absorbed { query: B::Linear, value: B::Linear },
+}
+
+impl<B: BlockwiseAttentionBackend> LatentProjection<B> {
+    fn keys_values(
+        &mut self,
+        latent: &B::Tensor,
+        rotary: &B::Tensor,
+        heads: i32,
+        nope: i32,
+        value_dimensions: i32,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<(B::Tensor, B::Tensor), Error> {
+        match self {
+            Self::Absorbed { .. } => {
+                let key = B::Tensor::concatenate(&[latent.clone(), rotary.clone()], -1, context)?;
+                Ok((
+                    key.expand_dims(1, context)?,
+                    latent.expand_dims(1, context)?,
+                ))
+            }
+            Self::Reconstruct(kv) => {
+                let projected = kv.forward(latent, context)?.reshape(
+                    &[latent.dim(0), latent.dim(1), heads, nope + value_dimensions],
+                    context,
+                )?;
+                let key = slice_last(&projected, 0, nope, context)?;
+                let value = slice_last(&projected, nope, nope + value_dimensions, context)?;
+                let rotary = rotary.expand_dims(2, context)?;
+                let rotary = B::Tensor::concatenate(
+                    &vec![rotary; usize::try_from(heads).map_err(Error::backend)?],
+                    2,
+                    context,
+                )?;
+                let key = B::Tensor::concatenate(&[key, rotary], -1, context)?;
+                Ok((
+                    key.transpose_axes(&[0, 2, 1, 3], context)?,
+                    value.transpose_axes(&[0, 2, 1, 3], context)?,
+                ))
+            }
+        }
+    }
+
+    fn output(
+        &mut self,
+        attended: B::Tensor,
+        heads: i32,
+        width: i32,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error> {
+        let attended = match self {
+            Self::Reconstruct(_) => attended,
+            Self::Absorbed { value, .. } => oi_kit_inference_nn::project_group_diagonal(
+                value, &attended, heads, width, context, None,
+            )?,
+        };
+        let shape = [attended.dim(0), attended.dim(2), heads * width];
+        attended
+            .transpose_axes(&[0, 2, 1, 3], context)?
+            .reshape(&shape, context)
+    }
+}
+
+/// MLA with a head-independent latent and rotary cache.
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
 pub struct Attention<B: BlockwiseAttentionBackend> {
@@ -53,10 +122,12 @@ pub struct Attention<B: BlockwiseAttentionBackend> {
     latent_dimensions: i32,
     #[parameter(skip)]
     scale: f32,
+    #[parameter(skip)]
+    arithmetic: AttentionArithmetic,
     query: QueryProjection<B>,
     kv_a: B::Linear,
     kv_norm: B::Normalization,
-    kv_b: B::Linear,
+    kv_b: LatentProjection<B>,
     output: B::Linear,
     rotary: B::Rotary,
 }
@@ -65,21 +136,21 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
     /// Builds one unloaded target or MTP MLA layer under its canonical global
     /// parameter root.
     pub fn new(
-        args: &V3Args,
+        args: &MlaMoeArgs,
         layer: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         args.validate().map_err(Error::backend)?;
-        let spec = super::super::v3_specs::attention_spec(
+        let spec = super::super::mla_moe_specs::attention_spec(
             args,
             &format!("model.layers.{layer}.self_attn"),
         )?;
         let geometry = spec.geometry;
         let query = match spec.query {
-            super::super::v3_specs::QuerySpec::Direct(projection) => {
+            super::super::mla_moe_specs::QuerySpec::Direct(projection) => {
                 QueryProjection::Direct(B::linear(projection, context)?)
             }
-            super::super::v3_specs::QuerySpec::LowRank(projection) => {
+            super::super::mla_moe_specs::QuerySpec::LowRank(projection) => {
                 QueryProjection::LowRank(LowRankProjection::new(projection, context)?)
             }
         };
@@ -90,10 +161,21 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
             value_dimensions: geometry.value_dimensions(),
             latent_dimensions: geometry.latent_dimensions(),
             scale: spec.scale,
+            arithmetic: spec.arithmetic,
             query,
             kv_a: B::linear(spec.kv_a, context)?,
             kv_norm: B::normalization(spec.kv_norm, context)?,
-            kv_b: B::linear(spec.kv_b, context)?,
+            kv_b: match spec.kv_b {
+                super::super::mla_moe_specs::LatentProjectionSpec::Reconstruct(kv) => {
+                    LatentProjection::Reconstruct(B::linear(kv, context)?)
+                }
+                super::super::mla_moe_specs::LatentProjectionSpec::Absorbed { query, value } => {
+                    LatentProjection::Absorbed {
+                        query: B::linear(query, context)?,
+                        value: B::linear(value, context)?,
+                    }
+                }
+            },
             output: B::linear(spec.output, context)?,
             rotary: B::rotary(spec.rotary.prepare()?, context)?,
         })
@@ -160,6 +242,19 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
         // Rotary operators index positions along the penultimate axis. Keep
         // sequence there so the phase is independent of the local head count.
         let query_nope = slice_last(&query, 0, self.nope, context)?;
+        let query_nope = match &mut self.kv_b {
+            LatentProjection::Reconstruct(_) => query_nope,
+            LatentProjection::Absorbed { query, .. } => {
+                oi_kit_inference_nn::project_group_diagonal(
+                    query,
+                    &query_nope,
+                    self.heads,
+                    self.latent_dimensions,
+                    context,
+                    None,
+                )?
+            }
+        };
         let query_rope = slice_last(&query, self.nope, self.nope + self.rope_dimensions, context)?;
         let query_rope =
             self.rotary
@@ -192,7 +287,7 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
                 } else {
                     let mut accumulator = B::begin_blockwise_attention(
                         BlockwiseAttentionSpec {
-                            arithmetic: oi_kit_inference_nn::AttentionArithmetic::Fused,
+                            arithmetic: self.arithmetic,
                             queries: &queries,
                             scale: self.scale,
                             mask,
@@ -204,97 +299,80 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
                         },
                         context,
                     )?;
-                    cache.visit_blocks(tokens, context, |block| {
-                        let cached_tokens = block.state.latent.dim(1);
-                        let projected = self.kv_b.forward(&block.state.latent, context)?.reshape(
-                            &[
-                                batch,
-                                cached_tokens,
+                    for pass in 0..B::blockwise_attention_passes(&accumulator) {
+                        if pass > 0 {
+                            B::begin_blockwise_attention_pass(&mut accumulator, pass, context)?;
+                        }
+                        cache.visit_blocks(tokens, context, |block| {
+                            let (keys, values) = self.kv_b.keys_values(
+                                &block.state.latent,
+                                &block.state.rotary,
                                 self.heads,
-                                self.nope + self.value_dimensions,
-                            ],
-                            context,
-                        )?;
-                        let key_nope = slice_last(&projected, 0, self.nope, context)?;
-                        let values = slice_last(
-                            &projected,
-                            self.nope,
-                            self.nope + self.value_dimensions,
-                            context,
-                        )?
-                        .transpose_axes(&[0, 2, 1, 3], context)?;
-                        let rotary = block.state.rotary.expand_dims(2, context)?;
-                        let rotary = B::Tensor::concatenate(
-                            &vec![rotary; usize::try_from(self.heads).map_err(Error::backend)?],
-                            2,
-                            context,
-                        )?;
-                        let keys = B::Tensor::concatenate(&[key_nope, rotary], -1, context)?
-                            .transpose_axes(&[0, 2, 1, 3], context)?;
-                        B::accumulate_blockwise_attention(
-                            &mut accumulator,
-                            block.start,
-                            block.end,
-                            keys,
-                            values,
-                            context,
-                        )
-                    })?;
-                    let attended = B::finish_blockwise_attention(accumulator, context)?
-                        .transpose_axes(&[0, 2, 1, 3], context)?
-                        .reshape(
-                            &[batch, tokens, self.heads * self.value_dimensions],
-                            context,
-                        )?;
-                    return Ok(attended);
+                                self.nope,
+                                self.value_dimensions,
+                                context,
+                            )?;
+                            B::accumulate_blockwise_attention(
+                                &mut accumulator,
+                                block.start,
+                                block.end,
+                                keys,
+                                values,
+                                context,
+                            )
+                        })?;
+                    }
+                    let attended = B::finish_blockwise_attention(accumulator, context)?;
+                    return self
+                        .kv_b
+                        .output(attended, self.heads, self.value_dimensions, context);
                 }
             }
         };
-        let cached_tokens = latent.dim(1);
-        let projected = self.kv_b.forward(&latent, context)?.reshape(
-            &[
-                batch,
-                cached_tokens,
-                self.heads,
-                self.nope + self.value_dimensions,
-            ],
-            context,
-        )?;
-        let key_nope = slice_last(&projected, 0, self.nope, context)?;
-        let values = slice_last(
-            &projected,
+        let (keys, values) = self.kv_b.keys_values(
+            &latent,
+            &rotary,
+            self.heads,
             self.nope,
-            self.nope + self.value_dimensions,
-            context,
-        )?
-        .transpose_axes(&[0, 2, 1, 3], context)?;
-        let rotary = rotary.expand_dims(2, context)?;
-        let rotary = B::Tensor::concatenate(
-            &vec![rotary; usize::try_from(self.heads).map_err(Error::backend)?],
-            2,
+            self.value_dimensions,
             context,
         )?;
-        let keys = B::Tensor::concatenate(&[key_nope, rotary], -1, context)?
-            .transpose_axes(&[0, 2, 1, 3], context)?;
-        let attention_mask = match mask {
-            Some(mask) => AttentionMask::Tensor(mask),
-            None if tokens > 1 => AttentionMask::Causal,
-            None => AttentionMask::None,
+        let attended = if self.arithmetic == AttentionArithmetic::InputScores {
+            let causal = if mask.is_none() && tokens > 1 {
+                Some(B::causal_mask(tokens, offset, None, context)?)
+            } else {
+                None
+            };
+            B::attention_with_sinks(
+                AttentionRequest {
+                    arithmetic: self.arithmetic,
+                    queries,
+                    keys,
+                    values,
+                    scale: self.scale,
+                    softcap: None,
+                    mask: mask.or(causal.as_ref()),
+                    sinks: None,
+                },
+                context,
+            )?
+        } else {
+            let attention_mask = match mask {
+                Some(mask) => AttentionMask::Tensor(mask),
+                None if tokens > 1 => AttentionMask::Causal,
+                None => AttentionMask::None,
+            };
+            B::Tensor::scaled_dot_product_attention(
+                &queries,
+                &keys,
+                &values,
+                self.scale,
+                attention_mask,
+                context,
+            )?
         };
-        let attended = B::Tensor::scaled_dot_product_attention(
-            &queries,
-            &keys,
-            &values,
-            self.scale,
-            attention_mask,
-            context,
-        )?
-        .transpose_axes(&[0, 2, 1, 3], context)?
-        .reshape(
-            &[batch, tokens, self.heads * self.value_dimensions],
-            context,
-        )?;
-        Ok(attended)
+        self.kv_b
+            .output(attended, self.heads, self.value_dimensions, context)
     }
 }
 

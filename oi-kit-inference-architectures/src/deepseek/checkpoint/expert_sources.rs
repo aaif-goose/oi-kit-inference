@@ -24,7 +24,7 @@ fn names(
         independent,
     }
 }
-pub(super) fn v3_names(
+pub(super) fn mla_moe_names(
     source: &PackedGatedProductParameters<'_>,
     root: &str,
 ) -> GatedProductExpertLayoutNames {

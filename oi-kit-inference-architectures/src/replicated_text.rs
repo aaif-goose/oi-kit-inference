@@ -44,7 +44,7 @@ use crate::{
 struct Lfm2Replicated;
 struct Lfm3Replicated;
 struct KimiLinearReplicated;
-struct DeepSeekV3DenseReplicated;
+struct MlaMoeDenseReplicated;
 pub(crate) struct NemotronHReplicated;
 pub(crate) struct QwenHybridReplicated;
 
@@ -353,10 +353,11 @@ impl<B: oi_kit_inference_nn::BlockwiseAttentionBackend> CompressedReplicatedFami
 }
 
 impl<B: oi_kit_inference_nn::BlockwiseAttentionBackend> CompressedReplicatedFamily<B>
-    for DeepSeekV3DenseReplicated
+    for MlaMoeDenseReplicated
 {
-    type Config = crate::deepseek::V3Args;
-    type Unit = crate::deepseek::block::DenseV3Block<B>;
+    const CHUNKED_PREFILL: bool = crate::deepseek::mla_moe::CHUNKED_TEXT_PREFILL;
+    type Config = crate::deepseek::MlaMoeArgs;
+    type Unit = crate::deepseek::block::DenseMlaMoeBlock<B>;
 
     fn validate(config: &Self::Config) -> Result<(), oi_kit_inference_nn::Error> {
         config
@@ -369,7 +370,7 @@ impl<B: oi_kit_inference_nn::BlockwiseAttentionBackend> CompressedReplicatedFami
                 .any(|policy| *policy == crate::deepseek::LayerPolicy::SparseMoe)
         {
             return Err(oi_kit_inference_nn::Error::backend(
-                "replicated DeepSeek-V3 configuration contains routed or prediction layers",
+                "replicated MLA/MoE configuration contains routed or prediction layers",
             ));
         }
         Ok(())
@@ -377,7 +378,7 @@ impl<B: oi_kit_inference_nn::BlockwiseAttentionBackend> CompressedReplicatedFami
     fn definition(
         config: &Self::Config,
     ) -> Result<oi_kit_inference_runtime::ComponentDefinition, oi_kit_inference_nn::Error> {
-        crate::deepseek::v3::component_definition(config, None)
+        crate::deepseek::mla_moe::component_definition(config, None)
     }
     fn construct_statics(
         config: &Self::Config,
@@ -395,14 +396,14 @@ impl<B: oi_kit_inference_nn::BlockwiseAttentionBackend> CompressedReplicatedFami
         global_layer_start: usize,
         topology: oi_kit_inference_core::cache::PromptCacheTopology,
     ) -> Result<oi_kit_inference_runtime::ModelStateIdentity, oi_kit_inference_nn::Error> {
-        crate::deepseek::v3::state_identity(config, layout, global_layer_start, topology)
+        crate::deepseek::mla_moe::state_identity(config, layout, global_layer_start, topology)
     }
     fn build_unit(
         config: &Self::Config,
         index: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self::Unit, oi_kit_inference_nn::Error> {
-        crate::deepseek::block::DenseV3Block::new(config, index, context)
+        crate::deepseek::block::DenseMlaMoeBlock::new(config, index, context)
     }
     fn mask_layer(config: &Self::Config) -> Option<usize> {
         (!config.layer_schedule.is_empty()).then_some(0)
@@ -1133,7 +1134,7 @@ where
         | EligibleConfig::NemotronH(_)
         | EligibleConfig::QwenHybrid(_)
         | EligibleConfig::GptOss(_, _)
-        | EligibleConfig::DeepSeekV3(_)
+        | EligibleConfig::MlaMoe(_)
         | EligibleConfig::DeepSeekV4(_)
         | EligibleConfig::DiffusionGemma(_)
         | EligibleConfig::NemotronLabsDiffusion(_)
@@ -1353,10 +1354,10 @@ fn projected_component(
                 crate::deepseek::v4::project_parameters(&target, &retained)
                     .map_err(|error| error.to_string())?
             }
-            (Some(SafetensorsModelConfig::DeepSeekV3(args)), None)
-            | (None, Some(GgufModelConfig::DeepSeekV3(args))) => {
-                let target = selected_deepseek_v3_args(args, selected)?;
-                crate::deepseek::v3::project_parameters(&target, &retained)
+            (Some(SafetensorsModelConfig::MlaMoe(args)), None)
+            | (None, Some(GgufModelConfig::MlaMoe(args))) => {
+                let target = selected_mla_moe_args(args, selected)?;
+                crate::deepseek::mla_moe::project_parameters(&target, &retained)
                     .map_err(|error| error.to_string())?
             }
             (Some(SafetensorsModelConfig::Lfm2(args)), None)
@@ -1732,31 +1733,29 @@ pub(crate) fn selected_qwen_hybrid_args(
     args.with_formats(target).map_err(|e| e.to_string())
 }
 
-pub(crate) fn selected_deepseek_v3_args(
-    args: &crate::deepseek::V3Args,
+pub(crate) fn selected_mla_moe_args(
+    args: &crate::deepseek::MlaMoeArgs,
     selected: &SelectedReplicatedTextRealization,
-) -> Result<crate::deepseek::V3Args, String> {
-    crate::deepseek::v3_with_checkpoint_formats(
+) -> Result<crate::deepseek::MlaMoeArgs, String> {
+    crate::deepseek::mla_moe_with_checkpoint_formats(
         args,
         selected
-            .parameters()
-            .iter()
-            .map(|parameter| (parameter.name().to_owned(), parameter.executable()))
+            .matrix_formats_for(selected.requirements())
+            .into_iter()
             .collect(),
     )
 }
 
-pub(crate) fn source_deepseek_v3_args(
-    args: &crate::deepseek::V3Args,
+pub(crate) fn source_mla_moe_args(
+    args: &crate::deepseek::MlaMoeArgs,
     selected: &SelectedReplicatedTextRealization,
-) -> Result<crate::deepseek::V3Args, String> {
-    crate::deepseek::v3_with_checkpoint_formats(
+) -> Result<crate::deepseek::MlaMoeArgs, String> {
+    crate::deepseek::mla_moe_with_checkpoint_formats(
         args,
         selected
             .requirements()
-            .parameters()
-            .iter()
-            .map(|parameter| (parameter.name().to_owned(), parameter.native_executable()))
+            .native_matrix_formats()
+            .into_iter()
             .collect(),
     )
 }
@@ -2057,7 +2056,7 @@ where
         | EligibleConfig::K2Horizon(_, _)
         | EligibleConfig::Qwen(_, _)
         | EligibleConfig::GptOss(_, _)
-        | EligibleConfig::DeepSeekV3(_)
+        | EligibleConfig::MlaMoe(_)
         | EligibleConfig::DeepSeekV4(_)
         | EligibleConfig::DiffusionGemma(_)
         | EligibleConfig::NemotronLabsDiffusion(_)
@@ -2215,7 +2214,7 @@ where
     S: LayerRuntimeState<B>,
     V: ReplicatedTextArchitectureVisitor<B, S>,
     P: CompressedProfile<B, S, KimiLinearReplicated>
-        + CompressedProfile<B, S, DeepSeekV3DenseReplicated>,
+        + CompressedProfile<B, S, MlaMoeDenseReplicated>,
 {
     let requirements = selected.requirements().clone();
     let retained = requirements.shared_component_definition().ok_or_else(|| {
@@ -2290,13 +2289,13 @@ where
                 |args: &crate::kimi_linear::ModelArgs| plan.kimi_declaration(args)
             )
         }
-        EligibleConfig::DeepSeekV3(args) => visit_family!(
-            DeepSeekV3DenseReplicated,
+        EligibleConfig::MlaMoe(args) => visit_family!(
+            MlaMoeDenseReplicated,
             args,
-            crate::capability::deepseek_v3,
-            selected_deepseek_v3_args,
-            crate::deepseek::v3_architecture_fingerprint,
-            |args: &crate::deepseek::V3Args| Ok::<_, String>(args.clone())
+            crate::capability::mla_moe,
+            selected_mla_moe_args,
+            crate::deepseek::mla_moe_architecture_fingerprint,
+            |args: &crate::deepseek::MlaMoeArgs| Ok::<_, String>(args.clone())
         ),
         _ => Err(ReplicatedTextIneligibility::Unrelated.into()),
     }
@@ -2860,7 +2859,7 @@ enum EligibleConfig<'a> {
         &'a crate::gpt_oss::ModelArgs,
         Arc<crate::gpt_oss::Declaration>,
     ),
-    DeepSeekV3(&'a crate::deepseek::V3Args),
+    MlaMoe(&'a crate::deepseek::MlaMoeArgs),
     DeepSeekV4(&'a crate::deepseek::V4Args),
     DiffusionGemma(&'a crate::diffusion_gemma::FamilyConfig),
     Gemma4(&'a crate::gemma4::FamilyConfig),
@@ -2882,6 +2881,7 @@ impl EligibleConfig<'_> {
                 args.text_declaration().execution_topology(*args)?
             }
             Self::DiffusionGemma(args) => crate::diffusion_gemma::topology::text(args)?,
+            Self::MlaMoe(args) => args.parameters().execution_topology(args, false)?,
             Self::Llama(args, declaration) => declaration.execution_topology(*args)?,
             Self::Nanbeige(args, declaration) => declaration.execution_topology(*args)?,
             Self::Gemma2(args, declaration) => declaration.execution_topology(*args)?,
@@ -2926,6 +2926,7 @@ impl EligibleConfig<'_> {
             | Self::K2Horizon(_, _)
             | Self::GptOss(_, _) => crate::decoder::CHUNKED_TEXT_PREFILL,
             Self::Muse(_) => crate::muse::model::RETAINED_PREFILL,
+            Self::MlaMoe(_) => crate::deepseek::mla_moe::CHUNKED_TEXT_PREFILL,
             Self::Lfm2(_) => crate::lfm2::CHUNKED_TEXT_PREFILL,
             Self::Lfm3(_) => crate::lfm3::CHUNKED_TEXT_PREFILL,
             Self::QwenHybrid(_) | Self::QwenCompositeHybrid(_) => {
@@ -3000,7 +3001,7 @@ impl EligibleConfig<'_> {
                     .wire_schema()
                     .map_err(|error| error.to_string())
             }
-            Self::DeepSeekV3(args) => crate::deepseek::v3::TargetBoundarySchema::from_args(args)
+            Self::MlaMoe(args) => crate::deepseek::mla_moe::TargetBoundarySchema::from_args(args)
                 .wire_schema()
                 .map_err(|error| error.to_string()),
             Self::DeepSeekV4(args) => crate::deepseek::v4::TargetBoundarySchema::from_args(args)
@@ -3180,10 +3181,10 @@ impl EligibleConfig<'_> {
                     )?;
                 }
             }
-            Self::DeepSeekV3(args) => {
+            Self::MlaMoe(args) => {
                 let parameters = self.parameter_description()?;
                 for ordinal in 0..parameters.unit_layout().len() {
-                    extend(crate::deepseek::v3_unit_recipes(
+                    extend(crate::deepseek::mla_moe_unit_recipes(
                         source, args, ordinal, true,
                     )?)?;
                 }
@@ -3371,7 +3372,7 @@ impl EligibleConfig<'_> {
                 crate::qwen::hybrid::prompt_cache_architecture_fingerprint(args)
             }
             Self::GptOss(args, _) => crate::gpt_oss::prompt_cache_architecture_fingerprint(args),
-            Self::DeepSeekV3(args) => crate::deepseek::v3_architecture_fingerprint(args),
+            Self::MlaMoe(args) => crate::deepseek::mla_moe_architecture_fingerprint(args),
             Self::DeepSeekV4(args) => crate::deepseek::v4_architecture_fingerprint(args),
             Self::DiffusionGemma(args) => args.architecture_fingerprint(),
             Self::Gemma4(args) => args.architecture_fingerprint(),
@@ -3474,7 +3475,7 @@ impl EligibleConfig<'_> {
             Self::KimiLinear(_) | Self::NemotronH(_) | Self::QwenHybrid(_) => {
                 NeuralOperatorCapabilities::NONE
             }
-            Self::DeepSeekV3(_) => crate::operator_requirements::DEEPSEEK_V3,
+            Self::MlaMoe(_) => crate::operator_requirements::MLA_MOE,
             Self::DeepSeekV4(_) => crate::operator_requirements::DEEPSEEK_V4,
             Self::DiffusionGemma(_) => crate::operator_requirements::GEMMA4
                 .union(NeuralOperatorCapabilities::WEIGHTED_EMBEDDING),
@@ -3515,7 +3516,7 @@ impl EligibleConfig<'_> {
             Self::KimiLinear(declaration) => Ok(declaration.definition().as_ref().clone()),
             Self::NemotronH(declaration) => Ok(declaration.definition().as_ref().clone()),
             Self::QwenHybrid(args) => crate::qwen::hybrid::component_definition(args, None),
-            Self::DeepSeekV3(args) => crate::deepseek::v3::component_definition(args, None),
+            Self::MlaMoe(args) => crate::deepseek::mla_moe::component_definition(args, None),
             Self::DeepSeekV4(args) => crate::deepseek::v4::component_definition(args, None),
             Self::DiffusionGemma(args) => {
                 crate::diffusion_gemma::model::component_definition(args, None)
@@ -3552,7 +3553,7 @@ impl EligibleConfig<'_> {
             Self::NemotronH(declaration) => return Ok(declaration.blocks.len()),
             Self::QwenHybrid(args) => args.num_hidden_layers,
             Self::GptOss(args, _) => args.num_hidden_layers,
-            Self::DeepSeekV3(args) => args.num_hidden_layers,
+            Self::MlaMoe(args) => args.num_hidden_layers,
             Self::DeepSeekV4(args) => args.num_hidden_layers,
             Self::DiffusionGemma(args) => return Ok(args.text.num_hidden_layers()),
             Self::Gemma4(args) => {
@@ -3627,8 +3628,8 @@ impl EligibleConfig<'_> {
                 crate::qwen::hybrid::state_layout(args).map_err(|error| error.to_string())
             }
             Self::GptOss(_, declaration) => Ok(declaration.common().state_layout().clone()),
-            Self::DeepSeekV3(args) => {
-                crate::deepseek::v3::state_layout(args).map_err(|error| error.to_string())
+            Self::MlaMoe(args) => {
+                crate::deepseek::mla_moe::state_layout(args).map_err(|error| error.to_string())
             }
             Self::DeepSeekV4(args) => {
                 crate::deepseek::v4::state_layout(args).map_err(|error| error.to_string())
@@ -3867,23 +3868,23 @@ impl EligibleConfig<'_> {
                 }
                 Ok(shapes)
             }
-            Self::DeepSeekV3(args) => {
-                let mut shapes = crate::deepseek::checkpoint::v3_source_linear_shapes(args)?;
+            Self::MlaMoe(args) => {
+                let mut shapes = crate::deepseek::checkpoint::mla_moe_source_linear_shapes(args)?;
                 if args.num_nextn_predict_layers == 0 && args.has_sparse_moe_layers() {
                     insert_grouped_gated_linear_shapes(
                         &mut shapes,
                         &mut bank_companions,
-                        &crate::deepseek::v3_expert_realization_plan(
+                        &crate::deepseek::mla_moe_expert_realization_plan(
                             args,
                             None,
                             replicated_expert_topology()?,
                         )
                         .map_err(|error| error.to_string())?
-                        .ok_or("V3 routed parameters have no expert realization")?,
+                        .ok_or("MLA/MoE routed parameters have no expert realization")?,
                     )?;
                 }
                 if args.num_nextn_predict_layers > 0 {
-                    for spec in crate::deepseek::v3::expert_bank_specs(args)
+                    for spec in crate::deepseek::mla_moe::expert_bank_specs(args)
                         .map_err(|error| error.to_string())?
                         .values()
                     {
@@ -4088,7 +4089,7 @@ impl EligibleConfig<'_> {
             Self::KimiLinear(declaration) => return Ok(declaration.statics.clone()),
             Self::NemotronH(declaration) => return Ok(declaration.statics.clone()),
             Self::QwenHybrid(args) => return Ok(args.statics().clone()),
-            Self::DeepSeekV3(args) => args.parameters().statics.clone(),
+            Self::MlaMoe(args) => args.parameters().statics.clone(),
             Self::DeepSeekV4(args) => args.parameters().statics.clone(),
             Self::DiffusionGemma(args) => {
                 return Ok(args.pinned().ordinary.clone());
@@ -4151,7 +4152,7 @@ impl EligibleConfig<'_> {
             Self::QwenHybrid(args) => {
                 crate::qwen::hybrid::parameter_description(args, ParameterEncoding::Logical)
             }
-            Self::DeepSeekV3(args) => crate::deepseek::parallel::v3_parameter_description(args)
+            Self::MlaMoe(args) => crate::deepseek::parallel::mla_moe_parameter_description(args)
                 .map_err(|error| {
                     oi_kit_inference_runtime::ParallelPlanError::InvalidGroup(error.to_string())
                 }),
@@ -4817,11 +4818,11 @@ pub(crate) fn qwen_hybrid_replicated_text_requirements(
     replicated_text_requirements_for_config(inspection, EligibleConfig::QwenHybrid(args))
 }
 
-pub(crate) fn deepseek_v3_replicated_text_requirements(
+pub(crate) fn mla_moe_replicated_text_requirements(
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
-    args: &crate::deepseek::V3Args,
+    args: &crate::deepseek::MlaMoeArgs,
 ) -> Result<ReplicatedTextRequirements, ReplicatedTextRequirementsError> {
-    replicated_text_requirements_for_config(inspection, EligibleConfig::DeepSeekV3(args))
+    replicated_text_requirements_for_config(inspection, EligibleConfig::MlaMoe(args))
 }
 
 pub(crate) fn deepseek_v4_replicated_text_requirements(
@@ -4901,7 +4902,12 @@ fn replicated_text_requirements_for_structure(
     if let Some(extension) = plan.prediction_extension() {
         use crate::configuration::PredictionExtensionKind;
         let roles: &[&str] = match extension.kind() {
-            PredictionExtensionKind::DeepSeekV3Mtp => &["embedding"],
+            PredictionExtensionKind::MlaMoeMtp
+                if plan.model_kind() == crate::ModelKind::Glm4MoeLite =>
+            {
+                &[]
+            }
+            PredictionExtensionKind::MlaMoeMtp => &["embedding"],
             // These extensions consume the target vocabulary head.
             // Every independently executing prediction replica needs its selected
             // embedding and head shard, including non-output pipeline stages.
@@ -4935,7 +4941,7 @@ fn prediction_extension_materialization_parameters(
     let complete = extension.complete_architecture();
     let recipe_source = safetensors_inspection_recipe_source(inspection, complete)?;
     let config = match complete.model() {
-        SafetensorsModelConfig::DeepSeekV3(args) => EligibleConfig::DeepSeekV3(args),
+        SafetensorsModelConfig::MlaMoe(args) => EligibleConfig::MlaMoe(args),
         SafetensorsModelConfig::DeepSeekV4(args) => EligibleConfig::DeepSeekV4(args),
         SafetensorsModelConfig::Inkling(args) => EligibleConfig::Inkling(args),
         SafetensorsModelConfig::QwenHybrid(args) if args.vision.is_some() => {
@@ -5047,15 +5053,15 @@ fn prediction_extension_recipes(
         Ok(())
     };
     match extension.complete_architecture().model() {
-        SafetensorsModelConfig::DeepSeekV3(args) => {
+        SafetensorsModelConfig::MlaMoe(args) => {
             let target = usize::try_from(args.num_hidden_layers).map_err(|_| {
                 ReplicatedTextRequirementsError::InvalidArchitecture(
-                    "DeepSeek-V3 target depth exceeds usize".into(),
+                    "MLA/MoE target depth exceeds usize".into(),
                 )
             })?;
             for depth in 0..extension.depth() {
                 extend(
-                    crate::deepseek::v3_unit_recipes(source, args, target + depth, true)
+                    crate::deepseek::mla_moe_unit_recipes(source, args, target + depth, true)
                         .map_err(ReplicatedTextRequirementsError::InvalidArtifact)?,
                 )?;
             }
@@ -5818,18 +5824,18 @@ fn safetensors_eligible_config(
         SafetensorsModelConfig::Moshi(_) | SafetensorsModelConfig::VoiceChat(_) => {
             Err(ReplicatedTextIneligibility::Realtime)
         }
-        SafetensorsModelConfig::DeepSeekV3(args) if args.num_nextn_predict_layers > 0 => {
+        SafetensorsModelConfig::MlaMoe(args) if args.num_nextn_predict_layers > 0 => {
             Err(ReplicatedTextIneligibility::EmbeddedPrediction)
         }
         SafetensorsModelConfig::DeepSeekV4(args) if args.num_nextn_predict_layers > 0 => {
             Err(ReplicatedTextIneligibility::EmbeddedPrediction)
         }
-        SafetensorsModelConfig::DeepSeekV3(args) if args.has_sparse_moe_layers() => {
+        SafetensorsModelConfig::MlaMoe(args) if args.has_sparse_moe_layers() => {
             Err(ReplicatedTextIneligibility::Routed)
         }
         SafetensorsModelConfig::DeepSeekV4(_) => Err(ReplicatedTextIneligibility::Routed),
         SafetensorsModelConfig::GptOss(_) => Err(ReplicatedTextIneligibility::Routed),
-        SafetensorsModelConfig::DeepSeekV3(args) => Ok(EligibleConfig::DeepSeekV3(args)),
+        SafetensorsModelConfig::MlaMoe(args) => Ok(EligibleConfig::MlaMoe(args)),
     }
 }
 
@@ -5931,18 +5937,18 @@ fn gguf_eligible_config(
         GgufModelConfig::Gemma4(_) | GgufModelConfig::Inkling(_) | GgufModelConfig::Muse(_) => {
             Err(ReplicatedTextIneligibility::CompositeInput)
         }
-        GgufModelConfig::DeepSeekV3(args) if args.num_nextn_predict_layers > 0 => {
+        GgufModelConfig::MlaMoe(args) if args.num_nextn_predict_layers > 0 => {
             Err(ReplicatedTextIneligibility::EmbeddedPrediction)
         }
         GgufModelConfig::DeepSeekV4(args) if args.num_nextn_predict_layers > 0 => {
             Err(ReplicatedTextIneligibility::EmbeddedPrediction)
         }
-        GgufModelConfig::DeepSeekV3(args) if args.has_sparse_moe_layers() => {
+        GgufModelConfig::MlaMoe(args) if args.has_sparse_moe_layers() => {
             Err(ReplicatedTextIneligibility::Routed)
         }
         GgufModelConfig::DeepSeekV4(_) => Err(ReplicatedTextIneligibility::Routed),
         GgufModelConfig::GptOss(_) => Err(ReplicatedTextIneligibility::Routed),
-        GgufModelConfig::DeepSeekV3(args) => Ok(EligibleConfig::DeepSeekV3(args)),
+        GgufModelConfig::MlaMoe(args) => Ok(EligibleConfig::MlaMoe(args)),
         GgufModelConfig::Inkling2Loop(_) => Err(ReplicatedTextIneligibility::Routed),
     }
 }
@@ -5977,7 +5983,7 @@ fn ordinary_eligible_config(
         | EligibleConfig::NemotronH(_)
         | EligibleConfig::QwenHybrid(_)
         | EligibleConfig::GptOss(_, _)
-        | EligibleConfig::DeepSeekV3(_)
+        | EligibleConfig::MlaMoe(_)
         | EligibleConfig::DeepSeekV4(_)
         | EligibleConfig::DiffusionGemma(_)
         | EligibleConfig::NemotronLabsDiffusion(_)
@@ -7259,7 +7265,7 @@ pub(crate) fn partitioned_boundary_schema(
             plan.gpt_oss_declaration(args)
                 .map_err(ReplicatedTextRequirementsError::InvalidArchitecture)?,
         ),
-        (Some(SafetensorsModelConfig::DeepSeekV3(args)), None) => EligibleConfig::DeepSeekV3(args),
+        (Some(SafetensorsModelConfig::MlaMoe(args)), None) => EligibleConfig::MlaMoe(args),
         (Some(SafetensorsModelConfig::DeepSeekV4(args)), None) => EligibleConfig::DeepSeekV4(args),
         (None, Some(GgufModelConfig::Qwen(args))) if args.is_moe() => EligibleConfig::Qwen(
             args,
@@ -7271,7 +7277,7 @@ pub(crate) fn partitioned_boundary_schema(
             plan.gpt_oss_declaration(args)
                 .map_err(ReplicatedTextRequirementsError::InvalidArchitecture)?,
         ),
-        (None, Some(GgufModelConfig::DeepSeekV3(args))) => EligibleConfig::DeepSeekV3(args),
+        (None, Some(GgufModelConfig::MlaMoe(args))) => EligibleConfig::MlaMoe(args),
         (None, Some(GgufModelConfig::DeepSeekV4(args))) => EligibleConfig::DeepSeekV4(args),
         _ => eligible_config(plan)?,
     };

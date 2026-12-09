@@ -50,16 +50,16 @@ impl SelectedPredictionParameters {
                 .collect()
         };
         let (model, scopes) = match extension.complete_architecture().model() {
-            SafetensorsModelConfig::DeepSeekV3(args) => {
-                let target = crate::deepseek::v3_with_checkpoint_formats(
+            SafetensorsModelConfig::MlaMoe(args) => {
+                let target = crate::deepseek::mla_moe_with_checkpoint_formats(
                     args,
                     formats.into_iter().collect(),
                 )
                 .map_err(invalid)?;
-                let definition = crate::deepseek::v3::project_parameters(&target, source)
+                let definition = crate::deepseek::mla_moe::project_parameters(&target, source)
                     .map_err(|error| invalid(error.to_string()))?;
                 (
-                    SafetensorsModelConfig::DeepSeekV3(target),
+                    SafetensorsModelConfig::MlaMoe(target),
                     PredictionScopes::Component(definition),
                 )
             }

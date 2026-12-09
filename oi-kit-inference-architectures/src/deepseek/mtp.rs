@@ -2,15 +2,15 @@
 //! execution.
 
 use oi_kit_inference_nn::{
-    BlockwiseAttentionBackend, CompressedAttentionCache, Error, GroupedNeuralBackend, HyperHead,
-    HyperNeuralBackend, LinearOperator, NormalizationOperator, Parameterized,
-    PoolingAttentionCache, Tensor,
+    BlockwiseAttentionBackend, CompressedAttentionCache, EmbeddingOperator, Error,
+    GroupedNeuralBackend, HyperHead, HyperNeuralBackend, Index, LinearOperator,
+    NormalizationOperator, Parameterized, PoolingAttentionCache, Tensor,
 };
 use oi_kit_inference_runtime::{ExpertPass, ParameterProvider};
 
 use crate::decoder::ComponentInstrumentation;
 
-use super::{block::V3Block, block::V4Block, V3Args, V4Args};
+use super::{block::MlaMoeBlock, block::V4Block, MlaMoeArgs, V4Args};
 
 /// Borrowed input selecting target execution or one embedded prediction depth.
 pub enum EmbeddedInput<'a, T> {
@@ -70,7 +70,7 @@ impl<'a, T> EmbeddedInput<'a, T> {
     }
 }
 
-/// Execution selection retained in a DeepSeek forward context.
+/// Execution selection retained in a forward context.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ForwardMode {
     /// Target layers execute and prediction groups are bypassed.
@@ -92,7 +92,7 @@ pub struct RetainedValues<'a, T> {
 }
 
 impl<'a, T> RetainedValues<'a, T> {
-    /// Creates an iterator from the fixed DeepSeek forward-value slots.
+    /// Creates an iterator from the fixed forward-value slots.
     pub const fn new(values: [Option<&'a T>; 6]) -> Self {
         Self {
             values,
@@ -136,18 +136,19 @@ pub struct PredictionOutput<T> {
     pub tokens: T,
 }
 
-/// One V3/R1 embedded prediction layer.
+/// One MLA/MoE embedded prediction layer.
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
-pub struct V3PredictionLayer<
+pub struct MlaMoePredictionLayer<
     B: GroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
         + BlockwiseAttentionBackend,
 > {
+    token_embedding: Option<B::Embedding>,
     embedding_norm: B::Normalization,
     hidden_norm: B::Normalization,
     fusion: B::Linear,
-    pub(crate) decoder: V3Block<B>,
+    pub(crate) decoder: MlaMoeBlock<B>,
     output_norm: B::Normalization,
     output_head: B::Linear,
 }
@@ -156,28 +157,32 @@ impl<
         B: GroupedNeuralBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
             + BlockwiseAttentionBackend,
-    > V3PredictionLayer<B>
+    > MlaMoePredictionLayer<B>
 {
-    /// Builds one unloaded V3 prediction depth.
+    /// Builds one unloaded MLA/MoE prediction depth.
     pub fn new(
-        args: &V3Args,
+        args: &MlaMoeArgs,
         depth: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         let count = usize::try_from(args.num_nextn_predict_layers).map_err(Error::backend)?;
         if depth >= count {
             return Err(Error::backend(format!(
-                "V3 prediction depth {depth} is outside {count} layers"
+                "MLA/MoE prediction depth {depth} is outside {count} layers"
             )));
         }
         let global = usize::try_from(args.num_hidden_layers).map_err(Error::backend)? + depth;
         let root = format!("model.layers.{global}");
-        let spec = super::v3_specs::prediction_spec(args, &root)?;
+        let spec = super::mla_moe_specs::prediction_spec(args, &root)?;
         Ok(Self {
+            token_embedding: spec
+                .token_embedding
+                .map(|embedding| B::embedding(embedding, context))
+                .transpose()?,
             embedding_norm: B::normalization(spec.embedding_norm, context)?,
             hidden_norm: B::normalization(spec.hidden_norm, context)?,
             fusion: B::linear(spec.fusion, context)?,
-            decoder: V3Block::new_prediction(args, global, context)?,
+            decoder: MlaMoeBlock::new_prediction(args, global, context)?,
             output_norm: B::normalization(spec.output_norm, context)?,
             output_head: B::linear(spec.output, context)?,
         })
@@ -188,7 +193,7 @@ impl<
     pub fn forward<C: CompressedAttentionCache<B::Tensor>>(
         &mut self,
         hidden: &B::Tensor,
-        embedded: &B::Tensor,
+        embedded: Option<&B::Tensor>,
         tokens: &B::Tensor,
         cache: &mut C,
         context: &<B::Tensor as Tensor>::Context,
@@ -197,18 +202,19 @@ impl<
             hidden,
             embedded,
             tokens,
+            cache.offset(),
             context,
             &mut ComponentInstrumentation::disabled(),
             |decoder, fused, context, _| decoder.forward(fused, None, Some(cache), context),
         )
     }
 
-    /// Executes one V3 prediction depth with runtime-supplied routed experts.
+    /// Executes one MLA/MoE prediction depth with runtime-supplied routed experts.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_provider<C, P>(
         &mut self,
         hidden: &B::Tensor,
-        embedded: &B::Tensor,
+        embedded: Option<&B::Tensor>,
         tokens: &B::Tensor,
         cache: &mut C,
         pass: ExpertPass,
@@ -224,6 +230,7 @@ impl<
             hidden,
             embedded,
             tokens,
+            cache.offset(),
             context,
             &mut ComponentInstrumentation::disabled(),
             |decoder, fused, context, _| {
@@ -232,12 +239,12 @@ impl<
         )
     }
 
-    /// Executes a tensor-partitioned V3 prediction block while retaining its
+    /// Executes a tensor-partitioned MLA/MoE prediction block while retaining its
     /// checkpoint-owned replicated prediction head.
     pub fn forward_parallel<C, F>(
         &mut self,
         hidden: &B::Tensor,
-        embedded: &B::Tensor,
+        embedded: Option<&B::Tensor>,
         tokens: &B::Tensor,
         cache: &mut C,
         context: &<B::Tensor as Tensor>::Context,
@@ -251,6 +258,7 @@ impl<
             hidden,
             embedded,
             tokens,
+            cache.offset(),
             context,
             &mut ComponentInstrumentation::disabled(),
             |decoder, fused, context, _| {
@@ -259,12 +267,12 @@ impl<
         )
     }
 
-    /// Tensor-partitioned V3 prediction with runtime-supplied experts.
+    /// Tensor-partitioned MLA/MoE prediction with runtime-supplied experts.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_parallel_with_provider<C, P, F>(
         &mut self,
         hidden: &B::Tensor,
-        embedded: &B::Tensor,
+        embedded: Option<&B::Tensor>,
         tokens: &B::Tensor,
         cache: &mut C,
         pass: ExpertPass,
@@ -282,6 +290,7 @@ impl<
             hidden,
             embedded,
             tokens,
+            cache.offset(),
             context,
             &mut ComponentInstrumentation::disabled(),
             |decoder, fused, context, _| {
@@ -305,7 +314,7 @@ impl<
         &mut self,
         path: &str,
         hidden: &B::Tensor,
-        embedded: &B::Tensor,
+        embedded: Option<&B::Tensor>,
         tokens: &B::Tensor,
         cache: &mut C,
         pass: ExpertPass,
@@ -324,6 +333,7 @@ impl<
             hidden,
             embedded,
             tokens,
+            cache.offset(),
             context,
             &mut ComponentInstrumentation::new(path, &mut borrowed),
             |decoder, fused, context, instrumentation| {
@@ -349,7 +359,7 @@ impl<
         &mut self,
         path: &str,
         hidden: &B::Tensor,
-        embedded: &B::Tensor,
+        embedded: Option<&B::Tensor>,
         tokens: &B::Tensor,
         cache: &mut C,
         context: &<B::Tensor as Tensor>::Context,
@@ -366,6 +376,7 @@ impl<
             hidden,
             embedded,
             tokens,
+            cache.offset(),
             context,
             &mut ComponentInstrumentation::new(path, &mut borrowed),
             |decoder, fused, context, instrumentation| {
@@ -391,7 +402,7 @@ impl<
         &mut self,
         path: &str,
         hidden: &B::Tensor,
-        embedded: &B::Tensor,
+        embedded: Option<&B::Tensor>,
         tokens: &B::Tensor,
         cache: &mut C,
         pass: ExpertPass,
@@ -412,6 +423,7 @@ impl<
             hidden,
             embedded,
             tokens,
+            cache.offset(),
             context,
             &mut ComponentInstrumentation::new(path, &mut borrowed),
             |decoder, fused, context, instrumentation| {
@@ -435,23 +447,49 @@ impl<
     fn forward_with_decoder<F>(
         &mut self,
         hidden: &B::Tensor,
-        embedded: &B::Tensor,
+        embedded: Option<&B::Tensor>,
         tokens: &B::Tensor,
+        position: i32,
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
         decoder: F,
     ) -> Result<PredictionOutput<B::Tensor>, Error>
     where
         F: FnOnce(
-            &mut V3Block<B>,
+            &mut MlaMoeBlock<B>,
             &B::Tensor,
             &<B::Tensor as Tensor>::Context,
             &mut ComponentInstrumentation<'_, B::Tensor>,
         ) -> Result<B::Tensor, Error>,
     {
+        // GLM's predictor owns its token table. Its first position has no preceding token.
+        let prediction_input = if let Some(table) = &mut self.token_embedding {
+            let input = table.forward(tokens, context)?;
+            if position == 0 {
+                let sequence = input.dim(1);
+                let first = input
+                    .index(&[Index::Full, Index::Range(0, 1), Index::Full], context)?
+                    .zeros_like(context)?;
+                if sequence == 1 {
+                    first
+                } else {
+                    let remainder = input.index(
+                        &[Index::Full, Index::Range(1, sequence), Index::Full],
+                        context,
+                    )?;
+                    B::Tensor::concatenate(&[first, remainder], 1, context)?
+                }
+            } else {
+                input
+            }
+        } else {
+            embedded
+                .cloned()
+                .ok_or_else(|| Error::backend("predictor requires the shared target embedding"))?
+        };
         let embedded = instrumentation.apply(
             "prediction.embedding.normalized",
-            self.embedding_norm.forward(embedded, context)?,
+            self.embedding_norm.forward(&prediction_input, context)?,
         )?;
         let hidden = instrumentation.apply(
             "prediction.hidden.normalized",
@@ -482,7 +520,11 @@ impl<
         let logits = instrumentation.apply("prediction.readout.linear", logits)?;
         Ok(PredictionOutput {
             logits,
-            hidden,
+            hidden: if self.token_embedding.is_some() {
+                normalized
+            } else {
+                hidden
+            },
             tokens: tokens.clone(),
         })
     }

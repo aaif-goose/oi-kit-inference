@@ -1,4 +1,6 @@
-//! Thin DeepSeek-V3/R1 architecture policy.
+//! Thin MLA/MoE architecture policy.
+
+pub(crate) const CHUNKED_TEXT_PREFILL: bool = true;
 
 use oi_kit_inference_core::{cache::LayerCachePolicy, AttentionPolicy, LayerSchedule};
 use oi_kit_inference_nn::{
@@ -22,22 +24,22 @@ use std::sync::Arc;
 use crate::decoder::{DecoderStaticResources, PartitionStaticModules, StaticModuleSpec};
 
 use super::{
-    block::V3Block,
+    block::MlaMoeBlock,
     moe::RoutedSpec,
-    mtp::{EmbeddedInput, ForwardMode, RetainedValues, V3PredictionLayer},
-    LayerPolicy, V3Args,
+    mtp::{EmbeddedInput, ForwardMode, MlaMoePredictionLayer, RetainedValues},
+    LayerPolicy, MlaMoeArgs,
 };
 
-/// Shared runtime adapter over V3 equations and their validated semantic definition.
+/// Shared runtime adapter over MLA/MoE equations and their validated semantic definition.
 pub type Model<B> = ComponentAdapter<
     Arc<oi_kit_inference_runtime::ComponentDefinition>,
-    V3Kernel<B>,
+    MlaMoeKernel<B>,
     KernelParameterModules,
 >;
 
-/// Declares V3 cache identity independently of concrete state storage.
+/// Declares MLA/MoE cache identity independently of concrete state storage.
 pub fn state_identity(
-    args: &V3Args,
+    args: &MlaMoeArgs,
     layout: &StateLayout,
     global_layer_start: usize,
     topology: oi_kit_inference_core::cache::PromptCacheTopology,
@@ -47,21 +49,21 @@ pub fn state_identity(
     let layer_count = usize::try_from(
         args.num_hidden_layers
             .checked_add(args.num_nextn_predict_layers)
-            .ok_or_else(|| Error::backend("V3 state layer count overflowed"))?,
+            .ok_or_else(|| Error::backend("MLA/MoE state layer count overflowed"))?,
     )
     .map_err(Error::backend)?;
     let global_layer_end = global_layer_start
         .checked_add(layout.len())
-        .ok_or_else(|| Error::backend("V3 owned state range overflowed"))?;
+        .ok_or_else(|| Error::backend("MLA/MoE owned state range overflowed"))?;
     if global_layer_end > layer_count {
         return Err(Error::backend(format!(
-            "V3 owns state layers {global_layer_start}..{global_layer_end}, outside {layer_count} layers"
+            "MLA/MoE owns state layers {global_layer_start}..{global_layer_end}, outside {layer_count} layers"
         )));
     }
     oi_kit_inference_runtime::ModelStateIdentity::new(
-        "deepseek_v3",
+        args.layout.family().canonical_name(),
         args.model_type.clone(),
-        super::v3_architecture_fingerprint(args),
+        super::mla_moe_architecture_fingerprint(args),
         layer_count,
         global_layer_start,
         0,
@@ -79,9 +81,9 @@ pub enum Unit<
         + BlockwiseAttentionBackend,
 > {
     /// Ordinary target decoder block.
-    Target(V3Block<B>),
+    Target(MlaMoeBlock<B>),
     /// One embedded prediction depth.
-    Prediction(V3PredictionLayer<B>),
+    Prediction(MlaMoePredictionLayer<B>),
 }
 
 impl<
@@ -97,13 +99,13 @@ impl<
             Self::Prediction(prediction) => &prediction.decoder.feed_forward,
         };
         match feed_forward {
-            super::block::V3FeedForward::Dense(_) => None,
-            super::block::V3FeedForward::Routed(moe) => Some(moe.experts.spec()),
+            super::block::MlaMoeFeedForward::Dense(_) => None,
+            super::block::MlaMoeFeedForward::Routed(moe) => Some(moe.experts.spec()),
         }
     }
 }
 
-/// V3 values retained for one target-model forward.
+/// MLA/MoE values retained for one target-model forward.
 pub struct ForwardContext<T> {
     tokens: T,
     embedded: T,
@@ -148,7 +150,7 @@ pub struct TargetBoundary<T> {
     embedded: T,
 }
 
-/// Family-owned wire schema for immutable V3 target context.
+/// Family-owned wire schema for immutable MLA/MoE target context.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct TargetBoundarySchema {
     hidden_size: i32,
@@ -156,7 +158,7 @@ pub struct TargetBoundarySchema {
 
 impl TargetBoundarySchema {
     /// Derives the boundary schema from the normalized target configuration.
-    pub fn from_args(args: &V3Args) -> Self {
+    pub fn from_args(args: &MlaMoeArgs) -> Self {
         Self {
             hidden_size: args.hidden_size,
         }
@@ -188,7 +190,7 @@ impl<T> TargetBoundary<T> {
 impl oi_kit_inference_runtime::ArchitectureBoundary for TargetBoundarySchema {
     type Boundary<T> = TargetBoundary<T>;
 
-    const IDENTITY: &'static str = "deepseek_v3.target";
+    const IDENTITY: &'static str = "mla_moe.target";
 
     fn primary_tensor_spec(&self) -> oi_kit_inference_runtime::BoundaryTensorSpec {
         oi_kit_inference_runtime::BoundaryTensorSpec::primary_activation(self.hidden_size)
@@ -253,23 +255,23 @@ pub enum TargetPartitionInput<'a, T> {
     },
 }
 
-/// Validated V3 unit construction without pinned embedding or readout resources.
+/// Validated MLA/MoE unit construction without pinned embedding or readout resources.
 /// Complete models and independently leased prediction units share this factory.
-pub struct V3UnitFactory {
-    args: V3Args,
+pub struct MlaMoeUnitFactory {
+    args: MlaMoeArgs,
     definition: Arc<oi_kit_inference_runtime::ComponentDefinition>,
-    parallel_geometry: Option<Arc<super::parallel::V3LocalGeometry>>,
+    parallel_geometry: Option<Arc<super::parallel::MlaMoeLocalGeometry>>,
     expert_realization:
         Option<crate::ExpertRealizationPlan<oi_kit_inference_nn::GroupedGatedProductSpec>>,
 }
 
-impl V3UnitFactory {
+impl MlaMoeUnitFactory {
     /// Retains the semantic definition and validates global or selected local geometry.
     /// This step allocates no native modules.
     pub fn from_definition(
-        args: V3Args,
+        args: MlaMoeArgs,
         definition: Arc<oi_kit_inference_runtime::ComponentDefinition>,
-        geometry: Option<super::parallel::V3LocalGeometry>,
+        geometry: Option<super::parallel::MlaMoeLocalGeometry>,
     ) -> Result<Self, Error> {
         let definition = select_definition(&args, definition, geometry.as_ref())?;
         Ok(Self {
@@ -288,12 +290,12 @@ impl V3UnitFactory {
         &self,
     ) -> Result<(), Error> {
         crate::operator_requirements::require::<B>(
-            "DeepSeek-V3",
+            self.args.layout.family().canonical_name(),
             if self.parallel_geometry.is_some() {
-                crate::operator_requirements::DEEPSEEK_V3
+                crate::operator_requirements::MLA_MOE
                     .union(oi_kit_inference_nn::NeuralOperatorCapabilities::SUM_PARALLEL)
             } else {
-                crate::operator_requirements::DEEPSEEK_V3
+                crate::operator_requirements::MLA_MOE
             },
         )
     }
@@ -332,17 +334,17 @@ impl V3UnitFactory {
             && selected_spec.is_none()
         {
             return Err(Error::backend(format!(
-                "V3 expert realization has no bank for {owner_group}.{index}"
+                "MLA/MoE expert realization has no bank for {owner_group}.{index}"
             )));
         }
         let mut unit = if group == 0 {
             let block = match selected_spec.clone() {
-                Some(spec) => V3Block::new_with_expert_spec(args, index, spec, context)?,
-                None => V3Block::new(args, index, context)?,
+                Some(spec) => MlaMoeBlock::new_with_expert_spec(args, index, spec, context)?,
+                None => MlaMoeBlock::new(args, index, context)?,
             };
             Unit::Target(block)
         } else {
-            Unit::Prediction(V3PredictionLayer::new(args, group - 1, context)?)
+            Unit::Prediction(MlaMoePredictionLayer::new(args, group - 1, context)?)
         };
         if group != 0 {
             if let Some(realization) = &self.expert_realization {
@@ -352,20 +354,20 @@ impl V3UnitFactory {
                     Unit::Prediction(prediction) => &mut prediction.decoder.feed_forward,
                 };
                 match (feed_forward, spec) {
-                    (super::block::V3FeedForward::Routed(moe), Some(spec)) => {
+                    (super::block::MlaMoeFeedForward::Routed(moe), Some(spec)) => {
                         moe.experts = B::grouped_gated_product(spec.clone(), context)?;
                     }
-                    (super::block::V3FeedForward::Routed(_), None) => {
+                    (super::block::MlaMoeFeedForward::Routed(_), None) => {
                         return Err(Error::backend(format!(
-                            "V3 expert realization has no bank for {owner_group}.{index}"
+                            "MLA/MoE expert realization has no bank for {owner_group}.{index}"
                         )));
                     }
-                    (super::block::V3FeedForward::Dense(_), Some(_)) => {
+                    (super::block::MlaMoeFeedForward::Dense(_), Some(_)) => {
                         return Err(Error::backend(format!(
-                            "V3 expert realization names dense unit {owner_group}.{index}"
+                            "MLA/MoE expert realization names dense unit {owner_group}.{index}"
                         )));
                     }
-                    (super::block::V3FeedForward::Dense(_), None) => {}
+                    (super::block::MlaMoeFeedForward::Dense(_), None) => {}
                 }
             }
         }
@@ -373,14 +375,14 @@ impl V3UnitFactory {
     }
 }
 
-/// Thin target-model architecture over the shared V3 block and generic
+/// Thin target-model architecture over the shared MLA/MoE block and generic
 /// resident/layerwise execution lifecycle.
-pub struct V3Kernel<
+pub struct MlaMoeKernel<
     B: GroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
         + BlockwiseAttentionBackend,
 > {
-    construction: V3UnitFactory,
+    construction: MlaMoeUnitFactory,
     static_modules: PartitionStaticModules<B>,
     partition_target_start: usize,
 }
@@ -389,11 +391,11 @@ impl<
         B: GroupedNeuralBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
             + BlockwiseAttentionBackend,
-    > V3Kernel<B>
+    > MlaMoeKernel<B>
 {
     /// Materializes ordinary modules from the cold retained declaration.
     pub fn from_definition(
-        args: V3Args,
+        args: MlaMoeArgs,
         definition: Arc<oi_kit_inference_runtime::ComponentDefinition>,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
@@ -401,18 +403,18 @@ impl<
     }
     /// Materializes modules using the retained definition and authoritative local geometry.
     pub fn from_parallel_definition(
-        args: V3Args,
+        args: MlaMoeArgs,
         definition: Arc<oi_kit_inference_runtime::ComponentDefinition>,
-        geometry: super::parallel::V3LocalGeometry,
+        geometry: super::parallel::MlaMoeLocalGeometry,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         Self::materialize(args, definition, Some(geometry), |_| Ok(None), context)
     }
     /// Validates selected ownership before allocating its pinned resources.
     pub fn from_partition_definition<G, A>(
-        args: V3Args,
+        args: MlaMoeArgs,
         definition: Arc<oi_kit_inference_runtime::ComponentDefinition>,
-        geometry: super::parallel::V3LocalGeometry,
+        geometry: super::parallel::MlaMoeLocalGeometry,
         partition: &oi_kit_inference_runtime::ArchitecturePartition<G, A>,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Model<B>, Error> {
@@ -432,16 +434,16 @@ impl<
     }
 
     fn materialize(
-        args: V3Args,
+        args: MlaMoeArgs,
         definition: Arc<oi_kit_inference_runtime::ComponentDefinition>,
-        geometry: Option<super::parallel::V3LocalGeometry>,
+        geometry: Option<super::parallel::MlaMoeLocalGeometry>,
         select: impl FnOnce(
             &oi_kit_inference_runtime::ComponentDefinition,
         )
             -> Result<Option<oi_kit_inference_runtime::ComponentSelection>, Error>,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
-        let construction = V3UnitFactory::from_definition(args, definition, geometry)?;
+        let construction = MlaMoeUnitFactory::from_definition(args, definition, geometry)?;
         construction.require_operators::<B>()?;
         let selection = select(&construction.definition)?;
         let partition_target_start = selection
@@ -483,7 +485,7 @@ impl<
     }
 
     /// Borrows the shared rank-local geometry used by unit factories.
-    pub fn shared_parallel_geometry(&self) -> Option<Arc<super::parallel::V3LocalGeometry>> {
+    pub fn shared_parallel_geometry(&self) -> Option<Arc<super::parallel::MlaMoeLocalGeometry>> {
         self.construction.parallel_geometry.clone()
     }
 
@@ -499,13 +501,13 @@ impl<
         self.static_modules
             .embeddings
             .as_mut()
-            .ok_or_else(|| Error::backend("V3 does not own embedding storage"))
+            .ok_or_else(|| Error::backend("MLA/MoE model does not own embedding storage"))
     }
     fn normalization_mut(&mut self) -> Result<&mut B::Normalization, Error> {
         self.static_modules
             .norm
             .as_mut()
-            .ok_or_else(|| Error::backend("V3 does not own readout normalization"))
+            .ok_or_else(|| Error::backend("MLA/MoE model does not own readout normalization"))
     }
     fn begin_input<S>(
         &mut self,
@@ -519,12 +521,14 @@ impl<
         S::LayerState: CompressedAttentionCache<B::Tensor>,
     {
         if parallel.is_some() && self.construction.parallel_geometry.is_none() {
-            return Err(Error::backend("V3 model was not built with local geometry"));
+            return Err(Error::backend(
+                "MLA/MoE model was not built with local geometry",
+            ));
         }
         let expected = self.state_layout_impl()?;
         if state.layout() != &expected {
             return Err(Error::backend(format!(
-                "V3 runtime state layout {:?} does not match architecture layout {expected:?}",
+                "MLA/MoE runtime state layout {:?} does not match architecture layout {expected:?}",
                 state.layout()
             )));
         }
@@ -537,7 +541,7 @@ impl<
             } => {
                 if depth >= self.construction.definition.prediction_groups().len() {
                     return Err(Error::backend(format!(
-                        "V3 prediction depth {depth} is outside {} groups",
+                        "MLA/MoE prediction depth {depth} is outside {} groups",
                         self.construction.definition.prediction_groups().len()
                     )));
                 }
@@ -624,12 +628,12 @@ impl<
         index
             .checked_sub(self.partition_target_start)
             .ok_or_else(|| {
-                Error::backend("V3 target unit precedes the selected partition state slice")
+                Error::backend("MLA/MoE target unit precedes the selected partition state slice")
             })
     }
 
-    /// Returns the normalized V3 arguments.
-    pub const fn args(&self) -> &V3Args {
+    /// Returns the normalized MLA/MoE arguments.
+    pub const fn args(&self) -> &MlaMoeArgs {
         &self.construction.args
     }
 
@@ -778,7 +782,7 @@ impl<
     {
         if state.layout() != expected {
             return Err(Error::backend(format!(
-                "V3 partition state layout {:?} does not match architecture partition layout {expected:?}",
+                "MLA/MoE partition state layout {:?} does not match architecture partition layout {expected:?}",
                 state.layout()
             )));
         }
@@ -834,7 +838,9 @@ impl<
         instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error> {
         if self.static_modules.lm_head.is_none() {
-            return Err(Error::backend("V3 does not own vocabulary output storage"));
+            return Err(Error::backend(
+                "MLA/MoE model does not own vocabulary output storage",
+            ));
         }
         self.static_modules.decoder_resources_mut().finish_parallel(
             hidden,
@@ -888,6 +894,29 @@ impl<
         self.pipeline_finish_parallel(hidden, parallel, context)
     }
 
+    fn shared_prediction_embedding(
+        &mut self,
+        tokens: &B::Tensor,
+        parallel: Option<&B::ParallelContext>,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, Error> {
+        if self.args().layout == super::config::MlaLayout::GlmSafeTensors {
+            return Ok(None);
+        }
+        let table = self.embedding_mut()?;
+        match parallel {
+            Some(parallel) => B::vocabulary_parallel_lookup(
+                table,
+                tokens,
+                EmbeddingLookupPolicy::Strict,
+                parallel,
+                context,
+            ),
+            None => table.forward(tokens, context),
+        }
+        .map(Some)
+    }
+
     /// Executes one sequential embedded-prediction unit owned by the final
     /// pipeline stage.
     pub fn pipeline_forward_prediction<C>(
@@ -901,11 +930,13 @@ impl<
     where
         C: CompressedAttentionCache<B::Tensor>,
     {
-        let embedded = self.embedding_mut()?.forward(tokens, context)?;
+        let embedded = self.shared_prediction_embedding(tokens, None, context)?;
         match unit {
-            Unit::Prediction(unit) => unit.forward(hidden, &embedded, tokens, cache, context),
+            Unit::Prediction(unit) => {
+                unit.forward(hidden, embedded.as_ref(), tokens, cache, context)
+            }
             Unit::Target(_) => Err(Error::backend(
-                "a V3 target unit cannot execute as an embedded predictor",
+                "an MLA/MoE target unit cannot execute as an embedded predictor",
             )),
         }
     }
@@ -928,12 +959,19 @@ impl<
         P: oi_kit_inference_runtime::ParameterProvider<B>,
         P::Error: std::fmt::Display,
     {
-        let embedded = self.embedding_mut()?.forward(tokens, context)?;
+        let embedded = self.shared_prediction_embedding(tokens, None, context)?;
         match unit {
-            Unit::Prediction(unit) => unit
-                .forward_with_provider(hidden, &embedded, tokens, cache, pass, provider, context),
+            Unit::Prediction(unit) => unit.forward_with_provider(
+                hidden,
+                embedded.as_ref(),
+                tokens,
+                cache,
+                pass,
+                provider,
+                context,
+            ),
             Unit::Target(_) => Err(Error::backend(
-                "a V3 target unit cannot execute as an embedded predictor",
+                "an MLA/MoE target unit cannot execute as an embedded predictor",
             )),
         }
     }
@@ -952,24 +990,18 @@ impl<
     where
         C: CompressedAttentionCache<B::Tensor>,
     {
-        let embedded = B::vocabulary_parallel_lookup(
-            self.embedding_mut()?,
-            tokens,
-            oi_kit_inference_nn::EmbeddingLookupPolicy::Strict,
-            parallel,
-            context,
-        )?;
+        let embedded = self.shared_prediction_embedding(tokens, Some(parallel), context)?;
         match unit {
             Unit::Prediction(unit) => unit.forward_parallel(
                 hidden,
-                &embedded,
+                embedded.as_ref(),
                 tokens,
                 cache,
                 context,
                 |value, context| B::sum_parallel(value, parallel, context),
             ),
             Unit::Target(_) => Err(Error::backend(
-                "a V3 target unit cannot execute as an embedded predictor",
+                "an MLA/MoE target unit cannot execute as an embedded predictor",
             )),
         }
     }
@@ -993,17 +1025,11 @@ impl<
         P: oi_kit_inference_runtime::TensorParallelParameterProvider<B>,
         P::Error: std::fmt::Display,
     {
-        let embedded = B::vocabulary_parallel_lookup(
-            self.embedding_mut()?,
-            tokens,
-            oi_kit_inference_nn::EmbeddingLookupPolicy::Strict,
-            parallel,
-            context,
-        )?;
+        let embedded = self.shared_prediction_embedding(tokens, Some(parallel), context)?;
         match unit {
             Unit::Prediction(unit) => unit.forward_parallel_with_provider(
                 hidden,
-                &embedded,
+                embedded.as_ref(),
                 tokens,
                 cache,
                 pass,
@@ -1012,7 +1038,7 @@ impl<
                 |value, context| B::sum_parallel(value, parallel, context),
             ),
             Unit::Target(_) => Err(Error::backend(
-                "a V3 target unit cannot execute as an embedded predictor",
+                "an MLA/MoE target unit cannot execute as an embedded predictor",
             )),
         }
     }
@@ -1135,23 +1161,23 @@ impl<
     where
         O: oi_kit_inference_runtime::ActivationObserver<B::Tensor, Error> + ?Sized,
         F: FnOnce(
-            &mut super::mtp::V3PredictionLayer<B>,
+            &mut super::mtp::MlaMoePredictionLayer<B>,
             &str,
             &B::Tensor,
-            &B::Tensor,
+            Option<&B::Tensor>,
             &mut O,
         ) -> Result<super::mtp::PredictionOutput<B::Tensor>, Error>,
     {
         let Unit::Prediction(unit) = unit else {
             return Err(Error::backend(
-                "a V3 target unit cannot execute as an embedded predictor",
+                "an MLA/MoE target unit cannot execute as an embedded predictor",
             ));
         };
         // A prepared target can omit prediction units from its own groups; the
         // typed extension supplies the admitted depth and prediction module.
         let layer = (self.construction.args.num_hidden_layers as usize)
             .checked_add(depth)
-            .ok_or_else(|| Error::backend("V3 prediction invocation index overflow"))?;
+            .ok_or_else(|| Error::backend("MLA/MoE prediction invocation index overflow"))?;
         let path = format!("model.layers.{layer}");
         let hidden = oi_kit_inference_runtime::observe_and_intervene(
             observer,
@@ -1159,17 +1185,8 @@ impl<
             hidden,
         )?;
         observer.observe(&format!("mtp.{depth}.capture"), &hidden)?;
-        let embedded = match parallel {
-            Some(parallel) => B::vocabulary_parallel_lookup(
-                self.embedding_mut()?,
-                tokens,
-                oi_kit_inference_nn::EmbeddingLookupPolicy::Strict,
-                parallel,
-                context,
-            )?,
-            None => self.embedding_mut()?.forward(tokens, context)?,
-        };
-        let mut output = forward(unit, &path, &hidden, &embedded, observer)?;
+        let embedded = self.shared_prediction_embedding(tokens, parallel, context)?;
+        let mut output = forward(unit, &path, &hidden, embedded.as_ref(), observer)?;
         output.hidden = oi_kit_inference_runtime::observe_and_intervene(
             observer,
             &format!("mtp.{depth}.output"),
@@ -1224,7 +1241,7 @@ impl<
                     - 1;
                 let output = unit.forward_with_provider(
                     hidden,
-                    &forward.embedded,
+                    Some(&forward.embedded),
                     &forward.tokens,
                     state
                         .layer(self.target_state_ordinal(layer)?)
@@ -1237,7 +1254,7 @@ impl<
                 Ok(output.hidden)
             }
             _ => Err(Error::backend(format!(
-                "V3 execution unit does not match group {group}"
+                "MLA/MoE execution unit does not match group {group}"
             ))),
         }
     }
@@ -1288,7 +1305,7 @@ impl<
                     - 1;
                 let output = unit.forward_parallel_with_provider(
                     hidden,
-                    &forward.embedded,
+                    Some(&forward.embedded),
                     &forward.tokens,
                     state
                         .layer(self.target_state_ordinal(layer)?)
@@ -1302,7 +1319,7 @@ impl<
                 Ok(output.hidden)
             }
             _ => Err(Error::backend(format!(
-                "V3 parallel execution unit does not match group {group}"
+                "MLA/MoE parallel execution unit does not match group {group}"
             ))),
         }
     }
@@ -1386,7 +1403,7 @@ impl<
                 let output = unit.forward_observed_with_provider(
                     &format!("model.layers.{layer}"),
                     hidden,
-                    &forward.embedded,
+                    Some(&forward.embedded),
                     &forward.tokens,
                     state
                         .layer(self.target_state_ordinal(layer)?)
@@ -1404,13 +1421,13 @@ impl<
                 )
             }
             _ => Err(Error::backend(format!(
-                "V3 observed execution unit does not match group {group}"
+                "MLA/MoE observed execution unit does not match group {group}"
             ))),
         }
     }
 }
 
-pub(super) fn declare_static_spec(args: &V3Args) -> StaticModuleSpec {
+pub(super) fn declare_static_spec(args: &MlaMoeArgs) -> StaticModuleSpec {
     StaticModuleSpec {
         normalization_groups: None,
         embedding_weight: "model.embed_tokens.weight".into(),
@@ -1435,7 +1452,7 @@ pub(super) fn declare_static_spec(args: &V3Args) -> StaticModuleSpec {
 
 /// Returns the provider-owned bank projected from the complete routed declaration.
 pub fn expert_bank_spec(
-    args: &V3Args,
+    args: &MlaMoeArgs,
     layer: usize,
 ) -> Result<oi_kit_inference_nn::GroupedGatedProductSpec, Error> {
     Ok(routed_spec(args, layer, None)?.parameters.experts)
@@ -1443,7 +1460,7 @@ pub fn expert_bank_spec(
 
 /// Traverses the validated target and prediction schedule into construction-owned banks.
 pub(crate) fn expert_bank_specs(
-    args: &V3Args,
+    args: &MlaMoeArgs,
 ) -> Result<std::collections::BTreeMap<usize, oi_kit_inference_nn::GroupedGatedProductSpec>, Error>
 {
     args.validate().map_err(Error::backend)?;
@@ -1451,7 +1468,7 @@ pub(crate) fn expert_bank_specs(
     let prediction = usize::try_from(args.num_nextn_predict_layers).map_err(Error::backend)?;
     let total = target
         .checked_add(prediction)
-        .ok_or_else(|| Error::backend("DeepSeek expert layer count overflowed"))?;
+        .ok_or_else(|| Error::backend("expert layer count overflowed"))?;
     (0..total)
         .filter(|layer| {
             *layer >= target || args.layer_schedule.get(*layer) == Some(&LayerPolicy::SparseMoe)
@@ -1461,7 +1478,7 @@ pub(crate) fn expert_bank_specs(
 }
 
 /// Declares one sparse target or prediction invocation and its complete parameter scope.
-pub(super) fn declare_routed_spec(args: &V3Args, layer: usize) -> Result<RoutedSpec, Error> {
+pub(super) fn declare_routed_spec(args: &MlaMoeArgs, layer: usize) -> Result<RoutedSpec, Error> {
     use oi_kit_inference_nn::{
         DeclareLogicalParameters, GatedProductPolicy, GroupScoring, LinearSpec, ParameterSpec,
         TopKGroupSelectionSpec, TopKGroupSelectorSpec,
@@ -1470,16 +1487,18 @@ pub(super) fn declare_routed_spec(args: &V3Args, layer: usize) -> Result<RoutedS
     let end = usize::try_from(
         args.num_hidden_layers
             .checked_add(args.num_nextn_predict_layers)
-            .ok_or_else(|| Error::backend("V3 total layer count overflowed"))?,
+            .ok_or_else(|| Error::backend("MLA/MoE total layer count overflowed"))?,
     )
     .map_err(Error::backend)?;
     if layer < target {
         if args.layer_schedule.get(layer) != Some(&LayerPolicy::SparseMoe) {
-            return Err(Error::backend(format!("V3 layer {layer} is not sparse")));
+            return Err(Error::backend(format!(
+                "MLA/MoE layer {layer} is not sparse"
+            )));
         }
     } else if layer >= end {
         return Err(Error::backend(format!(
-            "V3 prediction layer {layer} is outside {target}..{end}"
+            "MLA/MoE prediction layer {layer} is outside {target}..{end}"
         )));
     }
     let root = format!("model.layers.{layer}.mlp");
@@ -1532,10 +1551,15 @@ pub(super) fn declare_routed_spec(args: &V3Args, layer: usize) -> Result<RoutedS
             },
         )?
     };
+    let experts = if args.layout == super::config::MlaLayout::GlmSafeTensors {
+        experts.with_reduction(oi_kit_inference_nn::GroupReduction::SequentialGroupOrder)
+    } else {
+        experts
+    };
     let width = args
         .moe_intermediate_size
         .checked_mul(args.n_shared_experts)
-        .ok_or_else(|| Error::backend("V3 shared expert width overflowed"))?;
+        .ok_or_else(|| Error::backend("MLA/MoE shared expert width overflowed"))?;
     let linear = |field: &str, input, output| {
         let name = format!("{root}.shared_experts.{field}.weight");
         Ok::<_, Error>(LinearSpec {
@@ -1564,18 +1588,20 @@ pub(super) fn declare_routed_spec(args: &V3Args, layer: usize) -> Result<RoutedS
 
 /// Declares compressed latent plus rotary state for target and embedded MTP
 /// layers without exposing a backend cache implementation.
-pub fn state_layout(args: &V3Args) -> Result<StateLayout, Error> {
+pub fn state_layout(args: &MlaMoeArgs) -> Result<StateLayout, Error> {
     args.validate().map_err(Error::backend)?;
     let layers = usize::try_from(
         args.num_hidden_layers
             .checked_add(args.num_nextn_predict_layers)
-            .ok_or_else(|| Error::backend("V3 total state layer count overflowed"))?,
+            .ok_or_else(|| Error::backend("MLA/MoE total state layer count overflowed"))?,
     )
     .map_err(Error::backend)?;
     let policies = (0..layers)
         .map(|layer| {
-            let spec =
-                super::v3_specs::attention_spec(args, &format!("model.layers.{layer}.self_attn"))?;
+            let spec = super::mla_moe_specs::attention_spec(
+                args,
+                &format!("model.layers.{layer}.self_attn"),
+            )?;
             LayerCachePolicy::compressed_latent_rotary(
                 AttentionPolicy::Full,
                 spec.geometry.latent_dimensions(),
@@ -1610,16 +1636,17 @@ pub fn state_layout(args: &V3Args) -> Result<StateLayout, Error> {
     .map_err(Error::backend)
 }
 
-/// Validates source-free V3 invocation, storage, state and transport ownership.
+/// Validates source-free MLA/MoE invocation, storage, state and transport ownership.
 pub fn component_definition(
-    args: &V3Args,
-    geometry: Option<&super::parallel::V3LocalGeometry>,
+    args: &MlaMoeArgs,
+    geometry: Option<&super::parallel::MlaMoeLocalGeometry>,
 ) -> Result<oi_kit_inference_runtime::ComponentDefinition, Error> {
     args.validate().map_err(Error::invalid_input_source)?;
     let state = component_state(args, geometry)?;
-    let parameters = super::parallel::v3_parameters(args).map_err(Error::invalid_input_source)?;
+    let parameters =
+        super::parallel::mla_moe_parameters(args).map_err(Error::invalid_input_source)?;
     super::component::definition(
-        "deepseek_v3",
+        args.layout.family().canonical_name(),
         parameters,
         state,
         crate::transport::decoder(),
@@ -1628,8 +1655,8 @@ pub fn component_definition(
 }
 
 fn component_state(
-    args: &V3Args,
-    geometry: Option<&super::parallel::V3LocalGeometry>,
+    args: &MlaMoeArgs,
+    geometry: Option<&super::parallel::MlaMoeLocalGeometry>,
 ) -> Result<StateLayout, Error> {
     match geometry {
         Some(geometry) => {
@@ -1643,13 +1670,13 @@ fn component_state(
 }
 /// Selects executable formats while preserving logical consumers and observation seams.
 pub fn project_parameters(
-    args: &V3Args,
+    args: &MlaMoeArgs,
     definition: &Arc<oi_kit_inference_runtime::ComponentDefinition>,
 ) -> Result<Arc<oi_kit_inference_runtime::ComponentDefinition>, Error> {
     args.validate().map_err(Error::invalid_input_source)?;
     super::component::project_parameters(
-        "deepseek_v3",
-        super::parallel::v3_parameters(args).map_err(Error::invalid_input_source)?,
+        args.layout.family().canonical_name(),
+        super::parallel::mla_moe_parameters(args).map_err(Error::invalid_input_source)?,
         definition,
     )
 }
@@ -1664,42 +1691,42 @@ fn invalid_definition(
     .into()
 }
 fn select_definition(
-    args: &V3Args,
+    args: &MlaMoeArgs,
     definition: Arc<oi_kit_inference_runtime::ComponentDefinition>,
-    geometry: Option<&super::parallel::V3LocalGeometry>,
+    geometry: Option<&super::parallel::MlaMoeLocalGeometry>,
 ) -> Result<Arc<oi_kit_inference_runtime::ComponentDefinition>, Error> {
     args.validate().map_err(Error::invalid_input_source)?;
-    if definition.id() != "deepseek_v3" {
+    if definition.id() != args.layout.family().canonical_name() {
         return Err(invalid_definition(
             &definition,
-            "DeepSeek-V3 component identity",
+            "MLA/MoE component identity",
         ));
     }
     definition.validate_parameter_topology(
-        &super::parallel::v3_parameters(args).map_err(Error::invalid_input_source)?,
+        &super::parallel::mla_moe_parameters(args).map_err(Error::invalid_input_source)?,
     )?;
     let state = component_state(args, geometry)?;
     let global = state_layout(args)?;
     if definition.state_layout() != &global && definition.state_layout() != &state {
         return Err(invalid_definition(
             &definition,
-            "V3 retained state differs from global or selected geometry",
+            "MLA/MoE retained state differs from global or selected geometry",
         ));
     }
     if let Some((_, layout)) = definition.parameters().partition_layout() {
-        let retained = super::parallel::v3_local_geometry(args, layout)
+        let retained = super::parallel::mla_moe_local_geometry(args, layout)
             .map_err(Error::invalid_input_source)?;
         let full = oi_kit_inference_nn::VocabularyParallelRange {
             global_vocabulary: args.vocab_size as usize,
             local: 0..args.vocab_size as usize,
         };
-        let selected = geometry.map_or(args, super::parallel::V3LocalGeometry::args);
+        let selected = geometry.map_or(args, super::parallel::MlaMoeLocalGeometry::args);
         let actual = retained.args();
         if retained.state_layout() != &state
             || retained.embedding_range()
-                != geometry.map_or(&full, super::parallel::V3LocalGeometry::embedding_range)
+                != geometry.map_or(&full, super::parallel::MlaMoeLocalGeometry::embedding_range)
             || retained.output_range()
-                != geometry.map_or(&full, super::parallel::V3LocalGeometry::output_range)
+                != geometry.map_or(&full, super::parallel::MlaMoeLocalGeometry::output_range)
             || actual.num_attention_heads != selected.num_attention_heads
             || actual.intermediate_size != selected.intermediate_size
             || actual.moe_intermediate_size != selected.moe_intermediate_size
@@ -1711,7 +1738,7 @@ fn select_definition(
         {
             return Err(invalid_definition(
                 &definition,
-                "V3 retained placement differs from selected geometry",
+                "MLA/MoE retained placement differs from selected geometry",
             ));
         }
     }
@@ -1728,7 +1755,7 @@ impl<
         B: GroupedNeuralBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
             + BlockwiseAttentionBackend,
-    > ComponentKernel<B> for V3Kernel<B>
+    > ComponentKernel<B> for MlaMoeKernel<B>
 {
     type Input<'a>
         = EmbeddedInput<'a, B::Tensor>
@@ -1802,7 +1829,7 @@ impl<
         B: GroupedNeuralBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
             + BlockwiseAttentionBackend,
-    > ComponentPinnedResources<B> for V3Kernel<B>
+    > ComponentPinnedResources<B> for MlaMoeKernel<B>
 {
     type Modules = PartitionStaticModules<B>;
     fn pinned_modules(&self) -> &Self::Modules {
@@ -1824,7 +1851,7 @@ impl<
         self.static_modules.decoder_resources_mut().visit(visitor)
     }
 }
-impl<B, S> ComponentEquations<B, S> for V3Kernel<B>
+impl<B, S> ComponentEquations<B, S> for MlaMoeKernel<B>
 where
     B: GroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -1902,7 +1929,7 @@ where
                     - 1;
                 let output = unit.forward(
                     hidden,
-                    &forward.embedded,
+                    Some(&forward.embedded),
                     &forward.tokens,
                     state
                         .layer(self.target_state_ordinal(layer)?)
@@ -1913,7 +1940,7 @@ where
                 Ok(output.hidden)
             }
             _ => Err(Error::backend(format!(
-                "V3 execution unit does not match group {group}"
+                "MLA/MoE execution unit does not match group {group}"
             ))),
         }
     }
@@ -1932,7 +1959,7 @@ where
     {
         let group = address.group();
         let index = address.index();
-        V3Kernel::forward_unit_observed(
+        MlaMoeKernel::forward_unit_observed(
             self, group, index, unit, hidden, state, forward, context, observer,
         )
     }
@@ -1942,10 +1969,21 @@ where
         hidden: &B::Tensor,
         _state: &mut S,
         forward: &mut Self::ForwardContext,
-        _context: &<B::Tensor as Tensor>::Context,
+        context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Self::Error> {
         if group == 0 && matches!(forward.mode, ForwardMode::Target) {
-            forward.target_capture = Some(hidden.clone());
+            forward.target_capture = match self.args().layout {
+                super::config::MlaLayout::GlmSafeTensors | super::config::MlaLayout::GlmGguf => {
+                    // The GLM predictor consumes the same normalized target features as its
+                    // vocabulary head. Only the output owner has the learned gain.
+                    self.static_modules
+                        .norm
+                        .as_mut()
+                        .map(|norm| norm.forward(hidden, context))
+                        .transpose()?
+                }
+                super::config::MlaLayout::DeepSeekV3 => Some(hidden.clone()),
+            };
         } else if matches!(forward.mode, ForwardMode::Draft(_)) {
             forward.draft_hidden = Some(hidden.clone());
         }
@@ -1963,10 +2001,10 @@ where
             ForwardMode::Draft(_) => forward
                 .draft_logits
                 .clone()
-                .ok_or_else(|| Error::backend("V3 draft group produced no logits")),
-            ForwardMode::DsparkContext | ForwardMode::DsparkProposal => {
-                Err(Error::backend("DSpark mode reached the V3 output path"))
-            }
+                .ok_or_else(|| Error::backend("MLA/MoE draft group produced no logits")),
+            ForwardMode::DsparkContext | ForwardMode::DsparkProposal => Err(Error::backend(
+                "DSpark mode reached the MLA/MoE output path",
+            )),
         }
     }
     fn finish_observed<O>(
@@ -1993,7 +2031,7 @@ where
         }
     }
 }
-impl<B, S> ParallelComponentKernel<B, S> for V3Kernel<B>
+impl<B, S> ParallelComponentKernel<B, S> for MlaMoeKernel<B>
 where
     B: GroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -2070,7 +2108,7 @@ where
                     - 1;
                 let output = unit.forward_parallel(
                     hidden,
-                    &forward.embedded,
+                    Some(&forward.embedded),
                     &forward.tokens,
                     state
                         .layer(self.target_state_ordinal(layer)?)
@@ -2082,7 +2120,7 @@ where
                 Ok(output.hidden)
             }
             _ => Err(Error::backend(format!(
-                "V3 parallel execution unit does not match group {group}"
+                "MLA/MoE parallel execution unit does not match group {group}"
             ))),
         }
     }
@@ -2125,7 +2163,7 @@ where
                 let output = unit.forward_parallel_observed(
                     &format!("model.layers.{layer}"),
                     hidden,
-                    &forward.embedded,
+                    Some(&forward.embedded),
                     &forward.tokens,
                     state
                         .layer(self.target_state_ordinal(layer)?)
@@ -2157,10 +2195,10 @@ where
             ForwardMode::Draft(_) => forward
                 .draft_logits
                 .clone()
-                .ok_or_else(|| Error::backend("V3 draft group produced no logits")),
-            ForwardMode::DsparkContext | ForwardMode::DsparkProposal => {
-                Err(Error::backend("DSpark mode reached the V3 output path"))
-            }
+                .ok_or_else(|| Error::backend("MLA/MoE draft group produced no logits")),
+            ForwardMode::DsparkContext | ForwardMode::DsparkProposal => Err(Error::backend(
+                "DSpark mode reached the MLA/MoE output path",
+            )),
         }
     }
     fn finish_parallel_observed<O>(
@@ -2188,7 +2226,7 @@ where
         }
     }
 }
-impl<B, S> RoutedComponentKernel<B, S> for V3Kernel<B>
+impl<B, S> RoutedComponentKernel<B, S> for MlaMoeKernel<B>
 where
     B: GroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -2219,7 +2257,7 @@ where
     {
         let group = address.group();
         let index = address.index();
-        V3Kernel::forward_unit_with_provider(
+        MlaMoeKernel::forward_unit_with_provider(
             self, group, index, unit, hidden, state, forward, pass, provider, context,
         )
     }
@@ -2242,12 +2280,12 @@ where
     {
         let group = address.group();
         let index = address.index();
-        V3Kernel::forward_unit_observed_with_provider(
+        MlaMoeKernel::forward_unit_observed_with_provider(
             self, group, index, unit, hidden, state, forward, pass, provider, context, observer,
         )
     }
 }
-impl<B, S> ParallelRoutedComponentKernel<B, S> for V3Kernel<B>
+impl<B, S> ParallelRoutedComponentKernel<B, S> for MlaMoeKernel<B>
 where
     B: GroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -2279,7 +2317,7 @@ where
     {
         let group = address.group();
         let index = address.index();
-        V3Kernel::forward_unit_parallel_with_provider(
+        MlaMoeKernel::forward_unit_parallel_with_provider(
             self, group, index, unit, hidden, state, forward, pass, parallel, provider, context,
         )
     }
@@ -2328,7 +2366,7 @@ where
                 let output = unit.forward_parallel_observed_with_provider(
                     &format!("model.layers.{layer}"),
                     hidden,
-                    &forward.embedded,
+                    Some(&forward.embedded),
                     &forward.tokens,
                     state
                         .layer(self.target_state_ordinal(layer)?)
@@ -2346,13 +2384,13 @@ where
                     &output.hidden,
                 )
             }
-            _ => V3Kernel::forward_unit_parallel_with_provider(
+            _ => MlaMoeKernel::forward_unit_parallel_with_provider(
                 self, group, index, unit, hidden, state, forward, pass, parallel, provider, context,
             ),
         }
     }
 }
-impl<B, S> PartitionComponentKernel<B, S> for V3Kernel<B>
+impl<B, S> PartitionComponentKernel<B, S> for MlaMoeKernel<B>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -2439,7 +2477,7 @@ where
     ) -> Result<LayeredForwardState<B::Tensor, Self::ForwardContext>, Error> {
         let expected = selected
             .expected
-            .ok_or_else(|| Error::backend("V3 pipeline requires selected state geometry"))?;
+            .ok_or_else(|| Error::backend("MLA/MoE pipeline requires selected state geometry"))?;
         let input = match input {
             LayeredPartitionInput::Tokens(tokens) => TargetPartitionInput::Tokens(tokens),
             LayeredPartitionInput::Hidden { hidden, auxiliary } => TargetPartitionInput::Hidden {
@@ -2499,7 +2537,7 @@ where
         Ok(initial.clone())
     }
 }
-impl<B, S> PipelineComponentKernel<B, S> for V3Kernel<B>
+impl<B, S> PipelineComponentKernel<B, S> for MlaMoeKernel<B>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -2547,8 +2585,11 @@ impl<
         B: GroupedNeuralBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
             + BlockwiseAttentionBackend,
-    > TextComponentKernel<B> for V3Kernel<B>
+    > TextComponentKernel<B> for MlaMoeKernel<B>
 {
+    fn supports_chunked_prefill() -> bool {
+        CHUNKED_TEXT_PREFILL
+    }
     fn text_input<'a>(tokens: &'a B::Tensor, mask: Option<&'a B::Tensor>) -> Self::Input<'a> {
         EmbeddedInput::Target { tokens, mask }
     }
@@ -2556,7 +2597,7 @@ impl<
 
 /// Retained routed ownership with an explicitly selected provider bank.
 pub(crate) fn routed_spec(
-    args: &V3Args,
+    args: &MlaMoeArgs,
     layer: usize,
     experts: Option<oi_kit_inference_nn::GroupedGatedProductSpec>,
 ) -> Result<RoutedSpec, Error> {
@@ -2565,7 +2606,7 @@ pub(crate) fn routed_spec(
         .block(&format!("model.layers.{layer}"))?
         .routed
         .clone()
-        .ok_or_else(|| Error::backend("V3 invocation has no routed scope"))?;
+        .ok_or_else(|| Error::backend("MLA/MoE invocation has no routed scope"))?;
     if let Some(experts) = experts {
         spec.parameters.experts = experts;
     }

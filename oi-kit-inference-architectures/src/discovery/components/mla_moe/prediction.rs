@@ -1,9 +1,8 @@
 //! Prediction invocations have a fused residual base and a separate score head.
 use super::*;
 
-pub(in crate::discovery) fn declare(g: &mut Builder, c: &V3Args, target_output: &str) {
+pub(in crate::discovery) fn declare(g: &mut Builder, c: &MlaMoeArgs, target_output: &str) {
     let statics = &c.parameters().statics;
-    let embedding_slot = &statics.embedding_spec().weight;
     g.node(
         "prediction",
         ArchitectureNodeKind::Prediction,
@@ -15,10 +14,15 @@ pub(in crate::discovery) fn declare(g: &mut Builder, c: &V3Args, target_output: 
     for depth in 0..c.num_nextn_predict_layers as usize {
         let layer = c.num_hidden_layers as usize + depth;
         let path = format!("model.layers.{layer}");
-        let spec = crate::deepseek::v3_specs::prediction_spec(c, &path)
-            .expect("admitted V3 prediction declaration");
+        let spec = crate::deepseek::mla_moe_specs::prediction_spec(c, &path)
+            .expect("admitted MLA/MoE prediction declaration");
         let width = spec.fusion.output as usize;
         let embedding_width = spec.embedding_norm.dimensions as usize;
+        let embedding_slot = &spec
+            .token_embedding
+            .as_ref()
+            .unwrap_or(statics.embedding_spec())
+            .weight;
         let embedding_prefix = declared_weight_prefix(embedding_slot);
         let fusion_prefix = declared_weight_prefix(&spec.fusion.weight);
         let root = format!("prediction.layers.{depth}");
@@ -152,7 +156,7 @@ pub(in crate::discovery) fn declare(g: &mut Builder, c: &V3Args, target_output: 
 
         let component_start = g.descriptor.components.len();
         let routed_start = g.descriptor.routed_components.len();
-        let output = crate::discovery::families::deepseek_v3_unit(g, c, layer, &path, &block);
+        let output = crate::discovery::families::mla_moe_unit(g, c, layer, &path, &block);
         let components = g.descriptor.components.split_off(component_start);
         let routed_components = g.descriptor.routed_components.split_off(routed_start);
         g.component_observation(
@@ -199,7 +203,11 @@ pub(in crate::discovery) fn declare(g: &mut Builder, c: &V3Args, target_output: 
             id: format!("prediction.{depth}"),
             node_id: root,
             execution_groups: vec![format!("mtp.{depth}")],
-            static_parameter_roles: vec!["embedding".into()],
+            static_parameter_roles: if spec.token_embedding.is_some() {
+                Vec::new()
+            } else {
+                vec!["embedding".into()]
+            },
             kind: ComponentExecutionScopeKind::Prediction { depth },
             components,
             routed_components,

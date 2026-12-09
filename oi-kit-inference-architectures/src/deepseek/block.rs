@@ -1,4 +1,4 @@
-//! Shared DeepSeek decoder-block sequencing.
+//! Shared decoder-block sequencing.
 
 use oi_kit_inference_nn::{
     BlockwiseAttentionBackend, CompressedAttentionCache, Error, GroupedNeuralBackend,
@@ -11,14 +11,14 @@ use oi_kit_inference_runtime::{
 };
 
 use super::{
-    attention::v3::Attention as V3Attention,
+    attention::mla_moe::Attention as MlaMoeAttention,
     attention::v4::Attention as V4Attention,
     moe::{RouteSource, RoutedPlusShared},
-    LayerPolicy, V3Args, V4Args,
+    LayerPolicy, MlaMoeArgs, V4Args,
 };
 use crate::decoder::ComponentInstrumentation;
 
-/// Ordinary DeepSeek SwiGLU used by dense-prefix V3 layers.
+/// SwiGLU used by dense-prefix MLA/MoE layers.
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
 pub struct DenseSwiGlu<B: NeuralBackend> {
@@ -579,12 +579,12 @@ fn observe_v4_collapse<T: Tensor>(
 
 impl<B: NeuralBackend> DenseSwiGlu<B> {
     fn new(
-        args: &V3Args,
+        args: &MlaMoeArgs,
         layer: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         let parameters =
-            super::v3_specs::dense_parameters(args, &format!("model.layers.{layer}.mlp"))?;
+            super::mla_moe_specs::dense_parameters(args, &format!("model.layers.{layer}.mlp"))?;
         Ok(Self {
             gate: B::linear(parameters.gate, context)?,
             up: B::linear(parameters.up, context)?,
@@ -632,8 +632,8 @@ impl<B: NeuralBackend> DenseSwiGlu<B> {
     }
 }
 
-fn forward_v3_block<B, C, F>(
-    attention: &mut V3Attention<B>,
+fn forward_mla_moe_block<B, C, F>(
+    attention: &mut MlaMoeAttention<B>,
     input_norm: &mut B::Normalization,
     post_attention_norm: &mut B::Normalization,
     input: &B::Tensor,
@@ -652,7 +652,7 @@ where
         &mut ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error>,
 {
-    forward_v3_block_reduced(
+    forward_mla_moe_block_reduced(
         attention,
         input_norm,
         post_attention_norm,
@@ -666,8 +666,8 @@ where
     )
 }
 
-fn forward_v3_block_reduced<B, C, F, R>(
-    attention: &mut V3Attention<B>,
+fn forward_mla_moe_block_reduced<B, C, F, R>(
+    attention: &mut MlaMoeAttention<B>,
     input_norm: &mut B::Normalization,
     post_attention_norm: &mut B::Normalization,
     input: &B::Tensor,
@@ -707,25 +707,25 @@ where
     )
 }
 
-/// One V3 decoder block whose validated schedule contains no routed experts.
+/// One MLA/MoE decoder block whose validated schedule contains no routed experts.
 ///
-/// Keeping this type separate from [`V3Block`] lets ordinary dense V3 models
+/// Keeping this type separate from [`MlaMoeBlock`] lets ordinary dense MLA/MoE models
 /// use the neutral compressed-attention path without imposing grouped or
 /// distributed backend capabilities that only sparse layers need.
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
-pub struct DenseV3Block<B: BlockwiseAttentionBackend> {
-    /// V3 multi-head latent attention.
-    pub attention: V3Attention<B>,
+pub struct DenseMlaMoeBlock<B: BlockwiseAttentionBackend> {
+    /// Multi-head latent attention.
+    pub attention: MlaMoeAttention<B>,
     feed_forward: DenseSwiGlu<B>,
     input_norm: B::Normalization,
     post_attention_norm: B::Normalization,
 }
 
-impl<B: BlockwiseAttentionBackend> DenseV3Block<B> {
+impl<B: BlockwiseAttentionBackend> DenseMlaMoeBlock<B> {
     /// Builds one unloaded dense target block from the validated layer schedule.
     pub fn new(
-        args: &V3Args,
+        args: &MlaMoeArgs,
         layer: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
@@ -734,15 +734,19 @@ impl<B: BlockwiseAttentionBackend> DenseV3Block<B> {
             Some(LayerPolicy::DenseMlp) => {}
             Some(LayerPolicy::SparseMoe) => {
                 return Err(Error::backend(format!(
-                    "dense V3 block received routed layer {layer}"
+                    "dense MLA/MoE block received routed layer {layer}"
                 )));
             }
-            None => return Err(Error::backend(format!("missing V3 layer policy {layer}"))),
+            None => {
+                return Err(Error::backend(format!(
+                    "missing MLA/MoE layer policy {layer}"
+                )))
+            }
         }
         let root = format!("model.layers.{layer}");
         let norm = |field: &str| {
             B::normalization(
-                super::v3_specs::normalization_spec(
+                super::mla_moe_specs::normalization_spec(
                     args,
                     &format!("{root}.{field}.weight"),
                     args.hidden_size,
@@ -751,7 +755,7 @@ impl<B: BlockwiseAttentionBackend> DenseV3Block<B> {
             )
         };
         Ok(Self {
-            attention: V3Attention::new(args, layer, context)?,
+            attention: MlaMoeAttention::new(args, layer, context)?,
             feed_forward: DenseSwiGlu::new(args, layer, context)?,
             input_norm: norm("input_layernorm")?,
             post_attention_norm: norm("post_attention_layernorm")?,
@@ -791,7 +795,7 @@ impl<B: BlockwiseAttentionBackend> DenseV3Block<B> {
             input_norm,
             post_attention_norm,
         } = self;
-        forward_v3_block(
+        forward_mla_moe_block(
             attention,
             input_norm,
             post_attention_norm,
@@ -807,28 +811,29 @@ impl<B: BlockwiseAttentionBackend> DenseV3Block<B> {
     }
 }
 
-/// Dense-prefix or routed/shared V3 feed-forward policy.
+/// Dense-prefix or routed/shared MLA/MoE feed-forward policy.
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
-pub enum V3FeedForward<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> {
+pub enum MlaMoeFeedForward<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend>
+{
     /// Dense-prefix SwiGLU.
     Dense(DenseSwiGlu<B>),
     /// Routed plus shared experts.
     Routed(RoutedPlusShared<B>),
 }
 
-/// One backend-neutral V3 target or MTP decoder block.
+/// One backend-neutral MLA/MoE target or MTP decoder block.
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
-pub struct V3Block<
+pub struct MlaMoeBlock<
     B: GroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
         + BlockwiseAttentionBackend,
 > {
-    /// V3 multi-head latent attention.
-    pub attention: V3Attention<B>,
+    /// Multi-head latent attention.
+    pub attention: MlaMoeAttention<B>,
     /// Schedule-selected dense or sparse feed-forward layer.
-    pub feed_forward: V3FeedForward<B>,
+    pub feed_forward: MlaMoeFeedForward<B>,
     input_norm: B::Normalization,
     post_attention_norm: B::Normalization,
 }
@@ -837,23 +842,23 @@ impl<
         B: GroupedNeuralBackend
             + oi_kit_inference_nn::DistributedNeuralBackend
             + BlockwiseAttentionBackend,
-    > V3Block<B>
+    > MlaMoeBlock<B>
 {
     /// Builds one unloaded target block from the validated layer schedule.
     pub fn new(
-        args: &V3Args,
+        args: &MlaMoeArgs,
         layer: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         let policy = *args
             .layer_schedule
             .get(layer)
-            .ok_or_else(|| Error::backend(format!("missing V3 layer policy {layer}")))?;
+            .ok_or_else(|| Error::backend(format!("missing MLA/MoE layer policy {layer}")))?;
         Self::new_with_policy(args, layer, policy, None, context)
     }
 
     pub(crate) fn new_with_expert_spec(
-        args: &V3Args,
+        args: &MlaMoeArgs,
         layer: usize,
         expert_spec: oi_kit_inference_nn::GroupedGatedProductSpec,
         context: &<B::Tensor as Tensor>::Context,
@@ -861,17 +866,17 @@ impl<
         let policy = *args
             .layer_schedule
             .get(layer)
-            .ok_or_else(|| Error::backend(format!("missing V3 layer policy {layer}")))?;
+            .ok_or_else(|| Error::backend(format!("missing MLA/MoE layer policy {layer}")))?;
         if policy != LayerPolicy::SparseMoe {
             return Err(Error::backend(format!(
-                "V3 expert realization names dense layer {layer}"
+                "MLA/MoE expert realization names dense layer {layer}"
             )));
         }
         Self::new_with_policy(args, layer, policy, Some(expert_spec), context)
     }
 
     pub(crate) fn new_prediction(
-        args: &V3Args,
+        args: &MlaMoeArgs,
         layer: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
@@ -879,7 +884,7 @@ impl<
     }
 
     fn new_with_policy(
-        args: &V3Args,
+        args: &MlaMoeArgs,
         layer: usize,
         policy: LayerPolicy,
         expert_spec: Option<oi_kit_inference_nn::GroupedGatedProductSpec>,
@@ -888,7 +893,7 @@ impl<
         let root = format!("model.layers.{layer}");
         let norm = |field: &str| {
             B::normalization(
-                super::v3_specs::normalization_spec(
+                super::mla_moe_specs::normalization_spec(
                     args,
                     &format!("{root}.{field}.weight"),
                     args.hidden_size,
@@ -897,14 +902,14 @@ impl<
             )
         };
         Ok(Self {
-            attention: V3Attention::new(args, layer, context)?,
+            attention: MlaMoeAttention::new(args, layer, context)?,
             feed_forward: match policy {
                 LayerPolicy::DenseMlp => {
-                    V3FeedForward::Dense(DenseSwiGlu::new(args, layer, context)?)
+                    MlaMoeFeedForward::Dense(DenseSwiGlu::new(args, layer, context)?)
                 }
-                LayerPolicy::SparseMoe => V3FeedForward::Routed(RoutedPlusShared::from_spec(
+                LayerPolicy::SparseMoe => MlaMoeFeedForward::Routed(RoutedPlusShared::from_spec(
                     layer,
-                    super::v3::routed_spec(args, layer, expert_spec)?,
+                    super::mla_moe::routed_spec(args, layer, expert_spec)?,
                     context,
                 )?),
             },
@@ -927,7 +932,7 @@ impl<
             input_norm,
             post_attention_norm,
         } = self;
-        forward_v3_block(
+        forward_mla_moe_block(
             attention,
             input_norm,
             post_attention_norm,
@@ -937,15 +942,15 @@ impl<
             context,
             &mut ComponentInstrumentation::disabled(),
             |normalized, context, _| match feed_forward {
-                V3FeedForward::Dense(mlp) => mlp.forward(normalized, context),
-                V3FeedForward::Routed(moe) => {
+                MlaMoeFeedForward::Dense(mlp) => mlp.forward(normalized, context),
+                MlaMoeFeedForward::Routed(moe) => {
                     moe.forward(normalized, RouteSource::Learned, context)
                 }
             },
         )
     }
 
-    /// Executes the V3 block with routed experts supplied by runtime policy.
+    /// Executes the MLA/MoE block with routed experts supplied by runtime policy.
     pub fn forward_with_provider<C, P>(
         &mut self,
         input: &B::Tensor,
@@ -965,8 +970,8 @@ impl<
         let residual = input.add(&attention, context)?;
         let normalized = self.post_attention_norm.forward(&residual, context)?;
         let feed_forward = match &mut self.feed_forward {
-            V3FeedForward::Dense(mlp) => mlp.forward(&normalized, context)?,
-            V3FeedForward::Routed(moe) => moe.forward_with_provider(
+            MlaMoeFeedForward::Dense(mlp) => mlp.forward(&normalized, context)?,
+            MlaMoeFeedForward::Routed(moe) => moe.forward_with_provider(
                 &normalized,
                 RouteSource::Learned,
                 pass,
@@ -977,7 +982,7 @@ impl<
         residual.add(&feed_forward, context)
     }
 
-    /// Executes a tensor-partitioned V3 block, reducing partial output
+    /// Executes a tensor-partitioned MLA/MoE block, reducing partial output
     /// projections before both residual additions.
     pub fn forward_parallel<C, F>(
         &mut self,
@@ -999,8 +1004,8 @@ impl<
         let residual = input.add(&attention, context)?;
         let normalized = self.post_attention_norm.forward(&residual, context)?;
         let feed_forward = match &mut self.feed_forward {
-            V3FeedForward::Dense(mlp) => mlp.forward(&normalized, context)?,
-            V3FeedForward::Routed(moe) => {
+            MlaMoeFeedForward::Dense(mlp) => mlp.forward(&normalized, context)?,
+            MlaMoeFeedForward::Routed(moe) => {
                 moe.forward(&normalized, RouteSource::Learned, context)?
             }
         };
@@ -1025,7 +1030,7 @@ impl<
         F: FnMut(B::Tensor, &<B::Tensor as Tensor>::Context) -> Result<B::Tensor, Error>,
     {
         let mut borrowed = oi_kit_inference_runtime::BorrowedActivationObserver(observer);
-        forward_v3_block_reduced(
+        forward_mla_moe_block_reduced(
             &mut self.attention,
             &mut self.input_norm,
             &mut self.post_attention_norm,
@@ -1036,14 +1041,14 @@ impl<
             &mut ComponentInstrumentation::new(path, &mut borrowed),
             reduce,
             |input, context, instrumentation, reduce| match &mut self.feed_forward {
-                V3FeedForward::Dense(mlp) => {
+                MlaMoeFeedForward::Dense(mlp) => {
                     let partial =
                         mlp.forward_partial_instrumented(input, context, instrumentation)?;
                     let write =
                         instrumentation.apply("feed_forward.write", reduce(partial, context)?)?;
                     instrumentation.apply("feed_forward.output", write)
                 }
-                V3FeedForward::Routed(moe) => {
+                MlaMoeFeedForward::Routed(moe) => {
                     let output = moe.forward_tensor_parallel_resident_observed(
                         &format!("{path}.feed_forward"),
                         input,
@@ -1052,7 +1057,7 @@ impl<
                         context,
                         instrumentation
                             .observer()
-                            .expect("observed V3 block retains its observer"),
+                            .expect("observed MLA/MoE block retains its observer"),
                         reduce,
                     )?;
                     instrumentation.apply("feed_forward.contribution", output)
@@ -1061,7 +1066,7 @@ impl<
         )
     }
 
-    /// Tensor-partitioned V3 execution with runtime-supplied routed experts.
+    /// Tensor-partitioned MLA/MoE execution with runtime-supplied routed experts.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_parallel_with_provider<C, P, F>(
         &mut self,
@@ -1087,8 +1092,8 @@ impl<
         let residual = input.add(&attention, context)?;
         let normalized = self.post_attention_norm.forward(&residual, context)?;
         let feed_forward = match &mut self.feed_forward {
-            V3FeedForward::Dense(mlp) => reduce(mlp.forward(&normalized, context)?, context)?,
-            V3FeedForward::Routed(moe) => moe.forward_tensor_parallel_with_provider(
+            MlaMoeFeedForward::Dense(mlp) => reduce(mlp.forward(&normalized, context)?, context)?,
+            MlaMoeFeedForward::Routed(moe) => moe.forward_tensor_parallel_with_provider(
                 &normalized,
                 RouteSource::Learned,
                 pass,
@@ -1124,7 +1129,7 @@ impl<
         F: FnMut(B::Tensor, &<B::Tensor as Tensor>::Context) -> Result<B::Tensor, Error>,
     {
         let mut borrowed = oi_kit_inference_runtime::BorrowedActivationObserver(observer);
-        forward_v3_block_reduced(
+        forward_mla_moe_block_reduced(
             &mut self.attention,
             &mut self.input_norm,
             &mut self.post_attention_norm,
@@ -1135,14 +1140,14 @@ impl<
             &mut ComponentInstrumentation::new(path, &mut borrowed),
             reduce,
             |input, context, instrumentation, reduce| match &mut self.feed_forward {
-                V3FeedForward::Dense(mlp) => {
+                MlaMoeFeedForward::Dense(mlp) => {
                     let partial =
                         mlp.forward_partial_instrumented(input, context, instrumentation)?;
                     let write =
                         instrumentation.apply("feed_forward.write", reduce(partial, context)?)?;
                     instrumentation.apply("feed_forward.output", write)
                 }
-                V3FeedForward::Routed(moe) => {
+                MlaMoeFeedForward::Routed(moe) => {
                     let output = moe.forward_tensor_parallel_with_provider_observed(
                         &format!("{path}.feed_forward"),
                         input,
@@ -1152,7 +1157,7 @@ impl<
                         context,
                         instrumentation
                             .observer()
-                            .expect("observed V3 block retains its observer"),
+                            .expect("observed MLA/MoE block retains its observer"),
                         reduce,
                     )?;
                     instrumentation.apply("feed_forward.contribution", output)
@@ -1161,7 +1166,7 @@ impl<
         )
     }
 
-    /// Executes the V3 block with stable MLA, routing, and intervention points.
+    /// Executes the MLA/MoE block with stable MLA, routing, and intervention points.
     pub fn forward_observed<C, O>(
         &mut self,
         path: &str,
@@ -1188,7 +1193,7 @@ impl<
         )
     }
 
-    /// Executes the observed V3 block with runtime-supplied routed experts.
+    /// Executes the observed MLA/MoE block with runtime-supplied routed experts.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_observed_with_provider<C, O, P>(
         &mut self,
@@ -1234,7 +1239,7 @@ impl<
         P::Error: std::fmt::Display,
     {
         let mut borrowed = oi_kit_inference_runtime::BorrowedActivationObserver(observer);
-        forward_v3_block(
+        forward_mla_moe_block(
             &mut self.attention,
             &mut self.input_norm,
             &mut self.post_attention_norm,
@@ -1244,10 +1249,10 @@ impl<
             context,
             &mut ComponentInstrumentation::new(path, &mut borrowed),
             |normalized, context, instrumentation| match &mut self.feed_forward {
-                V3FeedForward::Dense(mlp) => {
+                MlaMoeFeedForward::Dense(mlp) => {
                     mlp.forward_instrumented(normalized, context, instrumentation)
                 }
-                V3FeedForward::Routed(moe) => {
+                MlaMoeFeedForward::Routed(moe) => {
                     let output = moe.forward_with_provider_observed(
                         &format!("{path}.feed_forward"),
                         normalized,
@@ -1257,7 +1262,7 @@ impl<
                         context,
                         instrumentation
                             .observer()
-                            .expect("observed V3 block retains its observer"),
+                            .expect("observed MLA/MoE block retains its observer"),
                     )?;
                     instrumentation.apply("feed_forward.contribution", output)
                 }

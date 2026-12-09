@@ -386,6 +386,12 @@ pub(crate) struct DeclarativeDialectSpec {
 }
 
 impl DeclarativeDialectSpec {
+    fn has_call_delimiters(&self) -> bool {
+        !self.call.prefix.is_empty()
+            && (!self.call.suffix.is_empty()
+                || matches!(self.payload_shape, DeclarativePayloadShape::TaggedParameters(tags) if !tags.function_suffix.is_empty()))
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.reasoning_template_kwarg.is_empty() {
             return Err("declarative reasoning template kwarg must be non-empty".into());
@@ -440,7 +446,6 @@ impl DeclarativeDialectSpec {
             }
             DeclarativePayloadShape::TaggedParameters(encoding) => {
                 if [
-                    encoding.function_name_suffix,
                     encoding.parameter_prefix,
                     encoding.parameter_name_suffix,
                     encoding.parameter_suffix,
@@ -530,7 +535,7 @@ impl DeclarativeDialectSpec {
         if self.output.prefix.is_empty()
             && !bare_json_object
             && !wrapped_json_object
-            && (self.call.prefix.is_empty() || self.call.suffix.is_empty())
+            && !self.has_call_delimiters()
         {
             return Err(
                 "an unwrapped declarative output requires non-empty exact call delimiters".into(),
@@ -672,7 +677,7 @@ impl DeclarativeDialectSpec {
         }
         if self.call_separator.is_empty()
             && (max_calls.is_none() || max_calls.is_some_and(|maximum| maximum > 1))
-            && (self.call.prefix.is_empty() || self.call.suffix.is_empty())
+            && !self.has_call_delimiters()
             && self.payload_shape != DeclarativePayloadShape::JsonObject
         {
             return Err(
@@ -2254,10 +2259,24 @@ impl DeclarativeParser {
                     else {
                         unreachable!("tagged-function state requires tagged parameters")
                     };
-                    let Some(position) = self.pending.find(encoding.function_name_suffix) else {
-                        return Ok(());
+                    // With adjacent XML tags the next key or closing function tag delimits
+                    // the name. Leave that tag for TaggedParameterOrEnd to consume.
+                    let end = if encoding.function_name_suffix.is_empty() {
+                        [encoding.parameter_prefix, encoding.function_suffix]
+                            .iter()
+                            .filter_map(|delimiter| self.pending.find(delimiter))
+                            .min()
+                    } else {
+                        self.pending.find(encoding.function_name_suffix)
                     };
-                    let name = self.pending[..position].to_owned();
+                    let Some(position) = end else { return Ok(()) };
+                    let raw_name = &self.pending[..position];
+                    let name = if encoding.function_name_suffix.is_empty() {
+                        raw_name.trim_end_matches([' ', '\t', '\r', '\n'])
+                    } else {
+                        raw_name
+                    }
+                    .to_owned();
                     if !self.tagged_tools.contains_key(&name) {
                         return Err(format!("unknown tagged tool function {name:?}"));
                     }
@@ -2520,7 +2539,15 @@ impl DeclarativeParser {
                             DeclarativeParserState::AfterEnvelope
                         };
                     }
-                    DeclarativePayloadShape::StructuralObject(_) => {
+                    DeclarativePayloadShape::StructuralObject(_)
+                    | DeclarativePayloadShape::TaggedParameters(_) => {
+                        if matches!(
+                            self.spec.payload_shape,
+                            DeclarativePayloadShape::TaggedParameters(_)
+                        ) && !self.spec.call.suffix.is_empty()
+                        {
+                            discard_tagged_whitespace(&mut self.pending);
+                        }
                         if !self.consume_exact(self.spec.call.suffix)? {
                             return Ok(());
                         }
@@ -2532,14 +2559,6 @@ impl DeclarativeParser {
                         } else {
                             DeclarativeParserState::AfterEnvelope
                         };
-                    }
-                    DeclarativePayloadShape::TaggedParameters(_) => {
-                        discard_tagged_whitespace(&mut self.pending);
-                        if !self.consume_exact(self.spec.call.suffix)? {
-                            return Ok(());
-                        }
-                        sink.end_tool_call()?;
-                        self.state = DeclarativeParserState::AfterEnvelope;
                     }
                     DeclarativePayloadShape::JsonList => {
                         let function_suffix = self

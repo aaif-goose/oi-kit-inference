@@ -150,7 +150,7 @@ pub mod inkling2_loop;
 /// Shared Muse decoder, vision, checkpoint, preparation, and placement mechanisms.
 pub mod muse;
 
-/// DeepSeek V3/R1 and V4 compressed-attention decoder family.
+/// DeepSeek V3/R1, GLM-4.7-Flash, and DeepSeek V4 decoder implementations.
 pub mod deepseek;
 /// Gemma 2 dense text architecture.
 pub mod gemma2;

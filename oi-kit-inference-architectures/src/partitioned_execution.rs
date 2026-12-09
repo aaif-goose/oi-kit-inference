@@ -1,8 +1,8 @@
 //! Architecture-owned admission and typed handoff for partitioned execution.
 
 use oi_kit_inference_runtime::executable_binding::PreparedExecutionError;
-mod deepseek_dense;
 mod diffusion;
+mod mla_moe_dense;
 mod nemotron_labs_diffusion;
 pub(crate) mod qwen4_exp;
 mod qwen_hybrid;
@@ -980,12 +980,12 @@ fn direct_partitioned_state_layout(
             )
             .map(Some)
         }
-        (Some(crate::configuration::SafetensorsModelConfig::DeepSeekV3(args)), None)
-        | (None, Some(crate::configuration::GgufModelConfig::DeepSeekV3(args))) => {
-            let parameters = crate::deepseek::parallel::v3_parameter_description(args)
+        (Some(crate::configuration::SafetensorsModelConfig::MlaMoe(args)), None)
+        | (None, Some(crate::configuration::GgufModelConfig::MlaMoe(args))) => {
+            let parameters = crate::deepseek::parallel::mla_moe_parameter_description(args)
                 .map_err(|error| error.to_string())?;
             let layout = derive_partitioned_local_layout(&parameters, rank)?;
-            crate::deepseek::parallel::v3_local_geometry(args, &layout)
+            crate::deepseek::parallel::mla_moe_local_geometry(args, &layout)
                 .map(|geometry| Some(geometry.state_layout().clone()))
                 .map_err(|error| error.to_string())
         }
@@ -2925,9 +2925,9 @@ where
         | (None, Some(crate::configuration::GgufModelConfig::DiffusionGemma(args))) => {
             diffusion::prepare_dense::<B, S, V>(args, selected, store, context, visitor)
         }
-        (Some(crate::configuration::SafetensorsModelConfig::DeepSeekV3(args)), None)
-        | (None, Some(crate::configuration::GgufModelConfig::DeepSeekV3(args))) => {
-            deepseek_dense::prepare::<B, S, V>(args, selected, store, context, visitor)
+        (Some(crate::configuration::SafetensorsModelConfig::MlaMoe(args)), None)
+        | (None, Some(crate::configuration::GgufModelConfig::MlaMoe(args))) => {
+            mla_moe_dense::prepare::<B, S, V>(args, selected, store, context, visitor)
         }
         (Some(crate::configuration::SafetensorsModelConfig::Nanbeige(args)), None)
         | (None, Some(crate::configuration::GgufModelConfig::Nanbeige(args))) => {
@@ -4389,8 +4389,8 @@ pub fn is_supported_dense_decoder_partition(plan: &ArtifactArchitecturePlan) -> 
         | (None, Some(crate::configuration::GgufModelConfig::NemotronH(args))) => {
             !args.has_sparse_moe_layers() && args.num_nextn_predict_layers == 0
         }
-        (Some(crate::configuration::SafetensorsModelConfig::DeepSeekV3(args)), None)
-        | (None, Some(crate::configuration::GgufModelConfig::DeepSeekV3(args))) => {
+        (Some(crate::configuration::SafetensorsModelConfig::MlaMoe(args)), None)
+        | (None, Some(crate::configuration::GgufModelConfig::MlaMoe(args))) => {
             !args.has_sparse_moe_layers() && args.num_nextn_predict_layers == 0
         }
         (Some(crate::configuration::SafetensorsModelConfig::QwenHybrid(args)), None)
@@ -4429,8 +4429,8 @@ pub fn is_supported_routed_decoder_partition(plan: &ArtifactArchitecturePlan) ->
         | (None, Some(crate::configuration::GgufModelConfig::KimiLinear(args))) => {
             args.has_sparse_moe_layers() && args.num_nextn_predict_layers == 0
         }
-        (Some(crate::configuration::SafetensorsModelConfig::DeepSeekV3(args)), None)
-        | (None, Some(crate::configuration::GgufModelConfig::DeepSeekV3(args))) => {
+        (Some(crate::configuration::SafetensorsModelConfig::MlaMoe(args)), None)
+        | (None, Some(crate::configuration::GgufModelConfig::MlaMoe(args))) => {
             args.has_sparse_moe_layers() && args.num_nextn_predict_layers == 0
         }
         (Some(crate::configuration::SafetensorsModelConfig::NemotronH(args)), None)
@@ -4842,16 +4842,16 @@ where
                 capability,
             )
         }
-        (Some(crate::configuration::SafetensorsModelConfig::DeepSeekV3(args)), None)
-        | (None, Some(crate::configuration::GgufModelConfig::DeepSeekV3(args)))
+        (Some(crate::configuration::SafetensorsModelConfig::MlaMoe(args)), None)
+        | (None, Some(crate::configuration::GgufModelConfig::MlaMoe(args)))
             if args.has_sparse_moe_layers() && args.num_nextn_predict_layers == 0 =>
         {
             let selected_args =
-                crate::replicated_text::selected_deepseek_v3_args(args, selected.base().text())
+                crate::replicated_text::selected_mla_moe_args(args, selected.base().text())
                     .map_err(PreparedExecutionError::architecture)?;
-            let capability = crate::capability::deepseek_v3(&selected_args)
+            let capability = crate::capability::mla_moe(&selected_args)
                 .map_err(PreparedExecutionError::architecture)?;
-            prepare_deepseek_v3_routed_partition::<B, S, _>(
+            prepare_mla_moe_routed_partition::<B, S, _>(
                 selected_args.model_type.clone(),
                 selected_args,
                 selected,
@@ -4989,7 +4989,7 @@ where
     )
 }
 
-/// Constructs a DeepSeek-V3 routed prediction target and pairs it before backend erasure.
+/// Constructs an MLA/MoE routed prediction target and pairs it before backend erasure.
 pub fn visit_routed_partitioned_prediction_target_production<B, S, M, V>(
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
     selected: SelectedPartitionedAdmission<SelectedRoutedTextRealization, RoutedTextRequirements>,
@@ -5056,13 +5056,13 @@ where
         );
     }
 
-    let extension = <crate::deepseek::v3::Model<B> as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension)
+    let extension = <crate::deepseek::mla_moe::Model<B> as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension)
         .map_err(PreparedExecutionError::architecture)?;
     let expected = crate::routed_text::routed_text_requirements(inspection)
         .map_err(PreparedExecutionError::architecture)?;
     if &expected != selected.requirements().execution() {
         return Err(PreparedExecutionError::Architecture(
-            "DeepSeek-V3 routed admission belongs to a different artifact".into(),
+            "MLA/MoE routed admission belongs to a different artifact".into(),
         ));
     }
     oi_kit_inference_runtime::validate_checkpoint_handoff(
@@ -5081,26 +5081,25 @@ where
             .gguf_plan()
             .map(|plan| plan.model()),
     ) {
-        (Some(crate::configuration::SafetensorsModelConfig::DeepSeekV3(args)), None)
-        | (None, Some(crate::configuration::GgufModelConfig::DeepSeekV3(args))) => args,
+        (Some(crate::configuration::SafetensorsModelConfig::MlaMoe(args)), None)
+        | (None, Some(crate::configuration::GgufModelConfig::MlaMoe(args))) => args,
         _ => {
             return Err(PreparedExecutionError::Architecture(
-                "routed prediction target requires DeepSeek-V3".into(),
+                "routed prediction target requires MLA/MoE".into(),
             ));
         }
     };
-    let selected_args =
-        crate::replicated_text::selected_deepseek_v3_args(args, selected.base().text())
-            .map_err(PreparedExecutionError::architecture)?;
-    let capability = crate::capability::deepseek_v3(&selected_args)
+    let selected_args = crate::replicated_text::selected_mla_moe_args(args, selected.base().text())
         .map_err(PreparedExecutionError::architecture)?;
-    prepare_deepseek_v3_routed_partition::<B, S, _>(
+    let capability =
+        crate::capability::mla_moe(&selected_args).map_err(PreparedExecutionError::architecture)?;
+    prepare_mla_moe_routed_partition::<B, S, _>(
         selected_args.model_type.clone(),
         selected_args,
         selected,
         store,
         context,
-        PredictionFamilyRoutedPartitionVisitor::<B, crate::deepseek::v3::Model<B>, M, _> {
+        PredictionFamilyRoutedPartitionVisitor::<B, crate::deepseek::mla_moe::Model<B>, M, _> {
             extension,
             visitor,
             marker: PhantomData,
@@ -5932,9 +5931,9 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_deepseek_v3_routed_partition<B, S, V>(
+fn prepare_mla_moe_routed_partition<B, S, V>(
     effective_model_type: String,
-    selected_args: crate::deepseek::V3Args,
+    selected_args: crate::deepseek::MlaMoeArgs,
     selected: SelectedPartitionedAdmission<SelectedRoutedTextRealization, RoutedTextRequirements>,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -5948,11 +5947,11 @@ where
     S: oi_kit_inference_runtime::LayerRuntimeState<B>,
     S::LayerState: oi_kit_inference_nn::CompressedAttentionCache<B::Tensor>
         + oi_kit_inference_runtime::RuntimeStateComponents<B>,
-    V: FamilyRoutedPartitionVisitor<B, S, crate::deepseek::v3::Model<B>>,
+    V: FamilyRoutedPartitionVisitor<B, S, crate::deepseek::mla_moe::Model<B>>,
 {
     if selected_args.num_nextn_predict_layers != 0 || !selected_args.has_sparse_moe_layers() {
         return Err(PreparedExecutionError::Architecture(
-            "DeepSeek-V3 routed partition requires sparse target units without prediction".into(),
+            "MLA/MoE routed partition requires sparse target units without prediction".into(),
         ));
     }
     if selected
@@ -5964,7 +5963,7 @@ where
         .is_none()
     {
         return Err(PreparedExecutionError::Architecture(
-            "DeepSeek-V3 selected a non-gated expert equation".into(),
+            "MLA/MoE selected a non-gated expert equation".into(),
         ));
     }
     let retained = selected
@@ -5973,7 +5972,9 @@ where
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            PreparedExecutionError::Architecture("V3 selection has no retained definition".into())
+            PreparedExecutionError::Architecture(
+                "MLA/MoE selection has no retained definition".into(),
+            )
         })?;
     let definition = crate::replicated_text::executable_component(selected.base().text())
         .map_err(PreparedExecutionError::architecture)?;
@@ -5983,22 +5984,22 @@ where
         .map_err(PreparedExecutionError::architecture)?;
     let [owned] = selected.requirements().groups() else {
         return Err(PreparedExecutionError::Architecture(
-            "prediction-free DeepSeek-V3 must own exactly one target group".into(),
+            "prediction-free MLA/MoE must own exactly one target group".into(),
         ));
     };
     if owned.group().as_str() != crate::decoder::TARGET_EXECUTION_GROUP {
         return Err(PreparedExecutionError::Architecture(
-            "DeepSeek-V3 admission names a different execution group".into(),
+            "MLA/MoE admission names a different execution group".into(),
         ));
     }
-    let local = crate::deepseek::parallel::v3_local_geometry(&selected_args, &layout)
+    let local = crate::deepseek::parallel::mla_moe_local_geometry(&selected_args, &layout)
         .map_err(PreparedExecutionError::architecture)?;
-    let plan = crate::deepseek::v3_expert_realization_plan(&selected_args, Some(&local), rank)
+    let plan = crate::deepseek::mla_moe_expert_realization_plan(&selected_args, Some(&local), rank)
         .map_err(PreparedExecutionError::mechanism)?
         .ok_or_else(|| {
-            PreparedExecutionError::Architecture("V3 partition has no routed units".into())
+            PreparedExecutionError::Architecture("MLA/MoE partition has no routed units".into())
         })?;
-    let geometry = crate::deepseek::v3_partition_local_geometry(
+    let geometry = crate::deepseek::mla_moe_partition_local_geometry(
         &selected_args,
         &layout,
         [(owned.group().as_str(), owned.units())],
@@ -6016,36 +6017,40 @@ where
             &complete_state,
             &state_plan,
             geometry,
-            crate::deepseek::v3::TargetBoundarySchema::from_args(&selected_args),
+            crate::deepseek::mla_moe::TargetBoundarySchema::from_args(&selected_args),
         )
         .map_err(PreparedExecutionError::architecture)?;
-    crate::deepseek::V3PartitionLocalFoundation::from_partition(&selected_args, &partition)
+    crate::deepseek::MlaMoePartitionLocalFoundation::from_partition(&selected_args, &partition)
         .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = if selected.base().text().uses_weight_transform() {
         let source_args =
-            crate::replicated_text::source_deepseek_v3_args(&selected_args, selected.base().text())
+            crate::replicated_text::source_mla_moe_args(&selected_args, selected.base().text())
                 .map_err(PreparedExecutionError::architecture)?;
-        let source_definition = crate::deepseek::v3::project_parameters(&source_args, &retained)
-            .map_err(PreparedExecutionError::architecture)?;
+        let source_definition =
+            crate::deepseek::mla_moe::project_parameters(&source_args, &retained)
+                .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = source_definition.parameters().clone();
         let source_layout =
             derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
                 .map_err(PreparedExecutionError::architecture)?;
         let source_local =
-            crate::deepseek::parallel::v3_local_geometry(&source_args, &source_layout)
+            crate::deepseek::parallel::mla_moe_local_geometry(&source_args, &source_layout)
                 .map_err(PreparedExecutionError::architecture)?;
         if source_local.state_layout() != &complete_state {
             return Err(PreparedExecutionError::architecture(
-                "routed V3 transform source changed local state geometry",
+                "routed MLA/MoE transform source changed local state geometry",
             ));
         }
-        let source_plan =
-            crate::deepseek::v3_expert_realization_plan(&source_args, Some(&source_local), rank)
-                .map_err(PreparedExecutionError::architecture)?
-                .ok_or_else(|| {
-                    PreparedExecutionError::architecture("V3 source partition has no routed units")
-                })?;
-        let source_geometry = crate::deepseek::v3_partition_local_geometry(
+        let source_plan = crate::deepseek::mla_moe_expert_realization_plan(
+            &source_args,
+            Some(&source_local),
+            rank,
+        )
+        .map_err(PreparedExecutionError::architecture)?
+        .ok_or_else(|| {
+            PreparedExecutionError::architecture("MLA/MoE source partition has no routed units")
+        })?;
+        let source_geometry = crate::deepseek::mla_moe_partition_local_geometry(
             &source_args,
             &source_layout,
             [(owned.group().as_str(), owned.units())],
@@ -6061,15 +6066,15 @@ where
                 &complete_state,
                 &state_plan,
                 source_geometry,
-                crate::deepseek::v3::TargetBoundarySchema::from_args(&source_args),
+                crate::deepseek::mla_moe::TargetBoundarySchema::from_args(&source_args),
             )
             .map_err(PreparedExecutionError::architecture)?;
-        crate::deepseek::V3PartitionLocalFoundation::from_partition(
+        crate::deepseek::MlaMoePartitionLocalFoundation::from_partition(
             &source_args,
             &source_partition,
         )
         .map_err(PreparedExecutionError::architecture)?;
-        let mut source = crate::deepseek::v3::V3Kernel::<B>::from_partition_definition(
+        let mut source = crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
             source_args,
             source_definition,
             source_local,
@@ -6082,7 +6087,7 @@ where
     } else {
         None
     };
-    let mut architecture = crate::deepseek::v3::V3Kernel::<B>::from_partition_definition(
+    let mut architecture = crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
         selected_args,
         definition,
         local,
@@ -6858,8 +6863,8 @@ pub fn dense_decoder_partitioned_production_route(
             if !args.has_sparse_moe_layers() && args.num_nextn_predict_layers == 0
     ) || matches!(
         models,
-        (Some(crate::configuration::SafetensorsModelConfig::DeepSeekV3(args)), None)
-            | (None, Some(crate::configuration::GgufModelConfig::DeepSeekV3(args)))
+        (Some(crate::configuration::SafetensorsModelConfig::MlaMoe(args)), None)
+            | (None, Some(crate::configuration::GgufModelConfig::MlaMoe(args)))
             if !args.has_sparse_moe_layers() && args.num_nextn_predict_layers == 0
     ) || matches!(
         models,

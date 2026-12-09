@@ -125,7 +125,7 @@ where
         topology: ParallelRankTopology,
     ) -> Arc<PreparedPredictionPlacement> {
         let (parameters, layout) = match self {
-            Self::DeepSeekV3 {
+            Self::MlaMoe {
                 parameters, layout, ..
             }
             | Self::DeepSeekV4 {
@@ -147,7 +147,7 @@ where
         let mut placement =
             PreparedPredictionPlacement::from_prepared(topology, parameters, layout);
         let state = match self {
-            Self::DeepSeekV3 { units, state, .. } => {
+            Self::MlaMoe { units, state, .. } => {
                 placement.modules.extend(
                     units
                         .iter()
