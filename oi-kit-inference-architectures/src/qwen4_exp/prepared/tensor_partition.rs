@@ -33,10 +33,9 @@ impl PreparedTarget {
     }
 
     /// This target with the representations of its GGUF header for one tensor
-    /// rank, or `None` when the rank keeps the bound ones. The bound source
-    /// cannot serve a decoded view of a packed tensor, so the decoded projections
-    /// are read through an ordinary source over the same admitted headers; every
-    /// other tensor keeps the bound source.
+    /// rank, or `None` when the rank keeps the bound ones. The projections the
+    /// rank reads decoded are decoded from the bound source's packed blocks, so
+    /// the bound source stays the only payload source and no file is opened.
     fn for_tensor_rank(&self, rank: usize, ranks: usize) -> Result<Option<Self>, PreparationError> {
         let Some(text) = &self.gguf_source else {
             return Ok(None);
@@ -53,40 +52,20 @@ impl PreparedTarget {
         let Some(header) = GgufTargetPlan::tensor_rank_declaration(text, topology)? else {
             return Ok(None);
         };
-        let text = header
-            .gguf_source
-            .as_ref()
-            .ok_or_else(|| PreparationError::Contract("GGUF rank header lost".into()))?;
-        let decoded: SharedCheckpointSource = Arc::new(
-            oi_kit_inference_checkpoint::gguf_store::GgufWeightStore::builder()
-                .add_resolved_checkpoint(
-                    text.checkpoint().clone(),
-                    text.resolution(),
-                    text.mapping(),
-                )?
-                .build()?,
-        );
-        let mut kept = BTreeSet::new();
-        let mut cut = BTreeSet::new();
+        let mut decoded = Vec::new();
         for key in &header.binding_keys {
-            if self.artifact.source_metadata(key)? == decoded.source_metadata(key)? {
-                kept.insert(key.clone());
-            } else {
-                cut.insert(key.clone());
+            let bound = self.artifact.source_metadata(key)?;
+            let rank = header.normalized.catalog().tensor_metadata(key)?;
+            if (&bound.stored_dtype, &bound.logical_shape)
+                != (&rank.stored_dtype, &rank.logical_shape)
+            {
+                decoded.push(key.clone());
             }
         }
-        let source = oi_kit_inference_checkpoint::store::CompositeCheckpointSource::new([
-            Arc::new(PreparedCheckpointSource::retain(
-                self.artifact.clone(),
-                "qwen4_exp prepared owner",
-                kept,
-            )?) as SharedCheckpointSource,
-            Arc::new(PreparedCheckpointSource::retain(
-                decoded,
-                "qwen4_exp decoded recurrent output",
-                cut,
-            )?),
-        ])?;
+        let source = oi_kit_inference_checkpoint::gguf_store::GgufDecodedView::new(
+            self.artifact.clone(),
+            decoded,
+        )?;
         let bound = header.bind(Arc::new(source), self.spec.limits)?;
         // An attached prediction role keeps its own formats, banks and source.
         let mut formats = self.formats.clone();
