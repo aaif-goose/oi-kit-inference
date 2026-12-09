@@ -1,8 +1,10 @@
 //! OpenAI-compatible text chat over local checkpoints.
+mod admission;
 mod catalog;
 mod response_format;
 mod tools;
 
+use self::admission::{Admission, AdmissionError, ResidentLease};
 use super::ResolvedModel;
 use super::{
     discover_devices, resolve_device, AutomaticCliOverrides, CliBackend, FinishReason,
@@ -19,7 +21,12 @@ use axum::{
 };
 use futures_util::{stream, StreamExt};
 use oi_kit_inference::{
-    api::{BackendInspection, GenerationOutput, PlannedModel, PreparedChatError},
+    api::{
+        forecast_model_residency_for_admission, forecast_request_memory_for_admission,
+        BackendInspection, GenerationForecastError, GenerationForecastOptions,
+        GenerationMemoryOptions, GenerationOutput, MemoryAdmissionCapacity, MemoryFit,
+        PlannedModel, PreparedChatError, SpeculativeForecastSession,
+    },
     runtime::speculative::SpeculativeBatchBackend,
 };
 use oi_kit_inference_core::{
@@ -33,8 +40,11 @@ use std::convert::Infallible;
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::mpsc::{sync_channel, SyncSender, TrySendError},
-    sync::Arc,
+    num::NonZeroUsize,
+    sync::{
+        mpsc::{sync_channel, RecvTimeoutError, SyncSender, TrySendError},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
@@ -49,6 +59,18 @@ pub(super) struct Args {
     /// Override the per-model automatic prompt cache budget in bytes. Zero disables reuse.
     #[arg(long)]
     prompt_cache_bytes: Option<u64>,
+    /// Maximum number of independent inference workers.
+    #[arg(long, default_value = "2")]
+    workers: NonZeroUsize,
+    /// Optional modeled memory ceiling in bytes per physical pool.
+    #[arg(long)]
+    memory_budget_bytes: Option<u64>,
+    /// Headroom to leave unreserved in each physical pool, in bytes.
+    #[arg(long, default_value_t = 256 << 20)]
+    memory_reserve_bytes: u64,
+    /// Maximum completion tokens allowed per request, also used when omitted.
+    #[arg(long, default_value = "1024")]
+    max_completion_tokens: NonZeroUsize,
     /// Log per-generation token rates, prompt cache usage, and memory to stderr.
     #[arg(short, long)]
     verbose: bool,
@@ -163,7 +185,13 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
             } else {
                 Some(resolve_device(&devices, planning.common.device)?)
             };
+            let plan_cache = Mutex::new(());
             let select = |model: &ResolvedModel| {
+                // Automatic planning can update the caller's plan-cache file.
+                let _cache = planning
+                    .auto_cache
+                    .as_ref()
+                    .map(|_| plan_cache.lock().expect("server plan cache"));
                 if let Some(draft) = &draft {
                     super::validate_artifact_pair(model, draft, planning.require_same_revision)?;
                 }
@@ -217,18 +245,52 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                 }
                 return Ok(());
             }
-            let mut store = Arc::new(oi_kit_inference::api::MemoryPromptCacheStore::multi_entry(
-                0,
-            ));
-            let load = |model: &ResolvedModel| {
+            let hardware = oi_kit_inference_core::BackendHardware::discover_hardware(&factory)?;
+            let admission = Admission::new(
+                MemoryAdmissionCapacity::for_backend(&hardware, &factory)?,
+                args.memory_budget_bytes,
+                args.memory_reserve_bytes,
+            );
+            let load = |model: &ResolvedModel, worker| {
                 let path = &model.path;
-                let (selected, inspection, (bytes, reason)) =
-                    select(model)?.context("planning did not select a serving plan")?;
+                let (selected, inspection, (bytes, reason)) = select(model)
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(|| ApiError::internal("planning did not select a serving plan"))?;
+                let plan = selected.execution_plan;
+                let speculative = !matches!(plan.drafting(), super::DraftingPlan::Disabled);
+                let cold = oi_kit_inference::api::inspect_execution(&factory, path, &plan, None)
+                    .map_err(ApiError::internal)?;
+                let mut options = GenerationMemoryOptions::for_backend_device(
+                    &factory,
+                    oi_kit_inference_core::InputTokenCount::text(1),
+                    plan.device(),
+                )
+                .map_err(ApiError::internal)?;
+                if let Some(overhead) = admission.backend_overhead_override() {
+                    options.backend_overhead = overhead;
+                }
+                let peaks = forecast_model_residency_for_admission(&cold, &options)
+                    .map_err(ApiError::internal)?;
+                let reserve = |demand: admission::Demand| {
+                    // Cold target selection has no upper bound for a separately loaded drafter.
+                    let demand = if matches!(plan.drafting(), super::DraftingPlan::External { .. })
+                    {
+                        demand.incomplete()
+                    } else {
+                        demand
+                    };
+                    admission.prompt_cache(demand, bytes, speculative)
+                };
+                let loading = reserve(
+                    admission.demand(peaks.iter().map(|pool| (&pool.domain, &pool.loading))),
+                );
+                let idle =
+                    reserve(admission.demand(peaks.iter().map(|pool| (&pool.domain, &pool.idle))));
+                let mut lease = admission.load(worker, loading, idle)?;
                 eprintln!(
-                    "{}: prompt cache budget {bytes} bytes ({reason})",
+                    "{}: worker {worker} prompt cache budget {bytes} bytes ({reason})",
                     path.display()
                 );
-                let plan = selected.execution_plan;
                 let ordinary = || {
                     LoadedModel::load_inspected_execution_plan(
                         &factory,
@@ -237,13 +299,8 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                         Default::default(),
                     )
                 };
-                let speculative = !matches!(plan.drafting(), super::DraftingPlan::Disabled);
-                // serve drops the previous session before invoking this loader.
-                Arc::get_mut(&mut store)
-                    .context("previous prompt cache still attached")?
-                    .set_max_bytes(if speculative { 0 } else { bytes })?;
                 let mut session = if let Some(sidecar) = selected.selected_sidecar {
-                    sidecar.load()?
+                    sidecar.load().map_err(ApiError::internal)?
                 } else if bytes > 0 && !speculative {
                     use oi_kit_inference::api::{LoadedModelLoadError, PlannedModelLoadError};
                     match LoadedModel::load_inspected_execution_plan_with_prompt_cache(
@@ -251,7 +308,9 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                         inspection.clone(),
                         &plan,
                         Default::default(),
-                        store.clone(),
+                        Arc::new(oi_kit_inference::api::MemoryPromptCacheStore::multi_entry(
+                            bytes,
+                        )),
                     ) {
                         Ok(session) => session,
                         Err(
@@ -267,21 +326,29 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                             )),
                         ) => {
                             eprintln!("Loading {} without prompt caching: {error}", path.display());
-                            ordinary()?
+                            ordinary().map_err(ApiError::internal)?
                         }
-                        Err(error) => return Err(error.into()),
+                        Err(error) => return Err(ApiError::internal(error)),
                     }
                 } else {
-                    ordinary()?
+                    ordinary().map_err(ApiError::internal)?
                 };
                 if speculative {
                     session.set_speculative_prompt_cache_bytes(bytes);
                 }
-                anyhow::ensure!(
-                    session.model().has_chat_template(),
-                    "chat completions require a model with a chat template"
-                );
-                Ok(session)
+                session.model().synchronize().map_err(ApiError::internal)?;
+                lease.settle();
+                if !session.model().has_chat_template() {
+                    return Err(ApiError::invalid(
+                        "chat completions require a model with a chat template",
+                    ));
+                }
+                Ok(ResidentModel {
+                    session,
+                    lease,
+                    prompt_cache_bytes: bytes,
+                    speculative,
+                })
             };
             serve(
                 models,
@@ -289,6 +356,11 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                 args.listen,
                 &planning.common,
                 args.verbose.then_some(&factory),
+                ServerMemory {
+                    admission: &admission,
+                    workers: args.workers,
+                    max_completion_tokens: args.max_completion_tokens,
+                },
                 load,
             )
         }};
@@ -373,7 +445,34 @@ struct Job {
     cancellation: GenerationCancellationToken,
 }
 
+#[derive(Debug)]
 struct ApiError(StatusCode, &'static str, String);
+
+impl From<AdmissionError> for ApiError {
+    fn from(error: AdmissionError) -> Self {
+        match error {
+            AdmissionError::TooLarge => Self::invalid(error),
+            AdmissionError::Busy => Self(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                error.to_string(),
+            ),
+            AdmissionError::Unknown | AdmissionError::Fenced => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                error.to_string(),
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.2)
+    }
+}
+
+impl std::error::Error for ApiError {}
 impl ApiError {
     fn unknown_model() -> Self {
         Self(
@@ -553,99 +652,194 @@ fn sse_event(data: Value) -> Result<Event, Infallible> {
 type ServingModel<B, S> =
     PlannedModel<B, S, RealizedDrafting<<B as SpeculativeGenerationBackend<S>>::Drafter>>;
 
+struct ResidentModel<'a, B: SpeculativeBatchBackend<S>, S: TextExecutionSession<B>> {
+    session: ServingModel<B, S>,
+    lease: ResidentLease<'a>,
+    prompt_cache_bytes: u64,
+    speculative: bool,
+}
+
+struct ServerMemory<'a> {
+    admission: &'a Admission,
+    workers: NonZeroUsize,
+    max_completion_tokens: NonZeroUsize,
+}
+
 fn serve<
+    'a,
     B: SpeculativeBatchBackend<S>,
-    S: TextExecutionSession<B> + AutomaticPromptCacheSession<B>,
+    S: TextExecutionSession<B>
+        + AutomaticPromptCacheSession<B>
+        + SpeculativeForecastSession<B, B::Drafter>,
 >(
     models: BTreeMap<String, ResolvedModel>,
     preload: bool,
     listen: SocketAddr,
     defaults: &super::common::CommonOptions,
-    diagnostics: Option<&impl BackendInspection>,
-    mut load: impl FnMut(&ResolvedModel) -> Result<ServingModel<B, S>>,
+    diagnostics: Option<&(impl BackendInspection + Sync)>,
+    memory: ServerMemory<'a>,
+    load: impl Fn(&ResolvedModel, usize) -> Result<ResidentModel<'a, B, S>, ApiError> + Sync,
 ) -> Result<()> {
-    let mut active = None;
-    if preload {
-        let artifact = models
-            .values()
-            .next()
-            .context("missing explicit checkpoint")?;
-        active = Some((artifact.path.clone(), load(artifact)?));
-    }
     let (jobs, receiver) = sync_channel::<Job>(8);
+    let receiver = Mutex::new(receiver);
     let server = Server {
         models: Arc::new(models),
         created: timestamp(),
         jobs,
     };
-    let http = std::thread::spawn(move || -> Result<()> {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let listener = tokio::net::TcpListener::bind(listen)
-                    .await
-                    .with_context(|| format!("binding {listen}"))?;
-                let app = Router::new()
-                    .route("/v1/models", get(list_models))
-                    .route("/v1/models/{*id}", get(retrieve_model))
-                    .route("/v1/chat/completions", post(completion))
-                    .with_state(server);
-                eprintln!(
-                    "Serving OpenAI-compatible chat at http://{}/v1",
-                    listener.local_addr()?
-                );
-                axum::serve(listener, app).await?;
-                Ok(())
-            })
-    });
-    for job in receiver {
-        if job.reply.is_closed() {
-            continue;
-        }
-        if active
-            .as_ref()
-            .is_none_or(|(path, _)| path != &job.artifact.path)
-        {
-            // Release the previous checkpoint before allocating the next one's weights.
-            drop(active.take());
-            match load(&job.artifact) {
-                Ok(model) => active = Some((job.artifact.path, model)),
-                Err(error) => {
-                    let _ = job.reply.blocking_send(Err(ApiError::internal(error)));
-                    continue;
+    std::thread::scope(|scope| {
+        let preload = preload
+            .then(|| server.models.values().next().cloned())
+            .flatten();
+        let receiver = &receiver;
+        let load = &load;
+        let memory = &memory;
+        for worker in 0..memory.workers.get() {
+            let preload = if worker == 0 { preload.clone() } else { None };
+            let (ready, startup) = sync_channel(0);
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut active = None;
+                if let Some(artifact) = preload {
+                    match load(&artifact, worker) {
+                        Ok(model) => active = Some((artifact.path, model)),
+                        Err(error) => {
+                            let _ = ready.send(Err(error));
+                            return;
+                        }
+                    }
                 }
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                let mut pressure = memory.admission.pressure();
+                loop {
+                    if let Some((_, model)) = &active {
+                        model.lease.set_idle(true);
+                    }
+                    // The lock only distributes jobs. Each native session stays
+                    // on its worker thread for loading, execution and destruction.
+                    let next = receiver
+                        .lock()
+                        .expect("server job queue")
+                        .recv_timeout(Duration::from_millis(100));
+                    let current = memory.admission.pressure();
+                    if pressure != current {
+                        active = None;
+                        pressure = current;
+                    }
+                    let job = match next {
+                        Ok(job) => job,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
+                    if job.reply.is_closed() {
+                        continue;
+                    }
+                    if job
+                        .chat
+                        .max_completion_tokens
+                        .is_some_and(|tokens| tokens > memory.max_completion_tokens.get())
+                    {
+                        let _ = job.reply.blocking_send(Err(ApiError::invalid(
+                            "max_completion_tokens exceeds the server limit",
+                        )));
+                        continue;
+                    }
+                    if active
+                        .as_ref()
+                        .is_none_or(|(path, _)| path != &job.artifact.path)
+                    {
+                        drop(active.take());
+                        match load(&job.artifact, worker) {
+                            Ok(model) => active = Some((job.artifact.path, model)),
+                            Err(error) => {
+                                let _ = job.reply.blocking_send(Err(error));
+                                continue;
+                            }
+                        }
+                    }
+                    let (_, model) = active.as_mut().expect("requested checkpoint is loaded");
+                    model.lease.set_idle(false);
+                    if !job.reply.is_closed() {
+                        if let Err(error) = generate(
+                            model,
+                            defaults,
+                            diagnostics,
+                            memory,
+                            job.chat,
+                            job.cancellation,
+                            &job.reply,
+                        ) {
+                            // Drop a worker's model after memory pressure or
+                            // failed settlement so its lease can retire or fence.
+                            if error.0 == StatusCode::TOO_MANY_REQUESTS || !model.lease.is_settled()
+                            {
+                                active = None;
+                            }
+                            let _ = job.reply.blocking_send(Err(error));
+                        }
+                    }
+                }
+            });
+            if let Err(error) = spawned
+                .with_context(|| format!("starting inference worker {worker}"))
+                .and_then(|_| {
+                    startup
+                        .recv()
+                        .context("inference worker stopped during startup")
+                        .and_then(|result| result.map_err(Into::into))
+                })
+            {
+                drop(server);
+                return Err(error);
             }
         }
-        let (_, model) = active.as_mut().expect("requested checkpoint is loaded");
-        if !job.reply.is_closed() {
-            if let Err(error) = generate(
-                model,
-                defaults,
-                diagnostics,
-                job.chat,
-                job.cancellation,
-                &job.reply,
-            ) {
-                let _ = job.reply.blocking_send(Err(error));
-            }
-        }
-    }
-    http.join()
-        .map_err(|_| anyhow::anyhow!("HTTP thread panicked"))?
+        let http = std::thread::spawn(move || -> Result<()> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::bind(listen)
+                        .await
+                        .with_context(|| format!("binding {listen}"))?;
+                    let app = Router::new()
+                        .route("/v1/models", get(list_models))
+                        .route("/v1/models/{*id}", get(retrieve_model))
+                        .route("/v1/chat/completions", post(completion))
+                        .with_state(server);
+                    eprintln!(
+                        "Serving OpenAI-compatible chat at http://{}/v1",
+                        listener.local_addr()?
+                    );
+                    axum::serve(listener, app).await?;
+                    Ok(())
+                })
+        });
+        http.join()
+            .map_err(|_| anyhow::anyhow!("HTTP thread panicked"))?
+    })
 }
 
 fn generate<
     B: SpeculativeBatchBackend<S>,
-    S: TextExecutionSession<B> + AutomaticPromptCacheSession<B>,
+    S: TextExecutionSession<B>
+        + AutomaticPromptCacheSession<B>
+        + SpeculativeForecastSession<B, B::Drafter>,
 >(
-    session: &mut ServingModel<B, S>,
+    resident: &mut ResidentModel<'_, B, S>,
     defaults: &super::common::CommonOptions,
     diagnostics: Option<&impl BackendInspection>,
+    memory: &ServerMemory<'_>,
     chat: Chat,
     cancellation: GenerationCancellationToken,
     reply: &mpsc::Sender<Reply>,
 ) -> Result<(), ApiError> {
+    let ResidentModel {
+        session,
+        lease,
+        prompt_cache_bytes,
+        speculative,
+    } = resident;
     let model = session.model_mut();
     let mut input = tools::input(
         chat.messages,
@@ -721,85 +915,148 @@ fn generate<
     let mut rejection = None;
     let cancel_on_rejection = cancellation.clone();
     let started_at = diagnostics.map(|_| Instant::now());
-    let output = session
-        .generate(GenerationRequest {
-            input: PreparedChatInput::token_ids(prepared, tokens),
-            output_mode: if semantic {
-                oi_kit_inference::api::OutputMode::Semantic
-            } else {
-                oi_kit_inference::api::OutputMode::Text
-            },
-            settings: PreparedChatGenerationSettings {
-                overrides: GenerationConfigOverrides {
-                    temperature: chat.temperature.or(defaults.temperature),
-                    top_p: chat.top_p.or(defaults.top_p),
-                    repetition_penalty: defaults.repeat_penalty,
-                    frequency_penalty: chat.frequency_penalty,
-                    presence_penalty: chat.presence_penalty,
-                    max_new_tokens: chat.max_completion_tokens,
-                    ..Default::default()
-                },
-                seed: chat.seed.or(defaults.seed).unwrap_or_else(rand::random),
+    let mut request = GenerationRequest {
+        input: PreparedChatInput::token_ids(prepared, tokens),
+        output_mode: if semantic {
+            oi_kit_inference::api::OutputMode::Semantic
+        } else {
+            oi_kit_inference::api::OutputMode::Text
+        },
+        settings: PreparedChatGenerationSettings {
+            overrides: GenerationConfigOverrides {
+                temperature: chat.temperature.or(defaults.temperature),
+                top_p: chat.top_p.or(defaults.top_p),
+                repetition_penalty: defaults.repeat_penalty,
+                frequency_penalty: chat.frequency_penalty,
+                presence_penalty: chat.presence_penalty,
+                max_new_tokens: Some(
+                    chat.max_completion_tokens
+                        .unwrap_or(memory.max_completion_tokens.get()),
+                ),
                 ..Default::default()
             },
-            caller_stop_sequences: chat.stop.as_ref().map_or(&[], Stop::sequences),
-            control_handle: None,
-            cancellation,
-            on_event: |event| match event {
-                SemanticEvent::TextDelta(text) => {
-                    if !streaming || validator.is_some() {
-                        content.push_str(&text);
-                    }
-                    if streaming {
-                        send_choice(json!({"content":text}), None);
-                    }
+            seed: chat.seed.or(defaults.seed).unwrap_or_else(rand::random),
+            ..Default::default()
+        },
+        caller_stop_sequences: chat.stop.as_ref().map_or(&[], Stop::sequences),
+        control_handle: None,
+        cancellation: cancellation.clone(),
+        on_event: |event| match event {
+            SemanticEvent::TextDelta(text) => {
+                if !streaming || validator.is_some() {
+                    content.push_str(&text);
                 }
-                SemanticEvent::ReasoningDelta(text) if streaming => {
-                    send_choice(json!({"reasoning_content":text}), None)
+                if streaming {
+                    send_choice(json!({"content":text}), None);
                 }
-                SemanticEvent::ReasoningDelta(text) => reasoning.push_str(&text),
-                SemanticEvent::ToolCallStart { index, id, name } => {
-                    if !call_ids.insert(id.clone()) {
-                        rejection = Some("Model generated a duplicate tool call ID".to_owned());
-                        cancel_on_rejection.cancel();
-                        return;
-                    }
-                    if streaming {
-                        let call = json!({
-                            "index": index, "id": id, "type": "function",
-                            "function": {"name": name, "arguments": ""}
-                        });
-                        send_choice(json!({"tool_calls": [call]}), None);
-                    }
+            }
+            SemanticEvent::ReasoningDelta(text) if streaming => {
+                send_choice(json!({"reasoning_content":text}), None)
+            }
+            SemanticEvent::ReasoningDelta(text) => reasoning.push_str(&text),
+            SemanticEvent::ToolCallStart { index, id, name } => {
+                if !call_ids.insert(id.clone()) {
+                    rejection = Some("Model generated a duplicate tool call ID".to_owned());
+                    cancel_on_rejection.cancel();
+                    return;
                 }
-                SemanticEvent::ToolArgumentsDelta { index, json_fragment } if streaming => {
-                    let delta = json!({"index": index, "function": {"arguments": json_fragment}});
-                    send_choice(json!({"tool_calls": [delta]}), None);
+                if streaming {
+                    let call = json!({
+                        "index": index, "id": id, "type": "function",
+                        "function": {"name": name, "arguments": ""}
+                    });
+                    send_choice(json!({"tool_calls": [call]}), None);
                 }
-                SemanticEvent::ToolCallCompleted { index, id, name, arguments } => {
-                    completed_calls += 1;
-                    if !streaming {
-                        calls.insert(index, json!({
+            }
+            SemanticEvent::ToolArgumentsDelta {
+                index,
+                json_fragment,
+            } if streaming => {
+                let delta = json!({"index": index, "function": {"arguments": json_fragment}});
+                send_choice(json!({"tool_calls": [delta]}), None);
+            }
+            SemanticEvent::ToolCallCompleted {
+                index,
+                id,
+                name,
+                arguments,
+            } => {
+                completed_calls += 1;
+                if !streaming {
+                    calls.insert(index, json!({
                             "id": id, "type": "function",
                             "function": {"name": name, "arguments": Value::Object(arguments).to_string()}
                         }));
-                    }
                 }
-                SemanticEvent::ToolCallRejected { error, .. } => {
-                    rejection = Some(error);
-                    cancel_on_rejection.cancel();
-                }
-                _ => {}
-            },
-        })
-        .map_err(|error| match error {
-            PreparedChatError::Generation(
-                GenerationError::Context(_)
-                | GenerationError::NoOutputPositions { .. }
-                | GenerationError::RequiresCausalConditionalScores,
-            ) => ApiError::invalid(error),
-            _ => ApiError::internal(error),
-        })?;
+            }
+            SemanticEvent::ToolCallRejected { error, .. } => {
+                rejection = Some(error);
+                cancel_on_rejection.cancel();
+            }
+            _ => {}
+        },
+    };
+    let forecast = session.forecast_generation(
+        &request,
+        &GenerationForecastOptions {
+            backend_overhead: memory.admission.backend_overhead_override(),
+            ..GenerationForecastOptions::default()
+        },
+    );
+    let mut peak = match forecast {
+        Ok(forecast) => {
+            if forecast.estimate.fit == MemoryFit::LikelyShortfall {
+                return Err(ApiError::from(AdmissionError::Busy));
+            }
+            if forecast.execution.full_pass_reason.is_none()
+                && forecast.speculative.is_none()
+                && forecast.refinement.is_none()
+            {
+                // Keep later availability samples from growing the submitted
+                // chunk beyond the geometry this reservation covers.
+                let chunk = usize::try_from(forecast.request.prefill_chunk_tokens)
+                    .ok()
+                    .and_then(NonZeroUsize::new)
+                    .ok_or_else(|| ApiError::internal("invalid forecast prefill chunk"))?;
+                request.settings.prefill =
+                    oi_kit_inference_core::PrefillChunkPolicy::Bounded(chunk);
+            }
+            let peaks =
+                forecast_request_memory_for_admission(&forecast).map_err(ApiError::internal)?;
+            memory
+                .admission
+                .demand(peaks.iter().map(|(domain, bytes)| (domain, bytes)))
+        }
+        Err(GenerationForecastError::Generation(error)) => return Err(ApiError::invalid(error)),
+        Err(GenerationForecastError::Backend(error)) => return Err(ApiError::internal(error)),
+        Err(error) => {
+            eprintln!("request memory forecast unavailable: {error}");
+            admission::Demand::default().incomplete()
+        }
+    };
+    peak = memory
+        .admission
+        .prompt_cache(peak, *prompt_cache_bytes, *speculative);
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    let reservation = lease.request(peak)?;
+    let output = session.generate(request);
+    let settled = session.model_mut().reset();
+    // A failed external run may retain work on the separate assistant queue.
+    // The target reset does not prove that queue has retired.
+    if !session.drafting().is_external() || output.is_ok() {
+        settled.map_err(ApiError::internal)?;
+        reservation.settle();
+    }
+    let output = output.map_err(|error| match error {
+        PreparedChatError::Generation(
+            GenerationError::Context(_)
+            | GenerationError::NoOutputPositions { .. }
+            | GenerationError::RequiresCausalConditionalScores,
+        ) => ApiError::invalid(error),
+        _ => ApiError::internal(error),
+    })?;
     if let (Some(factory), Some(started_at)) = (diagnostics, started_at) {
         log_generation(
             factory,

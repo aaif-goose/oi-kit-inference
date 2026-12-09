@@ -61,13 +61,11 @@ repository has multiple chat checkpoints, its GGUF variants use
 `main` snapshot, then the most recently modified usable snapshot. Restart the
 server to pick up cache changes.
 
-The server checks artifact metadata and chat templates during discovery. It
-loads weights on the first request for a model, reuses them for subsequent
-requests, and releases them before switching models. Device capacity and
-backend support are checked at load time. By default, `serve` uses the CLI's
-quick automatic planner each time it loads a model. An explicit `--model`
-is planned at startup. In discovery mode, each requested checkpoint is
-planned against its own requirements and the device's available memory.
+The server checks artifact metadata and chat templates during discovery. Each
+worker owns a native session and reuses its loaded checkpoint across requests.
+A worker releases its replica before switching models. With `--model`, the
+first worker loads that checkpoint before the listener starts. Other workers
+load on demand. The quick automatic planner is the default in both modes.
 
 The same execution flags apply in both modes. For example,
 `oi-kit-inference serve --layerwise-host --device-layer-window 2` overrides
@@ -97,12 +95,31 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"local-chat","messages":[{"role":"user","content":"Hello!"}],"max_completion_tokens":64}'
 ```
 
-The server processes one conversation at a time. Send the full message history with each request. The endpoint supports
+The server runs up to two requests concurrently by default. Set `--workers`
+to a positive integer. Workers count separate model replicas against one
+server-owned budget, and each request reserves the forecast peak for its actual
+tokenized prompt and bounded completion. Reservations last through cancellation
+and native settlement. The request queue holds eight waiting jobs. Queue or
+memory contention can return HTTP 429, and memory pressure can evict idle
+replicas. Each worker's prompt cache has its own `--prompt-cache-bytes` allowance.
+
+`--memory-budget-bytes` caps modeled usage per physical pool.
+`--memory-reserve-bytes` leaves headroom in each pool and defaults to 256 MiB.
+Host and accelerator memory share one pool on unified-memory systems. The server
+uses library forecasts for placement, loading, residency and request workspace.
+When the load or request forecast has an open bound, the default policy gives it
+exclusive admission. An explicit budget requires finite forecasts. This
+includes cold loads of external assistants, whose complete loading bound is
+currently unavailable. A failed native settlement fences further admissions.
+
+Send the full message history with each request. The endpoint supports
 single-choice text chat with system, developer, user, assistant, and tool messages.
 Message content accepts strings or ordered arrays of `{"type":"text","text":"…"}` parts.
 Developer instructions require a checkpoint template that accepts the developer role. Requests accept
 `temperature`, `top_p`, `seed`, `stop`, and `max_completion_tokens` (also accepted as
-`max_tokens`). The default JSON response includes token usage and the finish
+`max_tokens`). The server's `--max-completion-tokens` limits the value and
+supplies the allowance when a request omits it. The default is 1,024.
+The default JSON response includes token usage and the finish
 reason. Both `presence_penalty` and `frequency_penalty` accept values from −2 to 2.
 Use `reasoning_effort` with checkpoints whose templates support the requested level.
 Omit `store` or send `store: false`. Requesting stored completions or an unsupported

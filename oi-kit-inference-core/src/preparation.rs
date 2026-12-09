@@ -469,6 +469,12 @@ pub trait BackendInspection: PlanMechanismFacts {
     ) -> Result<Option<crate::AllocatorObservation>, crate::BackendFailure> {
         Ok(None)
     }
+
+    /// Whether executions in the unified memory pool share one allocator
+    /// cache and limit described by `allocator_observation`.
+    fn shares_unified_allocator_cache(&self) -> bool {
+        false
+    }
 }
 
 /// Side-effect-free mechanism inputs supplied to portable model planning.

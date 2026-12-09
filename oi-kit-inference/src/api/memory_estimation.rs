@@ -6,6 +6,12 @@ pub use oi_kit_inference_runtime::memory_estimation::*;
 use oi_kit_inference_runtime::NormalizedLoadRequest;
 use std::path::Path;
 
+mod admission;
+pub use admission::{
+    forecast_model_residency_for_admission, forecast_request_memory_for_admission,
+    MemoryAdmissionCapacity, ModelResidencyAdmission,
+};
+
 use oi_kit_inference_architectures::cold_memory::inspected_generation_memory_request_for_target;
 pub use oi_kit_inference_architectures::cold_memory::{
     inspected_generation_memory_request, GenerationMemoryOptions, GenerationMemoryPlacement,
