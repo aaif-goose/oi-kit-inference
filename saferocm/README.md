@@ -709,8 +709,9 @@ rank buckets 4 and 8; gather, overwrite scatter and padding are
 instantiated per storage width and index dtype, atomic-add scatter per
 dtype and index dtype. `LinalgKernel::catalogue` does the same for the
 fallback GEMM, im2col and direct convolution kernels (one instantiation
-per dtype in `LINALG_DTYPES`, and the matrix-vector kernel per dtype with
-16-byte or element loads), which `kernels::shipped_sources` includes.
+per dtype in `LINALG_DTYPES`, and the matrix-vector and row-tiled kernels
+per dtype with 16-byte or element loads), which `kernels::shipped_sources`
+includes.
 hipRTC serializes compilations within a process, so bulk compilation
 parallelizes across processes sharing the disk cache.
 
@@ -863,7 +864,8 @@ returns `HIPBLAS_STATUS_NOT_SUPPORTED` or no algorithm, or a merged batch
 count exceeds hipBLASLt's `i32` batch; `HipBlasLtOnly`
 returns those cases as errors; `FallbackOnly` always uses the tiled kernel;
 `MatrixVectorOnly` uses the matrix-vector kernel and rejects other products
-with `InvalidArgument`. The
+with `InvalidArgument`; `MatrixVectorOrder` runs every product in the
+matrix-vector kernel's order (below). The
 kernel accepts arbitrary signed row, column and batch strides for every
 operand, accumulates F32, F16 and BF16 in `float` and F64 in `double`
 (hipBLASLt has no F64 GEMM, so F64 always uses it), folding each
@@ -926,6 +928,25 @@ or `A`'s row `j`), F32, F16, BF16 or F64, with optional bias, `alpha` and
   element loads) of each operand before folding them in, so several loads
   are in flight per lane without relying on occupancy.
 
+**Row-tiled kernel.** Under `MatrixVectorOrder` a product with one row on
+the left runs the matrix-vector kernel and every other product runs the
+row-tiled kernel, which computes each row `i` of `C` as the one-row
+product `A[i] @ B` in the matrix-vector kernel's order: the lanes `L` of
+a row of `n` outputs, the same chunks per lane, the same fused
+multiply-adds from `-0`, the same pairwise merge and epilogue. So a row has
+the bits the matrix-vector kernel gives it alone, whatever the number of
+rows, the batch or the device. A block of `L` lanes by `256 / L` lane
+groups takes a tile of 8 rows; each group takes 4 outputs, so a thread
+keeps 32 accumulators of its lane and each loaded chunk serves 8 rows or 4
+outputs. Up to 32 lanes merge through shared memory: each output's lane
+sums are written as a row, and one thread merges them in registers in the
+pairwise order. For F16 the operands are widened where the compiler cannot
+fold the conversion into its multiply, since it would otherwise pair two
+products into one two-element dot product instruction, which rounds once
+instead of twice. Every product is a fused multiply-add in `float`
+(`double` for F64), without matrix cores, so it is several times slower
+than hipBLASLt on many rows.
+
 **Numerics.** Inputs are read in their dtype and accumulated in F32 (F64
 for the kernels' F64); the result `alpha * acc + beta * C + bias` is
 rounded once to the output dtype. The three implementations sum in
@@ -939,7 +960,8 @@ rows and the batch count) or operand layouts: it picks the algorithm, and
 with it the summation order and split-K, per device and problem, and
 does not document the order. Under `GemmPolicy::Auto` every product with
 more than one row and more than one column runs there when hipBLASLt is
-available and has an algorithm for it. hipBLASLt 1.5
+available and has an algorithm for it; `MatrixVectorOrder` keeps every row
+in the matrix-vector kernel's order instead. hipBLASLt 1.5
 (ROCm 10.x) offers `HIPBLASLT_MATMUL_DESC_UNIFORM_SUMMATION_ORDER_EXT` to
 fix the summation order across problem sizes, which would make results
 independent of, for example, the number of rows in a batch, though not
