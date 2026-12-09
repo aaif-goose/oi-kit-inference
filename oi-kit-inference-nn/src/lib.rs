@@ -7256,6 +7256,12 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
     /// non-finite scores as its own typed failure establishes finiteness
     /// before calling. `None` requests the caller's portable fallback and is
     /// returned before any work is submitted.
+    ///
+    /// The returned tensors hold only their own values: they retain neither
+    /// the operands nor the work that produced them, so a caller that merges
+    /// its results into later calls keeps storage bounded by one call's
+    /// operands and results. A backend that defers evaluation completes the
+    /// results before returning them, or returns `None`.
     fn topk_rows_within(
         &self,
         rows: &Self,
