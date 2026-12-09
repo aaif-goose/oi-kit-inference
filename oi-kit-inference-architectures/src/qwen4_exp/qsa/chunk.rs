@@ -106,7 +106,8 @@ where
 }
 
 /// The tile-outer selection on the optional mechanisms; `None` when a
-/// mechanism declines or a tile's scores are not bounded.
+/// mechanism declines or a tile's scores are not bounded, also when the
+/// magnitude of the queries or of a tile cannot be computed.
 fn select_on_device<T, K, P>(
     spec: QsaSelectionSpec,
     lane: &LaneQueries<'_, T>,
@@ -148,13 +149,17 @@ where
         // withdrawn once submitted.
         let masses = match query_mass {
             Some(_) => mass(&summaries, context)?,
-            None => T::concatenate(
-                &[mass(&vectors, context)?, mass(&summaries, context)?],
-                0,
-                context,
-            )?,
-        }
-        .to_f32_vec(context)?;
+            None => match (mass(&vectors, context)?, mass(&summaries, context)?) {
+                (Some(queries_mass), Some(tile_mass)) => {
+                    Some(T::concatenate(&[queries_mass, tile_mass], 0, context)?)
+                }
+                _ => None,
+            },
+        };
+        let Some(masses) = masses else {
+            return Ok(None);
+        };
+        let masses = masses.to_f32_vec(context)?;
         let (queries_mass, tile_mass) = match (query_mass, masses.as_slice()) {
             (Some(queries_mass), [tile_mass]) => (queries_mass, *tile_mass),
             (None, [queries_mass, tile_mass]) => (*queries_mass, *tile_mass),
@@ -258,15 +263,23 @@ where
     Ok(Some(selected))
 }
 
-/// Sum of the absolute values of all elements, `[1]`.
-fn mass<T: Tensor>(value: &T, context: &T::Context) -> Result<T, Error> {
-    let elements = value.shape().iter().product::<i32>();
+/// Sum of the absolute values of all elements, `[1]`; `None` when the
+/// element count, the extent of the flattened tensor, exceeds `i32`.
+fn mass<T: Tensor>(value: &T, context: &T::Context) -> Result<Option<T>, Error> {
+    let Some(elements) = value
+        .shape()
+        .iter()
+        .try_fold(1i32, |count, extent| count.checked_mul(*extent))
+    else {
+        return Ok(None);
+    };
     T::sum_axis(
         &value.abs(context)?.reshape(&[elements], context)?,
         0,
         true,
         context,
     )
+    .map(Some)
 }
 
 /// Scores `[queries, n]` of one tile of `n` summaries starting at block
