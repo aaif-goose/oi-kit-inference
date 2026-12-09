@@ -2463,8 +2463,10 @@ impl AutomaticPlanner {
         // Embedded drafting planned from the architecture's capacity is
         // optional: once every candidate carrying it has failed admission,
         // memory fit or probing, those candidates are retried without it.
-        // Drafting that the overrides request is never dropped, and when the
-        // target alone fits nowhere either, the drafted rejections are kept.
+        // Drafting that the overrides request is never dropped. When the
+        // target alone fits nowhere either, the drafted rejections are
+        // reported, together with the target-only rejections if the drafted
+        // candidates established no memory shortfall and the retry did.
         if selected.is_none() && matches!(drafting, DraftingPlan::Embedded { .. }) {
             let (drafted_entries, drafted_minima) = (entries.len(), rejected_device_minima.len());
             for candidate in candidates
@@ -2499,7 +2501,9 @@ impl AutomaticPlanner {
                     break;
                 }
             }
-            if selected.is_none() {
+            let shortfall_established =
+                drafted_minima == 0 && rejected_device_minima.len() > drafted_minima;
+            if selected.is_none() && !shortfall_established {
                 entries.truncate(drafted_entries);
                 rejected_device_minima.truncate(drafted_minima);
             }
@@ -3413,6 +3417,29 @@ mod tests {
         };
         assert_eq!(reason.matches("missing speculative mechanism").count(), 2);
         assert_eq!(reason.matches("FullyResident").count(), 1, "{reason}");
+
+        // When the backend rejects drafting at every residency, no drafted
+        // candidate establishes a memory shortfall; the target-only retry's
+        // shortfall is reported instead of `Unsupported`.
+        let no_drafting = MockPlanningBackend {
+            drafting_supported: false,
+            ..oversized
+        };
+        let Err(AutomaticPlanningError::ResourceExhausted { reason }) =
+            AutomaticPlanner::default().plan(&no_drafting, &request)
+        else {
+            panic!("an oversized target without drafting must exhaust the planning budget");
+        };
+        assert!(
+            reason.contains("device memory within the planning budget"),
+            "{reason}"
+        );
+        assert!(reason.contains("FullyResident"), "{reason}");
+        assert_eq!(
+            reason.matches("missing speculative mechanism").count(),
+            3,
+            "{reason}"
+        );
     }
 
     #[test]
