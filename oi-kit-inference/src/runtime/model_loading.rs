@@ -312,6 +312,12 @@ where
         .install::<<F::Backend as TextSessionComposition>::Installer>()
         .map_err(LoadedModelLoadError::from)?;
     let model = LoadedModel::from_runtime(runtime, tokenizer, config);
+    if matches!(plan.drafting(), DraftingPlan::External { .. }) {
+        // Cold admission budgets the target and draft load peaks as sequential.
+        model.synchronize().map_err(|error| {
+            LoadedModelLoadError::from(oi_kit_inference_core::ModelLoadError::Backend(error))
+        })?;
+    }
     let drafting = oi_kit_inference_core::realize_execution_plan_drafting(
         factory,
         &plan,

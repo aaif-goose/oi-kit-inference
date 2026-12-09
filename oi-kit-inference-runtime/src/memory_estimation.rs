@@ -83,7 +83,8 @@ impl MemoryBytes {
         })
     }
 
-    pub(crate) fn maximum(&self, other: &Self) -> Self {
+    /// Bounds the larger of two amounts that do not have to be live together.
+    pub fn maximum(&self, other: &Self) -> Self {
         Self {
             lower_bytes: self.lower_bytes.max(other.lower_bytes),
             upper_bytes: self

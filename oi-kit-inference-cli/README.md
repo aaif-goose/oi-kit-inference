@@ -107,10 +107,11 @@ replicas. Each worker's prompt cache has its own `--prompt-cache-bytes` allowanc
 `--memory-reserve-bytes` leaves headroom in each pool and defaults to 256 MiB.
 Host and accelerator memory share one pool on unified-memory systems. The server
 uses library forecasts for placement, loading, residency and request workspace.
-When the load or request forecast has an open bound, the default policy gives it
-exclusive admission. An explicit budget requires finite forecasts. This
-includes cold loads of external assistants, whose complete loading bound is
-currently unavailable. A failed native settlement fences further admissions.
+For external drafting, admission accounts for the target and assistant on their
+selected devices, including the resident target during assistant loading. When a
+forecast has an open bound, the default policy gives it exclusive admission.
+An explicit budget requires finite forecasts. A failed native settlement
+fences further admissions.
 
 Send the full message history with each request. The endpoint supports
 single-choice text chat with system, developer, user, assistant, and tool messages.

@@ -165,6 +165,7 @@ pub struct InstalledExternalAssistant<B: ExternalAssistantBinder, A: ExternalAss
     >,
     execution_queue: <<B::Backend as NeuralBackend>::Tensor as Tensor>::Context,
     memory_topology: Option<ConditionedPredictionTopology>,
+    logical_parameter_elements: Option<u64>,
     parameter_memory_bounds: Option<ParameterResidencyMemoryBounds>,
     parameter_loading: ParameterLoadingMemoryProfile,
 }
@@ -182,6 +183,17 @@ impl<B: ExternalAssistantBinder, A: ExternalAssistantModel> InstalledExternalAss
             return Ok(None);
         };
         let placement = memory.placement.clone();
+        let native_workspace = if native_workspace.upper_bytes.is_none() {
+            self.logical_parameter_elements
+                .and_then(|elements| {
+                    B::conditioned_parameter_workspace(elements, placement.host_execution)
+                })
+                .map_or(native_workspace, |estimate| {
+                    MemoryBytes::estimated(estimate.lower, estimate.upper, estimate.evidence)
+                })
+        } else {
+            native_workspace
+        };
         let Some(parameters) = self.parameter_memory_observation(memory)? else {
             return Ok(None);
         };
@@ -356,6 +368,15 @@ where
     }
 
     let context = mechanisms.context();
+    let logical_parameter_elements = tasks.iter().try_fold(0u64, |total, task| {
+        let elements = task
+            .logical_shape()
+            .iter()
+            .try_fold(1u64, |elements, extent| {
+                elements.checked_mul(u64::try_from(*extent).ok()?)
+            })?;
+        total.checked_add(elements)
+    });
     let transform_groups =
         crate::group_replicated_text_transform_tasks(&tasks).map_err(BackendFailure::from_error)?;
     let mut module =
@@ -496,6 +517,7 @@ where
         observers: Default::default(),
         execution_queue: context.clone(),
         memory_topology,
+        logical_parameter_elements,
         parameter_memory_bounds: memory_bounds,
         parameter_loading: loading,
     })

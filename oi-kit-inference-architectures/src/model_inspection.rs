@@ -602,7 +602,7 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
     }
 }
 
-fn record_parameter_resources(
+pub(crate) fn record_parameter_resources(
     report: &mut oi_kit_inference_core::ModelResourceProfile,
     selected: &crate::SelectedExecution,
 ) {
@@ -691,7 +691,7 @@ impl SelectedPreparation {
     }
 }
 
-fn record_rank_resources(
+pub(crate) fn record_rank_resources(
     report: &mut oi_kit_inference_core::ModelResourceProfile,
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
     selected: &crate::SelectedExecution,

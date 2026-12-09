@@ -183,6 +183,11 @@ pub struct PreparedAutoregressiveDraft<S> {
     tokenizer: TokenizerCompatibilityProof,
 }
 impl<S> PreparedAutoregressiveDraft<S> {
+    /// Borrows the admitted source and execution geometry without realizing it.
+    pub const fn sources(&self) -> &S {
+        &self.sources
+    }
+
     /// Retains checkpoint sources with their speculative realization and tokenizer proof.
     pub fn new(
         sources: S,

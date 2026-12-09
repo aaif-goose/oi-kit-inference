@@ -1396,6 +1396,13 @@ impl<P> std::fmt::Debug for SelectedExecutionPlanDrafting<P> {
 }
 
 impl<P> SelectedExecutionPlanDrafting<P> {
+    /// Borrows the exact external preparation for cold resource projection.
+    pub fn external_selection(&self) -> Option<&P> {
+        self.external_artifact
+            .as_ref()
+            .map(|artifact| &artifact.preparation)
+    }
+
     /// Reports parameter residency through the admission facts that own the selection.
     pub fn assistant_parameter_bytes<
         C,
@@ -1404,7 +1411,7 @@ impl<P> SelectedExecutionPlanDrafting<P> {
     >(
         &self,
     ) -> Option<u64> {
-        A::assistant_parameter_bytes(&self.external_artifact.as_ref()?.preparation)
+        A::assistant_parameter_bytes(self.external_selection()?)
     }
 
     /// Consumes this selection after proving it belongs to `plan`.
