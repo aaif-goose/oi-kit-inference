@@ -58,16 +58,24 @@ fn default_policy(
         CacheResidencyPolicy::Paged(options) => options.block_size_tokens() as usize,
         CacheResidencyPolicy::Device => entries.min(256),
     };
-    let selection = super::super::qsa::QsaSelectionSpec {
+    let selection_spec = super::super::qsa::QsaSelectionSpec {
         heads: attention.index_heads,
         dimensions: attention.index_head_dim,
         ratio: attention.ratio,
         token_budget: attention.budget,
         tile_blocks: tile as i32,
         workspace_bytes: 0,
-    }
-    .required_workspace()
-    .map_err(|_| overflow())?;
+    };
+    let selection = selection_spec
+        .required_workspace()
+        .map_err(|_| overflow())?;
+    // Invocations of several tokens select for all of them together.
+    let chunk_selection = match invocation.chunk_tokens() {
+        1 => 0,
+        tokens => selection_spec
+            .chunk_workspace(tokens as u64)
+            .map_err(|_| overflow())?,
+    };
     // Broad headroom for projected values, selected positions and partial blocks.
     // The existing equation admission still checks its exact logical minimum.
     let projected_width = product(&[
@@ -76,6 +84,7 @@ fn default_policy(
     ])?;
     let invocation_workspace = sum(&[
         selection,
+        chunk_selection,
         product(&[
             invocation.invocation_tokens() as u64,
             sum(&[

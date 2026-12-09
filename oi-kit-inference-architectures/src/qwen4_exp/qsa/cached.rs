@@ -5,7 +5,6 @@ use oi_kit_inference_core::{
     attention::AttentionPolicy,
     cache::{AppendStreamPolicy, LayerCachePolicy, StateTensorDtype},
 };
-use oi_kit_inference_nn::{BlockSelectionError, BlockSelectionInput};
 use oi_kit_inference_runtime::{RuntimeAppendStreams, RuntimeStateComponents};
 
 /// Exact mutable ownership for one indexer. Slots are local to the attention unit.
@@ -120,12 +119,10 @@ pub struct QsaExecutionLimits {
     pub workspace_bytes: u64,
 }
 impl QsaExecutionLimits {
-    /// Conservative maximum for projections, selected positions and tail packing.
-    /// Summary tiles are not included: selecting one token at a time reads one
-    /// tile at a time, while selecting a chunk of several tokens reads every
-    /// tile of the lane's stream and keeps each token's tail on the host until
-    /// [`NeuralBackend::block_selection`] returns, which bounds its own
-    /// transient memory.
+    /// Conservative maximum for projections, selected positions, tail packing and
+    /// one bounded selection tile. Invocations of more than one token also admit
+    /// [`QsaSelectionSpec::chunk_workspace`] for all their tokens: lanes are
+    /// selected one after another, and nothing held depends on the history length.
     pub fn required_workspace<T: Tensor>(self, state: QsaStreamStateSpec) -> Result<u64, QsaError> {
         if self.batch <= 0 || self.tokens <= 0 {
             return Err(QsaError::Geometry);
@@ -154,6 +151,10 @@ impl QsaExecutionLimits {
                 )
             })
             .and_then(|n| n.checked_add(s.required_workspace().ok()?))
+            .and_then(|n| match self.tokens {
+                1 => Some(n),
+                tokens => n.checked_add(s.chunk_workspace(tokens as u64).ok()?),
+            })
             .ok_or(QsaError::Geometry)
     }
     pub(crate) fn validate<T: Tensor>(self, state: QsaStreamStateSpec) -> Result<(), QsaError> {
@@ -215,9 +216,9 @@ impl<B: NeuralBackend> CachedQsaSelector<B> {
     /// The surrounding attention-unit transaction checkpoints all three kinds of
     /// state and restores them together on failure, cancellation or rejected drafts.
     /// An invocation of several tokens first completes the blocks of all its
-    /// tokens and then selects for all its queries through
-    /// [`NeuralBackend::block_selection`]; query `t` sees the blocks completed at
-    /// or before token `t`, as [`Self::select_per_token`] selects.
+    /// tokens and then selects for all queries of a lane together, one history
+    /// tile at a time; query `t` sees the blocks completed at or before token
+    /// `t` and selects what [`Self::select_per_token`] selects.
     pub fn select<S>(
         &mut self,
         input: QsaSelectionInput<'_, B::Tensor>,
@@ -428,7 +429,7 @@ impl<B: NeuralBackend> CachedQsaSelector<B> {
     }
     /// Pushes all tokens of every lane, recording after each push how many
     /// blocks are complete and the partial block's positions, then selects for
-    /// all queries of the lane at once: a block completed by a later token of
+    /// all queries of the lane together: a block completed by a later token of
     /// the invocation lies beyond every earlier query's visible count.
     fn select_chunk<S>(
         &mut self,
@@ -445,7 +446,6 @@ impl<B: NeuralBackend> CachedQsaSelector<B> {
         let spec = self.state.selection;
         let shape = input.hidden.shape();
         let tokens = shape[1] as usize;
-        let tile = spec.tile_blocks as usize;
         let mut lanes = Vec::with_capacity(partials.len());
         for (lane, partial) in partials.iter_mut().enumerate() {
             let (keys, positions) = state.append_stream_pair(
@@ -462,13 +462,6 @@ impl<B: NeuralBackend> CachedQsaSelector<B> {
                 tails.push(partial.tail().to_vec());
                 query_positions.push(input.offset + token as i32);
             }
-            let mut summaries = Vec::with_capacity(keys.len().div_ceil(tile));
-            let mut rows = Vec::with_capacity(keys.len().div_ceil(tile));
-            for start in (0..keys.len()).step_by(tile) {
-                let end = (start + tile).min(keys.len());
-                summaries.push(keys.read(start..end, context)?);
-                rows.push(positions.read(start..end, context)?);
-            }
             let lane_queries = queries
                 .index(
                     &[
@@ -480,28 +473,18 @@ impl<B: NeuralBackend> CachedQsaSelector<B> {
                     context,
                 )?
                 .reshape(&[spec.heads, tokens as i32, spec.dimensions], context)?;
-            let tails: Vec<&[i32]> = tails.iter().map(Vec::as_slice).collect();
-            let selected = B::block_selection(
-                BlockSelectionInput {
+            lanes.push(super::chunk::select_lane::<B, _, _>(
+                spec,
+                super::chunk::LaneQueries {
                     queries: &lane_queries,
-                    summaries: &summaries,
-                    positions: &rows,
                     visible: &visible,
                     tails: &tails,
-                    query_positions: &query_positions,
-                    budget: (spec.token_budget / spec.ratio) as usize,
-                    ratio: spec.ratio as usize,
-                    tile,
-                    scale: 1. / (spec.dimensions as f32).sqrt(),
+                    positions: &query_positions,
                 },
+                keys,
+                positions,
                 context,
-            )
-            .map_err(|error| match BlockSelectionError::of(&error) {
-                Some(BlockSelectionError::Score) => QsaError::Score,
-                Some(BlockSelectionError::Geometry) => QsaError::Geometry,
-                None => QsaError::Tensor(error),
-            })?;
-            lanes.push(selected);
+            )?);
         }
         let slots = spec.token_budget + spec.ratio - 1;
         Ok(B::Tensor::concatenate(&lanes, 0, context)?
