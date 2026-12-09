@@ -10,7 +10,10 @@ differing position, if the target-only row there has a top-two margin below
 ``--margin`` logits and the drafted run's committed token is the argmax of its
 own verification row. Later positions continue from a different context: each
 committed token there must be the argmax of its own verification row. Any
-other difference, or a missing ID line or row, exits with status 1.
+other difference, or a missing ID line or row, exits with status 1. A drafted
+run also needs its log to report ``drafting=true`` and ``drafts=`` lists that
+hold at least one proposed token; otherwise it is not a drafted run and fails
+before its IDs are compared.
 """
 import argparse
 import ast
@@ -28,6 +31,24 @@ def read_ids(path):
     if ids is None:
         raise ValueError(f"{path}: no ids= line")
     return ids
+
+
+def drafting_errors(path):
+    """Returns why the log does not describe a run that proposed drafts."""
+    enabled, proposals = None, None
+    with open(path) as file:
+        for line in file:
+            if " drafting=" in line or line.startswith("drafting="):
+                enabled = line.rsplit("drafting=", 1)[1].split()[0]
+            elif line.startswith("drafts="):
+                rounds = ast.literal_eval(line[len("drafts="):].strip())
+                proposals = sum(len(proposed) for proposed in rounds)
+    errors = []
+    if enabled != "true":
+        errors.append(f"drafting not enabled (drafting={enabled})")
+    if not proposals:
+        errors.append(f"no proposed draft tokens (drafts count {proposals})")
+    return errors
 
 
 def committed_by_own_row(rows, position, token):
@@ -88,8 +109,10 @@ def main():
     print(f"target-only: {len(target_only[0])} IDs")
     for log, export in args.drafted:
         try:
-            errors = check(target_only, load(log, export), args.margin)
-        except (OSError, ValueError) as error:
+            errors = drafting_errors(log)
+            if not errors:
+                errors = check(target_only, load(log, export), args.margin)
+        except (OSError, ValueError, SyntaxError) as error:
             errors = [str(error)]
         if errors:
             failed = True
