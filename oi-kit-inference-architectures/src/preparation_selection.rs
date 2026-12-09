@@ -812,7 +812,14 @@ fn select_text_preparation(
                 activation_dtype,
             )
             .map_err(PreparationSelectionError::PartitionedAdmission)?
-            .with_completion_policy(completion);
+            .with_completion_policy(completion)
+            .with_sampled_token_exchange(
+                mechanisms
+                    .sampled_token_exchange_requirements(topology.topology().world_size())
+                    .map_err(|error| {
+                        PreparationSelectionError::PartitionedAdmission(error.to_string())
+                    })?,
+            );
             match dispatch_partitioned_admission_with_ingress(
                 execution_inspection,
                 partitioned,

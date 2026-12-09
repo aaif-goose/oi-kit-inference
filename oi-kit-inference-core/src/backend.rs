@@ -3089,9 +3089,10 @@ pub const fn sampled_token_exchange_width(members: usize) -> usize {
     members + 2
 }
 
-/// The exact sum reduction a partition planner admits on a sampling group of
-/// `members`, so a backend can exchange a sampled token as one F32 row of
-/// [`sampled_token_exchange_width`] words in a single collective.
+/// The exact sum reduction that exchanges a sampled token as one F32 row of
+/// [`sampled_token_exchange_width`] words over a sampling group of
+/// `members`, for a backend that declares this exchange through
+/// [`crate::preparation::NativePreparation::sampled_token_exchange_requirements`].
 pub fn sampled_token_exchange_requirement(
     members: usize,
 ) -> Result<
@@ -3272,9 +3273,9 @@ pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
     /// token that `rank` selected, or, when any member contributed
     /// [`SampledTokenContribution::Failed`], a failure whose source is a
     /// [`SampledTokenFailure`] for that member: `rank` when it failed, the
-    /// lowest failed member otherwise. Besides the group's publication and
-    /// failure agreement, the planner admits only
-    /// [`sampled_token_exchange_requirement`] for this exchange.
+    /// lowest failed member otherwise. The exchange submits on the group's
+    /// native collectives only what the backend declares through
+    /// [`crate::preparation::NativePreparation::sampled_token_exchange_requirements`].
     fn exchange_sampled_token(
         contribution: SampledTokenContribution<Self::Sample>,
         rank: usize,

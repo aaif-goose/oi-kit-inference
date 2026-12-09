@@ -10,7 +10,9 @@ use crate::{
     NormalizedLoadRequest, ReplicatedTextRequirements, ReplicatedTextSelectionRequest,
     SpeculativeMechanismCapabilities,
 };
-use oi_kit_inference_core::communication::CommunicationCapabilities;
+use oi_kit_inference_core::communication::{
+    CommunicationCapabilities, CommunicationManifestError, CommunicationOperationRequirement,
+};
 
 /// Preparation queries used by portable selectors and retained inspection.
 ///
@@ -140,6 +142,16 @@ pub trait PreparationMechanismProvider {
 
     /// Portable communication operations, bounds, framing, and completion support.
     fn communication_capabilities(&self) -> CommunicationCapabilities;
+
+    /// Collective operations the backend's sampled-token exchange submits on
+    /// a sampling group of `members`, as described in
+    /// [`NativePreparation::sampled_token_exchange_requirements`].
+    fn sampled_token_exchange_requirements(
+        &self,
+        _members: usize,
+    ) -> Result<Vec<CommunicationOperationRequirement>, CommunicationManifestError> {
+        Ok(Vec::new())
+    }
 }
 
 impl<N: NativePreparation> PreparationMechanismProvider for N {
@@ -231,6 +243,13 @@ impl<N: NativePreparation> PreparationMechanismProvider for N {
 
     fn communication_capabilities(&self) -> CommunicationCapabilities {
         NativePreparation::communication_capabilities(self)
+    }
+
+    fn sampled_token_exchange_requirements(
+        &self,
+        members: usize,
+    ) -> Result<Vec<CommunicationOperationRequirement>, CommunicationManifestError> {
+        NativePreparation::sampled_token_exchange_requirements(self, members)
     }
 }
 

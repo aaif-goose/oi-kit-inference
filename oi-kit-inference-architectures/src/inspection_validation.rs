@@ -150,6 +150,13 @@ pub(crate) enum MechanismObservation {
     ),
     Speculative(oi_kit_inference_runtime::SpeculativeMechanismCapabilities),
     Communication(oi_kit_inference_core::communication::CommunicationCapabilities),
+    SampledTokenExchange(
+        usize,
+        Result<
+            Vec<oi_kit_inference_core::communication::CommunicationOperationRequirement>,
+            oi_kit_inference_core::communication::CommunicationManifestError,
+        >,
+    ),
 }
 
 impl MechanismObservation {
@@ -190,6 +197,9 @@ impl MechanismObservation {
                 .is_ok_and(|found| found == *layout),
             Self::Speculative(facts) => *facts == provider.speculative_capabilities(),
             Self::Communication(facts) => *facts == provider.communication_capabilities(),
+            Self::SampledTokenExchange(members, facts) => {
+                *facts == provider.sampled_token_exchange_requirements(*members)
+            }
         }
     }
 }
@@ -380,6 +390,23 @@ impl<P: crate::PreparationMechanismProvider> crate::PreparationMechanismProvider
         self.observations
             .borrow_mut()
             .push(MechanismObservation::Communication(facts.clone()));
+        facts
+    }
+
+    fn sampled_token_exchange_requirements(
+        &self,
+        members: usize,
+    ) -> Result<
+        Vec<oi_kit_inference_core::communication::CommunicationOperationRequirement>,
+        oi_kit_inference_core::communication::CommunicationManifestError,
+    > {
+        let facts = self.provider.sampled_token_exchange_requirements(members);
+        self.observations
+            .borrow_mut()
+            .push(MechanismObservation::SampledTokenExchange(
+                members,
+                facts.clone(),
+            ));
         facts
     }
 }

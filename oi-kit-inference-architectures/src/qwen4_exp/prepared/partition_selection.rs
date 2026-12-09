@@ -141,12 +141,12 @@ impl TargetPartitionExecutionPlan {
         let reduction = row_reduction(execution.row_lookups())?;
         let requirements = routed_partitioned_admission_from_requirements(
             execution,
-            request,
+            &request,
             spec.boundary_schema()?
                 .wire_schema()
                 .map_err(|e| invalid(e.to_string()))?,
             &layout,
-            prediction_capture_limits(header.prediction_spec(), request)?,
+            prediction_capture_limits(header.prediction_spec(), &request)?,
             reduction.as_ref(),
         )
         .map_err(invalid)?;
@@ -559,7 +559,7 @@ impl PreparedTargetPartition {
 /// Publication transports the retained pre-collapse residual, including its stream axis.
 pub(super) fn prediction_capture_limits(
     spec: Option<&crate::qwen4_exp::mtp::PredictionSpec>,
-    request: PartitionedSelectionRequest,
+    request: &PartitionedSelectionRequest,
 ) -> Result<Option<(usize, usize)>, PreparationError> {
     spec.map(|spec| {
         let geometry = spec.shared.fusion.geometry;

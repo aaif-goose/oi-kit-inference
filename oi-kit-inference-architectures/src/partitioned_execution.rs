@@ -203,7 +203,7 @@ impl<R> PartitionedAdmission<R> {
 }
 
 /// Caller invocation bounds resolved before architecture or communication construction.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PartitionedSelectionRequest {
     topology: ParallelTopology,
     global_rank: usize,
@@ -211,6 +211,7 @@ pub struct PartitionedSelectionRequest {
     maximum_sequence_length: i32,
     activation_dtype: PipelineActivationDtype,
     completion_policy: Option<CommunicationCompletionPolicy>,
+    sampled_token_exchange: Vec<CommunicationOperationRequirement>,
 }
 
 impl PartitionedSelectionRequest {
@@ -233,6 +234,7 @@ impl PartitionedSelectionRequest {
             maximum_sequence_length,
             activation_dtype,
             completion_policy: None,
+            sampled_token_exchange: Vec::new(),
         })
     }
 
@@ -242,34 +244,50 @@ impl PartitionedSelectionRequest {
         self
     }
 
+    /// Admits the collective operations that the backend's sampled-token
+    /// exchange submits on the sampling group, as the backend declares them
+    /// for the world size.
+    pub fn with_sampled_token_exchange(
+        mut self,
+        requirements: impl IntoIterator<Item = CommunicationOperationRequirement>,
+    ) -> Self {
+        self.sampled_token_exchange = requirements.into_iter().collect();
+        self
+    }
+
     /// Requested Cartesian topology.
-    pub const fn topology(self) -> ParallelTopology {
+    pub const fn topology(&self) -> ParallelTopology {
         self.topology
     }
 
     /// Requested world rank.
-    pub const fn global_rank(self) -> usize {
+    pub const fn global_rank(&self) -> usize {
         self.global_rank
     }
 
     /// Maximum admitted batch size.
-    pub const fn maximum_batch_size(self) -> i32 {
+    pub const fn maximum_batch_size(&self) -> i32 {
         self.maximum_batch_size
     }
 
     /// Maximum admitted sequence length.
-    pub const fn maximum_sequence_length(self) -> i32 {
+    pub const fn maximum_sequence_length(&self) -> i32 {
         self.maximum_sequence_length
     }
 
     /// Selected pipeline activation dtype.
-    pub const fn activation_dtype(self) -> PipelineActivationDtype {
+    pub const fn activation_dtype(&self) -> PipelineActivationDtype {
         self.activation_dtype
     }
 
     /// Selected bounded native-completion policy, if the caller supplied one.
-    pub const fn completion_policy(self) -> Option<CommunicationCompletionPolicy> {
+    pub const fn completion_policy(&self) -> Option<CommunicationCompletionPolicy> {
         self.completion_policy
+    }
+
+    /// Collective operations of the backend's sampled-token exchange.
+    pub fn sampled_token_exchange(&self) -> &[CommunicationOperationRequirement] {
+        &self.sampled_token_exchange
     }
 }
 
@@ -305,7 +323,7 @@ pub enum PartitionedAdmissionError<E> {
 /// Projects an already retained routed family contract without inspecting artifacts again.
 pub(crate) fn routed_partitioned_admission_from_requirements(
     execution: RoutedTextRequirements,
-    request: PartitionedSelectionRequest,
+    request: &PartitionedSelectionRequest,
     boundary_schema: BoundaryWireSchema,
     state_layout: &oi_kit_inference_runtime::StateLayout,
     prediction_capture_limits: Option<(usize, usize)>,
@@ -332,6 +350,7 @@ pub(crate) fn routed_partitioned_admission_from_requirements(
         prediction_capture_limits,
         completion,
         additional_tensor_reduction,
+        request.sampled_token_exchange(),
     )?;
     partitioned_admission(
         execution,
@@ -351,7 +370,7 @@ pub(crate) fn routed_partitioned_admission_from_requirements(
 /// Projects retained composite geometry without rebuilding a family configuration.
 pub(crate) fn composite_partitioned_admission_from_requirements(
     execution: CompositeTextRequirements,
-    request: PartitionedSelectionRequest,
+    request: &PartitionedSelectionRequest,
     boundary_schema: BoundaryWireSchema,
     state_layout: &oi_kit_inference_runtime::StateLayout,
     prediction_capture_limits: Option<(usize, usize)>,
@@ -380,6 +399,7 @@ pub(crate) fn composite_partitioned_admission_from_requirements(
         prediction_capture_limits,
         completion,
         additional_tensor_reduction,
+        request.sampled_token_exchange(),
     )?;
     partitioned_admission(
         execution,
@@ -477,6 +497,7 @@ where
                     prediction_capture_limits,
                     completion_policy,
                     None,
+                    request.sampled_token_exchange(),
                 )
                 .map_err(PartitionedAdmissionError::Unsupported)?;
             let requirements = partitioned_admission(
@@ -546,6 +567,7 @@ where
                     prediction_capture_limits,
                     completion_policy,
                     inkling_reduction.as_ref(),
+                    request.sampled_token_exchange(),
                 )
                 .map_err(PartitionedAdmissionError::Unsupported)?;
             let requirements = partitioned_admission(
@@ -608,6 +630,7 @@ where
                     prediction_capture_limits,
                     completion_policy,
                     None,
+                    request.sampled_token_exchange(),
                 )
                 .map_err(PartitionedAdmissionError::Unsupported)?;
             let requirements = partitioned_admission(
@@ -1152,6 +1175,7 @@ fn communication_manifest(
     prediction_capture_limits: Option<(usize, usize)>,
     completion_policy: CommunicationCompletionPolicy,
     additional_tensor_reduction: Option<&CommunicationOperationRequirement>,
+    sampled_token_exchange: &[CommunicationOperationRequirement],
 ) -> Result<
     (
         CommunicationManifest,
@@ -1286,10 +1310,26 @@ fn communication_manifest(
             true,
         )
         .map_err(|error| error.to_string())?;
-        plan = plan.with_session_group(session_group_requirements(
-            topology,
+        let mut requirements = vec![
             publication,
-            topology.expert() > 1 && additional_tensor_reduction.is_some(),
+            partitioned_session_failure_agreement_requirement(),
+        ];
+        if topology.expert() > 1 && additional_tensor_reduction.is_some() {
+            requirements.push(
+                CommunicationOperationRequirement::tensors(
+                    CommunicationOperation::AllReduceSum,
+                    vec![TensorDtype::I32],
+                    CommunicationTensorLimits::new(1, 1, 1, None)
+                        .map_err(|error| error.to_string())?,
+                    true,
+                )
+                .map_err(|error| error.to_string())?,
+            );
+        }
+        // The session group samples the published output.
+        plan = plan.with_session_group(with_sampled_token_exchange(
+            requirements,
+            sampled_token_exchange,
         )?);
     }
 
@@ -1313,13 +1353,6 @@ fn communication_manifest(
                     reduction_dtypes.push(dtype.clone());
                 }
             }
-        }
-        if plan.session_group_id().is_none() {
-            // The tensor group is then the sampling group, and its reduction
-            // also carries the token exchange.
-            reduction_elements = reduction_elements.max(
-                oi_kit_inference_core::backend::sampled_token_exchange_width(topology.tensor()),
-            );
         }
         let reduce = CommunicationOperationRequirement::tensors(
             CommunicationOperation::AllReduceSum,
@@ -1381,9 +1414,13 @@ fn communication_manifest(
             .map_err(|error| error.to_string())?;
             requirements.push(publication);
         }
-        plan = plan.with_tensor_groups(
-            CommunicationGroupRequirements::new(requirements).map_err(|error| error.to_string())?,
-        );
+        // Without a session group, the tensor group samples the output.
+        let exchange = if plan.session_group_id().is_none() {
+            sampled_token_exchange
+        } else {
+            &[]
+        };
+        plan = plan.with_tensor_groups(with_sampled_token_exchange(requirements, exchange)?);
     }
 
     let expert_requirements = if topology.expert() > 1 {
@@ -1503,37 +1540,64 @@ fn communication_manifest(
     ))
 }
 
-/// Requirements of the session group, which publishes the output and
-/// exchanges each sampled token: the publication, the failure agreement and
-/// one exact sum reduction. The reduction covers the token exchange and,
-/// with `row_status`, the row providers' one-word I32 status agreement.
-fn session_group_requirements(
-    topology: ParallelTopology,
-    publication: CommunicationOperationRequirement,
-    row_status: bool,
+/// Adds the operations that the sampled-token exchange submits to the
+/// sampling group's `operations`. An operation the group already admits for
+/// another use is widened to cover both, since a group admits each
+/// operation once.
+fn with_sampled_token_exchange(
+    mut operations: Vec<CommunicationOperationRequirement>,
+    exchange: &[CommunicationOperationRequirement],
 ) -> Result<CommunicationGroupRequirements, String> {
-    let exchange =
-        oi_kit_inference_core::backend::sampled_token_exchange_requirement(topology.world_size())
-            .map_err(|error| error.to_string())?;
-    let reduction = if row_status {
-        CommunicationOperationRequirement::tensors(
-            CommunicationOperation::AllReduceSum,
-            [TensorDtype::I32, TensorDtype::F32],
-            exchange
-                .limits()
-                .ok_or("the token exchange has no tensor limits")?,
-            true,
+    for declared in exchange {
+        let Some(admitted) = operations
+            .iter_mut()
+            .find(|admitted| admitted.operation() == declared.operation())
+        else {
+            operations.push(declared.clone());
+            continue;
+        };
+        if admitted == declared {
+            continue;
+        }
+        let (Some(current), Some(required)) = (admitted.limits(), declared.limits()) else {
+            return Err(format!(
+                "the sampled-token exchange's {:?} conflicts with the sampling group's",
+                declared.operation()
+            ));
+        };
+        let mut dtypes = admitted.dtypes().to_vec();
+        for dtype in declared.dtypes() {
+            if !dtypes.contains(dtype) {
+                dtypes.push(dtype.clone());
+            }
+        }
+        let limits = CommunicationTensorLimits::new(
+            current.max_tensors().max(required.max_tensors()),
+            current.max_tensor_rank().max(required.max_tensor_rank()),
+            current
+                .max_tensor_elements()
+                .max(required.max_tensor_elements()),
+            current
+                .max_count_per_peer()
+                .max(required.max_count_per_peer()),
         )
-        .map_err(|error| error.to_string())?
-    } else {
-        exchange
-    };
-    CommunicationGroupRequirements::new([
-        publication,
-        partitioned_session_failure_agreement_requirement(),
-        reduction,
-    ])
-    .map_err(|error| error.to_string())
+        .and_then(|limits| {
+            limits.with_output_tensor_elements(
+                current
+                    .max_output_tensor_elements()
+                    .max(required.max_output_tensor_elements()),
+            )
+        })
+        .map_err(|error| error.to_string())?;
+        *admitted = CommunicationOperationRequirement::tensors(
+            declared.operation(),
+            dtypes,
+            limits,
+            admitted.exact_completion() || declared.exact_completion(),
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    CommunicationGroupRequirements::new(operations).map_err(|error| error.to_string())
 }
 
 fn output_tensor_elements(

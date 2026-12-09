@@ -164,6 +164,7 @@ pub(super) fn select(
     if request.has_parallel_execution() {
         let partition =
             crate::qwen4_exp::prepared::load_partition_request(&request).map_err(load_error)?;
+        let partition = with_sampled_token_exchange(partition, mechanisms)?;
         let plan = plan
             .partition(partition)
             .map_err(|e| load_error(e.into()))?;
@@ -218,6 +219,16 @@ pub(super) fn select(
     })
 }
 
+fn with_sampled_token_exchange(
+    partition: crate::partitioned_execution::PartitionedSelectionRequest,
+    mechanisms: &impl PreparationMechanismProvider,
+) -> Result<crate::partitioned_execution::PartitionedSelectionRequest, PreparationSelectionError> {
+    let exchange = mechanisms
+        .sampled_token_exchange_requirements(partition.topology().world_size())
+        .map_err(|error| PreparationSelectionError::PartitionedAdmission(error.to_string()))?;
+    Ok(partition.with_sampled_token_exchange(exchange))
+}
+
 fn finish_conditional_partition(
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
     plan: crate::qwen4_exp::prepared::ConditionalHeaderExecutionPlan,
@@ -231,6 +242,7 @@ fn finish_conditional_partition(
 ) -> Result<SelectedPreparation, PreparationSelectionError> {
     let partition = crate::qwen4_exp::prepared::load_partition_request(load)
         .map_err(|error| PreparationSelectionError::Qwen4TargetLoad(std::sync::Arc::new(error)))?;
+    let partition = with_sampled_token_exchange(partition, mechanisms)?;
     let plan = plan.partition(inspection, partition).map_err(|error| {
         PreparationSelectionError::Qwen4TargetLoad(std::sync::Arc::new(error.into()))
     })?;
