@@ -1360,11 +1360,10 @@ impl Tensor for RocmTensor {
         let (input, weight) = floating_operands(&input.array, &weight.array, context)?;
         let stream = context.stream();
         let fail = native(context, operation);
+        let gemm = context.projection_gemm(input.dtype());
         match bias {
             Some(bias) if bias.dtype() == input.dtype() => wrap(
-                context
-                    .gemm()
-                    .linear(stream, &input, &weight, Some(&bias.array))
+                gemm.linear(stream, &input, &weight, Some(&bias.array))
                     .map(|(product, _)| product),
                 context,
                 operation,
@@ -1372,10 +1371,7 @@ impl Tensor for RocmTensor {
             Some(bias) => {
                 // A bias of another floating dtype widens the result, as
                 // elementwise addition does.
-                let (product, _) = context
-                    .gemm()
-                    .linear(stream, &input, &weight, None)
-                    .map_err(&fail)?;
+                let (product, _) = gemm.linear(stream, &input, &weight, None).map_err(&fail)?;
                 let (product, bias) = floating_operands(&product, &bias.array, context)?;
                 wrap(
                     product.binary(stream, BinaryOp::Add, &bias),
@@ -1384,9 +1380,7 @@ impl Tensor for RocmTensor {
                 )
             }
             None => wrap(
-                context
-                    .gemm()
-                    .linear(stream, &input, &weight, None)
+                gemm.linear(stream, &input, &weight, None)
                     .map(|(product, _)| product),
                 context,
                 operation,
