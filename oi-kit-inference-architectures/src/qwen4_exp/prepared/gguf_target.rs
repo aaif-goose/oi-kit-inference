@@ -61,6 +61,17 @@ impl GgufTargetPlan {
         Ok(Self { text, parameters })
     }
 
+    /// The normalized header of `text` for one tensor rank, if that rank reads
+    /// different representations (see `for_recurrent_output_shard`).
+    pub(super) fn tensor_rank_declaration(
+        text: &GgufTextPlan,
+        rank: oi_kit_inference_core::ParallelRankTopology,
+    ) -> Result<Option<TargetArtifactDeclaration>, PreparationError> {
+        text.for_tensor_rank(rank)?
+            .map(|text| Self::from_text(text)?.normalize())
+            .transpose()
+    }
+
     /// Selects this header's representations for one tensor rank. A rank whose
     /// column ranges cut stored recurrent output blocks reads those projections
     /// decoded to F32; `None` keeps the admitted plan.
