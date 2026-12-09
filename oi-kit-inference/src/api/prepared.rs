@@ -257,3 +257,76 @@ where
         )
     }
 }
+
+impl<F> SelectedTextModel<'_, F>
+where
+    F: super::BackendInspection
+        + ExecutionPlanBackendFactory<
+            oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+            SourcePreparation = oi_kit_inference_architectures::SelectedPreparation,
+            DraftFacts: oi_kit_inference_core::ExecutionPlanDraftAdmission<
+                oi_kit_inference_architectures::processor_plan::ArtifactArchitecturePlan,
+                F::Backend,
+                Selection = oi_kit_inference_architectures::external_draft::PreparedExternalDraft,
+            >,
+        >,
+    F::Backend: TextGenerationBackend,
+{
+    /// Bounds loading and idle residency for the selected target and any
+    /// external assistant, without realizing native resources. The load peak
+    /// includes the already resident target while the assistant is loading.
+    pub fn forecast_residency_for_admission(
+        &self,
+        capacity: &super::MemoryAdmissionCapacity,
+    ) -> Result<Vec<super::ModelResidencyAdmission>, super::GenerationForecastError> {
+        use super::memory_estimation::admission::{
+            idle_memory_options, project_conditioned_assistant_residency, project_model_residency,
+        };
+        use oi_kit_inference_architectures::cold_memory::{
+            prepared_draft_generation_memory_request, selected_target_generation_memory_request,
+        };
+        use oi_kit_inference_architectures::external_draft::PreparedExternalDraft;
+        use oi_kit_inference_core::{CapabilityError, DraftingPlan, InputTokenCount};
+
+        let options = |device| {
+            let mut options = super::GenerationMemoryOptions::for_backend_device(
+                self.factory,
+                InputTokenCount::text(1),
+                device,
+            )?;
+            if let Some(overhead) = capacity.backend_overhead_override() {
+                options.backend_overhead = overhead;
+            }
+            Ok::<_, super::GenerationForecastError>(idle_memory_options(options))
+        };
+        let plan = self.execution_plan();
+        let target = project_model_residency(selected_target_generation_memory_request(
+            self.artifact(),
+            self.target.selected_preparation().as_ref(),
+            &self.target.report().resources,
+            &options(plan.device())?,
+        )?)?;
+        let DraftingPlan::External { placement, .. } = plan.drafting() else {
+            return Ok(target);
+        };
+        let draft = self.drafting.external_selection().ok_or_else(|| {
+            CapabilityError::Observation("selected plan omitted its external assistant".into())
+        })?;
+        let device = placement.execution_device(plan.device());
+        let options = options(device)?;
+        let draft = match draft {
+            PreparedExternalDraft::Autoregressive(draft) => {
+                project_model_residency(prepared_draft_generation_memory_request(draft, &options)?)?
+            }
+            PreparedExternalDraft::Assistant(assistant) => {
+                let mechanisms = self
+                    .factory
+                    .draft_preparation_mechanisms(device)
+                    .map_err(|error| CapabilityError::Observation(error.to_string()))?;
+                let (loading, idle) = assistant.residency_forecast(&mechanisms)?;
+                project_conditioned_assistant_residency(loading, idle, &options)?
+            }
+        };
+        Ok(capacity.with_draft(target, draft)?)
+    }
+}

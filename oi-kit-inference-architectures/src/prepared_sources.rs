@@ -1243,6 +1243,12 @@ impl PreparedModelSources {
 }
 
 impl PreparedModelSourceGraph {
+    pub(crate) const fn inspection(
+        &self,
+    ) -> &oi_kit_inference_core::ArtifactInspection<ArtifactArchitecturePlan> {
+        &self.inspection
+    }
+
     /// Moves exact bound construction authority into total typed dispatch.
     pub(crate) fn take_retained_construction(
         &mut self,

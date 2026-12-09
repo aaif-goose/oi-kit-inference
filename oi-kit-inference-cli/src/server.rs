@@ -258,29 +258,42 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                     .ok_or_else(|| ApiError::internal("planning did not select a serving plan"))?;
                 let plan = selected.execution_plan;
                 let speculative = !matches!(plan.drafting(), super::DraftingPlan::Disabled);
-                let cold = oi_kit_inference::api::inspect_execution(&factory, path, &plan, None)
+                let mut selected_model = selected.selected_sidecar;
+                let peaks = if matches!(plan.drafting(), super::DraftingPlan::External { .. }) {
+                    if selected_model.is_none() {
+                        let prepared = oi_kit_inference::api::PreparedTextModel::from_artifact(
+                            inspection.clone(),
+                            Default::default(),
+                        )
+                        .map_err(ApiError::internal)?;
+                        selected_model = Some(
+                            prepared
+                                .select_execution_plan(&factory, &plan, Default::default())
+                                .map_err(ApiError::internal)?,
+                        );
+                    }
+                    selected_model
+                        .as_ref()
+                        .expect("external draft selection retained")
+                        .forecast_residency_for_admission(admission.capacity())
+                        .map_err(ApiError::internal)?
+                } else {
+                    let cold =
+                        oi_kit_inference::api::inspect_execution(&factory, path, &plan, None)
+                            .map_err(ApiError::internal)?;
+                    let mut options = GenerationMemoryOptions::for_backend_device(
+                        &factory,
+                        oi_kit_inference_core::InputTokenCount::text(1),
+                        plan.device(),
+                    )
                     .map_err(ApiError::internal)?;
-                let mut options = GenerationMemoryOptions::for_backend_device(
-                    &factory,
-                    oi_kit_inference_core::InputTokenCount::text(1),
-                    plan.device(),
-                )
-                .map_err(ApiError::internal)?;
-                if let Some(overhead) = admission.backend_overhead_override() {
-                    options.backend_overhead = overhead;
-                }
-                let peaks = forecast_model_residency_for_admission(&cold, &options)
-                    .map_err(ApiError::internal)?;
-                let reserve = |demand: admission::Demand| {
-                    // Cold target selection has no upper bound for a separately loaded drafter.
-                    let demand = if matches!(plan.drafting(), super::DraftingPlan::External { .. })
-                    {
-                        demand.incomplete()
-                    } else {
-                        demand
-                    };
-                    admission.prompt_cache(demand, bytes, speculative)
+                    if let Some(overhead) = admission.backend_overhead_override() {
+                        options.backend_overhead = overhead;
+                    }
+                    forecast_model_residency_for_admission(&cold, &options)
+                        .map_err(ApiError::internal)?
                 };
+                let reserve = |demand| admission.prompt_cache(demand, bytes, speculative);
                 let loading = reserve(
                     admission.demand(peaks.iter().map(|pool| (&pool.domain, &pool.loading))),
                 );
@@ -299,8 +312,8 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                         Default::default(),
                     )
                 };
-                let mut session = if let Some(sidecar) = selected.selected_sidecar {
-                    sidecar.load().map_err(ApiError::internal)?
+                let mut session = if let Some(selected_model) = selected_model {
+                    selected_model.load().map_err(ApiError::internal)?
                 } else if bytes > 0 && !speculative {
                     use oi_kit_inference::api::{LoadedModelLoadError, PlannedModelLoadError};
                     match LoadedModel::load_inspected_execution_plan_with_prompt_cache(

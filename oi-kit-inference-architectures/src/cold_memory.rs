@@ -229,9 +229,15 @@ impl ColdParameterMemory {
                 "parameter projection requires a selected execution".into(),
             )
         })?;
-        let execution = selected.preparation().execution();
+        Self::from_selection(selected.preparation(), &inspection.report().resources)
+    }
+
+    fn from_selection(
+        selected: &crate::SelectedPreparation,
+        resources: &oi_kit_inference_core::ModelResourceProfile,
+    ) -> Result<Self, CapabilityError> {
+        let execution = selected.execution();
         let text = execution.text_realization();
-        let resources = &inspection.report().resources;
         let partitioned = execution.parallel_topology().is_some();
         let total = if partitioned {
             resources
@@ -370,7 +376,7 @@ impl ColdParameterMemory {
         // Source mappings belong to host memory. Destinations follow the selected
         // residency range, including the bounded window on streamed plans.
         let sources = observed_bytes(&resources.stored_tensor_bytes);
-        let scratch = match selected.memory_materialization_workspace() {
+        let scratch = match &execution.materialization_workspace {
             Observed::Available { value, .. } => MemoryBytes::estimated(
                 0,
                 value
@@ -442,18 +448,83 @@ pub(crate) fn generation_request_with_parameters(
     parameters: ColdParameterMemory,
 ) -> Result<GenerationMemoryRequest, CapabilityError> {
     let selected = inspection.selected().ok_or_else(|| CapabilityError::Observation("memory estimation requires a valid cold execution selection; inspect model issues for the admission failure".into()))?;
-    let execution = selected.preparation().execution();
+    generation_request_for_selection(
+        selected.inspection(),
+        selected.preparation(),
+        options,
+        embedded_target,
+        parameters,
+    )
+}
+
+/// Projects the exact independently prepared draft without reopening the artifact.
+pub fn prepared_draft_generation_memory_request(
+    draft: &crate::external_draft::PreparedAutoregressiveDraft,
+    options: &GenerationMemoryOptions,
+) -> Result<GenerationMemoryRequest, CapabilityError> {
+    let sources = draft.sources();
+    let inspection = sources.graph().inspection();
+    let selected = sources.selected();
+    let mut report = oi_kit_inference_core::ModelInspectionReport::unverified(
+        inspection.path(),
+        inspection.format(),
+    );
+    report.record_artifact_inspection(inspection);
+    crate::model_inspection::record_parameter_resources(
+        &mut report.resources,
+        selected.execution(),
+    );
+    crate::model_inspection::record_rank_resources(
+        &mut report.resources,
+        inspection,
+        selected.execution(),
+    );
+    let parameters = ColdParameterMemory::from_selection(selected, &report.resources)?;
+    generation_request_for_selection(inspection, selected, options, false, parameters)
+}
+
+/// Projects the ordinary or embedded target retained by execution-plan selection.
+pub fn selected_target_generation_memory_request(
+    inspection: &oi_kit_inference_core::ArtifactInspection<
+        crate::processor_plan::ArtifactArchitecturePlan,
+    >,
+    selected: &crate::SelectedPreparation,
+    resources: &oi_kit_inference_core::ModelResourceProfile,
+    options: &GenerationMemoryOptions,
+) -> Result<GenerationMemoryRequest, CapabilityError> {
+    let parameters = ColdParameterMemory::from_selection(selected, resources)?;
+    generation_request_for_selection(
+        inspection,
+        selected,
+        options,
+        selected.prediction_realization().is_some(),
+        parameters,
+    )
+}
+
+fn generation_request_for_selection(
+    inspection: &oi_kit_inference_core::ArtifactInspection<
+        crate::processor_plan::ArtifactArchitecturePlan,
+    >,
+    selected: &crate::SelectedPreparation,
+    options: &GenerationMemoryOptions,
+    embedded_target: bool,
+    parameters: ColdParameterMemory,
+) -> Result<GenerationMemoryRequest, CapabilityError> {
+    let execution = selected.execution();
     let text = execution.text_realization();
     let geometry = crate::memory_estimation::selected_generation_memory_geometry(
-        selected.inspection().architecture_plan(),
-        selected.preparation(),
+        selected
+            .retained_architecture()
+            .unwrap_or_else(|| inspection.architecture_plan()),
+        selected,
     )?;
     let scalar_bytes = geometry.scalar_bytes;
     let partitioned = execution.parallel_topology().is_some();
     let mut workspace = geometry.workspace;
     let mut execution_topology = geometry.execution_topology;
     let state_layout = geometry.state_layout;
-    if selected.preparation().prediction_realization().is_some() && !embedded_target {
+    if selected.prediction_realization().is_some() && !embedded_target {
         workspace = None;
         execution_topology = None;
     }
@@ -470,7 +541,7 @@ pub(crate) fn generation_request_with_parameters(
         workspace = None;
         execution_topology = None;
     }
-    let chunkable = selected.preparation().prefill_chunking_support().is_ok()
+    let chunkable = selected.prefill_chunking_support().is_ok()
         && (options.input.model_positions == options.input.text_tokens
             || text.requirements().prefill_input_retention()
                 == oi_kit_inference_runtime::memory_forecast::PrefillInputRetention::PreparedProducts);

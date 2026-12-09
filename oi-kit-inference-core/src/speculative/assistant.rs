@@ -171,6 +171,16 @@ pub trait ExternalAssistantBinder: Sized {
         source: &dyn CheckpointSource,
     ) -> Result<u64, Self::Error>;
 
+    /// Planning allowance for native dequantization and parameter promotion,
+    /// beyond the portable conditioned activation envelope. The input covers
+    /// the complete logical parameter catalog, before any rank cuts.
+    fn conditioned_parameter_workspace(
+        _logical_parameter_elements: u64,
+        _host_execution: bool,
+    ) -> Option<crate::capability::NativeWorkspaceEstimate> {
+        None
+    }
+
     /// Native read and conversion scope used for fully resident parameters.
     type ParameterReads: crate::checkpoint_mechanisms::ParameterReadScope<
         Value = <Self::Backend as NeuralBackend>::Tensor,

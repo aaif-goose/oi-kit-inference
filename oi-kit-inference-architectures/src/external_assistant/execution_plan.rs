@@ -34,6 +34,22 @@ pub struct PreparedExternalAssistantExecution {
 }
 
 impl PreparedExternalAssistantExecution {
+    /// Bounds the selected checkpoint, native loading buffers and resident
+    /// weights before binding. Request state and driver overhead are separate.
+    pub fn residency_forecast(
+        &self,
+        mechanisms: &impl crate::PreparationMechanismProvider,
+    ) -> Result<
+        (
+            oi_kit_inference_runtime::memory_estimation::MemoryPlacementBytes,
+            oi_kit_inference_runtime::memory_estimation::MemoryPlacementBytes,
+        ),
+        oi_kit_inference_core::CapabilityError,
+    > {
+        self.source
+            .residency_forecast(mechanisms, self.parameter_requirement.required_bytes)
+    }
+
     /// Exact target selection whose source placement and invocations are admitted.
     pub const fn target_selection(&self) -> &crate::SelectedPreparation {
         &self.target.selected

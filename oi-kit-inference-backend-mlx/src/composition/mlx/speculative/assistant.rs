@@ -79,6 +79,24 @@ impl ExternalAssistantBinder for MlxAssistantBinder {
         .map_err(Error::ArchitectureModel)
     }
 
+    fn conditioned_parameter_workspace(
+        logical_parameter_elements: u64,
+        host_execution: bool,
+    ) -> Option<oi_kit_inference_core::capability::NativeWorkspaceEstimate> {
+        if host_execution || !cfg!(feature = "metal") {
+            return None;
+        }
+        // Cover a decoded weight and a simultaneous promoted/copy destination
+        // at FP32 width, across the full catalog even if only one unit converts.
+        // Activation and scoring intermediates have their own logical envelope.
+        let upper = logical_parameter_elements.checked_mul(2 * size_of::<f32>() as u64)?;
+        Some(oi_kit_inference_core::capability::NativeWorkspaceEstimate {
+            lower: 0,
+            upper,
+            evidence: "MLX Metal conditioned workspace estimate: two FP32 copies of the logical parameter catalog for decode and promotion",
+        })
+    }
+
     type ParameterReads = MlxParameterMaterializationContext;
 
     fn parameter_reads(&self) -> Self::ParameterReads {

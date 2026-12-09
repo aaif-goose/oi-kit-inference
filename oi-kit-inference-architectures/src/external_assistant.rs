@@ -2,6 +2,7 @@
 
 use oi_kit_inference_core::speculative::assistant::ExternalAssistantBinder;
 mod parameters;
+mod residency_forecast;
 use oi_kit_inference_runtime::speculative::{
     ConditionedAssistantExecutor, ExternalAssistantTarget,
 };

@@ -358,8 +358,9 @@ pub fn prepare_execution_plan_draft(
     let inspection = facts
         .project_inspection(inspection)
         .map_err(|e| invalid(&e))?;
-    let selection = crate::select_preparation(&inspection, &facts.request, &facts.mechanisms)
+    let mut selection = crate::select_preparation(&inspection, &facts.request, &facts.mechanisms)
         .map_err(|e| invalid(&e))?;
+    selection.observe_materialization_workspace(&inspection, &facts.mechanisms);
     // Cold identities describe admitted equations and tensor encodings. Content
     // hashes remain deferred on the prepared sources, as for conditioned drafts.
     // Never format the deferred identity itself: its debug state changes after

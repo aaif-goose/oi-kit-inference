@@ -83,6 +83,10 @@ impl Admission {
         self.capacity.backend_overhead_override()
     }
 
+    pub(super) fn capacity(&self) -> &MemoryAdmissionCapacity {
+        &self.capacity
+    }
+
     pub(super) fn demand<'a>(
         &self,
         peaks: impl IntoIterator<Item = (&'a MemoryDomain, &'a MemoryBytes)>,
