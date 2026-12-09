@@ -178,9 +178,8 @@ from Candle's because Candle quantizes the activations of its block
 products; the document reports both as such, and the measured BF16 error
 next to Candle's own error against the widened F32 model. Within ROCm,
 the same prefix scored under different prompt chunkings stays within
-`5e-4` for F32 and packed GGUF files, while BF16 files exceed the
-repository's BF16 limits (up to 0.10 relative L2) and are reported
-without a bound. Target-only speculative
+`5e-4` for F32 and packed GGUF files, and BF16 files, gated on the
+repository's BF16 limits, give bit-identical rows. Target-only speculative
 batches (`SpeculativeDraft::Target`), which settle every step through the
 verification path, produce Candle's tokens and step observations on four
 of these checkpoints.

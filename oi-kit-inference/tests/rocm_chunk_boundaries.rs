@@ -2,9 +2,10 @@
 //! prefix scored in one prompt pass, in chunks of 9, 8 and 1, and with its
 //! last tokens fed as cached one-token steps must give score rows within the
 //! limits declared per class of model file in `criterion` (derived in
-//! `doc/rocm-validation.md`). BF16 files are measured against the
-//! repository's BF16 limits and reported, not gated. Greedy agreement between
-//! the schedules is reported, not gated.
+//! `doc/rocm-validation.md`), every schedule pair over the prompt rows and
+//! the forced cached continuation. Greedy agreement between the schedules
+//! and the top-two margins of rows whose argmax differs are reported, not
+//! gated.
 //!
 //! Run on a GPU with `ROCM_PATH` naming the SDK, for example
 //! `OI_KIT_INFERENCE_ROCM_BF16_CHECKPOINT=/models/SmolLM2-135M-Instruct
@@ -83,28 +84,20 @@ enum Limit {
     },
 }
 
-/// How the rows of one class are judged under one arithmetic.
-#[derive(Clone, Copy, Debug)]
-enum Criterion {
-    /// A declared limit; any row pair beyond it fails the test.
-    Gated(Limit),
-    /// No bound is declared; rows are reported against this reference limit.
-    Reported(Limit),
-}
-
-/// `doc/rocm-validation.md` derives each limit and records the measured
-/// margins. BF16 has no declared bound across schedules; the repository's
-/// BF16 limits serve as the reported reference.
-fn criterion(class: FileClass, arithmetic: Arithmetic) -> Criterion {
+/// The declared limit of one class under one arithmetic; any row pair
+/// beyond it fails the test. `doc/rocm-validation.md` derives each limit
+/// and records the measured margins. BF16 takes the repository's per-row
+/// BF16 limits.
+fn criterion(class: FileClass, arithmetic: Arithmetic) -> Limit {
     match (class, arithmetic) {
         (FileClass::F32SafeTensors | FileClass::PackedGguf, Arithmetic::Exact) => {
-            Criterion::Gated(Limit::MaxAbs(5e-4))
+            Limit::MaxAbs(5e-4)
         }
-        (FileClass::Bf16SafeTensors, Arithmetic::Exact) => Criterion::Reported(Limit::Bf16 {
+        (FileClass::Bf16SafeTensors, Arithmetic::Exact) => Limit::Bf16 {
             relative_l2: 0.02,
             cosine: 0.999,
             top5_overlap: 4,
-        }),
+        },
     }
 }
 
@@ -488,8 +481,7 @@ fn accept(variable: &'static str, expected: FileClass) {
     let class = file_class(&path);
     assert_eq!(class, expected, "{variable} names a file of another class");
     for arithmetic in ARITHMETICS {
-        let criterion = criterion(class, arithmetic);
-        let (Criterion::Gated(limit) | Criterion::Reported(limit)) = criterion;
+        let limit = criterion(class, arithmetic);
         let mut model = open(&path, arithmetic);
         let passage = model.encode(PASSAGE, false).unwrap();
         assert!(
@@ -501,7 +493,7 @@ fn accept(variable: &'static str, expected: FileClass) {
         let continuation = &passage[PREFIX..PREFIX + CONTINUATION];
         eprintln!(
             "rocm chunk boundaries: file={path:?} class={class:?} arithmetic={arithmetic:?} \
-             criterion={criterion:?} prefix={prefix:?} continuation={continuation:?}"
+             limit={limit:?} prefix={prefix:?} continuation={continuation:?}"
         );
         let mut runs = Vec::new();
         for schedule in SCHEDULES {
@@ -569,9 +561,7 @@ fn accept(variable: &'static str, expected: FileClass) {
                     }
                     if let Some(reason) = violation(limit, &row) {
                         beyond += 1;
-                        if let Criterion::Gated(_) = criterion {
-                            failures.push(format!("{pair} position {position}: {reason}"));
-                        }
+                        failures.push(format!("{pair} position {position}: {reason}"));
                     }
                 }
                 let greedy_equal = greedy_a
@@ -582,18 +572,11 @@ fn accept(variable: &'static str, expected: FileClass) {
                 eprintln!(
                     "rocm chunk boundaries: {pair} rows={} max_abs={max_abs:.4e} \
                      max_rel_l2={relative_l2:.4e} min_cosine={cosine:.7} min_top5={overlap} \
-                     argmax_equal={argmax_equal}/{} greedy_prefix_equal={greedy_equal}/{GREEDY}",
+                     argmax_equal={argmax_equal}/{} greedy_prefix_equal={greedy_equal}/{GREEDY} \
+                     beyond_limit={beyond}",
                     run_a.rows.len(),
                     run_a.rows.len()
                 );
-                if let Criterion::Reported(_) = criterion {
-                    eprintln!(
-                        "rocm chunk boundaries: {pair} reported, not gated: {beyond} of {} row \
-                         pairs beyond the repository's BF16 limits; max relative L2 \
-                         {relative_l2:.4e}",
-                        run_a.rows.len()
-                    );
-                }
             }
         }
         assert!(
@@ -617,7 +600,7 @@ fn rocm_f32_safetensors_chunk_boundaries_within_declared_limit() {
 
 #[test]
 #[ignore = "requires OI_KIT_INFERENCE_ROCM_BF16_CHECKPOINT and a ROCm GPU"]
-fn rocm_bf16_safetensors_chunk_boundaries_reported() {
+fn rocm_bf16_safetensors_chunk_boundaries_within_declared_limit() {
     accept(
         "OI_KIT_INFERENCE_ROCM_BF16_CHECKPOINT",
         FileClass::Bf16SafeTensors,
