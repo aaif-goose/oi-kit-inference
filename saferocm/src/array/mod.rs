@@ -91,8 +91,9 @@ pub use scalar::Scalar;
 
 pub use arange::ArangeKernel;
 pub use attention::{
-    AttentionKernel, AttentionTree, DecodeAttentionParams, ATTENTION_DTYPES, KEY_CHUNK, MAX_CHUNKS,
-    MAX_CHUNK_SCALE, SCORE_LANES, SUM_LANES,
+    AttentionKernel, AttentionTree, DecodeAttentionParams, PromptAttentionKernel,
+    PromptAttentionParams, ATTENTION_DTYPES, KEY_CHUNK, MAX_CHUNKS, MAX_CHUNK_SCALE, PROMPT_ROWS,
+    SCORE_LANES, SUM_LANES,
 };
 pub use conv::{Conv1dParams, Conv2dParams, ConvTranspose1dParams, CONV_WORKSPACE_LIMIT};
 pub use copy_pairs::{CopyPairsKernel, MAX_COPY_PAIRS};

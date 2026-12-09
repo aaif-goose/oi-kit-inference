@@ -536,6 +536,38 @@ axis is accepted only with sinks (the output is then `-0.0`).
   input dtype, and F32 for F16 and BF16) and phase (the one-launch form
   and the four launches): 25.
 
+### Prompt attention
+
+`prompt_attention(keys, values, params)` is causal attention for the last
+`rows` positions of each sequence: queries `[batch, heads, rows, width]`
+over the same keys and values as `decode_attention` (`rows <= keys`, any
+strides), where query row `i` sees keys `0 <= j < t` with `t = keys - rows
++ i + 1`, its own position and every earlier one, and with a `window`
+only the last `window` of them. `PromptAttentionParams` gives the scale,
+an optional softcap, the window, optional sinks and the work dtype; there
+is no mask argument. The output is a new contiguous `[batch, heads, rows,
+value_width]` array of the input dtype.
+
+- *Numeric rule and order.* Each row has the bits `decode_attention` gives
+  that query alone over its `t` keys with `first_visible = t - window` (0
+  without a window), no mask and the same scale, softcap, sinks and work
+  dtype: the same rounding points and the same summation tree, including
+  the key chunks of `t` keys. A row's bits therefore depend neither on
+  how many rows share the call nor on whether its position is attended
+  in a prompt or as a one-token step.
+- *Launch.* One launch; blocks of 256 threads take tiles of up to 16
+  query rows (the query heads of one key/value head, at one or more
+  consecutive positions) and loop over tiles. Queries and blocks of keys
+  are staged in shared memory widened to `float`; when every row of the
+  call has chunks of 128 keys (at most 4,096 keys) and a chunk of values
+  fits, the values and probabilities of each key chunk are staged too.
+  A thread computes all lanes of its scores (or of one 16-byte value
+  column chunk) itself and merges them in registers in the decode tree's
+  order. Scores and probabilities live in an F32 scratch array of
+  `blocks * 16 * keys` elements allocated on the stream.
+- `PromptAttentionKernel` has one instantiation per input dtype, work
+  dtype, load width (16-byte or element) and value staging: 20.
+
 ### Packed quantisation blocks
 
 `Gemm::packed_linear` multiplies F32 activations by a matrix stored as
