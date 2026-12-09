@@ -6,7 +6,8 @@ use oi_kit_inference_core::{backend::PrefillWorkspace, capability::MemoryDomain}
 
 // Leave headroom for the rest of the decoder, other processes and changes
 // since observation. A long prompt cannot claim the whole physical pool.
-const MAX_EXTRA_BYTES: u64 = 512 << 20;
+/// Maximum discretionary workspace one prefill may admit from headroom.
+pub const MAX_EXTRA_PREFILL_WORKSPACE_BYTES: u64 = 512 << 20;
 
 /// Reusable allowance for the extra workspace of an active prefill.
 #[derive(Default)]
@@ -28,7 +29,7 @@ impl PrefillWorkspace for PrefillWorkspaceGrant {
         }
         if requested > self.requested.get() {
             self.requested.set(requested);
-            let limit = (headroom().unwrap_or(0) / 32).min(MAX_EXTRA_BYTES);
+            let limit = (headroom().unwrap_or(0) / 32).min(MAX_EXTRA_PREFILL_WORKSPACE_BYTES);
             self.held.set(self.held.get().max(requested.min(limit)));
         }
         self.held.get().min(requested)

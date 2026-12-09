@@ -64,6 +64,10 @@ impl oi_kit_inference_core::preparation::BackendInspection for MlxBackendFactory
             telemetry: allocator_telemetry()?,
         }))
     }
+
+    fn shares_unified_allocator_cache(&self) -> bool {
+        true
+    }
 }
 
 fn native_cache_limit(bytes: u64) -> Result<usize, BackendFailure> {
