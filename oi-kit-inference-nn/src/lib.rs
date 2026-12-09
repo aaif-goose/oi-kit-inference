@@ -7195,8 +7195,13 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
             "strict final-axis scatter is not implemented by this backend",
         ))
     }
-    /// Whether both optional row ranking and validated index compaction are
-    /// available in this execution context. This query does not evaluate tensors.
+    /// Whether optional row ranking and validated index compaction are
+    /// available in this execution context: [`Self::topk_rows`],
+    /// [`Self::sorted_unique_indices`] and their batched forms
+    /// [`Self::topk_rows_within`] and [`Self::checked_ascending_rows`]. Each of
+    /// them may still return `None` for a call it does not accelerate. Callers
+    /// do not invoke them when this is `false`. This query does not evaluate
+    /// tensors.
     fn supports_row_selection(context: &Self::Context) -> bool {
         let _ = context;
         false
@@ -7225,6 +7230,60 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
         context: &Self::Context,
     ) -> Result<Option<Self>, Error> {
         let _ = (upper, context);
+        Ok(None)
+    }
+    /// Optional bounded selection for many score rows at once, the batched
+    /// form of [`Self::topk_rows`]. This is an F32 score matrix
+    /// `[queries, columns]`; `rows` is an I32 payload, either one table shared
+    /// by all queries `[columns, width]` or one table per query
+    /// `[queries, columns, width]`. Query `q` considers only its first
+    /// `lengths[q]` columns and keeps the `min(count, lengths[q])` best of
+    /// them by the IEEE 754 total order of their scores, descending, equal
+    /// scores by ascending column (`-0.0` ranks below `0.0`). Returns the kept
+    /// scores `[queries, count]` and the kept payload rows
+    /// `[queries, count * width]`, both in ascending column order, followed
+    /// by unused slots with score `0` and payload `-1`.
+    ///
+    /// `lengths` holds one value in `0..=columns` per query and `count` is
+    /// positive. Operands of another rank or element type, mismatched extents
+    /// and a result width `count * width` beyond `i32` fail with an error
+    /// before any dimension is used to address or allocate memory. Columns at
+    /// or beyond `lengths[q]` are never read for query `q`, whatever they hold.
+    /// A considered score that is NaN or infinite is never ranked: either
+    /// this call returns an error, or the owning submission fails when it
+    /// completes and reading any result of the call returns an error. The
+    /// error does not identify the score; a caller that must report
+    /// non-finite scores as its own typed failure establishes finiteness
+    /// before calling. `None` requests the caller's portable fallback and is
+    /// returned before any work is submitted.
+    fn topk_rows_within(
+        &self,
+        rows: &Self,
+        lengths: &[i32],
+        count: i32,
+        context: &Self::Context,
+    ) -> Result<Option<(Self, Self)>, Error> {
+        let _ = (rows, lengths, count, context);
+        Ok(None)
+    }
+    /// Optional validation of I32 index rows `[rows, width]`, the row-wise
+    /// form of the ordering check of [`Self::sorted_unique_indices`]. In row
+    /// `r` the first `bounds[r]` values must be nonnegative, strictly
+    /// increasing and at most `upper[r]`, and every later value must be `-1`.
+    /// `bounds` holds one value in `0..=width` per row and `upper` one value
+    /// per row. Returns a tensor with the same values, which a backend may
+    /// record as checked. Malformed operands fail with an error; a violating
+    /// value either fails this call or fails the owning submission when it
+    /// completes, so that reading the result returns an error. Invalid values
+    /// never cause an unchecked native access. `None` requests a host check
+    /// by the caller and is returned before any work is submitted.
+    fn checked_ascending_rows(
+        &self,
+        bounds: &[i32],
+        upper: &[i32],
+        context: &Self::Context,
+    ) -> Result<Option<Self>, Error> {
+        let _ = (bounds, upper, context);
         Ok(None)
     }
     /// Creates a zero tensor with the same shape and physical dtype.

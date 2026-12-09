@@ -92,6 +92,8 @@ mod observed_mock;
 mod preparation;
 #[path = "backend_conformance/reasoning.rs"]
 mod reasoning;
+#[path = "backend_conformance/row_selection.rs"]
+mod row_selection;
 #[path = "backend_conformance/session.rs"]
 mod session;
 #[path = "backend_conformance/templates.rs"]
