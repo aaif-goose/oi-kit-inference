@@ -2537,6 +2537,7 @@ dependencies = [
  "oi-kit-inference-architectures",
  "oi-kit-inference-backend-candle",
  "oi-kit-inference-backend-mlx",
+ "oi-kit-inference-backend-rocm",
  "oi-kit-inference-checkpoint",
  "oi-kit-inference-codec",
  "oi-kit-inference-core",
@@ -2626,6 +2627,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "oi-kit-inference-backend-rocm"
+version = "0.1.0"
+dependencies = [
+ "oi-kit-inference-checkpoint",
+ "oi-kit-inference-core",
+ "oi-kit-inference-gguf",
+ "oi-kit-inference-nn",
+ "saferocm",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3616,6 +3629,24 @@ dependencies = [
  "safemlx",
  "safemlx-internal-macros",
  "tempfile",
+]
+
+[[package]]
+name = "saferocm"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "saferocm-sys",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "saferocm-sys"
+version = "0.1.0"
+dependencies = [
+ "bindgen 0.73.2",
+ "libloading 0.8.9",
 ]
 
 [[package]]

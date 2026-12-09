@@ -4,6 +4,8 @@ members = [
     "oi-kit-inference-gguf",
     "safemlx",
     "safemlx-sys",
+    "saferocm-sys",
+    "saferocm",
     "oi-kit-inference-backend-mlx-macros",
     "safemlx-internal-macros",
     "safemlx-tests",
@@ -15,6 +17,7 @@ members = [
     "oi-kit-inference-nn-macros",
     "oi-kit-inference-backend-mlx",
     "oi-kit-inference-backend-candle",
+    "oi-kit-inference-backend-rocm",
     "oi-kit-inference-runtime",
     "oi-kit-inference-architectures",
     "oi-kit-inference-codec",
@@ -57,11 +60,14 @@ oi-kit-inference-nn = { version = "0.2.0", path = "oi-kit-inference-nn", default
 oi-kit-inference-nn-macros = { version = "0.1.1", path = "oi-kit-inference-nn-macros" }
 oi-kit-inference-backend-mlx = { version = "0.3.0", path = "oi-kit-inference-backend-mlx", default-features = false }
 oi-kit-inference-backend-candle = { version = "0.3.0", path = "oi-kit-inference-backend-candle", default-features = false }
+saferocm-sys = { version = "0.1.0", path = "saferocm-sys" }
+saferocm = { version = "0.1.0", path = "saferocm" }
 oi-kit-inference-runtime = { version = "0.4.0", path = "oi-kit-inference-runtime" }
 oi-kit-inference-architectures = { version = "0.4.0", path = "oi-kit-inference-architectures" }
 oi-kit-inference-codec = { version = "0.4.0", path = "oi-kit-inference-codec", default-features = false }
 oi-kit-inference-media = { version = "0.3.0", path = "oi-kit-inference-media", default-features = false }
 oi-kit-inference-evaluation = { version = "0.4.0", path = "oi-kit-inference-evaluation" }
+oi-kit-inference-backend-rocm = { version = "0.1.0", path = "oi-kit-inference-backend-rocm" }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

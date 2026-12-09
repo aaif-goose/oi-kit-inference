@@ -40,6 +40,8 @@ Candle CPU on macOS, Linux and Windows installs with
 It requires Rust 1.95.0 or newer and runs independently of the MLX DLLs.
 For Candle Metal on macOS or Candle CUDA on a supported NVIDIA host, select
 `candle-metal` or `candle-cuda`, respectively.
+ROCm on Linux with an AMD GPU installs with
+`cargo install --locked oi-kit-inference-cli --no-default-features --features rocm`.
 
 ## OpenAI-compatible chat server
 
@@ -258,7 +260,8 @@ the CLI uses the system temporary directory. The loader creates the cache
 directory when it first needs a prepared file. Set both
 `--prepared-cache-dir` and `--prepared-cache-bytes` to override the policy.
 
-MLX defaults to a discovered GPU, then CPU. Candle defaults to CPU. Pin a
+MLX defaults to a discovered GPU, then CPU. Candle defaults to CPU. ROCm
+defaults to `gpu:0`. Pin a
 device and select a sampling policy with command-line options:
 
 ```sh
@@ -280,7 +283,8 @@ On supported CUDA hosts, disabling the default features and enabling `cuda`
 replaces the default Metal/Accelerate backend selection instead of combining
 native backends.
 
-The executable requires the `mlx` or `candle` feature. Both backends require Rust 1.95.0 or newer.
+The executable requires the `mlx`, `candle` or `rocm` feature. Every backend requires Rust
+1.95.0 or newer.
 To run a model on Candle CPU:
 
 ```sh
@@ -289,7 +293,10 @@ cargo run -p oi-kit-inference-cli --no-default-features --features candle -- \
 ```
 
 Add `candle-metal` or `candle-cuda` to use `--device metal:0` or `--device cuda:0`
-on a supported host. With both backends enabled, the text CLI defaults to MLX.
+on a supported host. With several backends enabled, the text CLI defaults to
+MLX, then ROCm if the ROCm runtime loads and the requested GPU (`gpu:0`
+unless `--device gpu:N` is given) is present, then Candle; `--verbose` reports
+why ROCm was passed over. Audio subcommands default to MLX, then Candle.
 Candle external drafts use the target context by default. With `candle-metal`,
 `--device metal:0 --speculative-draft-device cpu` keeps the draft on CPU, and
 `--device cpu --speculative-draft-device metal:0` puts the draft on Metal.
@@ -298,6 +305,19 @@ Use `--features candle,realtime` for the Candle audio subcommands. Add `candle-m
 to select Metal for finite audio tasks and duplex realtime speech.
 In a build with both backends, use `oi-kit-inference audio --backend candle …` to select
 Candle. The `--decisions` command supports Candle and MLX.
+
+To run a model on an AMD GPU through ROCm (the runtime is loaded from
+`ROCM_PATH`, see `oi-kit-inference-backend-rocm/README.md`):
+
+```sh
+ROCM_PATH=/opt/rocm cargo run --release -p oi-kit-inference-cli \
+  --no-default-features --features rocm -- \
+  --backend rocm --device gpu:0 --model /path/to/model.gguf "Tell me about the ocean."
+```
+
+ROCm runs autoregressive text models only: audio subcommands, `serve`, image
+and video inputs, speculative drafting and block-refinement (diffusion)
+decoding, including `--decisions` on such models, are rejected as unsupported.
 
 The `metal` and `cuda` features select MLX accelerators, and `nccl` implies
 `cuda`. A bare `--no-default-features` build omits the executable.
