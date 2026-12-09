@@ -7,7 +7,7 @@ use oi_kit_inference_core::{
 };
 use safemlx::{
     distributed::{self, Backend},
-    DeviceType, Stream,
+    Device, DeviceType, Stream,
 };
 
 type LoadedSession<'a> = oi_kit_inference_runtime::text_session_driver::PreparedTextDriver<
@@ -16,21 +16,36 @@ type LoadedSession<'a> = oi_kit_inference_runtime::text_session_driver::Prepared
 >;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model_dir = std::env::args()
-        .nth(1)
-        .ok_or("usage: pipeline_generate MODEL_DIR")?;
+    let mut args = std::env::args().skip(1);
+    let model_dir = args
+        .next()
+        .ok_or("usage: pipeline_generate MODEL_DIR [TENSOR_RANKS_PER_STAGE]")?;
+    let tensor_width = args
+        .next()
+        .map(|value| value.parse::<std::num::NonZeroUsize>())
+        .transpose()?
+        .unwrap_or(std::num::NonZeroUsize::MIN)
+        .get();
     let group = distributed::init(true, Backend::Ring)?;
     let local_index = std::env::var("LOCAL_RANK")
         .ok()
         .and_then(|rank| rank.parse().ok())
         .unwrap_or(0);
+    if !group.size().is_multiple_of(tensor_width) {
+        return Err("Ring size must be divisible by the number of tensor ranks per stage".into());
+    }
     let topology = oi_kit_inference_core::ParallelRankTopology::new(
-        oi_kit_inference_core::ParallelTopology::new(1, group.size(), 1, 1)?,
+        oi_kit_inference_core::ParallelTopology::new(
+            tensor_width,
+            group.size() / tensor_width,
+            1,
+            1,
+        )?,
         group.rank(),
     )?;
     let device = DeviceAssignment::new(DeviceType::Gpu, local_index);
     let stream = Stream::new_with_device(&device.device()?);
-    let weights_stream = Stream::new_with_device(&device.device()?);
+    let weights_stream = Stream::new_with_device(&Device::new(DeviceType::Cpu, 0));
     let backend =
         oi_kit_inference_backend_mlx::native::distributed_backend(&stream, &weights_stream, &group);
     let parallel = oi_kit_inference_runtime::ParallelLoadRequest::new(

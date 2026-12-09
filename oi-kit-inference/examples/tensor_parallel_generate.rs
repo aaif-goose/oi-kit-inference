@@ -7,7 +7,7 @@ use oi_kit_inference_core::{
 };
 use safemlx::{
     distributed::{self, Backend},
-    DeviceType, Stream,
+    Device, DeviceType, Stream,
 };
 
 type LoadedSession<'a> = oi_kit_inference_runtime::text_session_driver::PreparedTextDriver<
@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let device = DeviceAssignment::new(DeviceType::Gpu, local_index);
     let stream = Stream::new_with_device(&device.device()?);
-    let weights_stream = Stream::new_with_device(&device.device()?);
+    let weights_stream = Stream::new_with_device(&Device::new(DeviceType::Cpu, 0));
     let backend =
         oi_kit_inference_backend_mlx::native::distributed_backend(&stream, &weights_stream, &group);
     let parallel = oi_kit_inference_runtime::ParallelLoadRequest::new(
