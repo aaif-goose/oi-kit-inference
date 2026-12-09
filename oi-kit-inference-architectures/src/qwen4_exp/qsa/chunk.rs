@@ -30,15 +30,17 @@ pub(super) struct LaneQueries<'a, T> {
 ///
 /// One history tile is read at a time and scored for every query that sees
 /// into it. With the optional [`Tensor::topk_rows_within`] and
-/// [`Tensor::checked_ascending_rows`], each query carries at most its block
-/// budget of candidates from tile to tile, and the assembled result is
-/// validated on the device; there, block position rows out of position order
-/// fail as malformed even where [`select_positions`] would sort them. A
-/// query that does not see more than its budget keeps every visible block
-/// and needs no scores. Before a tile is ranked one host read bounds the
-/// magnitude of its scores; a tile whose scores could be non-finite, or a
-/// mechanism that returns `None`, selects the lane through
+/// [`Tensor::checked_ascending_rows`], announced by
+/// [`Tensor::supports_batched_row_selection`], each query carries at most
+/// its block budget of candidates from tile to tile, and the assembled
+/// result is validated on the device; there, block position rows out of
+/// position order fail as malformed even where [`select_positions`] would
+/// sort them. A query that does not see more than its budget keeps every
+/// visible block and needs no scores. Before a tile is ranked one host read
+/// bounds the magnitude of its scores; a tile whose scores could be
+/// non-finite, or a mechanism that returns `None`, selects the lane through
 /// [`select_positions_within`] instead, which checks every visible score.
+/// Without the announcement the lane goes there directly.
 pub(super) fn select_lane<B, K, P>(
     spec: QsaSelectionSpec,
     lane: LaneQueries<'_, B::Tensor>,
@@ -61,7 +63,9 @@ where
         return Err(QsaError::Geometry);
     }
     let mechanisms = C::ABS.union(C::BROADCAST_TO).union(C::SCATTER_LAST_AXIS);
-    if B::Tensor::supports_row_selection(context) && B::OPERATOR_CAPABILITIES.contains(mechanisms) {
+    if B::Tensor::supports_batched_row_selection(context)
+        && B::OPERATOR_CAPABILITIES.contains(mechanisms)
+    {
         if let Some(selected) = select_on_device(spec, &lane, keys, positions, context)? {
             return Ok(selected);
         }
