@@ -1,7 +1,6 @@
 """Pinned, independent context/refinement fixtures for released DiffusionGemma."""
 
 import argparse
-import hashlib
 import importlib.metadata
 import json
 import pathlib
@@ -18,11 +17,12 @@ CASES = [([2, 100, 200], [101, 211]), ([17], [421, 653]), ([31, 29], [1019, 2047
 
 def load_quantized_text(model, path):
     """Independent GGML dequantization into the reference library's shared weights."""
-    import gguf
+    from gguf_fp32_reference import decode_fp32, open_pinned_gguf
+
+    decoder_version = importlib.metadata.version("gguf")
+    if decoder_version != "0.19.0":
+        raise ValueError(f"expected gguf 0.19.0, got {decoder_version}")
     digest = "24523b6c833c9ce9f5f34f9b333ab1517d73d6f1e76a103645353114c8028bc5"
-    with path.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != digest:
-            raise ValueError("GGUF does not match the pinned Q4_K_M release")
     names = {
         "attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj",
         "attn_v": "self_attn.v_proj", "attn_output": "self_attn.o_proj",
@@ -39,7 +39,7 @@ def load_quantized_text(model, path):
                "ffn_down_exps.scale": "router.per_expert_scale"}
     state = model.state_dict()
     count = 0
-    for tensor in gguf.GGUFReader(str(path)).tensors:
+    for tensor in open_pinned_gguf(path, digest).tensors:
         name = tensor.name
         if name == "rope_freqs.weight":
             continue
@@ -60,15 +60,15 @@ def load_quantized_text(model, path):
             target = {"token_embd.weight": "model.decoder.embed_tokens.weight",
                       "output_norm.weight": "model.decoder.norm.weight",
                       "output.weight": "lm_head.weight"}[name]
-        value = gguf.dequantize(tensor.data, tensor.tensor_type)
+        value = decode_fp32(tensor)
         if tuple(value.shape) != tuple(state[target].shape):
             raise ValueError(f"{name}: {value.shape} differs from {target}: {state[target].shape}")
-        state[target].copy_(torch.from_numpy(value.copy()))
+        state[target].copy_(torch.from_numpy(value))
         count += 1
     print(f"independently dequantized {count} GGUF parameters", flush=True)
     return {"repository": "unsloth/diffusiongemma-26B-A4B-it-GGUF",
             "revision": "f4183a2c7a354128d02545752303c4354d165bf0", "sha256": digest,
-            "decoder": "gguf", "decoder_version": importlib.metadata.version("gguf")}
+            "decoder": "gguf", "decoder_version": decoder_version}
 
 
 def main():
