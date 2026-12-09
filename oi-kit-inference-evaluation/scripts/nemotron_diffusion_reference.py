@@ -50,16 +50,16 @@ def main():
     if args.gguf:
         import gguf
         import numpy as np
+        from gguf_fp32_reference import decode_fp32, open_pinned_gguf
         records=json.loads((Path(__file__).resolve().parents[2]/"oi-kit-inference-architectures/tests/fixtures/nemotron_labs_diffusion/conversions.json").read_text())
         record=next(item for item in records if item.get("format")=="gguf" and item["weight_files"][0]["rfilename"]==args.gguf.name)
         artifact=record["weight_files"][0]
         assert args.gguf.stat().st_size==artifact["size"]
-        assert hashlib.file_digest(args.gguf.open("rb"),"sha256").hexdigest()==artifact["lfs"]["sha256"]
         base_manifest=json.loads((args.checkpoint/"manifest.json").read_text())
         assert base_manifest["id"]==record["base_repository"] and base_manifest["sha"]==record["base_revision"]
         library=Path(gguf.__file__).resolve().parent
         assert hashlib.sha256((library/"quants.py").read_bytes()).hexdigest()==record["reference_quants_sha256"]
-        reader=gguf.GGUFReader(str(args.gguf))
+        reader = open_pinned_gguf(args.gguf, artifact["lfs"]["sha256"])
         fields={"attn_q":"self_attn.q_proj","attn_k":"self_attn.k_proj","attn_v":"self_attn.v_proj","attn_output":"self_attn.o_proj","attn_norm":"input_layernorm","ffn_norm":"post_attention_layernorm","ffn_gate":"mlp.gate_proj","ffn_up":"mlp.up_proj","ffn_down":"mlp.down_proj"}
         weights={}
         for tensor in reader.tensors:
@@ -71,7 +71,7 @@ def main():
                 target=f"encoder.layers.{index}.{fields[field]}.weight"
             else:
                 target={"token_embd.weight":"encoder.embed_tokens.weight","output_norm.weight":"encoder.norm.weight","output.weight":"diffusion_head.weight"}[name]
-            decoded=gguf.dequantize(tensor.data,tensor.tensor_type).reshape(tuple(reversed(tensor.shape))).astype(np.float32,copy=False)
+            decoded = decode_fp32(tensor)
             if record["rotary_pairing"]=="adjacent_pairs" and target.endswith(("self_attn.q_proj.weight","self_attn.k_proj.weight")):
                 heads=config.num_attention_heads if target.endswith("q_proj.weight") else config.num_key_value_heads
                 decoded=decoded.reshape(heads,config.head_dim//2,2,config.hidden_size).transpose(0,2,1,3).reshape(decoded.shape)

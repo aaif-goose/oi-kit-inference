@@ -198,9 +198,11 @@ must account for the actual materialization strategy, including any replicas.
 
 Verify supported checkpoint layouts through family-level acceptance against a pinned
 independent reference: compare prefill score rows and several cached decode steps,
-including generated token IDs. Quantized comparisons execute the same encoded
-artifact; BF16 differences are a separate measurement. Include representative
-media and assistant inputs where applicable. Keep checkpoint payloads and generated
+including generated token IDs. Both sides of a quantized comparison use the same
+encoded artifact. Follow the [GGUF numerical reference](#gguf-numerical-reference)
+policy for conversions. Measure differences from the original BF16 checkpoint
+separately. Include representative media and assistant inputs where applicable.
+Keep checkpoint payloads and generated
 traces outside the tracked tree. Retain compact manifests, reference runners and
 reproducible commands, revisions, tolerances and measured results.
 
@@ -310,6 +312,41 @@ maintain. Test count and passing-result volume are not measures of completeness.
 - Compiler types, visibility, manifests and feature-gated checks enforce API and
   ownership boundaries. Do not add behavioral assertions for properties already
   established by those mechanisms.
+
+### GGUF numerical reference
+
+Prefer an independent FP32 run of the **exact published GGUF** for numerical
+acceptance of official and unofficial conversions. Run the pinned publisher's
+model equations (or their pinned Transformers implementation) on CPU with dense
+FP32 weights and activations, in evaluation mode with eager operators.
+
+1. Pin the GGUF repository, revision and SHA-256 of each file, the independent
+   decoder, the model implementation and the configuration used by the conversion.
+   A Transformers dense GGUF loader is suitable when it supports every tensor
+   encoding and converter transform in that artifact. Explicitly select dense
+   dequantization and FP32 on versions that also support packed inference.
+2. For custom layouts, use the [shared GGUF reader and FP32 decoder](oi-kit-inference-evaluation/scripts/gguf_fp32_reference.py).
+   Open each shard with `open_pinned_gguf(path, sha256)` and pass each weight to
+   `decode_fp32(tensor)`. The family runner maps names, reverses converter
+   transforms and checks destination shapes. Account for all executed parameters,
+   including shared weights and quantization companions, so that loading an
+   upstream model cannot silently leave original weights in the reference.
+   [DiffusionGemma](oi-kit-inference-evaluation/scripts/diffusion_gemma_reference.py)
+   shows shared weights and retained state. [Nemotron](oi-kit-inference-evaluation/scripts/nemotron_diffusion_reference.py)
+   shows a converter-specific Q/K permutation and strict parameter loading.
+3. Use identical prompt and continuation IDs on both sides. For causal models,
+   reuse `run_sequence` from the [reference driver](validation/reference_runner.py)
+   with the loaded FP32 model, or point the driver at an off-tree dense checkpoint
+   with `--device cpu --dtype float32 --attn-implementation eager`. It replays
+   the probe's teacher-forced tokens through the cache and records full-vocabulary
+   prefill and decode score rows and greedy IDs. Record the runtime versions, precision,
+   inputs, tolerances and measured results. If the dense run exceeds available
+   resources or the decoder lacks an encoding, report the exact validation gap.
+
+Run llama.cpp CPU, Metal or other backend comparisons **only when the user
+specifically requests llama.cpp interoperability**. Label the results as
+interoperability with the pinned build and backend. Such measurements do not
+establish independent FP32 numerical acceptance.
 
 ### Temporary investigation
 
