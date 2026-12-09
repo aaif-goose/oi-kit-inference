@@ -1,4 +1,10 @@
 //! OpenAI-compatible text chat over local checkpoints.
+// A build whose only backend is ROCm refuses to serve, so the server's
+// code is compiled but never reached there.
+#![cfg_attr(
+    not(any(feature = "mlx", feature = "candle")),
+    allow(dead_code, unused_imports, unused_macros, unused_variables)
+)]
 mod catalog;
 mod response_format;
 mod tools;
@@ -313,6 +319,9 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
         ),
         #[cfg(not(feature = "candle"))]
         CliBackend::Candle => anyhow::bail!("this build does not enable the Candle backend"),
+        CliBackend::Rocm => {
+            anyhow::bail!("the ROCm backend does not serve chat completions; use the text command")
+        }
     }
 }
 

@@ -1,0 +1,33 @@
+[package]
+publish = ["crates-io"]
+name = "saferocm-sys"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+description = "Runtime-loaded raw bindings for the AMD ROCm HIP runtime, hipRTC and hipBLASLt"
+repository.workspace = true
+keywords = ["rocm", "hip", "amd", "gpu"]
+categories.workspace = true
+license.workspace = true
+documentation = "https://docs.rs/saferocm-sys"
+readme = "README.md"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[features]
+# Regenerates the bindings from ROCm headers instead of using the checked-in
+# files. Requires libclang and the ROCm headers; see README.md.
+generate-bindings = ["dep:bindgen"]
+
+[dependencies]
+libloading = "0.8"
+
+[build-dependencies]
+bindgen = { workspace = true, optional = true }
+
+# The raw generated ROCm bindings and the dynamic loader require the
+# crate-local unsafe-code exception.
+[lints]

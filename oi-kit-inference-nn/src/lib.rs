@@ -2537,6 +2537,23 @@ pub trait RotaryOperator<T: Tensor>: Clone + Debug + Parameterized<T> {
         }
         T::concatenate(&pieces, -1, context)
     }
+
+    /// Rotates queries and keys over their complete final axes at the same
+    /// positions: `(forward_subspace(queries, Full), forward_subspace(keys,
+    /// Full))`. A backend may rotate both in one operation; each output
+    /// keeps the arithmetic and rounding of its own rotation.
+    fn forward_pair(
+        &mut self,
+        queries: &T,
+        keys: &T,
+        position: RotaryPosition<'_, T>,
+        context: &T::Context,
+    ) -> Result<(T, T), Error> {
+        Ok((
+            self.forward_subspace(queries, RotarySubspace::Full, position, context)?,
+            self.forward_subspace(keys, RotarySubspace::Full, position, context)?,
+        ))
+    }
 }
 
 /// Final-axis feature range selected for rotary position encoding.
@@ -5971,6 +5988,45 @@ pub trait NeuralBackend: Sized + 'static {
     ) -> Result<Self::Tensor, Error> {
         arithmetic::ordered_f32::unit_rms::<Self>(input, epsilon, context)
     }
+    /// Applies several projections to one common input and returns their
+    /// outputs in order. Each output equals `projection.forward(input)`, with
+    /// that projection's own arithmetic and rounding; a backend may run the
+    /// projections together but must not change any output value beyond the
+    /// summation order the projection contract already leaves open. The
+    /// default projects the first two through `LinearOperator::forward_pair`
+    /// and each further one through its own forward.
+    fn project_shared_input(
+        projections: &mut [&mut Self::Linear],
+        input: &Self::Tensor,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Vec<Self::Tensor>, Error> {
+        let mut outputs = Vec::with_capacity(projections.len());
+        let rest = match projections {
+            [first, second, rest @ ..] => {
+                let (first, second) = first.forward_pair(second, input, context)?;
+                outputs.extend([first, second]);
+                rest
+            }
+            rest => rest,
+        };
+        for projection in rest {
+            outputs.push(projection.forward(input, context)?);
+        }
+        Ok(outputs)
+    }
+    /// Adds a projected branch to a residual stream:
+    /// `residual.add(projection.forward(input))`. The projection is rounded
+    /// to its output type before the addition, which rounds once, so a
+    /// backend that fuses the addition into the projection keeps both
+    /// rounding points; only the projection's summation order stays open.
+    fn project_residual(
+        projection: &mut Self::Linear,
+        input: &Self::Tensor,
+        residual: &Self::Tensor,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Self::Tensor, Error> {
+        residual.add(&projection.forward(input, context)?, context)
+    }
     /// Applies two linear projections to a common input and combines them with
     /// the selected gated-product equation.
     fn project_gated_product(
@@ -5982,6 +6038,23 @@ pub trait NeuralBackend: Sized + 'static {
     ) -> Result<Self::Tensor, Error> {
         let gate = gate.forward(input, context)?;
         let up = up.forward(input, context)?;
+        Self::gated_product(gate, up, policy, context)
+    }
+
+    /// Applies the separate gate and up projections of a dense gated MLP to
+    /// a common input and combines them with the selected gated-product
+    /// equation, `gated_product` of `gate.forward_pair(up, input)`.
+    /// Each projection is rounded to its output type before the gated
+    /// product, so a backend that runs the three steps together keeps those
+    /// rounding points; only the projections' summation order stays open.
+    fn project_split_gated_product(
+        gate: &mut Self::Linear,
+        up: &mut Self::Linear,
+        input: &Self::Tensor,
+        policy: GatedProductPolicy,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Self::Tensor, Error> {
+        let (gate, up) = gate.forward_pair(up, input, context)?;
         Self::gated_product(gate, up, policy, context)
     }
 

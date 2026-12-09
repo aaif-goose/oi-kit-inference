@@ -1984,16 +1984,20 @@ impl<B: NeuralBackend> Attention<B> {
                 .transpose_axes(&[0, 2, 1, 3], context)
         };
         let (mut query, mut key, value) = match &mut self.input_projection {
-            AttentionInputProjection::ExternalValue { query, key } => (
-                query.forward(hidden, context)?,
-                key.forward(hidden, context)?,
-                external_value.ok_or_else(|| {
-                    Error::backend("attention requires a provider-projected value")
-                })?,
-            ),
+            AttentionInputProjection::ExternalValue { query, key } => {
+                let [query, key] = shared_projections::<B, 2>(&mut [query, key], hidden, context)?;
+                (
+                    query,
+                    key,
+                    external_value.ok_or_else(|| {
+                        Error::backend("attention requires a provider-projected value")
+                    })?,
+                )
+            }
             AttentionInputProjection::Split { query, key, value } => {
-                let (query, key) = query.forward_pair(key, hidden, context)?;
-                (query, key, value.forward(hidden, context)?)
+                let [query, key, value] =
+                    shared_projections::<B, 3>(&mut [query, key, value], hidden, context)?;
+                (query, key, value)
             }
             AttentionInputProjection::Fused(fused) => {
                 let projected = fused.projection.forward(hidden, context)?;
@@ -2103,6 +2107,13 @@ impl<B: NeuralBackend> Attention<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<(B::Tensor, B::Tensor), Error> {
         let (queries, keys) = match &mut self.rotary {
+            Some(rotary)
+                if full_rotary(&queries, self.rotary_pair_dimensions)
+                    && full_rotary(&keys, self.rotary_pair_dimensions) =>
+            {
+                let position = rotary_position.unwrap_or(RotaryPosition::Offset(offset));
+                rotary.forward_pair(&queries, &keys, position, context)?
+            }
             Some(rotary) => {
                 let position = rotary_position.unwrap_or(RotaryPosition::Offset(offset));
                 (
@@ -2444,6 +2455,26 @@ impl<B: NeuralBackend> Attention<B> {
     }
 }
 
+/// Projects one input through `N` projections with
+/// [`NeuralBackend::project_shared_input`].
+fn shared_projections<B: NeuralBackend, const N: usize>(
+    projections: &mut [&mut B::Linear; N],
+    input: &B::Tensor,
+    context: &<B::Tensor as Tensor>::Context,
+) -> Result<[B::Tensor; N], Error> {
+    B::project_shared_input(projections, input, context)?
+        .try_into()
+        .map_err(|_| Error::backend("shared-input projection returned a different output count"))
+}
+
+/// Whether [`paired_rotary`] rotates the complete final axis of `input`.
+fn full_rotary<T: Tensor>(input: &T, dimensions: i32) -> bool {
+    input
+        .shape()
+        .last()
+        .is_some_and(|&head| dimensions == 0 || dimensions == head)
+}
+
 fn paired_rotary<T: Tensor, R: RotaryOperator<T>>(
     rotary: &mut R,
     input: &T,
@@ -2582,7 +2613,9 @@ impl<B: NeuralBackend> Mlp<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
         let (gate, up) = match &mut self.input_projection {
-            GatedInputProjection::Split { gate, up } => gate.forward_pair(up, input, context)?,
+            GatedInputProjection::Split { gate, up } => {
+                return B::project_split_gated_product(gate, up, input, self.policy, context);
+            }
             GatedInputProjection::Fused(fused) => {
                 let projected = fused.projection.forward(input, context)?;
                 let mut components = fused.layout.split(&projected, context)?.into_iter();
@@ -2668,6 +2701,26 @@ pub trait DecoderProjectionOperator<B: NeuralBackend>:
     ) -> Result<B::Tensor, Error> {
         self.forward_feed_forward(input, context)
     }
+
+    /// Adds the replicated, unobserved feed-forward contribution to
+    /// `residual`: `residual.add(output)` with `output` from
+    /// [`Self::forward_feed_forward_observed`] without instrumentation.
+    /// Implementations may fuse the addition into their output projection
+    /// through [`NeuralBackend::project_residual`], which keeps the rounding
+    /// of the output before the addition.
+    fn forward_feed_forward_residual(
+        &mut self,
+        input: &B::Tensor,
+        residual: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error> {
+        let output = self.forward_feed_forward_observed(
+            input,
+            context,
+            &mut ComponentInstrumentation::disabled(),
+        )?;
+        residual.add(&output, context)
+    }
 }
 
 /// Additive feed-forward execution for tensor-parallel realizations.
@@ -2702,6 +2755,15 @@ impl<B: NeuralBackend> DecoderProjectionOperator<B> for Mlp<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
         self.forward(input, context)
+    }
+    fn forward_feed_forward_residual(
+        &mut self,
+        input: &B::Tensor,
+        residual: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error> {
+        let hidden = self.hidden(input, context)?;
+        B::project_residual(&mut self.down, &hidden, residual, context)
     }
     fn forward_feed_forward_observed(
         &mut self,
@@ -2982,6 +3044,19 @@ impl<B: NeuralBackend, F> TransformerBlock<B, F> {
     }
 }
 
+/// Which operations of one layer invocation may run fused through the
+/// backend's entry points, decided once per invocation: an entry point may
+/// only replace a composition whose intermediates nothing can observe or
+/// change (no observer, and no adapter, partition or extra norm between
+/// the operations).
+#[derive(Clone, Copy, Debug)]
+struct LayerFusion {
+    /// The attention output projection and its residual sum.
+    attention_residual: bool,
+    /// The ordinary feed-forward block and its residual sum.
+    feed_forward_residual: bool,
+}
+
 impl<B, F> TransformerBlockBody<B, F>
 where
     B: NeuralBackend,
@@ -3001,6 +3076,7 @@ where
         state: &mut D,
         values: V,
         feed_forward: H,
+        ordinary_feed_forward: bool,
     ) -> Result<B::Tensor, Error>
     where
         C: AttentionCache<B::Tensor>,
@@ -3019,6 +3095,15 @@ where
             &mut ComponentInstrumentation<'_, B::Tensor>,
         ) -> Result<B::Tensor, Error>,
     {
+        let fusion = LayerFusion {
+            attention_residual: !instrumentation.enabled()
+                && output_adapter.is_none()
+                && parallel.is_none()
+                && self.attention_output_norm.is_none(),
+            feed_forward_residual: ordinary_feed_forward
+                && !instrumentation.enabled()
+                && self.feed_forward_output_norm.is_none(),
+        };
         let normalized = self.input_norm.forward(input.hidden, context)?;
         let normalized = instrumentation.apply("attention.input", normalized)?;
         let value = values(&mut self.mlp, &normalized, state, context, instrumentation)?;
@@ -3041,48 +3126,62 @@ where
             context,
         )?;
         let attended = instrumentation.apply("attention.channels", attended)?;
-        let attention = instrumentation.project::<B>(
-            "attention.write_input",
-            &mut self.self_attention.output,
-            &attended,
-            parallel,
-            context,
-        )?;
-        let attention = match output_adapter {
-            Some(adapter) => {
-                let element = attention.element_type().ok_or_else(|| {
-                    Error::backend("unknown base projection precision for low-rank delta")
-                })?;
-                let combined =
-                    attention.add(&adapter.forward(&attended, parallel, context)?, context)?;
-                // PEFT adds in the adapter's promoted precision and restores the
-                // base output type once, after the complete additive update.
-                if combined.element_type() == Some(element) {
-                    combined
-                } else {
-                    combined.cast_float(element, context)?
+        let hidden = if fusion.attention_residual {
+            B::project_residual(
+                &mut self.self_attention.output,
+                &attended,
+                input.hidden,
+                context,
+            )?
+        } else {
+            let attention = instrumentation.project::<B>(
+                "attention.write_input",
+                &mut self.self_attention.output,
+                &attended,
+                parallel,
+                context,
+            )?;
+            let attention = match output_adapter {
+                Some(adapter) => {
+                    let element = attention.element_type().ok_or_else(|| {
+                        Error::backend("unknown base projection precision for low-rank delta")
+                    })?;
+                    let combined =
+                        attention.add(&adapter.forward(&attended, parallel, context)?, context)?;
+                    // PEFT adds in the adapter's promoted precision and restores the
+                    // base output type once, after the complete additive update.
+                    if combined.element_type() == Some(element) {
+                        combined
+                    } else {
+                        combined.cast_float(element, context)?
+                    }
                 }
-            }
-            None => attention,
+                None => attention,
+            };
+            let attention = instrumentation.apply("attention.write", attention)?;
+            let attention = match &mut self.attention_output_norm {
+                Some(norm) => norm.forward(&attention, context)?,
+                None => attention,
+            };
+            let attention = instrumentation.apply("attention.output", attention)?;
+            input.hidden.add(&attention, context)?
         };
-        let attention = instrumentation.apply("attention.write", attention)?;
-        let attention = match &mut self.attention_output_norm {
-            Some(norm) => norm.forward(&attention, context)?,
-            None => attention,
-        };
-        let attention = instrumentation.apply("attention.output", attention)?;
-        let hidden = input.hidden.add(&attention, context)?;
         let hidden = instrumentation.apply("attention.residual", hidden)?;
         let normalized = self.post_attention_norm.forward(&hidden, context)?;
         let normalized = instrumentation.apply("feed_forward.input", normalized)?;
-        let mlp = feed_forward(&mut self.mlp, &normalized, state, context, instrumentation)?;
-        let mlp = instrumentation.apply("feed_forward.write", mlp)?;
-        let mlp = match &mut self.feed_forward_output_norm {
-            Some(norm) => norm.forward(&mlp, context)?,
-            None => mlp,
+        let hidden = if fusion.feed_forward_residual {
+            self.mlp
+                .forward_feed_forward_residual(&normalized, &hidden, context)?
+        } else {
+            let mlp = feed_forward(&mut self.mlp, &normalized, state, context, instrumentation)?;
+            let mlp = instrumentation.apply("feed_forward.write", mlp)?;
+            let mlp = match &mut self.feed_forward_output_norm {
+                Some(norm) => norm.forward(&mlp, context)?,
+                None => mlp,
+            };
+            let mlp = instrumentation.apply(self.mlp.residual_observation(), mlp)?;
+            instrumentation.apply("feed_forward.residual", hidden.add(&mlp, context)?)?
         };
-        let mlp = instrumentation.apply(self.mlp.residual_observation(), mlp)?;
-        let hidden = instrumentation.apply("feed_forward.residual", hidden.add(&mlp, context)?)?;
         match output_norm {
             Some(norm) => norm.forward(&hidden, context),
             None => Ok(hidden),
@@ -3115,6 +3214,7 @@ where
             |policy, input, _, context, instrumentation| {
                 policy.forward_feed_forward_observed(input, context, instrumentation)
             },
+            true,
         )
     }
 
@@ -3140,6 +3240,7 @@ where
             |policy, input, _, context, instrumentation| {
                 policy.forward_feed_forward_observed(input, context, instrumentation)
             },
+            true,
         )
     }
 
@@ -3178,6 +3279,7 @@ where
                 ),
                 None => policy.forward_feed_forward_observed(input, context, instrumentation),
             },
+            parallel.is_none(),
         )
     }
 
@@ -3203,6 +3305,7 @@ where
             &mut (),
             |policy, input, _, context, _| policy.project_values(input, context),
             |policy, input, _, context, _| feed_forward(policy, input, context),
+            false,
         )
     }
 
@@ -3259,6 +3362,7 @@ where
                     instrumentation,
                 )
             },
+            false,
         )
     }
 
@@ -3285,6 +3389,7 @@ where
             &mut (),
             |policy, input, _, context, _| policy.project_values(input, context),
             |policy, input, _, context, _| feed_forward(policy, input, context),
+            false,
         )
     }
 
@@ -3319,6 +3424,7 @@ where
             |policy, input, provider, context, _| {
                 policy.forward_with_provider(layer, input, pass, provider, context)
             },
+            false,
         )
     }
 
@@ -3372,6 +3478,7 @@ where
                     points.clone(),
                 )
             },
+            false,
         )
     }
 
@@ -3409,6 +3516,7 @@ where
                 policy
                     .forward_parallel_with_provider(layer, input, pass, provider, parallel, context)
             },
+            false,
         )
     }
 
@@ -3464,6 +3572,7 @@ where
                     points.clone(),
                 )
             },
+            false,
         )
     }
 }
@@ -6636,10 +6745,13 @@ where
             return norm.forward(hidden, context);
         };
         let index = self.schedule.operation(address.index())?.layer();
-        let path = format!("{}.layers.{}", self.args.parameter_root(), index);
         let cache = state
             .layer(self.geometry.state_index(index)?)
             .map_err(Error::backend)?;
+        if hidden.dim(1) == 1 && observer.is_noop() {
+            return body.forward(None, forward.attention_input(hidden, cache), context);
+        }
+        let path = format!("{}.layers.{}", self.args.parameter_root(), index);
         let mut observer = oi_kit_inference_runtime::BorrowedActivationObserver(observer);
         body.forward_observed(
             None,

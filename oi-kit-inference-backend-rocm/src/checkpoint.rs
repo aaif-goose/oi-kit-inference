@@ -1,0 +1,955 @@
+//! Checkpoint parameters materialized on a ROCm device.
+//!
+//! Encoded bytes are copied into the device's pinned staging pool and their
+//! upload is enqueued on the materialization context's stream; nothing waits
+//! for the upload. The host blocks only while the staging pool is at its cap
+//! (flow control that bounds pinned memory), so a source lease is released
+//! as soon as its bytes are staged. Work on another stream that reads a
+//! materialized weight must be ordered after the weight's upload.
+//!
+//! SafeTensors and dense GGUF tensors keep their stored dtype. Block-quantized
+//! GGUF tensors are kept packed in the formats this backend has device
+//! kernels for, and refused as `Unsupported` in the others while their
+//! sources are validated (see `quantized`); recipes over such blocks are
+//! rejected, because their operations address packed bytes. Recipes over
+//! dense sources run on the device, except the scaled FP8 decode, F32
+//! scaling and negative logarithm, whose validation needs host values.
+
+use oi_kit_inference_checkpoint::{
+    lowering::WeightLoweringDescriptor,
+    recipe::{DerivedWeightRecipe, RecipeCatalog, RecipeDtype},
+    store::{CheckpointLease, CheckpointSource, EncodedTensorLease, StoreError, TensorSelection},
+    Endian, GgmlType, LinearFormat, SourceTensorEncoding, StoredDtype,
+};
+use oi_kit_inference_core::{
+    checkpoint_mechanisms::{
+        bounded_quantization::BoundedQuantizationBackend,
+        recipe_execution::{self, RecipeExecution},
+        CheckpointParameterBackend, ExactParameterMaterializer, ParameterBindingTarget,
+        ParameterReadInput, ParameterReadScope,
+    },
+    residency::parameter_binding::WeightBinding,
+    BackendFailure,
+};
+use oi_kit_inference_nn::{Error, Index, ParameterStorageLayout, Tensor};
+use saferocm::{Array, BinaryOp, DType, Scalar};
+
+use crate::{
+    error::{invalid, unsupported},
+    quantized::{decodes, load_blocks, refuse_blocks},
+    tensor::{dims, native, wrap},
+    RocmContext, RocmNeuralBackend, RocmTensor,
+};
+
+/// The device dtype holding values of a checkpoint scalar type. Encoded
+/// 8-bit floats and packed F4 pairs are kept as their bytes.
+fn native_dtype(dtype: &RecipeDtype) -> Result<DType, Error> {
+    match dtype {
+        RecipeDtype::F16 => Ok(DType::F16),
+        RecipeDtype::BF16 => Ok(DType::BF16),
+        RecipeDtype::F32 => Ok(DType::F32),
+        RecipeDtype::F64 => Ok(DType::F64),
+        RecipeDtype::I16 => Ok(DType::I16),
+        RecipeDtype::I32 => Ok(DType::I32),
+        RecipeDtype::I64 => Ok(DType::I64),
+        RecipeDtype::U8 | RecipeDtype::F8E4M3 | RecipeDtype::F8E8M0 | RecipeDtype::F4 => {
+            Ok(DType::U8)
+        }
+        RecipeDtype::U32 => Ok(DType::U32),
+        _ => Err(unsupported(format!(
+            "the ROCm backend does not load checkpoint scalar type {dtype:?}"
+        ))),
+    }
+}
+
+fn recipe_dtype(dtype: DType) -> Option<RecipeDtype> {
+    Some(match dtype {
+        DType::F16 => RecipeDtype::F16,
+        DType::BF16 => RecipeDtype::BF16,
+        DType::F32 => RecipeDtype::F32,
+        DType::F64 => RecipeDtype::F64,
+        DType::I16 => RecipeDtype::I16,
+        DType::I32 => RecipeDtype::I32,
+        DType::I64 => RecipeDtype::I64,
+        DType::U8 => RecipeDtype::U8,
+        DType::U32 => RecipeDtype::U32,
+        _ => return None,
+    })
+}
+
+fn checked_shape(shape: &[usize]) -> Result<Vec<i32>, Error> {
+    shape
+        .iter()
+        .map(|&dim| {
+            i32::try_from(dim).map_err(|_| invalid(format!("checkpoint extent {dim} exceeds i32")))
+        })
+        .collect()
+}
+
+/// The device dtype and shape holding `len` bytes, the row-major payload of
+/// `shape` elements of `dtype`.
+fn byte_layout(
+    len: usize,
+    dtype: &RecipeDtype,
+    shape: &[usize],
+) -> Result<(DType, Vec<i32>), Error> {
+    if cfg!(target_endian = "big") {
+        return Err(unsupported(
+            "checkpoint byte import requires a little-endian host",
+        ));
+    }
+    let mut shape = checked_shape(shape)?;
+    if *dtype == RecipeDtype::F4 {
+        let last = shape
+            .last_mut()
+            .filter(|width| **width > 0 && **width % 2 == 0)
+            .ok_or_else(|| invalid("F4 source rows require full bytes"))?;
+        *last /= 2;
+    }
+    let native_dtype = native_dtype(dtype)?;
+    let expected = shape.iter().try_fold(native_dtype.size(), |length, &dim| {
+        length.checked_mul(dim as usize)
+    });
+    if expected != Some(len) {
+        return Err(invalid(
+            "checkpoint byte extent differs from its shape and dtype",
+        ));
+    }
+    Ok((native_dtype, shape))
+}
+
+/// A new device tensor holding `bytes`, the row-major payload of `shape`
+/// elements of `dtype`. The upload is enqueued, not awaited.
+fn upload(
+    bytes: &[u8],
+    dtype: &RecipeDtype,
+    shape: &[usize],
+    context: &RocmContext,
+) -> Result<RocmTensor, Error> {
+    let (native_dtype, shape) = byte_layout(bytes.len(), dtype, shape)?;
+    wrap(
+        Array::from_bytes(context.stream(), native_dtype, &dims(&shape)?, bytes),
+        context,
+        "upload checkpoint tensor",
+    )
+}
+
+/// The values of one parameter in page-locked host memory, laid out as the
+/// device array that holds them.
+pub(crate) struct HostParameter {
+    pub(crate) bytes: saferocm::PinnedBuffer,
+    pub(crate) dtype: DType,
+    pub(crate) shape: Vec<i32>,
+    pub(crate) blocks: Option<GgmlType>,
+}
+
+/// Page-locked memory of `len` bytes on `context`'s device.
+fn pinned(len: usize, context: &RocmContext) -> Result<saferocm::PinnedBuffer, Error> {
+    saferocm::PinnedBuffer::new(context.device(), len)
+        .map_err(native(context, "allocate host parameter"))
+}
+
+/// Copies one acquired source selection into page-locked host memory,
+/// GGUF blocks as their packed rows, without touching the device.
+pub(crate) fn host_import(
+    lease: CheckpointLease,
+    context: &RocmContext,
+) -> Result<HostParameter, Error> {
+    use oi_kit_inference_gguf::{ConvertedTensor, DenseDtype};
+    let copy = |source: &[u8], dtype: &RecipeDtype, shape: &[usize]| {
+        let (dtype, shape) = byte_layout(source.len(), dtype, shape)?;
+        let mut bytes = pinned(source.len(), context)?;
+        bytes
+            .as_mut_slice()
+            .map_err(native(context, "write host parameter"))?
+            .copy_from_slice(source);
+        Ok::<_, Error>(HostParameter {
+            bytes,
+            dtype,
+            shape,
+            blocks: None,
+        })
+    };
+    let CheckpointLease::Gguf(lease) = lease else {
+        let bytes = lease
+            .encoded_bytes()
+            .ok_or_else(|| invalid("checkpoint lease did not expose an encoded byte span"))?;
+        return copy(
+            bytes,
+            &lease.metadata().stored_dtype.clone().into(),
+            lease.output_shape(),
+        );
+    };
+    if !lease.selection_is_materialized() {
+        return Err(invalid(
+            "GGUF read did not realize the selected tensor view",
+        ));
+    }
+    let (_, _, converted) = lease
+        .materialize_portable()
+        .map_err(Error::from)?
+        .into_parts();
+    let stored: RecipeDtype = lease.metadata().stored_dtype.clone().into();
+    match converted {
+        ConvertedTensor::Dense(value) => {
+            let dtype = match value.dtype {
+                DenseDtype::F32 => RecipeDtype::F32,
+                DenseDtype::F16 => RecipeDtype::F16,
+                DenseDtype::Bf16 => RecipeDtype::BF16,
+                DenseDtype::I32 => RecipeDtype::I32,
+                other => {
+                    return Err(unsupported(format!(
+                        "the ROCm backend does not load dense GGUF {other:?}"
+                    )))
+                }
+            };
+            let shape = value
+                .shape
+                .iter()
+                .map(|&dim| usize::try_from(dim))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Error::from)?;
+            if shape != lease.output_shape() || dtype != stored {
+                return Err(invalid(
+                    "GGUF parameter differs from its admitted shape or dtype",
+                ));
+            }
+            copy(&value.data, &dtype, &shape)
+        }
+        ConvertedTensor::IQuant(value) => {
+            let packed = value
+                .packed_shape()
+                .map_err(Error::other_source)?
+                .into_iter()
+                .map(usize::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Error::other_source)?;
+            if packed != lease.output_shape() || stored != RecipeDtype::U8 {
+                return Err(invalid(
+                    "GGUF blocks differ from their admitted packed shape",
+                ));
+            }
+            let shape = crate::quantized::packed_host_layout(&value)?;
+            let mut bytes = pinned(value.data.len(), context)?;
+            bytes
+                .as_mut_slice()
+                .map_err(native(context, "write host parameter"))?
+                .copy_from_slice(&value.data);
+            Ok(HostParameter {
+                bytes,
+                dtype: DType::U8,
+                shape,
+                blocks: Some(value.ggml_type),
+            })
+        }
+        _ => Err(unsupported(
+            "the ROCm backend does not load converted affine or MXFP4 GGUF words",
+        )),
+    }
+}
+
+/// Whether a source of `encoding` is GGUF blocks.
+fn is_gguf_blocks(encoding: &SourceTensorEncoding) -> bool {
+    matches!(
+        encoding,
+        SourceTensorEncoding::Gguf { ggml_type, .. }
+            if !matches!(ggml_type, GgmlType::F16 | GgmlType::Bf16 | GgmlType::F32 | GgmlType::I32)
+    )
+}
+
+fn validate_source(encoding: SourceTensorEncoding) -> Result<(), Error> {
+    match encoding {
+        SourceTensorEncoding::Safetensors(dtype) | SourceTensorEncoding::RecipeOutput(dtype) => {
+            native_dtype(&dtype.into()).map(|_| ())
+        }
+        SourceTensorEncoding::Gguf {
+            ggml_type: GgmlType::F16 | GgmlType::Bf16 | GgmlType::F32 | GgmlType::I32,
+            ..
+        } => Ok(()),
+        SourceTensorEncoding::Gguf { ggml_type, endian } if decodes(ggml_type, endian) => Ok(()),
+        SourceTensorEncoding::Gguf { ggml_type, endian } => Err(refuse_blocks(
+            ggml_type,
+            endian,
+            unsupported(format!(
+                "the ROCm backend does not load {encoding:?} checkpoint sources"
+            )),
+        )),
+        encoding => Err(unsupported(format!(
+            "the ROCm backend does not load {encoding:?} checkpoint sources"
+        ))),
+    }
+}
+
+fn preflight_catalog(
+    recipe: &DerivedWeightRecipe,
+    catalog: &(impl RecipeCatalog + ?Sized),
+    encoding: &impl Fn(&str) -> Result<SourceTensorEncoding, StoreError>,
+) -> Result<(), Error> {
+    if !matches!(recipe, DerivedWeightRecipe::Source { .. }) {
+        for key in recipe.source_keys() {
+            if is_gguf_blocks(&encoding(key).map_err(Error::from)?) {
+                return Err(unsupported(
+                    "the ROCm backend loads GGUF blocks only as whole recipe sources",
+                ));
+            }
+        }
+    }
+    recipe_execution::preflight(
+        recipe,
+        catalog,
+        &|node, output| {
+            match node {
+                DerivedWeightRecipe::Source { key, .. } => {
+                    validate_source(encoding(key).map_err(Error::from)?)?;
+                }
+                DerivedWeightRecipe::Reshape { .. }
+                | DerivedWeightRecipe::Transpose { .. }
+                | DerivedWeightRecipe::SubtractOne { .. }
+                | DerivedWeightRecipe::Concatenate { .. }
+                | DerivedWeightRecipe::Stack { .. }
+                | DerivedWeightRecipe::Select { .. } => {}
+                DerivedWeightRecipe::Cast { input, dtype }
+                    if !matches!(
+                        dtype,
+                        RecipeDtype::F4 | RecipeDtype::F8E4M3 | RecipeDtype::F8E8M0
+                    ) =>
+                {
+                    let input = input.infer(catalog).map_err(Error::invalid_input_source)?;
+                    if matches!(
+                        input.dtype(),
+                        RecipeDtype::F4 | RecipeDtype::F8E4M3 | RecipeDtype::F8E8M0
+                    ) {
+                        return Err(unsupported("encoded FP8 values require an exact decoder"));
+                    }
+                }
+                DerivedWeightRecipe::View {
+                    input,
+                    dtype: RecipeDtype::U8 | RecipeDtype::U32,
+                    ..
+                } => {
+                    let input = input.infer(catalog).map_err(Error::invalid_input_source)?;
+                    if !matches!(native_dtype(input.dtype())?, DType::U8 | DType::U32) {
+                        return Err(unsupported(
+                            "byte reinterpretation requires U8 or U32 storage",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(unsupported(
+                        "the ROCm backend does not execute this checkpoint recipe",
+                    ))
+                }
+            }
+            if output.dtype() == &RecipeDtype::F4
+                && (!matches!(node, DerivedWeightRecipe::Source { .. })
+                    || !output.shape().last().is_some_and(|width| width % 2 == 0))
+            {
+                return Err(unsupported(
+                    "F4 requires a byte-aligned source followed by word lowering",
+                ));
+            }
+            native_dtype(output.dtype())?;
+            checked_shape(output.shape()).map(|_| ())
+        },
+        &Error::invalid_input_source,
+        &|_, validate| validate(),
+    )
+}
+
+fn materialize_gguf(
+    lease: &oi_kit_inference_checkpoint::gguf_store::GgufLease,
+    context: &RocmContext,
+) -> Result<RocmTensor, Error> {
+    use oi_kit_inference_gguf::{ConvertedTensor, DenseDtype};
+    if !lease.selection_is_materialized() {
+        return Err(invalid(
+            "GGUF read did not realize the selected tensor view",
+        ));
+    }
+    let (_, _, converted) = lease
+        .materialize_portable()
+        .map_err(Error::from)?
+        .into_parts();
+    let admitted = lease.output_shape();
+    let stored: RecipeDtype = lease.metadata().stored_dtype.clone().into();
+    let shape_of = |shape: Vec<u64>| {
+        shape
+            .into_iter()
+            .map(usize::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Error::from)
+    };
+    match converted {
+        ConvertedTensor::Dense(value) => {
+            let dtype = match value.dtype {
+                DenseDtype::F32 => RecipeDtype::F32,
+                DenseDtype::F16 => RecipeDtype::F16,
+                DenseDtype::Bf16 => RecipeDtype::BF16,
+                DenseDtype::I32 => RecipeDtype::I32,
+                other => {
+                    return Err(unsupported(format!(
+                        "the ROCm backend does not load dense GGUF {other:?}"
+                    )))
+                }
+            };
+            let shape = shape_of(value.shape)?;
+            if shape != admitted || dtype != stored {
+                return Err(invalid(
+                    "GGUF parameter differs from its admitted shape or dtype",
+                ));
+            }
+            upload(&value.data, &dtype, &shape, context)
+        }
+        ConvertedTensor::IQuant(value) => {
+            let packed = shape_of(value.packed_shape().map_err(Error::other_source)?)?;
+            if packed != admitted || stored != RecipeDtype::U8 {
+                return Err(invalid(
+                    "GGUF blocks differ from their admitted packed shape",
+                ));
+            }
+            load_blocks(&value, context)
+        }
+        _ => Err(unsupported(
+            "the ROCm backend does not load converted affine or MXFP4 GGUF words",
+        )),
+    }
+}
+
+/// Uploads one acquired source selection, GGUF blocks as their packed rows.
+fn import(lease: CheckpointLease, context: &RocmContext) -> Result<RocmTensor, Error> {
+    context.check_healthy().map_err(Error::from)?;
+    if let CheckpointLease::Gguf(lease) = lease {
+        return materialize_gguf(&lease, context);
+    }
+    let bytes = lease
+        .encoded_bytes()
+        .ok_or_else(|| invalid("checkpoint lease did not expose an encoded byte span"))?;
+    upload(
+        bytes,
+        &lease.metadata().stored_dtype.clone().into(),
+        lease.output_shape(),
+        context,
+    )
+}
+
+fn reinterpret_bytes(
+    input: &RocmTensor,
+    dtype: &RecipeDtype,
+    shape: &[usize],
+    context: &RocmContext,
+) -> Result<RocmTensor, Error> {
+    let output = native_dtype(dtype)?;
+    let shape = checked_shape(shape)?;
+    let contiguous = input.compact(context)?;
+    let flat = contiguous
+        .array()
+        .reshape(&[contiguous.array().element_count()])
+        .and_then(|flat| flat.reinterpret(output))
+        .map_err(native(context, "reinterpret checkpoint bytes"))?;
+    RocmTensor::from_array(flat)?.reshape(&shape, context)
+}
+
+impl RecipeExecution for RocmContext {
+    type Value = RocmTensor;
+    type Retained = std::convert::Infallible;
+    type Error = Error;
+
+    fn import(
+        &self,
+        lease: CheckpointLease,
+        _: &mut Vec<Self::Retained>,
+    ) -> Result<RocmTensor, Error> {
+        import(lease, self)
+    }
+
+    fn apply(
+        &self,
+        recipe: &DerivedWeightRecipe,
+        operands: Vec<RocmTensor>,
+        _: &mut Vec<Self::Retained>,
+    ) -> Result<RocmTensor, Error> {
+        let unary = || {
+            let [input] = operands.as_slice() else {
+                return Err(invalid("expected one recipe operand"));
+            };
+            Ok(input)
+        };
+        let axis =
+            |axis: usize| i32::try_from(axis).map_err(|_| invalid("recipe axis exceeds i32"));
+        match recipe {
+            DerivedWeightRecipe::Reshape { shape, .. } => {
+                unary()?.reshape(&checked_shape(shape)?, self)
+            }
+            DerivedWeightRecipe::Transpose { axes, .. } => {
+                let axes = axes
+                    .iter()
+                    .map(|&a| axis(a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                unary()?.transpose_axes(&axes, self)
+            }
+            DerivedWeightRecipe::Concatenate { axis: along, .. } => {
+                RocmTensor::concatenate(&operands, axis(*along)?, self)
+            }
+            DerivedWeightRecipe::Stack { axis: along, .. } => {
+                RocmTensor::stack(&operands, axis(*along)?, self)
+            }
+            DerivedWeightRecipe::Select { selection, .. } => {
+                let input = unary()?;
+                match selection {
+                    TensorSelection::Full => Ok(input.clone()),
+                    TensorSelection::Range {
+                        axis: along,
+                        start,
+                        end,
+                    } => {
+                        let along = *along;
+                        let mut index = vec![Index::Full; along + 1];
+                        index[along] = Index::Range(
+                            i32::try_from(*start).map_err(|_| invalid("selection exceeds i32"))?,
+                            i32::try_from(*end).map_err(|_| invalid("selection exceeds i32"))?,
+                        );
+                        input.index(&index, self)
+                    }
+                    TensorSelection::Indices {
+                        axis: along,
+                        indices,
+                    } => {
+                        let indices = indices
+                            .iter()
+                            .map(|&index| i32::try_from(index))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|_| invalid("selected index exceeds i32"))?;
+                        let count = i32::try_from(indices.len())
+                            .map_err(|_| invalid("selection exceeds i32"))?;
+                        let indices = RocmTensor::from_i32_slice(&indices, &[count], self)?;
+                        input.take_axis(&indices, axis(*along)?, self)
+                    }
+                    TensorSelection::Contiguous {
+                        offset_elements,
+                        shape,
+                    } => {
+                        let total = input.shape().iter().map(|&d| d as i64).product::<i64>();
+                        let count = shape.iter().product::<usize>();
+                        let start = i32::try_from(*offset_elements)
+                            .map_err(|_| invalid("selection exceeds i32"))?;
+                        let end = offset_elements
+                            .checked_add(count)
+                            .and_then(|end| i32::try_from(end).ok())
+                            .ok_or_else(|| invalid("selection exceeds i32"))?;
+                        let flat = input.reshape(
+                            &[i32::try_from(total).map_err(|_| invalid("tensor exceeds i32"))?],
+                            self,
+                        )?;
+                        flat.index(&[Index::Range(start, end)], self)?
+                            .reshape(&checked_shape(shape)?, self)
+                    }
+                }
+            }
+            DerivedWeightRecipe::View { dtype, shape, .. } => {
+                reinterpret_bytes(unary()?, dtype, shape, self)
+            }
+            DerivedWeightRecipe::Cast { dtype, .. } => {
+                let input = unary()?;
+                let target = native_dtype(dtype)?;
+                input.cast_dtype(target, self)
+            }
+            DerivedWeightRecipe::SubtractOne { .. } => {
+                let input = unary()?;
+                wrap(
+                    input
+                        .array()
+                        .binary_scalar(self.stream(), BinaryOp::Sub, Scalar::from(1.0f32)),
+                    self,
+                    "checkpoint subtract one",
+                )
+            }
+            _ => Err(unsupported(
+                "the ROCm backend does not execute this checkpoint recipe",
+            )),
+        }
+    }
+
+    fn store_error(&self, error: StoreError) -> Error {
+        Error::from(error)
+    }
+}
+
+impl CheckpointParameterBackend for RocmNeuralBackend {
+    type Parameter = RocmTensor;
+    type MaterializedWeight = RocmTensor;
+    type MaterializationContext = RocmContext;
+    type Materialization = RocmTensor;
+    type ParameterError = Error;
+
+    fn preflight_recipe(
+        recipe: &DerivedWeightRecipe,
+        source: &dyn CheckpointSource,
+    ) -> Result<(), Error> {
+        preflight_catalog(recipe, source, &|key| {
+            source
+                .source_provenance(key)
+                .map(|source| source.source_encoding)
+        })
+    }
+
+    fn materialize(lease: CheckpointLease, context: &RocmContext) -> Result<RocmTensor, Error> {
+        import(lease, context)
+    }
+
+    fn materialize_recipe(
+        recipe: &DerivedWeightRecipe,
+        source: &dyn CheckpointSource,
+        context: &RocmContext,
+    ) -> Result<RocmTensor, Error> {
+        Self::preflight_recipe(recipe, source)?;
+        recipe_execution::execute(recipe, source, context, &mut Vec::new())
+    }
+
+    fn materialized_weight(materialization: &RocmTensor) -> &RocmTensor {
+        materialization
+    }
+
+    /// Returns the weight without waiting: its bytes were staged before
+    /// `materialize` returned, and its upload is ordered on the
+    /// materialization stream ahead of any later work there.
+    fn finish_materialization(materialization: RocmTensor) -> Result<RocmTensor, Error> {
+        Ok(materialization)
+    }
+
+    fn share_materialized_weight(weight: &RocmTensor) -> Result<RocmTensor, Error> {
+        Ok(weight.clone())
+    }
+
+    /// A slot of GGUF blocks, which exists only for a format kept packed,
+    /// takes the packed blocks of that format and its logical shape. Any
+    /// other slot takes a weight of its binding target.
+    fn validate_bind(parameter: &RocmTensor, weight: &RocmTensor) -> Result<(), Error> {
+        if parameter.blocks().is_some() {
+            if parameter.shape() != weight.shape()
+                || !weight.is_packed()
+                || parameter.array().device().ordinal() != weight.array().device().ordinal()
+                || parameter.blocks() != weight.blocks()
+            {
+                return Err(invalid(
+                    "materialized weight differs from its binding target",
+                ));
+            }
+            return Ok(());
+        }
+        let target = Self::parameter_target(parameter)
+            .ok_or_else(|| invalid("unsupported destination parameter representation"))?;
+        let dtype = recipe_dtype(weight.dtype())
+            .ok_or_else(|| invalid("unsupported materialized parameter representation"))?;
+        let shape = weight
+            .shape()
+            .iter()
+            .map(|&dim| dim as usize)
+            .collect::<Vec<_>>();
+        if target.shape != shape
+            || (target.dtype != dtype && !target.permitted_source_dtypes.contains(&dtype))
+            || parameter.array().device().ordinal() != weight.array().device().ordinal()
+            || parameter.blocks() != weight.blocks()
+        {
+            return Err(invalid(
+                "materialized weight differs from its binding target",
+            ));
+        }
+        Ok(())
+    }
+
+    fn bind(parameter: &mut RocmTensor, weight: RocmTensor) {
+        *parameter = weight;
+    }
+}
+
+impl ExactParameterMaterializer<Self> for RocmNeuralBackend {
+    /// A slot of GGUF blocks is bound to its encoded source rows (`[rows,
+    /// row bytes]` of U8), which loading keeps packed.
+    fn parameter_target(parameter: &RocmTensor) -> Option<ParameterBindingTarget> {
+        if let Some(format) = parameter.blocks() {
+            let &[rows, columns] = parameter.shape() else {
+                return None;
+            };
+            let (block, bytes) = format.block_and_bytes().ok()?;
+            let columns = usize::try_from(columns).ok()?;
+            if block == 0 || !columns.is_multiple_of(block as usize) {
+                return None;
+            }
+            return Some(ParameterBindingTarget {
+                shape: vec![
+                    usize::try_from(rows).ok()?,
+                    columns / block as usize * bytes as usize,
+                ],
+                dtype: RecipeDtype::U8,
+                permitted_source_dtypes: Vec::new(),
+            });
+        }
+        let dtype = recipe_dtype(parameter.dtype())?;
+        let permitted_source_dtypes = match dtype {
+            RecipeDtype::F32 => vec![RecipeDtype::F16, RecipeDtype::BF16],
+            RecipeDtype::U8 => vec![RecipeDtype::F8E8M0, RecipeDtype::F8E4M3],
+            _ => Vec::new(),
+        };
+        Some(ParameterBindingTarget {
+            shape: parameter.shape().iter().map(|&dim| dim as usize).collect(),
+            dtype,
+            permitted_source_dtypes,
+        })
+    }
+
+    fn lower_mxfp4(
+        _: DerivedWeightRecipe,
+        _: &dyn CheckpointSource,
+    ) -> Result<DerivedWeightRecipe, BackendFailure> {
+        Err(BackendFailure::unsupported(
+            "the ROCm backend does not execute MXFP4 projections",
+        ))
+    }
+
+    fn quantizer(
+        _: &RocmContext,
+    ) -> Result<Box<dyn BoundedQuantizationBackend + '_>, BackendFailure> {
+        Err(BackendFailure::unsupported(
+            "checkpoint quantization is unavailable on ROCm",
+        ))
+    }
+}
+
+impl RocmNeuralBackend {
+    /// Whether a checkpoint source of the descriptor's encoding is loaded
+    /// into its executable format directly: dense SafeTensors, recipe and
+    /// GGUF scalars into dense weights, and little-endian GGUF blocks of a
+    /// format with a device kernel into projections of the same block
+    /// format, which keep them packed. Blocks of the other formats are not
+    /// supported directly (see `quantized`).
+    pub fn supports_direct_lowering(descriptor: &WeightLoweringDescriptor) -> bool {
+        let supported = match (descriptor.source(), descriptor.executable()) {
+            (
+                SourceTensorEncoding::Safetensors(dtype)
+                | SourceTensorEncoding::RecipeOutput(dtype),
+                LinearFormat::Dense,
+            ) => matches!(
+                dtype,
+                StoredDtype::F32
+                    | StoredDtype::F16
+                    | StoredDtype::BF16
+                    | StoredDtype::I32
+                    | StoredDtype::I64
+                    | StoredDtype::U8
+                    | StoredDtype::F8E8M0
+            ),
+            (
+                SourceTensorEncoding::Gguf {
+                    ggml_type: GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::I32,
+                    ..
+                },
+                LinearFormat::Dense,
+            ) => true,
+            (
+                SourceTensorEncoding::Gguf { ggml_type, endian },
+                LinearFormat::GgufIQuant {
+                    ggml_type: executable,
+                    endian: executable_endian,
+                },
+            ) => {
+                decodes(*ggml_type, *endian)
+                    && *ggml_type == executable
+                    && *endian == executable_endian
+                    && *endian == Endian::Little
+                    && descriptor.logical_shape().len() == 2
+                    && descriptor.physical_shape() == descriptor.logical_shape()
+            }
+            _ => false,
+        };
+        cfg!(target_endian = "little") && supported && descriptor.has_valid_direct_geometry()
+    }
+}
+
+/// Failure while reading an admitted parameter onto a ROCm device.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RocmParameterReadError {
+    /// Portable binding rejected the operation.
+    #[error(transparent)]
+    Binding(#[from] BackendFailure),
+    /// The prepared source could not supply the selected bytes.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Tensor materialization failed.
+    #[error(transparent)]
+    Tensor(#[from] Error),
+    /// Portable residency rejected the copy.
+    #[error(transparent)]
+    Residency(#[from] oi_kit_inference_core::residency::ResidencyLedgerError),
+    /// Conversion retention could not be observed or changed.
+    #[error(transparent)]
+    Retention(#[from] oi_kit_inference_core::residency::conversion_claim::ConversionRetentionError),
+    /// A resource description is invalid.
+    #[error(transparent)]
+    Resources(#[from] oi_kit_inference_core::resources::ResourceDescriptionError),
+    /// A realized residency copy differs from the extent admitted for it.
+    #[error("residency unit {id}: {detail}")]
+    ResidencyExtent {
+        /// The unit whose copy was realized.
+        id: oi_kit_inference_core::residency::OffloadUnitId,
+        /// Which extent differs.
+        detail: String,
+    },
+    /// A residency binding was looked up in a copy that does not hold it.
+    #[error("residency unit {id} holds no {tier:?} binding {name:?}")]
+    ResidencyBinding {
+        /// The unit looked up.
+        id: oi_kit_inference_core::residency::OffloadUnitId,
+        /// The tier of the copy.
+        tier: oi_kit_inference_core::residency::MemoryTier,
+        /// The binding name.
+        name: String,
+    },
+    /// A residency transfer failed on the device, so residency storage no
+    /// longer accepts transfers.
+    #[error("a ROCm residency transfer failed; residency storage is poisoned")]
+    ResidencyPoisoned,
+}
+
+impl RocmParameterReadError {
+    /// The neutral failure this error reports, keeping the kind of a
+    /// failure the backend attached (out of memory stays
+    /// `ResourceExhausted`).
+    pub fn into_failure(self) -> BackendFailure {
+        use oi_kit_inference_core::{residency::ResidencyLedgerError, BackendFailureKind};
+        match self {
+            Self::Binding(failure) => failure,
+            Self::Tensor(error) => crate::into_failure(error),
+            Self::Residency(error @ ResidencyLedgerError::BudgetExhausted { .. }) => {
+                BackendFailure::new(BackendFailureKind::ResourceExhausted, error)
+                    .with_model_state_preserved(true)
+            }
+            Self::ResidencyPoisoned => {
+                BackendFailure::new(BackendFailureKind::InvalidSession, self)
+            }
+            error => BackendFailure::from_error(error),
+        }
+    }
+}
+
+impl From<RocmParameterReadError> for BackendFailure {
+    fn from(error: RocmParameterReadError) -> Self {
+        error.into_failure()
+    }
+}
+
+impl oi_kit_inference_nn::ClassifiedError for RocmParameterReadError {
+    /// The kind [`Self::into_failure`] reports.
+    fn failure_kind(&self) -> oi_kit_inference_core::BackendFailureKind {
+        use oi_kit_inference_core::{residency::ResidencyLedgerError, BackendFailureKind};
+        match self {
+            Self::Binding(failure) => failure.kind(),
+            Self::Tensor(error) => {
+                crate::backend_failure(error).map_or(error.kind(), BackendFailure::kind)
+            }
+            Self::Residency(ResidencyLedgerError::BudgetExhausted { .. }) => {
+                BackendFailureKind::ResourceExhausted
+            }
+            Self::ResidencyPoisoned => BackendFailureKind::InvalidSession,
+            _ => BackendFailureKind::Other,
+        }
+    }
+}
+
+impl ParameterReadScope for RocmContext {
+    type DirectRead = oi_kit_inference_checkpoint::recipe::EncodedRecipeRead;
+    type Value = RocmTensor;
+    type Pending = Vec<RocmTensor>;
+    type Error = RocmParameterReadError;
+
+    fn slots(&self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::MIN
+    }
+
+    /// Byte-preserving reads of dense sources. GGUF blocks take the
+    /// ordinary path, which records their format.
+    fn direct_read(
+        &self,
+        source: &dyn CheckpointSource,
+        binding: &WeightBinding,
+    ) -> Result<Option<Self::DirectRead>, RocmParameterReadError> {
+        let direct;
+        let recipe = match binding.recipe() {
+            Some(recipe) => recipe,
+            None => {
+                direct = DerivedWeightRecipe::source(
+                    binding.checkpoint_key(),
+                    binding.selection().clone(),
+                );
+                &direct
+            }
+        };
+        RocmNeuralBackend::preflight_recipe(recipe, source)?;
+        for key in recipe.source_keys() {
+            if is_gguf_blocks(&source.source_provenance(key)?.source_encoding) {
+                return Ok(None);
+            }
+        }
+        let read = recipe
+            .prepare_encoded_read(source)
+            .map_err(Error::invalid_input_source)?;
+        if let Some(read) = &read {
+            if read.output().byte_len != binding.expected_bytes() {
+                return Err(invalid("direct read extent differs from its binding").into());
+            }
+        }
+        Ok(read)
+    }
+
+    fn submit_direct(
+        &mut self,
+        reads: Vec<(Self::DirectRead, ParameterStorageLayout)>,
+    ) -> Result<Self::Pending, RocmParameterReadError> {
+        reads
+            .into_iter()
+            .map(|(read, _)| {
+                let output = read.output().clone();
+                let byte_len = usize::try_from(output.byte_len)
+                    .map_err(|_| invalid("direct read exceeds the host address space"))?;
+                let mut bytes = vec![0; byte_len];
+                read.read_into(&mut bytes)?;
+                upload(&bytes, &output.dtype, &output.shape, self).map_err(Into::into)
+            })
+            .collect()
+    }
+
+    fn submit_ordinary(
+        &mut self,
+        _: &str,
+        input: ParameterReadInput<'_>,
+    ) -> Result<Self::Pending, RocmParameterReadError> {
+        let tensor = match input {
+            ParameterReadInput::Lease(lease) => RocmNeuralBackend::materialize(lease, self),
+            ParameterReadInput::Recipe(recipe, source) => {
+                RocmNeuralBackend::materialize_recipe(recipe, source, self)
+            }
+        }?;
+        Ok(vec![tensor])
+    }
+
+    fn take_values(
+        &mut self,
+        pending: Self::Pending,
+    ) -> Result<Vec<RocmTensor>, RocmParameterReadError> {
+        Ok(pending)
+    }
+
+    fn checkpoint_capacity_exhausted(error: &RocmParameterReadError) -> bool {
+        let mut cause: Option<&dyn std::error::Error> = Some(error);
+        while let Some(error) = cause {
+            if matches!(
+                error.downcast_ref::<StoreError>(),
+                Some(StoreError::CapacityExhausted { .. })
+            ) {
+                return true;
+            }
+            cause = error.source();
+        }
+        false
+    }
+}
