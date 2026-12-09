@@ -1168,6 +1168,13 @@ impl Tensor for RocmTensor {
         arithmetic: LayerNormalizationArithmetic,
         context: &RocmContext,
     ) -> Result<Self, Error> {
+        // The device reduces in a fixed lane order that is not the one these
+        // arithmetics specify, so they are refused rather than approximated.
+        if arithmetic != LayerNormalizationArithmetic::Native {
+            return Err(unsupported(format!(
+                "layer normalization arithmetic {arithmetic:?} is not implemented on ROCm"
+            )));
+        }
         let geometry = oi_kit_inference_nn::operation_geometry::NormalizationGeometry::new(
             input.shape(),
             epsilon,
