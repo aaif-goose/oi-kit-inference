@@ -3,6 +3,7 @@
 use super::*;
 use oi_kit_inference_core::backend::{
     sampled_token_exchange_width, SampledTokenContribution, SampledTokenFailure,
+    UndeliveredSamplingFailure,
 };
 use oi_kit_inference_core::communication::{
     CommunicationAuthority, CommunicationOperation, SumReductionBackend,
@@ -84,18 +85,28 @@ pub(super) fn exchange_sampled_token(
         ),
     };
     let operation = CommunicationOperation::AllReduceSum;
-    let submission =
+    let exchanged =
         <crate::backend::nn::shared::MlxNeuralBackend as SumReductionBackend>::all_reduce_sum(
             MlxTensor::from_array(local),
             group,
             stream,
         )
         .map_err(|error| authority.submission_failure(error, operation, None))
-        .map_err(BackendFailure::classified)?;
-    let value = authority
-        .wait(submission, operation, None)
-        .map_err(BackendFailure::classified)?
-        .into_array();
+        .and_then(|submission| authority.wait(submission, operation, None))
+        .map_err(BackendFailure::classified);
+    let (value, unsent) = match (exchanged, unsent) {
+        (Ok(value), unsent) => (value.into_array(), unsent),
+        (Err(communication), None) => return Err(communication.into()),
+        // This member's failure reached no other member: the exchange's
+        // failure classifies and fences, the original cause stays beside it.
+        (Err(communication), Some(own)) => {
+            return Err(BackendFailure::classified(UndeliveredSamplingFailure::new(
+                own,
+                communication,
+            ))
+            .into())
+        }
+    };
     // The completed exchange is already evaluated; reading its words waits
     // for nothing further.
     let (failure, selected) = {
@@ -107,8 +118,12 @@ pub(super) fn exchange_sampled_token(
             .map(|member| (member, (words[member] as u32).saturating_sub(1)));
         (failure, words[size] == EXCHANGED_TOKEN)
     };
-    if let Some(error) = unsent {
-        return Err(error);
+    if let Some(own) = unsent {
+        // Every member received this member's failure, so its scope settles
+        // as theirs do, with the original cause.
+        return Err(BackendFailure::classified(own)
+            .with_model_state_preserved(true)
+            .into());
     }
     if let Some((member, code)) = failure {
         // The exchange completed and delivered the failure to every member:
