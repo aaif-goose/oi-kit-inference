@@ -17,8 +17,6 @@ pub use oi_kit_inference_nn_macros::Parameterized;
 /// Ordered lookup and feedback summation over stacked codebooks.
 pub mod codebooks;
 
-mod block_selection;
-pub use block_selection::{compose_block_selection, BlockSelectionError, BlockSelectionInput};
 mod indexed_attention;
 mod read_only_attention;
 mod retained_attention;
@@ -5754,19 +5752,6 @@ pub trait NeuralBackend: Sized + 'static {
         Err(Error::backend(
             "indexed attention is not implemented by this backend",
         ))
-    }
-    /// Selects the blocks of each query of `input`, as
-    /// [`compose_block_selection`] composes it, one query after another. A
-    /// backend may select for all queries together but must return the
-    /// composition's values and fail with its [`BlockSelectionError`] where
-    /// it fails on a score; malformed block positions (including rows that
-    /// do not ascend across blocks) may instead fail when the submission
-    /// completes.
-    fn block_selection(
-        input: BlockSelectionInput<'_, Self::Tensor>,
-        context: &<Self::Tensor as Tensor>::Context,
-    ) -> Result<Self::Tensor, Error> {
-        compose_block_selection(input, context)
     }
     /// Runs dense shared-softmax attention over local and pooled history.
     fn pooled_attention(
