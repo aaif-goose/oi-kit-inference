@@ -63,6 +63,7 @@ use oi_kit_inference_runtime::{
 use crate::configuration::{
     PredictionExtensionKind, PredictionExtensionPlan, SafetensorsModelConfig,
 };
+use crate::deepseek::config::MlaLayout;
 
 /// Construction-time neutral identities and bounds for one embedded prediction realization.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -213,10 +214,13 @@ fn embedded_family_contract(
         .uses_grouped_routed_experts()
         .then_some(SpeculativeMechanism::GroupedNeuralOperations);
     let contract = match (extension.kind(), model) {
-        (PredictionExtensionKind::DeepSeekV3Mtp, SafetensorsModelConfig::DeepSeekV3(args)) => {
+        (PredictionExtensionKind::MlaMoeMtp, SafetensorsModelConfig::MlaMoe(args)) => {
             let hidden = positive(args.hidden_size, "hidden size")?;
             EmbeddedFamilyContract {
-                family: "deepseek-v3-mtp",
+                family: match args.layout {
+                    MlaLayout::DeepSeekV3 => "deepseek-v3-mtp",
+                    MlaLayout::GlmSafeTensors | MlaLayout::GlmGguf => "glm4-moe-lite-mtp",
+                },
                 class: SpeculativeStrategyClass::EmbeddedSequential,
                 architecture_capacity: depth,
                 capture: EmbeddedCaptureContract::Single {
@@ -643,14 +647,14 @@ where
         + GroupedNeuralBackend
         + HyperNeuralBackend,
 {
-    /// DeepSeek-V3 sequential MTP units.
-    DeepSeekV3 {
+    /// MLA/MoE sequential MTP units.
+    MlaMoe {
         /// Exact tensor-placement layout used to lower global bindings.
         layout: std::sync::Arc<LocalModelLayout>,
         /// Global declaration used by the same placement compiler.
         parameters: std::sync::Arc<oi_kit_inference_runtime::ArchitectureParameterDescription>,
         /// Ordered checkpoint-global/rank-local unit pairs.
-        units: Vec<PreparedPredictionUnit<crate::deepseek::v3::Unit<B>>>,
+        units: Vec<PreparedPredictionUnit<crate::deepseek::mla_moe::Unit<B>>>,
         /// Exact prediction-only local state geometry retained before binding.
         state: StateLayout,
     },
@@ -733,10 +737,10 @@ where
         + HyperNeuralBackend,
     M: PredictionExtensionMaterializer<B>,
 {
-    /// DeepSeek-V3 sequential MTP units.
-    DeepSeekV3 {
+    /// MLA/MoE sequential MTP units.
+    MlaMoe {
         /// Units in proposal order.
-        units: Vec<PredictionModule<B, M, crate::deepseek::v3::Unit<B>>>,
+        units: Vec<PredictionModule<B, M, crate::deepseek::mla_moe::Unit<B>>>,
     },
     /// DeepSeek-V4 sequential MTP units.
     DeepSeekV4 {
@@ -786,8 +790,8 @@ where
 /// Marker stored by targets that do not admit an embedded prediction extension.
 pub struct NoMaterializedPrediction;
 
-/// Materialized DeepSeek-V3 prediction units paired with their exact target.
-pub struct MaterializedDeepSeekV3Prediction<B, M>
+/// Materialized MLA/MoE prediction units paired with their exact target.
+pub struct MaterializedMlaMoePrediction<B, M>
 where
     B: BlockwiseAttentionBackend
         + DistributedNeuralBackend
@@ -796,7 +800,7 @@ where
     M: PredictionExtensionMaterializer<B>,
 {
     /// Units in proposal order.
-    pub units: Vec<PredictionModule<B, M, crate::deepseek::v3::Unit<B>>>,
+    pub units: Vec<PredictionModule<B, M, crate::deepseek::mla_moe::Unit<B>>>,
 }
 
 /// Materialized DeepSeek-V4 prediction execution paired with its exact target.
@@ -877,7 +881,7 @@ where
     pub state: M::ModelState,
 }
 
-impl<B, M> TryFrom<MaterializedPredictionExtension<B, M>> for MaterializedDeepSeekV3Prediction<B, M>
+impl<B, M> TryFrom<MaterializedPredictionExtension<B, M>> for MaterializedMlaMoePrediction<B, M>
 where
     B: BlockwiseAttentionBackend
         + DistributedNeuralBackend
@@ -889,8 +893,8 @@ where
 
     fn try_from(extension: MaterializedPredictionExtension<B, M>) -> Result<Self, Self::Error> {
         match extension {
-            MaterializedPredictionExtension::DeepSeekV3 { units } => {
-                Ok(MaterializedDeepSeekV3Prediction { units })
+            MaterializedPredictionExtension::MlaMoe { units } => {
+                Ok(MaterializedMlaMoePrediction { units })
             }
             extension => Err(extension),
         }
@@ -1106,7 +1110,7 @@ where
     }
 }
 
-struct V3PredictionOperation<'a, 'o, B, M>
+struct MlaMoePredictionOperation<'a, 'o, B, M>
 where
     B: BlockwiseAttentionBackend
         + DistributedNeuralBackend
@@ -1114,7 +1118,7 @@ where
         + HyperNeuralBackend,
     M: PredictionExtensionMaterializer<B>,
 {
-    unit: &'a mut PredictionModule<B, M, crate::deepseek::v3::Unit<B>>,
+    unit: &'a mut PredictionModule<B, M, crate::deepseek::mla_moe::Unit<B>>,
     hidden: &'a B::Tensor,
     tokens: &'a B::Tensor,
     cache: &'a mut SequentialPredictionCache<B, M>,
@@ -1129,15 +1133,15 @@ where
 }
 
 impl<B, S, M>
-    oi_kit_inference_runtime::PredictionTargetOperation<crate::deepseek::v3::Model<B>, B, S>
-    for V3PredictionOperation<'_, '_, B, M>
+    oi_kit_inference_runtime::PredictionTargetOperation<crate::deepseek::mla_moe::Model<B>, B, S>
+    for MlaMoePredictionOperation<'_, '_, B, M>
 where
     B: BlockwiseAttentionBackend
         + DistributedNeuralBackend
         + GroupedNeuralBackend
         + HyperNeuralBackend,
     S: oi_kit_inference_runtime::RuntimeState<B>,
-    crate::deepseek::v3::Model<B>:
+    crate::deepseek::mla_moe::Model<B>:
         oi_kit_inference_runtime::LayeredArchitecture<B, S, Error = oi_kit_inference_nn::Error>,
     M: PredictionExtensionMaterializer<B>,
 {
@@ -1145,7 +1149,7 @@ where
 
     fn apply(
         self,
-        architecture: &mut crate::deepseek::v3::Model<B>,
+        architecture: &mut crate::deepseek::mla_moe::Model<B>,
         _state: &mut S,
         parallel: Option<&B::ParallelContext>,
         context: &<B::Tensor as Tensor>::Context,
@@ -1908,8 +1912,8 @@ where
     }
 }
 
-impl<B, M> MaterializedPredictionExecutor<crate::deepseek::v3::Model<B>, B, M>
-    for MaterializedDeepSeekV3Prediction<B, M>
+impl<B, M> MaterializedPredictionExecutor<crate::deepseek::mla_moe::Model<B>, B, M>
+    for MaterializedMlaMoePrediction<B, M>
 where
     B: BlockwiseAttentionBackend
         + DistributedNeuralBackend
@@ -1924,7 +1928,7 @@ where
         &mut self,
         visitor: &mut V,
     ) -> Result<(), V::Error> {
-        visitor.visit_units::<crate::deepseek::v3::Unit<B>>(0, self.units.iter_mut())
+        visitor.visit_units::<crate::deepseek::mla_moe::Unit<B>>(0, self.units.iter_mut())
     }
 
     fn supports_internal_observations(&self) -> bool {
@@ -1957,17 +1961,17 @@ where
     ) -> Result<(), I::Error>
     where
         S: oi_kit_inference_runtime::RuntimeState<B>,
-        crate::deepseek::v3::Model<B>:
+        crate::deepseek::mla_moe::Model<B>:
             oi_kit_inference_runtime::LayeredArchitecture<B, S, Error = oi_kit_inference_nn::Error>,
-        I: PredictionOperationInvoker<crate::deepseek::v3::Model<B>, B, S>,
+        I: PredictionOperationInvoker<crate::deepseek::mla_moe::Model<B>, B, S>,
     {
         if self.units.len() != lane.len() {
             return Err(I::invalid(
-                "DeepSeek-V3 prediction units and lane state differ".into(),
+                "MLA/MoE prediction units and lane state differ".into(),
             ));
         }
         for (depth, (unit, cache)) in self.units.iter_mut().zip(lane).enumerate() {
-            invoker.invoke(V3PredictionOperation::<B, M> {
+            invoker.invoke(MlaMoePredictionOperation::<B, M> {
                 unit,
                 hidden,
                 tokens,
@@ -2002,9 +2006,9 @@ where
     ) -> Result<(B::Tensor, B::Tensor), I::Error>
     where
         S: oi_kit_inference_runtime::RuntimeState<B>,
-        crate::deepseek::v3::Model<B>:
+        crate::deepseek::mla_moe::Model<B>:
             oi_kit_inference_runtime::LayeredArchitecture<B, S, Error = oi_kit_inference_nn::Error>,
-        I: PredictionOperationInvoker<crate::deepseek::v3::Model<B>, B, S>,
+        I: PredictionOperationInvoker<crate::deepseek::mla_moe::Model<B>, B, S>,
     {
         let count = self.units.len();
         let unit = self.units.get_mut(draft_index).ok_or_else(|| {
@@ -2014,9 +2018,9 @@ where
         })?;
         let cache = lane
             .get_mut(draft_index)
-            .ok_or_else(|| I::invalid("DeepSeek-V3 prediction lane is too shallow".into()))?;
+            .ok_or_else(|| I::invalid("MLA/MoE prediction lane is too shallow".into()))?;
         invoker
-            .invoke(V3PredictionOperation::<B, M> {
+            .invoke(MlaMoePredictionOperation::<B, M> {
                 unit,
                 hidden,
                 tokens: token,
@@ -2904,9 +2908,9 @@ macro_rules! prediction_pairing {
 
 prediction_pairing!(
     B; M;
-    crate::deepseek::v3::V3Kernel<B> => crate::deepseek::v3::Model<B>;
-    MaterializedDeepSeekV3Prediction<B, M>; GroupedNeuralBackend;
-    "materialized prediction extension does not match the DeepSeek-V3 target"
+    crate::deepseek::mla_moe::MlaMoeKernel<B> => crate::deepseek::mla_moe::Model<B>;
+    MaterializedMlaMoePrediction<B, M>; GroupedNeuralBackend;
+    "materialized prediction extension does not match the MLA/MoE target"
 );
 
 prediction_pairing!(
@@ -2968,8 +2972,8 @@ prediction_pairing!(
 /// Architecture-owned mutable lane-state geometry for one materialized
 /// prediction extension.
 pub enum MaterializedPredictionExtensionState<C, P, S> {
-    /// DeepSeek-V3 compressed-latent caches in unit order.
-    DeepSeekV3(Vec<C>),
+    /// MLA/MoE compressed-latent caches in unit order.
+    MlaMoe(Vec<C>),
     /// DeepSeek-V4 pooling-attention caches in unit order.
     DeepSeekV4(Vec<P>),
     /// DeepSeek-V4 DSpark pooling-attention caches in block order.
@@ -2985,7 +2989,7 @@ pub enum MaterializedPredictionExtensionState<C, P, S> {
 impl<C: Clone, P: Clone, S: Clone> Clone for MaterializedPredictionExtensionState<C, P, S> {
     fn clone(&self) -> Self {
         match self {
-            Self::DeepSeekV3(state) => Self::DeepSeekV3(state.clone()),
+            Self::MlaMoe(state) => Self::MlaMoe(state.clone()),
             Self::DeepSeekV4(state) => Self::DeepSeekV4(state.clone()),
             Self::DeepSeekV4Dspark(state) => Self::DeepSeekV4Dspark(state.clone()),
             Self::Inkling(state) => Self::Inkling(state.clone()),
@@ -3006,7 +3010,7 @@ where
     /// Returns the exact number of proposals exposed by this extension.
     pub fn depth(&self) -> usize {
         match self {
-            Self::DeepSeekV3 { units } => units.len(),
+            Self::MlaMoe { units } => units.len(),
             Self::DeepSeekV4 { units, .. } => units.len(),
             Self::DeepSeekV4Dspark { strategy, .. } => strategy.proposal_capacity(),
             Self::Inkling { units, .. } => units.len(),
@@ -3025,7 +3029,7 @@ where
         M::ModelState,
     > {
         match self {
-            Self::DeepSeekV3 { units } => MaterializedPredictionExtensionState::DeepSeekV3(
+            Self::MlaMoe { units } => MaterializedPredictionExtensionState::MlaMoe(
                 (0..units.len())
                     .map(|_| SequentialPredictionCache::<B, M>::new())
                     .collect(),
@@ -3063,7 +3067,7 @@ where
         residency: oi_kit_inference_runtime::LayerWeightResidency,
     ) -> Self {
         match &mut self {
-            Self::DeepSeekV3 { units, .. } => {
+            Self::MlaMoe { units, .. } => {
                 for unit in units {
                     unit.set_residency(residency);
                 }
@@ -3111,7 +3115,7 @@ where
     ) -> Result<MaterializedPredictionExtension<B, M>, M::Error>
     where
         M: PredictionExtensionMaterializer<B>,
-        crate::deepseek::v3::Unit<B>: Parameterized<B::Tensor>,
+        crate::deepseek::mla_moe::Unit<B>: Parameterized<B::Tensor>,
         crate::deepseek::v4::Unit<B>: Parameterized<B::Tensor>,
         crate::deepseek::v4::DsparkStatic<B>: Parameterized<B::Tensor>,
         crate::inkling::MtpDepth<B>: Parameterized<B::Tensor>,
@@ -3120,11 +3124,9 @@ where
         crate::nemotron_h::PredictionUnit<B>: Parameterized<B::Tensor>,
     {
         match self {
-            Self::DeepSeekV3 { layout, units, .. } => {
-                Ok(MaterializedPredictionExtension::DeepSeekV3 {
-                    units: materialize_prediction_units::<B, M, _>(context, units, Some(&layout))?,
-                })
-            }
+            Self::MlaMoe { layout, units, .. } => Ok(MaterializedPredictionExtension::MlaMoe {
+                units: materialize_prediction_units::<B, M, _>(context, units, Some(&layout))?,
+            }),
             Self::DeepSeekV4 {
                 layout,
                 units,
@@ -3228,7 +3230,7 @@ pub(crate) fn validate_extension_contract(
     extension: &PredictionExtensionPlan,
 ) -> Result<(), oi_kit_inference_core::artifact::ArtifactError> {
     let depth = match (extension.kind(), extension.complete_architecture().model()) {
-        (PredictionExtensionKind::DeepSeekV3Mtp, SafetensorsModelConfig::DeepSeekV3(args)) => {
+        (PredictionExtensionKind::MlaMoeMtp, SafetensorsModelConfig::MlaMoe(args)) => {
             usize::try_from(args.num_nextn_predict_layers)
         }
         (PredictionExtensionKind::DeepSeekV4Embedded, SafetensorsModelConfig::DeepSeekV4(args)) => {
@@ -3269,7 +3271,7 @@ pub fn prediction_extension_capability(
 ) -> Result<crate::capability::CapabilityEstimate, oi_kit_inference_core::artifact::ArtifactError> {
     validate_extension_contract(extension)?;
     match extension.complete_architecture().model() {
-        SafetensorsModelConfig::DeepSeekV3(args) => crate::capability::deepseek_v3(args),
+        SafetensorsModelConfig::MlaMoe(args) => crate::capability::mla_moe(args),
         SafetensorsModelConfig::DeepSeekV4(args) => crate::capability::deepseek_v4(args),
         SafetensorsModelConfig::Inkling(args) => crate::capability::inkling(args),
         SafetensorsModelConfig::QwenHybrid(args) => crate::capability::qwen_hybrid(args),
@@ -3332,7 +3334,7 @@ where
         bindings: PredictionBindingIndex::for_extension(extension, tasks)?,
     };
     let prepared = match extension.complete_architecture().model() {
-        SafetensorsModelConfig::DeepSeekV3(args) => construction.deepseek_v3(args),
+        SafetensorsModelConfig::MlaMoe(args) => construction.mla_moe(args),
         SafetensorsModelConfig::DeepSeekV4(args) => construction.deepseek_v4(args),
         SafetensorsModelConfig::Inkling(args) => construction.inkling(args),
         SafetensorsModelConfig::QwenHybrid(args) => construction.qwen_hybrid(args),
@@ -3376,28 +3378,30 @@ where
         )
     }
 
-    fn deepseek_v3(
+    fn mla_moe(
         &mut self,
-        args: &crate::deepseek::V3Args,
+        args: &crate::deepseek::MlaMoeArgs,
     ) -> Result<PreparedPredictionExtension<B>, PreparedExecutionError> {
-        let SafetensorsModelConfig::DeepSeekV3(target_args) = &self.selected.model else {
+        let SafetensorsModelConfig::MlaMoe(target_args) = &self.selected.model else {
             return Err(PreparedExecutionError::architecture(
                 "prediction source and executable families differ",
             ));
         };
         let extension = &self.selected.extension;
         let geometry =
-            crate::deepseek::parallel::v3_local_geometry(target_args, self.selected.layout())
+            crate::deepseek::parallel::mla_moe_local_geometry(target_args, self.selected.layout())
                 .map_err(PreparedExecutionError::architecture)?;
         let source_layout = self.source_layout()?;
+        let tensor_parallel = self.selected.rank.tensor_parallel_size() > 1;
         let source_geometry = source_layout
             .as_ref()
+            .filter(|_| tensor_parallel)
             .map(|layout| {
-                crate::deepseek::parallel::v3_local_geometry(args, layout)
+                crate::deepseek::parallel::mla_moe_local_geometry(args, layout)
                     .map_err(PreparedExecutionError::architecture)
             })
             .transpose()?;
-        let source = crate::deepseek::v3::V3UnitFactory::from_definition(
+        let source = crate::deepseek::mla_moe::MlaMoeUnitFactory::from_definition(
             args.clone(),
             extension.definition().clone(),
             source_geometry,
@@ -3409,10 +3413,10 @@ where
             .state_layout()
             .slice(target_layers..target_layers + extension.depth())
             .map_err(PreparedExecutionError::architecture)?;
-        let local = crate::deepseek::v3::V3UnitFactory::from_definition(
+        let local = crate::deepseek::mla_moe::MlaMoeUnitFactory::from_definition(
             target_args.clone(),
             self.selected.definition().clone(),
-            Some(geometry),
+            tensor_parallel.then_some(geometry),
         )
         .map_err(PreparedExecutionError::architecture)?;
         let descriptor =
@@ -3426,8 +3430,8 @@ where
             let mut local_unit = local
                 .construct_unit::<B>(depth + 1, 0, self.execution_context)
                 .map_err(PreparedExecutionError::mechanism)?;
-            if let crate::deepseek::v3::Unit::Prediction(prediction) = &mut local_unit {
-                if let crate::deepseek::block::V3FeedForward::Routed(moe) =
+            if let crate::deepseek::mla_moe::Unit::Prediction(prediction) = &mut local_unit {
+                if let crate::deepseek::block::MlaMoeFeedForward::Routed(moe) =
                     &mut prediction.decoder.feed_forward
                 {
                     let scope = descriptor.component_scopes.iter()
@@ -3435,7 +3439,7 @@ where
                         .ok_or_else(|| PreparedExecutionError::architecture("prepared prediction has no component scope"))?;
                     let [component] = scope.routed_components.as_slice() else {
                         return Err(PreparedExecutionError::architecture(
-                            "V3 prediction must declare one resident routed bank",
+                            "MLA/MoE prediction must declare one resident routed bank",
                         ));
                     };
                     let coordinates = crate::component_partition::derive_coordinates_for_experts(
@@ -3455,7 +3459,7 @@ where
                     .with_source_layout(source_layout.clone()),
             );
         }
-        Ok(PreparedPredictionExtension::DeepSeekV3 {
+        Ok(PreparedPredictionExtension::MlaMoe {
             layout: self.selected.layout().clone(),
             parameters: self.selected.definition().shared_parameters(),
             units,

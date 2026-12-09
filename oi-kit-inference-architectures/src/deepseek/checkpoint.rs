@@ -1,4 +1,4 @@
-//! Pure checkpoint naming, schemas, and derived-weight recipes for DeepSeek.
+//! Pure checkpoint naming, schemas, and derived-weight recipes for MLA/MoE and DeepSeek-V4 decoders.
 
 use std::{collections::BTreeMap, ops::Range};
 
@@ -14,12 +14,12 @@ use oi_kit_inference_checkpoint::{
 use oi_kit_inference_checkpoint::{recipe::DerivedWeightRecipe, store::TensorSelection};
 use oi_kit_inference_checkpoint::{LinearFormat, StoredDtype, WeightQuantization};
 
-use super::config::{LayerPolicy, V3Args, V4Args};
+use super::config::{LayerPolicy, MlaMoeArgs, V4Args};
 use oi_kit_inference_nn::{DeclareLogicalParameters, LogicalParameterRole};
 
 mod expert_sources;
 
-/// Recipes for one independently resident DeepSeek routed expert.
+/// Recipes for one independently resident routed expert.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ExpertUnitRecipes {
     /// Fused gate/up projection, optionally restricted to one rank's channels.
@@ -30,8 +30,8 @@ pub struct ExpertUnitRecipes {
 
 /// Translates canonical llama.cpp DeepSeek2/V3 tensor names to neutral model
 /// parameter identities.
-pub fn translate_v3_gguf_weight_name(name: &str) -> String {
-    for (source, target) in V3_GGUF_ROOTS {
+pub fn translate_mla_moe_gguf_weight_name(name: &str) -> String {
+    for (source, target) in MLA_MOE_GGUF_ROOTS {
         if name == source || name.starts_with(&format!("{source}.")) {
             return name.replacen(source, target, 1);
         }
@@ -42,7 +42,7 @@ pub fn translate_v3_gguf_weight_name(name: &str) -> String {
     let Some((layer, parameter)) = rest.split_once('.') else {
         return name.to_string();
     };
-    for (source, target) in V3_GGUF_EXPERT_PARAMETERS {
+    for (source, target) in MLA_MOE_GGUF_EXPERT_PARAMETERS {
         if parameter == source || parameter.starts_with(&format!("{source}.")) {
             let suffix = match parameter.strip_prefix(source).unwrap_or_default() {
                 ".weight" => "",
@@ -56,7 +56,7 @@ pub fn translate_v3_gguf_weight_name(name: &str) -> String {
     if matches!(parameter, "exp_probs_b.bias" | "ffn_exp_probs_b.bias") {
         return format!("model.layers.{layer}.mlp.gate.e_score_correction_bias");
     }
-    for (source, target) in V3_GGUF_PARAMETERS {
+    for (source, target) in MLA_MOE_GGUF_PARAMETERS {
         if parameter == source || parameter.starts_with(&format!("{source}.")) {
             return format!(
                 "model.layers.{layer}.{}",
@@ -67,19 +67,19 @@ pub fn translate_v3_gguf_weight_name(name: &str) -> String {
     name.to_string()
 }
 
-const V3_GGUF_ROOTS: [(&str, &str); 3] = [
+const MLA_MOE_GGUF_ROOTS: [(&str, &str); 3] = [
     ("token_embd", "model.embed_tokens"),
     ("output_norm", "model.norm"),
     ("output", "lm_head"),
 ];
 
-const V3_GGUF_EXPERT_PARAMETERS: [(&str, &str); 3] = [
+const MLA_MOE_GGUF_EXPERT_PARAMETERS: [(&str, &str); 3] = [
     ("ffn_gate_exps", "mlp.experts.gate_proj"),
     ("ffn_up_exps", "mlp.experts.up_proj"),
     ("ffn_down_exps", "mlp.experts.down_proj"),
 ];
 
-const V3_GGUF_PARAMETERS: [(&str, &str); 20] = [
+const MLA_MOE_GGUF_PARAMETERS: [(&str, &str); 20] = [
     ("attn_q", "self_attn.q_proj"),
     ("attn_q_a", "self_attn.q_a_proj"),
     ("attn_q_b", "self_attn.q_b_proj"),
@@ -102,11 +102,11 @@ const V3_GGUF_PARAMETERS: [(&str, &str); 20] = [
     ("rope_freqs", "rope_freqs"),
 ];
 
-fn v3_gguf_parameter_name(
+fn mla_moe_gguf_parameter_name(
     parameter: &oi_kit_inference_nn::ParameterSpec,
 ) -> Result<String, String> {
     let canonical = parameter.id.as_str();
-    for (source, target) in V3_GGUF_ROOTS {
+    for (source, target) in MLA_MOE_GGUF_ROOTS {
         if canonical == target || canonical.starts_with(&format!("{target}.")) {
             return Ok(canonical.replacen(target, source, 1));
         }
@@ -118,7 +118,7 @@ fn v3_gguf_parameter_name(
         if parameter == "mlp.gate.e_score_correction_bias" {
             return Ok(format!("blk.{layer}.exp_probs_b.bias"));
         }
-        for (source, target) in V3_GGUF_PARAMETERS {
+        for (source, target) in MLA_MOE_GGUF_PARAMETERS {
             if parameter == target || parameter.starts_with(&format!("{target}.")) {
                 return Ok(format!(
                     "blk.{layer}.{}",
@@ -127,7 +127,7 @@ fn v3_gguf_parameter_name(
             }
         }
     }
-    Err(format!("unresolved V3 GGUF declaration {canonical}"))
+    Err(format!("unresolved MLA/MoE GGUF declaration {canonical}"))
 }
 
 /// Translates canonical llama.cpp DeepSeek-V4 tensor names to neutral model
@@ -224,8 +224,11 @@ pub fn translate_v4_gguf_weight_name(name: &str) -> String {
     name.to_string()
 }
 
-/// Adds canonical fused runtime aliases for translated DeepSeek-V3 GGUF formats.
-pub fn normalize_v3_weight_formats<V: Clone>(args: &V3Args, formats: &mut BTreeMap<String, V>) {
+/// Adds canonical fused runtime aliases for translated MLA/MoE GGUF formats.
+pub fn normalize_mla_moe_weight_formats<V: Clone>(
+    args: &MlaMoeArgs,
+    formats: &mut BTreeMap<String, V>,
+) {
     for layer in 0..args.layer_schedule.len() {
         let root = format!("model.layers.{layer}.mlp");
         if let Some(format) = formats.get(&format!("{root}.experts.gate_proj")).cloned() {
@@ -255,11 +258,11 @@ pub fn normalize_v4_weight_formats<V: Clone>(args: &V4Args, formats: &mut BTreeM
     }
 }
 
-/// Derives a V3 configuration whose physical matrix formats reflect load-time quantization.
-pub fn v3_load_time_quantization(
-    args: &V3Args,
+/// Derives an MLA/MoE configuration whose physical matrix formats reflect load-time quantization.
+pub fn mla_moe_load_time_quantization(
+    args: &MlaMoeArgs,
     quantization: WeightQuantization,
-) -> Result<V3Args, String> {
+) -> Result<MlaMoeArgs, String> {
     quantization.validate().map_err(|error| error.to_string())?;
     args.with_formats(quantization.into(), BTreeMap::new())
         .map_err(|e| e.to_string())
@@ -288,13 +291,13 @@ pub fn v4_load_time_quantization(
         .map_err(|e| e.to_string())
 }
 
-/// Applies canonical checkpoint formats to a complete DeepSeek V3
+/// Applies canonical checkpoint formats to a complete MLA/MoE
 /// configuration.
-pub fn v3_with_checkpoint_formats(
-    args: &V3Args,
+pub fn mla_moe_with_checkpoint_formats(
+    args: &MlaMoeArgs,
     mut formats: BTreeMap<String, LinearFormat>,
-) -> Result<V3Args, String> {
-    normalize_v3_weight_formats(args, &mut formats);
+) -> Result<MlaMoeArgs, String> {
+    normalize_mla_moe_weight_formats(args, &mut formats);
     args.with_formats(args.linear_format, formats)
         .map_err(|e| e.to_string())
 }
@@ -310,8 +313,8 @@ pub fn v4_with_checkpoint_formats(
         .map_err(|e| e.to_string())
 }
 
-pub(super) fn validate_v3_format_references(
-    args: &V3Args,
+pub(super) fn validate_mla_moe_format_references(
+    args: &MlaMoeArgs,
 ) -> Result<(), oi_kit_inference_nn::Error> {
     crate::format_references::validate(
         args.parameters(),
@@ -321,12 +324,12 @@ pub(super) fn validate_v3_format_references(
         || {
             let target = args.prediction_target().map_err(|e| e.to_string())?;
             Ok(gguf_format_references(
-                v3_gguf_plan(&target)?,
-                translate_v3_gguf_weight_name,
+                mla_moe_gguf_plan(&target)?,
+                translate_mla_moe_gguf_weight_name,
                 |name| args.linear_format_for(name),
             ))
         },
-        || v3_safetensors_plan(args, true),
+        || mla_moe_safetensors_plan(args, true),
     )
 }
 
@@ -395,18 +398,18 @@ fn gguf_format_references(
 /// Builds the canonical llama.cpp DeepSeek2 GGUF plan. Fused and split MLA
 /// KV-B storage are one global alternative layout so a checkpoint cannot mix
 /// the two representations across layers.
-pub fn v3_gguf_plan(args: &V3Args) -> Result<GgufCheckpointPlan, String> {
+pub fn mla_moe_gguf_plan(args: &MlaMoeArgs) -> Result<GgufCheckpointPlan, String> {
     args.validate().map_err(|error| error.to_string())?;
     if args.num_nextn_predict_layers != 0 {
         return Err("DeepSeek2 base GGUF does not embed MTP layers".into());
     }
     let statics = &args.parameters().statics;
     let mut tensors = Vec::new();
-    add_v3_gguf_declared(&mut tensors, statics.embedding_spec())?;
-    add_v3_gguf_declared(&mut tensors, statics.normalization_spec())?;
-    add_v3_gguf_declared(
+    add_mla_moe_gguf_declared(&mut tensors, statics.embedding_spec())?;
+    add_mla_moe_gguf_declared(&mut tensors, statics.normalization_spec())?;
+    add_mla_moe_gguf_declared(
         &mut tensors,
-        statics.head_spec().expect("untied V3 readout"),
+        statics.head_spec().expect("untied MLA/MoE readout"),
     )?;
     let mut fused = Vec::new();
     let mut fused_keys = Vec::new();
@@ -416,41 +419,41 @@ pub fn v3_gguf_plan(args: &V3Args) -> Result<GgufCheckpointPlan, String> {
         let root = format!("model.layers.{layer}");
         let block = format!("blk.{layer}");
         for field in ["input_layernorm", "post_attention_layernorm"] {
-            let spec = super::v3_specs::normalization_spec(
+            let spec = super::mla_moe_specs::normalization_spec(
                 args,
                 &format!("{root}.{field}.weight"),
                 args.hidden_size,
             )
             .map_err(|e| e.to_string())?;
-            add_v3_gguf_declared(&mut tensors, &spec)?;
+            add_mla_moe_gguf_declared(&mut tensors, &spec)?;
         }
-        let attention = super::v3_specs::attention_spec(args, &format!("{root}.self_attn"))
+        let attention = super::mla_moe_specs::attention_spec(args, &format!("{root}.self_attn"))
             .map_err(|e| e.to_string())?;
-        add_v3_gguf_declared(&mut tensors, &attention.query)?;
-        add_v3_gguf_declared(&mut tensors, &attention.kv_a)?;
-        add_v3_gguf_declared(&mut tensors, &attention.kv_norm)?;
-        add_v3_gguf_declared(&mut tensors, &attention.output)?;
-        let parameter = attention
-            .kv_b
-            .logical_parameters()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .next()
-            .expect("declared KV-B weight");
-        let fused_key = v3_gguf_parameter_name(parameter.parameter)?;
+        add_mla_moe_gguf_declared(&mut tensors, &attention.query)?;
+        add_mla_moe_gguf_declared(&mut tensors, &attention.kv_a)?;
+        add_mla_moe_gguf_declared(&mut tensors, &attention.kv_norm)?;
+        add_mla_moe_gguf_declared(&mut tensors, &attention.output)?;
+        let fused_key = format!("{block}.attn_kv_b.weight");
         fused_keys.push(fused_key.clone());
         fused.push(gguf_tensor(
             fused_key,
-            parameter.shape,
+            vec![
+                attention
+                    .geometry
+                    .reconstruction_width()
+                    .map_err(|e| e.to_string())? as usize,
+                attention.geometry.latent_dimensions() as usize,
+            ],
             TensorOperation::Matrix,
         ));
-        // GGUF split keys transpose their final two axes before concatenation.
+        // The key bank maps each head's non-rotary query into latent space.
+        // The value bank maps the attention result back to value space.
         for (local, shape) in [
             (
                 "attn_k_b.weight",
                 vec![
                     attention.geometry.heads() as usize,
-                    attention.kv_b.input as usize,
+                    attention.geometry.latent_dimensions() as usize,
                     attention.geometry.non_positional_dimensions() as usize,
                 ],
             ),
@@ -459,7 +462,7 @@ pub fn v3_gguf_plan(args: &V3Args) -> Result<GgufCheckpointPlan, String> {
                 vec![
                     attention.geometry.heads() as usize,
                     attention.geometry.value_dimensions() as usize,
-                    attention.kv_b.input as usize,
+                    attention.geometry.latent_dimensions() as usize,
                 ],
             ),
         ] {
@@ -468,9 +471,9 @@ pub fn v3_gguf_plan(args: &V3Args) -> Result<GgufCheckpointPlan, String> {
             split.push(gguf_tensor(key, shape, TensorOperation::Matrix));
         }
         if policy == LayerPolicy::SparseMoe {
-            let moe = super::v3::routed_spec(args, layer, None).map_err(|e| e.to_string())?;
-            add_v3_gguf_declared(&mut tensors, &moe.parameters.selector)?;
-            add_v3_gguf_declared(&mut tensors, &moe.shared)?;
+            let moe = super::mla_moe::routed_spec(args, layer, None).map_err(|e| e.to_string())?;
+            add_mla_moe_gguf_declared(&mut tensors, &moe.parameters.selector)?;
+            add_mla_moe_gguf_declared(&mut tensors, &moe.shared)?;
             let bank = &moe.parameters.experts;
             let source = bank
                 .packed_parameters()
@@ -488,9 +491,9 @@ pub fn v3_gguf_plan(args: &V3Args) -> Result<GgufCheckpointPlan, String> {
                 ));
             }
         } else {
-            let parameters = super::v3_specs::dense_parameters(args, &format!("{root}.mlp"))
+            let parameters = super::mla_moe_specs::dense_parameters(args, &format!("{root}.mlp"))
                 .map_err(|e| e.to_string())?;
-            add_v3_gguf_declared(&mut tensors, &parameters)?;
+            add_mla_moe_gguf_declared(&mut tensors, &parameters)?;
         }
     }
     let layouts = vec![AlternativeLayoutGroup {
@@ -515,13 +518,13 @@ pub fn v3_gguf_plan(args: &V3Args) -> Result<GgufCheckpointPlan, String> {
         .map_err(|error| error.to_string())
 }
 
-fn add_v3_gguf_declared(
+fn add_mla_moe_gguf_declared(
     tensors: &mut Vec<GgufTensorConstraint>,
     spec: &impl DeclareLogicalParameters,
 ) -> Result<(), String> {
     for parameter in spec.logical_parameters().map_err(|e| e.to_string())? {
         tensors.push(gguf_tensor(
-            v3_gguf_parameter_name(parameter.parameter)?,
+            mla_moe_gguf_parameter_name(parameter.parameter)?,
             parameter.shape,
             declared_operation(parameter.role),
         ));
@@ -529,70 +532,10 @@ fn add_v3_gguf_declared(
     Ok(())
 }
 
-/// Builds the canonical fused KV-B loading recipe for one DeepSeek2 GGUF
-/// layer. Split K/V storage is transposed and concatenated into the exact
-/// parameter identity consumed by neutral MLA.
-pub fn v3_gguf_kv_b_recipe(
-    args: &V3Args,
-    layer: usize,
-    split: bool,
-) -> Result<DerivedWeightRecipe, String> {
-    args.validate().map_err(|error| error.to_string())?;
-    let layers = count(args.num_hidden_layers, "target layer count")?;
-    if layer >= layers {
-        return Err(format!(
-            "DeepSeek2 layer {layer} is outside {layers} layers"
-        ));
-    }
-    let root = format!("blk.{layer}");
-    if !split {
-        return Ok(DerivedWeightRecipe::source(
-            format!("{root}.attn_kv_b.weight"),
-            TensorSelection::Full,
-        ));
-    }
-    let spec = super::v3_specs::attention_spec(args, &format!("model.layers.{layer}.self_attn"))
-        .map_err(|e| e.to_string())?;
-    let (_, recipe) = v3_split_kv_b_recipe(
-        &spec.kv_b,
-        format!("{root}.attn_k_b.weight"),
-        format!("{root}.attn_v_b.weight"),
-    )?;
-    Ok(recipe)
-}
-
-/// Applies the split storage axes to the construction-owned fused matrix.
-fn v3_split_kv_b_recipe(
-    spec: &oi_kit_inference_nn::LinearSpec,
-    key: String,
-    value: String,
-) -> Result<(String, DerivedWeightRecipe), String> {
-    let parameter = spec
-        .logical_parameters()
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|parameter| parameter.parameter.id == spec.weight.id)
-        .ok_or_else(|| "unresolved declared KV-B weight".to_string())?;
-    let recipe = DerivedWeightRecipe::Reshape {
-        input: Box::new(DerivedWeightRecipe::Concatenate {
-            axis: 1,
-            inputs: vec![
-                DerivedWeightRecipe::Transpose {
-                    input: Box::new(DerivedWeightRecipe::source(key, TensorSelection::Full)),
-                    axes: vec![0, 2, 1],
-                },
-                DerivedWeightRecipe::source(value, TensorSelection::Full),
-            ],
-        }),
-        shape: parameter.shape,
-    };
-    Ok((parameter.parameter.id.to_string(), recipe))
-}
-
-/// Returns the complete neutral recipe catalog for one DeepSeek V3 unit.
-pub fn v3_unit_recipes<C: RecipeCatalog + ?Sized>(
+/// Returns the complete neutral recipe catalog for one MLA/MoE unit.
+pub fn mla_moe_unit_recipes<C: RecipeCatalog + ?Sized>(
     catalog: &C,
-    args: &V3Args,
+    args: &MlaMoeArgs,
     layer: usize,
     include_experts: bool,
 ) -> Result<BTreeMap<String, DerivedWeightRecipe>, String> {
@@ -601,51 +544,48 @@ pub fn v3_unit_recipes<C: RecipeCatalog + ?Sized>(
     let prediction = count(args.num_nextn_predict_layers, "prediction layer count")?;
     let total = target
         .checked_add(prediction)
-        .ok_or_else(|| "V3 layer count overflowed".to_string())?;
+        .ok_or_else(|| "MLA/MoE layer count overflowed".to_string())?;
     if layer >= total {
         return Err(format!(
-            "V3 unit {layer} is outside {total} declared layers"
+            "MLA/MoE unit {layer} is outside {total} declared layers"
         ));
     }
     let mut recipes = BTreeMap::new();
-    let physical = format!("blk.{layer}");
-    let logical = format!("model.layers.{layer}.self_attn");
-    let sources = if catalog
-        .tensor_metadata(&format!("{logical}.k_b_proj.weight"))
-        .is_ok()
-    {
-        Some((
-            format!("{logical}.k_b_proj.weight"),
-            format!("{logical}.v_b_proj.weight"),
-        ))
-    } else if catalog
-        .tensor_metadata(&format!("{physical}.attn_k_b.weight"))
-        .is_ok()
-    {
-        // The published GGUF layout contains target layers only.
-        if layer >= target {
-            return Err(format!(
-                "DeepSeek2 layer {layer} is outside {target} layers"
-            ));
+    if args.split_kv {
+        let root = format!("model.layers.{layer}.self_attn");
+        for (physical, logical) in [("attn_k_b", "k_b_proj"), ("attn_v_b", "v_b_proj")] {
+            for suffix in ["weight", "scales", "biases"] {
+                let name = format!("{root}.{logical}.{suffix}");
+                let raw = format!("blk.{layer}.{physical}.{suffix}");
+                let (source, metadata) = match catalog.tensor_metadata(&name) {
+                    Ok(metadata) => (name.clone(), metadata),
+                    Err(_) => match catalog.tensor_metadata(&raw) {
+                        Ok(metadata) => (raw, metadata),
+                        Err(error) if suffix == "weight" => return Err(error.to_string()),
+                        Err(_) => continue,
+                    },
+                };
+                let [heads, rows, width] = metadata.logical_shape.as_slice() else {
+                    return Err(format!("invalid head projection shape for {source}"));
+                };
+                let rows = heads
+                    .checked_mul(*rows)
+                    .ok_or("head projection row count overflow")?;
+                recipes.insert(
+                    name,
+                    DerivedWeightRecipe::Reshape {
+                        input: Box::new(DerivedWeightRecipe::source(source, TensorSelection::Full)),
+                        shape: vec![rows, *width],
+                    },
+                );
+            }
         }
-        Some((
-            format!("{physical}.attn_k_b.weight"),
-            format!("{physical}.attn_v_b.weight"),
-        ))
-    } else {
-        None
-    };
-    if let Some((key, value)) = sources {
-        let spec =
-            super::v3_specs::attention_spec(args, &logical).map_err(|error| error.to_string())?;
-        let (target, recipe) = v3_split_kv_b_recipe(&spec.kv_b, key, value)?;
-        recipes.insert(target, recipe);
     }
 
     if include_experts
         && (layer >= target || args.layer_schedule.get(layer) == Some(&LayerPolicy::SparseMoe))
     {
-        let expert = v3_expert_recipes(catalog, args, layer)?;
+        let expert = mla_moe_expert_recipes(catalog, args, layer)?;
         recipes.extend(
             oi_kit_inference_checkpoint::expert::gated_product_materialization_recipes(
                 catalog, &expert,
@@ -655,26 +595,28 @@ pub fn v3_unit_recipes<C: RecipeCatalog + ?Sized>(
     Ok(recipes)
 }
 
-/// Resolves independent, split-bank, or fused V3 experts into the one packed
+/// Resolves independent, split-bank, or fused MLA/MoE experts into the one packed
 /// gate/up and down representation consumed by the neutral expert operator.
-pub fn v3_expert_recipes<C: RecipeCatalog + ?Sized>(
+pub fn mla_moe_expert_recipes<C: RecipeCatalog + ?Sized>(
     catalog: &C,
-    args: &V3Args,
+    args: &MlaMoeArgs,
     layer: usize,
 ) -> Result<GatedProductExpertRecipes, String> {
     let total = count(
         args.num_hidden_layers + args.num_nextn_predict_layers,
-        "V3 layer count",
+        "MLA/MoE layer count",
     )?;
     if layer >= total {
-        return Err(format!("V3 expert layer {layer} is outside {total} layers"));
+        return Err(format!(
+            "MLA/MoE expert layer {layer} is outside {total} layers"
+        ));
     }
-    let bank = super::v3::expert_bank_spec(args, layer).map_err(|error| error.to_string())?;
+    let bank = super::mla_moe::expert_bank_spec(args, layer).map_err(|error| error.to_string())?;
     let source = bank
         .packed_parameters()
         .map_err(|error| error.to_string())?;
     let root = format!("model.layers.{layer}.mlp.experts");
-    resolve_gated_product_expert_recipes(catalog, &expert_sources::v3_names(&source, &root))
+    resolve_gated_product_expert_recipes(catalog, &expert_sources::mla_moe_names(&source, &root))
         .map_err(|error| error.to_string())
 }
 
@@ -711,7 +653,7 @@ fn v4_expert_source_root(args: &V4Args, layer: usize) -> Result<String, String> 
     Ok(format!("{block}.ffn"))
 }
 
-/// Derives one independently resident expert from a canonical DeepSeek bank.
+/// Derives one independently resident expert from a canonical routed bank.
 ///
 /// When `intermediate` is present, its semantic range is applied independently
 /// to the gate and up segments and to the down-projection input axis. This is
@@ -728,7 +670,7 @@ pub fn expert_unit_recipes<C: RecipeCatalog + ?Sized>(
         start: expert,
         end: expert
             .checked_add(1)
-            .ok_or_else(|| "DeepSeek expert index overflowed".to_string())?,
+            .ok_or_else(|| "expert index overflowed".to_string())?,
     };
     let mut gate_up = oi_kit_inference_runtime::select_parameter_recipe(
         catalog,
@@ -750,11 +692,11 @@ pub fn expert_unit_recipes<C: RecipeCatalog + ?Sized>(
         let fused = *metadata
             .shape()
             .get(1)
-            .ok_or_else(|| "DeepSeek expert gate/up recipe is not rank three".to_string())?;
+            .ok_or_else(|| "expert gate/up recipe is not rank three".to_string())?;
         if fused % 2 != 0 || intermediate.start >= intermediate.end || intermediate.end > fused / 2
         {
             return Err(format!(
-                "DeepSeek expert intermediate range {intermediate:?} is outside 0..{}",
+                "expert intermediate range {intermediate:?} is outside 0..{}",
                 fused / 2
             ));
         }
@@ -793,25 +735,28 @@ pub fn expert_unit_recipes<C: RecipeCatalog + ?Sized>(
     Ok(ExpertUnitRecipes { gate_up, down })
 }
 
-/// Builds the complete V3/R1 schedule for independently resident routed experts.
-pub fn v3_expert_residency_catalog<C: RecipeCatalog + ?Sized>(
+/// Builds the complete MLA/MoE schedule for independently resident routed experts.
+pub fn mla_moe_expert_residency_catalog<C: RecipeCatalog + ?Sized>(
     catalog: &C,
-    args: &V3Args,
+    args: &MlaMoeArgs,
     intermediate: Option<Range<usize>>,
 ) -> Result<crate::ExpertResidencyCatalog, String> {
     let (_, layout) = super::parallel::execution_layout(
-        count(args.num_hidden_layers, "V3 target layer count")?,
-        count(args.num_nextn_predict_layers, "V3 prediction layer count")?,
+        count(args.num_hidden_layers, "MLA/MoE target layer count")?,
+        count(
+            args.num_nextn_predict_layers,
+            "MLA/MoE prediction layer count",
+        )?,
     )
     .map_err(|error| error.to_string())?;
     let mut units = Vec::new();
     for (layer, declared) in
-        super::v3::expert_bank_specs(args).map_err(|error| error.to_string())?
+        super::mla_moe::expert_bank_specs(args).map_err(|error| error.to_string())?
     {
         let (owner, owner_unit) =
             super::expert_unit_owner(&layout, layer).map_err(|error| error.to_string())?;
         let unit_path = format!("model.layers.{layer}");
-        let bank = v3_expert_recipes(catalog, args, layer)?;
+        let bank = mla_moe_expert_recipes(catalog, args, layer)?;
         let source = declared
             .packed_parameters()
             .map_err(|error| error.to_string())?;
@@ -936,9 +881,9 @@ fn append_expert_residency_units<C: RecipeCatalog + ?Sized>(
     Ok(())
 }
 
-/// Builds the canonical DeepSeek-V3/R1 SafeTensors catalog plan.
-pub fn v3_safetensors_plan(
-    args: &V3Args,
+/// Builds the canonical MLA/MoE SafeTensors catalog plan.
+pub fn mla_moe_safetensors_plan(
+    args: &MlaMoeArgs,
     allow_packed_experts: bool,
 ) -> Result<SafetensorsCheckpointPlan, String> {
     args.validate().map_err(|error| error.to_string())?;
@@ -950,11 +895,11 @@ pub fn v3_safetensors_plan(
         statics.normalization_spec().logical_parameters(),
         statics
             .head_spec()
-            .expect("untied V3 readout")
+            .expect("untied MLA/MoE readout")
             .logical_parameters(),
     ] {
         for parameter in parameters.map_err(|e| e.to_string())? {
-            add_v3_tensor(
+            add_mla_moe_tensor(
                 &mut tensors,
                 parameter.parameter.id.as_str(),
                 parameter.shape,
@@ -964,7 +909,7 @@ pub fn v3_safetensors_plan(
         }
     }
     for (layer, policy) in args.layer_schedule.iter().copied().enumerate() {
-        add_v3_layer(
+        add_mla_moe_layer(
             args,
             layer,
             policy,
@@ -977,7 +922,7 @@ pub fn v3_safetensors_plan(
         let layer = dimension(args.num_hidden_layers, "layer count")?
             .checked_add(prediction)
             .ok_or_else(|| "MTP layer index overflowed".to_string())?;
-        add_v3_layer(
+        add_mla_moe_layer(
             args,
             layer,
             LayerPolicy::SparseMoe,
@@ -987,18 +932,18 @@ pub fn v3_safetensors_plan(
         )?;
         let root = format!("model.layers.{layer}");
         let prediction =
-            super::v3_specs::prediction_spec(args, &root).map_err(|e| e.to_string())?;
-        add_v3_declared(args, &mut tensors, &prediction)?;
+            super::mla_moe_specs::prediction_spec(args, &root).map_err(|e| e.to_string())?;
+        add_mla_moe_declared(args, &mut tensors, &prediction)?;
     }
     let mut policy = CatalogPolicy::strict();
     policy.allowed_prefixes.push("rope_freqs.".into());
     policy.allowed_suffixes.push("rotary_emb.inv_freq".into());
-    SafetensorsCheckpointPlan::new("DeepSeek-V3 SafeTensors", tensors, groups, policy)
+    SafetensorsCheckpointPlan::new("MLA/MoE SafeTensors", tensors, groups, policy)
         .map_err(|error| error.to_string())
 }
 
-fn add_v3_layer(
-    args: &V3Args,
+fn add_mla_moe_layer(
+    args: &MlaMoeArgs,
     layer: usize,
     policy: LayerPolicy,
     tensors: &mut Vec<SafetensorsTensorConstraint>,
@@ -1007,31 +952,31 @@ fn add_v3_layer(
 ) -> Result<(), String> {
     let root = format!("model.layers.{layer}");
     for field in ["input_layernorm", "post_attention_layernorm"] {
-        let spec = super::v3_specs::normalization_spec(
+        let spec = super::mla_moe_specs::normalization_spec(
             args,
             &format!("{root}.{field}.weight"),
             args.hidden_size,
         )
         .map_err(|e| e.to_string())?;
-        add_v3_declared(args, tensors, &spec)?;
+        add_mla_moe_declared(args, tensors, &spec)?;
     }
-    let attention = super::v3_specs::attention_spec(args, &format!("{root}.self_attn"))
+    let attention = super::mla_moe_specs::attention_spec(args, &format!("{root}.self_attn"))
         .map_err(|e| e.to_string())?;
-    add_v3_declared(args, tensors, &attention)?;
+    add_mla_moe_declared(args, tensors, &attention)?;
     if policy == LayerPolicy::SparseMoe {
-        let moe = super::v3::routed_spec(args, layer, None).map_err(|e| e.to_string())?;
-        add_v3_declared(args, tensors, &moe.parameters.selector)?;
-        add_v3_declared(args, tensors, &moe.shared)?;
+        let moe = super::mla_moe::routed_spec(args, layer, None).map_err(|e| e.to_string())?;
+        add_mla_moe_declared(args, tensors, &moe.parameters.selector)?;
+        add_mla_moe_declared(args, tensors, &moe.shared)?;
         let bank = &moe.parameters.experts;
         let source = bank
             .packed_parameters()
             .map_err(|error| error.to_string())?;
         let expert_root = format!("{root}.mlp.experts");
-        visit_v3_expert_sources(
+        visit_mla_moe_expert_sources(
             &source,
             &expert_root,
             |projection, packed_name, independent, shape| {
-                groups.push(v3_expert_group(
+                groups.push(mla_moe_expert_group(
                     args,
                     &expert_root,
                     projection,
@@ -1044,9 +989,9 @@ fn add_v3_layer(
             },
         )?;
     } else {
-        let parameters = super::v3_specs::dense_parameters(args, &format!("{root}.mlp"))
+        let parameters = super::mla_moe_specs::dense_parameters(args, &format!("{root}.mlp"))
             .map_err(|e| e.to_string())?;
-        add_v3_declared(args, tensors, &parameters)?;
+        add_mla_moe_declared(args, tensors, &parameters)?;
     }
     Ok(())
 }
@@ -1062,20 +1007,20 @@ fn declared_operation(role: LogicalParameterRole) -> TensorOperation {
     }
 }
 
-fn add_v3_declared(
-    args: &V3Args,
+fn add_mla_moe_declared(
+    args: &MlaMoeArgs,
     tensors: &mut Vec<SafetensorsTensorConstraint>,
     spec: &impl DeclareLogicalParameters,
 ) -> Result<(), String> {
     for parameter in spec.logical_parameters().map_err(|e| e.to_string())? {
         let operation = declared_operation(parameter.role);
         let name = parameter.parameter.id.as_str();
-        add_v3_tensor(
+        add_mla_moe_tensor(
             tensors,
             name,
             parameter.shape,
             operation,
-            v3_format(args, name, operation),
+            mla_moe_format(args, name, operation),
         )?;
     }
     Ok(())
@@ -1083,10 +1028,11 @@ fn add_v3_declared(
 
 /// Logical ordinary and independent-expert source matrix geometry. Storage
 /// layouts reference the retained construction slots before scalar encoding.
-pub(crate) fn v3_source_linear_shapes(
-    args: &V3Args,
+pub(crate) fn mla_moe_source_linear_shapes(
+    args: &MlaMoeArgs,
 ) -> Result<BTreeMap<String, Vec<usize>>, String> {
-    let declaration = super::parallel::v3_parameter_description(args).map_err(|e| e.to_string())?;
+    let declaration =
+        super::parallel::mla_moe_parameter_description(args).map_err(|e| e.to_string())?;
     let mut shapes = declaration
         .groups()
         .iter()
@@ -1099,7 +1045,7 @@ pub(crate) fn v3_source_linear_shapes(
                 .map(|shape| (member.target().to_owned(), shape.to_vec()))
         })
         .collect::<BTreeMap<_, _>>();
-    for bank in super::v3::expert_bank_specs(args)
+    for bank in super::mla_moe::expert_bank_specs(args)
         .map_err(|e| e.to_string())?
         .values()
     {
@@ -1110,8 +1056,8 @@ pub(crate) fn v3_source_linear_shapes(
             .id
             .as_str()
             .strip_suffix(".gate_up_proj")
-            .ok_or("DeepSeek-V3 expert source has no declared gate/up root")?;
-        visit_v3_expert_sources(&source, root, |_, _, independent, shape| {
+            .ok_or("MLA/MoE expert source has no declared gate/up root")?;
+        visit_mla_moe_expert_sources(&source, root, |_, _, independent, shape| {
             for name in independent {
                 shapes.insert(name.to_owned(), shape[1..].to_vec());
             }
@@ -1121,12 +1067,12 @@ pub(crate) fn v3_source_linear_shapes(
     Ok(shapes)
 }
 
-fn visit_v3_expert_sources(
+fn visit_mla_moe_expert_sources(
     source: &oi_kit_inference_nn::PackedGatedProductParameters<'_>,
     root: &str,
     mut visit: impl FnMut(&str, &str, Vec<&str>, Vec<usize>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let names = expert_sources::v3_names(source, root);
+    let names = expert_sources::mla_moe_names(source, root);
     let read = source.unfused_shape();
     for (projection, packed_name, independent, shape) in [
         (
@@ -1165,8 +1111,8 @@ fn visit_v3_expert_sources(
     Ok(())
 }
 
-fn v3_expert_group(
-    args: &V3Args,
+fn mla_moe_expert_group(
+    args: &MlaMoeArgs,
     root: &str,
     projection: &str,
     packed_name: &str,
@@ -1178,7 +1124,7 @@ fn v3_expert_group(
     let mut split_keys = Vec::new();
     for name in independent {
         split_keys.push(name.to_owned());
-        split.extend(v3_matrix_constraints(
+        split.extend(mla_moe_matrix_constraints(
             name,
             packed_shape[1..].to_vec(),
             args.linear_format_for(name),
@@ -1193,7 +1139,7 @@ fn v3_expert_group(
         variants.push(LayoutVariant {
             id: "packed".into(),
             discriminator_keys: vec![packed_name.to_owned()],
-            tensors: v3_matrix_constraints(
+            tensors: mla_moe_matrix_constraints(
                 packed_name,
                 packed_shape,
                 args.linear_format_for(packed_name),
@@ -1207,7 +1153,7 @@ fn v3_expert_group(
     })
 }
 
-fn v3_format(args: &V3Args, name: &str, operation: TensorOperation) -> LinearFormat {
+fn mla_moe_format(args: &MlaMoeArgs, name: &str, operation: TensorOperation) -> LinearFormat {
     if operation != TensorOperation::Matrix
         || name.ends_with(".mlp.gate.weight")
         || (matches!(args.linear_format_for(name), LinearFormat::E4M3BlockFp8(_))
@@ -1219,7 +1165,7 @@ fn v3_format(args: &V3Args, name: &str, operation: TensorOperation) -> LinearFor
     }
 }
 
-fn add_v3_tensor(
+fn add_mla_moe_tensor(
     output: &mut Vec<SafetensorsTensorConstraint>,
     name: &str,
     shape: Vec<usize>,
@@ -1227,7 +1173,7 @@ fn add_v3_tensor(
     format: LinearFormat,
 ) -> Result<(), String> {
     if operation == TensorOperation::Matrix {
-        output.extend(v3_matrix_constraints(name, shape, format)?);
+        output.extend(mla_moe_matrix_constraints(name, shape, format)?);
     } else {
         output.push(SafetensorsTensorConstraint::required(
             name,
@@ -1238,7 +1184,7 @@ fn add_v3_tensor(
     Ok(())
 }
 
-fn v3_matrix_constraints(
+fn mla_moe_matrix_constraints(
     name: &str,
     shape: Vec<usize>,
     format: LinearFormat,

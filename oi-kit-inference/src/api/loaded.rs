@@ -1360,7 +1360,10 @@ pub(super) fn loaded_text_artifact(
             (
                 tokenizer,
                 chat_template,
-                merge_eos_token_id_sources([sidecar_eos_token_ids, gguf_eos_token_ids(&metadata)?]),
+                merge_eos_token_id_sources([
+                    sidecar_eos_token_ids,
+                    gguf_eos_token_ids(kind, &metadata)?,
+                ]),
                 path.display().to_string(),
             )
         }

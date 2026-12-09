@@ -791,6 +791,28 @@ pub(crate) const TAGGED_PARAMETER_TOOL_SPEC: DeclarativeDialectSpec = Declarativ
     stop_sequences: &["<|im_end|>"],
 };
 
+pub(crate) const GLM_TOOL_SPEC: DeclarativeDialectSpec = DeclarativeDialectSpec {
+    call: ExactEnvelope {
+        prefix: "<tool_call>",
+        suffix: "",
+    },
+    payload_shape: DeclarativePayloadShape::TaggedParameters(TaggedParametersEncoding {
+        function_prefix: "",
+        function_name_suffix: "",
+        parameter_prefix: "<arg_key>",
+        parameter_name_suffix: "</arg_key>",
+        parameter_type: None,
+        parameter_value_prefix: "<arg_value>",
+        strip_value_framing: false,
+        parameter_suffix: "</arg_value>",
+        function_suffix: "</tool_call>",
+    }),
+    call_separator: "",
+    required_structural_tokens: &["<|assistant|>", "<|observation|>", "<|user|>"],
+    stop_sequences: &["<|user|>", "<|observation|>"],
+    ..TAGGED_PARAMETER_TOOL_SPEC
+};
+
 pub(crate) const MISTRAL_JSON_LIST_TOOL_SPEC: DeclarativeDialectSpec = DeclarativeDialectSpec {
     generation_prompt_behavior: GenerationPromptBehavior::HonorRequest,
     reasoning_template_kwarg: "enable_thinking",

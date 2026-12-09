@@ -1198,14 +1198,17 @@ where
     ))
 }
 
-fn prepare_deepseek_v3_routed_text_architecture<B, S>(
+fn prepare_mla_moe_routed_text_architecture<B, S>(
     inspection: &oi_kit_inference_core::ArtifactInspection<
         crate::processor_plan::ArtifactArchitecturePlan,
     >,
     selected: SelectedRoutedTextRealization,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-) -> Result<PreparedRoutedTextArchitecture<crate::deepseek::v3::Model<B>>, PreparedExecutionError>
+) -> Result<
+    PreparedRoutedTextArchitecture<crate::deepseek::mla_moe::Model<B>>,
+    PreparedExecutionError,
+>
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
@@ -1229,7 +1232,7 @@ where
         inspection.architecture_plan().gguf_plan(),
     ) {
         (Some(plan), None) => match plan.model() {
-            crate::configuration::SafetensorsModelConfig::DeepSeekV3(args)
+            crate::configuration::SafetensorsModelConfig::MlaMoe(args)
                 if args.num_nextn_predict_layers == 0 && args.has_sparse_moe_layers() =>
             {
                 args
@@ -1241,7 +1244,7 @@ where
             }
         },
         (None, Some(plan)) => match plan.model() {
-            crate::configuration::GgufModelConfig::DeepSeekV3(args)
+            crate::configuration::GgufModelConfig::MlaMoe(args)
                 if args.num_nextn_predict_layers == 0 && args.has_sparse_moe_layers() =>
             {
                 args
@@ -1270,29 +1273,38 @@ where
         .requirements()
         .shared_component_definition()
         .ok_or_else(|| {
-            RoutedTextPreparationError::Invalid("V3 selection has no retained definition".into())
+            RoutedTextPreparationError::Invalid(
+                "MLA/MoE selection has no retained definition".into(),
+            )
         })?;
     let source_architecture = text
         .uses_weight_transform()
         .then(|| {
-            let definition = crate::deepseek::v3::project_parameters(args, &retained)?;
-            crate::deepseek::v3::V3Kernel::<B>::from_definition(args.clone(), definition, context)
-                .and_then(|kernel| kernel.into_model())
+            let definition = crate::deepseek::mla_moe::project_parameters(args, &retained)?;
+            crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_definition(
+                args.clone(),
+                definition,
+                context,
+            )
+            .and_then(|kernel| kernel.into_model())
         })
         .transpose()
         .map_err(PreparedExecutionError::mechanism)?;
-    let selected_args = crate::replicated_text::selected_deepseek_v3_args(args, &text)
+    let selected_args = crate::replicated_text::selected_mla_moe_args(args, &text)
         .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
-        crate::deepseek::v3_architecture_fingerprint(&selected_args);
+        crate::deepseek::mla_moe_architecture_fingerprint(&selected_args);
     let definition = crate::replicated_text::executable_component(&text)
         .map_err(PreparedExecutionError::architecture)?;
-    let architecture =
-        crate::deepseek::v3::V3Kernel::<B>::from_definition(selected_args, definition, context)
-            .and_then(|kernel| kernel.into_model())
-            .map_err(PreparedExecutionError::mechanism)?;
+    let architecture = crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_definition(
+        selected_args,
+        definition,
+        context,
+    )
+    .and_then(|kernel| kernel.into_model())
+    .map_err(PreparedExecutionError::mechanism)?;
     let capability_estimate =
-        crate::capability::deepseek_v3(args).map_err(PreparedExecutionError::architecture)?;
+        crate::capability::mla_moe(args).map_err(PreparedExecutionError::architecture)?;
     let targets =
         addressable_parameter_targets::<GatedProductOperation>(bank_residency, &plan, &catalog);
     let prepared = crate::replicated_text::prepare_architecture_handoff_with_addressable::<B, S, _>(
@@ -1676,8 +1688,8 @@ where
             .map(|plan| plan.model()),
     );
     match models {
-        (Some(crate::configuration::SafetensorsModelConfig::DeepSeekV3(_)), None)
-        | (None, Some(crate::configuration::GgufModelConfig::DeepSeekV3(_))) => {
+        (Some(crate::configuration::SafetensorsModelConfig::MlaMoe(_)), None)
+        | (None, Some(crate::configuration::GgufModelConfig::MlaMoe(_))) => {
             visit_gated_routed_prediction_target_architecture::<B, D::GatedState, M, _>(
                 inspection,
                 selected,
@@ -1726,7 +1738,7 @@ where
     }
 }
 
-/// Constructs the admitted DeepSeek-V3 target, pairs its extension, and invokes generic mechanisms.
+/// Constructs the admitted MLA/MoE target, pairs its extension, and invokes generic mechanisms.
 pub fn visit_gated_routed_prediction_target_architecture<B, S, M, V>(
     inspection: &oi_kit_inference_core::ArtifactInspection<crate::processor_plan::ArtifactArchitecturePlan>,
     selected: SelectedRoutedTextRealization,
@@ -1749,7 +1761,7 @@ where
     M: crate::prediction_extension::PredictionExtensionMaterializer<B>,
     V: RoutedPredictionTargetVisitor<B, S, M, SelectedRoutedBank>,
 {
-    let prepared = prepare_deepseek_v3_routed_text_architecture::<B, S>(
+    let prepared = prepare_mla_moe_routed_text_architecture::<B, S>(
         inspection,
         selected,
         store.clone(),
@@ -2077,11 +2089,11 @@ where
         (Some(plan), None)
             if matches!(
                 plan.model(),
-                crate::configuration::SafetensorsModelConfig::DeepSeekV3(args)
+                crate::configuration::SafetensorsModelConfig::MlaMoe(args)
                     if args.num_nextn_predict_layers == 0 && args.has_sparse_moe_layers()
             ) =>
         {
-            prepare_deepseek_v3_routed_text_architecture::<B, S>(
+            prepare_mla_moe_routed_text_architecture::<B, S>(
                 inspection,
                 selected,
                 store.clone(),
@@ -2092,11 +2104,11 @@ where
         (None, Some(plan))
             if matches!(
                 plan.model(),
-                crate::configuration::GgufModelConfig::DeepSeekV3(args)
+                crate::configuration::GgufModelConfig::MlaMoe(args)
                     if args.num_nextn_predict_layers == 0 && args.has_sparse_moe_layers()
             ) =>
         {
-            prepare_deepseek_v3_routed_text_architecture::<B, S>(
+            prepare_mla_moe_routed_text_architecture::<B, S>(
                 inspection,
                 selected,
                 store.clone(),
@@ -3020,7 +3032,7 @@ fn derive_routed_text_requirements(
         Lfm2(&'a crate::lfm2::ModelArgs),
         KimiLinear(&'a crate::kimi_linear::ModelArgs),
         QwenHybrid(&'a crate::qwen::hybrid::HybridConfig),
-        DeepSeekV3(&'a crate::deepseek::V3Args),
+        MlaMoe(&'a crate::deepseek::MlaMoeArgs),
         DeepSeekV4(&'a crate::deepseek::V4Args),
     }
     let family = match (
@@ -3054,10 +3066,10 @@ fn derive_routed_text_requirements(
             {
                 Family::QwenHybrid(&args.text)
             }
-            crate::configuration::SafetensorsModelConfig::DeepSeekV3(args)
+            crate::configuration::SafetensorsModelConfig::MlaMoe(args)
                 if args.num_nextn_predict_layers == 0 && args.has_sparse_moe_layers() =>
             {
-                Family::DeepSeekV3(args)
+                Family::MlaMoe(args)
             }
             crate::configuration::SafetensorsModelConfig::DeepSeekV4(args)
                 if args.num_nextn_predict_layers == 0 =>
@@ -3091,10 +3103,10 @@ fn derive_routed_text_requirements(
             {
                 Family::QwenHybrid(&args.text)
             }
-            crate::configuration::GgufModelConfig::DeepSeekV3(args)
+            crate::configuration::GgufModelConfig::MlaMoe(args)
                 if args.num_nextn_predict_layers == 0 && args.has_sparse_moe_layers() =>
             {
-                Family::DeepSeekV3(args)
+                Family::MlaMoe(args)
             }
             crate::configuration::GgufModelConfig::DeepSeekV4(args)
                 if args.num_nextn_predict_layers == 0 =>
@@ -3112,7 +3124,7 @@ fn derive_routed_text_requirements(
         Family::Lfm2(args) => args.num_experts_per_tok,
         Family::KimiLinear(args) => args.num_experts_per_token,
         Family::QwenHybrid(args) => args.num_experts_per_tok,
-        Family::DeepSeekV3(args) => args.num_experts_per_tok,
+        Family::MlaMoe(args) => args.num_experts_per_tok,
         Family::DeepSeekV4(args) => args.num_experts_per_tok,
     })
     .ok()
@@ -3154,7 +3166,7 @@ fn derive_routed_text_requirements(
             .map_err(oi_kit_inference_nn::Error::backend),
         Family::QwenHybrid(args) => crate::qwen::hybrid::block::expert_bank_specs(args)
             .map(|banks| banks.into_keys().collect::<Vec<_>>()),
-        Family::DeepSeekV3(args) => crate::deepseek::v3::expert_bank_specs(args)
+        Family::MlaMoe(args) => crate::deepseek::mla_moe::expert_bank_specs(args)
             .map(|banks| banks.into_keys().collect::<Vec<_>>()),
         Family::DeepSeekV4(args) => crate::deepseek::v4::expert_bank_specs(args)
             .map(|banks| banks.into_keys().collect::<Vec<_>>()),
@@ -3305,18 +3317,18 @@ fn derive_routed_text_requirements(
             crate::qwen::hybrid::expert_residency_catalog(recipe_source.as_ref(), args)
                 .map_err(RoutedTextRequirementsError::Invalid),
         ),
-        Family::DeepSeekV3(args) => (
-            crate::replicated_text::deepseek_v3_replicated_text_requirements(inspection, args),
-            crate::deepseek::v3_expert_realization_plan(args, None, replicated_rank)
+        Family::MlaMoe(args) => (
+            crate::replicated_text::mla_moe_replicated_text_requirements(inspection, args),
+            crate::deepseek::mla_moe_expert_realization_plan(args, None, replicated_rank)
                 .map_err(|error| RoutedTextRequirementsError::Invalid(error.to_string()))
                 .and_then(|plan| {
                     plan.ok_or_else(|| {
                         RoutedTextRequirementsError::Invalid(
-                            "V3 routed text has no declared bank".into(),
+                            "MLA/MoE routed text has no declared bank".into(),
                         )
                     })
                 }),
-            crate::deepseek::v3_expert_residency_catalog(recipe_source.as_ref(), args, None)
+            crate::deepseek::mla_moe_expert_residency_catalog(recipe_source.as_ref(), args, None)
                 .map_err(RoutedTextRequirementsError::Invalid),
         ),
         Family::DeepSeekV4(args) => (

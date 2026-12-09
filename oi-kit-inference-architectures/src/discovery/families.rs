@@ -777,7 +777,7 @@ pub(super) fn remaining_safetensors(
         SafetensorsModelConfig::Qwen4Exp(c, _) => {
             qwen4_exp(g, c.configuration(), c.target_parameters())
         }
-        SafetensorsModelConfig::DeepSeekV3(c) => deepseek_v3(g, c),
+        SafetensorsModelConfig::MlaMoe(c) => mla_moe(g, c),
         SafetensorsModelConfig::DeepSeekV4(c) => deepseek_v4(g, c),
         SafetensorsModelConfig::DiffusionGemma(c) => diffusion_gemma(g, c),
         SafetensorsModelConfig::Gemma4(c) => gemma(g, c),
@@ -828,7 +828,7 @@ pub(super) fn remaining_gguf(g: &mut Builder, c: &GgufModelConfig) {
             plan.text_plan().parameter_declaration(),
         ),
         GgufModelConfig::VoiceChat(c) => super::voicechat::describe(g, c),
-        GgufModelConfig::DeepSeekV3(c) => deepseek_v3(g, c),
+        GgufModelConfig::MlaMoe(c) => mla_moe(g, c),
         GgufModelConfig::DeepSeekV4(c) => deepseek_v4(g, c),
         GgufModelConfig::DiffusionGemma(c) => diffusion_gemma(g, c),
         GgufModelConfig::Gemma4(c) => gemma(g, c),
@@ -1240,25 +1240,25 @@ pub(super) fn nemotron(g: &mut Builder, declaration: &crate::nemotron_h::Declara
     }
 }
 
-fn deepseek_v3(g: &mut Builder, c: &crate::deepseek::V3Args) {
+fn mla_moe(g: &mut Builder, c: &crate::deepseek::MlaMoeArgs) {
     let statics = &c.parameters().statics;
     let width = statics.embedding_spec().dimensions as usize;
     let mut previous = declared_static_input(g, statics);
     for i in 0..c.layer_schedule.len() {
         let path = format!("model.layers.{i}");
         let block = g.block(&previous, i, &path, axes(width));
-        previous = deepseek_v3_unit(g, c, i, &path, &block);
+        previous = mla_moe_unit(g, c, i, &path, &block);
     }
     declared_static_output(g, &previous, statics);
-    super::components::deepseek_v3::readout(g, c);
+    super::components::mla_moe::readout(g, c);
     if c.num_nextn_predict_layers > 0 {
-        super::components::deepseek_v3::prediction_scopes(g, c, &previous);
+        super::components::mla_moe::prediction_scopes(g, c, &previous);
     }
 }
 
-pub(super) fn deepseek_v3_unit(
+pub(super) fn mla_moe_unit(
     g: &mut Builder,
-    c: &crate::deepseek::V3Args,
+    c: &crate::deepseek::MlaMoeArgs,
     i: usize,
     path: &str,
     block: &str,
@@ -1273,8 +1273,8 @@ pub(super) fn deepseek_v3_unit(
         width,
         ArchitectureNodeKind::Attention,
     );
-    let spec = crate::deepseek::v3_specs::attention_spec(c, &format!("{path}.self_attn"))
-        .expect("admitted V3 MLA declaration");
+    let spec = crate::deepseek::mla_moe_specs::attention_spec(c, &format!("{path}.self_attn"))
+        .expect("admitted MLA declaration");
     g.get_mut(&op).attention = Some(AttentionAttributes {
         mechanism: Some(AttentionMechanism::Latent),
         recurrent: Some(false),
@@ -1295,7 +1295,7 @@ pub(super) fn deepseek_v3_unit(
         width,
         ArchitectureNodeKind::FeedForward,
     );
-    super::components::deepseek_v3::unit(g, c, i, path, &op, &ff);
+    super::components::mla_moe::unit(g, c, i, path, &op, &ff);
     if c.layer_schedule.get(i) != Some(&crate::deepseek::LayerPolicy::DenseMlp) {
         let attrs = moe(
             c.n_routed_experts,
@@ -1325,9 +1325,9 @@ pub(super) fn deepseek_v3_unit(
                 )),
                 residual_scale: Some(ComponentScalar::new(1.0)),
             },
-            crate::deepseek::v3::expert_bank_spec(c, i),
+            crate::deepseek::mla_moe::expert_bank_spec(c, i),
         );
-        super::components::deepseek_v3::shared_units(g, c, i, path, &ff);
+        super::components::mla_moe::shared_units(g, c, i, path, &ff);
     }
     output
 }

@@ -1,11 +1,11 @@
 //! Scalar component relationships from the same normalized decoder config used to build modules.
 use super::*;
-pub(super) mod deepseek_v3;
 pub(super) mod deepseek_v4;
 mod gated;
 pub(super) mod gemma4;
 pub(super) mod inkling;
 pub(super) mod kimi_linear;
+pub(super) mod mla_moe;
 pub(super) mod muse;
 use gated::gated_units;
 pub(super) mod k2_horizon;

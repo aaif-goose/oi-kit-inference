@@ -1,4 +1,4 @@
-//! Semantic parallel placement for DeepSeek target and prediction units.
+//! Semantic parallel placement for target and prediction units.
 
 use std::ops::Range;
 
@@ -11,13 +11,14 @@ use oi_kit_inference_runtime::{
 };
 
 use super::{
-    v3, v3_architecture_fingerprint, v4, v4_architecture_fingerprint, LayerPolicy, V3Args, V4Args,
+    mla_moe, mla_moe_architecture_fingerprint, v4, v4_architecture_fingerprint, LayerPolicy,
+    MlaMoeArgs, V4Args,
 };
 
-/// Planner-derived construction and mutable-state geometry for DeepSeek V3.
+/// Planner-derived construction and mutable-state geometry for MLA/MoE.
 #[derive(Debug, Clone)]
-pub struct V3LocalGeometry {
-    args: V3Args,
+pub struct MlaMoeLocalGeometry {
+    args: MlaMoeArgs,
     embedding_range: VocabularyParallelRange,
     output_range: VocabularyParallelRange,
     state_layout: StateLayout,
@@ -27,9 +28,9 @@ pub struct V3LocalGeometry {
     architecture_fingerprint: String,
 }
 
-impl V3LocalGeometry {
+impl MlaMoeLocalGeometry {
     /// Returns the rank-local arguments used to build every target and MTP unit.
-    pub const fn args(&self) -> &V3Args {
+    pub const fn args(&self) -> &MlaMoeArgs {
         &self.args
     }
 
@@ -58,13 +59,13 @@ impl V3LocalGeometry {
         self.shared_expert_intermediate_range.clone()
     }
 
-    pub(super) fn validate_for(&self, args: &V3Args) -> Result<(), ParallelPlanError> {
-        let parameters = v3_parameters(args)?;
+    pub(super) fn validate_for(&self, args: &MlaMoeArgs) -> Result<(), ParallelPlanError> {
+        let parameters = mla_moe_parameters(args)?;
         if self.parameters.as_ref() != &parameters
-            || self.architecture_fingerprint != v3_architecture_fingerprint(args)
+            || self.architecture_fingerprint != mla_moe_architecture_fingerprint(args)
         {
             return Err(invalid(
-                "rank-local V3 geometry belongs to a different model configuration",
+                "rank-local MLA/MoE geometry belongs to a different model configuration",
             ));
         }
         self.embedding_range
@@ -73,21 +74,21 @@ impl V3LocalGeometry {
         self.output_range
             .validate_global_rows(args.vocab_size)
             .map_err(|error| invalid(error.to_string()))?;
-        let expected = v3::state_layout(&self.args)
-            .map_err(|error| invalid(format!("invalid local V3 state geometry: {error}")))?;
+        let expected = mla_moe::state_layout(&self.args)
+            .map_err(|error| invalid(format!("invalid local MLA/MoE state geometry: {error}")))?;
         if expected != self.state_layout {
             return Err(invalid(
-                "rank-local V3 state layout drifted from unit geometry",
+                "rank-local MLA/MoE state layout drifted from unit geometry",
             ));
         }
         let local_expert = usize::try_from(self.args.moe_intermediate_size)
-            .map_err(|_| invalid("local V3 expert width exceeds usize"))?;
+            .map_err(|_| invalid("local MLA/MoE expert width exceeds usize"))?;
         let local_shared = local_expert
             .checked_mul(
                 usize::try_from(args.n_shared_experts)
-                    .map_err(|_| invalid("V3 shared expert count exceeds usize"))?,
+                    .map_err(|_| invalid("MLA/MoE shared expert count exceeds usize"))?,
             )
-            .ok_or_else(|| invalid("local V3 shared expert width overflowed usize"))?;
+            .ok_or_else(|| invalid("local MLA/MoE shared expert width overflowed usize"))?;
         match (
             &self.routed_expert_intermediate_range,
             &self.shared_expert_intermediate_range,
@@ -97,7 +98,7 @@ impl V3LocalGeometry {
             (None, None) => {}
             _ => {
                 return Err(invalid(
-                    "rank-local V3 routed/shared expert channel ranges drifted",
+                    "rank-local MLA/MoE routed/shared expert channel ranges drifted",
                 ));
             }
         }
@@ -326,42 +327,44 @@ fn same_logical_range(
     Ok(selected)
 }
 
-/// Derives complete V3 rank-local geometry exclusively from a resolved plan.
-pub fn v3_local_geometry(
-    args: &V3Args,
+/// Derives complete MLA/MoE rank-local geometry exclusively from a resolved plan.
+pub fn mla_moe_local_geometry(
+    args: &MlaMoeArgs,
     layout: &LocalModelLayout,
-) -> Result<V3LocalGeometry, ParallelPlanError> {
+) -> Result<MlaMoeLocalGeometry, ParallelPlanError> {
     args.validate()
         .map_err(|error| invalid(error.to_string()))?;
     let target = usize::try_from(args.num_hidden_layers)
-        .map_err(|_| invalid("V3 target layer count exceeds usize"))?;
+        .map_err(|_| invalid("MLA/MoE target layer count exceeds usize"))?;
     let total = usize::try_from(args.num_hidden_layers + args.num_nextn_predict_layers)
-        .map_err(|_| invalid("V3 total layer count exceeds usize"))?;
-    let attention =
-        super::v3_specs::attention_spec(args, "model.layers.0.self_attn").map_err(nn_invalid)?;
+        .map_err(|_| invalid("MLA/MoE total layer count exceeds usize"))?;
+    let attention = super::mla_moe_specs::attention_spec(args, "model.layers.0.self_attn")
+        .map_err(nn_invalid)?;
     let head_width = attention.geometry.query_head_dimensions() as usize;
     let query_targets = (0..total)
         .map(|layer| {
-            let declaration =
-                super::v3_specs::attention_spec(args, &format!("model.layers.{layer}.self_attn"))
-                    .map_err(nn_invalid)?;
+            let declaration = super::mla_moe_specs::attention_spec(
+                args,
+                &format!("model.layers.{layer}.self_attn"),
+            )
+            .map_err(nn_invalid)?;
             let query = match declaration.query {
-                super::v3_specs::QuerySpec::Direct(query) => query,
-                super::v3_specs::QuerySpec::LowRank(query) => query.second,
+                super::mla_moe_specs::QuerySpec::Direct(query) => query,
+                super::mla_moe_specs::QuerySpec::LowRank(query) => query.second,
             };
             Ok(query.weight.id.as_str().to_owned())
         })
         .collect::<Result<Vec<_>, ParallelPlanError>>()?;
-    let query_width = same_local_axis(layout, query_targets, 0, "V3", "attention heads")?;
+    let query_width = same_local_axis(layout, query_targets, 0, "MLA/MoE", "attention heads")?;
     if query_width % head_width != 0 {
         return Err(invalid(
-            "local V3 query width does not contain complete heads",
+            "local MLA/MoE query width does not contain complete heads",
         ));
     }
     let mut dense = args.intermediate_size;
     let mut routed_width = args.moe_intermediate_size;
     let heads = i32::try_from(query_width / head_width)
-        .map_err(|_| invalid("local V3 attention head count exceeds i32"))?;
+        .map_err(|_| invalid("local MLA/MoE attention head count exceeds i32"))?;
 
     let dense_layers = (0..target)
         .filter(|layer| args.layer_schedule.get(*layer) != Some(&LayerPolicy::SparseMoe));
@@ -370,10 +373,11 @@ pub fn v3_local_geometry(
             layout,
             dense_layers.map(|layer| format!("model.layers.{layer}.mlp.gate_proj.weight")),
             0,
-            "V3",
+            "MLA/MoE",
             "dense intermediate",
         )?;
-        dense = i32::try_from(width).map_err(|_| invalid("local V3 dense width exceeds i32"))?;
+        dense =
+            i32::try_from(width).map_err(|_| invalid("local MLA/MoE dense width exceeds i32"))?;
         let _ = first;
     }
     let sparse_layers = (0..total)
@@ -391,14 +395,14 @@ pub fn v3_local_geometry(
                     .iter()
                     .map(|layer| format!("model.layers.{layer}.mlp.experts.gate_up_proj")),
                 1,
-                "V3",
+                "MLA/MoE",
                 "expert intermediate",
             )?;
             if fused % 2 != 0 {
-                return Err(invalid("local V3 packed expert width is not even"));
+                return Err(invalid("local MLA/MoE packed expert width is not even"));
             }
             routed_width = i32::try_from(fused / 2)
-                .map_err(|_| invalid("local V3 expert width exceeds i32"))?;
+                .map_err(|_| invalid("local MLA/MoE expert width exceeds i32"))?;
             let global_routed = dim(args.moe_intermediate_size)?;
             let routed = same_logical_range(
                 layout,
@@ -406,19 +410,19 @@ pub fn v3_local_geometry(
                     .iter()
                     .map(|layer| format!("model.layers.{layer}.mlp.experts.gate_up_proj")),
                 global_routed,
-                "V3",
+                "MLA/MoE",
                 "routed expert intermediate",
             )?;
             let global_shared = global_routed
                 .checked_mul(dim(args.n_shared_experts)?)
-                .ok_or_else(|| invalid("V3 shared expert width overflowed usize"))?;
+                .ok_or_else(|| invalid("MLA/MoE shared expert width overflowed usize"))?;
             let shared = same_logical_range(
                 layout,
                 sparse_layers.iter().map(|layer| {
                     format!("model.layers.{layer}.mlp.shared_experts.gate_proj.weight")
                 }),
                 global_shared,
-                "V3",
+                "MLA/MoE",
                 "shared expert intermediate",
             )?;
             (routed, shared)
@@ -430,28 +434,28 @@ pub fn v3_local_geometry(
         .validate()
         .map_err(|error| invalid(error.to_string()))?;
     let global_vocabulary = usize::try_from(args.vocab_size)
-        .map_err(|_| invalid("V3 vocabulary size exceeds usize"))?;
-    let geometry = V3LocalGeometry {
-        state_layout: v3::state_layout(&local)
-            .map_err(|error| invalid(format!("invalid local V3 state layout: {error}")))?,
+        .map_err(|_| invalid("MLA/MoE vocabulary size exceeds usize"))?;
+    let geometry = MlaMoeLocalGeometry {
+        state_layout: mla_moe::state_layout(&local)
+            .map_err(|error| invalid(format!("invalid local MLA/MoE state layout: {error}")))?,
         embedding_range: vocabulary_range(
             layout,
             "model.embed_tokens",
             "model.embed_tokens.weight",
             global_vocabulary,
-            "V3",
+            "MLA/MoE",
         )?,
         output_range: vocabulary_range(
             layout,
             "lm_head",
             "lm_head.weight",
             global_vocabulary,
-            "V3",
+            "MLA/MoE",
         )?,
         routed_expert_intermediate_range,
         shared_expert_intermediate_range,
-        parameters: std::sync::Arc::new(v3_parameters(args)?),
-        architecture_fingerprint: v3_architecture_fingerprint(args),
+        parameters: std::sync::Arc::new(mla_moe_parameters(args)?),
+        architecture_fingerprint: mla_moe_architecture_fingerprint(args),
         args: local,
     };
     geometry.validate_for(args)?;
@@ -606,7 +610,7 @@ pub fn v4_local_geometry(
     Ok(geometry)
 }
 
-/// One compact routed bank owned by a DeepSeek PP×EP rank.
+/// One compact routed bank owned by a PP×EP rank.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PartitionExpertBankOwnership {
     global_unit: usize,
@@ -642,11 +646,11 @@ impl PartitionExpertBankOwnership {
     }
 }
 
-/// Exact prediction-free V3 geometry owned by one TP×PP×EP rank.
+/// Exact prediction-free MLA/MoE geometry owned by one TP×PP×EP rank.
 #[derive(Debug, Clone)]
-pub struct V3PartitionLocalGeometry {
+pub struct MlaMoePartitionLocalGeometry {
     target_units: Range<usize>,
-    local: V3LocalGeometry,
+    local: MlaMoeLocalGeometry,
     static_roles: Vec<String>,
     expert_realization: crate::ExpertRealizationPlan<oi_kit_inference_nn::GroupedGatedProductSpec>,
     expert_banks: Vec<PartitionExpertBankOwnership>,
@@ -703,13 +707,13 @@ macro_rules! partition_local_geometry_accessors {
     };
 }
 
-partition_local_geometry_accessors!(V3PartitionLocalGeometry, V3LocalGeometry);
+partition_local_geometry_accessors!(MlaMoePartitionLocalGeometry, MlaMoeLocalGeometry);
 partition_local_geometry_accessors!(V4PartitionLocalGeometry, V4LocalGeometry);
 
-/// Validated architecture-owned V3 partition handoff.
+/// Validated architecture-owned MLA/MoE partition handoff.
 #[derive(Debug, Clone)]
-pub struct V3PartitionLocalFoundation {
-    geometry: V3PartitionLocalGeometry,
+pub struct MlaMoePartitionLocalFoundation {
+    geometry: MlaMoePartitionLocalGeometry,
     resident_parameter_targets: Vec<String>,
     routed_parameter_targets: Vec<String>,
 }
@@ -743,18 +747,18 @@ macro_rules! partition_local_foundation_accessors {
     };
 }
 
-partition_local_foundation_accessors!(V3PartitionLocalFoundation, V3PartitionLocalGeometry);
+partition_local_foundation_accessors!(MlaMoePartitionLocalFoundation, MlaMoePartitionLocalGeometry);
 partition_local_foundation_accessors!(V4PartitionLocalFoundation, V4PartitionLocalGeometry);
 
-fn require_prediction_free_v3(args: &V3Args) -> Result<(), ParallelPlanError> {
+fn require_prediction_free_mla_moe(args: &MlaMoeArgs) -> Result<(), ParallelPlanError> {
     if args.num_nextn_predict_layers != 0 {
         return Err(invalid(
-            "partition-local DeepSeek-V3 does not admit embedded prediction units",
+            "partition-local MLA/MoE does not admit embedded prediction units",
         ));
     }
     if !args.has_sparse_moe_layers() {
         return Err(invalid(
-            "partition-local DeepSeek-V3 routed execution requires sparse target units",
+            "partition-local MLA/MoE routed execution requires sparse target units",
         ));
     }
     Ok(())
@@ -777,15 +781,15 @@ fn target_range(
     for (group, range) in group_ranges {
         if group.as_ref() != crate::decoder::TARGET_EXECUTION_GROUP {
             return Err(invalid(format!(
-                "prediction-free DeepSeek partition contains unsupported group {:?}",
+                "prediction-free partition contains unsupported group {:?}",
                 group.as_ref()
             )));
         }
         if range.is_empty() || range.end > target_count || target.replace(range).is_some() {
-            return Err(invalid("invalid or duplicate DeepSeek target range"));
+            return Err(invalid("invalid or duplicate target range"));
         }
     }
-    target.ok_or_else(|| invalid("DeepSeek partition has no target range"))
+    target.ok_or_else(|| invalid("partition has no target range"))
 }
 
 fn validate_expert_topology(
@@ -815,7 +819,7 @@ fn validate_expert_topology(
         || selected_collective.local_rank() != expected_collective.rank()
     {
         return Err(invalid(
-            "selected DeepSeek expert ownership differs from the Cartesian rank",
+            "selected expert ownership differs from the Cartesian rank",
         ));
     }
     Ok(expected)
@@ -853,7 +857,7 @@ fn expected_static_roles(
         || ownership.owns_output() != (target_units.end == target_count)
     {
         return Err(invalid(
-            "DeepSeek input/output ownership differs from the target range",
+            "input/output ownership differs from the target range",
         ));
     }
     let mut roles = Vec::new();
@@ -865,39 +869,39 @@ fn expected_static_roles(
     }
     if ownership.static_roles() != roles {
         return Err(invalid(format!(
-            "DeepSeek static roles {:?} differ from {roles:?}",
+            "static roles {:?} differ from {roles:?}",
             ownership.static_roles()
         )));
     }
     Ok(roles)
 }
 
-/// Derives exact prediction-free V3 TP×PP×EP geometry from routed-expert authority.
-pub fn v3_partition_local_geometry(
-    args: &V3Args,
+/// Derives exact prediction-free MLA/MoE TP×PP×EP geometry from routed-expert authority.
+pub fn mla_moe_partition_local_geometry(
+    args: &MlaMoeArgs,
     layout: &LocalModelLayout,
     group_ranges: impl IntoIterator<Item = (impl AsRef<str>, Range<usize>)>,
     ownership: &PartitionOwnership,
     topology: oi_kit_inference_core::ParallelRankTopology,
     realization: &crate::ExpertRealizationPlan<oi_kit_inference_nn::GroupedGatedProductSpec>,
-) -> Result<V3PartitionLocalGeometry, ParallelPlanError> {
-    require_prediction_free_v3(args)?;
+) -> Result<MlaMoePartitionLocalGeometry, ParallelPlanError> {
+    require_prediction_free_mla_moe(args)?;
     let target_count = usize::try_from(args.num_hidden_layers)
-        .map_err(|_| invalid("V3 target count exceeds usize"))?;
+        .map_err(|_| invalid("MLA/MoE target count exceeds usize"))?;
     let target_units = target_range(group_ranges, target_count)?;
-    let local = v3_local_geometry(args, layout)?;
-    let banks = v3::expert_bank_specs(args).map_err(nn_invalid)?;
+    let local = mla_moe_local_geometry(args, layout)?;
+    let banks = mla_moe::expert_bank_specs(args).map_err(nn_invalid)?;
     let global_experts = banks
         .values()
         .next()
-        .ok_or_else(|| invalid("V3 routed target has no declared expert banks"))?
+        .ok_or_else(|| invalid("MLA/MoE routed target has no declared expert banks"))?
         .group_count() as usize;
     let global_experts = validate_expert_topology(global_experts, topology, realization)?;
     if realization.unit_specs().len() != banks.len() {
-        return Err(invalid("selected V3 expert unit schedule drifted"));
+        return Err(invalid("selected MLA/MoE expert unit schedule drifted"));
     }
     let local_expert_count = i32::try_from(global_experts.len())
-        .map_err(|_| invalid("V3 local expert count exceeds i32"))?;
+        .map_err(|_| invalid("MLA/MoE local expert count exceeds i32"))?;
     for (unit, bank) in &banks {
         let expected = bank
             .clone()
@@ -905,13 +909,13 @@ pub fn v3_partition_local_geometry(
             .map_err(|error| invalid(error.to_string()))?;
         if realization.unit_spec(crate::decoder::TARGET_EXECUTION_GROUP, *unit) != Some(&expected) {
             return Err(invalid(format!(
-                "selected V3 expert bank geometry drifted at target unit {unit}"
+                "selected MLA/MoE expert bank geometry drifted at target unit {unit}"
             )));
         }
     }
     let intermediate_range = local
         .routed_expert_intermediate_range()
-        .ok_or_else(|| invalid("V3 routed target has no TP expert range"))?;
+        .ok_or_else(|| invalid("MLA/MoE routed target has no TP expert range"))?;
     let static_roles =
         expected_static_roles(&target_units, target_count, ownership, &["norm", "output"])?;
     let expert_banks = compact_banks(
@@ -920,7 +924,7 @@ pub fn v3_partition_local_geometry(
         &global_experts,
         intermediate_range,
     );
-    Ok(V3PartitionLocalGeometry {
+    Ok(MlaMoePartitionLocalGeometry {
         target_units,
         local,
         static_roles,
@@ -1011,19 +1015,22 @@ fn split_parameter_targets(
     (resident, routed_targets)
 }
 
-impl V3PartitionLocalFoundation {
-    /// Validates V3 groups, compressed state, boundary roles, and compact-bank selection.
+impl MlaMoePartitionLocalFoundation {
+    /// Validates MLA/MoE groups, compressed state, boundary roles, and compact-bank selection.
     pub fn from_partition(
-        args: &V3Args,
-        partition: &ArchitecturePartition<V3PartitionLocalGeometry, v3::TargetBoundarySchema>,
+        args: &MlaMoeArgs,
+        partition: &ArchitecturePartition<
+            MlaMoePartitionLocalGeometry,
+            mla_moe::TargetBoundarySchema,
+        >,
     ) -> Result<Self, ParallelPlanError> {
-        require_prediction_free_v3(args)?;
+        require_prediction_free_mla_moe(args)?;
         let geometry = partition.local_geometry();
         geometry.local.validate_for(args)?;
         let target_count = usize::try_from(args.num_hidden_layers)
-            .map_err(|_| invalid("V3 target count exceeds usize"))?;
+            .map_err(|_| invalid("MLA/MoE target count exceeds usize"))?;
         if geometry.target_units.is_empty() || geometry.target_units.end > target_count {
-            return Err(invalid("V3 partition-local target range drifted"));
+            return Err(invalid("MLA/MoE partition-local target range drifted"));
         }
         let expected_groups = [(
             crate::decoder::TARGET_EXECUTION_GROUP,
@@ -1033,7 +1040,7 @@ impl V3PartitionLocalFoundation {
             partition,
             &expected_groups,
             &geometry.local_state_layout()?,
-            v3::TargetBoundarySchema::from_args(args),
+            mla_moe::TargetBoundarySchema::from_args(args),
         )?;
         let (resident_parameter_targets, routed_parameter_targets) =
             split_parameter_targets(partition, |target| {
@@ -1056,7 +1063,7 @@ impl V3PartitionLocalFoundation {
                     .any(|target| target.starts_with(&format!("{root}.gate")))
             {
                 return Err(invalid(format!(
-                    "V3 target unit {unit} does not own routed, shared, and router parameters"
+                    "MLA/MoE target unit {unit} does not own routed, shared, and router parameters"
                 )));
             }
         }
@@ -1140,38 +1147,38 @@ where
         .collect::<Vec<_>>();
     if actual_groups != expected_groups {
         return Err(invalid(
-            "DeepSeek partition groups differ from family-local geometry",
+            "partition groups differ from family-local geometry",
         ));
     }
     let state = partition
         .state()
-        .ok_or_else(|| invalid("DeepSeek target partition has no selected state"))?;
+        .ok_or_else(|| invalid("target partition has no selected state"))?;
     if state.global_layer_offset() != expected_groups[0].1.start || state.layout() != expected_state
     {
         return Err(invalid(
-            "DeepSeek partition state differs from its global target range",
+            "partition state differs from its global target range",
         ));
     }
     if partition.boundary_schema() != &expected_boundary {
         return Err(invalid(
-            "DeepSeek partition boundary differs from the role-exact target schema",
+            "partition boundary differs from the role-exact target schema",
         ));
     }
     Ok(())
 }
 
-/// Declares pinned V3 embedding, normalization, and vocabulary placement.
-pub fn v3_static_parameter_groups(
-    args: &V3Args,
+/// Declares pinned MLA/MoE embedding, normalization, and vocabulary placement.
+pub fn mla_moe_static_parameter_groups(
+    args: &MlaMoeArgs,
 ) -> Result<Vec<ParameterGroupSpec>, ParallelPlanError> {
-    Ok(v3_pinned_parameter_groups(args)?
+    Ok(mla_moe_pinned_parameter_groups(args)?
         .into_iter()
         .map(|(_, group)| group)
         .collect())
 }
 
-fn v3_pinned_parameter_groups(
-    args: &V3Args,
+fn mla_moe_pinned_parameter_groups(
+    args: &MlaMoeArgs,
 ) -> Result<Vec<(&'static str, ParameterGroupSpec)>, ParallelPlanError> {
     args.parameters().statics.pinned_parameter_groups(
         crate::decoder::ParameterEncoding::Stored,
@@ -1181,29 +1188,29 @@ fn v3_pinned_parameter_groups(
     )
 }
 
-/// Declares one V3 target or embedded-prediction unit's semantic groups.
-pub fn v3_layer_parameter_groups(
-    args: &V3Args,
+/// Declares one MLA/MoE target or embedded-prediction unit's semantic groups.
+pub fn mla_moe_layer_parameter_groups(
+    args: &MlaMoeArgs,
     layer: usize,
 ) -> Result<Vec<ParameterGroupSpec>, ParallelPlanError> {
     let target = usize::try_from(args.num_hidden_layers)
-        .map_err(|_| invalid("V3 target layer count exceeds usize"))?;
+        .map_err(|_| invalid("MLA/MoE target layer count exceeds usize"))?;
     let total = usize::try_from(args.num_hidden_layers + args.num_nextn_predict_layers)
-        .map_err(|_| invalid("V3 total layer count exceeds usize"))?;
+        .map_err(|_| invalid("MLA/MoE total layer count exceeds usize"))?;
     if layer >= total {
         return Err(invalid(format!(
-            "V3 layer {layer} is outside {total} units"
+            "MLA/MoE layer {layer} is outside {total} units"
         )));
     }
     let root = format!("model.layers.{layer}");
     let attention = format!("{root}.self_attn");
-    let spec = super::v3_specs::attention_spec(args, &attention).map_err(nn_invalid)?;
+    let spec = super::mla_moe_specs::attention_spec(args, &attention).map_err(nn_invalid)?;
     let query = match &spec.query {
-        super::v3_specs::QuerySpec::Direct(projection) => projection,
-        super::v3_specs::QuerySpec::LowRank(query) => &query.second,
+        super::mla_moe_specs::QuerySpec::Direct(projection) => projection,
+        super::mla_moe_specs::QuerySpec::LowRank(query) => &query.second,
     };
-    let mut heads = Vec::new();
-    for projection in [query, &spec.kv_b, &spec.output] {
+    let mut heads = spec.kv_b.logical_parameters().map_err(nn_invalid)?;
+    for projection in [query, &spec.output] {
         heads.extend(projection.logical_parameters().map_err(nn_invalid)?);
     }
     let mut groups = vec![oi_kit_inference_runtime::logical_parameter_group(
@@ -1222,7 +1229,7 @@ pub fn v3_layer_parameter_groups(
     let mut rank = spec.kv_a.logical_parameters().map_err(nn_invalid)?;
     rank.extend(spec.kv_norm.logical_parameters().map_err(nn_invalid)?);
     groups.push(replicated_group(format!("{root}.attention_rank"), &rank)?);
-    if let super::v3_specs::QuerySpec::LowRank(query) = &spec.query {
+    if let super::mla_moe_specs::QuerySpec::LowRank(query) = &spec.query {
         let mut rank = Vec::new();
         if let Some(first) = &query.first {
             rank.extend(first.logical_parameters().map_err(nn_invalid)?);
@@ -1238,7 +1245,7 @@ pub fn v3_layer_parameter_groups(
     let norms = ["input_layernorm", "post_attention_layernorm"]
         .into_iter()
         .map(|field| {
-            super::v3_specs::normalization_spec(
+            super::mla_moe_specs::normalization_spec(
                 args,
                 &format!("{root}.{field}.weight"),
                 args.hidden_size,
@@ -1248,12 +1255,12 @@ pub fn v3_layer_parameter_groups(
         .map_err(nn_invalid)?;
     groups.push(replicated_group(format!("{root}.norms"), norms.as_slice())?);
     if layer >= target {
-        let prediction = super::v3_specs::prediction_spec(args, &root).map_err(nn_invalid)?;
+        let prediction = super::mla_moe_specs::prediction_spec(args, &root).map_err(nn_invalid)?;
         groups.push(replicated_group(format!("{root}.prediction"), &prediction)?);
     }
     let sparse = layer >= target || args.layer_schedule.get(layer) == Some(&LayerPolicy::SparseMoe);
     if sparse {
-        let declaration = v3::routed_spec(args, layer, None).map_err(nn_invalid)?;
+        let declaration = mla_moe::routed_spec(args, layer, None).map_err(nn_invalid)?;
         groups.push(packed_expert_group(
             format!("{root}.mlp.routed_expert_intermediate"),
             &declaration.parameters.experts,
@@ -1268,8 +1275,8 @@ pub fn v3_layer_parameter_groups(
             &declaration.shared,
         )?);
     } else {
-        let dense =
-            super::v3_specs::dense_parameters(args, &format!("{root}.mlp")).map_err(nn_invalid)?;
+        let dense = super::mla_moe_specs::dense_parameters(args, &format!("{root}.mlp"))
+            .map_err(nn_invalid)?;
         groups.push(gated_projection_group(
             format!("{root}.mlp.intermediate"),
             ParameterRole::FeedForwardIntermediate,
@@ -1319,7 +1326,7 @@ fn packed_expert_group(
     bank: &oi_kit_inference_nn::GroupedGatedProductSpec,
 ) -> Result<ParameterGroupSpec, ParallelPlanError> {
     let oi_kit_inference_nn::GatedProductGroupLayout::Packed { gate_up, .. } = bank.layout() else {
-        return Err(invalid("DeepSeek placement requires packed experts"));
+        return Err(invalid("placement requires packed experts"));
     };
     let width = bank.intermediate_dimensions() as usize;
     oi_kit_inference_runtime::logical_parameter_group(
@@ -1382,26 +1389,27 @@ fn v4_pinned_parameter_groups(
     Ok(groups)
 }
 
-/// Describes every V3 target/prediction parameter with explicit graph ownership.
-pub fn v3_parameter_description(
-    args: &V3Args,
+/// Describes every MLA/MoE target/prediction parameter with explicit graph ownership.
+pub fn mla_moe_parameter_description(
+    args: &MlaMoeArgs,
 ) -> Result<ArchitectureParameterDescription, oi_kit_inference_nn::Error> {
     args.validate()
         .map_err(oi_kit_inference_nn::Error::invalid_input_source)?;
-    super::v3::state_layout(args)?;
-    v3_parameters(args).map_err(oi_kit_inference_nn::Error::invalid_input_source)
+    super::mla_moe::state_layout(args)?;
+    mla_moe_parameters(args).map_err(oi_kit_inference_nn::Error::invalid_input_source)
 }
 
-pub(super) fn v3_parameters(
-    args: &V3Args,
+pub(super) fn mla_moe_parameters(
+    args: &MlaMoeArgs,
 ) -> Result<ArchitectureParameterDescription, ParallelPlanError> {
-    deepseek_parameter_description(
+    parameter_description(
         usize::try_from(args.num_hidden_layers)
-            .map_err(|_| invalid("V3 target layer count exceeds usize"))?,
+            .map_err(|_| invalid("MLA/MoE target layer count exceeds usize"))?,
         usize::try_from(args.num_nextn_predict_layers)
-            .map_err(|_| invalid("V3 prediction count exceeds usize"))?,
-        v3_pinned_parameter_groups(args)?,
-        |flat| v3_layer_parameter_groups(args, flat),
+            .map_err(|_| invalid("MLA/MoE prediction count exceeds usize"))?,
+        args.layout != super::config::MlaLayout::GlmSafeTensors,
+        mla_moe_pinned_parameter_groups(args)?,
+        |flat| mla_moe_layer_parameter_groups(args, flat),
     )
 }
 
@@ -1417,11 +1425,12 @@ pub fn v4_parameter_description(
 pub(super) fn v4_parameters(
     args: &V4Args,
 ) -> Result<ArchitectureParameterDescription, ParallelPlanError> {
-    deepseek_parameter_description(
+    parameter_description(
         usize::try_from(args.num_hidden_layers)
             .map_err(|_| invalid("V4 target layer count exceeds usize"))?,
         usize::try_from(args.num_nextn_predict_layers)
             .map_err(|_| invalid("V4 prediction count exceeds usize"))?,
+        true,
         v4_pinned_parameter_groups(args)?,
         |flat| v4_layer_parameter_groups(args, flat),
     )
@@ -1445,9 +1454,10 @@ pub(super) fn execution_layout(
     Ok((graph, layout))
 }
 
-fn deepseek_parameter_description(
+fn parameter_description(
     targets: usize,
     predictions: usize,
+    prediction_uses_shared_embedding: bool,
     static_groups: Vec<(&'static str, ParameterGroupSpec)>,
     mut unit_groups: impl FnMut(usize) -> Result<Vec<ParameterGroupSpec>, ParallelPlanError>,
 ) -> Result<ArchitectureParameterDescription, ParallelPlanError> {
@@ -1455,7 +1465,7 @@ fn deepseek_parameter_description(
     let mut owned = static_groups
         .into_iter()
         .map(|(role, group)| {
-            let owner = if role == "embedding" {
+            let owner = if role == "embedding" && prediction_uses_shared_embedding {
                 ParameterGroupOwner::static_any_of(["embedding", "mtp"])
             } else {
                 ParameterGroupOwner::static_role(role)

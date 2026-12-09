@@ -1,8 +1,8 @@
-//! Retained typed V3 target and prediction ownership and its explicit projections.
+//! Retained typed MLA/MoE target and prediction ownership and its explicit projections.
 use super::{
+    mla_moe_specs::{self, AttentionSpec, LatentProjectionSpec, PredictionSpec, QuerySpec},
     moe::RoutedSpec,
-    v3_specs::{self, AttentionSpec, PredictionSpec, QuerySpec},
-    LayerPolicy, V3Args,
+    LayerPolicy, MlaMoeArgs,
 };
 use oi_kit_inference_nn::{
     DeclareLogicalParameters, Error, LinearSpec, NormalizationConstructionSpec as Norm,
@@ -25,11 +25,11 @@ pub(crate) struct Parameters {
     target_count: usize,
 }
 impl Parameters {
-    pub fn declare(args: &V3Args) -> Result<Self, Error> {
+    pub fn declare(args: &MlaMoeArgs) -> Result<Self, Error> {
         let target_count = args.num_hidden_layers as usize;
         let total = target_count
             .checked_add(args.num_nextn_predict_layers as usize)
-            .ok_or_else(|| Error::backend("V3 invocation count overflow"))?;
+            .ok_or_else(|| Error::backend("MLA/MoE invocation count overflow"))?;
         let blocks = (0..total)
             .map(|layer| {
                 let root = format!("model.layers.{layer}");
@@ -37,36 +37,38 @@ impl Parameters {
                     && args.layer_schedule.get(layer) == Some(&LayerPolicy::DenseMlp);
                 Ok(Block {
                     norms: [
-                        v3_specs::declare_normalization_spec(
+                        mla_moe_specs::declare_normalization_spec(
                             args,
                             &format!("{root}.input_layernorm.weight"),
                             args.hidden_size,
                         )?,
-                        v3_specs::declare_normalization_spec(
+                        mla_moe_specs::declare_normalization_spec(
                             args,
                             &format!("{root}.post_attention_layernorm.weight"),
                             args.hidden_size,
                         )?,
                     ],
-                    attention: v3_specs::declare_attention_spec(
+                    attention: mla_moe_specs::declare_attention_spec(
                         args,
                         &format!("{root}.self_attn"),
                     )?,
                     dense: dense
-                        .then(|| v3_specs::declare_dense_parameters(args, &format!("{root}.mlp")))
+                        .then(|| {
+                            mla_moe_specs::declare_dense_parameters(args, &format!("{root}.mlp"))
+                        })
                         .transpose()?,
                     routed: (!dense)
-                        .then(|| super::v3::declare_routed_spec(args, layer))
+                        .then(|| super::mla_moe::declare_routed_spec(args, layer))
                         .transpose()?,
                     prediction: (layer >= target_count)
-                        .then(|| v3_specs::declare_prediction_spec(args, &root))
+                        .then(|| mla_moe_specs::declare_prediction_spec(args, &root))
                         .transpose()?,
                     root,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let p = Self {
-            statics: super::v3::declare_static_spec(args).construction_specs()?,
+            statics: super::mla_moe::declare_static_spec(args).construction_specs()?,
             blocks,
             target_count,
         };
@@ -78,13 +80,13 @@ impl Parameters {
         self.blocks
             .iter()
             .find(|b| b.root == root)
-            .ok_or_else(|| Error::backend(format!("undeclared V3 invocation {root}")))
+            .ok_or_else(|| Error::backend(format!("undeclared MLA/MoE invocation {root}")))
     }
     pub fn prediction(&self, root: &str) -> Result<&PredictionSpec, Error> {
         self.block(root)?
             .prediction
             .as_ref()
-            .ok_or_else(|| Error::backend("V3 invocation is not a predictor"))
+            .ok_or_else(|| Error::backend("MLA/MoE invocation is not a predictor"))
     }
     pub fn target_only(&self) -> Self {
         let mut p = self.clone();
@@ -110,9 +112,9 @@ impl Parameters {
                 | NormalizationScale::LearnedOffset { weight: p, .. } => p.id.as_str() == name,
                 NormalizationScale::Unit => false,
             })
-            .ok_or_else(|| Error::backend(format!("undeclared V3 normalization {name}")))
+            .ok_or_else(|| Error::backend(format!("undeclared MLA/MoE normalization {name}")))
     }
-    pub fn with_formats(&self, args: &V3Args) -> Result<Self, Error> {
+    pub fn with_formats(&self, args: &MlaMoeArgs) -> Result<Self, Error> {
         let mut p = self.clone();
         let project = |s: &mut LinearSpec| -> Result<(), Error> {
             s.format = crate::linear_format::project_matrix_format(
@@ -147,11 +149,14 @@ impl Parameters {
                     project(&mut q.second)?;
                 }
             }
-            for s in [
-                &mut b.attention.kv_a,
-                &mut b.attention.kv_b,
-                &mut b.attention.output,
-            ] {
+            match &mut b.attention.kv_b {
+                LatentProjectionSpec::Reconstruct(kv) => project(kv)?,
+                LatentProjectionSpec::Absorbed { query, value } => {
+                    project(query)?;
+                    project(value)?;
+                }
+            }
+            for s in [&mut b.attention.kv_a, &mut b.attention.output] {
                 project(s)?;
             }
             if let Some(d) = &mut b.dense {
@@ -183,6 +188,13 @@ impl Parameters {
                 }
             }
             if let Some(d) = &mut b.prediction {
+                if let Some(e) = &mut d.token_embedding {
+                    e.format = crate::linear_format::project_matrix_format(
+                        &e.weight,
+                        &e.format,
+                        args.linear_format_for(e.weight.id.as_str()),
+                    )?;
+                }
                 project(&mut d.fusion)?;
                 project(&mut d.output)?;
             }
@@ -207,7 +219,17 @@ impl Parameters {
                 QuerySpec::Direct(q) => q.output = geometry.query_width(),
                 QuerySpec::LowRank(q) => q.second.output = geometry.query_width(),
             }
-            a.kv_b.output = geometry.reconstruction_width()?;
+            match &mut a.kv_b {
+                LatentProjectionSpec::Reconstruct(kv) => {
+                    kv.output = geometry.reconstruction_width()?
+                }
+                LatentProjectionSpec::Absorbed { query, value } => {
+                    query.output = heads
+                        .checked_mul(geometry.latent_dimensions())
+                        .ok_or_else(|| Error::backend("MLA local absorbed query width overflow"))?;
+                    value.output = geometry.value_width();
+                }
+            }
             a.output.input = geometry.value_width();
             a.geometry = geometry;
             if let Some(d) = &mut b.dense {
@@ -219,7 +241,7 @@ impl Parameters {
                 let ratio = r.shared.gate.output / r.parameters.experts.intermediate_dimensions();
                 let shared = ratio
                     .checked_mul(routed)
-                    .ok_or_else(|| Error::backend("V3 selected shared width overflow"))?;
+                    .ok_or_else(|| Error::backend("MLA/MoE selected shared width overflow"))?;
                 r.parameters.experts = r
                     .parameters
                     .experts
@@ -256,10 +278,125 @@ impl DeclareLogicalParameters for Parameters {
         Ok(p)
     }
 }
-impl DeclareLogicalParameters for V3Args {
+impl DeclareLogicalParameters for MlaMoeArgs {
     fn logical_parameters(
         &self,
     ) -> Result<Vec<oi_kit_inference_nn::LogicalParameterDeclaration<'_>>, Error> {
         self.parameters().logical_parameters()
+    }
+}
+
+impl Parameters {
+    pub(crate) fn execution_topology(
+        &self,
+        args: &MlaMoeArgs,
+        prediction: bool,
+    ) -> Result<oi_kit_inference_runtime::execution_topology::TextExecutionTopology, Error> {
+        use oi_kit_inference_runtime::execution_topology::*;
+        let blocks = if prediction {
+            &self.blocks[self.target_count..]
+        } else {
+            &self.blocks[..self.target_count]
+        };
+        let mut output = self.statics.output_projection_spec().into_owned();
+        let mut layers = Vec::with_capacity(blocks.len());
+        let gated = |spec: &oi_kit_inference_nn::SplitGatedProductSpec| -> Result<_, Error> {
+            Ok(FeedForwardTopology::Gated {
+                intermediate_size: spec.down.input as u64,
+                projections: spec
+                    .projections()
+                    .into_iter()
+                    .map(ProjectionTopology::from_spec)
+                    .collect::<Result<_, _>>()?,
+            })
+        };
+        for block in blocks {
+            let attention = &block.attention;
+            let mut projections = Vec::new();
+            let query_rank = match &attention.query {
+                QuerySpec::Direct(query) => {
+                    projections.push(query);
+                    None
+                }
+                QuerySpec::LowRank(query) => {
+                    projections.extend(query.first.iter());
+                    projections.push(&query.second);
+                    Some(query.normalization.dimensions as u64)
+                }
+            };
+            projections.push(&attention.kv_a);
+            match &attention.kv_b {
+                LatentProjectionSpec::Reconstruct(kv) => projections.push(kv),
+                LatentProjectionSpec::Absorbed { query, value } => {
+                    projections.extend([query, value])
+                }
+            }
+            projections.push(&attention.output);
+            let geometry = attention.geometry;
+            let mixer = TokenMixerTopology::LatentAttention {
+                input_scores: attention.arithmetic
+                    == oi_kit_inference_nn::AttentionArithmetic::InputScores,
+                heads: geometry.heads() as u64,
+                query_rank,
+                latent: geometry.latent_dimensions() as u64,
+                non_rotary: geometry.non_positional_dimensions() as u64,
+                rotary: geometry.positional_dimensions() as u64,
+                value: geometry.value_dimensions() as u64,
+                absorbed: matches!(attention.kv_b, LatentProjectionSpec::Absorbed { .. }),
+                projections: projections
+                    .into_iter()
+                    .map(ProjectionTopology::from_spec)
+                    .collect::<Result<_, _>>()?,
+            };
+            let feed_forward = match (&block.dense, &block.routed) {
+                (Some(dense), None) => gated(dense)?,
+                (None, Some(routed)) => FeedForwardTopology::Additive {
+                    branches: vec![
+                        FeedForwardTopology::from_grouped_specs(
+                            &routed.parameters.selector,
+                            &routed.parameters.experts,
+                        )?,
+                        gated(&routed.shared)?,
+                    ],
+                },
+                _ => {
+                    return Err(Error::backend(
+                        "MLA block requires one feed-forward definition",
+                    ))
+                }
+            };
+            let mut layer = TextLayerTopology {
+                auxiliary_row_elements: 0,
+                auxiliary_projections: Vec::new(),
+                mixer,
+                feed_forward,
+                input_projections: Vec::new(),
+                normalization_count: block.norms.len() as u64,
+            };
+            if let Some(prediction) = &block.prediction {
+                layer
+                    .input_projections
+                    .push(ProjectionTopology::from_spec(&prediction.fusion)?);
+                layer.normalization_count += 3;
+                output = prediction.output.clone();
+            }
+            layers.push(layer);
+        }
+        Ok(TextExecutionTopology {
+            eager_layer_workspace: false,
+            hidden_size: args.hidden_size as u64,
+            vocabulary_size: args.vocab_size as u64,
+            output_invocations: if prediction { layers.len() as u64 } else { 1 },
+            layers,
+            output: ProjectionTopology::from_spec(&output)?,
+            output_softcap: false,
+            iterative: None,
+            selected_parameter_promotion_bytes: None,
+            selected_parameter_promotion_payloads: Default::default(),
+            projection_storage: Default::default(),
+            projection_input_normalizations: Default::default(),
+            f32_rms_normalization_gains: Default::default(),
+            missing: Vec::new(),
+        })
     }
 }

@@ -11,11 +11,11 @@ use serde_json::Value;
 
 use crate::GgufTensorCatalog;
 
-/// Invalid or unsupported DeepSeek configuration.
+/// Invalid or unsupported decoder configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// Configuration JSON could not be decoded.
-    #[error("invalid DeepSeek configuration: {0}")]
+    #[error("invalid decoder configuration: {0}")]
     Json(#[from] serde_json::Error),
     /// Configuration changes unsupported execution semantics or has invalid geometry.
     #[error("{0}")]
@@ -23,7 +23,7 @@ pub enum ConfigError {
 }
 
 fn invalid(message: impl Into<String>) -> ConfigError {
-    ConfigError::Invalid(format!("DeepSeek-V3 {}", message.into()))
+    ConfigError::Invalid(message.into())
 }
 
 fn default_model_type() -> String {
@@ -139,7 +139,7 @@ impl Fp8QuantizationConfig {
             || self.weight_block_size.as_slice() != [128, 128]
         {
             return Err(invalid(format!(
-                "supports only dynamic E4M3 block-FP8 with weight_block_size [128, 128], got {self:?}"
+                "block-FP8 requires dynamic E4M3 with weight_block_size [128, 128], got {self:?}"
             )));
         }
         let scale_encoding = match self.scale_fmt.as_deref() {
@@ -159,14 +159,14 @@ impl Fp8QuantizationConfig {
 /// Quantization metadata accepted under Hugging Face's `quantization_config` key.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(untagged)]
-pub enum DeepSeekQuantizationConfig {
+pub enum MlaMoeQuantizationConfig {
     /// Official DeepSeek block-FP8 metadata.
     Fp8(Fp8QuantizationConfig),
     /// General affine, MXFP4, or GGUF quantization metadata.
     Packed(WeightQuantization),
 }
 
-/// Feed-forward operator used by one DeepSeek-V3/R1 decoder layer.
+/// Feed-forward operator for one latent-attention decoder layer.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum LayerPolicy {
     /// Dense SwiGLU feed-forward block.
@@ -176,7 +176,7 @@ pub enum LayerPolicy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct V3Source {
+struct MlaMoeSource {
     #[serde(default = "default_model_type")]
     model_type: String,
     hidden_size: i32,
@@ -190,6 +190,8 @@ struct V3Source {
     max_position_embeddings: i32,
     #[serde(default = "default_rope_theta")]
     rope_theta: f32,
+    #[serde(default = "default_true")]
+    rope_interleave: bool,
     #[serde(default)]
     rope_scaling: Option<YarnConfig>,
     #[serde(default)]
@@ -218,16 +220,40 @@ struct V3Source {
     #[serde(default)]
     num_nextn_predict_layers: i32,
     #[serde(default)]
-    quantization_config: Option<DeepSeekQuantizationConfig>,
+    quantization_config: Option<MlaMoeQuantizationConfig>,
     #[serde(default)]
     quantization: Option<WeightQuantization>,
     #[serde(default)]
     tie_word_embeddings: bool,
 }
 
-/// Geometry, equations and explicit storage policy for DeepSeek-V3/R1.
+/// Source semantics for the shared latent-attention decoder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MlaLayout {
+    /// DeepSeek-V3/R1 architecture.
+    DeepSeekV3,
+    /// GLM model published as Transformers weights.
+    GlmSafeTensors,
+    /// GLM conversion with GGUF normalization metadata and split KV weights.
+    GlmGguf,
+}
+
+impl MlaLayout {
+    pub(crate) const fn family(self) -> crate::ModelKind {
+        match self {
+            Self::DeepSeekV3 => crate::ModelKind::DeepSeekV3,
+            Self::GlmSafeTensors | Self::GlmGguf => crate::ModelKind::Glm4MoeLite,
+        }
+    }
+}
+
+/// Geometry, equations and storage policy for the latent-attention decoder.
 #[derive(Debug, Clone)]
-pub struct V3Policy {
+pub struct MlaMoePolicy {
+    /// Source-specific equations and canonical family identity.
+    pub layout: MlaLayout,
+    /// Per-head query absorption and value projection stored in separate GGUF banks.
+    pub split_kv: bool,
     /// Canonical model type.
     pub model_type: String,
     /// Model hidden width.
@@ -248,6 +274,8 @@ pub struct V3Policy {
     pub max_position_embeddings: i32,
     /// Rotary base frequency.
     pub rope_theta: f32,
+    /// Pair adjacent rotary coordinates when true, or corresponding coordinates in each half.
+    pub rope_interleave: bool,
     /// Optional YaRN extension.
     pub rope_scaling: Option<YarnConfig>,
     /// Optional query LoRA rank.
@@ -286,21 +314,21 @@ pub struct V3Policy {
     pub tie_word_embeddings: bool,
 }
 
-/// Validated V3/R1 policy and its immutable typed parameter authority.
+/// Validated MLA/MoE policy and its immutable typed parameter authority.
 #[derive(Debug, Clone)]
-pub struct V3Args {
-    policy: V3Policy,
-    parameters: Option<std::sync::Arc<super::v3_declarations::Parameters>>,
+pub struct MlaMoeArgs {
+    policy: MlaMoePolicy,
+    parameters: Option<std::sync::Arc<super::mla_moe_declarations::Parameters>>,
 }
-impl std::ops::Deref for V3Args {
-    type Target = V3Policy;
-    fn deref(&self) -> &V3Policy {
+impl std::ops::Deref for MlaMoeArgs {
+    type Target = MlaMoePolicy;
+    fn deref(&self) -> &MlaMoePolicy {
         &self.policy
     }
 }
 
-impl V3Source {
-    fn normalize(self) -> Result<V3Args, ConfigError> {
+impl MlaMoeSource {
+    fn normalize(self, layout: MlaLayout, split_kv: bool) -> Result<MlaMoeArgs, ConfigError> {
         let layer_count = usize::try_from(self.num_hidden_layers)
             .map_err(|_| invalid("num_hidden_layers must be positive"))?;
         if layer_count == 0
@@ -326,27 +354,29 @@ impl V3Source {
         )
         .map_err(|error| invalid(error.to_string()))?;
         let linear_format = match (&self.quantization_config, self.quantization) {
-            (Some(DeepSeekQuantizationConfig::Fp8(config)), None) => {
+            (Some(MlaMoeQuantizationConfig::Fp8(config)), None) => {
                 if config.scale_fmt.is_some() {
                     return Err(invalid(
-                        "V3 block-FP8 scales must use floating-point storage",
+                        "MLA/MoE block-FP8 scales must use floating-point storage",
                     ));
                 }
                 config.linear_format()?
             }
-            (Some(DeepSeekQuantizationConfig::Packed(left)), Some(right)) if *left != right => {
+            (Some(MlaMoeQuantizationConfig::Packed(left)), Some(right)) if *left != right => {
                 return Err(invalid("quantization and quantization_config disagree"));
             }
-            (Some(DeepSeekQuantizationConfig::Packed(format)), _) => LinearFormat::from(*format),
+            (Some(MlaMoeQuantizationConfig::Packed(format)), _) => LinearFormat::from(*format),
             (None, Some(format)) => LinearFormat::from(format),
-            (Some(DeepSeekQuantizationConfig::Fp8(_)), Some(_)) => {
+            (Some(MlaMoeQuantizationConfig::Fp8(_)), Some(_)) => {
                 return Err(invalid(
                     "native block-FP8 cannot be combined with packed quantization metadata",
                 ));
             }
             (None, None) => LinearFormat::Dense,
         };
-        let policy = V3Policy {
+        let policy = MlaMoePolicy {
+            layout,
+            split_kv,
             model_type: self.model_type,
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
@@ -357,6 +387,7 @@ impl V3Source {
             rms_norm_eps: self.rms_norm_eps,
             max_position_embeddings: self.max_position_embeddings,
             rope_theta: self.rope_theta,
+            rope_interleave: self.rope_interleave,
             rope_scaling: self.rope_scaling,
             q_lora_rank: self.q_lora_rank,
             kv_lora_rank: self.kv_lora_rank,
@@ -376,7 +407,7 @@ impl V3Source {
             linear_formats: BTreeMap::new(),
             tie_word_embeddings: self.tie_word_embeddings,
         };
-        let mut args = V3Args {
+        let mut args = MlaMoeArgs {
             policy,
             parameters: None,
         };
@@ -387,18 +418,18 @@ impl V3Source {
             ));
         }
         args.parameters = Some(std::sync::Arc::new(
-            super::v3_declarations::Parameters::declare(&args)
+            super::mla_moe_declarations::Parameters::declare(&args)
                 .map_err(|error| invalid(error.to_string()))?,
         ));
         Ok(args)
     }
 }
 
-impl V3Args {
-    pub(crate) fn parameters(&self) -> &super::v3_declarations::Parameters {
+impl MlaMoeArgs {
+    pub(crate) fn parameters(&self) -> &super::mla_moe_declarations::Parameters {
         self.parameters
             .as_deref()
-            .expect("V3 source boundary retains parameter scopes")
+            .expect("MLA/MoE source boundary retains parameter scopes")
     }
     pub(crate) fn with_formats(
         &self,
@@ -417,7 +448,7 @@ impl V3Args {
                 .with_formats(&selected)
                 .map_err(|e| invalid(e.to_string()))?,
         ));
-        super::checkpoint::validate_v3_format_references(&selected)
+        super::checkpoint::validate_mla_moe_format_references(&selected)
             .map_err(|e| invalid(e.to_string()))?;
         Ok(selected)
     }
@@ -497,7 +528,7 @@ impl V3Args {
 
     /// Validates all derived geometry and execution policies.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.model_type != "deepseek_v3" {
+        if self.model_type != self.layout.family().canonical_name() {
             return Err(invalid(format!(
                 "unsupported model_type {:?}",
                 self.model_type
@@ -522,8 +553,11 @@ impl V3Args {
         }
         if self.layer_schedule.len() != self.num_hidden_layers as usize {
             return Err(invalid(
-                "V3 target schedule length differs from num_hidden_layers",
+                "MLA/MoE target schedule length differs from num_hidden_layers",
             ));
+        }
+        if self.layout.family() == crate::ModelKind::Glm4MoeLite && self.q_lora_rank.is_none() {
+            return Err(invalid("GLM requires a positive query LoRA rank"));
         }
         if self.qk_rope_head_dim % 2 != 0
             || self.q_lora_rank.is_some_and(|rank| rank <= 0)
@@ -554,7 +588,7 @@ impl V3Args {
         }
         if self.tie_word_embeddings || self.num_nextn_predict_layers < 0 {
             return Err(invalid(
-                "published V3/R1 requires untied embeddings and nonnegative MTP layers",
+                "MLA/MoE requires untied embeddings and nonnegative MTP layers",
             ));
         }
         if let Some(yarn) = &self.rope_scaling {
@@ -568,17 +602,35 @@ impl V3Args {
     }
 }
 
-/// Parses a strict DeepSeek-V3/R1 configuration value.
-pub fn parse_v3_config(value: &Value) -> Result<V3Args, ConfigError> {
-    let source: V3Source = serde_json::from_value(value.clone())?;
-    let args = source.normalize()?;
+/// Parses DeepSeek-V3/R1 and GLM-4.7-Flash configurations.
+pub fn parse_mla_moe_config(value: &Value) -> Result<MlaMoeArgs, ConfigError> {
+    let source: MlaMoeSource = serde_json::from_value(value.clone())?;
+    let (layout, architecture) = match source.model_type.as_str() {
+        "deepseek_v3" => (MlaLayout::DeepSeekV3, "DeepseekV3ForCausalLM"),
+        "glm4_moe_lite" => {
+            if value
+                .get("partial_rotary_factor")
+                .is_some_and(|v| v.as_f64() != Some(1.0))
+                || !source.rope_interleave
+            {
+                return Err(ConfigError::Invalid("invalid GLM rotary layout".into()));
+            }
+            (MlaLayout::GlmSafeTensors, "Glm4MoeLiteForCausalLM")
+        }
+        other => {
+            return Err(ConfigError::Invalid(format!(
+                "unsupported MLA model type {other:?}"
+            )))
+        }
+    };
+    let args = source.normalize(layout, false)?;
     if value
         .get("architectures")
         .and_then(Value::as_array)
         .is_some_and(|architectures| {
             !architectures
                 .iter()
-                .any(|name| name.as_str() == Some("DeepseekV3ForCausalLM"))
+                .any(|name| name.as_str() == Some(architecture))
         })
         || value
             .get("attention_bias")
@@ -1234,21 +1286,103 @@ pub fn parse_v4_config(value: &Value) -> Result<V4Args, ConfigError> {
 
 /// Returns whether a DeepSeek2 catalog stores the MLA B projection as
 /// separate key and value tensors rather than one fused tensor.
-pub fn v3_uses_split_kv(catalog: &impl GgufTensorCatalog) -> bool {
+pub fn mla_moe_uses_split_kv(catalog: &impl GgufTensorCatalog) -> bool {
     catalog.contains("blk.0.attn_k_b.weight")
 }
 
-/// Parses strict DeepSeek2 GGUF metadata into neutral V3/R1 arguments.
-pub fn parse_v3_gguf(
+/// Recognizes the model basename or lineage, independently of the conversion's display name.
+fn mla_gguf_model_identity(
+    key: &str,
+    value: &MetadataValue,
+) -> Result<Option<MlaLayout>, ConfigError> {
+    let base_field = key.strip_prefix("general.base_model.").and_then(|path| {
+        let (index, field) = path.split_once('.')?;
+        index.parse::<u32>().ok().map(|_| field)
+    });
+    let text = || value.as_str().ok_or_else(|| gguf_wrong_type(key));
+    let name = match (key, base_field) {
+        ("general.basename", _) | (_, Some("name")) => text()?,
+        ("general.source.repo_url" | "general.repo_url", _) | (_, Some("repo_url")) => {
+            let url = text()?.trim_end_matches('/');
+            let Some(name) = url
+                .strip_prefix("https://huggingface.co/zai-org/")
+                .or_else(|| url.strip_prefix("https://huggingface.co/deepseek-ai/"))
+            else {
+                return Ok(None);
+            };
+            name
+        }
+        _ => return Ok(None),
+    };
+    let name = name.to_ascii_lowercase().replace([' ', '_'], "-");
+    Ok(match name.as_str() {
+        "glm-4.7-flash" | "glm4-moe-lite" => Some(MlaLayout::GlmGguf),
+        "deepseek-v3" | "deepseek-r1" => Some(MlaLayout::DeepSeekV3),
+        name if name.starts_with("deepseek-v3-")
+            || name.starts_with("deepseek-v3.")
+            || name.starts_with("deepseek-r1-") =>
+        {
+            Some(MlaLayout::DeepSeekV3)
+        }
+        _ => None,
+    })
+}
+
+/// Resolves the decoder equations behind the shared `deepseek2` container tag.
+fn mla_moe_gguf_layout(
+    metadata: &HashMap<String, MetadataValue>,
+) -> Result<MlaLayout, ConfigError> {
+    let mut declared = None;
+    for (key, value) in metadata {
+        if let Some(family) = mla_gguf_model_identity(key, value)? {
+            if declared.is_some_and(|other| other != family) {
+                return Err(invalid(
+                    "conflicting GLM and DeepSeek model identities in deepseek2 GGUF metadata",
+                ));
+            }
+            declared = Some(family);
+        }
+    }
+
+    let pre = gguf_optional_string(metadata, "tokenizer.ggml.pre")?;
+    let tokenizer = gguf_optional_string(metadata, "tokenizer.ggml.model")?;
+    if declared == Some(MlaLayout::GlmGguf) {
+        if tokenizer.as_deref() != Some("gpt2") || pre.as_deref() != Some("glm4") {
+            return Err(invalid(
+                "GLM deepseek2 GGUF requires tokenizer.ggml.model=gpt2 and tokenizer.ggml.pre=glm4",
+            ));
+        }
+        return Ok(MlaLayout::GlmGguf);
+    }
+    if pre.as_deref() == Some("glm4") {
+        return Err(invalid("deepseek2 GGUF with tokenizer.ggml.pre=glm4 requires a matching GLM model or base-model identity"));
+    }
+    if (declared == Some(MlaLayout::DeepSeekV3) && tokenizer.is_some())
+        || matches!(
+            pre.as_deref(),
+            Some("deepseek-v3" | "deepseek-llm" | "deepseek-coder")
+        )
+        || tokenizer.as_deref() == Some("llama")
+    {
+        return Ok(MlaLayout::DeepSeekV3);
+    }
+    Err(invalid(
+        "ambiguous deepseek2 GGUF: metadata identifies neither GLM-4.7-Flash nor DeepSeek-V3/R1",
+    ))
+}
+
+/// Parses the deepseek2 GGUF layout for latent-attention MoE families.
+pub fn parse_mla_moe_gguf(
     catalog: &impl GgufTensorCatalog,
     metadata: &HashMap<String, MetadataValue>,
-) -> Result<V3Args, ConfigError> {
+) -> Result<MlaMoeArgs, ConfigError> {
     let architecture = gguf_string(metadata, "general.architecture")?;
     if architecture != "deepseek2" {
         return Err(invalid(format!(
             "GGUF architecture is {architecture:?}, expected \"deepseek2\""
         )));
     }
+    let layout = mla_moe_gguf_layout(metadata)?;
     let key = |suffix: &str| format!("deepseek2.{suffix}");
     let rope = gguf_i32(metadata, &key("rope.dimension_count"))?;
     let key_width = gguf_i32(metadata, &key("attention.key_length_mla"))?;
@@ -1267,8 +1401,8 @@ pub fn parse_v3_gguf(
             "GGUF expert_gating_func {gating} is not sigmoid (2)"
         )));
     }
-    let args = V3Source {
-        model_type: "deepseek_v3".into(),
+    let args = MlaMoeSource {
+        model_type: layout.family().canonical_name().into(),
         hidden_size: gguf_i32(metadata, &key("embedding_length"))?,
         intermediate_size: gguf_i32(metadata, &key("feed_forward_length"))?,
         moe_intermediate_size: gguf_i32(metadata, &key("expert_feed_forward_length"))?,
@@ -1279,6 +1413,7 @@ pub fn parse_v3_gguf(
         max_position_embeddings: gguf_i32(metadata, &key("context_length"))?,
         rope_theta: gguf_optional_f32(metadata, &key("rope.freq_base"))?
             .unwrap_or_else(default_rope_theta),
+        rope_interleave: true,
         rope_scaling,
         q_lora_rank: query_rank,
         kv_lora_rank: gguf_i32(metadata, &key("attention.kv_lora_rank"))?,
@@ -1306,8 +1441,8 @@ pub fn parse_v3_gguf(
         quantization: None,
         tie_word_embeddings: false,
     }
-    .normalize()?;
-    let split = v3_uses_split_kv(catalog);
+    .normalize(layout, mla_moe_uses_split_kv(catalog))?;
+    let split = args.split_kv;
     let fused = catalog.contains("blk.0.attn_kv_b.weight");
     if split == fused {
         return Err(invalid(
@@ -1439,7 +1574,7 @@ fn parse_gguf_yarn(
             },
         })),
         Some(kind) => Err(ConfigError::Invalid(format!(
-            "DeepSeek GGUF RoPE scaling {kind:?} is unsupported"
+            "{architecture} GGUF RoPE scaling {kind:?} is unsupported"
         ))),
     }
 }
@@ -1574,15 +1709,16 @@ fn gguf_wrong_type(key: &str) -> ConfigError {
     ConfigError::Invalid(format!("GGUF metadata key {key:?} has the wrong type"))
 }
 
-/// Derives the canonical V3/R1 cache-relevant architecture fingerprint.
-pub fn v3_architecture_fingerprint(args: &V3Args) -> String {
+/// Derives the canonical MLA/MoE cache-relevant architecture fingerprint.
+pub fn mla_moe_architecture_fingerprint(args: &MlaMoeArgs) -> String {
     oi_kit_inference_core::cache::derive_prompt_cache_architecture_fingerprint(
-        "deepseek_v3",
+        args.layout.family().canonical_name(),
         [
-            // Cached later-layer latents depend on correctly token-indexed query
-            // rotation; reject states produced by the former head-axis equation.
             ("mla_equation_revision", "2".to_owned()),
             ("model_type", args.model_type.clone()),
+            ("source_layout", format!("{:?}", args.layout)),
+            ("absorbed_projections", args.split_kv.to_string()),
+            ("rope_interleave", args.rope_interleave.to_string()),
             ("hidden_size", args.hidden_size.to_string()),
             ("num_hidden_layers", args.num_hidden_layers.to_string()),
             ("num_attention_heads", args.num_attention_heads.to_string()),

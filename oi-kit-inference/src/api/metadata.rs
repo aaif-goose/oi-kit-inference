@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, path::Path};
 
+use oi_kit_inference_architectures::ModelKind;
 use oi_kit_inference_core::generation::CheckpointGenerationConfig;
 use oi_kit_inference_gguf::MetadataValue as GgufMetadataValue;
 use serde::Deserialize;
@@ -146,9 +147,23 @@ pub(crate) fn eos_token_ids_from_sidecar_dir(
 }
 
 pub(crate) fn gguf_eos_token_ids(
-    metadata: &std::collections::HashMap<String, GgufMetadataValue>,
+    kind: ModelKind,
+    metadata: &HashMap<String, GgufMetadataValue>,
 ) -> Result<Vec<u32>, TextMetadataError> {
-    const KEY: &str = "tokenizer.ggml.eos_token_id";
-    oi_kit_inference_core::gguf_u32_metadata_values(KEY, metadata.get(KEY))
-        .map_err(|error| TextMetadataError::UnsupportedArchitecture(error.to_string()))
+    const EOS: &str = "tokenizer.ggml.eos_token_id";
+    const EOT: &str = "tokenizer.ggml.eot_token_id";
+    const EOM: &str = "tokenizer.ggml.eom_token_id";
+    // Include turn or message boundaries when the publisher also uses them to end generation.
+    let keys: &[&str] = match kind {
+        ModelKind::Glm4MoeLite => &[EOS, EOT, EOM],
+        ModelKind::MuseGlimmer => &[EOS, EOT],
+        _ => &[EOS],
+    };
+    let mut ids = Vec::new();
+    for &key in keys {
+        let values = oi_kit_inference_core::gguf_u32_metadata_values(key, metadata.get(key))
+            .map_err(|error| TextMetadataError::UnsupportedArchitecture(error.to_string()))?;
+        append_unique_eos_token_ids(&mut ids, values);
+    }
+    Ok(ids)
 }

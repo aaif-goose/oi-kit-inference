@@ -1,4 +1,5 @@
 //! Resource topology projected from ordinary invocation discovery and selection.
+use crate::configuration::SafetensorsModelConfig as Model;
 use oi_kit_inference_core::speculative::{SpeculativeCaptureBinding, SpeculativeCaptureScope};
 use oi_kit_inference_runtime::prediction_resources::{
     EmbeddedPredictionTopology, PredictionExecutionMode,
@@ -144,7 +145,30 @@ impl crate::SelectedPreparation {
             })
             .collect::<Result<Vec<_>, oi_kit_inference_core::resources::ResourceDescriptionError>>(
             )?;
-        let (mut execution_topology, missing) = if self.execution().parallel_topology().is_some() {
+        let model = extension.map(|extension| extension.complete_architecture().model());
+        let (mut execution_topology, missing) = if matches!(model, Some(Model::MlaMoe(_))) {
+            let parameters = self
+                .execution()
+                .prediction_parameters()
+                .ok_or_else(|| invalid("MLA prediction has no selected parameter placement"))?;
+            let Model::MlaMoe(args) = &parameters.model else {
+                return Err(invalid(
+                    "MLA prediction parameter placement has another architecture",
+                ));
+            };
+            let local =
+                crate::deepseek::parallel::mla_moe_local_geometry(args, parameters.layout())
+                    .map_err(|error| invalid(error.to_string()))?;
+            let args = local.args();
+            (
+                Some(
+                    args.parameters()
+                        .execution_topology(args, true)
+                        .map_err(|error| invalid(error.to_string()))?,
+                ),
+                Vec::new(),
+            )
+        } else if self.execution().parallel_topology().is_some() {
             (
                 None,
                 vec![
@@ -168,8 +192,6 @@ impl crate::SelectedPreparation {
                 Vec::new(),
             )
         } else {
-            let model = extension.map(|extension| extension.complete_architecture().model());
-            use crate::configuration::SafetensorsModelConfig as Model;
             match model {
                 Some(Model::QwenHybrid(args)) => (
                     Some(
@@ -180,7 +202,6 @@ impl crate::SelectedPreparation {
                 ),
                 _ => {
                     let reason = match model {
-                        Some(Model::DeepSeekV3(_)) => "prediction multi-head latent attention and routed/shared feed-forward invocation topology is unavailable",
                         Some(Model::DeepSeekV4(_)) => "prediction pooling attention, compressed state and hyper-connection invocation topology is unavailable",
                         Some(Model::Inkling(_)) => "prediction learned relative attention and auxiliary causal-convolution invocation topology is unavailable",
                         Some(Model::NemotronH(_)) => "prediction patterned attention/routed-expert and fusion invocation topology is unavailable",

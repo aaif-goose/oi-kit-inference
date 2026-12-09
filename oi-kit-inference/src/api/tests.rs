@@ -3941,7 +3941,11 @@ fn eos_loading_allows_missing_sidecar_files_and_gguf_key() {
     let metadata = std::collections::HashMap::new();
 
     assert!(eos_token_ids_from_sidecar_dir(&dir).unwrap().is_empty());
-    assert!(gguf_eos_token_ids(&metadata).unwrap().is_empty());
+    assert!(
+        gguf_eos_token_ids(oi_kit_inference_architectures::ModelKind::Llama, &metadata)
+            .unwrap()
+            .is_empty()
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 

@@ -75,6 +75,7 @@ pub(crate) trait FixedReplicatedFamily<B: NeuralBackend>: 'static {
 }
 
 pub(crate) trait CompressedReplicatedFamily<B: BlockwiseAttentionBackend>: 'static {
+    const CHUNKED_PREFILL: bool = false;
     type Config: Clone + 'static;
     type Unit: Parameterized<B::Tensor>;
 
@@ -944,6 +945,9 @@ impl<B: BlockwiseAttentionBackend, F: CompressedReplicatedFamily<B>, P: 'static>
 impl<B: BlockwiseAttentionBackend, F: CompressedReplicatedFamily<B>, P: 'static>
     TextComponentKernel<B> for CompressedReplicatedKernel<B, F, P>
 {
+    fn supports_chunked_prefill() -> bool {
+        F::CHUNKED_PREFILL
+    }
     fn text_input<'a>(tokens: &'a B::Tensor, mask: Option<&'a B::Tensor>) -> Self::Input<'a> {
         LayeredInput { tokens, mask }
     }

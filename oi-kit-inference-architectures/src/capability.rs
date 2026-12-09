@@ -315,7 +315,7 @@ fn muse_spec(args: &crate::muse::DecoderConfig) -> Result<Spec, CapabilityError>
     ))
 }
 
-fn neutral_deepseek_v3_spec(args: &crate::deepseek::V3Args) -> Result<Spec, CapabilityError> {
+fn neutral_mla_moe_spec(args: &crate::deepseek::MlaMoeArgs) -> Result<Spec, CapabilityError> {
     let effective = positive(args.max_position_embeddings, "max_position_embeddings")?;
     let native = args
         .rope_scaling
@@ -334,12 +334,12 @@ fn neutral_deepseek_v3_spec(args: &crate::deepseek::V3Args) -> Result<Spec, Capa
         Observed::Available {
             value: native,
             kind: ObservationKind::Exact,
-            source: "validated neutral DeepSeek YaRN configuration".into(),
+            source: "validated neutral MLA/MoE YaRN configuration".into(),
         },
         Observed::Available {
             value: effective,
             kind: ObservationKind::Exact,
-            source: "validated neutral DeepSeek configuration".into(),
+            source: "validated neutral MLA/MoE configuration".into(),
         },
         CacheStateStrategy::CompressedMla {
             latent_width: latent,
@@ -347,7 +347,7 @@ fn neutral_deepseek_v3_spec(args: &crate::deepseek::V3Args) -> Result<Spec, Capa
         },
         text_modalities(),
         state_memory_layout(
-            crate::deepseek::v3::state_layout(args),
+            crate::deepseek::mla_moe::state_layout(args),
             args.hidden_size,
             256,
             EstimationCompleteness::Complete,
@@ -1177,10 +1177,10 @@ pub(crate) fn muse_missing_media_companions(
     missing
 }
 
-/// Derives DeepSeek-V3 capabilities from normalized architecture policy.
-pub fn deepseek_v3(args: &crate::deepseek::V3Args) -> Result<CapabilityEstimate, CapabilityError> {
+/// Derives MLA/MoE capabilities from normalized architecture policy.
+pub fn mla_moe(args: &crate::deepseek::MlaMoeArgs) -> Result<CapabilityEstimate, CapabilityError> {
     Ok(with_speculative_draft_source(
-        finish(args.model_type.clone(), neutral_deepseek_v3_spec(args)?),
+        finish(args.model_type.clone(), neutral_mla_moe_spec(args)?),
         embedded_mtp_draft_source(args.num_nextn_predict_layers),
     ))
 }
