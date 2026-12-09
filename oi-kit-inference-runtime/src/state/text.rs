@@ -474,6 +474,17 @@ where
             }
             if let Some(cache) = state.resident_key_value() {
                 export.add_attention(layer, frontier, cache)?;
+            } else if let Some(cache) = state.compressed_attention() {
+                if let Some([latent, rotary]) = cache.logical_arrays(queue)? {
+                    export.add_pages(
+                        layer,
+                        oi_kit_inference_core::cache::CacheRepresentation::CompressedLatentRotary,
+                        1,
+                        0,
+                        frontier,
+                        [&latent, &rotary],
+                    )?;
+                }
             }
             for (role, value) in state.fixed_components() {
                 let value =
@@ -505,6 +516,13 @@ where
             let state = self.layer(layer).map_err(BackendFailure::from_error)?;
             if let Some(cache) = state.resident_key_value() {
                 target.install_attention(layer, frontier, cache)?;
+            } else if let Some(cache) = state.compressed_attention() {
+                let arrays = target.restore_pages(
+                    layer,
+                    oi_kit_inference_core::cache::CacheRepresentation::CompressedLatentRotary,
+                    1,
+                )?;
+                cache.restore_resident(arrays, frontier)?;
             } else {
                 state
                     .advance_fixed(frontier)

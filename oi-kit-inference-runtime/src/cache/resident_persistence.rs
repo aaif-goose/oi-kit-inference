@@ -76,12 +76,30 @@ impl<M: ResidentKeyValueStorage> ResidentExport<M> {
         let Some((keys, values)) = cache.snapshot_arrays(&self.queue)? else {
             return Ok(());
         };
-        let origin = frontier - cache.length();
-        for start in (0..cache.length()).step_by(BLOCK_TOKENS as usize) {
-            let stop = start.saturating_add(BLOCK_TOKENS).min(cache.length());
+        self.add_pages(
+            layer,
+            CacheRepresentation::KeyValue,
+            2,
+            frontier - cache.length(),
+            cache.length(),
+            [&keys, &values],
+        )
+    }
+
+    pub(crate) fn add_pages(
+        &mut self,
+        layer: usize,
+        representation: CacheRepresentation,
+        token_axis: usize,
+        origin: i32,
+        length: i32,
+        tensors: [&M::Tensor; 2],
+    ) -> Result<(), BackendFailure> {
+        for start in (0..length).step_by(BLOCK_TOKENS as usize) {
+            let stop = start.saturating_add(BLOCK_TOKENS).min(length);
             let arrays = [
-                M::slice_tokens(&keys, 2, start..stop, &self.queue)?,
-                M::slice_tokens(&values, 2, start..stop, &self.queue)?,
+                M::slice_tokens(tensors[0], token_axis, start..stop, &self.queue)?,
+                M::slice_tokens(tensors[1], token_axis, start..stop, &self.queue)?,
             ];
             let layouts = [
                 native_prompt_layout::<M>(&arrays[0]).map_err(BackendFailure::from_error)?,
@@ -97,7 +115,7 @@ impl<M: ResidentKeyValueStorage> ResidentExport<M> {
                 id: CacheBlockId {
                     session_id: 0,
                     global_layer: layer,
-                    representation: CacheRepresentation::KeyValue,
+                    representation,
                     start: i64::from(origin + start),
                     end: i64::from(origin + stop),
                     rank: None,
@@ -178,6 +196,16 @@ impl<'a, M: ResidentKeyValueStorage> ResidentRestore<'a, M> {
         frontier: i32,
         cache: &mut ResidentKeyValueCache<M>,
     ) -> Result<(), BackendFailure> {
+        let [keys, values] = self.restore_pages(layer, CacheRepresentation::KeyValue, 2)?;
+        cache.restore_resident(keys, values, frontier)
+    }
+
+    pub(crate) fn restore_pages(
+        &mut self,
+        layer: usize,
+        representation: CacheRepresentation,
+        token_axis: usize,
+    ) -> Result<[M::Tensor; 2], BackendFailure> {
         let mut blocks = self
             .blocks
             .remove(&layer)
@@ -189,6 +217,11 @@ impl<'a, M: ResidentKeyValueStorage> ResidentRestore<'a, M> {
             fixed: None,
         };
         for block in blocks {
+            if block.representation != representation {
+                return Err(invalid(
+                    "resident cache representation differs from the selected state",
+                ));
+            }
             self.restore
                 .restore_block(block, &mut target)
                 .map_err(BackendFailure::from_error)?;
@@ -202,11 +235,11 @@ impl<'a, M: ResidentKeyValueStorage> ResidentRestore<'a, M> {
                 .iter()
                 .map(|page| &page[slot])
                 .collect::<Vec<_>>();
-            M::concatenate_tokens(&arrays, 2, self.queue)
+            M::concatenate_tokens(&arrays, token_axis, self.queue)
         };
         let (keys, values) = (combine(0)?, combine(1)?);
         M::settle_tensors(&[&keys, &values])?;
-        cache.restore_resident(keys, values, frontier)
+        Ok([keys, values])
     }
 
     pub(crate) fn install_state(

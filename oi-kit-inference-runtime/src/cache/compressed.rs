@@ -215,6 +215,32 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
             .transpose()
     }
 
+    pub(crate) fn restore_resident(
+        &mut self,
+        arrays: [Storage<M>; 2],
+        frontier: i32,
+    ) -> Result<(), BackendFailure> {
+        let [latent, rotary] = &arrays;
+        let left = M::shape(latent);
+        let right = M::shape(rotary);
+        if self.paged.is_some()
+            || frontier < 0
+            || left.len() != 3
+            || right.len() != 3
+            || left[..2] != right[..2]
+            || left[1] != frontier
+        {
+            return Err(invalid(
+                "resident compressed-cache shape does not match the prefix",
+            ));
+        }
+        self.prefix_bytes = [M::bytes(latent), M::bytes(rotary)];
+        self.capacity = frontier;
+        self.offset = frontier;
+        self.resident = Some(arrays);
+        Ok(())
+    }
+
     fn prefix_views(
         [latent, rotary]: &[Storage<M>; 2],
         length: i32,
