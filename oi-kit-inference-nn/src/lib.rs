@@ -7196,13 +7196,22 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
         ))
     }
     /// Whether optional row ranking and validated index compaction are
-    /// available in this execution context: [`Self::topk_rows`],
-    /// [`Self::sorted_unique_indices`] and their batched forms
-    /// [`Self::topk_rows_within`] and [`Self::checked_ascending_rows`]. Each of
-    /// them may still return `None` for a call it does not accelerate. Callers
-    /// do not invoke them when this is `false`. This query does not evaluate
-    /// tensors.
+    /// available in this execution context: [`Self::topk_rows`] and
+    /// [`Self::sorted_unique_indices`]. Each of them may still return `None`
+    /// for a call it does not accelerate. Callers do not invoke them when this
+    /// is `false`. This query does not evaluate tensors.
     fn supports_row_selection(context: &Self::Context) -> bool {
+        let _ = context;
+        false
+    }
+    /// Whether the batched forms [`Self::topk_rows_within`] and
+    /// [`Self::checked_ascending_rows`] are available in this execution
+    /// context, independently of [`Self::supports_row_selection`]. Each of
+    /// them may still return `None` for a call it does not accelerate. When
+    /// this is `false` callers do not invoke them and do no work for them
+    /// before taking their portable path. This query does not evaluate
+    /// tensors.
+    fn supports_batched_row_selection(context: &Self::Context) -> bool {
         let _ = context;
         false
     }
