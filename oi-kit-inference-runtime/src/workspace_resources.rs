@@ -435,6 +435,7 @@ fn describe_topology_workspace(
             TokenMixerTopology::IndexedAttention { projections, .. }
             | TokenMixerTopology::ProjectedConvolution { projections, .. }
             | TokenMixerTopology::Attention { projections, .. }
+            | TokenMixerTopology::LatentAttention { projections, .. }
             | TokenMixerTopology::GatedDelta { projections, .. }
             | TokenMixerTopology::GatedConvolution { projections, .. } => projections.as_slice(),
             TokenMixerTopology::Unknown { .. } => &[],
@@ -604,6 +605,93 @@ fn describe_topology_workspace(
                         &execution.attention,
                         request.batch_size,
                         *query_heads,
+                        query,
+                        positions,
+                    )?;
+                    attention_scratch = attention_scratch.maximum(&scratch);
+                }
+            }
+            TokenMixerTopology::LatentAttention {
+                heads,
+                query_rank,
+                latent,
+                non_rotary,
+                rotary,
+                value,
+                absorbed,
+                input_scores,
+                ..
+            } => {
+                let key_channels = if *absorbed { *latent } else { *non_rotary };
+                let attended_channels = if *absorbed { *latent } else { *value };
+                let keys = mul(request.batch_size, positions)?;
+                let q_width = mul(*heads, add(key_channels, *rotary)?)?;
+                let values = mul(*heads, attended_channels)?;
+                // Normalized latent, rotary results, joined queries and attended head outputs.
+                let current = add(
+                    add(
+                        add(*latent, query_rank.unwrap_or(0))?,
+                        mul(add(*heads, 1)?, *rotary)?,
+                    )?,
+                    add(q_width, values)?,
+                )?;
+                charge(
+                    &mut schedule,
+                    "latent-attention-query-and-output",
+                    0,
+                    product(&[rows, current, upper_scalar])?,
+                )?;
+                let frontier = if *absorbed {
+                    // Both packed bank projections see one input row per head. The
+                    // ordinary projection accounting above already includes one row.
+                    let additional =
+                        product(&[rows, heads - 1, *heads, add(*latent, *value)?, upper_scalar])?;
+                    charge(&mut schedule, "group-diagonal-projections", 0, additional)?;
+                    add(*latent, *rotary)?
+                } else {
+                    // A decode call reconstructs historical keys and values as well.
+                    let reconstructed = mul(*heads, add(*non_rotary, *value)?)?;
+                    charge(
+                        &mut schedule,
+                        "cached-latent-reconstruction",
+                        0,
+                        product(&[keys - rows, reconstructed, upper_scalar])?,
+                    )?;
+                    // Expanded rotary keys are joined to the non-rotary keys.
+                    mul(*heads, add(*non_rotary, mul(2, *rotary)?)?)?
+                };
+                charge(
+                    &mut schedule,
+                    "latent-attention-keys",
+                    0,
+                    product(&[keys, frontier, upper_scalar])?,
+                )?;
+                if *input_scores {
+                    let bytes = explicit_attention(
+                        execution.input_score_attention_mechanism,
+                        ExplicitAttentionGeometry {
+                            batch: request.batch_size,
+                            heads: *heads,
+                            expanded_width: mul(
+                                *heads,
+                                add(key_channels, *rotary)?.max(attended_channels),
+                            )?,
+                            queries: query,
+                            keys: positions,
+                            arithmetic: AttentionArithmetic::InputScores,
+                        },
+                        if topology.selected_parameter_promotion_bytes.is_some() {
+                            upper_scalar
+                        } else {
+                            scalar_bytes
+                        },
+                    )?;
+                    schedule.allocation("explicit-attention", bytes, hold.clone())?;
+                } else {
+                    let scratch = attention_scratch_bytes(
+                        &execution.attention,
+                        request.batch_size,
+                        *heads,
                         query,
                         positions,
                     )?;
@@ -1363,6 +1451,31 @@ fn validate_topology(topology: &TextExecutionTopology) -> Result<(), CapabilityE
                 if projections.last().is_some_and(|p| p.input != output_width) {
                     return Err(invalid(
                         "attention output projection disagrees with value heads",
+                    ));
+                }
+            }
+            TokenMixerTopology::LatentAttention {
+                heads,
+                query_rank,
+                latent,
+                non_rotary,
+                rotary,
+                value,
+                projections,
+                ..
+            } => {
+                if *query_rank == Some(0)
+                    || [*heads, *latent, *non_rotary, *rotary, *value].contains(&0)
+                {
+                    return Err(invalid("latent attention dimensions must be positive"));
+                }
+                check_projections(projections, topology.hidden_size, topology.hidden_size)?;
+                if projections
+                    .last()
+                    .is_some_and(|p| p.input != heads.saturating_mul(*value))
+                {
+                    return Err(invalid(
+                        "latent attention readout disagrees with value width",
                     ));
                 }
             }

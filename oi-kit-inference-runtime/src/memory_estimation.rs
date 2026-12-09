@@ -1033,7 +1033,10 @@ pub(crate) fn memory_uncertainties(
                     topology.layers.iter().any(|layer| {
                         matches!(
                             layer.mixer,
-                            crate::execution_topology::TokenMixerTopology::Attention {
+                            crate::execution_topology::TokenMixerTopology::LatentAttention {
+                                input_scores: false,
+                                ..
+                            } | crate::execution_topology::TokenMixerTopology::Attention {
                                 input_scores: false,
                                 float32_attention: false,
                                 softcap: false,
