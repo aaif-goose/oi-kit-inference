@@ -154,49 +154,10 @@ index 3c133e5..d4c442d 100644
      }
  
 diff --git a/mlx/backend/metal/kernels/CMakeLists.txt b/mlx/backend/metal/kernels/CMakeLists.txt
-index 0789e53..a67a508 100644
+index 0789e53..d476480 100644
 --- a/mlx/backend/metal/kernels/CMakeLists.txt
 +++ b/mlx/backend/metal/kernels/CMakeLists.txt
-@@ -9,6 +9,38 @@ set(BASE_HEADERS
-     logging.h
-     utils.h)
- 
-+if(NOT MLX_METAL_SDK)
-+  set(MLX_METAL_SDK macosx)
-+endif()
-+
-+if(NOT MLX_METAL_COMPILER)
-+  execute_process(
-+    COMMAND xcrun --toolchain Metal -find metal
-+    OUTPUT_VARIABLE MLX_METAL_COMPILER
-+    OUTPUT_STRIP_TRAILING_WHITESPACE
-+    RESULT_VARIABLE MLX_METAL_COMPILER_RESULT)
-+  if(NOT MLX_METAL_COMPILER_RESULT EQUAL 0)
-+    execute_process(
-+      COMMAND xcrun -find metal
-+      OUTPUT_VARIABLE MLX_METAL_COMPILER
-+      OUTPUT_STRIP_TRAILING_WHITESPACE
-+      COMMAND_ERROR_IS_FATAL ANY)
-+  endif()
-+endif()
-+
-+if(NOT MLX_METAL_SYSROOT)
-+  execute_process(
-+    COMMAND xcrun -sdk ${MLX_METAL_SDK} --show-sdk-path
-+    OUTPUT_VARIABLE MLX_METAL_SYSROOT
-+    OUTPUT_STRIP_TRAILING_WHITESPACE
-+    COMMAND_ERROR_IS_FATAL ANY)
-+endif()
-+
-+if(NOT MLX_METAL_MODULE_CACHE)
-+  set(MLX_METAL_MODULE_CACHE ${CMAKE_CURRENT_BINARY_DIR}/module-cache)
-+endif()
-+file(MAKE_DIRECTORY ${MLX_METAL_MODULE_CACHE})
-+
- function(build_kernel_base TARGET SRCFILE DEPS)
-   set(METAL_FLAGS
-       -x
-@@ -25,13 +57,16 @@ function(build_kernel_base TARGET SRCFILE DEPS)
+@@ -25,13 +25,16 @@ function(build_kernel_base TARGET SRCFILE DEPS)
    if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND MLX_METAL_VERSION GREATER_EQUAL 320)
      set(METAL_FLAGS ${METAL_FLAGS} -fmetal-enable-logging)
    endif()
@@ -216,7 +177,7 @@ index 0789e53..a67a508 100644
      DEPENDS ${SRCFILE} ${DEPS} ${BASE_HEADERS}
      OUTPUT ${TARGET}.air
      COMMENT "Building ${TARGET}.air"
-@@ -198,14 +233,16 @@ if(NOT MLX_METAL_JIT)
+@@ -198,14 +201,16 @@ if(NOT MLX_METAL_JIT)
  endif()
  
  set(METAL_LINK_FLAGS)

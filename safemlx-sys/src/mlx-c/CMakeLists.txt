@@ -112,13 +112,11 @@ else()
       mlx-completion-events.patch
       mlx-variable-all-to-all.patch
       mlx-host-transfer-buffer.patch
-      mlx-host-transfer-umbrella.patch
       mlx-timing-events.patch
       mlx-cuda-jit-include-dirs.patch
       mlx-cuda-jit-cache.patch
       mlx-blas-header-discovery.patch
       mlx-embedded-metallib.patch
-      mlx-host-transfer-noexcept-move.patch
       mlx-cpu-submission-progress.patch
       mlx-cpu-bf16-row-reduction.patch
       mlx-cpu-strided-gemm.patch

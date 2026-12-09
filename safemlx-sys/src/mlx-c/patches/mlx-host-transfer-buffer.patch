@@ -1061,10 +1061,10 @@ index 0000000..7c9e8e0
 +} // namespace mlx::core
 diff --git a/mlx/host_transfer.h b/mlx/host_transfer.h
 new file mode 100644
-index 0000000..804befb
+index 0000000..df1859b
 --- /dev/null
 +++ b/mlx/host_transfer.h
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,120 @@
 +// Copyright © 2026 Apple Inc.
 +#pragma once
 +
@@ -1123,6 +1123,15 @@ index 0000000..804befb
 +      Dtype dtype,
 +      HostTransferPolicy policy = HostTransferPolicy::transfer);
 +
++  HostTransferBuffer(const HostTransferBuffer&) = default;
++  HostTransferBuffer& operator=(const HostTransferBuffer&) = default;
++  // Shape stores trivial integers: its move only steals heap storage or
++  // moves inline elements, never allocating. The other fields are shared_ptr
++  // and Dtype. Expose that existing nonthrowing behavior so C producers can
++  // publish a completed submission without a later failure point.
++  HostTransferBuffer(HostTransferBuffer&&) noexcept = default;
++  HostTransferBuffer& operator=(HostTransferBuffer&&) noexcept = default;
++
 +  /** Host pointer. Do not access it until the producing completion finishes. */
 +  void* data();
 +  const void* data() const;
@@ -1176,6 +1185,18 @@ index 0000000..804befb
 +    StreamOrDevice stream = {});
 +
 +} // namespace mlx::core
+diff --git a/mlx/mlx.h b/mlx/mlx.h
+index eda7333..7547220 100644
+--- a/mlx/mlx.h
++++ b/mlx/mlx.h
+@@ -14,6 +14,7 @@
+ #include "mlx/export.h"
+ #include "mlx/fast.h"
+ #include "mlx/fft.h"
++#include "mlx/host_transfer.h"
+ #include "mlx/io.h"
+ #include "mlx/linalg.h"
+ #include "mlx/memory.h"
 diff --git a/mlx/primitives.h b/mlx/primitives.h
 index 908f332..a6433eb 100644
 --- a/mlx/primitives.h

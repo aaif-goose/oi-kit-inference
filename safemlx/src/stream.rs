@@ -41,7 +41,8 @@ impl Stream {
     pub fn try_new_with_device(device: &Device) -> Result<Stream> {
         crate::error::ensure_mlx_error_handler();
         let _guard = runtime_lock::enter();
-        let c_stream = unsafe { safemlx_sys::mlx_stream_new_device(device.c_device) };
+        // The runtime guard serializes access to this globally registered stream.
+        let c_stream = unsafe { safemlx_sys::mlx_stream_new_thread_unsafe(device.c_device) };
         if c_stream.ctx.is_null() {
             return Err(crate::error::get_and_clear_last_mlx_error()
                 .expect("MLX stream initialization failed but no error was set")
