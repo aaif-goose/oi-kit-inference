@@ -17,6 +17,7 @@ TOOL_PATH="$CARGO_HOME_DIR/bin:$HOME/.cargo/bin"
 TOOL_PATH="$TOOL_PATH:/opt/homebrew/opt/rustup/bin:/usr/local/opt/rustup/bin"
 TOOL_PATH="$TOOL_PATH:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
+PATH="$TOOL_PATH" "$EXAMPLE_DIR/scripts/check-toolchain.sh"
 mkdir -p "$NATIVE_OUTPUT_DIR"
 
 cd "$REPOSITORY_DIR"
@@ -30,6 +31,6 @@ env -i \
     CARGO_TARGET_DIR="$CARGO_OUTPUT_DIR" \
     SAFEMLX_METALLIB_OUTPUT_DIR="$NATIVE_OUTPUT_DIR" \
     IPHONEOS_DEPLOYMENT_TARGET=17.0 \
-    cargo build --release --target aarch64-apple-ios -p oi-kit-inference-ios
+    cargo build --locked --release --target aarch64-apple-ios -p oi-kit-inference-ios
 cp "$CARGO_OUTPUT_DIR/aarch64-apple-ios/release/liboi_kit_inference_ios.a" \
    "$NATIVE_OUTPUT_DIR/liboi_kit_inference_ios.a"

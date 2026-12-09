@@ -4,24 +4,26 @@ A minimal SwiftUI application that downloads MLX-format SafeTensors model
 repositories from Hugging Face, keeps them in an app-local cache, and streams
 oi-kit-inference generation to the screen.
 
-The Xcode project is generated rather than committed. The application has one
-Swift package dependency:
-[`huggingface/swift-huggingface`](https://github.com/huggingface/swift-huggingface),
-which provides repository snapshots, resumable downloads, progress, and the
-Python-compatible Hugging Face cache layout.
+Bootstrap verifies the SHA-256 of the XcodeGen 2.49.0 release bundle and uses
+it to generate the Xcode project from `project.yml`. The app uses
+[Swift Hugging Face 1.0.2](https://github.com/huggingface/swift-huggingface/releases/tag/1.0.2)
+for resumable snapshot downloads and the Hugging Face cache layout. The project
+spec pins the package commit. XcodeGen copies the checked-in
+[`Package.resolved`](Package.resolved) into the generated workspace, and
+bootstrap resolves only those revisions. The app uses HTTP downloads with the
+optional Xet trait disabled.
 
 ## Prerequisites
 
-- Xcode 26 or newer with the Metal Toolchain component
-- Rust 1.95.0 or newer
-- CMake
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen)
+| Tool | Required version |
+| --- | --- |
+| Xcode | 27.2, build `27B52`, selected via `xcode-select` or `DEVELOPER_DIR` |
+| Xcode Metal Toolchain | Apple Metal 32023.922, compiler build `metalfe-32023.922.4` |
+| CMake | 4.5.1 |
+| Rust | The workspace [toolchain](../../rust-toolchain.toml), with the `aarch64-apple-ios` target |
 
-Install the Metal toolchain if necessary:
-
-```sh
-xcodebuild -downloadComponent MetalToolchain
-```
+Install the Metal component for the selected Xcode with
+`xcodebuild -downloadComponent MetalToolchain`. The app targets iOS 17.0.
 
 ## Generate and run
 
@@ -36,14 +38,16 @@ Select your development team and an attached iPhone, then run the
 `OiKitInferenceDemo` scheme. The generated project and native build products remain
 ignored by Git.
 
-The default repository is
-`mlx-community/LFM2.5-1.2B-Instruct-4bit`. A smaller first-device smoke test is
-`mlx-community/Qwen2.5-0.5B-Instruct-4bit`.
+Enter an MLX-format repository as `owner/model@commit`, using its full
+40-character commit SHA. Copyable model pins are listed below.
 
-Enter a dedicated MLX-format Hugging Face model repository. The downloader
-intentionally fetches model configuration, tokenizer assets, chat templates,
-and SafeTensors weights while excluding unrelated PyTorch weights and GGUF
-variants that may coexist in a repository. Public repositories need no token.
+| Model | Repository and revision |
+| --- | --- |
+| Default | `mlx-community/LFM2.5-1.2B-Instruct-4bit@dee2f8a2786e6648bb644a7ca40652842490034b` |
+| Smaller device smoke test | `mlx-community/Qwen2.5-0.5B-Instruct-4bit@a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3` |
+
+The downloader fetches model configuration, tokenizer assets, chat templates
+and SafeTensors weights at the selected commit. Public repositories need no token.
 After generation, the status line reports model load time, time to first token,
 and decode throughput in tokens per second.
 
