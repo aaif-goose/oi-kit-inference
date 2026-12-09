@@ -90,6 +90,27 @@ pub enum TokenMixerTopology {
         /// Rotary transforms are applied to query and key values.
         rotary: bool,
     },
+    /// One rotary key and normalized latent per token, shared across query heads.
+    LatentAttention {
+        /// Number of query heads on this invocation.
+        heads: u64,
+        /// Width of the optional normalized low-rank query.
+        query_rank: Option<u64>,
+        /// Shared compressed key/value width.
+        latent: u64,
+        /// Position-independent query/key channels per head.
+        non_rotary: u64,
+        /// Rotary query/key channels per head.
+        rotary: u64,
+        /// Output value channels per head.
+        value: u64,
+        /// Preserve input precision at the score and probability boundaries.
+        input_scores: bool,
+        /// Project each head into and out of latent space around attention.
+        absorbed: bool,
+        /// Query, latent ingress, reconstruction or per-head banks, and output.
+        projections: Vec<ProjectionTopology>,
+    },
     /// Selected-position attention with bounded selector and gathered K/V rows.
     IndexedAttention {
         /// Number of query heads.
@@ -382,6 +403,7 @@ impl TextExecutionTopology {
                 TokenMixerTopology::IndexedAttention { projections, .. }
                 | TokenMixerTopology::ProjectedConvolution { projections, .. }
                 | TokenMixerTopology::Attention { projections, .. }
+                | TokenMixerTopology::LatentAttention { projections, .. }
                 | TokenMixerTopology::GatedDelta { projections, .. }
                 | TokenMixerTopology::GatedConvolution { projections, .. } => {
                     projections.iter_mut().for_each(&mut visit);

@@ -115,6 +115,13 @@ pub(crate) fn refine(
                     visit(p, rows, true)?;
                 }
             }
+            T::LatentAttention { projections, .. } => {
+                // Cache-frontier and per-head inputs differ from ordinary residual rows.
+                // Keep the conversion allowance unless those invocations are certified.
+                for p in projections {
+                    visit(p, rows, false)?;
+                }
+            }
             T::Unknown { .. } => {}
         }
         for branch in layer.feed_forward.components() {

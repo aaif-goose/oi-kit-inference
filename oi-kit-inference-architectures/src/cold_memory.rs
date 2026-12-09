@@ -224,11 +224,7 @@ impl ColdParameterMemory {
     pub(crate) fn from_inspection(
         inspection: &ModelInspectionOutcome,
     ) -> Result<Self, CapabilityError> {
-        let selected = inspection.selected().ok_or_else(|| {
-            CapabilityError::Observation(
-                "parameter projection requires a selected execution".into(),
-            )
-        })?;
+        let selected = selected_for_memory(inspection)?;
         Self::from_selection(selected.preparation(), &inspection.report().resources)
     }
 
@@ -441,13 +437,29 @@ pub fn inspected_generation_memory_request_for_target(
     generation_request_with_parameters(inspection, options, embedded_target, parameters)
 }
 
+fn selected_for_memory(
+    inspection: &ModelInspectionOutcome,
+) -> Result<&crate::model_inspection::SelectedModelInspection, CapabilityError> {
+    inspection.selected().ok_or_else(|| {
+        let detail = inspection
+            .report()
+            .issues
+            .iter()
+            .find(|issue| issue.severity == oi_kit_inference_core::InspectionSeverity::Error)
+            .map_or("cold execution selection is unavailable", |issue| {
+                issue.detail.as_str()
+            });
+        CapabilityError::Observation(format!("memory estimation failed because {detail}"))
+    })
+}
+
 pub(crate) fn generation_request_with_parameters(
     inspection: &ModelInspectionOutcome,
     options: &GenerationMemoryOptions,
     embedded_target: bool,
     parameters: ColdParameterMemory,
 ) -> Result<GenerationMemoryRequest, CapabilityError> {
-    let selected = inspection.selected().ok_or_else(|| CapabilityError::Observation("memory estimation requires a valid cold execution selection; inspect model issues for the admission failure".into()))?;
+    let selected = selected_for_memory(inspection)?;
     generation_request_for_selection(
         selected.inspection(),
         selected.preparation(),
