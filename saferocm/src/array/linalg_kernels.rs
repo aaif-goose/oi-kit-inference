@@ -167,6 +167,9 @@ pub enum LinalgKernel {
     /// The matrix-vector kernel for products with `m == 1` or `n == 1`,
     /// with 16-byte loads (`vector`) or element loads through any strides.
     MatrixVector { dtype: DType, vector: bool },
+    /// The row-tiled kernel that folds each row as the matrix-vector
+    /// kernel folds it alone, with 16-byte or element loads.
+    MatrixVectorRows { dtype: DType, vector: bool },
     /// im2col over NHWC input for convolutions and transposed
     /// convolutions.
     Im2col { dtype: DType },
@@ -192,6 +195,9 @@ impl LinalgKernel {
         match *self {
             Self::Gemm { dtype } => gemm_fallback_source(dtype),
             Self::MatrixVector { dtype, vector } => crate::gemv::gemv_source(dtype, vector),
+            Self::MatrixVectorRows { dtype, vector } => {
+                crate::gemv::gemv_rows_source(dtype, vector)
+            }
             Self::Im2col { dtype } => {
                 static TABLE: OnceLock<SourceTable> = OnceLock::new();
                 instantiated(&TABLE, &text[0], "saferocm_im2col", &params(dtype))
@@ -216,6 +222,14 @@ impl LinalgKernel {
                         vector: false,
                     },
                     Self::MatrixVector {
+                        dtype,
+                        vector: true,
+                    },
+                    Self::MatrixVectorRows {
+                        dtype,
+                        vector: false,
+                    },
+                    Self::MatrixVectorRows {
                         dtype,
                         vector: true,
                     },

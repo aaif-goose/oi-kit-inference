@@ -63,6 +63,11 @@ pub enum GemmPolicy {
     /// Only the matrix-vector kernel; other products fail with
     /// `InvalidArgument`.
     MatrixVectorOnly,
+    /// Every product in the matrix-vector kernel's order: a product with
+    /// one row on the left in that kernel, any other with each row of `A`
+    /// folded as that kernel folds it alone, so a row of the result has
+    /// the same bits however many rows share the product.
+    MatrixVectorOrder,
 }
 
 impl GemmPolicy {
@@ -74,6 +79,7 @@ impl GemmPolicy {
         match self {
             Self::Auto => Ok(class),
             Self::MatrixVectorOnly if class => Ok(true),
+            Self::MatrixVectorOrder => Ok(true),
             Self::MatrixVectorOnly => Err(Error::InvalidArgument(format!(
                 "the matrix-vector kernel needs m == 1 or n == 1, got m = {m}, n = {n}"
             ))),
@@ -590,7 +596,9 @@ impl Gemm {
     }
 
     /// Runs `problem` under the policy: the matrix-vector kernel for its
-    /// class (`Auto`, `MatrixVectorOnly`), otherwise hipBLASLt for F32, F16
+    /// class (`Auto`, `MatrixVectorOnly`, and one-row products under
+    /// `MatrixVectorOrder`), the row-tiled kernel in its order for other
+    /// products under `MatrixVectorOrder`, otherwise hipBLASLt for F32, F16
     /// and BF16 (with `Auto` and `General`, the fallback kernel when
     /// hipBLASLt has no algorithm) and the fallback kernel for F64.
     pub(crate) fn run(
@@ -598,6 +606,10 @@ impl Gemm {
         stream: &Stream,
         problem: &Problem<'_>,
     ) -> Result<(Completion, GemmPath)> {
+        if self.policy == GemmPolicy::MatrixVectorOrder && problem.m > 1 {
+            let (completion, lanes) = crate::gemv::launch_rows(&self.device, stream, problem)?;
+            return Ok((completion, GemmPath::MatrixVector { lanes }));
+        }
         if self.policy.matrix_vector(problem.m, problem.n)? {
             let (completion, lanes) = crate::gemv::launch(&self.device, stream, problem)?;
             return Ok((completion, GemmPath::MatrixVector { lanes }));
