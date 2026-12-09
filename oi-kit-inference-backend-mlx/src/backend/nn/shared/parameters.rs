@@ -27,7 +27,7 @@ impl BlockwiseAttentionBackend for MlxNeuralBackend {
         spec: BlockwiseAttentionSpec<'_, MlxTensor>,
         context: &Stream,
     ) -> Result<Self::BlockwiseAccumulator, ComputeError> {
-        compute(BlockwiseAttentionAccumulator::new(
+        let mut accumulator = compute(BlockwiseAttentionAccumulator::new(
             spec.queries.as_array(),
             spec.scale,
             spec.mask.map(MlxTensor::as_array),
@@ -37,7 +37,21 @@ impl BlockwiseAttentionBackend for MlxNeuralBackend {
             spec.sinks.map(MlxTensor::as_array),
             spec.context_end,
             context,
-        ))
+        ))?;
+        compute(accumulator.set_arithmetic(spec.arithmetic, context))?;
+        Ok(accumulator)
+    }
+
+    fn blockwise_attention_passes(accumulator: &Self::BlockwiseAccumulator) -> usize {
+        accumulator.scan().passes()
+    }
+
+    fn begin_blockwise_attention_pass(
+        accumulator: &mut Self::BlockwiseAccumulator,
+        pass: usize,
+        context: &Stream,
+    ) -> Result<(), ComputeError> {
+        compute(accumulator.begin_pass(pass, context))
     }
 
     fn accumulate_blockwise_attention(

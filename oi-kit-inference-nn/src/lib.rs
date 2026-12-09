@@ -4930,6 +4930,8 @@ pub struct CompressedAttentionScan {
 /// Fixed request metadata for an online blockwise attention recurrence.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockwiseAttentionSpec<'a, T> {
+    /// Score and probability rounding across the full visible context.
+    pub arithmetic: AttentionArithmetic,
     /// Queries shaped `[batch, heads, query_tokens, dimensions]`.
     pub queries: &'a T,
     /// Query/key score multiplier.
@@ -4960,6 +4962,16 @@ pub trait BlockwiseAttentionBackend: NeuralBackend {
         spec: BlockwiseAttentionSpec<'_, Self::Tensor>,
         context: &<Self::Tensor as Tensor>::Context,
     ) -> Result<Self::BlockwiseAccumulator, Error>;
+
+    /// Number of ordered sweeps required by the selected accumulator.
+    fn blockwise_attention_passes(accumulator: &Self::BlockwiseAccumulator) -> usize;
+
+    /// Starts a subsequent sweep over the same visible blocks.
+    fn begin_blockwise_attention_pass(
+        accumulator: &mut Self::BlockwiseAccumulator,
+        pass: usize,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<(), Error>;
 
     /// Incorporates one absolute key/value block and reports transient bytes.
     fn accumulate_blockwise_attention(

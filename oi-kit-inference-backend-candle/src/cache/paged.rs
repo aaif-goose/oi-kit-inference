@@ -992,32 +992,47 @@ impl oi_kit_inference_nn::BlockwiseAttentionBackend for CandleNeuralBackend {
                 "invalid blockwise attention geometry or precision",
             ));
         }
-        Ok(CandleBlockwiseAttention {
-            attention: CandlePagedAttention {
-                queries: spec.queries.clone(),
+        let mut attention = CandlePagedAttention::new(
+            PagedAttentionOperands {
+                queries: spec.queries,
                 scale: spec.scale,
-                mask: spec.mask.cloned(),
-                sinks: spec.sinks.cloned(),
+                mask: spec.mask,
+                sinks: spec.sinks,
                 softcap: None,
-                relative: None,
-                output_dtype: spec.queries.value.dtype(),
-                arithmetic: oi_kit_inference_nn::AttentionArithmetic::Fused,
-                geometry: PagedAttentionGeometry {
-                    query_start: spec.query_start,
-                    context_end: spec.context_end,
-                    window: spec.sliding_window,
-                    prefix: spec.prefix_tokens,
-                    transient_context_start: None,
-                },
-                rounded: false,
-                bf16_scores: false,
-                ordered: None,
-                partial: None,
-                value_pass: false,
-                value: None,
+                arithmetic: spec.arithmetic,
             },
+            PagedAttentionGeometry {
+                query_start: spec.query_start,
+                context_end: spec.context_end,
+                window: spec.sliding_window,
+                prefix: spec.prefix_tokens,
+                transient_context_start: None,
+            },
+            queue,
+        )?;
+        if spec.arithmetic == oi_kit_inference_nn::AttentionArithmetic::Fused {
+            attention.ordered = None;
+            attention.bf16_scores = false;
+            attention.rounded = false;
+        }
+        Ok(CandleBlockwiseAttention {
+            attention,
             last_end: 0,
         })
+    }
+
+    fn blockwise_attention_passes(accumulator: &Self::BlockwiseAccumulator) -> usize {
+        accumulator.attention.scan().passes()
+    }
+
+    fn begin_blockwise_attention_pass(
+        accumulator: &mut Self::BlockwiseAccumulator,
+        pass: usize,
+        context: &CandleContext,
+    ) -> Result<(), Error> {
+        accumulator.attention.begin_pass(pass, context)?;
+        accumulator.last_end = 0;
+        Ok(())
     }
 
     fn accumulate_blockwise_attention(
