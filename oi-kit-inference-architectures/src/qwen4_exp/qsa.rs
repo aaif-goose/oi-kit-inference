@@ -107,7 +107,8 @@ impl QsaSelectionSpec {
     /// for it, the candidates carried between tiles with the operands and
     /// result of merging a tile into them, the assembled positions, and the
     /// host candidates of the portable path. Nothing depends on the number of
-    /// blocks in the streams.
+    /// blocks in the streams: the candidates merged from a tile retain no
+    /// work of earlier tiles ([`Tensor::topk_rows_within`]).
     pub fn chunk_workspace(&self, queries: u64) -> Result<u64, QsaError> {
         self.required_workspace()?;
         let h = self.heads as u64;
