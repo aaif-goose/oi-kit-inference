@@ -10,7 +10,7 @@ use oi_kit_inference_runtime::{
 };
 use safemlx::{
     distributed::{self, Backend},
-    DeviceType, Stream,
+    Device, DeviceType, Stream,
 };
 
 type LoadedSession<'a> = oi_kit_inference_runtime::text_session_driver::PreparedTextDriver<
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let device = DeviceAssignment::new(DeviceType::Gpu, local_index);
     let stream = Stream::new_with_device(&device.device()?);
-    let weights_stream = Stream::new_with_device(&device.device()?);
+    let weights_stream = Stream::new_with_device(&Device::new(DeviceType::Cpu, 0));
     let normalized = oi_kit_inference_runtime::NormalizedLoadRequest::default()
         .with_weight_residency(WeightResidency::with_independent_parameter_banks(
             OrdinaryWeightResidency::LayerwiseHost(Default::default()),
