@@ -8,9 +8,9 @@ fn residency_controllers_share_the_selected_execution_budget() {
         store::{StoreError, TensorMetadata},
     };
     use oi_kit_inference_core::residency::{
-        parameter_binding::OffloadUnit, ParameterConversionRetentionPolicy,
+        conversion_claim::ConversionRetentionRegistry, parameter_binding::OffloadUnit,
+        OffloadConfig, OffloadPlan, ParameterConversionRetentionPolicy,
     };
-    use oi_kit_inference_core::residency::{OffloadConfig, OffloadPlan};
     struct EmptyCatalog;
     impl RecipeCatalog for EmptyCatalog {
         fn tensor_metadata(&self, key: &str) -> Result<TensorMetadata, StoreError> {
