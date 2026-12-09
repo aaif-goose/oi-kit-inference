@@ -1,0 +1,434 @@
+{
+  "artifact": "GLM-4.7-Flash-UD-TQ1_0.gguf",
+  "sha256": "a68a7af6b8b7620eb3367668be8c4b2dc3988aeed409d864ce2781bc4f5844c8",
+  "reference": {
+    "implementation": "llama.cpp",
+    "revision": "330e9e899",
+    "build": 13045,
+    "device": "Darwin arm64 CPU",
+    "kv_dtype": "F32",
+    "flash_attention": false
+  },
+  "actual": "MLX Metal, preserve checkpoint encoding",
+  "prompt_ids": [
+    154822,
+    154824,
+    9707,
+    11,
+    220
+  ],
+  "teacher_forced_ids": [
+    15,
+    16,
+    17
+  ],
+  "criteria": {
+    "relative_l2_max": 0.05,
+    "cosine_min": 0.995,
+    "top5_overlap_min": 3,
+    "greedy_ids_equal": true
+  },
+  "prefill": {
+    "0": {
+      "relative_l2": 0.00379065,
+      "cosine": 0.99999958,
+      "top5_overlap": 4,
+      "actual_id": 154822,
+      "reference_id": 154822
+    },
+    "2": {
+      "relative_l2": 0.00760634,
+      "cosine": 0.99999538,
+      "top5_overlap": 4,
+      "actual_id": 154822,
+      "reference_id": 154822
+    },
+    "4": {
+      "relative_l2": 0.01454303,
+      "cosine": 0.99999653,
+      "top5_overlap": 5,
+      "actual_id": 16,
+      "reference_id": 16
+    }
+  },
+  "decode": [
+    {
+      "relative_l2": 0.0155792,
+      "cosine": 0.99999541,
+      "top5_overlap": 4,
+      "actual_id": 11,
+      "reference_id": 11
+    },
+    {
+      "relative_l2": 0.00615253,
+      "cosine": 0.99998365,
+      "top5_overlap": 4,
+      "actual_id": 11,
+      "reference_id": 11
+    },
+    {
+      "relative_l2": 0.00324596,
+      "cosine": 0.99999663,
+      "top5_overlap": 4,
+      "actual_id": 11,
+      "reference_id": 11
+    }
+  ],
+  "residency": {
+    "host-run": {
+      "plan": {
+        "mode": "layerwise_host",
+        "device_layer_window": 2
+      },
+      "all_rows_identical_to_resident": true
+    },
+    "disk-run": {
+      "plan": {
+        "mode": "dense_disk_stream",
+        "device_budget_bytes": 2147483648,
+        "host_budget_bytes": 2147483648,
+        "host_lookahead": 1,
+        "background_queue": 1
+      },
+      "all_rows_identical_to_resident": true
+    },
+    "disk_minimum_parameter_pools": {
+      "device_bytes": 912529920,
+      "host_bytes": 239796224,
+      "static_device_bytes": 438628352,
+      "device_window_bytes": 473901568,
+      "window_depth": 2,
+      "prefill_and_first_cached_decode_match_resident_exactly": true,
+      "device_budget_one_byte_below_minimum_rejected": true,
+      "total_process_peak_rss_bytes": 3031826432
+    }
+  },
+  "chat_modes": {
+    "ordinary": [
+      785,
+      1196,
+      702,
+      4588,
+      752,
+      311
+    ],
+    "semantic": [
+      785,
+      1196,
+      702,
+      4588,
+      752,
+      311
+    ],
+    "controlled": [
+      785,
+      1196,
+      702,
+      4588,
+      752,
+      311
+    ]
+  },
+  "metal_reference": {
+    "device": "Metal, Apple M3 Ultra",
+    "implementation": "llama.cpp b13045",
+    "prefixes": {
+      "1": {
+        "score_rows": 4,
+        "max_relative_l2": 6.369378613195018e-07,
+        "min_cosine": 0.9999999999998296,
+        "min_top5_overlap": 5,
+        "all_greedy_ids_equal": true
+      },
+      "3": {
+        "score_rows": 4,
+        "max_relative_l2": 5.0482312666949625e-05,
+        "min_cosine": 0.9999999998748167,
+        "min_top5_overlap": 5,
+        "all_greedy_ids_equal": true
+      },
+      "5": {
+        "score_rows": 4,
+        "max_relative_l2": 0.00014390701696171356,
+        "min_cosine": 0.9999999996226661,
+        "min_top5_overlap": 5,
+        "all_greedy_ids_equal": true
+      }
+    },
+    "greedy_trajectory": {
+      "prompt_ids": [
+        1,
+        2,
+        3
+      ],
+      "generated_ids": [
+        4,
+        5,
+        61,
+        6599,
+        91,
+        6098,
+        93,
+        25
+      ],
+      "score_rows": 8,
+      "max_relative_l2": 0.019366099189959195,
+      "min_cosine": 0.9999940978058844,
+      "min_top5_overlap": 3,
+      "all_greedy_ids_equal": true
+    }
+  },
+  "cpu_reference_short_prefix": {
+    "prefix": [
+      154822
+    ],
+    "first_forced_token": 15,
+    "actual_argmax": 13,
+    "reference_argmax": 198,
+    "relative_l2": 2.3743463119734103,
+    "passed": false,
+    "llama_cpp_cpu_vs_metal_same_inputs": {
+      "cpu_logits_for_ids_13_198": [45.95964432, 46.35832596],
+      "metal_logits_for_ids_13_198": [128.36448669, 126.18467712],
+      "relative_l2_using_metal_as_reference": 0.70395932,
+      "cosine": 0.99894468
+    }
+  },
+  "partitioned_generation": {
+    "hardware": "one Apple M3 Ultra, multiple local MLX Ring processes",
+    "placements": [
+      "TP2",
+      "EP2",
+      "PP2",
+      "TP2 x PP2"
+    ],
+    "prompt_ids": [
+      1,
+      2,
+      3
+    ],
+    "serial_and_partitioned_generated_ids": [
+      4,
+      5,
+      61,
+      6599,
+      91,
+      6098,
+      93,
+      25
+    ]
+  },
+  "header_selection": {
+    "official_safetensors": true,
+    "unsloth_quantized_files": 27,
+    "unsloth_bf16_shards": 2,
+    "hardware": "MLX Metal M3 Ultra",
+    "note": "Header selection uses no checkpoint tensor payloads. Allocator and lazy evaluation overhead can leave a cold forecast without a finite upper bound.",
+    "explicit_resident": {
+      "layouts": 29,
+      "prompt_positions": 5,
+      "generated_tokens": 3
+    },
+    "official_embedded_prediction_selected": true
+  },
+  "reduced_safetensors": {
+    "released_payload": false,
+    "target_reference": "Transformers 5.24.1, PyTorch 2.8.0, eager BF16",
+    "prefill_and_cached_decode_greedy_ids": [
+      140293,
+      11009,
+      62147,
+      344
+    ],
+    "max_relative_l2": 0.00672,
+    "min_top5_overlap": 5,
+    "controlled_cache_conformance": "MLX CPU, paged compressed state, chunked prefill, prompt-cache stores, cancellation, restore, fork and budget preservation",
+    "embedded_prediction_reference": "Transformers 5.24.1 eager decoder with vLLM 0.34.0 prediction-layer equations",
+    "embedded_prediction": {
+      "passed": true,
+      "rows": [
+        {
+          "position": 1,
+          "relative_l2": 0.004562247544527054,
+          "cosine": 0.9999622702598572,
+          "top5_overlap": 5,
+          "actual_id": 50363,
+          "reference_id": 50363,
+          "passed": true
+        },
+        {
+          "position": 2,
+          "relative_l2": 0.0053532482124865055,
+          "cosine": 0.9999573826789856,
+          "top5_overlap": 5,
+          "actual_id": 24578,
+          "reference_id": 24578,
+          "passed": true
+        },
+        {
+          "position": 3,
+          "relative_l2": 0.0060488563030958176,
+          "cosine": 0.9999579787254333,
+          "top5_overlap": 5,
+          "actual_id": 61208,
+          "reference_id": 61208,
+          "passed": true
+        },
+        {
+          "position": 4,
+          "relative_l2": 0.003759060287848115,
+          "cosine": 0.9999642372131348,
+          "top5_overlap": 5,
+          "actual_id": 95042,
+          "reference_id": 95042,
+          "passed": true
+        }
+      ]
+    },
+    "shared_speculation_conformance": true,
+    "partitioned_prediction": {
+      "tp": {
+        "rank": 0,
+        "rows": 4,
+        "max_relative_l2": 0.006889735348522663,
+        "min_top5_overlap": 5,
+        "all_greedy_ids_equal": true
+      },
+      "pp": {
+        "rank": 1,
+        "rows": 4,
+        "max_relative_l2": 0.005907599348574877,
+        "min_top5_overlap": 5,
+        "all_greedy_ids_equal": true
+      },
+      "combined": {
+        "rank": 3,
+        "rows": 4,
+        "max_relative_l2": 0.005925907287746668,
+        "min_top5_overlap": 5,
+        "all_greedy_ids_equal": true
+      }
+    }
+  },
+  "allocator_bytes": {
+    "resident": {
+      "active_after_load": 8322447872,
+      "peak_during_five_token_prefill_and_three_decode": 8749619125,
+      "retained_conversion_after_load": 0
+    },
+    "host_layerwise": {
+      "active_after_load": 8325259264,
+      "peak_during_five_token_prefill_and_three_decode": 8386562107,
+      "retained_conversion_after_load": 0
+    },
+    "disk_streamed": {
+      "active_after_load": 438640640,
+      "peak_during_five_token_prefill_and_three_decode": 5053835607,
+      "retained_conversion_after_load": 0
+    }
+  },
+  "cpu_execution_short_prefix": {
+    "cpu": {
+      "prefill.logits": {
+        "relative_l2": 0.004953033876479604,
+        "cosine": 0.999999616168011,
+        "actual_id": 154822,
+        "reference_id": 154822,
+        "top5_overlap": 4
+      },
+      "decode.logits": {
+        "relative_l2": 2.3657510865369518,
+        "cosine": 0.9989421910186319,
+        "actual_id": 13,
+        "reference_id": 198,
+        "top5_overlap": 3
+      }
+    },
+    "metal": {
+      "prefill.logits": {
+        "relative_l2": 0.00127678812808953,
+        "cosine": 0.9999996350252336,
+        "actual_id": 154822,
+        "reference_id": 154822,
+        "top5_overlap": 5
+      },
+      "decode.logits": {
+        "relative_l2": 0.0028653475584558504,
+        "cosine": 0.9999991451422232,
+        "actual_id": 13,
+        "reference_id": 13,
+        "top5_overlap": 5
+      }
+    }
+  },
+  "native_tool_call": {
+    "profile": "glm.tagged-tools.v1",
+    "tool": "lookup",
+    "argument": 7,
+    "automatic_choice": true,
+    "completed_calls": 1
+  },
+  "text_acceptance": {
+    "gguf_and_official_encode_decode_cases": 8,
+    "template_with_tool_history": [
+      {
+        "thinking": true
+      },
+      {
+        "thinking": false
+      }
+    ],
+    "tool_history_transformers_5_24_1": {
+      "formats": [
+        "official",
+        "UD-TQ1_0"
+      ],
+      "input": "Chinese user and assistant tool call, tool result, generation prompt",
+      "thinking": [
+        true,
+        false
+      ],
+      "ids_per_prompt": 174,
+      "all_rendered_bytes_and_ids_equal": true
+    }
+  },
+  "metal_block_decode": {
+    "reference": "llama.cpp b13045 ggml_get_type_traits(type)->to_float",
+    "source": "first 32 token_embd.weight blocks in each pinned Unsloth file",
+    "files": {
+      "Q2_K": { "format": "Q2_K", "values": 8192, "max_absolute_error": 0 },
+      "Q3_K_M": { "format": "Q3_K", "values": 8192, "max_absolute_error": 0 },
+      "Q4_1": { "format": "Q4_1", "values": 1024, "max_absolute_error": 0 }
+    }
+  },
+  "candle_cpu_reduced": {
+    "fixture": "reduced official BF16 with private prediction embedding and head",
+    "chat_max_new_tokens": 4,
+    "selected_draft_width": 1,
+    "proposed": 3,
+    "accepted": 0,
+    "raw_target_only_max_new_tokens": 4
+  },
+  "candle_cpu_released": {
+    "input_ids": [1, 2, 3],
+    "greedy_ids": [4, 5, 61, 6599],
+    "score_rows": "final prefill position and three cached decode steps through observed generation",
+    "reference": "llama.cpp b13045 on the same UD-TQ1_0 file, with F32 KV and flash attention disabled",
+    "references": {
+      "cpu": {
+        "relative_l2_by_row": [0.10607738, 0.08825026, 0.02160690, 0.02599927],
+        "min_cosine": 0.99998248,
+        "min_top5_overlap": 3,
+        "all_greedy_ids_equal": true,
+        "passing_rows": 2
+      },
+      "metal": {
+        "relative_l2_by_row": [0.01042904, 0.02876580, 0.01296341, 0.00611195],
+        "min_cosine": 0.99998657,
+        "min_top5_overlap": 3,
+        "all_greedy_ids_equal": true,
+        "passing_rows": 4
+      }
+    }
+  }
+}

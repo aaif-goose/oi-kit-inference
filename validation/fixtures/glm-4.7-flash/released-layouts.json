@@ -1,0 +1,287 @@
+{
+  "hardware": "Apple M3 Ultra",
+  "actual": "oi-kit-inference, MLX Metal, preserve checkpoint encoding",
+  "runner": "validation/glm4_moe_lite_reference.py",
+  "official": {
+    "passed": true,
+    "source": "official-sources.json",
+    "target_reference": "Transformers 5.24.1 CPU, BF16 eager attention",
+    "target": {
+      "rows": 20,
+      "max_relative_l2": 0.0122017,
+      "min_cosine": 0.9999932074,
+      "min_top5_overlap": 4,
+      "all_argmax_match": true
+    },
+    "greedy_ids": [
+      4,
+      5,
+      6,
+      24934,
+      10,
+      4999,
+      1725,
+      15
+    ],
+    "prediction_reference": "Transformers 5.24.1 decoder with vLLM 0.34.0 predictor equations, CPU BF16",
+    "prediction": {
+      "rows": 4,
+      "max_relative_l2": 0.00482895,
+      "min_cosine": 0.9999936849,
+      "min_top5_overlap": 4,
+      "all_argmax_match": true,
+      "positions": [
+        1,
+        3,
+        5,
+        7
+      ]
+    },
+    "paged_vs_resident": {
+      "page_tokens": 3,
+      "committed_ids": [
+        15,
+        11,
+        220,
+        15,
+        11,
+        220,
+        15,
+        11,
+        220
+      ],
+      "rows": 13,
+      "max_relative_l2": 0.0,
+      "max_abs": 0.0,
+      "all_argmax_match": true
+    }
+  },
+  "gguf_source": "gguf-sources.json",
+  "gguf_reference": "llama.cpp b13045 (330e9e899), Metal, F32 KV",
+  "gguf": {
+    "BF16": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00234083,
+      "min_cosine": 0.9999998535,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "IQ4_NL": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.01951189,
+      "min_cosine": 0.9999982981,
+      "min_top5_overlap": 4,
+      "all_argmax_match": true
+    },
+    "IQ4_XS": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 4.6e-07,
+      "min_cosine": 1.0,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "MXFP4_MOE": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 6.7e-07,
+      "min_cosine": 1.0,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "Q2_K": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00679917,
+      "min_cosine": 0.9999998251,
+      "min_top5_overlap": 4,
+      "all_argmax_match": true
+    },
+    "Q2_K_L": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00936062,
+      "min_cosine": 0.9999995684,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "Q3_K_M": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.0032425,
+      "min_cosine": 0.9999999068,
+      "min_top5_overlap": 4,
+      "all_argmax_match": true
+    },
+    "Q3_K_S": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00335896,
+      "min_cosine": 0.9999999019,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "Q4_0": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 4.4e-07,
+      "min_cosine": 1.0,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "Q4_1": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 9.4e-07,
+      "min_cosine": 1.0,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "Q4_K_M": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.01022839,
+      "min_cosine": 0.9999986617,
+      "min_top5_overlap": 4,
+      "all_argmax_match": true
+    },
+    "Q4_K_S": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00643596,
+      "min_cosine": 0.9999987896,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "Q5_K_M": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 4.6e-07,
+      "min_cosine": 1.0,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "Q5_K_S": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 6.9e-07,
+      "min_cosine": 1.0,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "Q6_K": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 6.1e-07,
+      "min_cosine": 1.0,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "Q8_0": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.01056462,
+      "min_cosine": 0.9999988813,
+      "min_top5_overlap": 4,
+      "all_argmax_match": true
+    },
+    "UD-IQ1_M": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00026885,
+      "min_cosine": 0.9999999997,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "UD-IQ1_S": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.01553192,
+      "min_cosine": 0.9999974404,
+      "min_top5_overlap": 4,
+      "all_argmax_match": true
+    },
+    "UD-IQ2_M": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00022468,
+      "min_cosine": 0.9999999998,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "UD-IQ2_XXS": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.02033412,
+      "min_cosine": 0.9999975519,
+      "min_top5_overlap": 4,
+      "all_argmax_match": true
+    },
+    "UD-IQ3_XXS": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00040389,
+      "min_cosine": 0.9999999998,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "UD-Q2_K_XL": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00276812,
+      "min_cosine": 0.9999999062,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "UD-Q3_K_XL": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00628386,
+      "min_cosine": 0.9999997461,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "UD-Q4_K_XL": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00156595,
+      "min_cosine": 0.9999997035,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "UD-Q5_K_XL": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00037293,
+      "min_cosine": 0.999999993,
+      "min_top5_overlap": 4,
+      "all_argmax_match": true
+    },
+    "UD-Q6_K_XL": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.00338354,
+      "min_cosine": 0.9999993739,
+      "min_top5_overlap": 5,
+      "all_argmax_match": true
+    },
+    "UD-Q8_K_XL": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.02612967,
+      "min_cosine": 0.9999922304,
+      "min_top5_overlap": 4,
+      "all_argmax_match": true
+    },
+    "UD-TQ1_0": {
+      "passed": true,
+      "rows": 20,
+      "max_relative_l2": 0.0193661,
+      "min_cosine": 0.9999940978,
+      "min_top5_overlap": 3,
+      "all_argmax_match": true
+    }
+  }
+}

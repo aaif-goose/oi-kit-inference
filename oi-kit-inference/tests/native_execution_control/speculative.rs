@@ -708,7 +708,6 @@ fn speculative_control_artifacts(
     (target_device, draft_device): (&str, &str),
     seed: u64,
 ) -> AssistantTrace {
-    let experiment = edit == AssistantEdit::Logits;
     let split = compare
         && matches!(
             residency,
@@ -753,13 +752,66 @@ fn speculative_control_artifacts(
     } else {
         plan
     };
+    compare_speculative_control(
+        target,
+        &plan,
+        edit,
+        compare,
+        temperature,
+        (target_device, draft_device),
+        seed,
+    )
+}
+
+#[test]
+#[cfg_attr(
+    feature = "metal",
+    ignore = "run explicitly with accessible Metal initialization"
+)]
+fn glm_embedded_predictor_preserves_shared_speculative_state() {
+    let target = glm_fixture(true);
+    let plan = ExecutionPlan::fully_resident(
+        oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap(),
+    )
+    .with_required_session_capabilities(SessionCapabilities::new(true, true, true))
+    .with_drafting(DraftingPlan::Embedded {
+        max_draft_tokens: 1,
+        lookahead: false,
+        adaptive_lookahead: false,
+    });
+    compare_speculative_control(
+        target,
+        &plan,
+        AssistantEdit::None,
+        true,
+        0.8,
+        ("cpu:0", "cpu:0"),
+        17,
+    );
+}
+
+fn compare_speculative_control(
+    target: Fixture,
+    plan: &ExecutionPlan,
+    edit: AssistantEdit,
+    compare: bool,
+    temperature: f32,
+    (target_device, draft_device): (&str, &str),
+    seed: u64,
+) -> AssistantTrace {
+    let experiment = edit == AssistantEdit::Logits;
+    let paged = plan.paged_state().is_some();
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(target.0.join("config.json")).unwrap()).unwrap();
     let mut loaded =
-        LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &target.0, &plan, None)
+        LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &target.0, plan, None)
             .unwrap();
-    let oi_kit_inference_core::RealizedDrafting::External(installed) = loaded.drafting() else {
-        panic!("fixture requires an external assistant")
+    let selected = match loaded.drafting() {
+        oi_kit_inference_core::RealizedDrafting::External(installed) => {
+            Some(installed.selected().clone())
+        }
+        _ => None,
     };
-    let selected = installed.selected().clone();
     let generation_options = loaded.drafting_options().unwrap().unwrap();
     let (model, drafting) = loaded.parts_mut();
     if matches!(
@@ -773,6 +825,7 @@ fn speculative_control_artifacts(
         let oi_kit_inference_core::RealizedDrafting::External(installed) = drafting else {
             unreachable!()
         };
+        let selected = selected.as_ref().expect("external assistant edit");
         let publisher = selected
             .requirements()
             .capture()
@@ -924,7 +977,9 @@ fn speculative_control_artifacts(
     // An entire controlled run, including replay, uses retained prepared resources.
     if !compare {
         std::fs::remove_file(target.0.join("model.safetensors")).unwrap();
-        std::fs::remove_file(draft.0.join("model.safetensors")).unwrap();
+        if let DraftingPlan::External { model, .. } = plan.drafting() {
+            std::fs::remove_file(Path::new(model).join("model.safetensors")).unwrap();
+        }
     }
     let prompt_ids = model.encode(chat.rendered_prompt(), false).unwrap();
     let mut oracle_steps = Vec::new();
@@ -1160,9 +1215,12 @@ fn speculative_control_artifacts(
         )
         .unwrap();
     if !oracle_steps.is_empty() {
+        let DraftingPlan::External { model, .. } = plan.drafting() else {
+            panic!("external materialized oracle")
+        };
         check_materialized_replay(
             &target.0,
-            &draft.0,
+            Path::new(model),
             &prompt_ids,
             &oracle_steps,
             &sibling_steps,
@@ -1193,7 +1251,13 @@ fn speculative_control_artifacts(
         for round in &trace.rounds {
             if !round.proposals.token_ids.is_empty() && round.proposals.assumed_prefix.is_none() {
                 let frontier = (prompt + round.proposals.position - 1) as i32;
-                predicted.accumulate(selected.attention_read_bound(frontier).unwrap());
+                predicted.accumulate(
+                    selected
+                        .as_ref()
+                        .unwrap()
+                        .attention_read_bound(frontier)
+                        .unwrap(),
+                );
             }
         }
         assert_eq!(trace.traffic.transferred_bytes, predicted.transferred_bytes);

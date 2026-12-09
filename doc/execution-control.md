@@ -34,6 +34,15 @@ remaining suffix. Automatic sizing observes memory at that restored boundary
 and applies the caller's reserve. Traces and snapshots retain the full input
 IDs, and restored state counts toward the ordinary snapshot budget.
 
+GLM-4.7-Flash stores one normalized latent and one rotary key per token and
+layer. Controlled prefill resumes from the compressed cache offset. Its state
+identity includes the checkpoint layout and rotary policy. Local resident prompt-cache
+exports persist the committed latent and rotary sequences along their token axis.
+Restore rebuilds the two tensors at the saved frontier. The official
+checkpoint supplies a separate prediction cache and token embedding for
+embedded speculation. The pinned Unsloth GGUFs expose target-only execution.
+[Model support and reference coverage](model-support.md#glm-47-flash)
+
 On hits and misses, the last nonfinal chunk of the uncached suffix can
 publish a longer prefix once its records have been delivered. The store
 reserves staging against its own allowance and publishes only on commit.
