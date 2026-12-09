@@ -51,6 +51,10 @@ pub struct RocmTensor {
     shape: Box<[i32]>,
     blocks: Option<GgmlType>,
     owner: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// Set only on a mask built by `causal_mask`, whose values are exactly
+    /// this geometry's visibility; views and results of operations on it
+    /// do not carry it.
+    causal: Option<crate::attention::CausalTag>,
 }
 
 impl std::fmt::Debug for RocmTensor {
@@ -79,6 +83,7 @@ impl RocmTensor {
             shape,
             blocks: None,
             owner: None,
+            causal: None,
         })
     }
 
@@ -113,6 +118,17 @@ impl RocmTensor {
         }
         self.blocks = Some(format);
         self
+    }
+
+    /// This mask recorded as the visibility of `tag`.
+    pub(crate) fn with_causal(mut self, tag: crate::attention::CausalTag) -> Self {
+        self.causal = Some(tag);
+        self
+    }
+
+    /// The causal geometry this mask holds, if it was built as one.
+    pub(crate) fn causal(&self) -> Option<crate::attention::CausalTag> {
+        self.causal
     }
 
     /// Whether this parameter holds packed GGUF blocks.
