@@ -383,6 +383,17 @@ establish independent FP32 numerical acceptance.
   limits and missing access remain explicit; do not fabricate passing evidence or
   silently weaken tolerances.
 
+## Git history and pull requests
+
+This repository uses rebase and fast-forward merges exclusively. Prepare each
+pull request so its commits can be appended directly to the linear history of
+`main`. Write commit messages suitable for permanent history and aim to make
+each commit a coherent unit of work.
+
+A larger change can stay in a single pull request with its units of work split
+into individual commits. When that structure helps reviewers, add a note to the
+pull request description suggesting review one commit at a time.
+
 ## Crates.io releases
 
 Use the maintainer release procedure in `doc/releasing.md`. Review each public
