@@ -38,7 +38,7 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
-jsonschema = { version = "0.64.1", default-features = false, optional = true }
+jsonschema = { version = "0.65.0", default-features = false, optional = true }
 tokio = { version = "1", features = ["net", "rt", "sync"], optional = true }
 anyhow.workspace = true
 clap.workspace = true
