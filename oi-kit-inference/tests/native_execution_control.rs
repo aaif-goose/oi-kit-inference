@@ -86,6 +86,27 @@ fn write_weights(root: &Path) {
     write_tensor_plan(root, resolved.architecture.checkpoint());
 }
 
+fn glm_fixture(prediction: bool) -> Fixture {
+    let root = fixture(false);
+    let config = serde_json::json!({"model_type":"glm4_moe_lite", "hidden_size":64,
+        "num_hidden_layers":2, "intermediate_size":128, "moe_intermediate_size":32,
+        "num_attention_heads":4, "num_key_value_heads":4, "q_lora_rank":32,
+        "kv_lora_rank":32, "qk_nope_head_dim":32, "qk_rope_head_dim":32, "v_head_dim":64,
+        "num_nextn_predict_layers":usize::from(prediction), "first_k_dense_replace":1, "n_routed_experts":8, "n_shared_experts":1,
+        "num_experts_per_tok":4, "n_group":1, "topk_group":1, "topk_method":"noaux_tc",
+        "norm_topk_prob":true, "routed_scaling_factor":1.8, "rms_norm_eps":0.00001,
+        "vocab_size":64, "max_position_embeddings":256, "tie_word_embeddings":false});
+    std::fs::write(
+        root.0.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let resolved =
+        oi_kit_inference_architectures::configuration::resolve_model_config(&config).unwrap();
+    write_tensor_plan(&root.0, resolved.architecture.checkpoint());
+    root
+}
+
 fn write_tensor_plan(
     root: &Path,
     checkpoint: &oi_kit_inference_checkpoint::schema::SafetensorsCheckpointPlan,
@@ -536,7 +557,19 @@ mod candidate_domain;
     ignore = "run explicitly with accessible Metal initialization"
 )]
 fn prompt_cache_stores_share_generation_identity_cancellation_and_budget_contracts() {
-    let root = fixture(false);
+    check_prompt_cache_contracts(fixture(false));
+}
+
+#[test]
+#[cfg_attr(
+    feature = "metal",
+    ignore = "run explicitly with accessible Metal initialization"
+)]
+fn glm_compressed_cache_obeys_shared_execution_contracts() {
+    check_prompt_cache_contracts(glm_fixture(false));
+}
+
+fn check_prompt_cache_contracts(root: Fixture) {
     let resident = ExecutionPlan::fully_resident(
         oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap(),
     );

@@ -244,6 +244,15 @@ fn qwen_residency_smoke(environment: &str) {
 }
 
 #[test]
+#[ignore = "requires OI_KIT_INFERENCE_GLM47_TOOL_CHECKPOINT and an MLX Metal device"]
+fn glm47_real_checkpoint_native_tool_smoke() {
+    smoke(
+        "OI_KIT_INFERENCE_GLM47_TOOL_CHECKPOINT",
+        "glm.tagged-tools.",
+    );
+}
+
+#[test]
 #[ignore = "requires OI_KIT_INFERENCE_GEMMA4_TOOL_CHECKPOINT and an MLX Metal device"]
 fn gemma4_real_checkpoint_native_tool_smoke() {
     smoke("OI_KIT_INFERENCE_GEMMA4_TOOL_CHECKPOINT", "google.gemma4.");

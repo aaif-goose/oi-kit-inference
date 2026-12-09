@@ -47,6 +47,13 @@ returns a typed preparation error without falling back to another source.
 `TextInspectionOptions::chat_request` supplies messages, tools, and template kwargs
 to probe before loading; probe results apply to that request.
 
+Raw text and prepared chat use the stop IDs from checkpoint sidecars and the
+GGUF EOS field. GLM-4.7-Flash also uses the GGUF end-of-turn and end-of-message
+IDs. Muse-Glimmer also uses the end-of-turn ID. The publishers list these IDs
+in the generation configs for
+[GLM-4.7-Flash](https://huggingface.co/zai-org/GLM-4.7-Flash/blob/7dd20894a642a0aa287e9827cb1a1f7f91386b67/generation_config.json)
+and [Muse-Glimmer-30B](https://huggingface.co/meta-models/Muse-Glimmer-30B/blob/97c77dff50b2797bcc558fa2d909761dbc575c59/generation_config.json).
+
 ## Family matrix
 
 The table describes high-level dispatch. “SafeTensors” means a supported
@@ -69,6 +76,7 @@ inputs for a run.
 | Qwen3-Next / Qwen3.5 / Qwen3.6 / Qwen3.8 using `qwen3_5` | text; image/video where present | yes | `qwen3next`, `qwen35`, `qwen35moe` | shared Qwen3.5 hybrid recurrent/full-attention contract; dense and MoE, projector and embedded-MTP support; official Qwen3.6/3.8 chat and tagged-parameter tools; [Qwen3.5 MLX validation](qwen35-mlx-validation.md) |
 | Qwen3.8-Flash-Next (`qwen4_exp`) | text, image, video | `qwen4_exp`, `qwen4_exp_text` | `qwen4exp` | distinct family route; resident/host/disk, image/video MTP, chunked media capture/control and snapshot fixtures; ordinary text and media TP/PP/EP native conformance; released-payload parity pending |
 | DeepSeek-V3 / R1 | text | yes | `deepseek2` | compressed MLA, dense-to-MoE schedules, native block FP8 |
+| GLM-4.7-Flash | text | `glm4_moe_lite` | `deepseek2` with GLM identity and tokenizer | Z.ai SafeTensors and Unsloth GGUF admission, compressed MLA and top-four routed experts. The official checkpoint declares one prediction layer. [Formats and numerical coverage](#glm-47-flash) |
 | DeepSeek-V4 | text | yes | `deepseek4` | mHC compressed sparse attention, routed/shared experts, native FP8 and mixed FP4; SafeTensors embedded MTP and fused DSpark; base GGUF target only |
 | GPT-OSS | text | yes | `gpt-oss` | Harmony chat, scheduled attention, native MXFP4 experts |
 | Gemma 2 | text | yes | `gemma2` | alternating sliding/full GQA, four RMSNorms, GELU and attention/output soft caps; [validation status](gemma2-validation.md) |
@@ -93,14 +101,29 @@ inputs for a run.
 | PersonaPlex | realtime speech tokens | yes | no | transformed model layout, voice and text conditioning |
 | NemotronLabs VoiceChat | realtime PCM speech, text, transcription, tools | yes | `nemotron_voicechat`; explicit split component bundle and companion | single-device controlled/iterator session; [validation](voicechat-validation.md) |
 
-Low-level DeepSeek-V3 construction consumes a retained declaration through
-`V3Kernel::from_definition`, `from_parallel_definition` or
-`from_partition_definition`. `V3UnitFactory::from_definition` validates independent
+DeepSeek-V3/R1 and GLM-4.7-Flash share a retained MLA/MoE declaration for construction through
+`MlaMoeKernel::from_definition`, `from_parallel_definition` or
+`from_partition_definition`. `MlaMoeUnitFactory::from_definition` validates independent
 target/MTP unit construction without pinned target resources; complete kernels
 and external prediction preparation use its shared unit construction.
-`deepseek::v3::project_parameters` selects physical formats while retaining logical
+`deepseek::mla_moe::project_parameters` selects physical formats while retaining logical
 consumers, observation seams and target/MTP state identities. Prediction-extension
 plans retain their complete validated declaration before target projection.
+
+DeepSeek-V3/R1 uses adjacent rotary pairs by default. SafeTensors checkpoints
+can select half-split pairs with `rope_interleave: false`. The prompt-cache
+identity includes the pairing. On a generated two-layer DeepSeek-V3 with a
+dense layer, a routed layer and 128 vocabulary entries, MLX CPU matches all
+four greedy IDs for a seven-token prefill and three cached decode steps.
+The maximum full-row relative L2 error is 2.4e-7 for F32 SafeTensors against
+Transformers 4.57.6 and 2.9e-7 for split-KV F32 GGUF against llama.cpp b13045.
+A block-FP8 SafeTensors variant agrees within 1.8e-7 with the same Transformers
+model using the decoded E4M3 weights and dynamically rounded activations.
+Three-token prefill chunks reproduce the uninterrupted rows within 2.8e-7.
+The shared paged-cache driver reproduces serial token IDs on restore and fork.
+For the reduced embedded predictor, two-way TP, two-stage PP and combined
+TP/PP match serial Metal on nine target and eight draft score rows within
+2.7e-7 on every rank.
 
 Low-level DeepSeek-V4 complete, tensor-local and partition materialization consume
 a retained declaration through `V4Kernel::from_definition`,
@@ -948,3 +971,130 @@ The [validation report](qwen4-exp-validation.md) specifies numerical fixtures, n
 format/topology coverage, pinned reference sources and reproducible commands. Released-payload
 parity and throughput, distributed FP8/quantized-table trajectories and physical multi-GPU
 execution are unverified.
+
+
+## GLM-4.7-Flash
+
+The portable family registry resolves Z.ai’s `glm4_moe_lite` and Unsloth’s
+`deepseek2` conversion to the same GLM family. For `deepseek2`, GLM admission pairs a GLM
+model basename or base-model identity with the `gpt2` tokenizer and `glm4`
+pre-tokenizer. It rejects conflicting identities. The checkpoint schema validates
+the low-rank query and MLA tensor shapes against the declared dimensions.
+
+The 47 target layers share the decoder driver, with a dense first layer and
+46 routed layers. Each routed layer selects four of 64 experts and also
+evaluates a shared expert. The
+official checkpoint contains a separate prediction embedding and head in
+layer 47. The pinned Unsloth files contain target weights only.
+
+Run prepared chat with a local checkpoint directory or GGUF file. For sharded
+BF16 GGUF, pass the first shard with both shards in the same directory.
+
+```sh
+oi-kit-inference -m /models/GLM-4.7-Flash -n 128 "What is 6 × 7?"
+oi-kit-inference -m /models/GLM-4.7-Flash-UD-TQ1_0.gguf -n 128 "What is 6 × 7?"
+```
+
+The official format projects cached latents through a fused KV matrix. The
+split GGUF layout projects each query head into the 512-dimensional latent
+space and projects the weighted latent into 256 value channels per head.
+Joining the head and output-row axes preserves the original packed row
+encoding. Source inspection retains the actual format of each expert bank.
+MLX uses packed matrix and expert kernels on Metal. Q2_K, Q3_K and Q4_1
+decode directly from their original blocks. On 32 published embedding blocks
+per encoding, all 17,408 decoded values agree exactly with llama.cpp b13045.
+Scalar matrix contraction streams the original GGML blocks through a 1 KiB stack buffer
+local to each contraction. Candle CPU applies GGML Q8_K activation
+quantization when contracting decoded K and IQ blocks that use this operand.
+IQ4_NL uses a packed integer dot with Q8_0 activations.
+Chat preparation uses the released template, GLM byte-level tokenizer and
+the three published termination IDs, 154820, 154827 and 154829. Both formats
+match the official tokenizer on all 174 prompt IDs for multilingual tool
+history with thinking enabled and disabled.
+
+The [official manifest](../validation/fixtures/glm-4.7-flash/official-sources.json)
+pins 48 SafeTensors shards and six sidecars. The
+[Unsloth manifest](../validation/fixtures/glm-4.7-flash/gguf-sources.json)
+pins 27 quantizations and both BF16 shards with their actual GGML tensor
+types. All 29 checkpoint layouts pass header admission and executable selection.
+The explicit resident forecast uses five prompt positions and three generated
+tokens. Workspace estimates retain uncertainty for native scratch and allocator
+overhead.
+
+On an M3 Ultra, the hash-verified `UD-TQ1_0` conversion agrees with llama.cpp
+b13045 on Metal for all 12 full-vocabulary rows across prompt lengths one,
+three and five, including three cached decode steps per prompt. All top-five
+sets and greedy IDs agree. The largest relative L2 error is 0.000144.
+A separate eight-token greedy rollout agrees on all eight IDs and all eight
+score rows (maximum relative L2 of 0.01937). The CPU build of the same
+reference agrees on all six sampled rows of the
+five-token case (maximum relative L2 of 0.01558). Immediately after the
+single-token `[gMASK]` prefix and forced token 15, llama.cpp on CPU produces
+greedy ID 198. MLX and llama.cpp on Metal both produce ID 13. The CPU
+comparison on this row fails the original tolerance (relative L2 of 2.37435).
+MLX CPU also selects ID 13 and agrees with the Metal reference on all five
+top candidates (relative L2 of 0.00287).
+
+Candle CPU generates the same four greedy IDs as both llama.cpp builds for
+prompt IDs `[1, 2, 3]`. Its full-vocabulary prefill and three cached decode
+rows pass against llama.cpp Metal with a maximum relative L2 of 0.02877.
+Against llama.cpp CPU, the prefill and first decode rows exceed the 0.05
+limit at 0.10608 and 0.08825. The final two rows pass.
+
+Host-layerwise and disk-streamed runs reproduce the resident rows exactly.
+The two-unit disk stream also reproduces prefill and cached decode at its
+minimum parameter pools of 912,529,920 device bytes and 239,796,224 host
+bytes. Reducing the device pool by one byte rejects construction. These pools
+cover weights and transfers. Operator scratch and total process memory are
+accounted separately. Ordinary, semantic and controlled chat produce the same
+six greedy tokens.
+The same artifact emits the expected structured tool call and argument through
+automatic tool selection. With MLX Ring on one Mac, two tensor ranks, two
+expert ranks and two pipeline stages each reproduce the eight serial greedy IDs.
+Combining two tensor ranks per stage with two pipeline stages also reproduces
+all eight IDs.
+The [released-checkpoint results](../validation/fixtures/glm-4.7-flash/released-layouts.json)
+cover all 28 Unsloth GGUF layouts. All 560 full-vocabulary score rows pass
+against llama.cpp b13045 on Metal, with matching greedy token IDs throughout.
+The official BF16 checkpoint matches Transformers 5.24.1 CPU on all 20 target
+score rows and all eight greedy IDs. Its four embedded prediction rows pass
+against the independent predictor, with matching top tokens at positions 1, 3,
+5 and 7. With three-token cache pages, all 13 captured target and draft rows
+are identical to resident execution over nine committed tokens.
+A reduced BF16 fixture also exercises the official base equations.
+Its four embedded draft rows agree on all five top candidates with an eager
+reference using the vLLM 0.34.0 prediction equations (maximum relative L2
+of 0.00605). Two-way tensor, two-way pipeline and combined partitions of the
+same predictor also match the reference on all four greedy IDs and top-five
+sets (maximum relative L2 of 0.00689). Candle CPU executes prepared chat with
+the fixture's single-token draft width and raw generation with the target.
+Shared execution conformance covers compressed-cache chunking, cancellation,
+restore, fork, budgets, and speculative rejection.
+[Measured results](../validation/fixtures/glm-4.7-flash/acceptance-results.json)
+
+The [acceptance runner](../validation/glm4_moe_lite_reference.py) checks file
+hashes and compares the public checkpoint probe against independent scores
+at three prompt lengths. Build `checkpoint_probe` with the selected MLX
+device features and `oi-kit-inference-parity` from the evaluation crate.
+Use Python 3.11 or later. The official reference uses Transformers 5.24.1,
+PyTorch BF16 eager attention and the `embedded_prediction_probe` example
+with the `mlx`, `metal` and `tensor-capture` features. The GGUF reference
+links `validation/gguf_reference.cpp` against llama.cpp b13045 (commit
+`330e9e899`). Keep payloads and output directories outside the checkout.
+
+```sh
+python3 validation/glm4_moe_lite_reference.py "$OFFICIAL_CHECKPOINT" "$OFFICIAL_OUTPUT" \
+  --probe "$CHECKPOINT_PROBE" --parity "$PARITY" \
+  --prediction-probe "$EMBEDDED_PROBE" --reference-device cpu
+
+python3 validation/glm4_moe_lite_reference.py "$GGUF_CHECKPOINT" "$GGUF_OUTPUT" \
+  --probe "$CHECKPOINT_PROBE" --parity "$PARITY" --gguf-reference "$GGUF_REFERENCE" --reference-device gpu
+```
+
+The reduced predictor comparison requires only the official sidecars.
+
+```sh
+python3 validation/fixtures/glm-4.7-flash/reduced_fixture.py "$SIDECARS" "$REDUCED"
+"$EMBEDDED_PROBE" "$REDUCED" 154822,154824,9707,11,220 "$REDUCED_OUTPUT"
+python3 validation/glm4_moe_lite_prediction.py "$REDUCED" "$REDUCED_OUTPUT"
+```
