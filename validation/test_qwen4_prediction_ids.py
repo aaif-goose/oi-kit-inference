@@ -18,14 +18,19 @@ def scores(top, runner_up=None, margin=1.0, width=8):
 
 
 class PredictionIdsTests(unittest.TestCase):
-    def run_check(self, target_only, drafted):
+    def run_check(self, target_only, drafted, drafting="drafting=true", drafts="drafts=[[1]]"):
         with tempfile.TemporaryDirectory() as directory:
             args = []
             for name, (ids, rows) in [("k0", target_only)] + [
                 (f"k{index}", run) for index, run in enumerate(drafted, 1)
             ]:
                 log, export = Path(directory, f"{name}.log"), Path(directory, f"{name}.rows")
-                log.write_text("generate_seconds=1.0\n" + ("" if ids is None else f"ids={ids}\n"))
+                lines = ["generate_seconds=1.0"]
+                if ids is not None:
+                    lines.append(f"ids={ids}")
+                if name != "k0":
+                    lines += [line for line in (drafting, drafts) if line]
+                log.write_text("\n".join(lines) + "\n")
                 write_rows(export, [("target", position, row) for position, row in rows])
                 args += ["--target-only" if name == "k0" else "--drafted", str(log), str(export)]
             return subprocess.run([sys.executable, str(SCRIPT), *args],
@@ -61,6 +66,40 @@ class PredictionIdsTests(unittest.TestCase):
         for drafted in [(None, rows), (ids[:2], rows), ([3, 2, 1], rows[:1])]:
             result = self.run_check((ids, rows), [drafted])
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+    def test_runs_without_proposals_fail(self):
+        ids, rows = self.target_only()
+        cases = [
+            ("drafting=false", "drafts=[]"),
+            ("drafting=true", "drafts=[]"),
+            ("drafting=true", "drafts=[[], []]"),
+            ("drafting=false", "drafts=[[1]]"),
+            ("", "drafts=[[1]]"),
+            ("drafting=true", ""),
+        ]
+        for drafting, drafts in cases:
+            with self.subTest(drafting=drafting, drafts=drafts):
+                result = self.run_check((ids, rows), [(ids, rows)] * 3, drafting, drafts)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("draft", result.stderr)
+
+    def test_every_drafted_run_needs_proposals(self):
+        ids, rows = self.target_only()
+        with tempfile.TemporaryDirectory() as directory:
+            args = []
+            for name, drafts in [("k0", None), ("k1", "[[1]]"), ("k2", "[[1, 2]]"), ("k3", "[]")]:
+                log, export = Path(directory, f"{name}.log"), Path(directory, f"{name}.rows")
+                text = f"ids={ids}\n"
+                if drafts is not None:
+                    text = f"load_seconds=1 drafting=true\n{text}drafts={drafts}\n"
+                log.write_text(text)
+                write_rows(export, [("target", position, row) for position, row in rows])
+                args += ["--target-only" if name == "k0" else "--drafted", str(log), str(export)]
+            result = subprocess.run([sys.executable, str(SCRIPT), *args],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("k3.log", result.stderr)
+        self.assertNotIn("k1.log", result.stderr)
 
 
 if __name__ == "__main__":
