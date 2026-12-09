@@ -93,19 +93,23 @@ share a launch. The limits:
 - Products with more than one row and more than one column run in
   hipBLASLt, whose summation order is not documented and depends on the
   device architecture, the library version and the problem shape,
-  including the number of rows. Prompt processing runs there.
+  including the number of rows. Prompt processing of F32 models runs
+  there.
 - Rows of different classes sum differently: one-row products and
   one-query attention (decode steps) against many-row products and the
   composed attention (prompt chunks), and packed products of 1 to 8 rows
   against those of more. A position's scores from a prompt chunk are
   therefore not bit-equal to the same position's scores from a decode
   step.
-- F16 and BF16 models are the exception for attention: causal attention
-  of several query rows runs `Array::prompt_attention`, which gives every
-  row the decode attention kernel's result over its own keys, so a
-  position's attention has the same bits under every prompt chunking and
-  as a one-token step. It does not use matrix cores, so these prompts
-  attend more slowly than through hipBLASLt; decode steps are unchanged.
+- F16 and BF16 models are the exception: their prompt rows take the
+  one-token path's order. Projections of several rows run in `saferocm`'s
+  row-tiled kernel, which folds every row as the matrix-vector kernel
+  folds it alone, and causal attention of several query rows runs
+  `Array::prompt_attention`, which gives every row the decode attention
+  kernel's result over its own keys. A position's scores are therefore
+  bit-equal under every prompt chunking and as a one-token step. Neither
+  kernel uses matrix cores, so these prompts run several times slower
+  than through hipBLASLt; decode steps are unchanged.
 - The default prefill chunk (`PrefillChunkPolicy::Automatic`) is chosen
   from the free device and host memory, so prompt results can change
   with the memory available; `PrefillChunkPolicy::Bounded` fixes the

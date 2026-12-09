@@ -109,6 +109,7 @@ struct ContextInner {
     device: saferocm::Device,
     stream: saferocm::Stream,
     gemm: saferocm::Gemm,
+    row_order_gemm: saferocm::Gemm,
     validation: Mutex<Validation>,
     fenced: AtomicBool,
     /// Device tables shared by this timeline's operators, by key.
@@ -205,12 +206,15 @@ impl RocmContext {
         let stream = saferocm::Stream::new(&device).map_err(|error| failure(error, operation))?;
         let status = IndexStatus::new(&stream).map_err(|error| failure(error, operation))?;
         let gemm = saferocm::Gemm::new(&device);
+        let row_order_gemm =
+            saferocm::Gemm::new(&device).with_policy(saferocm::GemmPolicy::MatrixVectorOrder);
         Ok(Self {
             inner: Arc::new(ContextInner {
                 placement,
                 device,
                 stream,
                 gemm,
+                row_order_gemm,
                 validation: Mutex::new(Validation::new(status)),
                 fenced: AtomicBool::new(false),
                 tables: Mutex::new(HashMap::new()),
@@ -293,6 +297,17 @@ impl RocmContext {
 
     pub(crate) fn gemm(&self) -> &saferocm::Gemm {
         &self.inner.gemm
+    }
+
+    /// The GEMM of affine projections of `dtype`: for F16 and BF16 every
+    /// row in the matrix-vector kernel's order, so a projected row has the
+    /// bits of the same row projected alone (as in a one-token step)
+    /// however many rows share the call; the default policy otherwise.
+    pub(crate) fn projection_gemm(&self, dtype: saferocm::DType) -> &saferocm::Gemm {
+        match dtype {
+            saferocm::DType::F16 | saferocm::DType::BF16 => &self.inner.row_order_gemm,
+            _ => &self.inner.gemm,
+        }
     }
 
     pub(crate) fn validation(&self) -> MutexGuard<'_, Validation> {
