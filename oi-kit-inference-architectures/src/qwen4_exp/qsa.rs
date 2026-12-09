@@ -7,6 +7,7 @@ use oi_kit_inference_nn::{
 };
 use std::{cmp::Ordering, collections::BinaryHeap};
 mod cached;
+mod chunk;
 mod state;
 pub use cached::{CachedQsaSelector, QsaExecutionLimits, QsaSelectionInput, QsaStreamStateSpec};
 pub use state::QsaPartialStateSpec;
@@ -98,6 +99,50 @@ impl QsaSelectionSpec {
             .and_then(|n| slots.checked_mul(64).and_then(|v| n.checked_add(v)))
             .ok_or(QsaError::Geometry)
     }
+    /// Additional workspace when one invocation selects for `queries` queries
+    /// of one lane together, which [`CachedQsaSelector`] does for invocations
+    /// of several tokens. It is the sum of everything that may be live at the
+    /// same time on either selection path: the queries and their score bound,
+    /// one summary and position tile with every query's products and scores
+    /// for it, the candidates carried between tiles with the operands and
+    /// result of merging a tile into them, the assembled positions, and the
+    /// host candidates of the portable path. Nothing depends on the number of
+    /// blocks in the streams.
+    pub fn chunk_workspace(&self, queries: u64) -> Result<u64, QsaError> {
+        self.required_workspace()?;
+        let h = self.heads as u64;
+        let d = self.dimensions as u64;
+        let r = self.ratio as u64;
+        let t = self.tile_blocks as u64;
+        let k = (self.token_budget / self.ratio) as u64;
+        let slots = (self.token_budget + self.ratio - 1) as u64;
+        let terms = [
+            // F32 queries and their magnitudes.
+            [queries, h, d, 8],
+            // F32 summary tile, its magnitudes and its position rows.
+            [t, d + r, 12, 1],
+            // Per query: product and rectified product per head, head sum,
+            // scaled and padded scores; then all scores stacked.
+            [queries, t, 2 * h + 4, 4],
+            // Carried, sliced and merged scores and payload rows, the tile's
+            // rows broadcast to every query, and the new carry.
+            [queries, 4 * k + 2 * t, 1 + r, 4],
+            // Padded, tail-scattered and checked positions, plus host rows.
+            [queries, slots, 4, 4],
+            // Tail indices and values on the host and the device.
+            [queries, r, 16, 1],
+            // Host candidates of the portable path.
+            [queries, k, 16, 1],
+        ];
+        terms
+            .iter()
+            .try_fold(0u64, |sum, term| {
+                term.iter()
+                    .try_fold(1u64, |product, factor| product.checked_mul(*factor))
+                    .and_then(|term| sum.checked_add(term))
+            })
+            .ok_or(QsaError::Geometry)
+    }
     /// Checks scratch before any stream acquisition or tensor submission.
     pub fn validate(&self) -> Result<(), QsaError> {
         let required = self.required_workspace()?;
@@ -150,87 +195,164 @@ pub fn select_positions<T: Tensor, K: AppendOnlyStream<T>, P: AppendOnlyStream<T
     tail: &[i32],
     context: &T::Context,
 ) -> Result<Vec<i32>, QsaError> {
+    let visible = keys.len();
+    let mut rows = select_positions_within(
+        spec,
+        std::slice::from_ref(query),
+        &[visible],
+        &[tail],
+        keys,
+        positions,
+        context,
+    )?;
+    rows.pop().ok_or(QsaError::Geometry)
+}
+
+/// [`select_positions`] for several queries of one lane, query `i` among the
+/// first `visible[i]` complete blocks with tail `tails[i]`. One summary tile
+/// is read at a time and scored for every query that sees into it, against
+/// the tile prefix that query sees, so each query's scores are those of
+/// [`select_positions`] over the stream as it was at that query. Between
+/// tiles each query retains at most its block budget of candidates; every
+/// visible score is checked before it is ranked. A malformed position row
+/// is reported only after the scores of all queries are checked.
+pub(crate) fn select_positions_within<T, K, P>(
+    spec: QsaSelectionSpec,
+    queries: &[T],
+    visible: &[usize],
+    tails: &[&[i32]],
+    keys: &mut K,
+    positions: &mut P,
+    context: &T::Context,
+) -> Result<Vec<Vec<i32>>, QsaError>
+where
+    T: Tensor,
+    K: AppendOnlyStream<T> + ?Sized,
+    P: AppendOnlyStream<T> + ?Sized,
+{
     spec.validate()?;
-    if query.shape() != [spec.heads, spec.dimensions]
+    if queries.len() != visible.len()
+        || tails.len() != visible.len()
+        || queries
+            .iter()
+            .any(|query| query.shape() != [spec.heads, spec.dimensions])
+        || visible.iter().any(|seen| *seen > keys.len())
         || keys.specification().width != spec.dimensions
         || positions.specification().width != spec.ratio
         || positions.specification().element != TensorElementType::I32
         || keys.len() != positions.len()
-        || tail.len() >= spec.ratio as usize
-        || tail.iter().any(|p| *p < 0)
-        || !tail.windows(2).all(|p| p[0] < p[1])
+        || tails.iter().any(|tail| {
+            tail.len() >= spec.ratio as usize
+                || tail.iter().any(|p| *p < 0)
+                || !tail.windows(2).all(|p| p[0] < p[1])
+        })
     {
         return Err(QsaError::Geometry);
     }
     let budget = (spec.token_budget / spec.ratio) as usize;
-    let query = query.cast_float(TensorElementType::F32, context)?;
-    let mut best = BinaryHeap::<Candidate>::with_capacity(budget.min(keys.len()));
-    for start in (0..keys.len()).step_by(spec.tile_blocks as usize) {
-        let end = (start + spec.tile_blocks as usize).min(keys.len());
-        let tile = keys
+    let tile = spec.tile_blocks as usize;
+    let queries = queries
+        .iter()
+        .map(|query| query.cast_float(TensorElementType::F32, context))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut best: Vec<BinaryHeap<Candidate>> = visible
+        .iter()
+        .map(|seen| BinaryHeap::with_capacity(budget.min(*seen)))
+        .collect();
+    let blocks = visible.iter().copied().max().unwrap_or(0);
+    for start in (0..blocks).step_by(tile) {
+        let end = (start + tile).min(blocks);
+        let summaries = keys
             .read(start..end, context)?
             .cast_float(TensorElementType::F32, context)?;
-        if tile.shape() != [(end - start) as i32, spec.dimensions] {
+        if summaries.shape() != [(end - start) as i32, spec.dimensions] {
             return Err(QsaError::Geometry);
         }
-        let scores =
-            T::matmul(&query, &tile.transpose(context)?, context)?.maximum_scalar(0., context)?;
-        let scores = T::sum_axis(&scores, 0, false, context)?
-            .multiply_scalar(1. / (spec.dimensions as f32).sqrt(), context)?
-            .to_f32_vec(context)?;
-        if scores.len() != end - start {
-            return Err(QsaError::Geometry);
-        }
-        for (offset, score) in scores.into_iter().enumerate() {
-            if !score.is_finite() {
-                return Err(QsaError::Score);
+        for ((query, seen), best) in queries.iter().zip(visible).zip(&mut best) {
+            if *seen <= start {
+                continue;
             }
-            let candidate = Candidate {
-                score,
-                block: start + offset,
+            let seen = (*seen).min(end) - start;
+            let prefix = if seen == end - start {
+                summaries.clone()
+            } else {
+                summaries.index(&[Index::Range(0, seen as i32), Index::Full], context)?
             };
-            if best.len() < budget {
-                best.push(candidate)
-            } else if candidate < *best.peek().expect("positive budget") {
-                best.pop();
-                best.push(candidate);
+            let scores = block_scores(spec, query, &prefix, context)?.to_f32_vec(context)?;
+            if scores.len() != seen {
+                return Err(QsaError::Geometry);
+            }
+            for (offset, score) in scores.into_iter().enumerate() {
+                if !score.is_finite() {
+                    return Err(QsaError::Score);
+                }
+                let candidate = Candidate {
+                    score,
+                    block: start + offset,
+                };
+                if best.len() < budget {
+                    best.push(candidate)
+                } else if candidate < *best.peek().expect("positive budget") {
+                    best.pop();
+                    best.push(candidate);
+                }
             }
         }
     }
-    let mut blocks = best.into_vec();
-    blocks.sort_unstable_by_key(|candidate| candidate.block);
-    let tile = positions.read_limit().min(spec.tile_blocks as usize);
-    if tile == 0 {
+    let group = positions.read_limit().min(tile);
+    if group == 0 {
         return Err(QsaError::Geometry);
     }
-    let mut selected = Vec::with_capacity((spec.token_budget + spec.ratio - 1) as usize);
-    for batch in blocks.chunks(tile) {
-        let values = read_position_tile(positions, batch, spec.ratio, context)?;
-        if values.len() != batch.len() * spec.ratio as usize
-            || values.chunks_exact(spec.ratio as usize).any(|row| {
-                row[0] < 0
-                    || !row.windows(2).all(|p| p[0] < p[1])
-                    || tail
-                        .first()
-                        .is_some_and(|first| row[row.len() - 1] >= *first)
-            })
-        {
+    let slots = (spec.token_budget + spec.ratio - 1) as usize;
+    let mut rows = Vec::with_capacity(visible.len());
+    for (best, tail) in best.into_iter().zip(tails) {
+        let mut blocks = best.into_vec();
+        blocks.sort_unstable_by_key(|candidate| candidate.block);
+        let mut selected = Vec::with_capacity(slots);
+        for batch in blocks.chunks(group) {
+            let values = read_position_tile(positions, batch, spec.ratio, context)?;
+            if values.len() != batch.len() * spec.ratio as usize
+                || values.chunks_exact(spec.ratio as usize).any(|row| {
+                    row[0] < 0
+                        || !row.windows(2).all(|p| p[0] < p[1])
+                        || tail
+                            .first()
+                            .is_some_and(|first| row[row.len() - 1] >= *first)
+                })
+            {
+                return Err(QsaError::Geometry);
+            }
+            selected.extend(values);
+        }
+        selected.extend_from_slice(tail);
+        selected.sort_unstable();
+        if selected.windows(2).any(|p| p[0] == p[1]) {
             return Err(QsaError::Geometry);
         }
-        selected.extend(values);
+        selected.resize(slots, -1);
+        rows.push(selected);
     }
-    selected.extend_from_slice(tail);
-    selected.sort_unstable();
-    if selected.windows(2).any(|p| p[0] == p[1]) {
-        return Err(QsaError::Geometry);
-    }
-    selected.resize((spec.token_budget + spec.ratio - 1) as usize, -1);
-    Ok(selected)
+    Ok(rows)
+}
+
+/// QSA block scores of one F32 query `[heads, dimensions]` against F32
+/// summaries `[blocks, dimensions]`: each head's product rectified, summed
+/// over heads, then scaled by `1 / sqrt(dimensions)`. F32 `[blocks]`.
+pub(crate) fn block_scores<T: Tensor>(
+    spec: QsaSelectionSpec,
+    query: &T,
+    summaries: &T,
+    context: &T::Context,
+) -> Result<T, Error> {
+    let scores =
+        T::matmul(query, &summaries.transpose(context)?, context)?.maximum_scalar(0., context)?;
+    T::sum_axis(&scores, 0, false, context)?
+        .multiply_scalar(1. / (spec.dimensions as f32).sqrt(), context)
 }
 
 // Read each selected interval once and complete one compact host transfer per tile.
-fn read_position_tile<T: Tensor>(
-    positions: &mut impl AppendOnlyStream<T>,
+fn read_position_tile<T: Tensor, P: AppendOnlyStream<T> + ?Sized>(
+    positions: &mut P,
     blocks: &[Candidate],
     width: i32,
     context: &T::Context,
@@ -298,10 +420,7 @@ pub fn select_positions_tensor<T: Tensor, K: AppendOnlyStream<T>, P: AppendOnlyS
         {
             return Err(QsaError::Geometry);
         }
-        let scores =
-            T::matmul(&query, &tile.transpose(context)?, context)?.maximum_scalar(0., context)?;
-        let scores = T::sum_axis(&scores, 0, false, context)?
-            .multiply_scalar(1. / (spec.dimensions as f32).sqrt(), context)?;
+        let scores = block_scores(spec, &query, &tile, context)?;
         let Some((_, rows)) = scores.topk_rows(&rows, spec.token_budget / spec.ratio, context)?
         else {
             return Ok(None);
