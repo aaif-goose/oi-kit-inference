@@ -1,5 +1,5 @@
 diff --git a/mlx/backend/cuda/device.cpp b/mlx/backend/cuda/device.cpp
-index 9aa6bf9..49c0f06 100644
+index 9aa6bf9..04f7026 100644
 --- a/mlx/backend/cuda/device.cpp
 +++ b/mlx/backend/cuda/device.cpp
 @@ -81,6 +81,7 @@ CommandEncoder::CaptureContext::CaptureContext(CommandEncoder& enc) : enc(enc) {
@@ -213,21 +213,21 @@ index 9aa6bf9..49c0f06 100644
    auto& encoders = get_command_encoders();
    auto it = encoders.find(s.index);
    if (it == encoders.end()) {
-@@ -689,21 +723,32 @@ CommandEncoder& get_command_encoder(Stream s) {
+@@ -689,21 +723,37 @@ CommandEncoder& get_command_encoder(Stream s) {
    return it->second;
  }
  
 -std::unordered_map<int, CommandEncoder>& get_command_encoders() {
--  if (is_main_thread()) {
--    static auto* encoders = new std::unordered_map<int, CommandEncoder>();
--    return *encoders;
--  } else {
--    static thread_local std::unordered_map<int, CommandEncoder> encoders;
--    return encoders;
--  }
 +std::unordered_map<int, std::shared_ptr<CommandEncoder>>& get_command_encoders() {
-+  static thread_local std::unordered_map<int, std::shared_ptr<CommandEncoder>> encoders;
-+  return encoders;
+   if (is_main_thread()) {
+-    static auto* encoders = new std::unordered_map<int, CommandEncoder>();
++    static auto* encoders = new std::unordered_map<int, std::shared_ptr<CommandEncoder>>();
+     return *encoders;
+   } else {
+-    static thread_local std::unordered_map<int, CommandEncoder> encoders;
++    static thread_local std::unordered_map<int, std::shared_ptr<CommandEncoder>> encoders;
+     return encoders;
+   }
  }
  
 -std::unordered_map<int, CommandEncoder>& get_global_command_encoders() {
@@ -1225,7 +1225,7 @@ index 0000000..1ec03d3
 +};
 +} // namespace mlx::core::gpu
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index 4e4848a..af432b9 100644
+index 4e4848a..6cc0d5b 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
 @@ -393,11 +393,13 @@ CommandEncoder::CommandEncoder(
@@ -1251,7 +1251,7 @@ index 4e4848a..af432b9 100644
    // Each command encoder has a unique fence. We also store a map of
    // all previous outputs of command encoders to their corresponding fence.
    // - The command encoder records its inputs and outputs.
-@@ -550,15 +553,15 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+@@ -550,15 +553,14 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
  
    // Keep references to the fences we waited on and put them in the completion
    // handler so they are not prematurely released.
@@ -1263,23 +1263,13 @@ index 4e4848a..af432b9 100644
        if (auto it = prev_ce_outputs_.find(in); it != prev_ce_outputs_.end()) {
          // If we've already waited on a fence, don't wait on it again.
 -        if (waiting_on.find(it->second) == waiting_on.end()) {
-+        if (waiting_on.find(it->second.get()) == waiting_on.end()) {
-+          waiting_on.emplace(it->second.get(), it->second);
++        if (waiting_on.insert(it->second).second) {
            encoder_->waitForFence(it->second.get());
 -          waiting_on.insert(it->second);
          }
        }
      }
-@@ -567,7 +570,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
-     // See https://github.com/ml-explore/mlx/pull/4689
-     if (wait_in_flight) {
-       for (auto& [_, fence] : prev_ce_outputs_) {
--        if (waiting_on.insert(fence).second) {
-+        if (waiting_on.emplace(fence.get(), fence).second) {
-           encoder_->waitForFence(fence.get());
-         }
-       }
-@@ -578,11 +581,11 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+@@ -578,11 +580,11 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
    }
  
    encoder_->updateFence(fence_.get());
@@ -1296,7 +1286,7 @@ index 4e4848a..af432b9 100644
                                     MTL::CommandBuffer*) mutable {
      std::lock_guard lk(outputs_mtx_);
      for (auto& o : all_outputs) {
-@@ -594,6 +597,10 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+@@ -594,6 +596,10 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
      }
    });
  
@@ -1307,7 +1297,7 @@ index 4e4848a..af432b9 100644
    encoder_->endEncoding();
    encoder_.reset();
    needs_barrier_ = false;
-@@ -607,18 +614,23 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+@@ -607,18 +613,23 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
  #ifndef NDEBUG
    registered_data_ptrs_.clear();
  #endif
@@ -1333,7 +1323,7 @@ index 4e4848a..af432b9 100644
  }
  
  bool CommandEncoder::needs_commit() const {
-@@ -628,61 +640,117 @@ bool CommandEncoder::needs_commit() const {
+@@ -628,61 +639,117 @@ bool CommandEncoder::needs_commit() const {
    return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
  }
  
@@ -1435,17 +1425,17 @@ index 4e4848a..af432b9 100644
 +        for (auto& handler : receipt->handlers) {
 +          try { handler(cbuf); } catch (...) { state->fail(); failed = true; }
 +          handler = nullptr;
++        }
++        receipt->handlers.clear();
++        if (completion) {
++          try { completion(); } catch (...) { state->fail(); failed = true; }
++          completion = nullptr;
          }
 -        // Metal won't signal the events for us on error, manually signal them
 -        // to avoid infinite waiting.
 -        if (cbuf->status() == MTL::CommandBufferStatusError) {
 -          for (auto& [event, value] : signal_events) {
 -            event.cast<EventImpl>().signal(value);
-+        receipt->handlers.clear();
-+        if (completion) {
-+          try { completion(); } catch (...) { state->fail(); failed = true; }
-+          completion = nullptr;
-+        }
 +        for (auto& [event, value] : signals) {
 +          if (failed) { event.cast<EventImpl>().mark_failed(); }
 +          if (cbuf->status() == MTL::CommandBufferStatusError) {
@@ -1492,7 +1482,7 @@ index 4e4848a..af432b9 100644
  void CommandEncoder::synchronize() {
    auto pool = new_scoped_memory_pool();
    auto cbuf = buffer_; // retained
-@@ -690,8 +758,8 @@ void CommandEncoder::synchronize() {
+@@ -690,8 +757,8 @@ void CommandEncoder::synchronize() {
    commit();
    cbuf->waitUntilCompleted();
  
@@ -1503,7 +1493,7 @@ index 4e4848a..af432b9 100644
    }
  }
  
-@@ -735,10 +803,13 @@ void CommandEncoder::verify_graph(
+@@ -735,10 +802,13 @@ void CommandEncoder::verify_graph(
  
  MTL::ComputeCommandEncoder* CommandEncoder::get_command_encoder() {
    if (!encoder_) {
@@ -1518,7 +1508,7 @@ index 4e4848a..af432b9 100644
    }
    return encoder_.get();
  }
-@@ -1079,7 +1150,7 @@ Device& device(mlx::core::Device) {
+@@ -1079,7 +1149,7 @@ Device& device(mlx::core::Device) {
    return *metal_device;
  }
  
@@ -1527,21 +1517,21 @@ index 4e4848a..af432b9 100644
    auto& encoders = get_command_encoders();
    auto it = encoders.find(s.index);
    if (it == encoders.end()) {
-@@ -1094,21 +1165,33 @@ CommandEncoder& get_command_encoder(Stream s) {
+@@ -1094,21 +1164,38 @@ CommandEncoder& get_command_encoder(Stream s) {
    return it->second;
  }
  
 -std::unordered_map<int, CommandEncoder>& get_command_encoders() {
--  if (is_main_thread()) {
--    static auto* encoders = new std::unordered_map<int, CommandEncoder>();
--    return *encoders;
--  } else {
--    static thread_local std::unordered_map<int, CommandEncoder> encoders;
--    return encoders;
--  }
 +std::unordered_map<int, std::shared_ptr<CommandEncoder>>& get_command_encoders() {
-+  static thread_local std::unordered_map<int, std::shared_ptr<CommandEncoder>> encoders;
-+  return encoders;
+   if (is_main_thread()) {
+-    static auto* encoders = new std::unordered_map<int, CommandEncoder>();
++    static auto* encoders = new std::unordered_map<int, std::shared_ptr<CommandEncoder>>();
+     return *encoders;
+   } else {
+-    static thread_local std::unordered_map<int, CommandEncoder> encoders;
++    static thread_local std::unordered_map<int, std::shared_ptr<CommandEncoder>> encoders;
+     return encoders;
+   }
  }
  
 -std::unordered_map<int, CommandEncoder>& get_global_command_encoders() {
@@ -1572,7 +1562,7 @@ index 4e4848a..af432b9 100644
    return NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
  }
 diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
-index 60327bd..de6ca91 100644
+index 60327bd..58c7928 100644
 --- a/mlx/backend/metal/device.h
 +++ b/mlx/backend/metal/device.h
 @@ -12,6 +12,7 @@
@@ -1647,7 +1637,7 @@ index 60327bd..de6ca91 100644
    // A map of prior command encoder outputs to their corresponding fence.
    std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
    std::mutex outputs_mtx_;
-+  std::unordered_map<MTL::Fence*, NS::SharedPtr<MTL::Fence>> waiting_fences_;
++  std::unordered_set<NS::SharedPtr<MTL::Fence>> waiting_fences_;
  };
  
  class MLX_API Device {

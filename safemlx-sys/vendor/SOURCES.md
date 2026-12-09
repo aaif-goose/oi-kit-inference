@@ -22,17 +22,44 @@ these inputs before configuring MLX.
 
 Each archive retains its upstream license and attribution files.
 
-The patch stack retains persistent completion diagnostics, accepted-work
-frontiers, and physical resource ownership through partial submission failure.
-CPU scheduling and GPU receipts use these contracts together; a polling error
-alone cannot release submitted resources. Fence dependencies retain MLX's
-per-update sequence values. CUDA uses native events for GPU-only fences and
-tracked signal work for CPU/GPU dependencies. Global CUDA encoders have process
-lifetime, and compiled wrappers retain upstream weak cache identities.
+## MLX patch inventory
 
-CPU cascade sums, BF16 row reductions, softmax exponential arithmetic, and equal-key
-partition ordering retain oi-kit-inference's numerical contracts. Metal group-size-16 affine
-quantization and mixed-storage GEMM use the pinned operation signatures.
+Each name below identifies a file under `src/mlx-c/patches` with the prefix
+`mlx-` and suffix `.patch`. The middle column describes the pinned MLX 0.32.5
+source before patching.
+
+| Patch | Upstream behavior | Workspace requirement |
+| --- | --- | --- |
+| `apple-mobile-platforms` | Metal configuration and runtime availability checks cover only part of the Apple platform matrix. MLX also supplies a hash that metal-cpp 27.0.1 defines. | Compile shaders with the target SDK and deployment floor, guard newer GPU APIs on tvOS and visionOS, and use the header's hash. |
+| `blas-header-discovery` | The non-Accelerate CPU build searches for CBLAS and LAPACKE headers without covering nested provider layouts. | Resolve the headers from provider metadata, nested paths or explicit overrides. |
+| `cuda-jit-include-dirs` | NVRTC's header search assumes a toolkit layout or a known CCCL installation. | Find the toolkit and CCCL headers when a Cargo binary is run outside the MLX build tree. |
+| `cuda-jit-cache` | The disk lookup uses the module name across devices and runs even when disk caching is disabled. | Reuse binaries only for compatible GPU, MLX, NVRTC and driver versions, and honor the cache switch. |
+| `embedded-metallib` | Metal loads its default library from a file. | Load the compressed library shipped inside a Rust executable without a separate resource file. |
+| `prefix-append-exports` | The strided CPU copy overload and tracing stack lack DLL exports. | Allow mlx-c prefix append and graph replay to call them across the Windows shared-library boundary. |
+| `completion-events` | Asynchronous evaluation does not return the completion handle consumed by safemlx. | Poll or wait for submitted work, order a consumer stream after it and preserve failures. |
+| `timing-events` | Evaluation does not return paired stream timing markers with its completion. | Obtain CPU or accelerator elapsed time for one asynchronous evaluation. |
+| `timing-summary` | A completion has no interval summary. | Report duration sum, union, span, valid intervals and missing timestamps for submitted work. |
+| `cpu-submission-progress` | Scheduler task accounting does not expose a recoverable boundary for accepted CPU work. | Drain accepted work and retain its failure when CPU submission stops partway through. |
+| `gpu-submission-progress` | GPU encoders do not issue persistent records of accepted work and its resources. | Keep fences, callbacks and native resources alive through partial submission and recovery. |
+| `submission-recovery` | An exception during graph submission does not return ownership of the work already accepted by each stream. | Recover its completion boundaries and retain physical allocations until release is safe. |
+| `encoding-continuation` | A command-buffer threshold can split a replay primitive from its producer on the same evaluation tape. | Defer the commit across a bounded same-stream interval when memory pressure and fences permit. |
+| `variable-all-to-all` | The distributed interface lacks all-to-all with independent peer counts. | Exchange variable-size expert-routing payloads using the selected group and stream. |
+| `host-transfer-buffer` | MLX has no public host-transfer buffer with paired storage and completion publication. | Retain transfer storage across CPU/GPU copies and move the handle without throwing after submission. |
+| `device-storage-placement` | An ordinary allocation or copy does not establish residency on a requested CUDA device. | Verify physical placement and materialize device-local storage when required. |
+| `cache-limit-query` | Setting the cache limit returns its previous value, without identifying who selected it. | Query the effective limit and distinguish an explicit limit from a managed or preserved default. |
+| `metal-exact-buffer` | The allocator can round a request or reuse a larger Metal buffer. | Allocate an exact buffer length for capacity-sensitive array storage. |
+| `metal-buffer-zero-status` | Allocation does not report whether returned bytes are already zero. | Skip redundant clearing of fresh Metal buffers while clearing reused storage. |
+| `prepared-kernel-output` | A custom Metal primitive allocates outputs inside its evaluator. | Encode a kernel into the output storage reserved by graph replay. |
+| `metal-shared-program` | Generated source is cached, but each lazy custom primitive stores its own string. | Share immutable program source across repeated graph nodes. |
+| `metal-kernel-selection-trace` | Pipeline lookup does not emit the selected kernel name. | The projection baseline checks the kernels used by mixed-storage GEMM, including cache hits. |
+| `metal-mixed-storage-gemm` | The ordinary Metal GEMM path uses one operand type. | Read FP16 or BF16 weights directly in FP32 GEMM without materializing a converted weight matrix. |
+| `affine-group16` | CPU quantized matmul dispatch and the compiled Metal affine kernels cover groups of 32, 64 and 128. | Execute the group-of-16 affine blocks used for GGUF Q2_K, Q3_K and Q6_K. |
+| `cpu-bf16-row-reduction` | BF16 matmul delegates its reduction order to the GEMM implementation. | Accumulate in FP32 with a fixed row reduction for reference parity across prompt lengths. |
+| `cpu-strided-gemm` | Matmul copies padded matrices even though the underlying kernel accepts their leading dimensions. | Pass compatible padded row and column views to GEMM directly. |
+| `cpu-cascade-sum` | FP32 row sums, mean and reciprocal square root use different arithmetic from the reference path. | Preserve row-reduction and normalization rounding. |
+| `cpu-softmax-reduction` | Softmax and sigmoid depend on host exponential and reduction implementations. | Preserve the FP32 arithmetic used for reduced-precision output. |
+| `cpu-argpartition-equal-keys` | Selection breaks equal keys by original index and leaves the lower partition unordered. | Preserve the reference tie and lower-partition behavior used for routing. |
+| `cpu-axis-indexing` | Gather and scatter instantiate iterator setup separately for element and index type combinations. | Share setup to reduce native code size while keeping the typed inner loops. |
 
 `mlx-cpu-softmax-reduction.patch` adapts the Float32 exponential
 from SLEEF `xexpf` at revision `5a1d179df9cf652951b59010a2d2075372d67f68`.
