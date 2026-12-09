@@ -19,6 +19,14 @@
 //! visible key; masks of other dtypes and sinks of other dtypes or shapes
 //! take the composed path.
 //!
+//! Several causal query rows of F16 or BF16 (a causal mask, a mask built by
+//! [`causal_mask`] for exactly these rows and keys, or a sliding window
+//! without a mask) run as one launch of `saferocm`'s prompt attention,
+//! which gives every row the decode kernel's result over the keys that row
+//! sees, so a position's attention has the same bits in a prompt of any
+//! length and as a one-token step. F32 and other masks take the composed
+//! path.
+//!
 //! Arithmetic: `Float32` widens queries, keys and values to F32 and rounds
 //! only the result. `Fused` and `InputScores` keep the input dtype: for F16
 //! and BF16 the products accumulate in F32 and round scores and
@@ -29,7 +37,10 @@ use oi_kit_inference_nn::{
     operation_geometry::CausalMaskGeometry, AttentionArithmetic, AttentionMask, Error, Index,
     Tensor,
 };
-use saferocm::{array::DecodeAttentionParams, Array, BinaryOp, DType, Scalar};
+use saferocm::{
+    array::{DecodeAttentionParams, PromptAttentionParams},
+    Array, BinaryOp, DType, Scalar,
+};
 
 use crate::{
     error::invalid,
@@ -74,6 +85,15 @@ pub(crate) fn causal_visibility(
     }
 }
 
+/// The geometry a mask built by [`causal_mask`] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CausalTag {
+    pub sequence: i32,
+    pub offset: i32,
+    /// Inclusive backward distance, as `causal_mask`'s `window`.
+    pub max_past: Option<i32>,
+}
+
 pub(crate) fn causal_mask(
     sequence: i32,
     offset: i32,
@@ -81,7 +101,12 @@ pub(crate) fn causal_mask(
     context: &RocmContext,
 ) -> Result<RocmTensor, Error> {
     let geometry = CausalMaskGeometry::new(sequence, offset, window)?;
-    RocmTensor::from_array(causal_visibility(geometry, window, context)?)
+    let mask = RocmTensor::from_array(causal_visibility(geometry, window, context)?)?;
+    Ok(mask.with_causal(CausalTag {
+        sequence,
+        offset,
+        max_past: window,
+    }))
 }
 
 /// `scores` where `visible`, `-inf` elsewhere.
@@ -130,6 +155,49 @@ fn decode_class<'a>(
         }
     };
     Some((mask, sinks))
+}
+
+/// The prompt attention kernel's window and sinks for this call, if it is
+/// in the kernel's class: several F16 or BF16 query rows that see every key
+/// up to their own position (a causal mask, or a mask built by
+/// `causal_mask` for exactly these rows and keys, or no mask with a
+/// sliding window) and F32/F16/BF16 sinks matching the heads. F32 keeps
+/// the composed path.
+fn prompt_class<'a>(
+    (query_len, key_len, heads): (i32, i32, i32),
+    dtype: DType,
+    adjustments: &ScoreAdjustments<'a>,
+    window: Option<i32>,
+) -> Option<(Option<usize>, Option<&'a Array>)> {
+    if query_len <= 1 || query_len > key_len || !matches!(dtype, DType::F16 | DType::BF16) {
+        return None;
+    }
+    let causal = match adjustments.mask {
+        AttentionMask::Causal => true,
+        AttentionMask::None => window.is_some(),
+        AttentionMask::Tensor(mask) => mask.causal().is_some_and(|tag| {
+            tag == CausalTag {
+                sequence: query_len,
+                offset: key_len - query_len,
+                max_past: None,
+            }
+        }),
+    };
+    if !causal || window.is_some_and(|window| window <= 0) {
+        return None;
+    }
+    let sinks = match adjustments.sinks {
+        None => None,
+        Some(sinks) => {
+            if !matches!(sinks.dtype(), DType::F32 | DType::F16 | DType::BF16)
+                || sinks.shape() != [heads]
+            {
+                return None;
+            }
+            Some(sinks.array())
+        }
+    };
+    Some((window.map(|window| window as usize), sinks))
 }
 
 /// Attention over `[b, h, s, d]` queries, returning `[b, h, s, dv]` in the
@@ -194,6 +262,26 @@ pub(crate) fn attention_with_window(
                     softcap: adjustments.softcap,
                     mask,
                     first_visible,
+                    sinks,
+                    work,
+                },
+            )
+            .map_err(&fail)?;
+        return RocmTensor::from_array(output);
+    }
+    if let Some((window, sinks)) =
+        prompt_class((query_len, key_len, heads), dtype, &adjustments, window)
+    {
+        let output = queries
+            .array()
+            .prompt_attention(
+                stream,
+                keys.array(),
+                values.array(),
+                &PromptAttentionParams {
+                    scale,
+                    softcap: adjustments.softcap,
+                    window,
                     sinks,
                     work,
                 },

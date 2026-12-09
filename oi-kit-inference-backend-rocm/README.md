@@ -100,6 +100,12 @@ share a launch. The limits:
   against those of more. A position's scores from a prompt chunk are
   therefore not bit-equal to the same position's scores from a decode
   step.
+- F16 and BF16 models are the exception for attention: causal attention
+  of several query rows runs `Array::prompt_attention`, which gives every
+  row the decode attention kernel's result over its own keys, so a
+  position's attention has the same bits under every prompt chunking and
+  as a one-token step. It does not use matrix cores, so these prompts
+  attend more slowly than through hipBLASLt; decode steps are unchanged.
 - The default prefill chunk (`PrefillChunkPolicy::Automatic`) is chosen
   from the free device and host memory, so prompt results can change
   with the memory available; `PrefillChunkPolicy::Bounded` fixes the
