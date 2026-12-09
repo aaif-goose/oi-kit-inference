@@ -70,17 +70,13 @@ impl BoundedQuantizationBackend for CandleBoundedQuantizer {
         LIMITS
     }
 
-    fn begin(&mut self, slots: usize, _: u64) -> Result<(), BackendFailure> {
+    fn begin(&mut self, slots: usize) -> Result<(), BackendFailure> {
         if self.begun || slots != 1 {
             return Err(BackendFailure::invalid_input(
                 "checkpoint conversion requires one free encoder slot",
             ));
         }
         self.begun = true;
-        Ok(())
-    }
-
-    fn trim(&mut self, _: u64) -> Result<(), BackendFailure> {
         Ok(())
     }
 

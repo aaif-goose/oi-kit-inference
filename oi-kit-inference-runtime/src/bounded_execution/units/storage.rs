@@ -117,6 +117,9 @@ where
         if O::order_resident_transfer(&transfer, context)? != units.len() {
             return Err(BackendFailure::from_error(UnitStorageError::ResidentUnitCount).into());
         }
+        self.residency
+            .enable_resident_parameter_conversions()
+            .map_err(BackendFailure::from_error)?;
         let modules = units
             .into_iter()
             .enumerate()
@@ -135,9 +138,6 @@ where
             })
             .collect::<Result<_, _>>()?;
         let retained = (self.static_pin, transfer);
-        self.residency
-            .enable_resident_parameter_conversions()
-            .map_err(BackendFailure::from_error)?;
         Ok(ResidentUnitPolicy::new(
             modules,
             self.residency,

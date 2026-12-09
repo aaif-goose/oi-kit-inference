@@ -542,6 +542,18 @@ fn metal_decode_values(
     })
 }
 
+/// The stream owner retains one replay plan each for sliding and full attention.
+#[derive(Default)]
+pub(crate) struct RelativeDecodeReplay {
+    plans: std::sync::Mutex<[Option<RelativeDecodePlan>; 2]>,
+}
+
+struct RelativeDecodePlan {
+    capacity: i32,
+    gated: bool,
+    graph: std::sync::Arc<safemlx::transforms::graph_replay::ReplayGraph>,
+}
+
 /// Relative decode with an explicitly bounded, reusable score workspace.
 pub(super) fn prepared_relative_decode(
     queries: &Array,
@@ -575,7 +587,7 @@ pub(super) fn prepared_relative_decode(
     let scale = Array::from_slice(&[input.scale], &[1]);
     let profiles = input.profiles.as_array();
     let gate_logits = input.output_gate_logits.map(crate::MlxTensor::as_array);
-    let key = (capacity, gate_logits.is_some());
+    let gated = gate_logits.is_some();
     let bindings = [
         queries,
         keys,
@@ -586,44 +598,46 @@ pub(super) fn prepared_relative_decode(
         &scale,
         gate_logits.unwrap_or(queries),
     ];
-    thread_local! {
-        // Windowed and full-context visits can alternate at different capacities.
-        static RELATIVE_DECODE: RefCell<[Option<((i32, bool), ReplayGraph)>; 2]> =
-            const { RefCell::new([None, None]) };
-    }
-    RELATIVE_DECODE.with(|cell| {
-        let slot = usize::from(input.window.is_some());
-        if let Some((_, plan)) = cell.borrow()[slot]
+    let cache = stream.attachment::<RelativeDecodeReplay>();
+    let slot = usize::from(input.window.is_some());
+    let plan = cache.and_then(|cache| {
+        cache
+            .plans
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())[slot]
             .as_ref()
-            .filter(|(cached, _)| *cached == key)
-        {
-            if let Some(mut outputs) = plan.apply(&bindings, stream)? {
-                return outputs
-                    .pop()
-                    .map(Some)
-                    .ok_or_else(|| Exception::custom("prepared attention has no output"));
-            }
+            .filter(|plan| plan.capacity == capacity && plan.gated == gated)
+            .map(|plan| std::sync::Arc::clone(&plan.graph))
+    });
+    if let Some(plan) = plan {
+        if let Some(mut outputs) = plan.apply(&bindings, stream)? {
+            return outputs
+                .pop()
+                .map(Some)
+                .ok_or_else(|| Exception::custom("prepared attention has no output"));
         }
-        let output_shape = [queries.dim(0), queries.dim(1), rows, values.dim(3)];
-        let scores = relative_scores(
-            [queries, keys, profiles, sinks, &dimensions, &scale],
-            [output_shape[0], output_shape[1], rows, capacity],
-            stream,
-        )?;
-        let output = metal_decode_values(
-            [&scores, values, &dimensions],
-            gate_logits,
-            DecodeValues {
-                output: output_shape,
-                capacity,
-                // Long score rows amortize a separate softmax over the value tiles.
-                normalized: capacity > INLINE_ATTENTION_MAX_POSITIONS
-                    || (capacity >= 1024 && output_shape[3] > 32),
-                zero_sink: true,
-            },
-            stream,
-        )?;
-        if let Some(plan) = ReplayGraph::record(
+    }
+    let output_shape = [queries.dim(0), queries.dim(1), rows, values.dim(3)];
+    let scores = relative_scores(
+        [queries, keys, profiles, sinks, &dimensions, &scale],
+        [output_shape[0], output_shape[1], rows, capacity],
+        stream,
+    )?;
+    let output = metal_decode_values(
+        [&scores, values, &dimensions],
+        gate_logits,
+        DecodeValues {
+            output: output_shape,
+            capacity,
+            // Long score rows amortize a separate softmax over the value tiles.
+            normalized: capacity > INLINE_ATTENTION_MAX_POSITIONS
+                || (capacity >= 1024 && output_shape[3] > 32),
+            zero_sink: true,
+        },
+        stream,
+    )?;
+    if let Some(cache) = cache {
+        if let Some(graph) = ReplayGraph::record(
             &bindings,
             &[&output],
             stream,
@@ -645,10 +659,19 @@ pub(super) fn prepared_relative_decode(
                 },
             ],
         )? {
-            cell.borrow_mut()[slot] = Some((key, plan));
+            let previous = cache
+                .plans
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())[slot]
+                .replace(RelativeDecodePlan {
+                    capacity,
+                    gated,
+                    graph: std::sync::Arc::new(graph),
+                });
+            drop(previous);
         }
-        Ok(Some(output))
-    })
+    }
+    Ok(Some(output))
 }
 
 fn relative_dimensions(

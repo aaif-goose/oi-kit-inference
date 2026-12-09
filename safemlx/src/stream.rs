@@ -1,4 +1,4 @@
-use std::ffi::CStr;
+use std::{any::Any, ffi::CStr, sync::Arc};
 
 use crate::{
     device::Device,
@@ -11,6 +11,7 @@ use crate::{
 /// Typically, this is used via the `stream:` parameter on MLX operations.
 pub struct Stream {
     pub(crate) c_stream: safemlx_sys::mlx_stream,
+    pub(crate) attachment: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 // SAFETY: the owned MLX stream handle may move between threads. Every safemlx
@@ -26,8 +27,11 @@ impl AsRef<Stream> for Stream {
 impl Clone for Stream {
     fn clone(&self) -> Self {
         let _guard = runtime_lock::enter();
-        Stream::try_from_op(|res| unsafe { safemlx_sys::mlx_stream_set(res, self.c_stream) })
-            .expect("Failed to clone stream")
+        let mut stream =
+            Stream::try_from_op(|res| unsafe { safemlx_sys::mlx_stream_set(res, self.c_stream) })
+                .expect("Failed to clone stream");
+        stream.attachment = self.attachment.clone();
+        stream
     }
 }
 
@@ -43,7 +47,22 @@ impl Stream {
                 .expect("MLX stream initialization failed but no error was set")
                 .into());
         }
-        Ok(Stream { c_stream })
+        Ok(Stream {
+            c_stream,
+            attachment: None,
+        })
+    }
+
+    /// Attaches host-owned state to this stream handle and its Rust clones.
+    /// The native stream registry does not retain the attachment.
+    pub fn with_attachment(mut self, attachment: Arc<dyn Any + Send + Sync>) -> Self {
+        self.attachment = Some(attachment);
+        self
+    }
+
+    /// Borrows host-owned state attached to this handle.
+    pub fn attachment<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.attachment.as_deref()?.downcast_ref()
     }
 
     /// Creates a new stream on the given device.

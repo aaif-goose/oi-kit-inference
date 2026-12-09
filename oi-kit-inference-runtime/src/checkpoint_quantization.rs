@@ -104,7 +104,7 @@ fn encode(
         .map(|t| t.slots)
         .max()
         .expect("admitted plan has targets");
-    encoder.begin(slots, plan.max_working_set_bytes())?;
+    encoder.begin(slots)?;
     let mut window = Window {
         encoder,
         writer: &mut writer,
@@ -165,11 +165,11 @@ impl<'targets> Window<'_, 'targets> {
             .find(|&slot| self.pending.iter().all(|pending| pending.slot != slot))
             .ok_or_else(|| invalid("no free slot for an admitted quantization tile"))?;
         let live_bytes = add_bytes(self.live_bytes, tile.working_set_bytes)?;
-        let available = self
-            .budget
-            .checked_sub(live_bytes)
-            .ok_or_else(|| invalid("quantization window exceeds the working-set budget"))?;
-        self.encoder.trim(available)?;
+        if live_bytes > self.budget {
+            return Err(invalid(
+                "quantization window exceeds the working-set budget",
+            ));
+        }
         let completion = self.encoder.submit(
             slot,
             source,
@@ -228,7 +228,7 @@ impl<'targets> Window<'_, 'targets> {
         }
         drop(packed);
         self.live_bytes -= tile.working_set_bytes;
-        self.encoder.trim(self.budget - self.live_bytes)
+        Ok(())
     }
 }
 

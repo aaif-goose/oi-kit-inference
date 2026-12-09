@@ -30,9 +30,8 @@ records the retention tradeoff and validation scope.
 The bound covers retained conversion **payload plus outstanding reservations**
 for one loaded execution, shared by permanent units and embedded prediction.
 An external drafter has its own budget: two independently loaded 32 MiB models
-can retain 64 MiB of claims. Aliases within a group charge once; independent groups
-sharing physical backing each admit their own claim. Their summed usage is not a
-physical-residency total. Host-layerwise, disk-streamed and explicit device-ceiling
+can retain 64 MiB of claims. Aliases within a native installation charge once.
+Host-layerwise, disk-streamed and explicit device-ceiling
 executions disable optional retention. Native multi-rank admission is currently
 unsupported and effectively disabled until cross-process reservation exists;
 temporary conversion execution remains available.
@@ -216,18 +215,11 @@ available capacity is compared with **additional** request memory after subtract
 the declared resident portion. `--memory-reserve-bytes` defaults to 256 MiB per
 physical pool for other work and uncertainty. Shared library overhead uses an explicit
 0–64 MiB graph/driver planning interval plus the configured allocator-cache
-limit, separately from this reserve. Cold model forecasts project the managed
-load-time ceiling when the factory reports an untouched native default. Loaded
-forecasts observe the current limit. The allowance uses the larger of
-that limit and already retained cache, because lowering the limit may defer
-eviction. An explicit cache limit during cold inspection describes the proposed
-policy; reports after loading observe the policy in force. Query failures and
-arithmetic overflow remain explicit unknowns. Native model realization applies
-a ceiling of 1/32 of currently available memory, capped at 8 GiB, to an untouched
-native default, preserving smaller defaults. If available memory is unknown, the
-ceiling is 256 MiB. This is a one-time process policy; later memory pressure does
-not resize the cache. Explicit limits remain authoritative. Cold projection leaves the process policy untouched. To initialize the managed default explicitly, call
-`oi_kit_inference_runtime::automatic_support::initialize_allocator_defaults(Some(&oi_kit_inference_backend_mlx::MlxAllocatorCacheDefaults))`. `--allocator-cache-limit-bytes 0` disables allocator-cache retention when desired.
+limit, separately from this reserve. Cold and loaded forecasts observe the
+allocator policy in force. The allowance uses the larger of the limit and the
+already retained cache, because lowering the limit may defer eviction. An
+explicit cache limit during cold inspection describes the proposed policy. Query
+failures and arithmetic overflow remain explicit unknowns.
 
 On macOS, the MLX factory’s `discover_hardware` observes available host memory from Mach
 host VM statistics: free pages (which already include speculative pages) plus
@@ -675,25 +667,21 @@ snake_case provenance value: `native_default`, `managed_default`, `explicit`, or
 the policy explicit, even when its argument equals the existing default; callers
 outside Rust are included. Restoring a saved numeric limit also counts as explicit.
 
-The MLX adapter initializes an untouched policy at native target/model realization,
-including ordinary, controlled and realtime loading. The automatic ceiling is
-1/32 of currently available memory, capped at 8 GiB, with a 256 MiB fallback
-when unavailable; CPU's smaller native default stays smaller. Initialization is atomic with
-setters and idempotent across sessions. It never overrides explicit settings or
-an earlier initialization, and does not forcibly evict already retained cache.
-Forecasts continue using `max(limit, retained)` plus their graph/driver allowance.
-This is a process-wide performance/memory tradeoff, not a physical process cap.
+The CLI initializes the managed MLX cache ceiling for execution unless an
+explicit limit is supplied. Library applications can initialize it at startup
+with
+`oi_kit_inference_runtime::automatic_support::initialize_allocator_defaults(Some(&oi_kit_inference_backend_mlx::MlxAllocatorCacheDefaults))`.
+Initialization caps an untouched native default at 1/32 of available memory,
+up to 8 GiB, with a 256 MiB fallback when availability is unknown. It preserves
+smaller native defaults and existing explicit settings. A caller can opt to
+retain the native default with `preserve_allocator_cache_policy()` or set the
+limit directly with `set_allocator_cache_limit(bytes)`.
+`--allocator-cache-limit-bytes 0` disables CLI allocator-cache retention.
 
-Applications can retain the native policy before any model is realized:
-
-```rust,ignore
-oi_kit_inference_backend_mlx::preserve_allocator_cache_policy()?;
-```
-
-`set_allocator_cache_limit(bytes)` selects an explicit limit and can override
-earlier initialization. Forecasts and policy getters never select a policy as a
-side effect; before runtime initialization, a pure cold forecast can therefore
-still report a large native allowance. Cold selection remains backend-neutral.
+Loading, retirement and checkpoint quantization follow the current allocator
+policy. The quantization working-set budget covers live tiles. Cached free
+buffers follow the application allocator policy. An application can release
+unused buffers explicitly with `trim_allocator_cache()`.
 
 Architecture preparation retains normalized state schedules and ordinary module
 construction topology. Runtime planning combines those with selected residency,
@@ -1347,8 +1335,8 @@ the residency telemetry document. `PlannedModel::parameter_conversion_retention(
 labels the target and optional external drafter separately. Each independently
 loaded drafter has its own budget, while embedded prediction owners share the
 target budget. A 32 MiB target plus a 32 MiB external drafter can therefore retain
-64 MiB of claims. Aliases within one group charge once; independent groups can
-claim shared physical storage, so group usage is not an additive physical counter.
+64 MiB of claims. Aliases within one execution charge once. Each native
+installation owns its conversion cache.
 
 Requested policy and effective exclusions are both reported. Host-layerwise,
 disk-streamed, explicit device ceilings and unsupported multi-rank admission

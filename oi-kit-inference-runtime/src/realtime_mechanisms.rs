@@ -283,7 +283,6 @@ where
         }));
     }
     let binding = mechanisms.open_binding(native_rank.as_ref())?;
-    crate::automatic_support::initialize_allocator_defaults(mechanisms.allocator_cache_defaults())?;
     let result = prepared.bind(&binding).map_err(BackendFailure::from_error);
     drop(binding);
     let finish = mechanisms.finish_binding();

@@ -51,12 +51,6 @@ impl<Dispatch> oi_kit_inference_core::checkpoint_mechanisms::ModelBindingResourc
         communication.communication_manifest()
     }
 
-    fn allocator_cache_defaults(
-        &self,
-    ) -> Option<&dyn oi_kit_inference_core::capability::NativeAllocatorCacheDefaults> {
-        Some(&crate::MlxAllocatorCacheDefaults)
-    }
-
     fn open_binding_target(
         &self,
         _: &Self::Placement,
@@ -87,7 +81,7 @@ impl<Dispatch> oi_kit_inference_core::checkpoint_mechanisms::ModelBindingResourc
     }
 
     fn finish_binding(&self) -> Result<(), Error> {
-        crate::trim_allocator_cache()
+        crate::adapter::reclaim_retired_bindings()
     }
 }
 

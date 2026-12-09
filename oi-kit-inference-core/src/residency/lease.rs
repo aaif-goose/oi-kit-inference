@@ -92,6 +92,11 @@ where
         self.tier
     }
 
+    /// Borrows the native owner for this leased copy.
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
     /// Looks up one backend-native executable binding without cloning it.
     pub fn device_value(&self, name: &str) -> Result<&S::DeviceValue, S::Error> {
         self.storage.device_value(&self.id, name)

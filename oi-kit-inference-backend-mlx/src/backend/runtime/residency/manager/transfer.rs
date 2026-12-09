@@ -1,6 +1,9 @@
 //! Residency transfer ownership, storage lifecycle, and acquisition.
 
 use super::*;
+use crate::backend::nn::parameter_conversion::{
+    InstallationConversions, ResidentParameterConversions,
+};
 use crate::backend::runtime::checkpoint::recipe::{prepare_ordinary_recipe, DirectRecipeRead};
 use crate::backend::{
     ordinary_retirement::OrdinaryRetirement,
@@ -21,7 +24,7 @@ use std::{
 /// Serialized native storage backing one residency plan.
 #[doc(hidden)]
 pub struct NativeResidencyStorage {
-    pub(super) conversion_retention_registered: bool,
+    pub(super) parameter_conversions: Option<InstallationConversions>,
     pub(super) failed_transfer: Arc<AtomicBool>,
     pub(super) storage: BTreeMap<OffloadUnitId, UnitStorage>,
     pub(super) materialization: MlxParameterMaterializationContext,
@@ -49,9 +52,18 @@ impl UnitStorage {
 pub struct ResidentArrays {
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     pub(super) projection_rows: Vec<String>,
-    pub(super) parameter_conversions:
-        Mutex<crate::backend::nn::parameter_conversion::ResidentParameterConversions>,
+    pub(super) parameter_conversions: std::sync::OnceLock<Arc<ResidentParameterConversions>>,
     pub(super) arrays: BTreeMap<String, Array>,
+}
+
+impl ResidentArrays {
+    pub(crate) fn bind_array(&self, array: &Array) -> Array {
+        let array = array.clone();
+        match self.parameter_conversions.get() {
+            Some(owner) => array.with_attachment(Arc::clone(owner) as _),
+            None => array,
+        }
+    }
 }
 
 /// Named immutable host buffers retained by one resident unit.
@@ -800,7 +812,7 @@ impl ResidencyCopyScope for NativeResidencyReadScope<'_> {
                     })
                     .map(|binding| binding.name().to_owned())
                     .collect(),
-                parameter_conversions: Mutex::default(),
+                parameter_conversions: std::sync::OnceLock::new(),
                 arrays,
             })),
             capacity: actual,

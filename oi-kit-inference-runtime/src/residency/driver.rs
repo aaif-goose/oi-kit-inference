@@ -58,7 +58,7 @@ impl<N: ResidencyStorageMechanisms> ResidencyDriver<N> {
             .controller()
             .conversion_retention()
             .expect("installed retention budget");
-        N::trim_conversion_resources(budget)
+        N::trim_conversion_resources(state.native(), budget)
             .map(|report| vec![report])
             .map_err(|error| match error {
                 ConversionRetentionError::Busy => ParameterConversionTrimError::NotQuiescent,

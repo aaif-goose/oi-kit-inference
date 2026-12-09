@@ -403,8 +403,6 @@ where
     let capabilities = sources.session_capabilities();
     let communication =
         bind_model_communication(backend, sources.communication_manifest(), &placement)?;
-    crate::automatic_support::initialize_allocator_defaults(backend.allocator_cache_defaults())
-        .map_err(PreparedExecutionError::Backend)?;
     let target = backend
         .open_binding_target(&placement, communication.as_ref())
         .map_err(PreparedExecutionError::mechanism)?;

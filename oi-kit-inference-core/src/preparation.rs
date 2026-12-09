@@ -437,11 +437,11 @@ pub trait BackendInspection: PlanMechanismFacts {
         Ok(false)
     }
 
-    /// Observes the inputs for the cache ceiling this factory applies at model load.
-    fn initial_allocator_cache_facts(
+    /// Supplies optional allocator operations for explicit application initialization.
+    fn allocator_cache_defaults(
         &self,
-    ) -> Result<Option<crate::capability::InitialAllocatorCacheFacts>, crate::BackendFailure> {
-        Ok(None)
+    ) -> Option<&dyn crate::capability::NativeAllocatorCacheDefaults> {
+        None
     }
 
     /// Validates a proposed explicit cache limit without changing allocator state.

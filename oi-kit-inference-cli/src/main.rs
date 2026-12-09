@@ -2537,6 +2537,11 @@ where
     }
     let model_path = resolved_model.path.clone();
     let draft_model_path = resolved_draft.map(|artifact| artifact.path);
+    if decision_request.is_some()
+        || (args.estimate_memory_tokens.is_none() && args.auto != Some(AutoMode::Plan))
+    {
+        args.common.initialize_allocator_cache(factory)?;
+    }
     if let Some((mut request, assets)) = decision_request {
         request.seed = args.common.seed.or(request.seed);
         let plan = cli_execution_plan(
@@ -2548,7 +2553,6 @@ where
             None,
             false,
         )?;
-        args.common.apply_allocator_cache_limit(factory)?;
         let load_started = Instant::now();
         let mut decision_started = None;
         let mut on_loaded = || {
@@ -2627,7 +2631,6 @@ where
         return Ok(());
     }
 
-    args.common.apply_allocator_cache_limit(factory)?;
     if args.verbose {
         eprintln!("--- oi-kit-inference diagnostics (stderr) ---");
         eprintln!("model: {}", model_path.display());

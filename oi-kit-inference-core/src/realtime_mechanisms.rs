@@ -361,13 +361,6 @@ pub trait RealtimeBindingTarget<Rank, Queue: RealtimeQueue>: 'static {
     /// World size and global rank of the retained native communication group.
     fn world_identity(&self) -> Option<(usize, usize)>;
 
-    /// Supplies optional observation and initialization of native allocator defaults.
-    fn allocator_cache_defaults(
-        &self,
-    ) -> Option<&dyn crate::capability::NativeAllocatorCacheDefaults> {
-        None
-    }
-
     /// Acquires materialization authority on the admitted native target.
     fn open_binding(&self, native_rank: Option<&Rank>)
         -> Result<Self::Binding<'_>, BackendFailure>;

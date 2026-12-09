@@ -266,30 +266,20 @@ pub(crate) fn detached<T>(
 /// Native recovery for caller-driven component construction.
 pub struct MlxComponentPreparationScope {
     recovery: Recovery<Vec<safemlx::Array>>,
-    trim_allocator: bool,
 }
 
 impl MlxComponentPreparationScope {
-    pub(crate) fn begin(
-        trim_allocator: bool,
-    ) -> Result<Self, oi_kit_inference_core::BackendFailure> {
-        Self::begin_with_roots(trim_allocator, Vec::new())
+    pub(crate) fn begin() -> Result<Self, oi_kit_inference_core::BackendFailure> {
+        Self::begin_with_roots(Vec::new())
     }
 
     pub(crate) fn begin_with_roots(
-        trim_allocator: bool,
         roots: Vec<safemlx::Array>,
     ) -> Result<Self, oi_kit_inference_core::BackendFailure> {
         let recovery = Recovery::begin(roots)
             .map_err(Error::from)
-            .map_err(oi_kit_inference_core::BackendFailure::from_error);
-        if trim_allocator && recovery.is_err() {
-            let _ = crate::trim_allocator_cache();
-        }
-        Ok(Self {
-            recovery: recovery?,
-            trim_allocator,
-        })
+            .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+        Ok(Self { recovery })
     }
 }
 
@@ -300,17 +290,9 @@ impl oi_kit_inference_core::checkpoint_mechanisms::unit_binding::ComponentPrepar
     where
         E: From<oi_kit_inference_core::BackendFailure>,
     {
-        let prepared = finish_detached_preparation(self.recovery, result, |error| {
+        finish_detached_preparation(self.recovery, result, |error| {
             oi_kit_inference_core::BackendFailure::from_error(error).into()
-        });
-        let trim = if self.trim_allocator {
-            crate::trim_allocator_cache().map_err(oi_kit_inference_core::BackendFailure::from_error)
-        } else {
-            Ok(())
-        };
-        let components = prepared?;
-        trim?;
-        Ok(components)
+        })
     }
 }
 

@@ -89,14 +89,8 @@ impl ComponentPreparation for MlxComponentBinder {
         &self.execution
     }
 
-    fn allocator_cache_defaults(
-        &self,
-    ) -> Option<&dyn oi_kit_inference_core::capability::NativeAllocatorCacheDefaults> {
-        Some(&crate::MlxAllocatorCacheDefaults)
-    }
-
     fn begin_component_preparation(&self) -> Result<Self::Scope, BackendFailure> {
-        MlxComponentPreparationScope::begin(true)
+        MlxComponentPreparationScope::begin()
     }
 }
 
@@ -144,7 +138,7 @@ impl NativeParameterUnitBinding<MlxNeuralBackend> for MlxComponentBinder {
     type Scope = MlxComponentPreparationScope;
 
     fn begin_unit_binding(&self) -> Result<Self::Scope, BackendFailure> {
-        MlxComponentPreparationScope::begin(false)
+        MlxComponentPreparationScope::begin()
     }
 
     fn unit_executor(&self) -> &Stream {
