@@ -194,6 +194,9 @@ where
         let Some(merged) = scores.topk_rows_within(&rows, &lengths, budget as i32, context)? else {
             return Ok(None);
         };
+        // The merged candidates retain neither the previous carry nor this
+        // tile's work, also on a backend that defers evaluation, so the carry
+        // stays within one tile's workspace however many tiles precede it.
         carry = Some(merged);
     }
     let width = budget as i32 * ratio;
