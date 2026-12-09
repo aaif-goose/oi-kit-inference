@@ -336,7 +336,8 @@ struct Cli {
     #[command(flatten)]
     media: media::MediaArgs,
 
-    /// Pass the prompt directly instead of applying the model's chat template.
+    /// Skip the chat template and pass the prompt directly to the target model.
+    /// Raw benchmarks compare target-only plans.
     #[arg(long)]
     raw: bool,
 
@@ -447,6 +448,7 @@ struct PlanningArgs {
     draft_model: Option<String>,
 
     /// Maximum speculative tokens proposed before each target verification.
+    /// The implicit width is capped by the embedded predictor's capacity.
     #[arg(long, default_value_t = 3, value_name = "TOKENS")]
     speculative_draft_tokens: usize,
 
@@ -532,6 +534,16 @@ impl std::ops::DerefMut for Cli {
 }
 
 impl PlanningArgs {
+    fn automatic_plan_defaults(&self, mut plan: ExecutionPlan) -> ExecutionPlan {
+        if self.speculative_draft_tokens == 0 {
+            plan = plan.with_drafting(DraftingPlan::Disabled);
+        }
+        if plan.prepared_checkpoint_cache().is_none() {
+            plan = plan.with_prepared_checkpoint_cache(self.common.prepared_cache.policy());
+        }
+        plan
+    }
+
     fn validate(&self) -> Result<()> {
         if self.auto_benchmark_tokens == 0 {
             bail!("--auto-benchmark-tokens must be greater than zero");
@@ -658,16 +670,12 @@ impl AutomaticCliOverrides {
         resources: &ModelResourceProfile,
         devices: &HardwareBackendProfile,
     ) -> Result<ExecutionPlan> {
+        let plan = original.automatic_plan_defaults(plan.clone());
         if self.is_empty() {
-            return Ok(if plan.prepared_checkpoint_cache().is_some() {
-                plan.clone()
-            } else {
-                plan.clone()
-                    .with_prepared_checkpoint_cache(original.common.prepared_cache.policy())
-            });
+            return Ok(plan);
         }
         let mut args = original.clone();
-        apply_automatic_plan(&mut args, plan)?;
+        apply_automatic_plan(&mut args, &plan)?;
         self.restore(&mut args, original);
         let draft_model_path = draft_model_path.or_else(|| match plan.drafting() {
             DraftingPlan::External { model, .. } if args.speculative_draft_tokens > 0 => {
@@ -1866,7 +1874,7 @@ fn benchmark_automatic_plans(
     let plans = automatic_benchmark_candidates(factory, model_path, &heuristic)?;
     let prepared_chat = plans
         .iter()
-        .any(|plan| matches!(plan.drafting(), DraftingPlan::External { .. }));
+        .any(|plan| !matches!(plan.drafting(), DraftingPlan::Disabled));
     let candidate_count = plans.len();
     let mut candidates = Vec::with_capacity(candidate_count);
     for (candidate, plan) in plans.into_iter().enumerate() {
@@ -2302,11 +2310,7 @@ where
                 );
             }
             let plan = if automatic_overrides.is_empty() {
-                if plan.prepared_checkpoint_cache().is_some() {
-                    plan
-                } else {
-                    plan.with_prepared_checkpoint_cache(args.common.prepared_cache.policy())
-                }
+                args.automatic_plan_defaults(plan)
             } else {
                 let observations = automatic_observations(factory, model_path, plan.device())?;
                 automatic_overrides.apply_to_plan(
@@ -2446,12 +2450,17 @@ where
             Some(inspection) => inspection,
             None => oi_kit_inference_architectures::configuration::inspect_artifact(model_path)?,
         };
-        let available = inspection
+        let extension = inspection
             .architecture_plan()
-            .prediction_target_projection()?
-            .is_some();
+            .prediction_target_projection()?;
+        if let Some((_, extension)) = &extension {
+            if !automatic_overrides.contains("speculative_draft_tokens") {
+                let capacity = oi_kit_inference_architectures::prediction_extension::embedded_prediction_capacity(extension)?;
+                args.speculative_draft_tokens = args.speculative_draft_tokens.min(capacity.get());
+            }
+        }
         retained_automatic_inspection = Some(inspection);
-        available
+        extension.is_some()
     } else {
         false
     };
@@ -2510,6 +2519,16 @@ where
             >,
         >,
 {
+    if args.raw {
+        if automatic_overrides.contains("speculative_draft_tokens")
+            && args.speculative_draft_tokens > 0
+        {
+            bail!(
+                "--speculative-draft-tokens requires a prepared chat prompt when greater than zero"
+            );
+        }
+        args.speculative_draft_tokens = 0;
+    }
     if args.no_auto {
         args.auto = None;
     }
