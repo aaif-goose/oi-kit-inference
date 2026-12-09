@@ -192,6 +192,7 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
                 } else {
                     let mut accumulator = B::begin_blockwise_attention(
                         BlockwiseAttentionSpec {
+                            arithmetic: oi_kit_inference_nn::AttentionArithmetic::Fused,
                             queries: &queries,
                             scale: self.scale,
                             mask,
