@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import HuggingFace
 
@@ -10,7 +11,7 @@ struct CachedModel: Codable, Identifiable, Hashable {
 
 @MainActor
 final class ModelStore: ObservableObject {
-    @Published var repository = "mlx-community/LFM2.5-1.2B-Instruct-4bit"
+    @Published var repository = "mlx-community/LFM2.5-1.2B-Instruct-4bit@dee2f8a2786e6648bb644a7ca40652842490034b"
     @Published private(set) var models: [CachedModel] = []
     @Published var selectedModelID: String?
     @Published var prompt = "Briefly explain why unified memory is useful for machine learning."
@@ -26,9 +27,6 @@ final class ModelStore: ObservableObject {
     private var loadedSnapshotPath: String?
     private var loadedModelLoadSeconds: TimeInterval?
     private static let recordsKey = "cachedModels"
-    private static let downloadedFileExtensions: Set<String> = [
-        "json", "safetensors", "jinja", "model", "txt",
-    ]
 
     init() {
         let fileManager = FileManager.default
@@ -55,8 +53,10 @@ final class ModelStore: ObservableObject {
     func download() async {
         guard !isDownloading, !isGenerating else { return }
         let requested = repository.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let repoID = Repo.ID(rawValue: requested) else {
-            status = "Enter a repository as owner/name"
+        guard let pin = requested.wholeMatch(of: /([a-zA-Z0-9_][a-zA-Z0-9._-]*\/[a-zA-Z0-9_][a-zA-Z0-9._-]*)@([0-9a-fA-F]{40})/),
+              let repoID = Repo.ID(rawValue: String(pin.1))
+        else {
+            status = "Enter owner/model@commit using the full 40-character commit SHA"
             return
         }
 
@@ -69,16 +69,20 @@ final class ModelStore: ObservableObject {
         }
 
         do {
-            let snapshot = try await downloadSnapshot(repoID)
-            guard FileManager.default.fileExists(
-                atPath: snapshot.appendingPathComponent("config.json").path
-            ) else {
-                throw CocoaError(.fileNoSuchFile, userInfo: [
-                    NSLocalizedDescriptionKey: "The snapshot has no root config.json"
+            let model = CachedModel(repoID: repoID.rawValue, revision: pin.2.lowercased())
+            let snapshot = try await hub.downloadSnapshot(
+                of: repoID, revision: model.revision,
+                matching: ["*.json", "*.safetensors", "*.jinja", "*.model", "*.txt"]
+            ) { progress in
+                self.downloadProgress = progress.fractionCompleted
+                self.status = "Downloading \(Int(progress.fractionCompleted * 100))%"
+            }
+            guard snapshot.lastPathComponent == model.revision, isUsable(model) else {
+                throw CocoaError(.fileReadCorruptFile, userInfo: [
+                    NSLocalizedDescriptionKey: "The requested snapshot must contain config.json and SafeTensors weights"
                 ])
             }
-            let model = CachedModel(repoID: requested, revision: snapshot.lastPathComponent)
-            models.removeAll { $0.repoID == requested }
+            models.removeAll { $0.repoID == model.repoID }
             models.append(model)
             models.sort { $0.repoID.localizedCaseInsensitiveCompare($1.repoID) == .orderedAscending }
             selectedModelID = model.id
@@ -163,63 +167,6 @@ final class ModelStore: ObservableObject {
         return "Finished • load \(load) • TTFT \(ttft) • \(throughput)"
     }
 
-    private func downloadSnapshot(_ repoID: Repo.ID) async throws -> URL {
-        let entries = try await hub.listFiles(in: repoID, recursive: true)
-            .filter { entry in
-                entry.type == .file
-                    && Self.downloadedFileExtensions.contains(
-                        URL(fileURLWithPath: entry.path).pathExtension.lowercased()
-                    )
-            }
-        let totalBytes = max(
-            entries.reduce(Int64(0)) { $0 + Int64(max($1.size ?? 1, 1)) },
-            1
-        )
-        var completedBytes: Int64 = 0
-
-        for entry in entries {
-            let fileBytes = Int64(max(entry.size ?? 1, 1))
-            let completedBeforeFile = completedBytes
-            let fileProgress = Progress(totalUnitCount: fileBytes)
-            let samplingTask = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    let currentFileBytes = Int64(Double(fileBytes) * fileProgress.fractionCompleted)
-                    self?.reportDownloadProgress(
-                        completedBytes: completedBeforeFile + currentFileBytes,
-                        totalBytes: totalBytes
-                    )
-                    try? await Task.sleep(for: .milliseconds(100))
-                }
-            }
-
-            do {
-                _ = try await hub.downloadFile(entry, from: repoID, progress: fileProgress)
-            } catch {
-                samplingTask.cancel()
-                _ = await samplingTask.result
-                throw error
-            }
-            samplingTask.cancel()
-            _ = await samplingTask.result
-            completedBytes += fileBytes
-            reportDownloadProgress(completedBytes: completedBytes, totalBytes: totalBytes)
-        }
-
-        guard let revision = cache.resolveRevision(repo: repoID, kind: .model, ref: "main") else {
-            throw CocoaError(.fileReadUnknown, userInfo: [
-                NSLocalizedDescriptionKey: "The downloaded snapshot has no resolved revision"
-            ])
-        }
-        return cache.snapshotsDirectory(repo: repoID, kind: .model)
-            .appendingPathComponent(revision, isDirectory: true)
-    }
-
-    private func reportDownloadProgress(completedBytes: Int64, totalBytes: Int64) {
-        let fraction = min(max(Double(completedBytes) / Double(totalBytes), 0), 1)
-        downloadProgress = fraction
-        status = "Downloading \(Int(fraction * 100))%"
-    }
-
     private func snapshotURL(for model: CachedModel) -> URL {
         guard let repoID = Repo.ID(rawValue: model.repoID) else {
             return cache.cacheDirectory.appendingPathComponent("invalid-model")
@@ -267,13 +214,6 @@ final class ModelStore: ObservableObject {
     }
 
     private func newestUsableRevision(for repoID: Repo.ID) -> String? {
-        if let mainRevision = cache.resolveRevision(repo: repoID, kind: .model, ref: "main") {
-            let mainModel = CachedModel(repoID: repoID.description, revision: mainRevision)
-            if isUsable(mainModel) {
-                return mainRevision
-            }
-        }
-
         let snapshotsDirectory = cache.snapshotsDirectory(repo: repoID, kind: .model)
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .contentModificationDateKey]
         guard let snapshots = try? FileManager.default.contentsOfDirectory(

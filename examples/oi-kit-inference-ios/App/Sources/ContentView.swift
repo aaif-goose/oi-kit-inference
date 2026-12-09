@@ -7,7 +7,7 @@ struct ContentView: View {
         NavigationStack {
             Form {
                 Section("Hugging Face model") {
-                    TextField("owner/model", text: $store.repository)
+                    TextField("owner/model@commit", text: $store.repository)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button("Download to cache") {
