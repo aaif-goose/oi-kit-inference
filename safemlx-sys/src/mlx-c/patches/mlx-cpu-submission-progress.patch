@@ -1,238 +1,52 @@
-diff --git a/mlx/scheduler.h b/mlx/scheduler.h
-index fe82b252..5bf3a79c 100644
---- a/mlx/scheduler.h
-+++ b/mlx/scheduler.h
-@@ -3,8 +3,11 @@
- #pragma once
+diff --git a/mlx/backend/cpu/encoder.h b/mlx/backend/cpu/encoder.h
+index ec08899..66b4467 100644
+--- a/mlx/backend/cpu/encoder.h
++++ b/mlx/backend/cpu/encoder.h
+@@ -42,23 +42,14 @@ struct MLX_API CommandEncoder {
  
- #include <atomic>
-+#include <cstdint>
-+#include <deque>
-+#include <exception>
- #include <future>
--#include <queue>
-+#include <optional>
- #include <shared_mutex>
- #include <string>
- #include <thread>
-@@ -17,14 +20,63 @@
- 
- namespace mlx::core::scheduler {
- 
-+struct StreamProgress {
-+  uint64_t accepted{0};
-+  uint64_t completed{0};
-+  bool failed{false};
-+};
-+
-+// Prepared before submission. Scheduler-owned stream state has process lifetime.
-+struct CpuStreamToken {
-+  const void* state{nullptr};
-+};
-+
- struct StreamThread {
-+  static_assert(std::atomic<uint64_t>::is_always_lock_free);
-+  static constexpr uint64_t blocked_bit = uint64_t{1} << 63;
-+  static constexpr uint64_t sequence_mask = blocked_bit - 1;
-+
-+  struct Task {
-+    std::function<void()> body;
-+  };
-+
-   std::mutex mtx;
--  std::queue<std::function<void()>> q;
-+  std::deque<Task> q;
-   std::condition_variable cond;
-   bool stop;
-+  std::atomic<uint64_t> admission{0};
-+  std::atomic<uint64_t> completed{0};
-+  std::atomic<bool> failed{false};
-+  std::atomic<bool> uncaptured_error{false};
-+  std::mutex error_mtx;
-+  std::exception_ptr first_error;
-+  std::shared_ptr<std::string> error_message;
-+  std::shared_ptr<std::string> fallback_error;
-+  bool error_pending{false};
-   std::thread thread;
- 
--  StreamThread() : stop(false), thread(&StreamThread::thread_fn, this) {}
-+  StreamThread()
-+      : stop(false),
-+        fallback_error(std::make_shared<std::string>(
-+            "Asynchronous CPU stream work failed; diagnostic unavailable.")),
-+        thread(&StreamThread::thread_fn, this) {}
-+
-+  void record_error(std::exception_ptr error) noexcept {
-+    try {
-+      std::lock_guard lock(error_mtx);
-+      if (!error_pending) {
-+        first_error = std::move(error);
-+        error_pending = true;
-+      }
-+    } catch (...) {
-+      // The monotonic failure flag remains available even if locking fails.
-+      uncaptured_error.store(true, std::memory_order_release);
-+    }
-+    // Publish failure only after its first diagnostic (or fallback) is ready.
-+    failed.store(true, std::memory_order_release);
-+  }
-+
-+  std::shared_ptr<std::string> error(bool consume);
- 
-   ~StreamThread() {
-     {
-@@ -44,25 +96,63 @@ struct StreamThread {
-         if (q.empty() && stop) {
-           return;
-         }
--        task = std::move(q.front());
--        q.pop();
-+        task = std::move(q.front().body);
-+        q.pop_front();
-       }
- 
--      task();
-+      try {
-+        task();
-+      } catch (...) {
-+        record_error(std::current_exception());
-+      }
-+      // Release task captures before publishing its terminal sequence number.
-+      task = {};
-+      completed.fetch_add(1, std::memory_order_release);
+   template <class F, class... Args>
+   void dispatch(F&& f, Args&&... args) {
+-    num_ops_ = (num_ops_ + 1) % DISPATCHES_PER_TASK;
++    auto next_num_ops = (num_ops_ + 1) % DISPATCHES_PER_TASK;
+     auto task = std::bind(std::forward<F>(f), std::forward<Args>(args)...);
+-    if (num_ops_ == 0) {
+-      scheduler::notify_new_task(stream_);
+-      auto task_wrap = [s = stream_, task = std::move(task)]() mutable {
+-        try {
+-          task();
+-        } catch (...) {
+-          scheduler::notify_task_completion(s);
+-          throw;
+-        }
+-        scheduler::notify_task_completion(s);
+-      };
+-      scheduler::enqueue(stream_, std::move(task_wrap));
++    if (next_num_ops == 0) {
++      scheduler::enqueue_counted(stream_, std::move(task));
+     } else {
+       scheduler::enqueue(stream_, std::move(task));
      }
++    num_ops_ = next_num_ops;
    }
  
--  void enqueue(std::function<void()> f) {
-+  void enqueue(
-+      std::function<void()> f,
-+      std::atomic<int>* counted_tasks = nullptr) {
-     {
-       std::lock_guard<std::mutex> lk(mtx);
--      if (stop) {
-+      auto previous = admission.load(std::memory_order_acquire);
-+      if (stop || (previous & blocked_bit)) {
-         throw std::runtime_error(
--            "Cannot enqueue work after stream is stopped.");
-+            "Cannot enqueue work after CPU stream is stopped or blocked.");
-+      }
-+      if ((previous & sequence_mask) == sequence_mask) {
-+        throw std::overflow_error("CPU stream submission sequence exhausted.");
-+      }
-+      q.push_back(Task{std::move(f)});
-+      // Blocking and acceptance share one atomic linearization point. A
-+      // concurrent block either includes this task in its frontier or rejects
-+      // it before the worker can observe it.
-+      if (!admission.compare_exchange_strong(
-+              previous,
-+              previous + 1,
-+              std::memory_order_acq_rel,
-+              std::memory_order_acquire)) {
-+        q.pop_back();
-+        throw std::runtime_error("CPU stream blocked during submission.");
-+      }
-+      if (counted_tasks) {
-+        counted_tasks->fetch_add(1, std::memory_order_relaxed);
-       }
--      q.emplace(std::move(f));
-     }
-     cond.notify_one();
-   }
-+
-+  StreamProgress progress() const noexcept {
-+    return {
-+        admission.load(std::memory_order_acquire) & sequence_mask,
-+        completed.load(std::memory_order_acquire),
-+        failed.load(std::memory_order_acquire)};
-+  }
-+
-+  void block() noexcept {
-+    admission.fetch_or(blocked_bit, std::memory_order_acq_rel);
-+  }
- };
- 
- class MLX_API Scheduler {
-@@ -76,7 +166,13 @@ class MLX_API Scheduler {
-   Scheduler& operator=(const Scheduler&) = delete;
-   Scheduler& operator=(Scheduler&&) = delete;
- 
--  void enqueue(Stream s, std::function<void()> task);
-+  void enqueue(
-+      Stream s,
-+      std::function<void()> task,
-+      bool counted = false);
-+
-+  CpuStreamToken prepare_cpu_stream(Stream s);
-+  std::optional<StreamProgress> cpu_stream_progress(Stream s) const noexcept;
- 
-   std::shared_ptr<std::string> stream_error(const Stream& stream) const;
- 
-@@ -90,16 +186,19 @@ class MLX_API Scheduler {
-     completion_cv.notify_all();
-   }
- 
--  void notify_task_completion(const Stream& stream) {
--    {
-+  void notify_task_completion(const Stream& stream) noexcept {
-+    try {
-       std::lock_guard<std::mutex> lk(mtx);
-       n_active_tasks_--;
-+    } catch (...) {
-+      // Preserve accounting even if acquiring the notification mutex fails.
-+      n_active_tasks_--;
-     }
-     completion_cv.notify_all();
-   }
- 
-   int n_active_tasks() const {
--    return n_active_tasks_;
-+    return n_active_tasks_.load(std::memory_order_relaxed);
-   }
- 
-   void wait_for_one() {
-@@ -115,21 +214,32 @@ class MLX_API Scheduler {
   private:
-   friend Stream mlx::core::new_stream(Device d);
- 
--  int n_active_tasks_{0};
-+  StreamThread* prepare_stream(Stream s);
-+
-+  std::atomic<int> n_active_tasks_{0};
-   std::unordered_map<int, std::unique_ptr<StreamThread>> threads_;
--  std::shared_mutex threads_mtx_;
-+  mutable std::shared_mutex threads_mtx_;
-   std::condition_variable completion_cv;
-   mutable std::mutex mtx;
--  std::unordered_map<int, std::shared_ptr<std::string>> stream_errors_;
- };
- 
- MLX_API Scheduler& scheduler();
- 
-+MLX_API CpuStreamToken prepare_cpu_stream(Stream s);
-+MLX_API StreamProgress cpu_stream_progress(CpuStreamToken token) noexcept;
-+MLX_API void block_cpu_stream(CpuStreamToken token) noexcept;
-+MLX_API std::optional<StreamProgress> cpu_stream_progress(Stream s) noexcept;
-+
- template <typename F>
- void enqueue(const Stream& stream, F&& f) {
-   scheduler().enqueue(stream, std::forward<F>(f));
- }
- 
-+template <typename F>
-+void enqueue_counted(const Stream& stream, F&& f) {
-+  scheduler().enqueue(stream, std::forward<F>(f), true);
-+}
-+
- inline int n_active_tasks() {
-   return scheduler().n_active_tasks();
- }
 diff --git a/mlx/scheduler.cpp b/mlx/scheduler.cpp
-index c6de4d38..2fc7993a 100644
+index 1af5156..1b4cb63 100644
 --- a/mlx/scheduler.cpp
 +++ b/mlx/scheduler.cpp
-@@ -36,6 +36,10 @@ void clear_streams() {
- 
- namespace scheduler {
+@@ -55,14 +55,15 @@ void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
+   }
+   // Wait for one task to finish, repeat while memory is above the limit
+   do {
+-    int n_old = n = n_active_tasks_.load();
+-    while (n_old > 1 && n >= n_old) {
+-      n_active_tasks_.wait(n);
+-      n = n_active_tasks_.load();
+-    }
++    wait_for_one();
++    n = n_active_tasks();
+   } while (n > 0 && allocator::over_memory_limit());
+ }
  
 +namespace {
 +std::atomic<Scheduler*> published_scheduler{nullptr};
@@ -241,7 +55,7 @@ index c6de4d38..2fc7993a 100644
  Scheduler::Scheduler() {
    is_main_thread();
    gpu::init();
-@@ -43,7 +47,7 @@ Scheduler::Scheduler() {
+@@ -70,7 +71,7 @@ Scheduler::Scheduler() {
  
  Scheduler::~Scheduler() = default;
  
@@ -250,7 +64,7 @@ index c6de4d38..2fc7993a 100644
    StreamThread* st = nullptr;
    {
      std::shared_lock lock(threads_mtx_);
-@@ -60,35 +64,131 @@ void Scheduler::enqueue(Stream s, std::function<void()> task) {
+@@ -87,35 +88,131 @@ void Scheduler::enqueue(Stream s, std::function<void()> task) {
      }
      st = it->second.get();
    }
@@ -398,7 +212,7 @@ index c6de4d38..2fc7993a 100644
  }
  
  // Leak the scheduler singleton on all platforms. During static destruction,
-@@ -97,7 +197,11 @@ std::shared_ptr<std::string> Scheduler::take_stream_error(
+@@ -124,7 +221,11 @@ std::shared_ptr<std::string> Scheduler::take_stream_error(
  // CRT).
  // The OS reclaims all resources at process exit anyway.
  Scheduler& scheduler() {
@@ -411,41 +225,295 @@ index c6de4d38..2fc7993a 100644
    return *scheduler;
  }
  
-diff --git a/mlx/backend/cpu/encoder.h b/mlx/backend/cpu/encoder.h
-index ec088997..66b44679 100644
---- a/mlx/backend/cpu/encoder.h
-+++ b/mlx/backend/cpu/encoder.h
-@@ -42,23 +42,14 @@ struct MLX_API CommandEncoder {
+diff --git a/mlx/scheduler.h b/mlx/scheduler.h
+index 04758a1..3a15fbb 100644
+--- a/mlx/scheduler.h
++++ b/mlx/scheduler.h
+@@ -3,9 +3,13 @@
+ #pragma once
  
-   template <class F, class... Args>
-   void dispatch(F&& f, Args&&... args) {
--    num_ops_ = (num_ops_ + 1) % DISPATCHES_PER_TASK;
-+    auto next_num_ops = (num_ops_ + 1) % DISPATCHES_PER_TASK;
-     auto task = std::bind(std::forward<F>(f), std::forward<Args>(args)...);
--    if (num_ops_ == 0) {
--      scheduler::notify_new_task(stream_);
--      auto task_wrap = [s = stream_, task = std::move(task)]() mutable {
--        try {
--          task();
--        } catch (...) {
--          scheduler::notify_task_completion(s);
--          throw;
--        }
--        scheduler::notify_task_completion(s);
--      };
--      scheduler::enqueue(stream_, std::move(task_wrap));
-+    if (next_num_ops == 0) {
-+      scheduler::enqueue_counted(stream_, std::move(task));
-     } else {
-       scheduler::enqueue(stream_, std::move(task));
+ #include <atomic>
++#include <cstdint>
++#include <deque>
++#include <exception>
+ #include <future>
+ #include <queue>
+ #include <set>
++#include <optional>
+ #include <shared_mutex>
+ #include <string>
+ #include <thread>
+@@ -18,14 +22,63 @@
+ 
+ namespace mlx::core::scheduler {
+ 
++struct StreamProgress {
++  uint64_t accepted{0};
++  uint64_t completed{0};
++  bool failed{false};
++};
++
++// Prepared before submission. Scheduler-owned stream state has process lifetime.
++struct CpuStreamToken {
++  const void* state{nullptr};
++};
++
+ struct StreamThread {
++  static_assert(std::atomic<uint64_t>::is_always_lock_free);
++  static constexpr uint64_t blocked_bit = uint64_t{1} << 63;
++  static constexpr uint64_t sequence_mask = blocked_bit - 1;
++
++  struct Task {
++    std::function<void()> body;
++  };
++
+   std::mutex mtx;
+-  std::queue<std::function<void()>> q;
++  std::deque<Task> q;
+   std::condition_variable cond;
+   bool stop;
++  std::atomic<uint64_t> admission{0};
++  std::atomic<uint64_t> completed{0};
++  std::atomic<bool> failed{false};
++  std::atomic<bool> uncaptured_error{false};
++  std::mutex error_mtx;
++  std::exception_ptr first_error;
++  std::shared_ptr<std::string> error_message;
++  std::shared_ptr<std::string> fallback_error;
++  bool error_pending{false};
+   std::thread thread;
+ 
+-  StreamThread() : stop(false), thread(&StreamThread::thread_fn, this) {}
++  StreamThread()
++      : stop(false),
++        fallback_error(std::make_shared<std::string>(
++            "Asynchronous CPU stream work failed; diagnostic unavailable.")),
++        thread(&StreamThread::thread_fn, this) {}
++
++  void record_error(std::exception_ptr error) noexcept {
++    try {
++      std::lock_guard lock(error_mtx);
++      if (!error_pending) {
++        first_error = std::move(error);
++        error_pending = true;
++      }
++    } catch (...) {
++      // The monotonic failure flag remains available even if locking fails.
++      uncaptured_error.store(true, std::memory_order_release);
++    }
++    // Publish failure only after its first diagnostic (or fallback) is ready.
++    failed.store(true, std::memory_order_release);
++  }
++
++  std::shared_ptr<std::string> error(bool consume);
+ 
+   ~StreamThread() {
+     {
+@@ -45,25 +98,63 @@ struct StreamThread {
+         if (q.empty() && stop) {
+           return;
+         }
+-        task = std::move(q.front());
+-        q.pop();
++        task = std::move(q.front().body);
++        q.pop_front();
+       }
+ 
+-      task();
++      try {
++        task();
++      } catch (...) {
++        record_error(std::current_exception());
++      }
++      // Release task captures before publishing its terminal sequence number.
++      task = {};
++      completed.fetch_add(1, std::memory_order_release);
      }
-+    num_ops_ = next_num_ops;
    }
  
+-  void enqueue(std::function<void()> f) {
++  void enqueue(
++      std::function<void()> f,
++      std::atomic<int>* counted_tasks = nullptr) {
+     {
+       std::lock_guard<std::mutex> lk(mtx);
+-      if (stop) {
++      auto previous = admission.load(std::memory_order_acquire);
++      if (stop || (previous & blocked_bit)) {
+         throw std::runtime_error(
+-            "Cannot enqueue work after stream is stopped.");
++            "Cannot enqueue work after CPU stream is stopped or blocked.");
++      }
++      if ((previous & sequence_mask) == sequence_mask) {
++        throw std::overflow_error("CPU stream submission sequence exhausted.");
++      }
++      q.push_back(Task{std::move(f)});
++      // Blocking and acceptance share one atomic linearization point. A
++      // concurrent block either includes this task in its frontier or rejects
++      // it before the worker can observe it.
++      if (!admission.compare_exchange_strong(
++              previous,
++              previous + 1,
++              std::memory_order_acq_rel,
++              std::memory_order_acquire)) {
++        q.pop_back();
++        throw std::runtime_error("CPU stream blocked during submission.");
++      }
++      if (counted_tasks) {
++        counted_tasks->fetch_add(1, std::memory_order_relaxed);
+       }
+-      q.emplace(std::move(f));
+     }
+     cond.notify_one();
+   }
++
++  StreamProgress progress() const noexcept {
++    return {
++        admission.load(std::memory_order_acquire) & sequence_mask,
++        completed.load(std::memory_order_acquire),
++        failed.load(std::memory_order_acquire)};
++  }
++
++  void block() noexcept {
++    admission.fetch_or(blocked_bit, std::memory_order_acq_rel);
++  }
+ };
+ 
+ class MLX_API Scheduler {
+@@ -77,7 +168,13 @@ class MLX_API Scheduler {
+   Scheduler& operator=(const Scheduler&) = delete;
+   Scheduler& operator=(Scheduler&&) = delete;
+ 
+-  void enqueue(Stream s, std::function<void()> task);
++  void enqueue(
++      Stream s,
++      std::function<void()> task,
++      bool counted = false);
++
++  CpuStreamToken prepare_cpu_stream(Stream s);
++  std::optional<StreamProgress> cpu_stream_progress(Stream s) const noexcept;
+ 
+   std::shared_ptr<std::string> stream_error(const Stream& stream) const;
+ 
+@@ -87,32 +184,66 @@ class MLX_API Scheduler {
+     n_active_tasks_.fetch_add(1);
+   }
+ 
+-  void notify_task_completion(const Stream& stream) {
+-    n_active_tasks_.fetch_sub(1);
+-    n_active_tasks_.notify_all();
++  void notify_task_completion(const Stream& stream) noexcept {
++    try {
++      std::lock_guard<std::mutex> lk(mtx);
++      n_active_tasks_--;
++    } catch (...) {
++      // Preserve accounting even if acquiring the notification mutex fails.
++      n_active_tasks_--;
++    }
++    completion_cv.notify_all();
++  }
++
++  int n_active_tasks() const {
++    return n_active_tasks_.load(std::memory_order_relaxed);
++  }
++
++  void wait_for_one() {
++    std::unique_lock<std::mutex> lk(mtx);
++    int n_tasks_old = n_active_tasks();
++    if (n_tasks_old > 1) {
++      completion_cv.wait(lk, [this, n_tasks_old] {
++        return this->n_active_tasks() < n_tasks_old;
++      });
++    }
+   }
+ 
+-  // Block the caller when too many tasks or too much memory is in flight.
+-  // Commits the GPU streams in open_streams first so that tasks can finish.
+   void wait_for_capacity(const std::set<Stream>& open_streams);
+ 
   private:
+   friend Stream mlx::core::new_stream(Device d);
+ 
++  StreamThread* prepare_stream(Stream s);
++
+   std::atomic<int> n_active_tasks_{0};
+   std::unordered_map<int, std::unique_ptr<StreamThread>> threads_;
+-  std::shared_mutex threads_mtx_;
++  mutable std::shared_mutex threads_mtx_;
++  std::condition_variable completion_cv;
+   mutable std::mutex mtx;
+-  std::unordered_map<int, std::shared_ptr<std::string>> stream_errors_;
+ };
+ 
+ MLX_API Scheduler& scheduler();
+ 
++MLX_API CpuStreamToken prepare_cpu_stream(Stream s);
++MLX_API StreamProgress cpu_stream_progress(CpuStreamToken token) noexcept;
++MLX_API void block_cpu_stream(CpuStreamToken token) noexcept;
++MLX_API std::optional<StreamProgress> cpu_stream_progress(Stream s) noexcept;
++
+ template <typename F>
+ void enqueue(const Stream& stream, F&& f) {
+   scheduler().enqueue(stream, std::forward<F>(f));
+ }
+ 
++template <typename F>
++void enqueue_counted(const Stream& stream, F&& f) {
++  scheduler().enqueue(stream, std::forward<F>(f), true);
++}
++
++inline int n_active_tasks() {
++  return scheduler().n_active_tasks();
++}
++
+ inline void notify_new_task(const Stream& stream) {
+   scheduler().notify_new_task(stream);
+ }
+diff --git a/tests/completion_tests.cpp b/tests/completion_tests.cpp
+index 9403a61..c52d4b1 100644
+--- a/tests/completion_tests.cpp
++++ b/tests/completion_tests.cpp
+@@ -1,6 +1,7 @@
+ // Copyright © 2026 Apple Inc.
+ 
+ #include "doctest/doctest.h"
++#include <optional>
+ 
+ #include "mlx/event.h"
+ #include "mlx/mlx.h"
+@@ -90,17 +91,25 @@ TEST_CASE("test timed completion retains asynchronous CPU failures") {
+   });
+ 
+   auto output = add(array(1.0f), array(2.0f), stream);
+-  auto completion = async_eval_with_timing({output}, stream);
++  // The worker may fail before cold stream admission, or after submission.
++  // Both outcomes must retain the same failure; no successful result is valid.
++  std::optional<Completion> completion;
++  try {
++    completion.emplace(async_eval_with_timing({output}, stream));
++  } catch (const std::runtime_error& error) {
++    CHECK(std::string(error.what()) == "timed asynchronous producer failure");
++    return;
++  }
+   CHECK_THROWS_WITH_AS(
+-      completion.elapsed_seconds(),
++      completion->elapsed_seconds(),
+       "timed asynchronous producer failure",
+       std::runtime_error);
+   CHECK_THROWS_WITH_AS(
+-      completion.elapsed_seconds(),
++      completion->elapsed_seconds(),
+       "timed asynchronous producer failure",
+       std::runtime_error);
+   CHECK_THROWS_WITH_AS(
+-      completion.try_elapsed_seconds(),
++      completion->try_elapsed_seconds(),
+       "timed asynchronous producer failure",
+       std::runtime_error);
+ }
 diff --git a/tests/scheduler_recovery_tests.cpp b/tests/scheduler_recovery_tests.cpp
 new file mode 100644
-index 00000000..21fdaeaf
+index 0000000..21fdaea
 --- /dev/null
 +++ b/tests/scheduler_recovery_tests.cpp
 @@ -0,0 +1,193 @@
@@ -642,45 +710,3 @@ index 00000000..21fdaeaf
 +  CHECK(scheduler::n_active_tasks() == baseline);
 +  scheduler::block_cpu_stream(token);
 +}
-diff --git a/tests/completion_tests.cpp b/tests/completion_tests.cpp
-index 9403a617..c52d4b1c 100644
---- a/tests/completion_tests.cpp
-+++ b/tests/completion_tests.cpp
-@@ -1,6 +1,7 @@
- // Copyright © 2026 Apple Inc.
- 
- #include "doctest/doctest.h"
-+#include <optional>
- 
- #include "mlx/event.h"
- #include "mlx/mlx.h"
-@@ -90,17 +91,25 @@ TEST_CASE("test timed completion retains asynchronous CPU failures") {
-   });
- 
-   auto output = add(array(1.0f), array(2.0f), stream);
--  auto completion = async_eval_with_timing({output}, stream);
-+  // The worker may fail before cold stream admission, or after submission.
-+  // Both outcomes must retain the same failure; no successful result is valid.
-+  std::optional<Completion> completion;
-+  try {
-+    completion.emplace(async_eval_with_timing({output}, stream));
-+  } catch (const std::runtime_error& error) {
-+    CHECK(std::string(error.what()) == "timed asynchronous producer failure");
-+    return;
-+  }
-   CHECK_THROWS_WITH_AS(
--      completion.elapsed_seconds(),
-+      completion->elapsed_seconds(),
-       "timed asynchronous producer failure",
-       std::runtime_error);
-   CHECK_THROWS_WITH_AS(
--      completion.elapsed_seconds(),
-+      completion->elapsed_seconds(),
-       "timed asynchronous producer failure",
-       std::runtime_error);
-   CHECK_THROWS_WITH_AS(
--      completion.try_elapsed_seconds(),
-+      completion->try_elapsed_seconds(),
-       "timed asynchronous producer failure",
-       std::runtime_error);
- }

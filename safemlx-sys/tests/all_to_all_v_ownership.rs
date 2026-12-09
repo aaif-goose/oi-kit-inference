@@ -29,7 +29,12 @@ fn all_to_all_v_retains_inputs_and_reports_validation_errors() {
             safemlx_sys::mlx_distributed_init(&mut group, false, c"ring".as_ptr()),
             0
         );
-        assert_eq!(safemlx_sys::mlx_distributed_group_size(group), 1);
+        let mut size = 0;
+        assert_eq!(
+            safemlx_sys::mlx_distributed_group_get_size(&mut size, group),
+            0
+        );
+        assert_eq!(size, 1);
         let stream = safemlx_sys::mlx_default_cpu_stream_new();
         let mut stream_device = safemlx_sys::mlx_device_new();
         assert_eq!(

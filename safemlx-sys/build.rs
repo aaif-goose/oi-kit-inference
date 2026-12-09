@@ -581,6 +581,9 @@ fn build_and_link_mlx_c(out_path: &Path) {
         println!("cargo:rustc-link-lib=dylib=compression");
         println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=QuartzCore");
+        if target_os == "macos" {
+            println!("cargo:rustc-link-lib=framework=IOKit");
+        }
     }
 
     if is_apple {
@@ -611,10 +614,12 @@ fn generate_bindings(out_path: PathBuf) {
         .header("src/mlx-c/mlx/c/fast.h")
         .header("src/mlx-c/mlx/c/linalg.h")
         .header("src/mlx-c/mlx/c/error.h")
+        .header("src/mlx-c/mlx/c/private/extensions.h")
         .header("src/mlx-c/mlx/c/transforms_impl.h")
         .clang_arg("-Isrc/mlx-c")
         .allowlist_function("^mlx_.*")
-        .allowlist_function("^_mlx_array_is_available$")
+        .allowlist_function("^_mlx_array_.*")
+        .allowlist_function("^_mlx_prefix_append_group$")
         .blocklist_function("^mlx_export_to_dot$")
         .blocklist_function("^mlx_print_graph$")
         .allowlist_type("^mlx_.*")

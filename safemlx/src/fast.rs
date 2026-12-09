@@ -1014,6 +1014,7 @@ pub fn scaled_dot_product_attention<'a>(
                 .into()
                 .map(|a| a.as_ptr())
                 .unwrap_or(safemlx_sys::mlx_array_new()),
+            false,
             stream.as_ref().as_ptr(),
         )
     })

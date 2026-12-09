@@ -1,7 +1,30 @@
+diff --git a/mlx/allocator.h b/mlx/allocator.h
+index b25b454..f590484 100644
+--- a/mlx/allocator.h
++++ b/mlx/allocator.h
+@@ -23,7 +23,7 @@ class Data;
+ 
+ namespace mlx::core::cu {
+ class CommandEncoder;
+-allocator::Data malloc_async(size_t size, CommandEncoder& encoder);
++allocator::Data malloc_async(size_t size, CommandEncoder& encoder, bool require_device = false);
+ } // namespace mlx::core::cu
+ 
+ namespace mlx::core::allocator {
+@@ -184,7 +184,7 @@ class Data {
+ 
+   explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
+   friend Data malloc(size_t size);
+-  friend Data cu::malloc_async(size_t size, cu::CommandEncoder& encoder);
++  friend Data cu::malloc_async(size_t size, cu::CommandEncoder& encoder, bool require_device);
+ };
+ 
+ inline Data malloc(size_t size) {
 diff --git a/mlx/backend/cuda/allocator.cpp b/mlx/backend/cuda/allocator.cpp
+index 6ad01b0..ce80371 100644
 --- a/mlx/backend/cuda/allocator.cpp
 +++ b/mlx/backend/cuda/allocator.cpp
-@@ -184,7 +184,8 @@
+@@ -185,7 +185,8 @@ CudaAllocator::CudaAllocator()
  }
  
  Buffer
@@ -11,7 +34,7 @@ diff --git a/mlx/backend/cuda/allocator.cpp b/mlx/backend/cuda/allocator.cpp
    if (size == 0) {
      return Buffer{new CudaBuffer{nullptr, 0, -1}};
    }
-@@ -197,13 +198,19 @@
+@@ -198,13 +199,19 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
      size = page_size * ((size + page_size - 1) / page_size);
    }
  
@@ -31,8 +54,8 @@ diff --git a/mlx/backend/cuda/allocator.cpp b/mlx/backend/cuda/allocator.cpp
 +  }
    if (!buf) {
      // If we have a lot of memory pressure try to reclaim memory from the cache.
-     int64_t mem_to_free =
-@@ -213,7 +220,7 @@
+     auto cache_size = buffer_cache_.cache_size();
+@@ -218,7 +225,7 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
      }
  
      // Try the scalar pool first
@@ -41,10 +64,24 @@ diff --git a/mlx/backend/cuda/allocator.cpp b/mlx/backend/cuda/allocator.cpp
        buf = scalar_pool_.malloc();
      }
      lock.unlock();
+@@ -509,10 +516,10 @@ CudaAllocator& allocator() {
+   return *allocator_;
+ }
+ 
+-allocator::Data malloc_async(size_t size, CommandEncoder& encoder) {
++allocator::Data malloc_async(size_t size, CommandEncoder& encoder, bool require_device) {
+   return allocator::Data(
+       allocator().malloc_async(
+-          size, encoder.device().cuda_device(), encoder.stream()));
++          size, encoder.device().cuda_device(), encoder.stream(), require_device));
+ }
+ 
+ } // namespace cu
 diff --git a/mlx/backend/cuda/allocator.h b/mlx/backend/cuda/allocator.h
+index b11f224..30edf5f 100644
 --- a/mlx/backend/cuda/allocator.h
 +++ b/mlx/backend/cuda/allocator.h
-@@ -51,7 +51,8 @@
+@@ -51,7 +51,8 @@ class SmallSizePool {
  class CudaAllocator : public allocator::Allocator {
   public:
    Buffer malloc(size_t size) override;
@@ -54,10 +91,19 @@ diff --git a/mlx/backend/cuda/allocator.h b/mlx/backend/cuda/allocator.h
    void free(Buffer buffer) override;
    size_t size(Buffer buffer) const override;
    Buffer malloc_host_transfer(
+@@ -107,6 +108,6 @@ class CudaAllocator : public allocator::Allocator {
+ 
+ CudaAllocator& allocator();
+ 
+-allocator::Data malloc_async(size_t size, CommandEncoder& encoder);
++allocator::Data malloc_async(size_t size, CommandEncoder& encoder, bool require_device);
+ 
+ } // namespace mlx::core::cu
 diff --git a/mlx/backend/cuda/device.cpp b/mlx/backend/cuda/device.cpp
+index 49c0f06..bb984e2 100644
 --- a/mlx/backend/cuda/device.cpp
 +++ b/mlx/backend/cuda/device.cpp
-@@ -50,6 +50,10 @@
+@@ -53,6 +53,10 @@ Device::Device(int device) : device_(device) {
        &host_native_atomic_, cudaDevAttrHostNativeAtomicSupported, device_));
    CHECK_CUDA_ERROR(cudaDeviceGetAttribute(
        &managed_memory_, cudaDevAttrManagedMemory, device_));
@@ -69,9 +115,10 @@ diff --git a/mlx/backend/cuda/device.cpp b/mlx/backend/cuda/device.cpp
        &memory_pools_, cudaDevAttrMemoryPoolsSupported, device_));
  }
 diff --git a/mlx/backend/cuda/device.h b/mlx/backend/cuda/device.h
+index d0c5f14..33ccc2d 100644
 --- a/mlx/backend/cuda/device.h
 +++ b/mlx/backend/cuda/device.h
-@@ -216,6 +216,9 @@
+@@ -226,6 +226,9 @@ class MLX_API Device {
    bool managed_memory() const {
      return managed_memory_ == 1;
    }
@@ -81,7 +128,7 @@ diff --git a/mlx/backend/cuda/device.h b/mlx/backend/cuda/device.h
    bool memory_pools() const {
      return memory_pools_ == 1;
    }
-@@ -228,6 +231,8 @@
+@@ -238,6 +241,8 @@ class MLX_API Device {
    int host_native_atomic_;
    int managed_memory_;
    int memory_pools_;
@@ -91,6 +138,7 @@ diff --git a/mlx/backend/cuda/device.h b/mlx/backend/cuda/device.h
  };
  
 diff --git a/mlx/backend/cuda/host_transfer.cpp b/mlx/backend/cuda/host_transfer.cpp
+index a61b221..e705a00 100644
 --- a/mlx/backend/cuda/host_transfer.cpp
 +++ b/mlx/backend/cuda/host_transfer.cpp
 @@ -3,6 +3,8 @@
@@ -102,7 +150,7 @@ diff --git a/mlx/backend/cuda/host_transfer.cpp b/mlx/backend/cuda/host_transfer
  #include "mlx/backend/cuda/device.h"
  #include "mlx/backend/cuda/utils.h"
  
-@@ -23,13 +25,47 @@
+@@ -23,13 +25,45 @@ void copy_bytes(const array& input, array& output, const Stream& stream) {
  
  } // namespace
  
@@ -128,13 +176,12 @@ diff --git a/mlx/backend/cuda/host_transfer.cpp b/mlx/backend/cuda/host_transfer
 +    return;
 +  }
 +  const bool contiguous = input.flags().contiguous && input.data_size() == input.size();
-+  auto storage = cu::allocator().malloc_async(
-+      output.nbytes(), device.cuda_device(), encoder.stream(), true);
++  auto storage = cu::malloc_async(output.nbytes(), encoder, true);
 +  if (contiguous) {
-+    output.set_data(storage, input.data_size(), input.strides(), input.flags());
++    output.set_data(std::move(storage), input.data_size(), input.strides(), input.flags());
 +    copy_bytes(input, output, stream);
 +  } else {
-+    output.set_data(storage);
++    output.set_data(std::move(storage));
 +    copy_gpu_inplace(input, output, CopyType::General, stream);
 +  }
 +}
@@ -146,12 +193,12 @@ diff --git a/mlx/backend/cuda/host_transfer.cpp b/mlx/backend/cuda/host_transfer
  void copy_host_to_gpu(const array& input, array& output, const Stream& stream) {
    auto& encoder = cu::get_command_encoder(stream);
 -  output.set_data(cu::malloc_async(output.nbytes(), encoder));
-+  output.set_data(cu::allocator().malloc_async(
-+      output.nbytes(), encoder.device().cuda_device(), encoder.stream(), true));
++  output.set_data(cu::malloc_async(output.nbytes(), encoder, true));
    copy_bytes(input, output, stream);
  }
  
 diff --git a/mlx/backend/gpu/host_transfer.h b/mlx/backend/gpu/host_transfer.h
+index 3c581eb..b7ed943 100644
 --- a/mlx/backend/gpu/host_transfer.h
 +++ b/mlx/backend/gpu/host_transfer.h
 @@ -6,6 +6,8 @@
@@ -164,39 +211,42 @@ diff --git a/mlx/backend/gpu/host_transfer.h b/mlx/backend/gpu/host_transfer.h
  void copy_host_to_gpu(const array& input, array& output, const Stream& stream);
  
 diff --git a/mlx/backend/gpu/primitives.cpp b/mlx/backend/gpu/primitives.cpp
+index a4463c7..584c81b 100644
 --- a/mlx/backend/gpu/primitives.cpp
 +++ b/mlx/backend/gpu/primitives.cpp
-@@ -65,6 +65,11 @@
- void Copy::eval_gpu(const std::vector<array>& inputs, array& out) {
-   MLX_PROFILER_RANGE("Copy::eval_gpu");
+@@ -77,6 +77,11 @@ void Copy::eval_gpu(const std::vector<array>& inputs, array& out) {
    eval(inputs, out);
-+}
-+
+ }
+ 
 +void EnsureDeviceStorage::eval_gpu(const std::vector<array>& inputs, array& out) {
 +  MLX_PROFILER_RANGE("EnsureDeviceStorage::eval_gpu");
 +  ensure_gpu_storage(inputs[0], out, stream());
- }
- 
++}
++
  void CopyToHostTransfer::eval_gpu(
+     const std::vector<array>& inputs,
+     array& out) {
 diff --git a/mlx/backend/metal/host_transfer.cpp b/mlx/backend/metal/host_transfer.cpp
+index 97f3dbb..381dc76 100644
 --- a/mlx/backend/metal/host_transfer.cpp
 +++ b/mlx/backend/metal/host_transfer.cpp
-@@ -6,6 +6,11 @@
- #include "mlx/backend/gpu/copy.h"
+@@ -7,6 +7,11 @@
  
  namespace mlx::core {
-+
+ 
 +void ensure_gpu_storage(const array& input, array& output, const Stream&) {
 +  // Apple CPU/Metal storage is shared. Preserve strides, aliases and allocation.
 +  output.copy_shared_buffer(input);
 +}
- 
++
  void copy_gpu_to_host(const array& input, array& output, const Stream& stream) {
    copy_gpu_inplace(input, output, CopyType::Vector, stream);
+ }
 diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index a64f910..4f96133 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -90,6 +90,7 @@
+@@ -101,6 +101,7 @@ NO_GPU(Conjugate)
  NO_GPU(Contiguous)
  NO_GPU(Convolution)
  NO_GPU(Copy)
@@ -205,26 +255,47 @@ diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.c
  NO_GPU(CopyFromHostTransfer)
  NO_GPU(Cos)
 diff --git a/mlx/host_transfer.cpp b/mlx/host_transfer.cpp
+index 7c9e8e0..f7e0625 100644
 --- a/mlx/host_transfer.cpp
 +++ b/mlx/host_transfer.cpp
-@@ -224,6 +224,13 @@
-       [owner = std::move(owner)](allocator::Buffer) mutable { owner.reset(); });
- }
- 
+@@ -219,9 +219,16 @@ void HostTransferBuffer::attach(array& destination) const {
+     throw std::runtime_error("[HostTransferBuffer::attach] Empty buffer.");
+   }
+   auto owner = storage_;
+-  destination.set_data(
++  destination.set_data(allocator::Data(
+       storage_->buffer(),
+-      [owner = std::move(owner)](allocator::Buffer) mutable { owner.reset(); });
++      [owner = std::move(owner)](allocator::Buffer) mutable { owner.reset(); }));
++}
++
 +array ensure_device_storage(array source, StreamOrDevice stream) {
 +  auto shape = source.shape();
 +  auto dtype = source.dtype();
 +  return array(std::move(shape), dtype,
 +      std::make_shared<EnsureDeviceStorage>(to_stream(stream)), {std::move(source)});
-+}
-+
+ }
+ 
  HostTransfer copy_to_host(
-     array source,
-     HostTransferPolicy policy,
+@@ -245,10 +252,9 @@ DeviceTransfer copy_from_host(
+     throw std::invalid_argument("[copy_from_host] Empty source buffer.");
+   }
+   auto input = array(
+-      source.storage_->buffer(),
+-      source.shape(),
+-      source.dtype(),
+-      [owner = source.storage_](allocator::Buffer) mutable { owner.reset(); });
++      allocator::Data(source.storage_->buffer(),
++                      [owner = source.storage_](allocator::Buffer) mutable { owner.reset(); }),
++      source.shape(), source.dtype());
+   auto output = array(
+       source.shape(),
+       source.dtype(),
 diff --git a/mlx/host_transfer.h b/mlx/host_transfer.h
+index df1859b..f191167 100644
 --- a/mlx/host_transfer.h
 +++ b/mlx/host_transfer.h
-@@ -106,6 +106,12 @@
+@@ -106,6 +106,12 @@ struct MLX_API DeviceTransfer {
    Completion completion;
  };
  
@@ -238,19 +309,20 @@ diff --git a/mlx/host_transfer.h b/mlx/host_transfer.h
  MLX_API HostTransfer copy_to_host(
      array source,
 diff --git a/mlx/primitives.h b/mlx/primitives.h
+index a6433eb..c4b77b5 100644
 --- a/mlx/primitives.h
 +++ b/mlx/primitives.h
-@@ -803,6 +803,13 @@
- 
-  private:
+@@ -805,6 +805,13 @@ class Copy : public UnaryPrimitive {
    void eval(const std::vector<array>& inputs, array& out);
-+};
-+
+ };
+ 
 +class EnsureDeviceStorage : public Copy {
 + public:
 +  explicit EnsureDeviceStorage(Stream stream) : Copy(stream) {}
 +  void eval_gpu(const std::vector<array>& inputs, array& out) override;
 +  DEFINE_NAME(EnsureDeviceStorage)
- };
- 
++};
++
  class CopyToHostTransfer : public UnaryPrimitive {
+  public:
+   CopyToHostTransfer(Stream stream, HostTransferBuffer buffer)

@@ -1,7 +1,23 @@
+diff --git a/mlx/backend/cuda/eval.cpp b/mlx/backend/cuda/eval.cpp
+index 9577620..0d69467 100644
+--- a/mlx/backend/cuda/eval.cpp
++++ b/mlx/backend/cuda/eval.cpp
+@@ -67,7 +67,9 @@ void new_thread_unsafe_stream(Stream s) {
+   }
+ }
+ 
+-void eval(array& arr) {
++uint64_t encoding_commit_deferrals() noexcept { return 0; }
++
++void eval(array& arr, bool) {
+   nvtx3::scoped_range r("gpu::eval");
+   // Ensure CUDA context is active on this thread. Required when MLX is called
+   // from threads that have not yet established a CUDA context (e.g. thread
 diff --git a/mlx/backend/gpu/eval.h b/mlx/backend/gpu/eval.h
+index e482b9a..31caaeb 100644
 --- a/mlx/backend/gpu/eval.h
 +++ b/mlx/backend/gpu/eval.h
-@@ -27,7 +27,16 @@
+@@ -27,7 +27,16 @@ void progress_submission_stream(const SubmissionToken&) noexcept;
  void init();
  void new_stream(Stream s);
  void new_thread_unsafe_stream(Stream s);
@@ -19,38 +35,43 @@ diff --git a/mlx/backend/gpu/eval.h b/mlx/backend/gpu/eval.h
  void finalize(Stream s);
  void synchronize(Stream s);
  void clear_streams();
-diff --git a/mlx/backend/no_gpu/eval.cpp b/mlx/backend/no_gpu/eval.cpp
---- a/mlx/backend/no_gpu/eval.cpp
-+++ b/mlx/backend/no_gpu/eval.cpp
-@@ -28,7 +28,9 @@
-       "[new_thread_unsafe_stream] Cannot make gpu stream without gpu backend.");
+diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
+index 57670e3..877dfea 100644
+--- a/mlx/backend/metal/device.cpp
++++ b/mlx/backend/metal/device.cpp
+@@ -641,6 +641,15 @@ bool CommandEncoder::needs_commit() const {
+   return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
  }
  
--void eval(array&) {
-+uint64_t encoding_commit_deferrals() noexcept { return 0; }
++bool CommandEncoder::can_defer_commit() const {
++  // A short continuation can delay the heuristic, within a fixed margin.
++  auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
++  max_ops = env::max_ops_per_buffer(max_ops);
++  max_mb = env::max_mb_per_buffer(max_mb);
++  return buffer_ops_ <= int64_t(max_ops) + 16 &&
++      (buffer_sizes_ >> 20) <= size_t(std::max(0, max_mb)) + 16;
++}
 +
-+void eval(array&, bool) {
-   throw std::runtime_error("[gpu::eval] GPU backend is not available");
- }
- 
-diff --git a/mlx/backend/cuda/eval.cpp b/mlx/backend/cuda/eval.cpp
---- a/mlx/backend/cuda/eval.cpp
-+++ b/mlx/backend/cuda/eval.cpp
-@@ -67,7 +67,9 @@
-   }
- }
- 
--void eval(array& arr) {
-+uint64_t encoding_commit_deferrals() noexcept { return 0; }
-+
-+void eval(array& arr, bool) {
-   nvtx3::scoped_range r("gpu::eval");
-   // Ensure CUDA context is active on this thread. Required when MLX is called
-   // from threads that have not yet established a CUDA context (e.g. thread
+ void CommandEncoder::record_submission() {
+   submission_state_->check_admission();
+   if (!receipt_->active) {
+diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
+index de6ca91..36dcf94 100644
+--- a/mlx/backend/metal/device.h
++++ b/mlx/backend/metal/device.h
+@@ -106,6 +106,7 @@ class MLX_API CommandEncoder {
+   void wait_event(Event event, uint64_t value);
+   void signal_event(Event event, uint64_t value);
+   bool needs_commit() const;
++  bool can_defer_commit() const;
+   void commit(std::function<void()> completion = nullptr);
+   void synchronize();
+ #ifndef NDEBUG
 diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
+index 70d45da..f1a87f9 100644
 --- a/mlx/backend/metal/eval.cpp
 +++ b/mlx/backend/metal/eval.cpp
-@@ -54,7 +54,12 @@
+@@ -54,7 +54,12 @@ void new_thread_unsafe_stream(Stream s) {
    }
  }
  
@@ -64,9 +85,9 @@ diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
    auto pool = metal::new_scoped_memory_pool();
    auto s = arr.primitive().stream();
    auto& encoder = metal::get_command_encoder(s);
-@@ -85,7 +90,10 @@
-     buffers.erase(it);
-   }
+@@ -89,7 +94,10 @@ void eval(array& arr) {
+   encoder.verify_graph(arr.primitive().name(), arr.inputs(), outputs);
+ #endif
  
 -  if (encoder.needs_commit()) {
 +  const bool ready_to_commit = encoder.needs_commit();
@@ -76,38 +97,26 @@ diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
      encoder.end_encoding();
      auto counted = std::make_shared<std::atomic<bool>>(false);
      encoder.add_completed_handler(
-diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
---- a/mlx/backend/metal/device.h
-+++ b/mlx/backend/metal/device.h
-@@ -100,6 +100,7 @@
-   void wait_event(Event event, uint64_t value);
-   void signal_event(Event event, uint64_t value);
-   bool needs_commit() const;
-+  bool can_defer_commit() const;
-   void commit(std::function<void()> completion = nullptr);
-   void synchronize();
-   void record_submission();
-diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
---- a/mlx/backend/metal/device.cpp
-+++ b/mlx/backend/metal/device.cpp
-@@ -593,6 +593,13 @@
- bool CommandEncoder::needs_commit() const {
-   auto [max_ops, max_mb] = device_.get_max_ops_mb_per_buffer();
-   return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
-+}
-+
-+bool CommandEncoder::can_defer_commit() const {
-+  // A short continuation can delay the heuristic, within a fixed margin.
-+  const auto [max_ops, max_mb] = device_.get_max_ops_mb_per_buffer();
-+  return buffer_ops_ <= int64_t(max_ops) + 16 &&
-+      (buffer_sizes_ >> 20) <= size_t(std::max(0, max_mb)) + 16;
+diff --git a/mlx/backend/no_gpu/eval.cpp b/mlx/backend/no_gpu/eval.cpp
+index 4062b39..926778d 100644
+--- a/mlx/backend/no_gpu/eval.cpp
++++ b/mlx/backend/no_gpu/eval.cpp
+@@ -28,7 +28,9 @@ void new_thread_unsafe_stream(Stream) {
+       "[new_thread_unsafe_stream] Cannot make gpu stream without gpu backend.");
  }
  
- void CommandEncoder::record_submission() {
+-void eval(array&) {
++uint64_t encoding_commit_deferrals() noexcept { return 0; }
++
++void eval(array&, bool) {
+   throw std::runtime_error("[gpu::eval] GPU backend is not available");
+ }
+ 
 diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
+index 3d6e0eb..17bf280 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -331,6 +331,32 @@
+@@ -388,6 +388,41 @@ array eval_impl(
    }
    recovery->reserve_outputs(output_count);
  
@@ -149,7 +158,7 @@ diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
    std::set<Stream> open_streams;
    if (timer) {
      recovery->prepare_stream(timer->stream());
-@@ -376,7 +402,7 @@
+@@ -433,7 +468,7 @@ array eval_impl(
  
      recovery->begin_primitive();
      if (arr.primitive().device() == Device::gpu) {

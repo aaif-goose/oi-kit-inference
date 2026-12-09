@@ -36,10 +36,10 @@ index eb45d64..ec08899 100644
        scheduler::enqueue(stream_, std::move(task));
      }
 diff --git a/mlx/backend/cuda/event.cu b/mlx/backend/cuda/event.cu
-index bcea005..a992f82 100644
+index aef5096..a992f82 100644
 --- a/mlx/backend/cuda/event.cu
 +++ b/mlx/backend/cuda/event.cu
-@@ -327,84 +327,82 @@ void EventImpl::ensure_created(Stream s, uint64_t signal_value) {
+@@ -327,85 +327,82 @@ void EventImpl::ensure_created(Stream s, uint64_t signal_value) {
  ///////////////////////////////////////////////////////////////////////////////
  
  Event::Event(Stream s) : stream_(s) {
@@ -66,12 +66,14 @@ index bcea005..a992f82 100644
    } else {
 -    event.atomic->wait(value());
 +    event->atomic->wait(value());
-   }
-   CHECK_CUDA_ERROR(cudaPeekAtLastError());
--  check_error();
++  }
++  CHECK_CUDA_ERROR(cudaPeekAtLastError());
 +  if (auto error = std::atomic_load(&event->error)) {
 +    throw std::runtime_error(*error);
-+  }
+   }
+-  // Check for errors during kernel execution and reset the error state.
+-  CHECK_CUDA_ERROR(cudaGetLastError());
+-  check_error();
  }
  
 -void Event::wait(Stream s) {
@@ -544,15 +546,13 @@ index cf2d5cc..2b6a302 100644
    // since the event is not yet valid
    Stream stream_{0, Device::cpu};
 diff --git a/mlx/scheduler.cpp b/mlx/scheduler.cpp
-index 572e236..c6de4d3 100644
+index ee7e740..1af5156 100644
 --- a/mlx/scheduler.cpp
 +++ b/mlx/scheduler.cpp
-@@ -1,12 +1,8 @@
- // Copyright © 2023-2026 Apple Inc.
+@@ -4,10 +4,9 @@
+ #include <thread>
  
--#include <future>
--#include <thread>
--
+ #include "mlx/allocator.h"
 +#include "mlx/scheduler.h"
  #include "mlx/backend/cpu/eval.h"
  #include "mlx/backend/gpu/eval.h"
@@ -561,7 +561,7 @@ index 572e236..c6de4d3 100644
  #include "mlx/utils.h"
  
  namespace mlx::core {
-@@ -17,7 +13,9 @@ void synchronize(Stream s) {
+@@ -20,7 +19,9 @@ void synchronize(Stream s) {
      std::future<void> f = p->get_future();
      scheduler::enqueue(s, [p = std::move(p)]() { p->set_value(); });
      f.wait();
@@ -572,7 +572,7 @@ index 572e236..c6de4d3 100644
    } else {
      gpu::synchronize(s);
    }
-@@ -32,65 +30,12 @@ void synchronize() {
+@@ -35,65 +36,12 @@ void synchronize() {
  }
  
  void clear_streams() {
@@ -635,10 +635,10 @@ index 572e236..c6de4d3 100644
 -  }
 -};
 -
- Scheduler::Scheduler() {
-   is_main_thread();
-   gpu::init();
-@@ -99,66 +44,51 @@ Scheduler::Scheduler() {
+ void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
+   int n = n_active_tasks_.load();
+   if (n <= MAX_ACTIVE_TASKS && !(n > 0 && allocator::over_memory_limit())) {
+@@ -123,66 +71,51 @@ Scheduler::Scheduler() {
  Scheduler::~Scheduler() = default;
  
  void Scheduler::enqueue(Stream s, std::function<void()> task) {
@@ -743,15 +743,16 @@ index 572e236..c6de4d3 100644
  
  // Leak the scheduler singleton on all platforms. During static destruction,
 diff --git a/mlx/scheduler.h b/mlx/scheduler.h
-index 7bce5a9..fe82b25 100644
+index 5c1a71b..04758a1 100644
 --- a/mlx/scheduler.h
 +++ b/mlx/scheduler.h
-@@ -3,19 +3,67 @@
+@@ -3,20 +3,68 @@
  #pragma once
  
  #include <atomic>
 +#include <future>
  #include <queue>
+ #include <set>
  #include <shared_mutex>
 +#include <string>
 +#include <thread>
@@ -816,7 +817,7 @@ index 7bce5a9..fe82b25 100644
  
  class MLX_API Scheduler {
   public:
-@@ -29,9 +77,10 @@ class MLX_API Scheduler {
+@@ -30,9 +78,10 @@ class MLX_API Scheduler {
    Scheduler& operator=(Scheduler&&) = delete;
  
    void enqueue(Stream s, std::function<void()> task);
@@ -829,18 +830,16 @@ index 7bce5a9..fe82b25 100644
 +  std::shared_ptr<std::string> take_stream_error(const Stream& stream);
  
    void notify_new_task(const Stream& stream) {
-     {
-@@ -66,36 +115,19 @@ class MLX_API Scheduler {
+     n_active_tasks_.fetch_add(1);
+@@ -50,34 +99,18 @@ class MLX_API Scheduler {
   private:
    friend Stream mlx::core::new_stream(Device d);
  
 -  StreamThread& get_thread(Stream s);
 -
-   int n_active_tasks_{0};
+   std::atomic<int> n_active_tasks_{0};
    std::unordered_map<int, std::unique_ptr<StreamThread>> threads_;
    std::shared_mutex threads_mtx_;
-   std::condition_variable completion_cv;
--  std::mutex mtx;
 +  mutable std::mutex mtx;
 +  std::unordered_map<int, std::shared_ptr<std::string>> stream_errors_;
  };
@@ -870,9 +869,9 @@ index 7bce5a9..fe82b25 100644
 +  scheduler().enqueue(stream, std::forward<F>(f));
  }
  
- inline int n_active_tasks() {
-@@ -114,4 +146,12 @@ inline void wait_for_one() {
-   scheduler().wait_for_one();
+ inline void notify_new_task(const Stream& stream) {
+@@ -92,4 +125,12 @@ inline void wait_for_capacity(const std::set<Stream>& open_streams) {
+   scheduler().wait_for_capacity(open_streams);
  }
  
 +inline std::shared_ptr<std::string> stream_error(const Stream& stream) {
@@ -885,10 +884,10 @@ index 7bce5a9..fe82b25 100644
 +
  } // namespace mlx::core::scheduler
 diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
-index 77d81e1..053f8b4 100644
+index d5d1ef5..be3da26 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -11,6 +11,7 @@
+@@ -13,6 +13,7 @@
  
  #include "mlx/backend/cpu/eval.h"
  #include "mlx/backend/gpu/eval.h"
@@ -896,7 +895,7 @@ index 77d81e1..053f8b4 100644
  #include "mlx/fence.h"
  #include "mlx/memory.h"
  #include "mlx/ops.h"
-@@ -86,6 +87,8 @@ array eval_impl(std::vector<array> outputs, bool async) {
+@@ -143,6 +144,8 @@ array eval_impl(std::vector<array> outputs, bool async) {
      for (auto& o : outputs) {
        if (o.status() == array::Status::unscheduled && o.has_primitive()) {
          return o.primitive().stream();
@@ -905,7 +904,7 @@ index 77d81e1..053f8b4 100644
        }
      }
      return default_stream(default_device());
-@@ -369,6 +372,65 @@ void async_eval(std::vector<array> outputs) {
+@@ -428,6 +431,65 @@ void async_eval(std::vector<array> outputs) {
    eval_impl(std::move(outputs), true);
  }
  
@@ -999,13 +998,13 @@ index 1848be7..896ff59 100644
  void async_eval(Arrays&&... outputs) {
    async_eval(std::vector<array>{std::forward<Arrays>(outputs)...});
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index aa0d901..c2c138d 100644
+index 7005b11..6f57d2e 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -29,6 +29,7 @@ target_sources(
-           autograd_tests.cpp
+@@ -40,6 +40,7 @@ target_sources(
            blas_tests.cpp
            compile_tests.cpp
+           config_tests.cpp
 +          completion_tests.cpp
            custom_vjp_tests.cpp
            creations_tests.cpp

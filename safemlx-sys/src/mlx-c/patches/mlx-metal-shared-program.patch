@@ -1,104 +1,125 @@
-diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
---- a/mlx/fast_primitives.h
-+++ b/mlx/fast_primitives.h
-@@ -480,9 +480,45 @@
-       bool is_precompiled,
-       int shared_memory,
-       CompileOptions::Data compile_options = {})
-+      : CustomKernel(
-+            stream,
-+            std::make_shared<const Program>(std::move(name), std::move(source)),
-+            grid,
-+            threadgroup,
-+            std::move(shape_infos),
-+            ensure_row_contiguous,
-+            init_value,
-+            std::move(scalar_arguments),
-+            is_precompiled,
-+            shared_memory,
-+            compile_options) {}
+diff --git a/mlx/backend/common/custom_kernel.cpp b/mlx/backend/common/custom_kernel.cpp
+index 8d80ce1..a018855 100644
+--- a/mlx/backend/common/custom_kernel.cpp
++++ b/mlx/backend/common/custom_kernel.cpp
+@@ -331,7 +331,7 @@ CustomKernelFunction metal_kernel(
+       kernel_name += get_type_string(dtype);
+     }
+ 
+-    const auto& [kernel_source, source_hash] = cache->get(kernel_name, [&] {
++    auto program = cache->get(kernel_name, [&] {
+       std::string kernel_source = write_signature(
+           kernel_name,
+           header,
+@@ -361,7 +361,7 @@ CustomKernelFunction metal_kernel(
+     if (verbose) {
+       std::cout << "Generated source code for `" << name << "`:" << std::endl
+                 << "```" << std::endl
+-                << kernel_source << std::endl
++                << program->source << std::endl
+                 << "```" << std::endl;
+     }
+ 
+@@ -370,9 +370,7 @@ CustomKernelFunction metal_kernel(
+         std::move(output_dtypes),
+         std::make_shared<CustomKernel>(
+             s,
+-            std::move(kernel_name),
+-            kernel_source,
+-            source_hash,
++            std::move(program),
+             grid,
+             threadgroup,
+             shape_infos,
+diff --git a/mlx/backend/common/custom_kernel.h b/mlx/backend/common/custom_kernel.h
+index da60575..7178f59 100644
+--- a/mlx/backend/common/custom_kernel.h
++++ b/mlx/backend/common/custom_kernel.h
+@@ -2,6 +2,7 @@
+ 
+ #pragma once
+ 
++#include <memory>
+ #include <mutex>
+ #include <unordered_map>
+ #include <variant>
+@@ -36,10 +37,16 @@ struct CompileOptions {
+ std::string template_arguments_hash(
+     const std::vector<std::pair<std::string, TemplateArg>>& template_args);
+ 
++struct GeneratedProgram {
++  std::string name;
++  std::string source;
++  size_t hash;
++};
 +
-+  // Launch geometry and tensor bindings belong to each primitive.
-+  struct Program {
-+    Program(std::string name, std::string source)
-+        : name(std::move(name)),
-+          source(std::move(source)),
-+          hash(std::hash<std::string>{}(this->source)) {}
-+
-+    std::string name;
-+    std::string source;
-+    size_t hash;
-+  };
-+
-+  CustomKernel(
-+      Stream stream,
-+      std::shared_ptr<const Program> program,
-+      std::tuple<int, int, int> grid,
-+      std::tuple<int, int, int> threadgroup,
-+      std::vector<std::tuple<bool, bool, bool>> shape_infos,
-+      bool ensure_row_contiguous,
-+      std::optional<float> init_value,
-+      std::vector<ScalarArg> scalar_arguments,
-+      bool is_precompiled,
-+      int shared_memory,
-+      CompileOptions::Data compile_options)
-       : Primitive(stream),
--        name_(std::move(name)),
--        source_(std::move(source)),
-+        program_(std::move(program)),
-         grid_(grid),
-         threadgroup_(threadgroup),
-         shape_infos_(std::move(shape_infos)),
-@@ -507,8 +543,8 @@
-   DEFINE_NAME(CustomKernel);
-   auto state() const {
-     return std::make_tuple(
--        name_,
--        source_,
-+        program_->name,
-+        program_->source,
-         grid_,
-         threadgroup_,
-         shape_infos_,
-@@ -521,8 +557,7 @@
+ class GeneratedSourceCache {
+  public:
+   template <typename F>
+-  const auto& get(const std::string& name, F&& make) {
++  std::shared_ptr<const GeneratedProgram> get(const std::string& name, F&& make) {
+     std::lock_guard<std::mutex> lock(mutex_);
+     auto it = cache_.find(name);
+     if (it != cache_.end()) {
+@@ -47,13 +54,14 @@ class GeneratedSourceCache {
+     }
+     auto source = make();
+     auto hash = std::hash<std::string>{}(source);
+-    return cache_.emplace(name, std::make_pair(std::move(source), hash))
+-        .first->second;
++    auto program = std::make_shared<const GeneratedProgram>(name, std::move(source), hash);
++    cache_.emplace(name, program);
++    return program;
    }
  
   private:
--  std::string name_;
--  std::string source_;
-+  std::shared_ptr<const Program> program_;
-   std::tuple<int, int, int> grid_;
-   std::tuple<int, int, int> threadgroup_;
-   std::vector<std::tuple<bool, bool, bool>> shape_infos_;
-diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
---- a/mlx/backend/metal/custom_kernel.cpp
-+++ b/mlx/backend/metal/custom_kernel.cpp
-@@ -56,10 +56,10 @@
-   auto& d = metal::device(s.device);
+   std::mutex mutex_;
+-  std::unordered_map<std::string, std::pair<std::string, size_t>> cache_;
++  std::unordered_map<std::string, std::shared_ptr<const GeneratedProgram>> cache_;
+ };
  
-   std::string lib_name = fmt::format(
--      "{}_{:x}_{}", name_, std::hash<std::string>{}(source_), compile_options_);
-+      "{}_{:x}_{}", program_->name, program_->hash, compile_options_);
-   auto lib = d.get_library(
--      lib_name, compile_options_, [this] { return metal::utils() + source_; });
--  auto kernel = d.get_kernel(name_, lib);
-+      lib_name, compile_options_, [this] { return metal::utils() + program_->source; });
-+  auto kernel = d.get_kernel(program_->name, lib);
-   auto& compute_encoder = metal::get_command_encoder(s);
-   compute_encoder.set_compute_pipeline_state(kernel);
-   int index = 0;
+ } // namespace mlx::core::fast
 diff --git a/mlx/backend/cuda/custom_kernel.cpp b/mlx/backend/cuda/custom_kernel.cpp
+index c7c5658..f35c842 100644
 --- a/mlx/backend/cuda/custom_kernel.cpp
 +++ b/mlx/backend/cuda/custom_kernel.cpp
-@@ -309,15 +309,15 @@
+@@ -181,7 +181,7 @@ CustomKernelFunction cuda_kernel(
+     std::string kernel_name =
+         "custom_kernel_" + name + template_arguments_hash(template_args);
+ 
+-    const auto& [kernel_source, source_hash] = cache->get(kernel_name, [&] {
++    auto program = cache->get(kernel_name, [&] {
+       return build_kernel(
+           kernel_name,
+           header,
+@@ -198,7 +198,7 @@ CustomKernelFunction cuda_kernel(
+       std::cout << "Generated source code for `" << kernel_name
+                 << "`:" << std::endl
+                 << "```" << std::endl
+-                << kernel_source << std::endl
++                << program->source << std::endl
+                 << "```" << std::endl;
+     }
+ 
+@@ -207,9 +207,7 @@ CustomKernelFunction cuda_kernel(
+         std::move(output_dtypes),
+         std::make_shared<CustomKernel>(
+             s,
+-            std::move(kernel_name),
+-            kernel_source,
+-            source_hash,
++            std::move(program),
+             grid,
+             threadgroup,
+             shape_infos,
+@@ -293,14 +291,14 @@ void CustomKernel::eval_gpu(
  
    // Compile the custom kernel
    std::string kernel_name =
 -      (is_precompiled_) ? name_ : "mlx::core::cu::" + name_;
+-  std::string module_name = fmt::format("{}_{:x}", name_, source_hash_);
 +      (is_precompiled_) ? program_->name : "mlx::core::cu::" + program_->name;
-   std::string module_name =
--      fmt::format("{}_{:x}", name_, std::hash<std::string>{}(source_));
-+      fmt::format("{}_{:x}", program_->name, program_->hash);
++  std::string module_name = fmt::format("{}_{:x}", program_->name, program_->hash);
    cu::JitModule& mod = cu::get_jit_module(
        encoder.device(),
        module_name,
@@ -109,226 +130,79 @@ diff --git a/mlx/backend/cuda/custom_kernel.cpp b/mlx/backend/cuda/custom_kernel
        },
        false);
  
-diff --git a/mlx/backend/common/metal_kernel.cpp b/mlx/backend/common/metal_kernel.cpp
---- a/mlx/backend/common/metal_kernel.cpp
-+++ b/mlx/backend/common/metal_kernel.cpp
-@@ -1,6 +1,7 @@
- // Copyright © 2024 Apple Inc.
+diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
+index 33c3347..83dfcec 100644
+--- a/mlx/backend/metal/custom_kernel.cpp
++++ b/mlx/backend/metal/custom_kernel.cpp
+@@ -56,10 +56,10 @@ void CustomKernel::encode_gpu(
+   auto& d = metal::device(s.device);
  
- #include <iostream>
-+#include <mutex>
- #include <sstream>
- 
- #include "mlx/backend/common/compiled.h"
-@@ -16,6 +17,30 @@
- 
- // Inputs with fewer elements are passed in the constant address space
- constexpr int max_constant_array_size = 8;
+   std::string lib_name =
+-      fmt::format("{}_{:x}_{}", name_, source_hash_, compile_options_);
++      fmt::format("{}_{:x}_{}", program_->name, program_->hash, compile_options_);
+   auto lib = d.get_library(
+-      lib_name, compile_options_, [this] { return metal::utils() + source_; });
+-  auto kernel = d.get_kernel(name_, lib);
++      lib_name, compile_options_, [this] { return metal::utils() + program_->source; });
++  auto kernel = d.get_kernel(program_->name, lib);
+   auto& compute_encoder = metal::get_command_encoder(s);
+   compute_encoder.set_compute_pipeline_state(kernel);
+   int index = 0;
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 70bc07b..8e26172 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -520,10 +520,26 @@ class CustomKernel : public Primitive {
+       bool is_precompiled,
+       int shared_memory,
+       CompileOptions::Data compile_options = {})
++      : CustomKernel(stream, std::make_shared<const GeneratedProgram>(
++                                 std::move(name), std::move(source), source_hash),
++                     grid, threadgroup, std::move(shape_infos), ensure_row_contiguous,
++                     init_value, std::move(scalar_arguments), is_precompiled,
++                     shared_memory, compile_options) {}
 +
-+enum class MetalParameter { scalar, constant_pointer, device_pointer };
-+
-+auto input_parameter(const array& input) {
-+  if (input.ndim() == 0) {
-+    return MetalParameter::scalar;
-+  }
-+  return input.size() < max_constant_array_size
-+      ? MetalParameter::constant_pointer
-+      : MetalParameter::device_pointer;
-+}
-+
-+struct MetalSpecialization {
-+  std::vector<std::pair<Dtype, MetalParameter>> inputs;
-+  std::vector<Dtype> outputs;
-+  std::vector<std::pair<std::string, TemplateArg>> args;
-+  std::shared_ptr<const CustomKernel::Program> program;
-+};
-+
-+struct MetalProgramCache {
-+  std::mutex mutex;
-+  std::vector<MetalSpecialization> entries;
-+  size_t next = 0;
-+};
- 
- Stream resolve_metal_kernel_stream(StreamOrDevice s) {
-   if (metal::is_available()) {
-@@ -98,9 +123,9 @@
-     const auto& name = input_names[i];
-     const auto& arr = inputs[i];
-     auto dtype = get_type_string(arr.dtype());
--    std::string location =
--        arr.size() < max_constant_array_size ? "constant" : "device";
--    std::string ref = arr.ndim() == 0 ? "&" : "*";
-+    auto parameter = input_parameter(arr);
-+    std::string location = parameter == MetalParameter::device_pointer ? "device" : "constant";
-+    std::string ref = parameter == MetalParameter::scalar ? "&" : "*";
-     kernel_source += "  const ";
-     kernel_source += location;
-     kernel_source += " ";
-@@ -113,7 +138,7 @@
-     kernel_source += ")]],\n";
-     index++;
-     // Add input shape, strides and ndim if present in the source
--    if (arr.ndim() > 0) {
-+    if (parameter != MetalParameter::scalar) {
-       if (std::get<0>(shape_infos[i])) {
-         kernel_source +=
-             ("  const constant int* " + name + "_shape [[buffer(" +
-@@ -271,6 +296,7 @@
++  CustomKernel(
++      Stream stream,
++      std::shared_ptr<const GeneratedProgram> program,
++      std::tuple<int, int, int> grid,
++      std::tuple<int, int, int> threadgroup,
++      std::vector<std::tuple<bool, bool, bool>> shape_infos,
++      bool ensure_row_contiguous,
++      std::optional<float> init_value,
++      std::vector<ScalarArg> scalar_arguments,
++      bool is_precompiled,
++      int shared_memory,
++      CompileOptions::Data compile_options = {})
+       : Primitive(stream),
+-        name_(std::move(name)),
+-        source_(std::move(source)),
+-        source_hash_(source_hash),
++        program_(std::move(program)),
+         grid_(grid),
+         threadgroup_(threadgroup),
+         shape_infos_(std::move(shape_infos)),
+@@ -548,9 +564,9 @@ class CustomKernel : public Primitive {
+   DEFINE_NAME(CustomKernel);
+   auto state() const {
+     return std::make_tuple(
+-        name_,
+-        source_,
+-        source_hash_,
++        program_->name,
++        program_->source,
++        program_->hash,
+         grid_,
+         threadgroup_,
+         shape_infos_,
+@@ -563,9 +579,7 @@ class CustomKernel : public Primitive {
    }
  
-   return [=,
-+          cache = std::make_shared<MetalProgramCache>(),
-           shape_infos = std::move(shape_infos),
-           attributes = std::move(attributes)](
-              const std::vector<array>& inputs,
-@@ -298,60 +324,90 @@
- 
-     auto s = resolve_metal_kernel_stream(s_);
- 
--    std::string kernel_name = "custom_kernel_" + name;
--    std::string template_def = "";
--    if (!template_args.empty()) {
--      template_def = write_template(template_args);
--      auto template_hash = make_template_hash(template_def);
--      kernel_name += "_";
--      kernel_name += template_hash;
--    }
--
--    // The generated source depends on the dtypes of the inputs and outputs
--    // and on how each input is passed (see `write_signature`). Include them
--    // in the kernel name so that a given name always maps to the same source.
--    for (const auto& arr : inputs) {
--      kernel_name += "_";
--      kernel_name += get_type_string(arr.dtype());
--      if (arr.ndim() == 0) {
--        kernel_name += "s";
--      } else if (arr.size() < max_constant_array_size) {
--        kernel_name += "c";
--      }
--    }
--    for (const auto& dtype : output_dtypes) {
--      kernel_name += "_";
--      kernel_name += get_type_string(dtype);
--    }
--
--    std::string kernel_source = write_signature(
--        kernel_name,
--        header,
--        source,
--        input_names,
--        inputs,
--        output_names,
--        output_dtypes,
--        template_args,
--        attributes,
--        shape_infos,
--        atomic_outputs);
--
--    if (!template_args.empty()) {
--      template_def = kernel_name + template_def;
--      kernel_source += "\ntemplate [[host_name(\"";
--      kernel_source += kernel_name;
--      kernel_source += "\")]] [[kernel]] decltype(";
--      kernel_source += template_def;
--      kernel_source += ") ";
--      kernel_source += template_def;
--      kernel_source += ";\n";
--    }
-+    auto program = [&]() -> std::shared_ptr<const CustomKernel::Program> {
-+      std::lock_guard lock(cache->mutex);
-+      for (const auto& entry : cache->entries) {
-+        if (entry.args == template_args && entry.outputs == output_dtypes &&
-+            std::equal(inputs.begin(), inputs.end(), entry.inputs.begin(),
-+                       [](const array& input, const auto& parameter) {
-+                         return input.dtype() == parameter.first &&
-+                                input_parameter(input) == parameter.second;
-+                       })) {
-+          return entry.program;
-+        }
-+      }
-+
-+      std::string kernel_name = "custom_kernel_" + name;
-+      std::string template_def = "";
-+      if (!template_args.empty()) {
-+        template_def = write_template(template_args);
-+        auto template_hash = make_template_hash(template_def);
-+        kernel_name += "_";
-+        kernel_name += template_hash;
-+      }
-+
-+      // The generated source depends on the dtypes of the inputs and outputs
-+      // and on how each input is passed (see `write_signature`). Include them
-+      // in the kernel name so that a given name always maps to the same source.
-+      for (const auto& arr : inputs) {
-+        kernel_name += "_";
-+        kernel_name += get_type_string(arr.dtype());
-+        auto parameter = input_parameter(arr);
-+        if (parameter == MetalParameter::scalar) {
-+          kernel_name += "s";
-+        } else if (parameter == MetalParameter::constant_pointer) {
-+          kernel_name += "c";
-+        }
-+      }
-+      for (const auto& dtype : output_dtypes) {
-+        kernel_name += "_";
-+        kernel_name += get_type_string(dtype);
-+      }
-+
-+      std::string kernel_source = write_signature(
-+          kernel_name,
-+          header,
-+          source,
-+          input_names,
-+          inputs,
-+          output_names,
-+          output_dtypes,
-+          template_args,
-+          attributes,
-+          shape_infos,
-+          atomic_outputs);
-+
-+      if (!template_args.empty()) {
-+        template_def = kernel_name + template_def;
-+        kernel_source += "\ntemplate [[host_name(\"";
-+        kernel_source += kernel_name;
-+        kernel_source += "\")]] [[kernel]] decltype(";
-+        kernel_source += template_def;
-+        kernel_source += ") ";
-+        kernel_source += template_def;
-+        kernel_source += ";\n";
-+      }
-+      auto generated = std::make_shared<const CustomKernel::Program>(
-+          std::move(kernel_name), std::move(kernel_source));
-+      MetalSpecialization entry{{}, output_dtypes, template_args, generated};
-+      for (const auto& input : inputs) {
-+        entry.inputs.emplace_back(input.dtype(), input_parameter(input));
-+      }
-+      // A lazy primitive owns its program independently of cache eviction.
-+      constexpr size_t capacity = 8;
-+      if (cache->entries.size() < capacity) {
-+        cache->entries.push_back(std::move(entry));
-+      } else {
-+        cache->entries[cache->next] = std::move(entry);
-+        cache->next = (cache->next + 1) % capacity;
-+      }
-+      return generated;
-+    }();
- 
-     if (verbose) {
-       std::cout << "Generated source code for `" << name << "`:" << std::endl
-                 << "```" << std::endl
--                << kernel_source << std::endl
-+                << program->source << std::endl
-                 << "```" << std::endl;
-     }
- 
-@@ -360,8 +416,7 @@
-         std::move(output_dtypes),
-         std::make_shared<CustomKernel>(
-             s,
--            std::move(kernel_name),
--            std::move(kernel_source),
-+            std::move(program),
-             grid,
-             threadgroup,
-             shape_infos,
+  private:
+-  std::string name_;
+-  std::string source_;
+-  size_t source_hash_;
++  std::shared_ptr<const GeneratedProgram> program_;
+   std::tuple<int, int, int> grid_;
+   std::tuple<int, int, int> threadgroup_;
+   std::vector<std::tuple<bool, bool, bool>> shape_infos_;

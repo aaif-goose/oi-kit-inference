@@ -150,11 +150,22 @@ pub fn disable_compile() -> Result<()> {
     Ok(())
 }
 
-/// Clear the memory cache.
+/// Clear the current thread’s compilation cache.
 pub fn clear_cache() -> Result<()> {
     let _transform_guard = transform_guard::enter();
+    crate::error::ensure_mlx_error_handler();
     unsafe {
-        safemlx_sys::mlx_detail_compile_clear_cache();
+        let mut cache = safemlx_sys::mlx_compile_cache_new();
+        let mut status = safemlx_sys::mlx_detail_compile_cache(&mut cache);
+        if status == 0 {
+            status = safemlx_sys::mlx_detail_compile_clear_cache(cache);
+        }
+        let freed = safemlx_sys::mlx_compile_cache_free(cache);
+        if status != 0 || freed != 0 {
+            return Err(crate::error::get_and_clear_last_mlx_error()
+                .expect("MLX cache cleanup failed without an error")
+                .into());
+        }
     }
     Ok(())
 }

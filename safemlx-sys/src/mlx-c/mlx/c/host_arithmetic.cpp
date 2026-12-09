@@ -1,3 +1,4 @@
+#include "mlx/c/private/extensions.h"
 #include "mlx/c/error.h"
 #include "mlx/c/private/mlx.h"
 #include "mlx/c/private/prepared_array_output.h"

@@ -1,7 +1,8 @@
 diff --git a/mlx/allocator.h b/mlx/allocator.h
+index 5fb7973..d11364c 100644
 --- a/mlx/allocator.h
 +++ b/mlx/allocator.h
-@@ -48,6 +48,11 @@
+@@ -66,6 +66,11 @@ class MLX_API Allocator {
    /** Abstract base class for a memory allocator. */
   public:
    virtual Buffer malloc(size_t size) = 0;
@@ -13,30 +14,30 @@ diff --git a/mlx/allocator.h b/mlx/allocator.h
    // Allocate ordinary array storage with exactly the requested buffer length.
    virtual Buffer malloc_exact(size_t) {
      throw std::invalid_argument("Exact buffer length is unsupported by this allocator.");
-diff --git a/mlx/backend/metal/allocator.h b/mlx/backend/metal/allocator.h
---- a/mlx/backend/metal/allocator.h
-+++ b/mlx/backend/metal/allocator.h
-@@ -20,6 +20,7 @@
-  public:
-   virtual Buffer malloc(size_t size) override;
-   Buffer malloc_exact(size_t size) override;
-+  Buffer malloc_with_zero_status(size_t size, bool& zeroed) override;
-   virtual void free(Buffer buffer) override;
-   virtual size_t size(Buffer buffer) const override;
-   virtual Buffer make_buffer(void* ptr, size_t size) override;
-@@ -65,7 +66,7 @@
-   void clear_cache();
+@@ -188,6 +193,7 @@ class Data {
  
-  private:
--  Buffer allocate(size_t size, bool exact);
-+  Buffer allocate(size_t size, bool exact, bool* zeroed = nullptr);
-   MTL::Device* device_;
+   explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
+   friend Data malloc_exact(size_t size);
++  friend Data malloc_with_zero_status(size_t size, bool& zeroed);
+   friend Data malloc(size_t size);
+   friend Data cu::malloc_async(size_t size, cu::CommandEncoder& encoder, bool require_device);
+ };
+@@ -196,6 +202,10 @@ inline Data malloc_exact(size_t size) {
+   return Data(allocator().malloc_exact(size));
+ }
  
-   // The size of allocations which go on the heap until it is full. This size
++inline Data malloc_with_zero_status(size_t size, bool& zeroed) {
++  return Data(allocator().malloc_with_zero_status(size, zeroed));
++}
++
+ inline Data malloc(size_t size) {
+   return Data(allocator().malloc(size));
+ }
 diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
+index a8e7b5e..4431585 100644
 --- a/mlx/backend/metal/allocator.cpp
 +++ b/mlx/backend/metal/allocator.cpp
-@@ -136,7 +136,12 @@
+@@ -138,7 +138,12 @@ Buffer MetalAllocator::malloc_exact(size_t size) {
    return allocate(size, true);
  }
  
@@ -50,7 +51,7 @@ diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
    // Metal doesn't like empty buffers
    if (size == 0) {
      return Buffer{nullptr};
-@@ -182,6 +187,11 @@
+@@ -189,6 +194,11 @@ Buffer MetalAllocator::allocate(size_t size, bool exact) {
      }
      if (!buf) {
        buf = device_->newBuffer(size, resource_options);
@@ -62,3 +63,24 @@ diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
      }
      if (!buf) {
        std::ostringstream msg;
+diff --git a/mlx/backend/metal/allocator.h b/mlx/backend/metal/allocator.h
+index a7712d2..a944f2a 100644
+--- a/mlx/backend/metal/allocator.h
++++ b/mlx/backend/metal/allocator.h
+@@ -20,6 +20,7 @@ class MetalAllocator : public allocator::Allocator {
+  public:
+   virtual Buffer malloc(size_t size) override;
+   Buffer malloc_exact(size_t size) override;
++  Buffer malloc_with_zero_status(size_t size, bool& zeroed) override;
+   virtual void free(Buffer buffer) override;
+   virtual size_t size(Buffer buffer) const override;
+   virtual Buffer make_buffer(void* ptr, size_t size) override;
+@@ -72,7 +73,7 @@ class MetalAllocator : public allocator::Allocator {
+   void clear_cache();
+ 
+  private:
+-  Buffer allocate(size_t size, bool exact);
++  Buffer allocate(size_t size, bool exact, bool* zeroed = nullptr);
+   MTL::Device* device_;
+ 
+   // The size of allocations which go on the heap until it is full. This size

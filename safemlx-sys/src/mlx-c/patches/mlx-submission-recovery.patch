@@ -1,8 +1,8 @@
 diff --git a/mlx/CMakeLists.txt b/mlx/CMakeLists.txt
-index 4c21b02..c6b7457 100644
+index 94f9e6e..1b9633c 100644
 --- a/mlx/CMakeLists.txt
 +++ b/mlx/CMakeLists.txt
-@@ -16,6 +16,7 @@ target_sources(
+@@ -18,6 +18,7 @@ target_sources(
            ${CMAKE_CURRENT_SOURCE_DIR}/random.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/scheduler.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/stream.cpp
@@ -10,8 +10,31 @@ index 4c21b02..c6b7457 100644
            ${CMAKE_CURRENT_SOURCE_DIR}/timing.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/transforms.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/utils.cpp
+diff --git a/mlx/allocator.h b/mlx/allocator.h
+index 06ce9e4..b25b454 100644
+--- a/mlx/allocator.h
++++ b/mlx/allocator.h
+@@ -3,6 +3,7 @@
+ #pragma once
+ 
+ #include <cstdlib>
++#include <atomic>
+ #include <functional>
+ #include <utility>
+ 
+@@ -148,6 +149,10 @@ using Deleter = std::function<void(Buffer)>;
+ // The allocator owns data from malloc
+ class Data {
+  public:
++  // Physical recovery pins retain storage without introducing logical readers.
++  std::atomic<size_t> recovery_pins{0};
++  std::atomic_flag recovery_pin_lock = ATOMIC_FLAG_INIT;
++
+   Data(Buffer buffer, Deleter d) : buffer_(buffer), deleter_(std::move(d)) {}
+   Data(const Data& other) = delete;
+   Data& operator=(const Data& other) = delete;
 diff --git a/mlx/array.cpp b/mlx/array.cpp
-index e6dbbe7..ebb95b4 100644
+index cf49a0f..e5403e7 100644
 --- a/mlx/array.cpp
 +++ b/mlx/array.cpp
 @@ -5,6 +5,7 @@
@@ -22,24 +45,24 @@ index e6dbbe7..ebb95b4 100644
  #include "mlx/transforms.h"
  #include "mlx/transforms_impl.h"
  
-@@ -168,6 +169,7 @@ bool array::is_tracer() const {
+@@ -165,6 +166,7 @@ bool array::is_tracer() const {
  
- void array::set_data(allocator::Buffer buffer, Deleter d) {
-   array_desc_->data = std::make_shared<Data>(buffer, d);
+ void array::set_data(allocator::Data data) {
+   array_desc_->data = std::make_shared<Data>(std::move(data));
 +  submission::capture_data(array_desc_->data);
    array_desc_->offset = 0;
    array_desc_->data_size = size();
    array_desc_->flags.contiguous = true;
-@@ -184,6 +186,7 @@ void array::set_data(
-     int64_t offset,
-     Deleter d) {
-   array_desc_->data = std::make_shared<Data>(buffer, d);
+@@ -180,6 +182,7 @@ void array::set_data(
+     Flags flags,
+     int64_t offset) {
+   array_desc_->data = std::make_shared<Data>(std::move(data));
 +  submission::capture_data(array_desc_->data);
    array_desc_->offset = offset;
    array_desc_->data_size = data_size;
    array_desc_->strides = std::move(strides);
 diff --git a/mlx/array.h b/mlx/array.h
-index cc29290..938831b 100644
+index 59ab941..0918618 100644
 --- a/mlx/array.h
 +++ b/mlx/array.h
 @@ -2,6 +2,7 @@
@@ -48,25 +71,16 @@ index cc29290..938831b 100644
  #include <algorithm>
 +#include <atomic>
  #include <cstdint>
+ #include <cstring>
  #include <functional>
- #include <memory>
-@@ -241,6 +242,10 @@ class MLX_API array {
-   struct Data {
-     allocator::Buffer buffer;
-     Deleter d;
-+    // Physical-only submission pins never expose a logical array value. They
-+    // preserve allocation lifetime without preventing ordered buffer donation.
-+    std::atomic<size_t> recovery_pins{0};
-+    std::atomic_flag recovery_pin_lock = ATOMIC_FLAG_INIT;
-     Data(allocator::Buffer buffer, Deleter d = allocator::free)
-         : buffer(buffer), d(d) {}
-     // Not copyable
-@@ -302,7 +307,25 @@ class MLX_API array {
+@@ -283,8 +284,26 @@ class MLX_API array {
  
    /** True indicates the arrays buffer is safe to reuse */
    bool is_donatable() const {
--    return array_desc_.use_count() == 1 && (array_desc_->data.use_count() == 1);
-+    if (array_desc_.use_count() != 1 || !array_desc_->data) {
+-    return array_desc_.use_count() == 1 &&
+-        (array_desc_->data.use_count() == 1) && array_desc_->data->is_owned();
++    if (array_desc_.use_count() != 1 || !array_desc_->data ||
++        !array_desc_->data->is_owned()) {
 +      return false;
 +    }
 +    auto* data = array_desc_->data.get();
@@ -282,8 +296,43 @@ index fd6bc11..bae0abf 100644
  
   private:
    std::shared_ptr<void> fence_;
+diff --git a/mlx/scheduler.cpp b/mlx/scheduler.cpp
+index 1b4cb63..ad0c1a2 100644
+--- a/mlx/scheduler.cpp
++++ b/mlx/scheduler.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "mlx/allocator.h"
+ #include "mlx/scheduler.h"
++#include "mlx/submission.h"
+ #include "mlx/backend/cpu/eval.h"
+ #include "mlx/backend/gpu/eval.h"
+ #include "mlx/utils.h"
+@@ -42,7 +43,8 @@ void clear_streams() {
+ 
+ namespace scheduler {
+ 
+-void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
++void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams,
++                                  submission::Record* recovery) {
+   int n = n_active_tasks_.load();
+   if (n <= MAX_ACTIVE_TASKS && !(n > 0 && allocator::over_memory_limit())) {
+     return;
+@@ -55,7 +57,11 @@ void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
+   }
+   // Wait for one task to finish, repeat while memory is above the limit
+   do {
+-    wait_for_one();
++    if (recovery) {
++      recovery->wait_for_progress();
++    } else {
++      wait_for_one();
++    }
+     n = n_active_tasks();
+   } while (n > 0 && allocator::over_memory_limit());
+ }
 diff --git a/mlx/scheduler.h b/mlx/scheduler.h
-index 5bf3a79..c4fb721 100644
+index 3a15fbb..91f118a 100644
 --- a/mlx/scheduler.h
 +++ b/mlx/scheduler.h
 @@ -3,6 +3,7 @@
@@ -294,10 +343,22 @@ index 5bf3a79..c4fb721 100644
  #include <cstdint>
  #include <deque>
  #include <exception>
-@@ -211,6 +212,14 @@ class MLX_API Scheduler {
+@@ -20,6 +21,8 @@
+ #include "mlx/device.h"
+ #include "mlx/stream.h"
+ 
++namespace mlx::core::submission { class Record; }
++
+ namespace mlx::core::scheduler {
+ 
+ struct StreamProgress {
+@@ -209,7 +212,15 @@ class MLX_API Scheduler {
      }
    }
  
+-  void wait_for_capacity(const std::set<Stream>& open_streams);
++  void wait_for_capacity(const std::set<Stream>& open_streams,
++                         submission::Record* recovery = nullptr);
 +  bool wait_for_one_for(std::chrono::milliseconds interval) {
 +    std::unique_lock<std::mutex> lock(mtx);
 +    const auto before = n_active_tasks();
@@ -305,13 +366,24 @@ index 5bf3a79..c4fb721 100644
 +      return n_active_tasks() < before;
 +    });
 +  }
-+
+ 
   private:
    friend Stream mlx::core::new_stream(Device d);
+@@ -252,8 +263,9 @@ inline void notify_task_completion(const Stream& stream) {
+   scheduler().notify_task_completion(stream);
+ }
  
+-inline void wait_for_capacity(const std::set<Stream>& open_streams) {
+-  scheduler().wait_for_capacity(open_streams);
++inline void wait_for_capacity(const std::set<Stream>& open_streams,
++                         submission::Record* recovery = nullptr) {
++  scheduler().wait_for_capacity(open_streams, recovery);
+ }
+ 
+ inline std::shared_ptr<std::string> stream_error(const Stream& stream) {
 diff --git a/mlx/submission.cpp b/mlx/submission.cpp
 new file mode 100644
-index 0000000..e6aea2c
+index 0000000..6dc4342
 --- /dev/null
 +++ b/mlx/submission.cpp
 @@ -0,0 +1,546 @@
@@ -863,7 +935,7 @@ index 0000000..e6aea2c
 +} // namespace mlx::core::submission
 diff --git a/mlx/submission.h b/mlx/submission.h
 new file mode 100644
-index 0000000..c32fdb8
+index 0000000..e3481ec
 --- /dev/null
 +++ b/mlx/submission.h
 @@ -0,0 +1,138 @@
@@ -1006,10 +1078,10 @@ index 0000000..c32fdb8
 +
 +} // namespace mlx::core::submission
 diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
-index 1a0f06a..218438a 100644
+index 105cbb8..6336f67 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -17,6 +17,7 @@
+@@ -19,6 +19,7 @@
  #include "mlx/ops.h"
  #include "mlx/primitives.h"
  #include "mlx/scheduler.h"
@@ -1017,7 +1089,7 @@ index 1a0f06a..218438a 100644
  #include "mlx/transforms.h"
  #include "mlx/transforms_impl.h"
  #include "mlx/utils.h"
-@@ -78,11 +79,96 @@ int& detail::InExportTracing::counter() {
+@@ -135,11 +136,96 @@ int& detail::InExportTracing::counter() {
  }
  thread_local int detail::RetainGraph::tracing_counter{0};
  
@@ -1115,7 +1187,7 @@ index 1a0f06a..218438a 100644
  
    // Make an effort to choose a good output stream, and only create the default
    // stream when there is no other choice.
-@@ -97,21 +183,19 @@ array eval_impl(
+@@ -154,21 +240,19 @@ array eval_impl(
      return default_stream(default_device());
    }();
  
@@ -1144,10 +1216,12 @@ index 1a0f06a..218438a 100644
    {
      auto e = Event{stream};
      e.set_value(1);
-@@ -236,120 +320,109 @@ array eval_impl(
+@@ -293,54 +377,71 @@ array eval_impl(
      }
    }
  
+-  if (timer) {
+-    timer->start();
 +  // Reserve all receipts and primitive owners before the first native task.
 +  // Array copies alone would not retain primitive resources after detach().
 +  recovery->primitive_owners.reserve(tape.size());
@@ -1156,37 +1230,10 @@ index 1a0f06a..218438a 100644
 +    recovery->prepare_stream(arr.primitive().stream());
 +    recovery->primitive_owners.push_back(arr.primitive_ptr());
 +    output_count += 1 + arr.siblings().size();
-+  }
-+  recovery->reserve_outputs(output_count);
-+
-+  std::set<Stream> open_streams;
-   if (timer) {
-+    recovery->prepare_stream(timer->stream());
-+    open_streams.insert(timer->stream());
-     timer->start();
    }
-+  while (!tape.empty()) {
-+    recovery->current.emplace(std::move(tape.back()));
-+    tape.pop_back();
-+    auto& arr = *recovery->current;
-+
-+    auto stream = arr.primitive().stream();
-+    open_streams.insert(stream);
-+
-+    if (async) {
-+      // Lookup corresponding event
-+      auto e = events.find(stream.index);
-+      if (e == events.end()) {
-+        e = events.emplace(stream.index, Event{stream}).first;
-+      }
-+      e->second.set_value(1);
-+      arr.attach_event(e->second);
-+      for (auto& s : arr.siblings()) {
-+        s.attach_event(e->second);
-+      }
-+    }
++  recovery->reserve_outputs(output_count);
  
--  std::set<Stream> open_streams;
+   std::set<Stream> open_streams;
 -  try {
 -    while (!tape.empty()) {
 -      auto arr = std::move(tape.back());
@@ -1205,19 +1252,30 @@ index 1a0f06a..218438a 100644
 -        arr.attach_event(e->second);
 -        for (auto& s : arr.siblings()) {
 -          s.attach_event(e->second);
-+    for (auto& in : arr.inputs()) {
-+      if (auto it = needs_fence.find(in.id()); it != needs_fence.end()) {
-+        // Use fence to wait within a single eval
-+        // Get the input array's stream fence and wait on the
-+        // output arrays stream
-+        fences.at(it->second.stream_index).wait(stream, in, it->second.value);
-+      } else if (in.event().valid()) {
-+        if (in.event().is_signaled()) {
-+          in.detach_event();
-+        } else if (in.event().stream() != stream) {
-+          // Use event to wait across async eval
-+          in.event().wait(stream);
-         }
+-        }
++  if (timer) {
++    recovery->prepare_stream(timer->stream());
++    open_streams.insert(timer->stream());
++    timer->start();
++  }
++  while (!tape.empty()) {
++    recovery->current.emplace(std::move(tape.back()));
++    tape.pop_back();
++    auto& arr = *recovery->current;
++
++    auto stream = arr.primitive().stream();
++    open_streams.insert(stream);
++
++    if (async) {
++      // Lookup corresponding event
++      auto e = events.find(stream.index);
++      if (e == events.end()) {
++        e = events.emplace(stream.index, Event{stream}).first;
++      }
++      e->second.set_value(1);
++      arr.attach_event(e->second);
++      for (auto& s : arr.siblings()) {
++        s.attach_event(e->second);
        }
 +    }
  
@@ -1235,6 +1293,27 @@ index 1a0f06a..218438a 100644
 -            // Use event to wait across async eval
 -            in.event().wait(stream);
 -          }
++    for (auto& in : arr.inputs()) {
++      if (auto it = needs_fence.find(in.id()); it != needs_fence.end()) {
++        // Use fence to wait within a single eval
++        // Get the input array's stream fence and wait on the
++        // output arrays stream
++        fences.at(it->second.stream_index).wait(stream, in, it->second.value);
++      } else if (in.event().valid()) {
++        if (in.event().is_signaled()) {
++          in.detach_event();
++        } else if (in.event().stream() != stream) {
++          // Use event to wait across async eval
++          in.event().wait(stream);
+         }
+       }
++    }
+ 
+-      if (arr.primitive().device() == Device::gpu) {
+-        gpu::eval(arr);
+-      } else {
+-        cpu::eval(arr);
+-      }
 +    recovery->begin_primitive();
 +    if (arr.primitive().device() == Device::gpu) {
 +      gpu::eval(arr);
@@ -1246,51 +1325,15 @@ index 1a0f06a..218438a 100644
 +      recovery->retain_output(sibling.data_shared_ptr());
 +    }
 +    recovery->end_primitive();
-+
-+    if (scheduler::n_active_tasks() > MAX_ACTIVE_TASKS ||
-+        (get_active_memory() > get_memory_limit() &&
-+         scheduler::n_active_tasks() > 0)) {
-+      // Commit any open streams
-+      for (auto& s : open_streams) {
-+        if (s.device == Device::gpu) {
-+          gpu::finalize(s);
-         }
+ 
+ #ifndef NDEBUG
+       // The synchronizer has no output data.
+@@ -349,66 +450,28 @@ array eval_impl(
        }
+ #endif
+ 
+-      scheduler::wait_for_capacity(open_streams);
 -
--      if (arr.primitive().device() == Device::gpu) {
--        gpu::eval(arr);
--      } else {
--        cpu::eval(arr);
-+      recovery->wait_for_progress();
-+      while (get_active_memory() > get_memory_limit() &&
-+             scheduler::n_active_tasks() > 0) {
-+        recovery->wait_for_progress();
-       }
-+    }
- 
--      if (scheduler::n_active_tasks() > MAX_ACTIVE_TASKS ||
--          (get_active_memory() > get_memory_limit() &&
--           scheduler::n_active_tasks() > 0)) {
--        // Commit any open streams
--        for (auto& s : open_streams) {
--          if (s.device == Device::gpu) {
--            gpu::finalize(s);
--          }
--        }
--        scheduler::wait_for_one();
--        while (get_active_memory() > get_memory_limit() &&
--               scheduler::n_active_tasks() > 0) {
--          scheduler::wait_for_one();
-+    auto maybe_update_fence = [&fences, &needs_fence, stream](const array& a) {
-+      if (auto nf = needs_fence.find(a.id()); nf != needs_fence.end()) {
-+        auto it = fences.find(stream.index);
-+        if (it == fences.end()) {
-+          it = fences.emplace(stream.index, Fence{stream}).first;
-         }
-+        nf->second.value = it->second.update(stream, a, nf->second.cross_device);
-       }
-+    };
- 
 -      auto maybe_update_fence =
 -          [&fences, &needs_fence, stream](const array& a) {
 -            if (auto nf = needs_fence.find(a.id()); nf != needs_fence.end()) {
@@ -1331,6 +1374,24 @@ index 1a0f06a..218438a 100644
 -        open_streams.insert(es);
 -      } catch (...) {
 -      }
+-    }
+-    // Commit GPU streams before the wait.
+-    for (auto& s : open_streams) {
+-      if (s.device == Device::gpu) {
+-        try {
+-          gpu::finalize(s);
+-        } catch (...) {
++    scheduler::wait_for_capacity(open_streams, recovery);
++    auto maybe_update_fence = [&fences, &needs_fence, stream](const array& a) {
++      if (auto nf = needs_fence.find(a.id()); nf != needs_fence.end()) {
++        auto it = fences.find(stream.index);
++        if (it == fences.end()) {
++          it = fences.emplace(stream.index, Fence{stream}).first;
+         }
++        nf->second.value = it->second.update(stream, a, nf->second.cross_device);
+       }
++    };
++
 +    arr.set_status(array::Status::evaluated);
 +    // TODO Maybe always want the fence coherent kernel in the same cbuf
 +    // as the other kernels?
@@ -1352,7 +1413,7 @@ index 1a0f06a..218438a 100644
    }
  
    // Record the stop timestamp before the completion event. Consequently a
-@@ -368,7 +441,16 @@ array eval_impl(
+@@ -427,7 +490,16 @@ array eval_impl(
      }
    }
  
@@ -1369,7 +1430,7 @@ index 1a0f06a..218438a 100644
  }
  
  void async_eval(std::vector<array> outputs) {
-@@ -448,6 +530,8 @@ void Completion::wait() const {
+@@ -507,6 +579,8 @@ void Completion::wait() const {
    if (event_) {
      event_->wait();
    }
@@ -1378,7 +1439,7 @@ index 1a0f06a..218438a 100644
  }
  
  void Completion::wait(Stream stream) const {
-@@ -462,11 +546,38 @@ void Completion::wait(Stream stream) const {
+@@ -521,11 +595,38 @@ void Completion::wait(Stream stream) const {
              << ".";
      throw std::invalid_argument(message.str());
    }
@@ -1419,7 +1480,7 @@ index 1a0f06a..218438a 100644
  }
  
  double Completion::elapsed_seconds() const {
-@@ -526,10 +637,14 @@ void eval(std::vector<array> outputs) {
+@@ -585,10 +686,14 @@ void eval(std::vector<array> outputs) {
      for (auto& x : outputs) {
        x.wait();
      }

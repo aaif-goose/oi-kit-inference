@@ -96,18 +96,18 @@ index d62e86a..d94252b 100644
        current_in_ptr = in_ptr;
        Simd<AccT, N> vmaximum(-numeric_limits<AccT>::infinity());
 diff --git a/mlx/backend/cpu/unary_ops.h b/mlx/backend/cpu/unary_ops.h
-index e2dd741..e5180ba 100644
+index 1f49bb7..43d5925 100644
 --- a/mlx/backend/cpu/unary_ops.h
 +++ b/mlx/backend/cpu/unary_ops.h
-@@ -7,6 +7,7 @@
- #include <complex>
+@@ -8,6 +8,7 @@
+ #include <type_traits>
  
  #include "mlx/backend/cpu/simd/simd.h"
 +#include "mlx/backend/cpu/exp_f32.h"
  
  namespace mlx::core::detail {
  
-@@ -77,6 +78,14 @@ struct Real {
+@@ -78,6 +79,14 @@ struct Real {
  struct Sigmoid {
    template <int N, typename T>
    Simd<T, N> operator()(Simd<T, N> x) {

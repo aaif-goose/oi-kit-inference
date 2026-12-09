@@ -69,10 +69,10 @@ index 217ee3c..ee7c55f 100644
 +
  } // namespace mlx::core::distributed
 diff --git a/mlx/backend/no_cpu/primitives.cpp b/mlx/backend/no_cpu/primitives.cpp
-index e522307..17846ea 100644
+index 2ad6461..c0c25da 100644
 --- a/mlx/backend/no_cpu/primitives.cpp
 +++ b/mlx/backend/no_cpu/primitives.cpp
-@@ -143,6 +143,7 @@ NO_CPU_MULTI(AllGather)
+@@ -144,6 +144,7 @@ NO_CPU_MULTI(AllGather)
  NO_CPU_MULTI(Send)
  NO_CPU_MULTI(Recv)
  NO_CPU_MULTI(ReduceScatter)
@@ -81,10 +81,10 @@ index e522307..17846ea 100644
  
  } // namespace mlx::core
 diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
-index c37515f..7d536cb 100644
+index e8a2704..f41e044 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -201,6 +201,7 @@ NO_GPU_MULTI(AllGather)
+@@ -214,6 +214,7 @@ NO_GPU_MULTI(AllGather)
  NO_GPU_MULTI(Send)
  NO_GPU_MULTI(Recv)
  NO_GPU_MULTI(ReduceScatter)
@@ -93,7 +93,7 @@ index c37515f..7d536cb 100644
  
  } // namespace mlx::core
 diff --git a/mlx/distributed/distributed.cpp b/mlx/distributed/distributed.cpp
-index 34be2ec..4744cf4 100644
+index d8fca8b..b7020df 100644
 --- a/mlx/distributed/distributed.cpp
 +++ b/mlx/distributed/distributed.cpp
 @@ -1,5 +1,7 @@
@@ -287,22 +287,21 @@ index 603765a..6b33a78 100644
  };
  
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
-index 5b749f2..05cb534 100644
+index cdc991f..7819ba6 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
-@@ -4,6 +4,10 @@
- #include "jaccl/reduction_ops.h"
- #include "jaccl/types.h"
+@@ -6,6 +6,9 @@
  
+ #include <algorithm>
+ #include <ranges>
 +#include <cstring>
 +#include <future>
 +#include <limits>
-+
+ 
  namespace jaccl {
  
- MeshGroup::MeshGroup(
-@@ -186,6 +190,52 @@ void MeshGroup::recv(void* output, size_t n_bytes, int src) {
-   mesh_.recv(static_cast<char*>(output), n_bytes, src);
+@@ -227,6 +230,52 @@ void MeshGroup::recv(void* output, size_t n_bytes, int src) {
+   });
  }
  
 +void MeshGroup::all_to_all_v(
@@ -355,10 +354,10 @@ index 5b749f2..05cb534 100644
    uint8_t b = 0;
    all_sum(&b, &b, sizeof(b), Dtype::UInt8);
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.h b/mlx/distributed/jaccl/lib/jaccl/mesh.h
-index 8e5164a..438c88c 100644
+index aa19fdd..dab3cde 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh.h
-@@ -48,6 +48,13 @@ class MeshGroup : public Group {
+@@ -49,6 +49,13 @@ class MeshGroup : public Group {
  
    void send(const void* input, size_t n_bytes, int dst) override;
    void recv(void* output, size_t n_bytes, int src) override;
@@ -373,23 +372,22 @@ index 8e5164a..438c88c 100644
    void barrier() override;
  
 diff --git a/mlx/distributed/jaccl/lib/jaccl/ring.cpp b/mlx/distributed/jaccl/lib/jaccl/ring.cpp
-index a08035f..1aa32bf 100644
+index 551df39..84edd88 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/ring.cpp
 +++ b/mlx/distributed/jaccl/lib/jaccl/ring.cpp
-@@ -4,6 +4,12 @@
- #include "jaccl/reduction_ops.h"
+@@ -5,6 +5,11 @@
  #include "jaccl/types.h"
  
+ #include <algorithm>
 +#include <cstdint>
 +#include <cstring>
 +#include <future>
 +#include <limits>
 +#include <sstream>
-+
+ 
  namespace jaccl {
  
- RingGroup::RingGroup(
-@@ -203,6 +209,102 @@ void RingGroup::recv(void* output, size_t n_bytes, int src) {
+@@ -211,6 +216,102 @@ void RingGroup::recv(void* output, size_t n_bytes, int src) {
    ring_.recv(static_cast<char*>(output), n_bytes, src, n_conns_);
  }
  
@@ -628,7 +626,7 @@ index ea3960e..a7bf019 100644
    MPI_Comm comm_;
    bool global_;
 diff --git a/mlx/distributed/nccl/nccl.cpp b/mlx/distributed/nccl/nccl.cpp
-index faaee31..f29be8b 100644
+index 5ab71b9..6e29ed9 100644
 --- a/mlx/distributed/nccl/nccl.cpp
 +++ b/mlx/distributed/nccl/nccl.cpp
 @@ -87,6 +87,22 @@ MLX_NCCL_TYPE_LIST(MLX_DEF_NCCL_MAP)
@@ -893,7 +891,7 @@ index e223c5b..84a85ff 100644
 +
  } // namespace mlx::core::distributed
 diff --git a/mlx/distributed/primitives.cpp b/mlx/distributed/primitives.cpp
-index 5e8d532..58812f7 100644
+index 2ebb998..cdfe24b 100644
 --- a/mlx/distributed/primitives.cpp
 +++ b/mlx/distributed/primitives.cpp
 @@ -92,4 +92,67 @@ std::pair<std::vector<array>, std::vector<int>> Send::vmap(
@@ -1018,10 +1016,10 @@ index 18a0d65..d17779e 100644
 +};
  } // namespace mlx::core::distributed
 diff --git a/mlx/distributed/ring/ring.cpp b/mlx/distributed/ring/ring.cpp
-index 9a81010..2cb385d 100644
+index f82ac78..d63367f 100644
 --- a/mlx/distributed/ring/ring.cpp
 +++ b/mlx/distributed/ring/ring.cpp
-@@ -7,9 +7,12 @@
+@@ -8,9 +8,12 @@
  
  #include <algorithm>
  #include <chrono>
@@ -1032,9 +1030,9 @@ index 9a81010..2cb385d 100644
  #include <iostream>
 +#include <limits>
  #include <list>
+ #include <optional>
  #include <sstream>
- #include <stdexcept>
-@@ -551,6 +554,105 @@ class RingGroup : public GroupImpl {
+@@ -598,6 +601,105 @@ class RingGroup : public GroupImpl {
      throw std::runtime_error("[ring] sum_scatter not supported.");
    }
  
@@ -1141,12 +1139,12 @@ index 9a81010..2cb385d 100644
    template <typename T, typename ReduceOp>
    void all_reduce(
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index c2c138d..08fc0c9 100644
+index 6f57d2e..3bb7920 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -30,6 +30,7 @@ target_sources(
-           blas_tests.cpp
+@@ -41,6 +41,7 @@ target_sources(
            compile_tests.cpp
+           config_tests.cpp
            completion_tests.cpp
 +          distributed_all_to_all_v_tests.cpp
            custom_vjp_tests.cpp

@@ -1,7 +1,8 @@
 diff --git a/mlx/allocator.h b/mlx/allocator.h
+index f590484..5fb7973 100644
 --- a/mlx/allocator.h
 +++ b/mlx/allocator.h
-@@ -48,6 +48,10 @@
+@@ -66,6 +66,10 @@ class MLX_API Allocator {
    /** Abstract base class for a memory allocator. */
   public:
    virtual Buffer malloc(size_t size) = 0;
@@ -12,10 +13,27 @@ diff --git a/mlx/allocator.h b/mlx/allocator.h
    virtual void free(Buffer buffer) = 0;
    virtual size_t size(Buffer buffer) const = 0;
    virtual Buffer make_buffer(void* ptr, size_t size) {
+@@ -183,10 +187,15 @@ class Data {
+   bool owned_{false};
+ 
+   explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
++  friend Data malloc_exact(size_t size);
+   friend Data malloc(size_t size);
+   friend Data cu::malloc_async(size_t size, cu::CommandEncoder& encoder, bool require_device);
+ };
+ 
++inline Data malloc_exact(size_t size) {
++  return Data(allocator().malloc_exact(size));
++}
++
+ inline Data malloc(size_t size) {
+   return Data(allocator().malloc(size));
+ }
 diff --git a/mlx/backend/common/buffer_cache.h b/mlx/backend/common/buffer_cache.h
+index 215e7f5..8c281b9 100644
 --- a/mlx/backend/common/buffer_cache.h
 +++ b/mlx/backend/common/buffer_cache.h
-@@ -27,10 +27,10 @@
+@@ -27,10 +27,10 @@ class BufferCache {
    BufferCache(const BufferCache&) = delete;
    BufferCache& operator=(const BufferCache&) = delete;
  
@@ -28,29 +46,11 @@ diff --git a/mlx/backend/common/buffer_cache.h b/mlx/backend/common/buffer_cache
          it->first >= std::min(2 * size, size + 2 * page_size_)) {
        return nullptr;
      }
-diff --git a/mlx/backend/metal/allocator.h b/mlx/backend/metal/allocator.h
---- a/mlx/backend/metal/allocator.h
-+++ b/mlx/backend/metal/allocator.h
-@@ -19,6 +19,7 @@
-   /** Allocator for Metal GPUs. */
-  public:
-   virtual Buffer malloc(size_t size) override;
-+  Buffer malloc_exact(size_t size) override;
-   virtual void free(Buffer buffer) override;
-   virtual size_t size(Buffer buffer) const override;
-   virtual Buffer make_buffer(void* ptr, size_t size) override;
-@@ -64,6 +65,7 @@
-   void clear_cache();
- 
-  private:
-+  Buffer allocate(size_t size, bool exact);
-   MTL::Device* device_;
- 
-   // The size of allocations which go on the heap until it is full. This size
 diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
+index 21350f8..a8e7b5e 100644
 --- a/mlx/backend/metal/allocator.cpp
 +++ b/mlx/backend/metal/allocator.cpp
-@@ -129,6 +129,14 @@
+@@ -131,6 +131,14 @@ size_t MetalAllocator::set_wired_limit(size_t limit) {
  };
  
  Buffer MetalAllocator::malloc(size_t size) {
@@ -65,7 +65,7 @@ diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
    // Metal doesn't like empty buffers
    if (size == 0) {
      return Buffer{nullptr};
-@@ -145,13 +153,13 @@
+@@ -147,13 +155,13 @@ Buffer MetalAllocator::malloc(size_t size) {
    }
  
    // Align up memory
@@ -79,5 +79,25 @@ diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
 -  MTL::Buffer* buf = buffer_cache_.reuse_from_cache(size);
 +  MTL::Buffer* buf = buffer_cache_.reuse_from_cache(size, exact);
    if (!buf) {
-     size_t mem_required = get_active_memory() + get_cache_memory() + size;
+     auto cache_size = buffer_cache_.cache_size();
+     assert(active_memory_ <= std::numeric_limits<size_t>::max() - cache_size);
+diff --git a/mlx/backend/metal/allocator.h b/mlx/backend/metal/allocator.h
+index d2a3156..a7712d2 100644
+--- a/mlx/backend/metal/allocator.h
++++ b/mlx/backend/metal/allocator.h
+@@ -19,6 +19,7 @@ class MetalAllocator : public allocator::Allocator {
+   /** Allocator for Metal GPUs. */
+  public:
+   virtual Buffer malloc(size_t size) override;
++  Buffer malloc_exact(size_t size) override;
+   virtual void free(Buffer buffer) override;
+   virtual size_t size(Buffer buffer) const override;
+   virtual Buffer make_buffer(void* ptr, size_t size) override;
+@@ -71,6 +72,7 @@ class MetalAllocator : public allocator::Allocator {
+   void clear_cache();
  
+  private:
++  Buffer allocate(size_t size, bool exact);
+   MTL::Device* device_;
+ 
+   // The size of allocations which go on the heap until it is full. This size

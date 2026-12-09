@@ -1,7 +1,9 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ecabcb7..4316530 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -71,7 +71,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+@@ -71,8 +71,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+       message(WARNING "Building for x86_64 arch is not officially supported.")
      endif()
    endif()
 -elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
@@ -13,6 +15,7 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
    set(MLX_BUILD_METAL OFF)
  endif()
 diff --git a/mlx/backend/cpu/CMakeLists.txt b/mlx/backend/cpu/CMakeLists.txt
+index ee7cc20..2cdaaef 100644
 --- a/mlx/backend/cpu/CMakeLists.txt
 +++ b/mlx/backend/cpu/CMakeLists.txt
 @@ -1,4 +1,4 @@
@@ -21,7 +24,7 @@ diff --git a/mlx/backend/cpu/CMakeLists.txt b/mlx/backend/cpu/CMakeLists.txt
    set(COMPILER ${CMAKE_C_COMPILER})
    set(CLANG TRUE)
  else()
-@@ -82,7 +82,7 @@ if(MLX_BUILD_ACCELERATE)
+@@ -82,7 +82,7 @@ else()
                               ${CMAKE_CURRENT_SOURCE_DIR}/gemms/simd_bf16.cpp)
  endif()
  
@@ -30,7 +33,40 @@ diff --git a/mlx/backend/cpu/CMakeLists.txt b/mlx/backend/cpu/CMakeLists.txt
    target_sources(mlx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../no_cpu/compiled.cpp)
  else()
    target_sources(mlx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compiled.cpp
+diff --git a/mlx/backend/cpu/simd/accelerate_simd.h b/mlx/backend/cpu/simd/accelerate_simd.h
+index 6493653..96b3dda 100644
+--- a/mlx/backend/cpu/simd/accelerate_simd.h
++++ b/mlx/backend/cpu/simd/accelerate_simd.h
+@@ -16,7 +16,7 @@
+ // higher than it should be even on macOS < 15
+ #if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150000 ||  \
+     __IPHONE_OS_VERSION_MIN_REQUIRED >= 180000 || \
+-    __WATCH_OS_VERSION_MIN_REQUIRED >= 110000 ||  \
++    __XR_OS_VERSION_MIN_REQUIRED >= 20000 ||      \
+     __WATCH_OS_VERSION_MIN_REQUIRED >= 110000 ||  \
+     __TV_OS_VERSION_MIN_REQUIRED >= 180000
+ #define MLX_SIMD_LIBRARY_VERSION 6
+diff --git a/mlx/backend/cpu/unary_ops.h b/mlx/backend/cpu/unary_ops.h
+index 1f49bb7..6698fb0 100644
+--- a/mlx/backend/cpu/unary_ops.h
++++ b/mlx/backend/cpu/unary_ops.h
+@@ -184,7 +184,13 @@ struct FromFP8 {
+     auto sign_bit = Simd<uint16_t, N>((x >> 7) & 1) << 15;
+     auto u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
+     Simd<float, N> out;
+-    if constexpr (simd::max_size<float16_t> >= N) {
++#if defined(MLX_SIMD_LIBRARY_VERSION) && MLX_SIMD_LIBRARY_VERSION < 6
++    // Older Apple SIMD libraries supply FP16 only at the native NEON width.
++    constexpr bool has_fp16_vector = simd::max_size<float16_t> == N;
++#else
++    constexpr bool has_fp16_vector = simd::max_size<float16_t> >= N;
++#endif
++    if constexpr (has_fp16_vector) {
+       auto converted = *(Simd<float16_t, N>*)(&u);
+       out = converted * 256.0;
+     } else {
 diff --git a/mlx/backend/metal/CMakeLists.txt b/mlx/backend/metal/CMakeLists.txt
+index cccaad8..195a44c 100644
 --- a/mlx/backend/metal/CMakeLists.txt
 +++ b/mlx/backend/metal/CMakeLists.txt
 @@ -1,3 +1,35 @@
@@ -81,10 +117,47 @@ diff --git a/mlx/backend/metal/CMakeLists.txt b/mlx/backend/metal/CMakeLists.txt
      DEPENDS make_compiled_preamble.sh kernels/${SRC_FILE}.h ${ARGN})
    add_custom_target(${SRC_NAME} DEPENDS jit/${SRC_NAME}.cpp)
    add_dependencies(mlx ${SRC_NAME})
+diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
+index 100b74a..9820959 100644
+--- a/mlx/backend/metal/device.cpp
++++ b/mlx/backend/metal/device.cpp
+@@ -21,18 +21,6 @@
+ #include "mlx/backend/metal/utils.h"
+ #include "mlx/utils.h"
+ 
+-namespace std {
+-
+-// Required for putting the pointer in unordered_set.
+-template <class T>
+-struct hash<NS::SharedPtr<T>> {
+-  size_t operator()(const NS::SharedPtr<T>& p) const {
+-    return std::hash<T*>{}(p.get());
+-  }
+-};
+-
+-} // namespace std
+-
+ namespace mlx::core::metal {
+ 
+ namespace {
+diff --git a/mlx/backend/metal/fence.cpp b/mlx/backend/metal/fence.cpp
+index 3c133e5..d4c442d 100644
+--- a/mlx/backend/metal/fence.cpp
++++ b/mlx/backend/metal/fence.cpp
+@@ -14,7 +14,7 @@ struct FenceImpl {
+     auto d = metal::device(stream.device).mtl_device();
+     if (!d->supportsFamily(MTL::GPUFamilyMetal3)) {
+       use_fast = false;
+-    } else if (__builtin_available(macOS 15, iOS 18, *)) {
++    } else if (__builtin_available(macOS 15, iOS 18, tvOS 18, visionOS 2, *)) {
+       use_fast = config::get("MLX_METAL_FAST_SYNCH", 0);
+     }
+ 
 diff --git a/mlx/backend/metal/kernels/CMakeLists.txt b/mlx/backend/metal/kernels/CMakeLists.txt
+index 0789e53..a67a508 100644
 --- a/mlx/backend/metal/kernels/CMakeLists.txt
 +++ b/mlx/backend/metal/kernels/CMakeLists.txt
-@@ -10,6 +10,38 @@ set(BASE_HEADERS
+@@ -9,6 +9,38 @@ set(BASE_HEADERS
      logging.h
      utils.h)
  
@@ -123,7 +196,7 @@ diff --git a/mlx/backend/metal/kernels/CMakeLists.txt b/mlx/backend/metal/kernel
  function(build_kernel_base TARGET SRCFILE DEPS)
    set(METAL_FLAGS
        -x
-@@ -24,14 +56,17 @@ function(build_kernel_base TARGET SRCFILE DEPS)
+@@ -25,13 +57,16 @@ function(build_kernel_base TARGET SRCFILE DEPS)
    if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND MLX_METAL_VERSION GREATER_EQUAL 320)
      set(METAL_FLAGS ${METAL_FLAGS} -fmetal-enable-logging)
    endif()
@@ -143,8 +216,7 @@ diff --git a/mlx/backend/metal/kernels/CMakeLists.txt b/mlx/backend/metal/kernel
      DEPENDS ${SRCFILE} ${DEPS} ${BASE_HEADERS}
      OUTPUT ${TARGET}.air
      COMMENT "Building ${TARGET}.air"
-     VERBATIM)
-@@ -179,14 +208,16 @@ if(NOT MLX_METAL_JIT)
+@@ -198,14 +233,16 @@ if(NOT MLX_METAL_JIT)
  endif()
  
  set(METAL_LINK_FLAGS)
@@ -165,6 +237,7 @@ diff --git a/mlx/backend/metal/kernels/CMakeLists.txt b/mlx/backend/metal/kernel
    COMMENT "Building mlx.metallib"
    VERBATIM)
 diff --git a/mlx/backend/metal/make_compiled_preamble.sh b/mlx/backend/metal/make_compiled_preamble.sh
+index 1b1d9cf..b2bf859 100644
 --- a/mlx/backend/metal/make_compiled_preamble.sh
 +++ b/mlx/backend/metal/make_compiled_preamble.sh
 @@ -31,7 +31,7 @@ OUTPUT_FILE=${OUTPUT_DIR}/${SRC_NAME}.cpp
@@ -185,3 +258,25 @@ diff --git a/mlx/backend/metal/make_compiled_preamble.sh b/mlx/backend/metal/mak
      exit 1
    fi
  fi
+diff --git a/mlx/backend/metal/resident.cpp b/mlx/backend/metal/resident.cpp
+index 01a1b6f..bc01310 100644
+--- a/mlx/backend/metal/resident.cpp
++++ b/mlx/backend/metal/resident.cpp
+@@ -18,7 +18,7 @@ ResidencySets::ResidencySets(MTL::Device* d) {
+   if (!d->supportsFamily(MTL::GPUFamilyMetal3)) {
+     return; // enabled_ stays false, so everything below is a no-op
+   }
+-  if (__builtin_available(macOS 15, iOS 18, *)) {
++  if (__builtin_available(macOS 15, iOS 18, tvOS 18, visionOS 2, *)) {
+     device_ = d;
+     enabled_ = true;
+     // Per-set residency-set size, as a percentage of the device's recommended
+@@ -83,7 +83,7 @@ ResidencySets::~ResidencySets() {
+ 
+ bool ResidencySets::add_set_locked(std::string* error_out) {
+   NS::SharedPtr<MTL::ResidencySet> set;
+-  if (__builtin_available(macOS 15, iOS 18, *)) {
++  if (__builtin_available(macOS 15, iOS 18, tvOS 18, visionOS 2, *)) {
+     auto pool = new_scoped_memory_pool();
+     auto desc = MTL::ResidencySetDescriptor::alloc()->init()->autorelease();
+     NS::Error* error = nullptr;
