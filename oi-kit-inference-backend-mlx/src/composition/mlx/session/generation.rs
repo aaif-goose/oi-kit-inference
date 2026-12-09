@@ -1,7 +1,9 @@
 //! MLX score and token operations under the existing model completion.
 
 use super::*;
-use oi_kit_inference_core::backend::{SampledTokenContribution, SampledTokenFailure};
+use oi_kit_inference_core::backend::{
+    sampled_token_exchange_width, SampledTokenContribution, SampledTokenFailure,
+};
 use oi_kit_inference_core::communication::{
     CommunicationAuthority, CommunicationOperation, SumReductionBackend,
 };
@@ -26,10 +28,11 @@ pub(super) fn last_score_row(
         .transpose()
 }
 
-/// Layout of the exchanged value, summed over the members: word `m` of the
-/// first `size` words is zero, or one plus the failure kind code of member
-/// `m`; the next word is one when the sampling rank selected a token, and
-/// the last word is that token.
+/// Layout of the exchanged value, summed over the members as the sum
+/// reduction that partition planning admits for it: word `m` of the first
+/// `size` words is zero, or one plus the failure kind code of member `m`;
+/// the next word is one when the sampling rank selected a token, and the
+/// last word is that token.
 const EXCHANGED_TOKEN: f32 = 1.0;
 
 pub(super) fn exchange_sampled_token(
@@ -40,7 +43,7 @@ pub(super) fn exchange_sampled_token(
     stream: &Stream,
 ) -> Result<MlxTensor, Error> {
     let size = group.size();
-    let width = size + 2;
+    let width = sampled_token_exchange_width(size);
     let failure_words = |kind| {
         let mut words = vec![0.0; width];
         words[group.rank()] = 1.0 + SampledTokenFailure::kind_code(kind) as f32;
