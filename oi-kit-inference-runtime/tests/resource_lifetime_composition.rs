@@ -202,39 +202,23 @@ fn memory_prompt_cache_reserves_concurrent_staging_until_abort() {
 }
 
 #[test]
-fn overlapping_prefills_share_workspace_until_the_last_owner_retires() {
+fn overlapping_prefills_keep_independent_workspace_allowances() {
     use oi_kit_inference_core::{backend::PrefillWorkspace, capability::MemoryDomain};
     use oi_kit_inference_runtime::prefill_workspace::PrefillWorkspaceGrant;
-    use std::rc::Rc;
 
     let domain = MemoryDomain::Device("prefill-conformance".into());
     let headroom = || Some(1 << 30);
     let capacity = PrefillWorkspaceGrant::default().reserve_extra(&domain, u64::MAX, &headroom);
     assert!(capacity >= 4);
-    let first = Rc::new(PrefillWorkspaceGrant::default());
-    let retained = Rc::clone(&first);
+    let first = PrefillWorkspaceGrant::default();
     let held = capacity * 3 / 4;
     assert_eq!(first.reserve_extra(&domain, held, &headroom), held);
-    drop(first);
 
-    std::thread::scope(|scope| {
-        let (retire, retired) = std::sync::mpsc::channel();
-        let (report, observed) = std::sync::mpsc::channel();
-        let domain = &domain;
-        scope.spawn(move || {
-            let second = PrefillWorkspaceGrant::default();
-            let remaining = capacity - held;
-            assert_eq!(second.reserve_extra(domain, capacity, &headroom), remaining);
-            assert_eq!(second.reserve_extra(domain, capacity, &headroom), remaining);
-            report.send(()).unwrap();
-            retired.recv().unwrap();
-            let third = PrefillWorkspaceGrant::default();
-            assert_eq!(third.reserve_extra(domain, capacity, &headroom), held);
-        });
-        observed.recv().unwrap();
-        drop(retained);
-        retire.send(()).unwrap();
-    });
+    let second = PrefillWorkspaceGrant::default();
+    assert_eq!(second.reserve_extra(&domain, capacity, &headroom), capacity);
+    assert_eq!(first.reserve_extra(&domain, held, &|| None), held);
+    drop(first);
+    assert_eq!(second.reserve_extra(&domain, capacity, &|| None), capacity);
     assert_eq!(
         PrefillWorkspaceGrant::default().reserve_extra(&domain, capacity, &headroom),
         capacity
