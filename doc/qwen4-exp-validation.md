@@ -443,6 +443,44 @@ feed-forward output differs by 0.00201 even though the router replay selects
 the same eight experts for each prompt position. Whole-model score parity
 remains open.
 
+## Chunked prompt selection
+
+An invocation of several prompt tokens appends the QSA blocks of all its tokens
+before it selects for all its queries of a lane together. Each query selects among
+the blocks completed at or before its own token. Selection reads one summary tile
+at a time and scores it for every query that sees into it, against the part of the
+tile that query sees, with the operators of single-token selection. Between tiles
+each query keeps at most its block budget of candidates. Workspace admission covers
+one tile and these candidates for all queries of an invocation. A backend that
+provides `Tensor::topk_rows_within` and `Tensor::checked_ascending_rows` ranks the
+candidates and validates the selected positions. One host read bounds the scores of
+each tile before it is ranked. A tile whose scores are not bounded, or a backend
+without these mechanisms, uses the single-token selector for all queries. That
+selector reports a non-finite score of any visible block as `QsaError::Score`.
+For the same index queries and summaries, every query therefore selects the
+positions of single-token selection.
+
+On Candle CPU, the released Q4_K_M control from the
+[automatic residency forecast](#q4_k_m-automatic-residency-forecast) generates the
+same eight greedy IDs, `198,17785,1811,271,13155,318,66,8`, with one prompt token
+per invocation and with 512-token invocations. The 2,543-token prompt is
+`LICENSE-APACHE` followed by `LICENSE-MIT`. It crosses the 2,048-token selection
+budget, so its last 492 positions rank their visible blocks in each of the ten
+indexed layers, over three tiles of 256 blocks. With the inputs of the 512-token
+run, all 25,430 selected-position rows of its prefill, including the 4,920 ranking
+rows, equal single-token selection. Index queries and summaries are not bitwise
+independent of the invocation size on Candle CPU. Between the two runs, 4,372 of
+the 4,990 ranking rows, including cached decode, therefore differ in 1 to 49 of
+their 512 blocks.
+
+```sh
+for chunk in 1 512; do
+  RAYON_NUM_THREADS=16 cargo run --release -p oi-kit-inference-cli --no-default-features \
+    --features candle -- --backend candle --device cpu --model "$artifact" --raw -n 8 -t 0 \
+    --prefill-chunk-size "$chunk" "$(cat LICENSE-APACHE LICENSE-MIT)"
+done
+```
+
 ## Resident GGUF decode measurement
 
 An M5 Max with 128 GiB unified memory runs
