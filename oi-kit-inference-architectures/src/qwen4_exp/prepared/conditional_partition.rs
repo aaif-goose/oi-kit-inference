@@ -59,14 +59,14 @@ impl ConditionalHeaderExecutionPlan {
         inspection: &ArtifactInspection<crate::processor_plan::ArtifactArchitecturePlan>,
         request: PartitionedSelectionRequest,
     ) -> Result<ConditionalPartitionExecutionPlan, PreparationError> {
-        let target = TargetPartitionExecutionPlan::new(Arc::clone(&self.target), request)?;
+        let target = TargetPartitionExecutionPlan::new(Arc::clone(&self.target), request.clone())?;
         let spec = self.target_header().target_spec()?;
         let vision = self.vision_plan().config();
         // One request encodes media before target chunking. Its vision edges use
         // the retained complete-request ceiling rather than a target chunk size.
         let projected =
             i32::try_from(self.media_policy().maximum_request_tokens()).map_err(invalid)?;
-        let patches = vision_partition_extent(vision, request, projected)?;
+        let patches = vision_partition_extent(vision, &request, projected)?;
         let continuation = BoundaryWireSchema::new(
             "qwen4_exp.vision_continuation",
             BoundaryTensorSpec::new(
@@ -112,7 +112,7 @@ impl ConditionalHeaderExecutionPlan {
             .map_err(invalid)?;
         let reduction = vision_reduction(
             super::partition_selection::row_reduction(routed.row_lookups())?,
-            request,
+            &request,
             patches,
             projected,
             vision,
@@ -133,10 +133,13 @@ impl ConditionalHeaderExecutionPlan {
         .map_err(invalid)?;
         let requirements = composite_partitioned_admission_from_requirements(
             requirements,
-            request,
+            &request,
             spec.boundary_schema()?.wire_schema().map_err(invalid)?,
             &state,
-            super::partition_selection::prediction_capture_limits(self.prediction_spec(), request)?,
+            super::partition_selection::prediction_capture_limits(
+                self.prediction_spec(),
+                &request,
+            )?,
             reduction.as_ref(),
         )
         .map_err(invalid)?;
@@ -155,7 +158,7 @@ impl ConditionalHeaderExecutionPlan {
 
 fn vision_partition_extent(
     vision: &crate::qwen::vision::VisionConfig,
-    request: PartitionedSelectionRequest,
+    request: &PartitionedSelectionRequest,
     projected: i32,
 ) -> Result<i32, PreparationError> {
     if request.topology().pipeline() > vision.layer_count() {
@@ -193,7 +196,7 @@ fn vision_partition_extent(
 /// Its reductions must fit the same selected tensor collective as lexical rows.
 fn vision_reduction(
     rows: Option<oi_kit_inference_core::communication::CommunicationOperationRequirement>,
-    request: PartitionedSelectionRequest,
+    request: &PartitionedSelectionRequest,
     patches: i32,
     projected: i32,
     vision: &crate::qwen::vision::VisionConfig,

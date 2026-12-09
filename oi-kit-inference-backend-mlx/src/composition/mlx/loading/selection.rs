@@ -135,4 +135,16 @@ impl oi_kit_inference_core::preparation::NativePreparation for MlxPreparationMec
     ) -> oi_kit_inference_core::communication::CommunicationCapabilities {
         crate::backend::runtime::distributed::topology::mlx_communication_capabilities()
     }
+
+    fn sampled_token_exchange_requirements(
+        &self,
+        members: usize,
+    ) -> Result<
+        Vec<oi_kit_inference_core::communication::CommunicationOperationRequirement>,
+        oi_kit_inference_core::communication::CommunicationManifestError,
+    > {
+        Ok(vec![
+            oi_kit_inference_core::backend::sampled_token_exchange_requirement(members)?,
+        ])
+    }
 }

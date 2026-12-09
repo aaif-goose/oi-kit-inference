@@ -407,6 +407,21 @@ pub trait NativePreparation {
 
     /// Portable communication operations, bounds, framing, and completion support.
     fn communication_capabilities(&self) -> crate::communication::CommunicationCapabilities;
+
+    /// Collective operations that this backend's
+    /// [`crate::backend::TextSamplingNative::exchange_sampled_token`] submits
+    /// on a sampling group of `members`. Partition planning merges them into
+    /// that group's requirements. A backend whose exchange submits nothing
+    /// on the group's native collectives declares none.
+    fn sampled_token_exchange_requirements(
+        &self,
+        _members: usize,
+    ) -> Result<
+        Vec<crate::communication::CommunicationOperationRequirement>,
+        crate::communication::CommunicationManifestError,
+    > {
+        Ok(Vec::new())
+    }
 }
 
 /// Backend observations used by facade inspection and memory forecasts.
