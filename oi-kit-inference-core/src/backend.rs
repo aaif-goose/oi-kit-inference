@@ -3082,6 +3082,33 @@ pub enum SampledTokenContribution<S> {
     Receive,
 }
 
+/// Width of the row that exchanges a sampled token as one sum over a
+/// sampling group of `members`: a failure word per member, a word marking a
+/// selected token, and the token.
+pub const fn sampled_token_exchange_width(members: usize) -> usize {
+    members + 2
+}
+
+/// The exact sum reduction a partition planner admits on a sampling group of
+/// `members`, so a backend can exchange a sampled token as one F32 row of
+/// [`sampled_token_exchange_width`] words in a single collective.
+pub fn sampled_token_exchange_requirement(
+    members: usize,
+) -> Result<
+    crate::communication::CommunicationOperationRequirement,
+    crate::communication::CommunicationManifestError,
+> {
+    use crate::communication::{
+        CommunicationOperation, CommunicationOperationRequirement, CommunicationTensorLimits,
+    };
+    CommunicationOperationRequirement::tensors(
+        CommunicationOperation::AllReduceSum,
+        [crate::checkpoint::TensorDtype::F32],
+        CommunicationTensorLimits::new(1, 2, sampled_token_exchange_width(members), None)?,
+        true,
+    )
+}
+
 /// A member of the partition's sampling group could not take its part in
 /// the exchange of a sampled token: the sampling rank could not select it,
 /// or a member could not set up its sampling step.
@@ -3245,7 +3272,9 @@ pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
     /// token that `rank` selected, or, when any member contributed
     /// [`SampledTokenContribution::Failed`], a failure whose source is a
     /// [`SampledTokenFailure`] for that member: `rank` when it failed, the
-    /// lowest failed member otherwise.
+    /// lowest failed member otherwise. Besides the group's publication and
+    /// failure agreement, the planner admits only
+    /// [`sampled_token_exchange_requirement`] for this exchange.
     fn exchange_sampled_token(
         contribution: SampledTokenContribution<Self::Sample>,
         rank: usize,

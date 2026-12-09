@@ -1286,25 +1286,11 @@ fn communication_manifest(
             true,
         )
         .map_err(|error| error.to_string())?;
-        let mut requirements = vec![
+        plan = plan.with_session_group(session_group_requirements(
+            topology,
             publication,
-            partitioned_session_failure_agreement_requirement(),
-        ];
-        if topology.expert() > 1 && additional_tensor_reduction.is_some() {
-            requirements.push(
-                CommunicationOperationRequirement::tensors(
-                    CommunicationOperation::AllReduceSum,
-                    vec![TensorDtype::I32],
-                    CommunicationTensorLimits::new(1, 1, 1, None)
-                        .map_err(|error| error.to_string())?,
-                    true,
-                )
-                .map_err(|error| error.to_string())?,
-            );
-        }
-        plan = plan.with_session_group(
-            CommunicationGroupRequirements::new(requirements).map_err(|error| error.to_string())?,
-        );
+            topology.expert() > 1 && additional_tensor_reduction.is_some(),
+        )?);
     }
 
     if topology.tensor() > 1 || routes_per_token.is_some() {
@@ -1327,6 +1313,13 @@ fn communication_manifest(
                     reduction_dtypes.push(dtype.clone());
                 }
             }
+        }
+        if plan.session_group_id().is_none() {
+            // The tensor group is then the sampling group, and its reduction
+            // also carries the token exchange.
+            reduction_elements = reduction_elements.max(
+                oi_kit_inference_core::backend::sampled_token_exchange_width(topology.tensor()),
+            );
         }
         let reduce = CommunicationOperationRequirement::tensors(
             CommunicationOperation::AllReduceSum,
@@ -1508,6 +1501,39 @@ fn communication_manifest(
         tensor_group,
         expert_group,
     ))
+}
+
+/// Requirements of the session group, which publishes the output and
+/// exchanges each sampled token: the publication, the failure agreement and
+/// one exact sum reduction. The reduction covers the token exchange and,
+/// with `row_status`, the row providers' one-word I32 status agreement.
+fn session_group_requirements(
+    topology: ParallelTopology,
+    publication: CommunicationOperationRequirement,
+    row_status: bool,
+) -> Result<CommunicationGroupRequirements, String> {
+    let exchange =
+        oi_kit_inference_core::backend::sampled_token_exchange_requirement(topology.world_size())
+            .map_err(|error| error.to_string())?;
+    let reduction = if row_status {
+        CommunicationOperationRequirement::tensors(
+            CommunicationOperation::AllReduceSum,
+            [TensorDtype::I32, TensorDtype::F32],
+            exchange
+                .limits()
+                .ok_or("the token exchange has no tensor limits")?,
+            true,
+        )
+        .map_err(|error| error.to_string())?
+    } else {
+        exchange
+    };
+    CommunicationGroupRequirements::new([
+        publication,
+        partitioned_session_failure_agreement_requirement(),
+        reduction,
+    ])
+    .map_err(|error| error.to_string())
 }
 
 fn output_tensor_elements(
@@ -7186,5 +7212,93 @@ where
     {
         self.visitor
             .visit(prepared.into_binding(), self.extension, store)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether `requirements` admit one exact `operation` on a tensor of
+    /// `dtype` with `rank` axes and `elements` elements, submitted and
+    /// completed, as a native group validates a submission.
+    fn admits(
+        requirements: &CommunicationGroupRequirements,
+        operation: CommunicationOperation,
+        dtype: TensorDtype,
+        rank: usize,
+        elements: usize,
+    ) -> bool {
+        requirements
+            .operations()
+            .iter()
+            .find(|requirement| requirement.operation() == operation)
+            .is_some_and(|requirement| {
+                requirement.exact_completion()
+                    && requirement.dtypes().contains(&dtype)
+                    && requirement.limits().is_some_and(|limits| {
+                        limits.max_tensors() >= 1
+                            && limits.max_tensor_rank() >= rank
+                            && limits.max_tensor_elements() >= elements
+                            && limits.max_output_tensor_elements() >= elements
+                    })
+            })
+    }
+
+    fn publication() -> CommunicationOperationRequirement {
+        CommunicationOperationRequirement::tensors(
+            CommunicationOperation::Broadcast,
+            [TensorDtype::Bf16, TensorDtype::F32],
+            CommunicationTensorLimits::new(1, 3, 4096, None).unwrap(),
+            true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn session_group_admits_exactly_the_token_exchange() {
+        for (tensor, pipeline) in [(1, 2), (2, 2), (1, 4)] {
+            let topology = ParallelTopology::new(tensor, pipeline, 1, 1).unwrap();
+            let requirements = session_group_requirements(topology, publication(), false).unwrap();
+            let width = topology.world_size() + 2;
+            let exchange = |dtype, elements| {
+                admits(
+                    &requirements,
+                    CommunicationOperation::AllReduceSum,
+                    dtype,
+                    2,
+                    elements,
+                )
+            };
+            assert!(exchange(TensorDtype::F32, width), "{topology:?}");
+            assert!(!exchange(TensorDtype::F32, width + 1), "{topology:?}");
+            assert!(!exchange(TensorDtype::Bf16, width), "{topology:?}");
+            assert!(!admits(
+                &requirements,
+                CommunicationOperation::AllReduceSum,
+                TensorDtype::F32,
+                3,
+                width
+            ));
+            assert!(requirements.operations().contains(&publication()));
+            assert!(requirements
+                .operations()
+                .contains(&partitioned_session_failure_agreement_requirement()));
+        }
+    }
+
+    #[test]
+    fn session_group_reduction_covers_row_status_and_token_exchange() {
+        let topology = ParallelTopology::new(1, 2, 2, 1).unwrap();
+        let requirements = session_group_requirements(topology, publication(), true).unwrap();
+        let reduction = CommunicationOperation::AllReduceSum;
+        assert!(admits(&requirements, reduction, TensorDtype::I32, 1, 1));
+        assert!(admits(
+            &requirements,
+            reduction,
+            TensorDtype::F32,
+            2,
+            topology.world_size() + 2
+        ));
     }
 }

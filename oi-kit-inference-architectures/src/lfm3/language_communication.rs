@@ -88,7 +88,15 @@ impl SelectedLanguagePartition {
         let mut projection = TopologyCommunicationPlan::new()
             .with_completion_policy(policy)
             .with_session_group(
-                CommunicationGroupRequirements::new([broadcast, agree.clone()]).map_err(failure)?,
+                CommunicationGroupRequirements::new([
+                    broadcast,
+                    agree.clone(),
+                    oi_kit_inference_core::backend::sampled_token_exchange_requirement(
+                        topology.world_size(),
+                    )
+                    .map_err(failure)?,
+                ])
+                .map_err(failure)?,
             );
         if topology.tensor() > 1 {
             let reduce = tensor_op(CommunicationOperation::AllReduceSum, max_hidden, max_hidden)?;
