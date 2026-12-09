@@ -112,6 +112,35 @@ pub(crate) fn instantiated(
     Ok(source)
 }
 
+/// The most lanes [`merge_steps`] merges.
+pub(crate) const MERGE_LANES: u32 = 32;
+
+/// The pairwise merge of up to [`MERGE_LANES`] lanes as straight-line
+/// kernel code: step `idx` computes the partial sums `acc` of lane `idx`
+/// with its low bits reversed (`SAFEROCM_LEAF(idx)`, `values` sums of type
+/// `ty` at once), then adds them to the sums completed before it, as a
+/// binary counter carries, in `stack` (`ty stack[6][values]`). Taking the
+/// lanes in that order, this adds lane `i + s` to lane `i` for `s = lanes
+/// / 2, ..., 1`, and leaves the merged sums in `stack[0]`. Steps from
+/// `lanes` (a power of two) on are skipped. Every index is a constant, so
+/// the stack stays in registers.
+pub(crate) fn merge_steps(lanes: &str, values: &str, ty: &str) -> String {
+    let mut text = String::new();
+    for idx in 0..MERGE_LANES {
+        let depth = idx.count_ones();
+        let merges = (idx + 1).trailing_zeros();
+        text.push_str(&format!(
+            "if ({idx} < {lanes}) {{ SAFEROCM_LEAF({idx}) \
+             _Pragma(\"unroll\") for (int x_ = 0; x_ < {values}; ++x_) {{ {ty} cur_ = acc[x_];"
+        ));
+        for merge in 0..merges {
+            text.push_str(&format!(" cur_ = stack[{}][x_] + cur_;", depth - 1 - merge));
+        }
+        text.push_str(&format!(" stack[{}][x_] = cur_; }} }}\n", depth - merges));
+    }
+    text
+}
+
 /// The dtypes of the fallback GEMM kernel: [`DType::GEMM`] and F64.
 pub(crate) const FALLBACK_GEMM_DTYPES: [DType; 4] =
     [DType::F32, DType::F16, DType::BF16, DType::F64];
