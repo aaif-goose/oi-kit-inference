@@ -23,7 +23,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install build tools
         run: |
           rustup toolchain install
@@ -42,7 +42,7 @@ jobs:
           hit: ${{ steps.cache.outputs.native-hit }}
       - name: Build the shared test executable
         run: python3 validation/run_native_ring_tests.py --profile conformance --features mlx,distributed,accelerate --export-executable target/ring-artifact/native-ring-tests
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ring-executable
           path: target/ring-artifact
@@ -64,8 +64,8 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ring-executable
           path: ring-artifact
@@ -75,7 +75,7 @@ jobs:
           python3 validation/run_native_ring_tests.py --executable "$PWD/ring-artifact/native-ring-tests" \
             --shard ${{ matrix.shard }} --shards 5 \
             --test-timeout 600 --suite-timeout 1800 --results-dir target/ring-results
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ring-results-${{ matrix.shard }}

@@ -23,7 +23,7 @@ runs:
         CACHE_TARGET: ${{ inputs.target }}
         CACHE_MAX_MIB: ${{ inputs.max-mib }}
       run: python3 validation/rust_cache.py prune "$CACHE_TARGET" --max-mib "$CACHE_MAX_MIB"
-    - uses: actions/cache/save@v4
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: github.ref == 'refs/heads/main' && inputs.hit != 'true'
       with:
         path: ${{ inputs.target }}
