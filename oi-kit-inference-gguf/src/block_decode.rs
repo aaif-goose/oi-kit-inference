@@ -14,6 +14,9 @@ pub struct BlockDecoder {
     bytes: usize,
 }
 impl BlockDecoder {
+    /// Maximum number of decoded scalars in one supported GGML block.
+    pub const MAX_BLOCK_VALUES: usize = 256;
+
     /// Selects the scalar decoder for an encoding and byte order.
     pub fn new(encoding: GgmlType, endian: Endian) -> Result<Self> {
         if !matches!(
@@ -228,36 +231,26 @@ impl BlockDecoder {
                     }
                 }
             }
-            GgmlType::Q2K | GgmlType::Q3K => {
-                let q3 = self.encoding == GgmlType::Q3K;
-                let d = self.half(&b[if q3 { 108 } else { 80 }..]);
-                let dm = if q3 { 0. } else { self.half(&b[82..]) };
-                for g in 0..16 {
-                    let low = if q3 {
-                        (b[96 + g % 8] >> (4 * (g / 8))) & 15
-                    } else {
-                        b[g] & 15
-                    };
-                    let scale = if q3 {
-                        i32::from(low | (((b[104 + g % 4] >> (2 * (g / 4))) & 3) << 4)) - 32
-                    } else {
-                        i32::from(low)
-                    };
-                    let scaled = d * scale as f32;
-                    let minimum = if q3 { 0. } else { dm * (b[g] >> 4) as f32 };
-                    let offset = (g / 8) * 32 + (g % 2) * 16;
-                    let shift = ((g % 8) / 2) * 2;
+            GgmlType::Q2K => {
+                let d = self.half(&b[80..]);
+                let dm = self.half(&b[82..]);
+                for group in 0..16 {
+                    let scale = d * f32::from(b[group] & 15);
+                    let minimum = dm * f32::from(b[group] >> 4);
+                    let offset = 16 + (group / 8) * 32 + (group % 2) * 16;
+                    let shift = ((group % 8) / 2) * 2;
                     for i in 0..16 {
-                        let code = ((b[if q3 { 32 } else { 16 } + offset + i] >> shift) & 3) as i32;
-                        let code = code
-                            - if q3 && b[(g % 2) * 16 + i] & (1 << (g / 2)) == 0 {
-                                4
-                            } else {
-                                0
-                            };
-                        y[g * 16 + i] = encode(scaled * code as f32 - minimum);
+                        let code = (b[offset + i] >> shift) & 3;
+                        y[group * 16 + i] = encode(scale * f32::from(code) - minimum);
                     }
                 }
+            }
+            GgmlType::Q3K => {
+                let scale = self.half(&b[108..]);
+                q3k_codes(b, |index, group_scale, code| {
+                    // Scaling the group first preserves the sign of decoded zeros.
+                    y[index] = encode((scale * group_scale as f32) * code as f32);
+                });
             }
             GgmlType::MxFp4 => {
                 // Pinned GGML uses doubled FP4 integers and a halved E8M0
@@ -285,6 +278,23 @@ impl BlockDecoder {
     }
 }
 
+/// Visits each weight's index, signed six-bit group scale and signed three-bit code.
+pub(crate) fn q3k_codes(block: &[u8], mut emit: impl FnMut(usize, i32, i32)) {
+    for group in 0..16 {
+        let low_scale = (block[96 + group % 8] >> (4 * (group / 8))) & 15;
+        let high_scale = (block[104 + group % 4] >> (2 * (group / 4))) & 3;
+        let scale = i32::from(low_scale | high_scale << 4) - 32;
+        let offset = 32 + (group / 8) * 32 + (group % 2) * 16;
+        let shift = ((group % 8) / 2) * 2;
+        for i in 0..16 {
+            let low = (block[offset + i] >> shift) & 3;
+            let high = block[(group % 2) * 16 + i] & (1 << (group / 2));
+            let code = i32::from(low) - if high == 0 { 4 } else { 0 };
+            emit(group * 16 + i, scale, code);
+        }
+    }
+}
+
 /// Checked borrowed storage for bounded packed row decoding.
 pub struct PackedRows<'a> {
     decoder: BlockDecoder,
@@ -294,6 +304,60 @@ pub struct PackedRows<'a> {
 }
 
 impl PackedRows<'_> {
+    /// Contracts one original weight row with an FP32 activation row in column order.
+    /// Only one decoded block is live. Each product accumulates with fused multiply-add.
+    pub fn dot_row(&self, row: usize, input: &[f32], workspace: &mut [f32]) -> Result<f32> {
+        let columns = self.row_bytes / self.decoder.bytes * self.decoder.values;
+        if input.len() != columns {
+            return Err(Error::tensor(
+                "<blocks>",
+                "packed dot input width differs from row",
+            ));
+        }
+        let mut sum = 0.0;
+        self.visit_row_blocks(row, workspace, |column, weights| {
+            for (&activation, &weight) in input[column..].iter().zip(weights) {
+                sum = activation.mul_add(weight, sum);
+            }
+        })?;
+        Ok(sum)
+    }
+
+    /// Calls the consumer in column order with one decoded block at a time.
+    /// Requires caller-owned workspace for one block, independent of matrix dimensions.
+    pub fn visit_row_blocks(
+        &self,
+        row: usize,
+        workspace: &mut [f32],
+        mut consume: impl FnMut(usize, &[f32]),
+    ) -> Result<()> {
+        if row >= self.physical_rows {
+            return Err(Error::tensor(
+                "<blocks>",
+                "packed row index exceeds storage",
+            ));
+        }
+        let available = workspace.len();
+        let decoded = workspace.get_mut(..self.decoder.values).ok_or_else(|| {
+            Error::tensor(
+                "<blocks>",
+                format!(
+                    "one {:?} block requires {} F32 values, workspace has {available}",
+                    self.decoder.encoding, self.decoder.values
+                ),
+            )
+        })?;
+        let start = row * self.row_bytes;
+        for (index, encoded) in self.encoded[start..start + self.row_bytes]
+            .chunks_exact(self.decoder.bytes)
+            .enumerate()
+        {
+            self.decoder.decode_into(encoded, decoded)?;
+            consume(index * decoded.len(), decoded);
+        }
+        Ok(())
+    }
+
     /// Decodes one physical row into an exactly sized FP32 destination.
     pub fn decode_row(&self, row: usize, output: &mut [f32]) -> Result<()> {
         let end = row

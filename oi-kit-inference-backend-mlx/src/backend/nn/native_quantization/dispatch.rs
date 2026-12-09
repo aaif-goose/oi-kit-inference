@@ -826,6 +826,50 @@ pub(super) fn iq_linear_metal(
     output.reshape(&shape, stream)
 }
 
+/// Computes X W directly from packed device rows. Adjacent threads decode
+/// adjacent output columns and retain one FP32 accumulator each.
+pub(super) fn non_transposed_linear_metal(
+    input: &Array,
+    view: &NativeQuantizedTensor,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    let mut shape = input.shape().to_vec();
+    if shape.last() != Some(&view.rows) {
+        return Err(Exception::custom(format!(
+            "packed linear expected trailing dimension {}, got {shape:?}",
+            view.rows
+        )));
+    }
+    *shape.last_mut().expect("checked trailing dimension") = view.columns;
+    let batches = i32::try_from(input.size() / view.rows as usize)
+        .map_err(|_| Exception::custom("packed linear batch exceeds Metal grid range"))?;
+    if batches == 0 {
+        return safemlx::ops::zeros::<f32>(&shape, stream);
+    }
+    let input = match input.dtype() {
+        Dtype::Float16 | Dtype::Bfloat16 | Dtype::Float32 => input.clone(),
+        _ => input.as_dtype(Dtype::Float32, stream)?,
+    };
+    let (block_values, block_bytes) = view.format().block_geometry();
+    let config = CustomKernelConfig::new()
+        .with_template_arg_int("IN_DIM", view.rows)
+        .with_template_arg_int("OUT_DIM", view.columns)
+        .with_template_arg_int("BLOCKS", view.columns / block_values)
+        .with_template_arg_int("BLOCK_BYTES", block_bytes)
+        .with_template_arg_int("ROW_START", view.row_start)
+        .with_grid([view.columns, batches, 1])
+        .with_thread_group([32, 1, 1])
+        .with_output_arg(shape, Dtype::Float32);
+    let key = (view.format(), view.storage.endian == GgufEndian::Big);
+    IQ_NON_TRANSPOSED_KERNEL.with(|cell| {
+        let mut kernels = cell.borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(entry) = kernels.entry(key) {
+            entry.insert(iq_non_transposed_kernel(key.0, key.1)?);
+        }
+        kernels[&key].apply_one_device([&input, view.storage.bytes()], &config, stream)
+    })
+}
+
 pub(super) fn iq_embedding_metal(
     indices: &Array,
     view: &NativeQuantizedTensor,

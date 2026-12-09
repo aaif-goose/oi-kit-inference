@@ -62,15 +62,23 @@ impl ReplicatedTextMechanismSupport for MlxReplicatedTextSupport {
                 && matches!(descriptor.logical_shape(), [_, rows, columns]
                     if rows.is_multiple_of(4) && columns.is_multiple_of(32));
         }
+        let packed_matrix_or_bank = matches!(descriptor.logical_shape(), [_, _] | [_, _, _]);
         !cfg!(feature = "cuda")
-            && descriptor.logical_shape().len() == 2
+            && packed_matrix_or_bank
             && matches!(
                 descriptor.executable(),
                 oi_kit_inference_checkpoint::LinearFormat::GgufIQuant {
                     ggml_type,
                     endian: oi_kit_inference_gguf::Endian::Little,
-                } if ggml_type != oi_kit_inference_gguf::GgmlType::NvFp4
-                    && oi_kit_inference_gguf::packed_dot::supports_packed_dot(ggml_type)
+                } if matches!(ggml_type,
+                    oi_kit_inference_gguf::GgmlType::Q2K
+                    | oi_kit_inference_gguf::GgmlType::Q3K
+                    | oi_kit_inference_gguf::GgmlType::Q4_0
+                    | oi_kit_inference_gguf::GgmlType::Q4_1
+                    | oi_kit_inference_gguf::GgmlType::Q5_0)
+                    || (descriptor.logical_shape().len() == 2
+                        && ggml_type != oi_kit_inference_gguf::GgmlType::NvFp4
+                        && crate::native_quantization::uses_packed_dot(ggml_type))
             )
     }
 

@@ -9,6 +9,12 @@ pub enum NativeQuantizationFormat {
     GgufNvFp4,
     /// GGUF Q4_0 blocks with one FP16 scale per 32 signed values.
     GgufQ4_0,
+    /// GGUF Q4_1 blocks with a scale and a minimum per 32 values.
+    GgufQ4_1,
+    /// GGUF Q2_K blocks with 16 affine subgroups per superblock.
+    GgufQ2K,
+    /// GGUF Q3_K blocks with 16 signed scales per superblock.
+    GgufQ3K,
     /// GGUF Q5_0 blocks with an FP16 scale per 32 signed values.
     GgufQ5_0,
     /// GGUF/GGML Q4_K blocks: 256 weights in 144 bytes.
@@ -47,6 +53,9 @@ impl NativeQuantizationFormat {
         Some(match ty {
             GgmlType::NvFp4 => Self::GgufNvFp4,
             GgmlType::Q4_0 => Self::GgufQ4_0,
+            GgmlType::Q4_1 => Self::GgufQ4_1,
+            GgmlType::Q2K => Self::GgufQ2K,
+            GgmlType::Q3K => Self::GgufQ3K,
             GgmlType::Q5_0 => Self::GgufQ5_0,
             GgmlType::Q4K => Self::GgufQ4K,
             GgmlType::Q5K => Self::GgufQ5K,
@@ -71,6 +80,9 @@ impl NativeQuantizationFormat {
         Some(match self {
             Self::GgufNvFp4 => GgmlType::NvFp4,
             Self::GgufQ4_0 => GgmlType::Q4_0,
+            Self::GgufQ4_1 => GgmlType::Q4_1,
+            Self::GgufQ2K => GgmlType::Q2K,
+            Self::GgufQ3K => GgmlType::Q3K,
             Self::GgufQ5_0 => GgmlType::Q5_0,
             Self::GgufQ4K => GgmlType::Q4K,
             Self::GgufQ5K => GgmlType::Q5K,
@@ -232,7 +244,9 @@ impl NativeQuantizedTensor {
     ///
     /// Supported little-endian formats contract binary32 activations with the
     /// original integer weight blocks. Other formats use bounded float decoding
-    /// or a native device kernel.
+    /// or a native device kernel. For `transpose == false`, Metal computes
+    /// `input × weight` directly from packed rows with an FP32 result and
+    /// no host decode workspace.
     pub fn linear(
         &self,
         input: &Array,
@@ -322,7 +336,7 @@ impl NativeQuantizedTensor {
                         .ok()
                         == Some(DeviceType::Cpu))
                 && self.storage.endian == GgufEndian::Little
-                && oi_kit_inference_gguf::packed_dot::supports_packed_dot(*ty)
+                && crate::native_quantization::uses_packed_dot(*ty)
         }) {
             if input.shape().last() != Some(&self.columns) {
                 return Err(Exception::custom("packed projection input width mismatch"));
@@ -342,10 +356,14 @@ impl NativeQuantizedTensor {
                 "ordered Q8_0 dots require an FP32 integer-dot projection",
             ));
         }
-        if backend == NativeExecutionBackend::Metal && transpose {
-            return iq_linear_metal(input, self, stream);
+        if backend == NativeExecutionBackend::Metal {
+            return if transpose {
+                iq_linear_metal(input, self, stream)
+            } else {
+                non_transposed_linear_metal(input, self, stream)
+            };
         }
-        self.linear_fallback(input, transpose, stream)
+        self.linear_streaming(input, transpose, stream)
     }
 
     /// Looks up and dequantizes selected rows from a native matrix.
@@ -396,71 +414,63 @@ impl NativeQuantizedTensor {
         Ok(dense)
     }
 
-    pub(super) fn linear_fallback(
-        &self,
-        input: &Array,
-        transpose: bool,
-        stream: &Stream,
-    ) -> Result<Array, Exception> {
-        if native_execution_backend(stream)? == NativeExecutionBackend::GenericFallback {
-            return self.linear_cpu_streaming(input, transpose, stream);
-        }
-        let dense = self.dequantize(stream)?;
-        if transpose {
-            matmul(input, dense.transpose(stream)?, stream)
-        } else {
-            matmul(input, dense, stream)
-        }
-    }
-
-    pub(super) fn linear_cpu_streaming(
+    // The host contraction consumes each decoded block synchronously. The
+    // submitted device copy owns the result and references no decoder workspace.
+    fn linear_streaming(
         &self,
         input: &Array,
         transpose: bool,
         stream: &Stream,
     ) -> Result<Array, Exception> {
         let expected = if transpose { self.columns } else { self.rows };
-        if input.dim(-1) != expected {
+        if input.shape().last() != Some(&expected) {
             return Err(Exception::custom(format!(
-                "native CPU linear expected trailing dimension {expected}, got {:?}",
+                "packed linear expected trailing dimension {expected}, got {:?}",
                 input.shape()
             )));
         }
-        let outer = input.size() as i32 / expected;
-        let input = input.as_dtype(Dtype::Float32, stream)?;
+        let outer = input.size() / expected as usize;
+        let input = input
+            .as_dtype(Dtype::Float32, stream)?
+            .contiguous(false, stream)?;
         eval([&input, self.storage.bytes()])?;
         let evaluated_input = input.evaluated()?;
-        let input_values = evaluated_input.as_slice::<f32>();
+        let inputs = evaluated_input.as_slice::<f32>();
         let evaluated_storage = self.storage.bytes.evaluated()?;
-        let raw = evaluated_storage.as_slice::<u8>();
-
-        let packed = self.packed_rows(raw)?;
-        let mut weights = vec![0.0; self.columns as usize];
+        let packed = self.packed_rows(evaluated_storage.as_slice::<u8>())?;
         let output_width = if transpose { self.rows } else { self.columns };
-        let mut output = vec![0.0f32; outer as usize * output_width as usize];
-        if transpose {
-            for output_row in 0..self.rows {
-                self.decode_row(&packed, 0, output_row, &mut weights)?;
-                for input_row in 0..outer as usize {
-                    let input_start = input_row * self.columns as usize;
-                    output[input_row * self.rows as usize + output_row as usize] = dot_f32(
-                        &input_values[input_start..input_start + self.columns as usize],
-                        &weights,
-                    );
-                }
-            }
-        } else {
-            for weight_row in 0..self.rows {
-                self.decode_row(&packed, 0, weight_row, &mut weights)?;
-                for input_row in 0..outer as usize {
-                    let scale = input_values[input_row * self.rows as usize + weight_row as usize];
-                    let output_row = &mut output[input_row * self.columns as usize
-                        ..(input_row + 1) * self.columns as usize];
-                    for (value, weight) in output_row.iter_mut().zip(&weights) {
-                        *value += scale * weight;
+        let count = outer
+            .checked_mul(output_width as usize)
+            .ok_or_else(|| Exception::custom("packed matrix output size overflows"))?;
+        let mut output = vec![0.0; count];
+        let mut scratch = [0.0; oi_kit_inference_gguf::BlockDecoder::MAX_BLOCK_VALUES];
+        for row in 0..self.rows {
+            let physical = self.physical_row(0, row)?;
+            packed
+                .visit_row_blocks(physical, &mut scratch, |column, weights| {
+                    if transpose {
+                        project_decoded_block(
+                            inputs,
+                            self.columns as usize,
+                            column,
+                            weights,
+                            &mut output,
+                            self.rows as usize,
+                            row as usize,
+                        );
+                    } else {
+                        for (input, output) in inputs
+                            .chunks_exact(expected as usize)
+                            .zip(output.chunks_exact_mut(output_width as usize))
+                        {
+                            let scale = input[row as usize];
+                            for (value, weight) in output[column..].iter_mut().zip(weights) {
+                                *value += scale * weight;
+                            }
+                        }
                     }
-                }
-            }
+                })
+                .map_err(block_decode_error)?;
         }
         let mut shape = input.shape()[..input.ndim() - 1].to_vec();
         shape.push(output_width);

@@ -4,8 +4,8 @@
 //! logical matrices as zero-copy row views. Backends select kernels from the
 //! format, operation, shape, and device; callers remain independent of the
 //! originating model architecture. Metal linear kernels reuse each decoded
-//! block across a small activation-row tile. CPU execution decodes one packed
-//! weight row at a time into bounded scratch space; it never materializes the
+//! block across a small activation-row tile. Scalar fallback execution decodes one packed
+//! block at a time into 1 KiB of host workspace; it never materializes the
 //! complete dense matrix or a second persistent affine copy.
 //!
 //! The bundled MLX C API does not wrap an mmap region as a guaranteed
@@ -19,10 +19,24 @@ use safemlx::DeviceType;
 use safemlx::{
     error::Exception,
     fast::{CustomKernelConfig, MetalKernel},
-    ops::matmul,
     transforms::eval,
     Array, Dtype, Stream,
 };
+
+/// Encodings selected by MLX for its packed-activation projection paths.
+/// Other supported GGUF encodings use their device-specific projection.
+pub(crate) const fn uses_packed_dot(encoding: GgmlType) -> bool {
+    matches!(
+        encoding,
+        GgmlType::Q5_0
+            | GgmlType::Q8_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::IQ4NL
+            | GgmlType::NvFp4
+    )
+}
 
 const Q4_K_BLOCK_VALUES: i32 = 256;
 const Q4_K_BLOCK_BYTES: i32 = 144;
@@ -77,6 +91,8 @@ thread_local! {
     static NVFP4_DOT_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static NVFP4_ACTIVATION_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static IQ_LINEAR_KERNEL: RefCell<HashMap<(NativeQuantizationFormat, bool), MetalKernel>> =
+        RefCell::new(HashMap::new());
+    static IQ_NON_TRANSPOSED_KERNEL: RefCell<HashMap<(NativeQuantizationFormat, bool), MetalKernel>> =
         RefCell::new(HashMap::new());
     static IQ_BATCH_KERNEL: RefCell<HashMap<(NativeQuantizationFormat, bool), MetalKernel>> =
         RefCell::new(HashMap::new());

@@ -163,7 +163,7 @@ pub(super) fn record(
             native.detail = "Metal decodes directly into the projection dtype when scale values permit; checked host decoding copies a bounded F32 tile to the device".into();
             result.storage.push(native);
         }
-        LinearFormat::GgufIQuant { ggml_type, .. } => match device {
+        LinearFormat::GgufIQuant { ggml_type, endian } => match device {
             Some(device) if native_quantization::uses_metal_device(device) => {
                 use oi_kit_inference_gguf::GgmlType;
                 if arithmetic == oi_kit_inference_nn::LinearArithmetic::GgmlBlockDot
@@ -209,16 +209,40 @@ pub(super) fn record(
                 }
                 result.missing.push("GGUF direct Metal kernel register/threadgroup scratch is native-private; no full dense weight conversion".into());
             }
-            Some(_) => {
-                let mut row = allocation(
-                    "decoded_weight_row",
-                    bytes(&[input], 4)?,
+            Some(device) => {
+                let packed_dot = device == safemlx::DeviceType::Cpu
+                    && arithmetic.compute_element().unwrap_or(element) == TensorElementType::F32
+                    && endian == oi_kit_inference_gguf::Endian::Little
+                    && crate::native_quantization::uses_packed_dot(ggml_type);
+                let (name, payload) = if packed_dot {
+                    let (values, size) =
+                        oi_kit_inference_gguf::packed_dot::activation_block_geometry(ggml_type)
+                            .expect("packed dot supports the selected encoding");
+                    (
+                        "packed_dot_activations",
+                        bytes(&[rows, input.div_ceil(values as u64)], size as u64)?,
+                    )
+                } else {
+                    (
+                        "decoded_weight_block",
+                        bytes(
+                            &[ggml_type
+                                .block_and_bytes()
+                                .map_err(Error::invalid_input_source)?
+                                .0],
+                            4,
+                        )?,
+                    )
+                };
+                let mut workspace = allocation(
+                    name,
+                    payload,
                     MechanismStorageRole::Scratch,
                     StorageRetention::NativeCompletion,
                 );
-                row.placement = MechanismPlacement::Host;
-                row.detail = "ordinary GGUF fallback decodes one F32 weight row at a time".into();
-                result.storage.push(row);
+                workspace.placement = MechanismPlacement::Host;
+                workspace.detail = "synchronous host contraction workspace".into();
+                result.storage.push(workspace);
                 let mut output = allocation(
                     "host_projection_output",
                     bytes(&[rows, output], 4)?,
@@ -236,9 +260,9 @@ pub(super) fn record(
                     ));
                 }
             }
-            None => result.missing.push(
-                "GGUF device selection is unknown (direct Metal vs host row-wise decoding)".into(),
-            ),
+            None => result
+                .missing
+                .push("GGUF device selection is unknown (direct Metal or host contraction)".into()),
         },
         LinearFormat::E4M3BlockFp8(_) => {
             result.storage.push(allocation(

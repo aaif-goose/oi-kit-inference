@@ -68,7 +68,7 @@ fn signed_grid8(index: usize) -> [i8; 8] {
     IQ1S_GRID[index].to_le_bytes().map(|value| value as i8)
 }
 
-fn signed(value: f32, signs: u8, index: usize) -> f32 {
+fn signed<T: std::ops::Neg<Output = T>>(value: T, signs: u8, index: usize) -> T {
     if signs & KMASK_IQ2XS[index] != 0 {
         -value
     } else {
@@ -177,32 +177,31 @@ fn iq3_xxs(raw: &[u8], endian: Endian, out: &mut impl FnMut(f32)) {
 fn iq3_s(raw: &[u8], endian: Endian, out: &mut impl FnMut(f32)) {
     for block in raw.as_chunks::<110>().0 {
         let d = half(block, endian);
-        let qs = &block[2..66];
-        let qh = &block[66..74];
-        let signs = &block[74..106];
-        let scales = &block[106..110];
-        for pair in 0..4 {
-            let scale = scales[pair];
-            let db = [
-                d * f32::from(1 + 2 * (scale & 0xf)),
-                d * f32::from(1 + 2 * (scale >> 4)),
-            ];
-            for side in 0..2 {
-                let q = &qs[16 * pair + 8 * side..];
-                let sign = &signs[8 * pair + 4 * side..];
-                let high = usize::from(qh[2 * pair + side]);
-                for l in 0..4 {
-                    let first_index = usize::from(q[2 * l]) | ((high << (8 - 2 * l)) & 256);
-                    let second_index = usize::from(q[2 * l + 1]) | ((high << (7 - 2 * l)) & 256);
-                    let first = grid4(&IQ3S_GRID, first_index);
-                    let second = grid4(&IQ3S_GRID, second_index);
-                    for (j, value) in first.into_iter().enumerate() {
-                        out(signed(db[side] * f32::from(value), sign[l], j));
-                    }
-                    for (j, value) in second.into_iter().enumerate() {
-                        out(signed(db[side] * f32::from(value), sign[l], j + 4));
-                    }
-                }
+        iq3_s_codes(block, |_, code| out(d * code as f32));
+    }
+}
+
+/// Visits the signed grid values including their odd 32-element group scales.
+pub(crate) fn iq3_s_codes(block: &[u8], mut emit: impl FnMut(usize, i32)) {
+    let qs = &block[2..66];
+    let qh = &block[66..74];
+    let signs = &block[74..106];
+    for group in 0..8 {
+        let nibble = (block[106 + group / 2] >> (4 * (group % 2))) & 15;
+        let scale = i32::from(1 + 2 * nibble);
+        let high = usize::from(qh[group]);
+        for lane in 0..4 {
+            let index = 8 * group + 2 * lane;
+            let first_index = usize::from(qs[index]) | ((high << (8 - 2 * lane)) & 256);
+            let second_index = usize::from(qs[index + 1]) | ((high << (7 - 2 * lane)) & 256);
+            let first = grid4(&IQ3S_GRID, first_index);
+            let second = grid4(&IQ3S_GRID, second_index);
+            let sign = signs[4 * group + lane];
+            for (j, value) in first.into_iter().chain(second).enumerate() {
+                emit(
+                    group * 32 + lane * 8 + j,
+                    signed(scale * i32::from(value), sign, j),
+                );
             }
         }
     }

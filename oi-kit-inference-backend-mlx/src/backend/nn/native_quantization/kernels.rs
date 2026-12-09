@@ -89,6 +89,31 @@ pub(super) fn iq_linear_kernel(
     )
 }
 
+pub(super) fn iq_non_transposed_kernel(
+    format: NativeQuantizationFormat,
+    big_endian: bool,
+) -> Result<MetalKernel, Exception> {
+    MetalKernel::new(
+        format!("native_{format:?}_non_transposed_be_{big_endian}").to_lowercase(),
+        ["input", "weight"],
+        ["out"],
+        r#"
+        uint col = thread_position_in_grid.x;
+        size_t batch = thread_position_in_grid.y;
+        size_t row_bytes = size_t(BLOCKS) * BLOCK_BYTES;
+        const device uint8_t* w = weight + size_t(ROW_START) * row_bytes;
+        float sum = 0.0f;
+        for (uint k = 0; k < IN_DIM; ++k) {
+            sum = fma(float(input[batch * IN_DIM + k]), iq_value(w + k * row_bytes, 0, col), sum);
+        }
+        out[batch * OUT_DIM + col] = sum;
+        "#,
+        iq_metal_header(format, big_endian),
+        true,
+        false,
+    )
+}
+
 pub(super) fn iq_batch_kernel(
     format: NativeQuantizationFormat,
     big_endian: bool,
@@ -1119,6 +1144,45 @@ pub(super) fn iq_metal_header(format: NativeQuantizationFormat, big_endian: bool
     ));
 
     match format {
+        NativeQuantizationFormat::GgufQ4_1 => header.push_str(
+            r#"
+float iq_value(const device uint8_t* w, uint row, uint column) {
+    uint block = row + (column / 32u) * 20u;
+    uint packed = w[block + 4u + column % 16u];
+    uint value = column % 32u < 16u ? packed & 15u : packed >> 4u;
+    return iq_half(w, block) * float(value) + iq_half(w, block + 2u);
+}
+"#,
+        ),
+        NativeQuantizationFormat::GgufQ2K => header.push_str(
+            r#"
+float iq_value(const device uint8_t* w, uint row, uint column) {
+    uint block = row + (column / 256u) * 84u;
+    uint group = (column % 256u) / 16u;
+    uint offset = (group / 8u) * 32u + (group % 2u) * 16u + column % 16u;
+    uint value = (w[block + 16u + offset] >> (2u * ((group % 8u) / 2u))) & 3u;
+    uint scales = w[block + group];
+    return iq_half(w, block + 80u) * float(scales & 15u) * float(value)
+         - iq_half(w, block + 82u) * float(scales >> 4u);
+}
+"#,
+        ),
+        NativeQuantizationFormat::GgufQ3K => header.push_str(
+            r#"
+float iq_value(const device uint8_t* w, uint row, uint column) {
+    uint block = row + (column / 256u) * 110u;
+    uint group = (column % 256u) / 16u;
+    uint lane = (group % 2u) * 16u + column % 16u;
+    uint offset = (group / 8u) * 32u + lane;
+    int value = (w[block + 32u + offset] >> (2u * ((group % 8u) / 2u))) & 3u;
+    if ((w[block + lane] & (1u << (group / 2u))) == 0u) value -= 4;
+    uint low = (w[block + 96u + group % 8u] >> (4u * (group / 8u))) & 15u;
+    uint high = (w[block + 104u + group % 4u] >> (2u * (group / 4u))) & 3u;
+    int scale = int(low | (high << 4u)) - 32;
+    return iq_half(w, block + 108u) * float(scale) * float(value);
+}
+"#,
+        ),
         NativeQuantizationFormat::GgufQ4_0 => {
             header.push_str(concat!(
                 "float iq_value(const device uint8_t* w,uint r,uint c){",

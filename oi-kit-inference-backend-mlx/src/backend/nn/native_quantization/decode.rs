@@ -56,10 +56,40 @@ pub(super) fn packed_linear_cpu(
         .as_dtype(dtype, stream)
 }
 
-pub(super) fn dot_f32(lhs: &[f32], rhs: &[f32]) -> f32 {
-    lhs.iter()
-        .zip(rhs)
-        .fold(0.0f32, |sum, (&left, &right)| left.mul_add(right, sum))
+// Four independent routes reuse each weight. Carry each route's FMA chain
+// across block boundaries, including the final batch of fewer than four.
+pub(super) fn project_decoded_block(
+    inputs: &[f32],
+    width: usize,
+    column: usize,
+    weights: &[f32],
+    outputs: &mut [f32],
+    rows: usize,
+    row: usize,
+) {
+    let mut batches = inputs.chunks_exact(4 * width);
+    let mut destinations = outputs.chunks_exact_mut(4 * rows);
+    for (inputs, outputs) in batches.by_ref().zip(destinations.by_ref()) {
+        let mut sums: [f32; 4] = std::array::from_fn(|lane| outputs[lane * rows + row]);
+        for (offset, &weight) in weights.iter().enumerate() {
+            for lane in 0..4 {
+                sums[lane] = inputs[lane * width + column + offset].mul_add(weight, sums[lane]);
+            }
+        }
+        for (output, sum) in outputs.chunks_exact_mut(rows).zip(sums) {
+            output[row] = sum;
+        }
+    }
+    for (input, output) in batches
+        .remainder()
+        .chunks_exact(width)
+        .zip(destinations.into_remainder().chunks_exact_mut(rows))
+    {
+        output[row] = input[column..]
+            .iter()
+            .zip(weights)
+            .fold(output[row], |sum, (&x, &w)| x.mul_add(w, sum));
+    }
 }
 
 impl NativeQuantizedTensor {
@@ -157,7 +187,7 @@ pub(super) fn native_grouped_linear_cpu(
     let packed = weight.packed_rows(raw)?;
     let columns = weight.columns as usize;
     let rows = weight.rows as usize;
-    let mut weights = vec![0.0; columns];
+    let mut scratch = [0.0; oi_kit_inference_gguf::BlockDecoder::MAX_BLOCK_VALUES];
     let mut output = vec![0.0f32; ids.len() * rows];
     let mut start = 0;
     for run in ids.chunk_by(|a, b| a == b) {
@@ -172,42 +202,22 @@ pub(super) fn native_grouped_linear_cpu(
         let inputs = &input_values[start * columns..end * columns];
         let outputs = &mut output[start * rows..end * rows];
         for output_row in 0..weight.rows {
-            weight.decode_row(&packed, group, output_row, &mut weights)?;
-            project_decoded_row(inputs, &weights, outputs, rows, output_row as usize);
+            let physical = weight.physical_row(group, output_row)?;
+            packed
+                .visit_row_blocks(physical, &mut scratch, |column, block| {
+                    project_decoded_block(
+                        inputs,
+                        columns,
+                        column,
+                        block,
+                        outputs,
+                        rows,
+                        output_row as usize,
+                    );
+                })
+                .map_err(block_decode_error)?;
         }
         start = end;
     }
     Array::from_slice(&output, &[input.dim(0), weight.rows]).copy(stream)
-}
-
-// Accumulate independent routes together so they share the weight load and
-// each keeps its original column-order FMA chain.
-fn project_decoded_row(
-    inputs: &[f32],
-    weights: &[f32],
-    outputs: &mut [f32],
-    rows: usize,
-    row: usize,
-) {
-    let width = weights.len();
-    let mut batches = inputs.chunks_exact(4 * width);
-    let mut destinations = outputs.chunks_exact_mut(4 * rows);
-    for (inputs, outputs) in batches.by_ref().zip(destinations.by_ref()) {
-        let mut sums = [0.0; 4];
-        for (col, &weight) in weights.iter().enumerate() {
-            for lane in 0..4 {
-                sums[lane] = inputs[lane * width + col].mul_add(weight, sums[lane]);
-            }
-        }
-        for (values, sum) in outputs.chunks_exact_mut(rows).zip(sums) {
-            values[row] = sum;
-        }
-    }
-    for (input, output) in batches
-        .remainder()
-        .chunks_exact(width)
-        .zip(destinations.into_remainder().chunks_exact_mut(rows))
-    {
-        output[row] = dot_f32(input, weights);
-    }
 }

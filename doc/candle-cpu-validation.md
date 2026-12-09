@@ -271,6 +271,50 @@ the single GGUF file as the artifact. Compare the final prefill row with
 generation, prepare the same chat with `prepare_controlled_chat`, start it
 with `start_controlled`, then call `step` once and `run` to completion.
 
+## SmolLM2 Q2_K and IQ3_XS GGUF
+
+Candle CPU and the CPU runner from the Q8_0 section load the same
+[SmolLM2-135M-Instruct conversions](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/tree/09816acd5d99df7be770d85ea30822623dab342c).
+Both files contain 180 IQ4_NL projection matrices and a tied Q8_0 embedding.
+The 30 feed-forward down projections determine which three-bit path executes.
+
+| Published file suffix | Down projection encoding | SHA-256 |
+| --- | --- | --- |
+| `Q2_K` | Q3_K | `741ad12b64088fedc17c33aacb22e48be1972ef36a39f03666dd68bd15614fb9` |
+| `IQ3_XS` | IQ3_S | `dfb39501dd5f4b5e0bf0285e195ba044b5fd1b2b26eb12c166c116d5c867bbce` |
+
+On Apple M3 Ultra, every one of the 49,152 scores matches exactly at all
+37 France prompt positions and after each of three cached inputs. Both
+conversions produce the reference greedy sequence `504,3575,282,4649`.
+The seven-token prefix `1,9690,198,2683,359,253,5356` also matches exactly
+at every position and three cached steps. The short Q2_K case feeds
+`504,3575,282` and the short IQ3_XS case feeds the reference greedy IDs.
+The CPU dots accumulate integer products across each 256-value Q3_K or IQ3_S
+block before applying its weight and activation scales.
+
+To reproduce the France comparison, set `artifact` to either file,
+`PROMPT` to the France IDs above and `scores` to a temporary path ending
+in `.safetensors`. Use the same CPU build from `llama-cpp-sys-2` 0.1.146.
+
+```sh
+"$GGUF_ROOT/gguf_reference" "$artifact" "$scores" "$PROMPT" 3 cpu --greedy-activations
+cargo run --release -p oi-kit-inference --no-default-features --features candle \
+  --example candle_gguf_reference -- "$artifact" "$scores" --all-prefill
+```
+
+For the decoded-weight scalar path, a generated copy of the Q2_K artifact
+stores `blk.29.ffn_down.weight` as Q2_K. All 271 other tensor payloads match
+the published file. On the same seven-token prefix with three greedy cached
+inputs, all ten rows pass. Maximum relative L2 is `2.68e-5` and every
+argmax agrees. Generate the file with llama.cpp b13045 and run both engines
+against the result.
+
+```sh
+llama-quantize --allow-requantize --token-embedding-type q8_0 \
+  --tensor-type 'blk\.29\.ffn_down\.weight=q2_k' --tensor-type 'attn_.*weight=iq4_nl' \
+  --tensor-type 'ffn_(up|gate)\.weight=iq4_nl' "$artifact" "$generated" Q2_K 8
+```
+
 ## Dense NVFP4 GGUF
 
 Candle CPU and [llama.cpp at `4f4b5b2619`](https://github.com/ggml-org/llama.cpp/tree/4f4b5b261909eadb92758631c13506a7291b0c87)
@@ -598,6 +642,22 @@ overlap against the `0.02` relative L2 limit. This comparison uses resident
 expert banks on one CPU device.
 With every France prompt position requested from llama.cpp, all 15 prefill
 rows and the three cached decode rows match bit for bit.
+
+The `candle_gguf_reference --all-prefill` example on Apple M3 Ultra shows
+a numerical discrepancy on this native Q4_K/Q5_K/Q6_K control. With the
+DotProd CPU reference from `llama-cpp-sys-2` 0.1.146, three of the 18
+France rows pass and the maximum relative L2 is `0.23045`. All four
+generation decisions agree. With prompt `1,2,3` and cached inputs
+`4,5,6`, one of six rows passes and the maximum relative L2 is `0.07050`.
+Both prompts reproduce the same per-row metrics at the GLM PR base
+(`5d2b72503`). The cause of the difference from the earlier France
+comparison is unresolved.
+
+Candle CPU and Metal each advertise and execute grouped linear, gated
+product and ReLU². A two-group calculation with different route orders per
+token and unequal coefficients agrees with the independently evaluated
+weighted sums to within `5e-7` absolute error on both devices. Both
+placements report the tensor-parallel partial variants as unsupported.
 
 ### Independent expert cache
 
