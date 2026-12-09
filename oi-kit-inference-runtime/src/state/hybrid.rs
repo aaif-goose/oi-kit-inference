@@ -109,6 +109,13 @@ impl<M: HybridCacheStorage> HybridLayerState<M> {
         }
     }
 
+    pub(crate) fn compressed_attention(&mut self) -> Option<&mut CompressedLatentCache<M>> {
+        match &mut self.attention {
+            Some(HybridAttentionState::Compressed(cache)) => Some(cache),
+            _ => None,
+        }
+    }
+
     /// Borrows two selected streams in one lane.
     pub fn append_stream_pair(
         &mut self,

@@ -3642,7 +3642,10 @@ pub fn select_state_realization(
         && (request.topology.is_some()
             || !matches!(
                 requirements.access,
-                ReplicatedTextStateAccess::KeyValue | ReplicatedTextStateAccess::AttentionWithFixed
+                ReplicatedTextStateAccess::KeyValue
+                    | ReplicatedTextStateAccess::AttentionWithFixed
+                    | ReplicatedTextStateAccess::CompressedAttention
+                    | ReplicatedTextStateAccess::CompressedAttentionWithFixed
             )
             || !requirements.layout.layers().iter().all(|layer| {
                 use oi_kit_inference_core::cache::LayerCachePolicy;
@@ -3654,12 +3657,15 @@ pub fn select_state_realization(
                                 .sliding_window_i32()
                                 .is_ok_and(|window| window != Some(1))
                     }
+                    LayerCachePolicy::CompressedLatentRotary { attention, .. } => {
+                        *attention == oi_kit_inference_core::AttentionPolicy::Full
+                    }
                     LayerCachePolicy::FixedState { .. } => true,
                     _ => false,
                 }
             }))
     {
-        issues.push("resident prompt-cache requires local key/value or fixed state".into());
+        issues.push("resident prompt-cache requires local key/value, full compressed attention or fixed state".into());
     }
     if request.prompt_cache && !capabilities.prompt_cache {
         issues.push("state prompt-cache persistence".into());
