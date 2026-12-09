@@ -49,6 +49,10 @@ pub(super) struct Args {
     /// Override the per-model automatic prompt cache budget in bytes. Zero disables reuse.
     #[arg(long)]
     prompt_cache_bytes: Option<u64>,
+    /// Maximum tokens per eligible prefill pass. Omit for automatic sizing.
+    /// Zero disables caller-imposed chunking and prompt-cache reuse.
+    #[arg(long, value_name = "TOKENS")]
+    prefill_chunk_size: Option<usize>,
     /// Log per-generation token rates, prompt cache usage, and memory to stderr.
     #[arg(short, long)]
     verbose: bool,
@@ -286,6 +290,7 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                 preload,
                 args.listen,
                 &planning.common,
+                super::prefill_chunk_policy(args.prefill_chunk_size, 0),
                 args.verbose.then_some(&factory),
                 load,
             )
@@ -313,6 +318,17 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
         ),
         #[cfg(not(feature = "candle"))]
         CliBackend::Candle => anyhow::bail!("this build does not enable the Candle backend"),
+        #[cfg(feature = "rocm")]
+        CliBackend::Rocm => {
+            load_and_serve!(oi_kit_inference::backends::RocmBackendFactory::for_device(
+                &match (&trial_plan, planning.common.device) {
+                    (Some(plan), None) => plan.device().clone(),
+                    (_, requested) => super::rocm_device(requested)?,
+                }
+            )?)
+        }
+        #[cfg(not(feature = "rocm"))]
+        CliBackend::Rocm => anyhow::bail!("this build does not enable the ROCm backend"),
     }
 }
 
@@ -559,6 +575,7 @@ fn serve<
     preload: bool,
     listen: SocketAddr,
     defaults: &super::common::CommonOptions,
+    prefill: oi_kit_inference::api::PrefillChunkPolicy,
     diagnostics: Option<&impl BackendInspection>,
     mut load: impl FnMut(&ResolvedModel) -> Result<ServingModel<B, S>>,
 ) -> Result<()> {
@@ -620,6 +637,7 @@ fn serve<
             if let Err(error) = generate(
                 model,
                 defaults,
+                prefill,
                 diagnostics,
                 job.chat,
                 job.cancellation,
@@ -639,6 +657,7 @@ fn generate<
 >(
     session: &mut ServingModel<B, S>,
     defaults: &super::common::CommonOptions,
+    prefill: oi_kit_inference::api::PrefillChunkPolicy,
     diagnostics: Option<&impl BackendInspection>,
     chat: Chat,
     cancellation: GenerationCancellationToken,
@@ -738,6 +757,7 @@ fn generate<
                     ..Default::default()
                 },
                 seed: chat.seed.or(defaults.seed).unwrap_or_else(rand::random),
+                prefill,
                 ..Default::default()
             },
             caller_stop_sequences: chat.stop.as_ref().map_or(&[], Stop::sequences),

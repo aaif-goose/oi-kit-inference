@@ -1,0 +1,714 @@
+//! ROCm runtime smoke test.
+//!
+//! On a device it checks transfers, kernel caches, deferred retirement,
+//! cross-stream waits, the submission timeline under many tiny launches,
+//! retention until an aggregated completion, argument packing with a
+//! by-value struct and f16/bf16 scalars, and GEMM on both paths. `--compile-only` compiles every shipped
+//! kernel and the smoke kernels for the given architectures.
+//!
+//! ```text
+//! cargo run -p saferocm --example rocm_smoke                       # device checks
+//! cargo run -p saferocm --example rocm_smoke -- --compile-only gfx1201 gfx1150
+//! ```
+//!
+//! Exit status: 0 on success, 1 on failure, 3 when no ROCm device is
+//! present (device mode only). Lines starting with `SUMMARY` are what
+//! `scripts/rocm-gpu-check.sh` collects into its summary. Each device check
+//! is preceded by a `STEP` line; the last one names the check in progress
+//! if the process hangs.
+
+use std::process::ExitCode;
+use std::time::Instant;
+
+use half::{bf16, f16};
+use saferocm::{
+    kernels, sys, Array, CacheOutcome, Completion, DType, Device, DeviceBuffer, Gemm, GemmPath,
+    GemmPolicy, KernelArgs, KernelCompiler, KernelSource, KernelTemplate, KernelValue,
+    LaunchConfig, Layout, PinnedBuffer, Stream, TemplateArg,
+};
+
+type Failure = Box<dyn std::error::Error>;
+
+const EXIT_NO_DEVICE: u8 = 3;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("--compile-only") => compile_only(&args[1..]),
+        None => device_checks(),
+        Some(other) => {
+            Err(format!("unknown argument {other}; use --compile-only <arch>...").into())
+        }
+    };
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("FAILED: {error}");
+            println!("SUMMARY result=failed error={error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn report_libraries() -> bool {
+    let mut all = true;
+    let mut line = |name: &str, result: Result<String, sys::LoadError>| match result {
+        Ok(path) => println!("library {name}: loaded from {path}"),
+        Err(error) => {
+            all = false;
+            println!("library {name}: unavailable: {error}");
+        }
+    };
+    line("hip", sys::hip().map(|l| l.path.clone()));
+    line("hiprtc", sys::hiprtc().map(|l| l.path.clone()));
+    line("hipblaslt", sys::hipblaslt().map(|l| l.path.clone()));
+    println!("SUMMARY libraries all_loaded={all}");
+    all
+}
+
+fn report_versions() -> Result<(), Failure> {
+    let versions = saferocm::versions()?;
+    let runtime = versions.runtime;
+    let (major, minor, patch) = (
+        runtime / 10_000_000,
+        (runtime / 100_000) % 100,
+        runtime % 100_000,
+    );
+    println!(
+        "SUMMARY versions hip_runtime={}({major}.{minor}.{patch}) driver={} hiprtc={:?}",
+        versions.runtime, versions.driver, versions.hiprtc
+    );
+    Ok(())
+}
+
+fn describe(outcome: CacheOutcome) -> String {
+    match outcome {
+        CacheOutcome::Loaded => "loaded-function".into(),
+        CacheOutcome::Memory => "memory-cache".into(),
+        CacheOutcome::Disk => "disk-cache".into(),
+        CacheOutcome::Compiled(duration) => {
+            format!("compiled in {:.0} ms", duration.as_secs_f64() * 1e3)
+        }
+    }
+}
+
+fn compile_only(archs: &[String]) -> Result<ExitCode, Failure> {
+    if archs.is_empty() {
+        return Err("--compile-only needs at least one architecture".into());
+    }
+    report_libraries();
+    report_versions()?;
+    let dir = saferocm::default_cache_dir();
+    println!("kernel cache: {:?}", dir);
+    for arch in archs {
+        let arch = saferocm::target_arch(arch);
+        let first = KernelCompiler::new(dir.clone());
+        let second = KernelCompiler::new(dir.clone());
+        let sources = kernels::shipped_sources()?;
+        let (axpy, packing) = (axpy_source()?, packing_source()?);
+        for source in sources.into_iter().chain([&axpy, &packing]) {
+            let (object, outcome) = first.compile(source, &arch)?;
+            let (_, again) = first.compile(source, &arch)?;
+            let (_, fresh) = second.compile(source, &arch)?;
+            println!(
+                "SUMMARY compile arch={arch} kernel={} bytes={} first={} same_process={} new_compiler={}",
+                source.entry(),
+                object.bytes.len(),
+                describe(outcome),
+                describe(again),
+                describe(fresh),
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn device_checks() -> Result<ExitCode, Failure> {
+    if !report_libraries() && sys::hip().is_err() {
+        return Err("the HIP runtime could not be loaded".into());
+    }
+    report_versions()?;
+    let count = saferocm::device_count()?;
+    println!("SUMMARY devices count={count}");
+    if count == 0 {
+        println!("no ROCm device");
+        return Ok(ExitCode::from(EXIT_NO_DEVICE));
+    }
+    for device in Device::all()? {
+        check_device(&device)?;
+    }
+    println!("SUMMARY result=passed");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Announces a check before it starts, so the output of a run that a
+/// watchdog had to kill names the check that did not return.
+fn step(device: &Device, name: &str) {
+    println!("STEP device={} check={name}", device.info().ordinal);
+}
+
+fn check_device(device: &Device) -> Result<(), Failure> {
+    let info = device.info();
+    let memory = device.memory_info()?;
+    println!(
+        "SUMMARY device ordinal={} name={:?} arch={} target={} total_memory={} free={} total={} integrated={} warp_size={} multiprocessors={}",
+        info.ordinal,
+        info.name,
+        info.gcn_arch_name,
+        device.target_arch(),
+        info.total_memory,
+        memory.free,
+        memory.total,
+        info.integrated,
+        info.warp_size,
+        info.multiprocessor_count
+    );
+    step(device, "stream");
+    let stream = Stream::new(device)?;
+    let axpy = axpy_source()?;
+
+    step(device, "transfers_and_kernel");
+    transfers_and_kernel(device, &stream, &axpy)?;
+    step(device, "events_and_retirement");
+    events_and_retirement(device, &stream)?;
+    step(device, "timeline");
+    timeline(device, &stream, &axpy)?;
+    step(device, "retention");
+    retention(device, &stream)?;
+    step(device, "argument_packing");
+    argument_packing(device, &stream)?;
+    step(device, "gemms");
+    gemms(device, &stream)?;
+    if let Some(failure) = device.failure() {
+        return Err(format!("device reported a failure: {failure}").into());
+    }
+    let stats = device.memory_stats();
+    println!("SUMMARY allocator {stats:?}");
+    Ok(())
+}
+
+const AXPY_TEMPLATE: &str = r#"
+extern "C" __global__ void ENTRY(T* y, const T* x, float a, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        y[i] = T_FROM_F32(a * T_TO_F32(x[i]) + T_TO_F32(y[i]));
+    }
+}
+"#;
+
+/// The `y = a * x + y` kernel for F32.
+fn axpy_source() -> Result<KernelSource, Failure> {
+    Ok(KernelTemplate::new("saferocm_axpy", AXPY_TEMPLATE)
+        .instantiate(&[("T", TemplateArg::Type(DType::F32))])?)
+}
+
+/// Computes `y[i] = a * x[i] + y[i]` for the first `n` elements with the
+/// AXPY kernel loaded through `compiler`.
+fn axpy_f32(
+    stream: &Stream,
+    compiler: &KernelCompiler,
+    source: &KernelSource,
+    a: f32,
+    x: &DeviceBuffer,
+    y: &DeviceBuffer,
+    n: usize,
+) -> Result<(Completion, CacheOutcome), Failure> {
+    if x.len() < n * 4 || y.len() < n * 4 {
+        return Err("axpy operands are too short".into());
+    }
+    let (function, outcome) = stream.device().load_kernel(source, compiler)?;
+    let mut args = KernelArgs::new();
+    args.buffer(y).input(x).value(a).value(u32::try_from(n)?);
+    // SAFETY: the arguments match the kernel's parameters and both buffers
+    // hold at least `n` floats, the only elements the kernel touches.
+    let completion = unsafe { function.launch(stream, LaunchConfig::linear(n, 256)?, &args)? };
+    Ok((completion, outcome))
+}
+
+fn transfers_and_kernel(
+    device: &Device,
+    stream: &Stream,
+    axpy: &KernelSource,
+) -> Result<(), Failure> {
+    let n = 1000usize;
+    let x: Vec<f32> = (0..n).map(|i| i as f32).collect();
+    let mut pinned = PinnedBuffer::new(device, n * 4)?;
+    pinned
+        .as_elements_mut::<f32>()?
+        .iter_mut()
+        .for_each(|v| *v = 1.0);
+    let dx = device.allocate_elements::<f32>(n)?;
+    let dy = device.allocate_elements::<f32>(n)?;
+    let scratch = device.allocate_elements::<f32>(n)?;
+    stream.upload(&x, &dx)?;
+    stream.copy_host_to_device(&pinned, 0, &scratch, 0, n * 4)?;
+    stream.copy_device_to_device(&scratch, 0, &dy, 0, n * 4)?;
+
+    // Cold compile in an empty cache directory, then the disk and memory hits.
+    let dir = std::env::temp_dir().join(format!("saferocm-smoke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cold = KernelCompiler::new(Some(dir.clone()));
+    let (_, first) = axpy_f32(stream, &cold, axpy, 2.0, &dx, &dy, n)?;
+    let (_, second) = axpy_f32(stream, &cold, axpy, 2.0, &dx, &dy, n)?;
+    let warm = KernelCompiler::new(Some(dir.clone()));
+    let (_, third) = axpy_f32(stream, &warm, axpy, 2.0, &dx, &dy, n)?;
+    let started = Instant::now();
+    let (_, disk) = warm.compile(axpy, &device.target_arch())?;
+    let disk_ms = started.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "SUMMARY hiprtc first={} second={} new_compiler={} new_compiler_compile={} ({disk_ms:.1} ms)",
+        describe(first),
+        describe(second),
+        describe(third),
+        describe(disk)
+    );
+    if second != CacheOutcome::Loaded || disk != CacheOutcome::Disk {
+        return Err("kernel caches were not hit".into());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    stream.copy_device_to_host(&dy, 0, &mut pinned, 0, n * 4)?;
+    let out = pinned.as_elements::<f32>()?;
+    let bad = (0..n).find(|&i| (out[i] - (1.0 + 6.0 * i as f32)).abs() > 1e-3);
+    if let Some(i) = bad {
+        return Err(format!("axpy mismatch at {i}: {}", out[i]).into());
+    }
+    let mut zeroed = vec![1.0f32; n];
+    stream.memset(&dy, 0, n * 4, 0)?;
+    stream.download(&dy, &mut zeroed)?;
+    if zeroed.iter().any(|&v| v != 0.0) {
+        return Err("memset did not clear the buffer".into());
+    }
+    println!("SUMMARY transfers+axpy+memset ok");
+    Ok(())
+}
+
+fn events_and_retirement(device: &Device, stream: &Stream) -> Result<(), Failure> {
+    let n = 64 << 20;
+    let big = device.allocate_elements::<f32>(n)?;
+    let other = device.allocate_elements::<f32>(n)?;
+    for _ in 0..20 {
+        stream.memset(&big, 0, n * 4, 0)?;
+        stream.copy_device_to_device(&big, 0, &other, 0, n * 4)?;
+    }
+    let event = stream.completion();
+    let pending = !event.is_complete()?;
+    let class = saferocm::size_class(n * 4)?;
+    let before = device.memory_stats();
+    drop(big);
+    let after_drop = device.memory_stats();
+    event.wait()?;
+    let complete = event.is_complete()?;
+    device.poll_retired();
+    let after_poll = device.memory_stats();
+    let reused = device.allocate_elements::<f32>(n)?;
+    let after_reuse = device.memory_stats();
+    println!("SUMMARY events pending_before_sync={pending} complete_after_sync={complete}");
+    println!(
+        "SUMMARY retirement class={class} retiring_after_drop={} cached_after_poll={} cache_hit_on_realloc={}",
+        after_drop.retiring_bytes,
+        after_poll.cached_bytes,
+        after_reuse.cache_hits > after_poll.cache_hits
+    );
+    if !complete || after_poll.retiring_bytes != 0 || after_reuse.cache_hits <= before.cache_hits {
+        return Err("deferred retirement did not recycle the buffer".into());
+    }
+    drop((reused, other));
+
+    // Cross-stream ordering: the second stream waits for the first, which
+    // is still busy with large copies when the wait is enqueued.
+    let second = Stream::new(device)?;
+    let buffer = device.allocate_elements::<f32>(1024)?;
+    let filler = device.allocate_elements::<f32>(n)?;
+    let filler_copy = device.allocate_elements::<f32>(n)?;
+    for _ in 0..10 {
+        stream.copy_device_to_device(&filler, 0, &filler_copy, 0, n * 4)?;
+    }
+    stream.memset(&buffer, 0, 4096, 0x3f)?;
+    let marker = stream.completion();
+    second.wait(&marker)?;
+    let mut values = vec![0u8; 4096];
+    second.download(&buffer, &mut values)?;
+    if values.iter().any(|&v| v != 0x3f) {
+        return Err("hipStreamWaitEvent ordering failed".into());
+    }
+    println!("SUMMARY cross_stream_wait ok");
+    Ok(())
+}
+
+/// Many tiny submissions: reports host submission overhead and checks that
+/// the number of recorded events stays bounded.
+fn timeline(device: &Device, stream: &Stream, axpy: &KernelSource) -> Result<(), Failure> {
+    let launches = 20_000usize;
+    let x = device.allocate_elements::<f32>(1)?;
+    let y = device.allocate_elements::<f32>(1)?;
+    stream.memset(&x, 0, 4, 0)?;
+    stream.memset(&y, 0, 4, 0)?;
+    let compiler = KernelCompiler::global();
+    axpy_f32(stream, &compiler, axpy, 1.0, &x, &y, 1)?
+        .0
+        .wait()?;
+    let before = device.event_stats();
+    let started = Instant::now();
+    let mut max_pending = 0;
+    for i in 0..launches {
+        let (completion, _) = axpy_f32(stream, &compiler, axpy, 1.0, &x, &y, 1)?;
+        if i % 64 == 0 {
+            // Observing a completion records an event lazily.
+            completion.is_complete()?;
+            max_pending = max_pending.max(stream.pending_events());
+        }
+        if i % 512 == 0 {
+            // Dropping a used buffer also records an event for retirement.
+            let scratch = device.allocate_elements::<f32>(1)?;
+            stream.memset(&scratch, 0, 4, 0)?;
+        }
+    }
+    let submit_us = started.elapsed().as_secs_f64() * 1e6 / launches as f64;
+    stream.synchronize()?;
+    device.poll_retired();
+    let after = device.event_stats();
+    println!(
+        "SUMMARY timeline launches={launches} submit_us_per_launch={submit_us:.2} \
+         events_created={} events_in_flight_max={max_pending} events_in_flight_after={} pooled_after={}",
+        after.created - before.created,
+        after.created as usize - after.pooled,
+        after.pooled
+    );
+    // Up to 32 completion events and 32 progress events are in flight.
+    if max_pending > 32 + 1 || after.created - before.created > 96 {
+        return Err("event count was not bounded".into());
+    }
+    let stats = device.memory_stats();
+    if stats.retiring_bytes != 0 {
+        return Err("buffers stayed retiring after their stream completed".into());
+    }
+    Ok(())
+}
+
+/// Retention until an aggregated completion.
+fn retention(device: &Device, stream: &Stream) -> Result<(), Failure> {
+    let n = 64 << 20;
+    let other = Stream::new(device)?;
+    let a = device.allocate_elements::<f32>(n)?;
+    let b = device.allocate_elements::<f32>(n)?;
+    let c = device.allocate_elements::<f32>(n)?;
+    for _ in 0..5 {
+        stream.copy_device_to_device(&a, 0, &b, 0, n * 4)?;
+        other.copy_device_to_device(&c, 0, &a, 0, n * 4)?;
+    }
+    let joined = Completion::join([&stream.completion(), &other.completion()]);
+    let retained = device.allocate_elements::<f32>(n)?;
+    let class = saferocm::size_class(n * 4)?;
+    device.retain_until(&joined, retained);
+    let while_pending = device.memory_stats();
+    let releasable_early = joined.resources_releasable();
+    joined.wait()?;
+    let releasable_after_wait = joined.resources_releasable();
+    device.poll_retired();
+    let after = device.memory_stats();
+    println!(
+        "SUMMARY retention retained_while_pending={} releasable_early={releasable_early} \
+         releasable_after_wait={releasable_after_wait} retained_after={} quarantined_values={}",
+        while_pending.retained_values, after.retained_values, after.quarantined_values
+    );
+    if !releasable_after_wait
+        || after.retained_values != 0
+        || after.active_bytes + class > while_pending.active_bytes
+    {
+        return Err("retention did not release after the aggregated completion".into());
+    }
+    Ok(())
+}
+
+/// The by-value descriptor of the argument-packing kernel.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Descriptor {
+    n: u32,
+    stride: u32,
+    offset: i64,
+    scale: f32,
+}
+
+impl KernelValue for Descriptor {}
+
+const PACKING_TEMPLATE: &str = r#"
+struct Descriptor { unsigned int n; unsigned int stride; long long offset; float scale; };
+extern "C" __global__ void ENTRY(
+    const float* input, _Float16 half_bias, Descriptor desc, saferocm_bf16 bf16_bias,
+    unsigned char flag, double extra, OUT* output)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < desc.n) {
+        float v = input[desc.offset + (long long)i * desc.stride] * desc.scale
+            + saferocm_f16_to_f32(half_bias) + saferocm_bf16_to_f32(bf16_bias)
+            + (flag ? (float)extra : 0.0f);
+        output[i] = OUT_FROM_F32(v);
+    }
+}
+"#;
+
+fn packing_source() -> Result<KernelSource, Failure> {
+    Ok(
+        KernelTemplate::new("saferocm_smoke_packing", PACKING_TEMPLATE)
+            .instantiate(&[("OUT", TemplateArg::Type(DType::F32))])?,
+    )
+}
+
+/// Arguments of mixed sizes and alignments, including a by-value struct and
+/// f16 and bf16 scalars.
+fn argument_packing(device: &Device, stream: &Stream) -> Result<(), Failure> {
+    let n = 100usize;
+    let descriptor = Descriptor {
+        n: n as u32,
+        stride: 3,
+        offset: 7,
+        scale: 0.5,
+    };
+    let input: Vec<f32> = (0..7 + 3 * n).map(|i| i as f32).collect();
+    let din = device.allocate_elements::<f32>(input.len())?;
+    let dout = device.allocate_elements::<f32>(n)?;
+    stream.upload(&input, &din)?;
+    let (function, _) = device.load_kernel(&packing_source()?, &KernelCompiler::global())?;
+    let (half_bias, bf16_bias, extra) = (f16::from_f32(0.25), bf16::from_f32(2.0), 10.0f64);
+    let mut args = KernelArgs::new();
+    args.buffer(&din)
+        .value(half_bias)
+        .value(descriptor)
+        .value(bf16_bias)
+        .value(1u8)
+        .value(extra)
+        .buffer(&dout);
+    // SAFETY: the arguments match the kernel's parameters in order, size and
+    // layout, and the kernel reads `7 + 3 * n` and writes `n` floats.
+    unsafe { function.launch(stream, LaunchConfig::linear(n, 64)?, &args)? };
+    let mut out = vec![0f32; n];
+    stream.download(&dout, &mut out)?;
+    let bad = (0..n).find(|&i| {
+        let expected = (7 + 3 * i) as f32 * 0.5 + 0.25 + 2.0 + 10.0;
+        (out[i] - expected).abs() > 1e-4
+    });
+    println!(
+        "SUMMARY argument_packing args={} packed_bytes={} ok={}",
+        args.len(),
+        args.packed_bytes(),
+        bad.is_none()
+    );
+    if let Some(i) = bad {
+        return Err(format!("argument packing mismatch at {i}: {}", out[i]).into());
+    }
+    Ok(())
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+}
+
+fn upload_as(
+    stream: &Stream,
+    dtype: DType,
+    values: &[f32],
+    buffer: &DeviceBuffer,
+) -> Result<Vec<f32>, Failure> {
+    Ok(match dtype {
+        DType::F32 => {
+            stream.upload(values, buffer)?;
+            values.to_vec()
+        }
+        DType::F16 => {
+            let v: Vec<f16> = values.iter().map(|&x| f16::from_f32(x)).collect();
+            stream.upload(&v, buffer)?;
+            v.iter().map(|x| x.to_f32()).collect()
+        }
+        DType::BF16 => {
+            let v: Vec<bf16> = values.iter().map(|&x| bf16::from_f32(x)).collect();
+            stream.upload(&v, buffer)?;
+            v.iter().map(|x| x.to_f32()).collect()
+        }
+        other => return Err(format!("no host conversion for {other}").into()),
+    })
+}
+
+fn download_as(
+    stream: &Stream,
+    dtype: DType,
+    buffer: &DeviceBuffer,
+    count: usize,
+) -> Result<Vec<f32>, Failure> {
+    Ok(match dtype {
+        DType::F32 => {
+            let mut v = vec![0f32; count];
+            stream.download(buffer, &mut v)?;
+            v
+        }
+        DType::F16 => {
+            let mut v = vec![f16::ZERO; count];
+            stream.download(buffer, &mut v)?;
+            v.iter().map(|x| x.to_f32()).collect()
+        }
+        DType::BF16 => {
+            let mut v = vec![bf16::ZERO; count];
+            stream.download(buffer, &mut v)?;
+            v.iter().map(|x| x.to_f32()).collect()
+        }
+        other => return Err(format!("no host conversion for {other}").into()),
+    })
+}
+
+/// One GEMM case: `C = ALPHA * op(A) * op(B) + BETA * C` with `op(A)`
+/// `m x k`, `op(B)` `k x n` and `batch` batches; a transposed operand is
+/// stored as its transpose.
+#[derive(Clone, Copy)]
+struct Case {
+    m: usize,
+    n: usize,
+    k: usize,
+    batch: usize,
+    transpose_a: bool,
+    transpose_b: bool,
+}
+
+const ALPHA: f32 = 0.75;
+const BETA: f32 = 0.5;
+
+fn reference(case: Case, a: &[f32], b: &[f32], c0: &[f32]) -> Vec<f32> {
+    let Case { m, n, k, .. } = case;
+    let mut c = c0.to_vec();
+    for z in 0..case.batch {
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0f64;
+                for p in 0..k {
+                    let av = if case.transpose_a {
+                        a[z * m * k + p * m + i]
+                    } else {
+                        a[z * m * k + i * k + p]
+                    };
+                    let bv = if case.transpose_b {
+                        b[z * k * n + j * k + p]
+                    } else {
+                        b[z * k * n + p * n + j]
+                    };
+                    acc += f64::from(av) * f64::from(bv);
+                }
+                let index = z * m * n + i * n + j;
+                c[index] = ALPHA * acc as f32 + BETA * c0[index];
+            }
+        }
+    }
+    c
+}
+
+/// A contiguous `[batch, rows, cols]` array over `buffer`, viewed as its
+/// `[batch, cols, rows]` transpose when `transpose` is set.
+fn operand(
+    buffer: &DeviceBuffer,
+    dtype: DType,
+    [batch, rows, cols]: [usize; 3],
+    transpose: bool,
+) -> Result<Array, Failure> {
+    let array = Array::from_buffer(
+        buffer.clone(),
+        dtype,
+        Layout::contiguous(&[batch, rows, cols], 0)?,
+    )?;
+    Ok(if transpose {
+        array.transpose(1, 2)?
+    } else {
+        array
+    })
+}
+
+fn gemms(device: &Device, stream: &Stream) -> Result<(), Failure> {
+    let shapes: &[(usize, usize, usize, usize, bool, bool)] = &[
+        (64, 64, 64, 1, false, false),
+        (128, 96, 80, 3, false, false),
+        (17, 33, 9, 2, true, false),
+        (31, 7, 129, 1, false, true),
+        (1, 1, 1, 1, false, false),
+        (1, 4096, 4096, 1, false, true),
+        (3, 5, 7, 5, true, true),
+    ];
+    let mut failures = 0;
+    let auto = Gemm::new(device);
+    let fallback = Gemm::new(device).with_policy(GemmPolicy::FallbackOnly);
+    let mut rng = Rng(0x5eed);
+    for dtype in DType::GEMM {
+        let (atol, rtol) = match dtype {
+            DType::F32 => (1e-4, 1e-4),
+            DType::F16 => (2e-2, 1e-2),
+            _ => (1e-1, 2e-2),
+        };
+        for &(m, n, k, batch, ta, tb) in shapes {
+            let case = Case {
+                m,
+                n,
+                k,
+                batch,
+                transpose_a: ta,
+                transpose_b: tb,
+            };
+            let a: Vec<f32> = (0..batch * m * k).map(|_| rng.next()).collect();
+            let b: Vec<f32> = (0..batch * k * n).map(|_| rng.next()).collect();
+            let c: Vec<f32> = (0..batch * m * n).map(|_| rng.next()).collect();
+            let da = device.allocate(a.len() * dtype.size())?;
+            let db = device.allocate(b.len() * dtype.size())?;
+            let a = upload_as(stream, dtype, &a, &da)?;
+            let b = upload_as(stream, dtype, &b, &db)?;
+            let a_stored = if ta { [batch, k, m] } else { [batch, m, k] };
+            let b_stored = if tb { [batch, n, k] } else { [batch, k, n] };
+            let lhs = operand(&da, dtype, a_stored, ta)?;
+            let rhs = operand(&db, dtype, b_stored, tb)?;
+            for (label, gemm) in [("auto", &auto), ("fallback", &fallback)] {
+                let dc = device.allocate(c.len() * dtype.size())?;
+                let c0 = upload_as(stream, dtype, &c, &dc)?;
+                let expected = reference(case, &a, &b, &c0);
+                let mut out = operand(&dc, dtype, [batch, m, n], false)?;
+                let started = Instant::now();
+                let outcome = gemm.array_matmul_into(stream, &lhs, &rhs, &mut out, ALPHA, BETA);
+                let (path, ok, worst) = match outcome {
+                    Ok((event, path)) => {
+                        event.wait()?;
+                        let got = download_as(stream, dtype, &dc, c.len())?;
+                        let mut worst = 0.0f32;
+                        let mut ok = true;
+                        for (g, e) in got.iter().zip(&expected) {
+                            let error = (g - e).abs();
+                            worst = worst.max(error);
+                            if error.is_nan() || error > atol + rtol * e.abs() {
+                                ok = false;
+                            }
+                        }
+                        let path = match path {
+                            GemmPath::HipBlasLt => "hipblaslt".to_owned(),
+                            GemmPath::Fallback(reason) => format!("fallback({reason})"),
+                            GemmPath::MatrixVector { lanes } => format!("matrix_vector({lanes})"),
+                        };
+                        (path, ok, worst)
+                    }
+                    Err(error) => (format!("error({error})"), false, f32::NAN),
+                };
+                if !ok {
+                    failures += 1;
+                }
+                println!(
+                    "SUMMARY gemm dtype={dtype} m={m} n={n} k={k} batch={batch} ta={ta} tb={tb} policy={label} path={path} max_abs_err={worst:.3e} ok={ok} ms={:.2}",
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        }
+    }
+    if failures > 0 {
+        return Err(format!("{failures} GEMM cases failed").into());
+    }
+    Ok(())
+}

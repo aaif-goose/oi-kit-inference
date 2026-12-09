@@ -352,6 +352,33 @@ the branch; a duplicate attachment rejects before invoking native submission.
 The VoiceChat facade composes this publication boundary with session advancement,
 variable-length transcription events and conversational snapshots.
 
+## ROCm local execution
+
+ROCm (`gpu:N`) supports ordinary and controlled text generation for dense
+text models with resident or paged KV and resident, host-layerwise, or
+disk-streamed weights when admitted by the selected plan. It runs through
+the same shared drivers as Candle, so pausing, stepping, resuming,
+snapshots, restore and cancellation follow the rules above. A step waits
+on the host only to read the one score row its token is sampled from.
+Cancellation quarantines enqueued work: work already on the device is not
+cancelled, and the session keeps that work's resources and its submission
+until the device completed it.
+
+With `tensor-capture`, bounded read-only capture and activation
+interventions run at the selected architecture's ordinary activation and
+logits points, reading back only the selected values. Exceptions, reported
+through capabilities or rejected with a typed error: no speculative
+mechanism is reported, so drafting is not routed to ROCm and an external
+draft model is refused while planning (target-only speculative batches,
+`SpeculativeDraft::Target`, run: each step verifies the target's own
+token); block refinement (diffusion decoding) and pinned-canvas decisions
+on such models are rejected; routing capture and router interventions are
+unavailable because grouped expert operators are; media inputs and
+distributed placement are rejected; GGUF tensors in the IQ types, MXFP4 or
+NVFP4 are refused in every weight residency mode while the model is
+planned, before any tensor is read, with a selection error that names the
+unsupported weight lowerings (see the backend README).
+
 ## Prompt prefill
 
 Starting a controlled, observed, or uninterrupted request establishes fresh
