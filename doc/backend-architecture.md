@@ -143,6 +143,10 @@ single `PreparedExecutionError` across ordinary, routed, partitioned, and
 prediction construction. The facade exposes the core result through
 `LoadedModelLoadError::Load` and adds tokenizer and text metadata failures.
 
+MLX and Candle scalar packed projections reuse one stack buffer per contraction
+to decode successive GGML blocks. The GGUF decoder defines the maximum block
+width of 256 F32 values. Direct Metal kernels operate on the packed weights.
+
 ## Follow one operator from a loaded model to Metal
 
 1. **Load the selected session.** The facade's selected plan calls `realize_text`. The portable model loader installs the prepared text driver and returns a model with its tokenizer and generation configuration. [Selected plan](../oi-kit-inference/src/api/prepared.rs) · [Session installation](../oi-kit-inference/src/runtime/model_loading.rs)

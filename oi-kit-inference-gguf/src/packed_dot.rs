@@ -54,9 +54,8 @@ enum ActivationRows {
 impl PackedDotActivations {
     /// Quantizes complete floating-point rows once for reuse across weight rows.
     pub fn new(encoding: GgmlType, width: usize, values: &[f32]) -> Result<Self> {
-        if !supports_packed_dot(encoding) {
-            return Err(Error::UnsupportedTensorType(encoding.code()));
-        }
+        let (activation_values, _) = activation_block_geometry(encoding)
+            .ok_or(Error::UnsupportedTensorType(encoding.code()))?;
         let (block, bytes) = encoding.block_and_bytes()?;
         let block = block as usize;
         if width == 0 || !width.is_multiple_of(block) || !values.len().is_multiple_of(width) {
@@ -65,10 +64,7 @@ impl PackedDotActivations {
                 "activation rows require whole blocks",
             ));
         }
-        let rows = if matches!(
-            encoding,
-            GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::IQ4NL | GgmlType::NvFp4
-        ) {
+        let rows = if activation_values == 32 {
             ActivationRows::Q8(
                 values
                     .as_chunks::<32>()
@@ -153,6 +149,9 @@ impl PackedDotActivations {
             ActivationRows::K(rows) => {
                 let rows = &rows[offset..extent];
                 Ok(match self.encoding {
+                    GgmlType::Q3K | GgmlType::IQ3S => {
+                        integer_3bit_dot(self.encoding, rows, weights)
+                    }
                     GgmlType::Q4K => {
                         q_min_k_dot::<Q4K_BYTES>(rows, weights, self.k_reduction, matrix_tile)
                     }
@@ -172,16 +171,45 @@ impl PackedDotActivations {
 
 /// Whether the scalar little-endian GGML integer-dot arithmetic is available.
 pub const fn supports_packed_dot(encoding: GgmlType) -> bool {
-    matches!(
-        encoding,
-        GgmlType::Q5_0
-            | GgmlType::Q8_0
-            | GgmlType::IQ4NL
-            | GgmlType::Q4K
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-            | GgmlType::NvFp4
-    )
+    activation_block_geometry(encoding).is_some()
+}
+
+/// Number of input values and host payload bytes per packed activation block.
+pub const fn activation_block_geometry(encoding: GgmlType) -> Option<(usize, usize)> {
+    match encoding {
+        GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::IQ4NL | GgmlType::NvFp4 => {
+            Some((32, std::mem::size_of::<ActivationBlock>()))
+        }
+        GgmlType::IQ3S | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => {
+            Some((256, std::mem::size_of::<KActivationBlock>()))
+        }
+        _ => None,
+    }
+}
+
+// Q3_K and IQ3_S each store 256 signed, group-scaled codes and one FP16 scale
+// in 110 bytes. Only the integer unpacking and the scale offset differ.
+fn integer_3bit_dot(encoding: GgmlType, input: &[KActivationBlock], weights: &[u8]) -> f32 {
+    let mut output = 0.0;
+    for (act, weight) in input.iter().zip(weights.as_chunks::<110>().0) {
+        let mut dot = 0i32;
+        let mut accumulate = |index: usize, code: i32| dot += i32::from(act.values[index]) * code;
+        let scale = match encoding {
+            GgmlType::Q3K => {
+                crate::block_decode::q3k_codes(weight, |index, group_scale, code| {
+                    accumulate(index, group_scale * code);
+                });
+                half_at(weight, 108)
+            }
+            GgmlType::IQ3S => {
+                crate::iquant::iq3_s_codes(weight, accumulate);
+                half_at(weight, 0)
+            }
+            _ => unreachable!("checked 3-bit encoding"),
+        };
+        output = (dot as f32).mul_add(act.scale * scale, output);
+    }
+    output
 }
 
 fn iq4_nl_dot(input: &[ActivationBlock], weight: &[u8]) -> f32 {

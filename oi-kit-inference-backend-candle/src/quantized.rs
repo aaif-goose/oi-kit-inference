@@ -495,21 +495,18 @@ impl PackedMatrix {
             });
         }
 
-        if self.ggml_type == GgmlType::NvFp4 {
+        if self.ggml_type == GgmlType::NvFp4
+            || (input.device().is_cpu()
+                && matches!(
+                    self.ggml_type,
+                    GgmlType::IQ4NL | GgmlType::Q3K | GgmlType::IQ3S
+                ))
+        {
             return self.reference_packed_matmul(input, weight);
         }
 
         if native_block(self.ggml_type).is_none() || !input.device().is_cpu() {
-            return project_decoded_tiles(input, self.rows, self.columns, |rows| {
-                let block = weight.narrow(0, rows.start, rows.len())?;
-                decode_block_rows(
-                    &block,
-                    rows.len(),
-                    self.columns,
-                    self.ggml_type,
-                    Endian::Little,
-                )
-            });
+            return self.scalar_matmul(input, weight);
         }
 
         // The repacked Q4_K kernels require complete groups of eight outputs.
@@ -530,6 +527,51 @@ impl PackedMatrix {
         }
         let weights = self.native_weights(weight, self.rows)?;
         crate::matmul::project_native_rows(input, self.rows, |rows| rows.apply_op1_no_bwd(&weights))
+    }
+
+    fn scalar_matmul(
+        &self,
+        input: &NativeTensor,
+        weight: &NativeTensor,
+    ) -> candle_core::Result<NativeTensor> {
+        let decoder = oi_kit_inference_gguf::BlockDecoder::new(self.ggml_type, Endian::Little)
+            .map_err(candle_core::Error::wrap)?;
+        let mut scratch = [0.0; oi_kit_inference_gguf::BlockDecoder::MAX_BLOCK_VALUES];
+        let mut activations = read_tile::<f32>(input)?;
+        if input.device().is_cpu() {
+            oi_kit_inference_gguf::activation::apply_k_dot_activation(
+                self.ggml_type,
+                &mut activations,
+            )
+            .map_err(candle_core::Error::wrap)?;
+        }
+        project_row_tiles(input, self.rows, self.columns, |flat, range| {
+            let tile = weight.narrow(0, range.start, range.len())?;
+            let mut project = |bytes: &[u8]| {
+                let packed = decoder
+                    .packed_rows(bytes, range.len(), self.columns)
+                    .map_err(candle_core::Error::wrap)?;
+                let mut output =
+                    Vec::with_capacity(flat.dim(0)?.checked_mul(range.len()).ok_or_else(|| {
+                        candle_core::Error::Msg("scalar projection output extent overflows".into())
+                    })?);
+                for activation in activations.chunks_exact(self.columns) {
+                    for row in 0..range.len() {
+                        output.push(
+                            packed
+                                .dot_row(row, activation, &mut scratch)
+                                .map_err(candle_core::Error::wrap)?,
+                        );
+                    }
+                }
+                NativeTensor::from_vec(output, (flat.dim(0)?, range.len()), input.device())
+            };
+            if tile.device().is_cpu() && tile.is_contiguous() {
+                self.with_blocks(&tile, range.len(), project)
+            } else {
+                project(&read_tile::<u8>(&tile)?)
+            }
+        })
     }
 
     fn reference_packed_matmul(

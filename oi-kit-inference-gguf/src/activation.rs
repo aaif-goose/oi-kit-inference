@@ -1,5 +1,44 @@
 //! Scalar activation blocks used by packed GGML dot products.
 
+use crate::{Error, GgmlType, Result};
+
+/// Applies the GGML Q8_K activation operand to a scalar decoded-weight dot.
+/// The expanded values reuse the caller's activation buffer. Each row of the
+/// weight matrix must already consist of whole blocks in the given encoding.
+pub fn apply_k_dot_activation(encoding: GgmlType, activations: &mut [f32]) -> Result<()> {
+    if matches!(
+        encoding,
+        GgmlType::Q2K
+            | GgmlType::Q3K
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::IQ1S
+            | GgmlType::IQ1M
+            | GgmlType::IQ2S
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ3S
+            | GgmlType::IQ3XXS
+            | GgmlType::IQ4XS
+    ) {
+        let (blocks, tail) = activations.as_chunks_mut::<256>();
+        if !tail.is_empty() {
+            return Err(Error::tensor(
+                "<dot>",
+                "Q8_K activation rows require whole blocks",
+            ));
+        }
+        for block in blocks {
+            let packed = quantize_k_activation(block);
+            for (value, code) in block.iter_mut().zip(packed.values) {
+                *value = f32::from(code) * packed.scale;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Q8_0 activation codes and the FP16-stored scale widened to FP32.
 #[derive(Clone, Copy)]
 pub struct Q8ActivationBlock {
