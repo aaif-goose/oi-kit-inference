@@ -29,13 +29,6 @@ pub trait ComponentPreparation {
     /// Provides the execution context without transferring control of preparation.
     fn component_context(&self) -> &Self::Context;
 
-    /// Supplies optional observation and initialization of native allocator defaults.
-    fn allocator_cache_defaults(
-        &self,
-    ) -> Option<&dyn crate::capability::NativeAllocatorCacheDefaults> {
-        None
-    }
-
     /// Opens native retirement before the caller constructs an aggregate.
     fn begin_component_preparation(&self) -> Result<Self::Scope, BackendFailure>;
 }

@@ -10,7 +10,7 @@ use crate::backend::{
     error::Error,
     nn::shared::{MlxModule, MlxNeuralBackend},
     ordinary_retirement::OrdinaryRetirement,
-    runtime::residency::manager::{ResidentTransfer, ResidentUnitLease},
+    runtime::residency::manager::{ResidentLeaseStorage, ResidentTransfer, ResidentUnitLease},
 };
 use crate::MlxTensor;
 
@@ -99,7 +99,11 @@ fn resident_weights(lease: &ResidentUnitLease) -> Result<Vec<(String, MlxTensor)
             let array = lease
                 .device_value(name)
                 .map_err(oi_kit_inference_core::BackendFailure::from_error)?;
-            Ok((name.to_owned(), MlxTensor::from_array(array.clone())))
+            let array = match lease.storage() {
+                ResidentLeaseStorage::Device(owner) => owner.bind_array(array),
+                ResidentLeaseStorage::Host(_) => unreachable!("a host lease has no device binding"),
+            };
+            Ok((name.to_owned(), MlxTensor::from_array(array)))
         })
         .collect()
 }

@@ -515,7 +515,10 @@ impl Guard<crate::Stream> for MaybeUninitStream {
 
     fn try_into_guarded(self) -> Result<crate::Stream, Exception> {
         debug_assert!(self.init_success);
-        Ok(crate::Stream { c_stream: self.ptr })
+        Ok(crate::Stream {
+            c_stream: self.ptr,
+            attachment: None,
+        })
     }
 }
 

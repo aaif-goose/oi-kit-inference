@@ -208,13 +208,6 @@ pub trait ModelBindingResources {
     /// Releases completed native work before binding its replacement.
     fn reclaim_retired_bindings(&self);
 
-    /// Supplies optional observation and initialization of native allocator defaults.
-    fn allocator_cache_defaults(
-        &self,
-    ) -> Option<&dyn crate::capability::NativeAllocatorCacheDefaults> {
-        None
-    }
-
     /// Opens a target for the exact selected placement and any realized communication.
     fn open_binding_target(
         &self,

@@ -78,12 +78,16 @@ pub struct CommonOptions {
     pub seed: Option<u64>,
 }
 impl CommonOptions {
-    pub fn apply_allocator_cache_limit(
+    pub fn initialize_allocator_cache(
         &self,
         factory: &impl oi_kit_inference::api::BackendInspection,
     ) -> Result<()> {
         if let Some(bytes) = self.allocator_cache_limit_bytes {
             factory.set_allocator_cache_limit(bytes)?;
+        } else {
+            oi_kit_inference_runtime::automatic_support::initialize_allocator_defaults(
+                factory.allocator_cache_defaults(),
+            )?;
         }
         Ok(())
     }

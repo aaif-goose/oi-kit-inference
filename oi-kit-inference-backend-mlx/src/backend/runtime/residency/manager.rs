@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
 };
 
@@ -303,7 +303,7 @@ impl NativeResidencyStorage {
         ResidencyError,
     > {
         let mut facts = BTreeMap::new();
-        if !bindings.projection_storage_eligible || !self.conversion_retention_registered {
+        if !bindings.projection_storage_eligible || self.parameter_conversions.is_none() {
             return Ok(facts);
         }
         let mut conflicts = BTreeSet::new();
@@ -361,10 +361,9 @@ impl NativeResidencyStorage {
             let Some(unit) = storage.device.as_ref() else {
                 continue;
             };
-            let cache = unit
-                .parameter_conversions
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let Some(cache) = unit.parameter_conversions.get() else {
+                continue;
+            };
             let owner = cache.owner_identity();
             let conversions = cache.resident_conversions();
             for (name, array) in &unit.arrays {
@@ -438,70 +437,102 @@ impl oi_kit_inference_core::residency::ResidencyStorageMechanisms for MlxResiden
         storage: &mut NativeResidencyStorage,
         budget: &oi_kit_inference_core::residency::conversion_claim::ConversionRetentionBudget,
     ) -> Result<(), ResidencyError> {
-        use oi_kit_inference_core::residency::ParameterConversionKind as Kind;
-        storage.conversion_retention_registered = true;
-        for (id, unit) in &storage.storage {
-            let Some(unit) = &unit.device else { continue };
-            let mut conversions = unit
-                .parameter_conversions
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            conversions.register(
-                unit.arrays.values(),
-                budget,
-                Kind::Float32Promotion,
-                crate::backend::nn::parameter_conversion::promotion_bytes,
-            )?;
-            #[cfg(all(feature = "metal", not(feature = "cuda")))]
-            {
-                use crate::backend::nn::matrix::fragments;
-                let native_error = |source| ResidencyError::Mlx {
-                    id: id.clone(),
-                    operation: "prepare projection layout",
-                    source,
+        use crate::backend::nn::parameter_conversion::{
+            promotion_bytes, InstallationConversions, ResidentParameterConversions,
+        };
+        use oi_kit_inference_core::residency::{
+            conversion_claim::ConversionRetentionRegistry, ParameterConversionKind as Kind,
+            ParameterConversionRetentionPolicy,
+        };
+        if storage.parameter_conversions.is_some() {
+            return Ok(());
+        }
+        let mut entries = InstallationConversions::new();
+        let mut bindings = Vec::new();
+        if budget.policy().effective != ParameterConversionRetentionPolicy::Disabled {
+            let controller = Arc::new(ConversionRetentionRegistry::default());
+            for (id, unit) in &storage.storage {
+                let Some(unit) = &unit.device else { continue };
+                let mut conversions = ResidentParameterConversions::new(budget, &controller);
+                conversions.register(
+                    &mut entries,
+                    unit.arrays.values(),
+                    Kind::Float32Promotion,
+                    promotion_bytes,
+                )?;
+                #[cfg(all(feature = "metal", not(feature = "cuda")))]
+                let precompute_layouts = {
+                    let native_error = |source| ResidencyError::Mlx {
+                        id: id.clone(),
+                        operation: "prepare projection layout",
+                        source,
+                    };
+                    let selected = matches!(
+                        budget.policy().effective,
+                        ParameterConversionRetentionPolicy::PrecomputeLayouts { .. }
+                    ) && storage
+                        .device_stream
+                        .get_device()
+                        .and_then(|d| d.get_type())
+                        .map_err(native_error)?
+                        == DeviceType::Gpu;
+                    if selected {
+                        use crate::backend::nn::matrix::fragments;
+                        conversions.register(
+                            &mut entries,
+                            unit.arrays.values(),
+                            Kind::ProjectionLayout,
+                            |array| Ok(fragments::weight_payload(array)),
+                        )?;
+                    }
+                    selected
                 };
-                if matches!(
-                    budget.policy().effective,
-                    oi_kit_inference_core::residency::ParameterConversionRetentionPolicy::PrecomputeLayouts { .. }
-                ) && storage
-                    .device_stream
-                    .get_device()
-                    .and_then(|d| d.get_type())
-                    .map_err(native_error)?
-                    == safemlx::DeviceType::Gpu
-                {
-                    // The bound operator can declare prefill use at load time. Dynamic
-                    // operators first request the same conversion when BF16 inputs arrive.
-                    conversions.register(
-                        unit.arrays.values(),
-                        budget,
-                        Kind::ProjectionLayout,
-                        |array| Ok(fragments::weight_payload(array)),
-                    )?;
-                    drop(conversions);
+                let conversions = Arc::new(conversions);
+                #[cfg(all(feature = "metal", not(feature = "cuda")))]
+                if precompute_layouts {
+                    use crate::backend::nn::matrix::fragments;
                     for weight in unit
                         .projection_rows
                         .iter()
                         .filter_map(|name| unit.arrays.get(name))
                     {
-                        fragments::retained_weight(weight, &storage.device_stream)
-                            .map_err(native_error)?;
+                        let weight = weight
+                            .clone()
+                            .with_attachment(Arc::clone(&conversions) as _);
+                        fragments::retained_weight(&weight, &storage.device_stream).map_err(
+                            |source| ResidencyError::Mlx {
+                                id: id.clone(),
+                                operation: "prepare projection layout",
+                                source,
+                            },
+                        )?;
                     }
                 }
+                #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+                let _ = id;
+                if !conversions.is_empty() {
+                    bindings.push((unit, conversions));
+                }
             }
-            #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
-            let _ = id;
         }
+        for (unit, conversions) in bindings {
+            assert!(unit.parameter_conversions.set(conversions).is_ok());
+        }
+        storage.parameter_conversions = Some(entries);
         Ok(())
     }
 
     fn trim_conversion_resources(
+        storage: &NativeResidencyStorage,
         budget: &oi_kit_inference_core::residency::conversion_claim::ConversionRetentionBudget,
     ) -> Result<
         oi_kit_inference_core::residency::ParameterConversionRetentionTrimReport,
         oi_kit_inference_core::residency::conversion_claim::ConversionRetentionError,
     > {
-        crate::backend::nn::parameter_conversion::trim_budget(budget)
+        match &storage.parameter_conversions {
+            Some(entries) => crate::backend::nn::parameter_conversion::trim_budget(entries, budget),
+            None => budget.release_claims(&mut Vec::new()),
+        }
     }
 
     fn open_storage(
@@ -529,7 +560,7 @@ impl oi_kit_inference_core::residency::ResidencyStorageMechanisms for MlxResiden
         let failed_transfer = Arc::new(AtomicBool::new(false));
         let storage = NativeResidencyStorage {
             failed_transfer: Arc::clone(&failed_transfer),
-            conversion_retention_registered: false,
+            parameter_conversions: None,
             storage: BTreeMap::new(),
             materialization: MlxParameterMaterializationContext::new(
                 &source_stream,

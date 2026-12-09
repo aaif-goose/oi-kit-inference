@@ -26,7 +26,6 @@ impl ComponentPipelineMechanisms<MlxNeuralBackend> for MlxPipelineMechanisms {
 
     fn begin(&self, roots: Vec<MlxTensor>) -> Result<Self::Scope, BackendFailure> {
         MlxComponentPreparationScope::begin_with_roots(
-            false,
             roots
                 .into_iter()
                 .map(|tensor| tensor.as_array().clone())

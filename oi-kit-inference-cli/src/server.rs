@@ -198,6 +198,9 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                 );
                 Ok(Some((selected, inspection, budget)))
             };
+            if planning.auto != Some(super::AutoMode::Plan) {
+                planning.common.initialize_allocator_cache(&factory)?;
+            }
             if matches!(
                 planning.auto,
                 Some(super::AutoMode::Plan | super::AutoMode::Benchmark)
@@ -214,7 +217,6 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                 }
                 return Ok(());
             }
-            planning.common.apply_allocator_cache_limit(&factory)?;
             let mut store = Arc::new(oi_kit_inference::api::MemoryPromptCacheStore::multi_entry(
                 0,
             ));

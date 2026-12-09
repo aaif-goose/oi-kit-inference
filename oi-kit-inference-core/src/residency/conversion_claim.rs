@@ -156,22 +156,7 @@ impl ConversionRetentionRegistry {
         group: ParameterConversionRetentionGroup,
         policy: ParameterConversionRetentionPolicyReport,
     ) -> Result<ConversionRetentionBudget, ConversionRetentionError> {
-        validate(&group.0)?;
-        // Reports are public descriptive records; reject inconsistent hand-built
-        // records rather than accidentally enabling an ineligible execution.
-        let requested = match policy.source {
-            crate::residency::ParameterConversionRetentionPolicySource::ManagedDefault => None,
-            crate::residency::ParameterConversionRetentionPolicySource::Explicit => {
-                Some(policy.requested)
-            }
-        };
-        let resolved = ParameterConversionRetentionPolicyReport::resolve(
-            requested,
-            policy.eligibility.clone(),
-        );
-        if policy != resolved {
-            return Err(ConversionRetentionError::ConflictingIdentity);
-        }
+        validate_budget(&group, &policy)?;
         let mut registry = lock(&self.state);
         registry.groups.retain(|_, value| value.strong_count() > 0);
         if let Some(existing) = registry.groups.get(&group).and_then(Weak::upgrade) {
@@ -180,13 +165,9 @@ impl ConversionRetentionRegistry {
             }
             return Ok(ConversionRetentionBudget(existing));
         }
-        let budget = Arc::new(BudgetInner {
-            group: group.clone(),
-            policy,
-            state: Mutex::default(),
-        });
-        registry.groups.insert(group, Arc::downgrade(&budget));
-        Ok(ConversionRetentionBudget(budget))
+        let budget = ConversionRetentionBudget::from_selection(group.clone(), policy);
+        registry.groups.insert(group, Arc::downgrade(&budget.0));
+        Ok(budget)
     }
 
     /// Registers immutable source identity and exact intended conversion payload.
@@ -278,7 +259,49 @@ impl std::fmt::Debug for ConversionRetentionBudget {
     }
 }
 
+fn validate_budget(
+    group: &ParameterConversionRetentionGroup,
+    policy: &ParameterConversionRetentionPolicyReport,
+) -> Result<(), ConversionRetentionError> {
+    validate(&group.0)?;
+    // Reports are public descriptive records; reject inconsistent hand-built
+    // records rather than accidentally enabling an ineligible execution.
+    let requested = match policy.source {
+        crate::residency::ParameterConversionRetentionPolicySource::ManagedDefault => None,
+        crate::residency::ParameterConversionRetentionPolicySource::Explicit => {
+            Some(policy.requested)
+        }
+    };
+    let resolved =
+        ParameterConversionRetentionPolicyReport::resolve(requested, policy.eligibility.clone());
+    if *policy != resolved {
+        return Err(ConversionRetentionError::ConflictingIdentity);
+    }
+    Ok(())
+}
+
 impl ConversionRetentionBudget {
+    /// Creates a budget with a distinct execution identity. Clone the budget to
+    /// share its allowance.
+    pub fn new(
+        group: ParameterConversionRetentionGroup,
+        policy: ParameterConversionRetentionPolicyReport,
+    ) -> Result<Self, ConversionRetentionError> {
+        validate_budget(&group, &policy)?;
+        Ok(Self::from_selection(group, policy))
+    }
+
+    fn from_selection(
+        group: ParameterConversionRetentionGroup,
+        policy: ParameterConversionRetentionPolicyReport,
+    ) -> Self {
+        Self(Arc::new(BudgetInner {
+            group,
+            policy,
+            state: Mutex::default(),
+        }))
+    }
+
     /// Immutable policy supplied when the execution budget was opened.
     pub fn policy(&self) -> &ParameterConversionRetentionPolicyReport {
         &self.0.policy

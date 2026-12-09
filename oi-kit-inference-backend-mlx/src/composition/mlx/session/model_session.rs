@@ -24,7 +24,6 @@ mod parameters;
 pub struct MlxRetainedSession {
     target: crate::backend::MlxPreparedTarget,
     distributed: Option<MlxDistributedSession>,
-    _cache_cleanup: crate::backend::ordinary_retirement::TrimCacheOnRetirement,
 }
 
 struct OperationRecovery {
@@ -356,7 +355,6 @@ impl<'a, Dispatch> oi_kit_inference_core::backend::TextSessionNative<MlxBackend<
             MlxRetainedSession {
                 target,
                 distributed: communication,
-                _cache_cleanup: crate::backend::ordinary_retirement::TrimCacheOnRetirement,
             },
             MlxSessionMechanisms {
                 poison: Rc::new(Cell::new(false)),

@@ -8,7 +8,7 @@ use crate::{
 use element::FromSliceElement;
 use num_complex::Complex;
 use safemlx_sys::mlx_array;
-use std::{borrow::Cow, ffi::c_void};
+use std::{any::Any, borrow::Cow, ffi::c_void, sync::Arc};
 
 mod element;
 mod storage;
@@ -38,9 +38,9 @@ pub type complex64 = Complex<f32>;
 ///
 /// Arrays are lazy MLX graph values. They may be moved or shared across
 /// threads; use explicit streams for operations and evaluate before host reads.
-#[repr(transparent)]
 pub struct Array {
     c_array: mlx_array,
+    attachment: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 // SAFETY: `Array` owns an MLX C++ array handle. MLX arrays are immutable graph
@@ -286,7 +286,26 @@ impl Array {
     /// The caller must ensure the reference count of the array is properly incremented with
     /// `safemlx_sys::mlx_retain`.
     pub unsafe fn from_ptr(c_array: mlx_array) -> Array {
-        Self { c_array }
+        Self::from_owned_handle(c_array)
+    }
+
+    fn from_owned_handle(c_array: mlx_array) -> Self {
+        Self {
+            c_array,
+            attachment: None,
+        }
+    }
+
+    /// Attaches host-owned state to this handle and its shallow Rust clones.
+    /// Newly computed arrays do not inherit the attachment.
+    pub fn with_attachment(mut self, attachment: Arc<dyn Any + Send + Sync>) -> Self {
+        self.attachment = Some(attachment);
+        self
+    }
+
+    /// Borrows host-owned state attached to this handle.
+    pub fn attachment<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.attachment.as_deref()?.downcast_ref()
     }
 
     /// Get the underlying mlx_array pointer.
@@ -308,31 +327,31 @@ impl Array {
     /// New array from a bool scalar.
     pub fn from_bool(val: bool) -> Array {
         let c_array = unsafe { safemlx_sys::mlx_array_new_bool(val) };
-        Array { c_array }
+        Self::from_owned_handle(c_array)
     }
 
     /// New array from an int scalar.
     pub fn from_int(val: i32) -> Array {
         let c_array = unsafe { safemlx_sys::mlx_array_new_int(val) };
-        Array { c_array }
+        Self::from_owned_handle(c_array)
     }
 
     /// New array from a f32 scalar.
     pub fn from_f32(val: f32) -> Array {
         let c_array = unsafe { safemlx_sys::mlx_array_new_float32(val) };
-        Array { c_array }
+        Self::from_owned_handle(c_array)
     }
 
     /// New array from a f64 scalar.
     pub fn from_f64(val: f64) -> Array {
         let c_array = unsafe { safemlx_sys::mlx_array_new_float64(val) };
-        Array { c_array }
+        Self::from_owned_handle(c_array)
     }
 
     /// New array from a complex scalar.
     pub fn from_complex(val: complex64) -> Array {
         let c_array = unsafe { safemlx_sys::mlx_array_new_complex(val.re, val.im) };
-        Array { c_array }
+        Self::from_owned_handle(c_array)
     }
 
     /// New array from existing buffer.
@@ -385,7 +404,7 @@ impl Array {
         };
 
         let c_array = safemlx_sys::mlx_array_new_data(data, shape.as_ptr(), dim, dtype.into());
-        Array { c_array }
+        Self::from_owned_handle(c_array)
     }
 
     /// Transfers an owned, typed host allocation into an MLX array, adopting
@@ -588,7 +607,7 @@ impl Array {
                 Some(drop_owned_vec::<T>),
             )
         };
-        Ok(Array { c_array })
+        Ok(Self::from_owned_handle(c_array))
     }
 
     /// Creates a host array that borrows caller-owned storage without copying.
@@ -626,7 +645,7 @@ impl Array {
                 Some(retain_borrowed_data),
             )
         };
-        Ok(Array { c_array })
+        Ok(Self::from_owned_handle(c_array))
     }
 
     /// New array from an iterator.
@@ -1148,9 +1167,11 @@ impl<'a> EvaluatedArray<'a> {
 
 impl Clone for Array {
     fn clone(&self) -> Self {
-        Array::try_from_op(|res| unsafe { safemlx_sys::mlx_array_set(res, self.as_ptr()) })
-            // Exception may be thrown when calling `new` in cpp.
-            .expect("Failed to clone array")
+        let mut array =
+            Array::try_from_op(|res| unsafe { safemlx_sys::mlx_array_set(res, self.as_ptr()) })
+                .expect("Failed to clone array");
+        array.attachment = self.attachment.clone();
+        array
     }
 }
 

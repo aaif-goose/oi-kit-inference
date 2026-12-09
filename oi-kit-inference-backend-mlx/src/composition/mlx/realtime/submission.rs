@@ -28,15 +28,13 @@ pub struct MlxRealtimeQueue {
 }
 
 #[doc(hidden)]
-pub struct MlxRealtimeRetirement<T: 'static>(
-    OrdinaryRetirement<(T, ordinary_retirement::TrimCacheOnRetirement)>,
-);
+pub struct MlxRealtimeRetirement<T: 'static>(OrdinaryRetirement<T>);
 
 impl<T: 'static> Deref for MlxRealtimeRetirement<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        &self.0 .0
+        &self.0
     }
 }
 
@@ -62,10 +60,7 @@ impl RealtimeQueue for MlxRealtimeQueue {
     }
 
     fn retire<T: 'static>(value: T) -> Self::Retired<T> {
-        MlxRealtimeRetirement(OrdinaryRetirement::new((
-            value,
-            ordinary_retirement::TrimCacheOnRetirement,
-        )))
+        MlxRealtimeRetirement(OrdinaryRetirement::new(value))
     }
 
     fn reclaim() {
@@ -115,6 +110,6 @@ impl RealtimeQueue for MlxRealtimeQueue {
     }
 
     fn finish_startup() -> Result<(), BackendFailure> {
-        crate::trim_allocator_cache().map_err(BackendFailure::from_error)
+        crate::adapter::reclaim_retired_bindings().map_err(BackendFailure::from_error)
     }
 }

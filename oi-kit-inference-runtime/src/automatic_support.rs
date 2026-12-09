@@ -26,7 +26,7 @@ pub fn default_allocator_cache_bytes(available_memory_bytes: Option<u64>) -> u64
         .unwrap_or(256 * 1024 * 1024)
 }
 
-/// Applies portable sizing to an untouched native allocator, if supported.
+/// Applies portable sizing to an untouched native allocator at application startup.
 pub fn initialize_allocator_defaults(
     native: Option<&dyn oi_kit_inference_core::capability::NativeAllocatorCacheDefaults>,
 ) -> Result<(), oi_kit_inference_core::BackendFailure> {

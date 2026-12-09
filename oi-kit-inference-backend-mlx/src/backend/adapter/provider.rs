@@ -18,7 +18,7 @@ impl MlxBackend<'static> {
 impl<Dispatch> MlxBackend<'static, Dispatch> {
     pub(crate) fn from_streams(stream: &Stream, weights_stream: &Stream) -> Self {
         Self {
-            stream: stream.clone(),
+            stream: execution_stream(stream),
             weights_stream: weights_stream.clone(),
             realized_device: None,
             world: None,
@@ -32,7 +32,7 @@ impl<Dispatch> MlxBackend<'static, Dispatch> {
         world: Option<safemlx::distributed::Group>,
     ) -> Self {
         Self {
-            stream: stream.clone(),
+            stream: execution_stream(stream),
             weights_stream: weights_stream.clone(),
             realized_device: Some(realized_device),
             world: world.map(std::borrow::Cow::Owned),
@@ -48,7 +48,7 @@ impl<'a> MlxBackend<'a> {
         world: &'a safemlx::distributed::Group,
     ) -> Self {
         Self {
-            stream: stream.clone(),
+            stream: execution_stream(stream),
             weights_stream: weights_stream.clone(),
             realized_device: None,
             world: Some(std::borrow::Cow::Borrowed(world)),
@@ -153,4 +153,13 @@ impl<Dispatch> ModelLoadingBackend for MlxBackend<'_, Dispatch> {
         }
         Ok(())
     }
+}
+
+fn execution_stream(stream: &Stream) -> Stream {
+    let stream = stream.clone();
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    let stream = stream.with_attachment(std::sync::Arc::new(
+        crate::backend::nn::ordered_f32::RelativeDecodeReplay::default(),
+    ));
+    stream
 }

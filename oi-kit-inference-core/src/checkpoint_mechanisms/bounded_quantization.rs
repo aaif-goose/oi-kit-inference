@@ -35,9 +35,7 @@ pub trait BoundedQuantizationBackend {
     /// Reports supported native tile geometry and queue count.
     fn limits(&self) -> QuantizationTileLimits;
     /// Opens exactly the requested number of native submission slots.
-    fn begin(&mut self, slots: usize, working_set_bytes: u64) -> Result<(), BackendFailure>;
-    /// Releases unused native allocator storage using the remaining byte headroom.
-    fn trim(&mut self, available_bytes: u64) -> Result<(), BackendFailure>;
+    fn begin(&mut self, slots: usize) -> Result<(), BackendFailure>;
     /// Submits a preflighted input tile on one free slot and retains its source leases.
     fn submit(
         &mut self,

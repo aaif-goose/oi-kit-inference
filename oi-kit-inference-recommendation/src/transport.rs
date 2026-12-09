@@ -6,15 +6,14 @@ use reqwest::{Client, Url};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::OnceLock,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 
 const JSON_LIMIT: usize = 16 * 1024 * 1024;
 const CACHE_LIMIT: usize = 32 * 1024 * 1024;
-type JsonCache = HashMap<(Option<String>, String), (Instant, usize, Value)>;
-static JSON_CACHE: OnceLock<Mutex<JsonCache>> = OnceLock::new();
+type JsonCache = HashMap<String, (Instant, usize, Value)>;
 
 #[derive(Clone)]
 pub struct Hub {
@@ -22,7 +21,8 @@ pub struct Hub {
     token: Option<String>,
     retry: bool,
     cache_dir: Option<std::path::PathBuf>,
-    retry_at: std::sync::Arc<Mutex<Instant>>,
+    json_cache: Arc<Mutex<JsonCache>>,
+    retry_at: Arc<Mutex<Instant>>,
 }
 
 impl Hub {
@@ -42,7 +42,8 @@ impl Hub {
             token,
             retry: true,
             cache_dir,
-            retry_at: std::sync::Arc::new(Mutex::new(Instant::now())),
+            json_cache: Arc::default(),
+            retry_at: Arc::new(Mutex::new(Instant::now())),
         })
     }
 
@@ -233,8 +234,8 @@ impl Hub {
         if let Some(bytes) = self.cached_bytes(&disk_key) {
             return Ok(serde_json::from_slice(&bytes)?);
         }
-        let key = (self.token.clone(), url.to_string());
-        let cache = JSON_CACHE.get_or_init(Default::default);
+        let key = url.to_string();
+        let cache = &self.json_cache;
         if let Some((time, _, value)) = cache.lock().await.get(&key) {
             if time.elapsed() < Duration::from_secs(600) {
                 return Ok(value.clone());

@@ -39,6 +39,12 @@ Mechanisms that pass errors into neural execution supply the kind through `Class
 
 Portable crates build independently of native runtimes. Native implementations depend on neutral contracts and supply mechanisms to the portable driver. `oi-kit-inference-core` (`backend::local`) and `oi-kit-inference-nn` supply the local single-device realizations of the collective, pipeline and distributed-vocabulary traits for a backend whose communication group, route and parallel context are `Infallible`. The default workspace lint forbids unsafe Rust. The exceptions cover the `safemlx` native wrapper, raw `safemlx-sys` bindings and the `oi-kit-inference-ios` example's C ABI. [Repository boundary rules](../AGENTS.md#dependency-direction)
 
+Additional prefill activation workspace is budgeted per prefill. The MLX
+residency installation owns conversion entries and shares them among its exact
+parameter aliases. The Rust execution stream owner retains the bounded relative
+attention replay plans. Process-wide MLX allocator limits and cache eviction are
+application operations. [Memory policy](generation-memory.md)
+
 ## Committed attention for auxiliary execution
 
 Architectures select the publishing layers and declare rotary and visibility

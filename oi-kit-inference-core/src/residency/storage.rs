@@ -145,6 +145,7 @@ pub trait ResidencyStorageMechanisms: Sized {
     ) -> Result<(), Self::Error>;
     /// Detaches native conversion allocations at a settled boundary.
     fn trim_conversion_resources(
+        storage: &Self::Storage,
         budget: &super::conversion_claim::ConversionRetentionBudget,
     ) -> Result<
         super::ParameterConversionRetentionTrimReport,

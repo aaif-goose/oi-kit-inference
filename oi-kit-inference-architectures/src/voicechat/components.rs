@@ -239,9 +239,6 @@ impl<'a> PreparedVoiceChatConstruction<'a> {
         C: LayeredTensorCohort<B>,
     {
         use oi_kit_inference_core::checkpoint_mechanisms::unit_binding::ComponentPreparationScope as _;
-        oi_kit_inference_runtime::automatic_support::initialize_allocator_defaults(
-            mechanisms.allocator_cache_defaults(),
-        )?;
         let scope = mechanisms.begin_component_preparation()?;
         let context = mechanisms.component_context();
         let result = (|| {

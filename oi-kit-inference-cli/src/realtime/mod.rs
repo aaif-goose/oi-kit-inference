@@ -441,7 +441,7 @@ where
             args.common.repeat_penalty.unwrap_or(1.0),
             usize::try_from(config.max_model_steps)?,
         )?;
-    args.common.apply_allocator_cache_limit(&factory)?;
+    args.common.initialize_allocator_cache(&factory)?;
     let started = Instant::now();
     let mut session = load::load(
         &factory,

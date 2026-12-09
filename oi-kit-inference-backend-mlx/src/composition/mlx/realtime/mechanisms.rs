@@ -55,12 +55,6 @@ impl RealtimeBindingTarget<crate::backend::MlxRankContext, MlxRealtimeQueue>
         self.world_identity()
     }
 
-    fn allocator_cache_defaults(
-        &self,
-    ) -> Option<&dyn oi_kit_inference_core::capability::NativeAllocatorCacheDefaults> {
-        Some(&crate::MlxAllocatorCacheDefaults)
-    }
-
     fn open_binding(
         &self,
         native_rank: Option<&crate::backend::MlxRankContext>,
@@ -70,7 +64,7 @@ impl RealtimeBindingTarget<crate::backend::MlxRankContext, MlxRealtimeQueue>
     }
 
     fn finish_binding(&self) -> Result<(), BackendFailure> {
-        crate::trim_allocator_cache().map_err(BackendFailure::from_error)
+        crate::adapter::reclaim_retired_bindings().map_err(BackendFailure::from_error)
     }
 
     fn validate_execution(&self, queue: &MlxRealtimeQueue) -> Result<(), BackendFailure> {

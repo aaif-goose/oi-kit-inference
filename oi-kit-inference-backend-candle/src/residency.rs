@@ -398,6 +398,7 @@ impl ResidencyStorageMechanisms for CandleWeightResidency {
         Ok(())
     }
     fn trim_conversion_resources(
+        _: &Self::Storage,
         budget: &ConversionRetentionBudget,
     ) -> Result<ParameterConversionRetentionTrimReport, ConversionRetentionError> {
         budget.release_claims(&mut Vec::new())
