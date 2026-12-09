@@ -1,5 +1,5 @@
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index 93e7472..436ec93 100644
+index 2f0c77f..4e4848a 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
 @@ -1,7 +1,10 @@
@@ -13,7 +13,7 @@ index 93e7472..436ec93 100644
  
  #include <fmt/format.h>
  
-@@ -108,6 +111,36 @@ std::pair<MTL::Library*, NS::Error*> load_library_from_path(
+@@ -116,6 +119,40 @@ std::pair<MTL::Library*, NS::Error*> load_library_from_path(
    return std::make_pair(lib, error);
  }
  
@@ -54,7 +54,7 @@ index 93e7472..436ec93 100644
  #ifdef SWIFTPM_BUNDLE
  MTL::Library* try_load_bundle(
      MTL::Device* device,
-@@ -204,6 +237,19 @@ MTL::Library* load_default_library(MTL::Device* device) {
+@@ -212,6 +249,20 @@ MTL::Library* load_default_library(MTL::Device* device) {
      return lib;
    }
  
@@ -72,14 +72,14 @@ index 93e7472..436ec93 100644
 +    return lib;
 +  }
 +
-   NS::Error* error[5];
+   NS::Error* error[6];
    MTL::Library* lib;
    // First try the colocated mlx.metallib
 diff --git a/mlx/backend/metal/metal.cpp b/mlx/backend/metal/metal.cpp
-index fa2ccf5..5febf1d 100644
+index e95b6f0..95f74b5 100644
 --- a/mlx/backend/metal/metal.cpp
 +++ b/mlx/backend/metal/metal.cpp
-@@ -9,6 +9,7 @@ namespace mlx::core::metal {
+@@ -10,6 +10,7 @@ namespace mlx::core::metal {
  namespace {
  
  std::string g_metallib_path;
@@ -105,7 +105,7 @@ index fa2ccf5..5febf1d 100644
 +
  } // namespace mlx::core::metal
 diff --git a/mlx/backend/metal/metal.h b/mlx/backend/metal/metal.h
-index 73171a2..7fa0e50 100644
+index cd1d28d..6dcef9c 100644
 --- a/mlx/backend/metal/metal.h
 +++ b/mlx/backend/metal/metal.h
 @@ -2,6 +2,8 @@
@@ -117,7 +117,7 @@ index 73171a2..7fa0e50 100644
  #include <string>
  #include <unordered_map>
  #include <variant>
-@@ -27,4 +29,18 @@ MLX_API void stop_capture();
+@@ -30,4 +32,18 @@ MLX_API const
  MLX_API void set_metallib_path(const std::string& path);
  MLX_API const std::string& get_metallib_path();
  
@@ -137,10 +137,10 @@ index 73171a2..7fa0e50 100644
 +
  } // namespace mlx::core::metal
 diff --git a/mlx/backend/metal/no_metal.cpp b/mlx/backend/metal/no_metal.cpp
-index 4554575..3234442 100644
+index f5d0eed..e019626 100644
 --- a/mlx/backend/metal/no_metal.cpp
 +++ b/mlx/backend/metal/no_metal.cpp
-@@ -28,6 +28,18 @@ const std::string& get_metallib_path() {
+@@ -32,6 +32,14 @@ const std::string& get_metallib_path() {
        "[metal::get_metallib_path] Cannot get metallib path without metal backend");
  }
  

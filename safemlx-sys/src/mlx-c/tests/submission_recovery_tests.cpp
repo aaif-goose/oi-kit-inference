@@ -55,6 +55,7 @@ struct Work {
   std::atomic<int> destroyed{0};
   std::atomic<float> observed{0};
   void* allocation{nullptr};
+  std::weak_ptr<array::Data> storage;
   void open() {
     if (!opened.exchange(true)) {
       release.set_value();
@@ -75,10 +76,8 @@ class PartialPrimitive : public Primitive {
     // This temporary is not a graph input/output when the primitive throws.
     // A task with a raw pointer is accepted before the later synchronous error.
     auto temp = array(Shape{1}, float32, nullptr, {});
-    temp.set_data(allocator::malloc(sizeof(float)), [work = work_](auto buffer) {
-      ++work->destroyed;
-      allocator::free(buffer);
-    });
+    temp.set_data(allocator::malloc(sizeof(float)));
+    work_->storage = temp.data_shared_ptr();
     *temp.data<float>() = 17.0f;
     work_->allocation = temp.data<float>();
     scheduler::enqueue(stream(), [work = work_, pointer = temp.data<float>()] {
@@ -108,10 +107,8 @@ class LateFailurePrimitive : public Primitive {
                        std::shared_ptr<Work> pending)
       : Primitive(stream), trigger_(std::move(trigger)), pending_(std::move(pending)) {}
   void eval_cpu(const std::vector<array>&, std::vector<array>& outputs) override {
-    outputs[0].set_data(allocator::malloc(sizeof(float)), [pending = pending_](auto buffer) {
-      ++pending->destroyed;
-      allocator::free(buffer);
-    });
+    outputs[0].set_data(allocator::malloc(sizeof(float)));
+    pending_->storage = outputs[0].data_shared_ptr();
     *outputs[0].data<float>() = 23.0f;
     scheduler::enqueue(stream(), [trigger = trigger_] {
       trigger->gate.wait();
@@ -176,13 +173,13 @@ TEST_CASE("submission recovery retains partial primitive temporary until termina
   CHECK(pending.activity == MLX_SUBMISSION_ACTIVITY_PENDING);
   CHECK(pending.failed);
   CHECK(pending.blocked);
-  CHECK(gate.work->destroyed == 0);
+  CHECK_FALSE(gate.work->storage.expired());
   CHECK_THROWS(scheduler::enqueue(stream, [] {}));
   gate.work->open();
   CHECK(settled(scope));
   CHECK(scope.status().activity == MLX_SUBMISSION_ACTIVITY_TERMINAL);
   CHECK(gate.work->observed == 17.0f);
-  CHECK(gate.work->destroyed == 1);
+  CHECK(gate.work->storage.expired());
 }
 
 TEST_CASE("submission recovery preserves success donation before later child failure") {
@@ -196,21 +193,21 @@ TEST_CASE("submission recovery preserves success donation before later child fai
   auto second_completion = async_eval_with_completion({donated});
   CHECK(donated.data<float>() == successful.work->allocation);
   CHECK(donated.data_shared_ptr()->recovery_pins == 0);
-  CHECK(successful.work->destroyed == 0);
+  CHECK_FALSE(successful.work->storage.expired());
   {
     auto failed = partial(stream, failing, true);
     CHECK_THROWS_AS(async_eval_with_completion({failed}), std::bad_alloc);
   }
   CHECK(scope.progress().activity == MLX_SUBMISSION_ACTIVITY_PENDING);
-  CHECK(successful.work->destroyed == 0);
-  CHECK(failing.work->destroyed == 0);
+  CHECK_FALSE(successful.work->storage.expired());
+  CHECK_FALSE(failing.work->storage.expired());
   successful.work->open();
   CHECK(wait_finished(successful.work));
   CHECK(scope.progress().activity == MLX_SUBMISSION_ACTIVITY_PENDING);
   failing.work->open();
   CHECK(settled(scope));
   CHECK(donated.item<float>() == -17.0f);
-  CHECK(failing.work->destroyed == 1);
+  CHECK(failing.work->storage.expired());
 }
 
 TEST_CASE("submission recovery keeps output pins when a later primitive in the same eval fails") {
@@ -231,8 +228,8 @@ TEST_CASE("submission recovery keeps output pins when a later primitive in the s
   CHECK(donated.data<float>() == successful.work->allocation);
   CHECK(donated.data_shared_ptr()->recovery_pins > 0);
   CHECK(scope.progress().activity == MLX_SUBMISSION_ACTIVITY_PENDING);
-  CHECK(successful.work->destroyed == 0);
-  CHECK(failing.work->destroyed == 0);
+  CHECK_FALSE(successful.work->storage.expired());
+  CHECK_FALSE(failing.work->storage.expired());
   successful.work->open();
   CHECK(wait_finished(successful.work));
   failing.work->open();
@@ -243,7 +240,7 @@ TEST_CASE("submission recovery keeps output pins when a later primitive in the s
   // still-owned allocation without requesting evaluation again.
   CHECK_THROWS(donated.item<float>());
   CHECK(*donated.data<float>() == -17.0f);
-  CHECK(failing.work->destroyed == 1);
+  CHECK(failing.work->storage.expired());
 }
 
 TEST_CASE("submission recovery waits for every stream and survives dropped scope") {
@@ -262,11 +259,11 @@ TEST_CASE("submission recovery waits for every stream and survives dropped scope
   first.work->open();
   CHECK(wait_finished(first.work));
   CHECK(outer.progress().activity == MLX_SUBMISSION_ACTIVITY_PENDING);
-  CHECK(second.work->destroyed == 0);
+  CHECK_FALSE(second.work->storage.expired());
   second.work->open();
   CHECK(settled(outer));
-  CHECK(first.work->destroyed == 1);
-  CHECK(second.work->destroyed == 1);
+  CHECK(first.work->storage.expired());
+  CHECK(second.work->storage.expired());
 }
 
 TEST_CASE("submission recovery supports out of order scope release") {
@@ -281,7 +278,7 @@ TEST_CASE("submission recovery supports out of order scope release") {
   CHECK(inner.progress().activity == MLX_SUBMISSION_ACTIVITY_PENDING);
   gate.work->open();
   CHECK(settled(inner));
-  CHECK(gate.work->destroyed == 1);
+  CHECK(gate.work->storage.expired());
 }
 
 TEST_CASE("submission recovery active child excludes premature outer settlement") {
@@ -382,11 +379,11 @@ TEST_CASE("submission recovery host wait observes late failure without releasing
   CHECK_FALSE(watchdog_released);
   output.reset();
   CHECK(scope.progress().activity == MLX_SUBMISSION_ACTIVITY_PENDING);
-  CHECK(pending.work->destroyed == 0);
+  CHECK_FALSE(pending.work->storage.expired());
   pending.work->open();
   CHECK(settled(scope));
   CHECK(pending.work->observed == 23.0f);
-  CHECK(pending.work->destroyed == 1);
+  CHECK(pending.work->storage.expired());
 }
 
 TEST_CASE("submission recovery registry owns work without a scope handle") {
@@ -397,17 +394,17 @@ TEST_CASE("submission recovery registry owns work without a scope handle") {
     CHECK_THROWS_AS(async_eval_with_completion({output}), std::bad_alloc);
     scope.drop();
   }
-  CHECK(gate.work->destroyed == 0);
+  CHECK_FALSE(gate.work->storage.expired());
   gate.work->open();
   CHECK(wait_finished(gate.work));
   OwnedScope observer;
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  while (gate.work->destroyed == 0 && std::chrono::steady_clock::now() < deadline) {
+  while (!gate.work->storage.expired() && std::chrono::steady_clock::now() < deadline) {
     observer.progress();
     submission::retire_records();
     std::this_thread::yield();
   }
-  CHECK(gate.work->destroyed == 1);
+  CHECK(gate.work->storage.expired());
   CHECK(observer.status().activity == MLX_SUBMISSION_ACTIVITY_NONE);
 }
 
@@ -422,11 +419,11 @@ TEST_CASE("submission recovery counts ordering waits on an independent consumer 
   REQUIRE(mlx_submission_scope_seal(consumer.value) == 0);
   output.reset();
   CHECK(consumer.progress().activity == MLX_SUBMISSION_ACTIVITY_PENDING);
-  CHECK(gate.work->destroyed == 0);
+  CHECK_FALSE(gate.work->storage.expired());
   gate.work->open();
   CHECK(settled(consumer));
   CHECK(settled(producer));
-  CHECK(gate.work->destroyed == 1);
+  CHECK(gate.work->storage.expired());
 }
 
 TEST_CASE("submission recovery terminal cleanup tolerates secondary allocation failure") {
@@ -462,7 +459,7 @@ TEST_CASE("submission recovery terminal cleanup tolerates secondary allocation f
   CHECK(observation.result == 0);
   CHECK(observation.status.activity == MLX_SUBMISSION_ACTIVITY_TERMINAL);
   CHECK(observation.status.failed);
-  CHECK(gate.work->destroyed == 1);
+  CHECK(gate.work->storage.expired());
   CHECK(attempts > 0); // Optional buffer-cache insertion failed and fell back.
 }
 
@@ -503,7 +500,7 @@ TEST_CASE("submission recovery scheduler throttle rejects known failed blocked p
   returned.set_value();
   watchdog.join();
   CHECK_FALSE(watchdog_released);
-  CHECK(current.work->destroyed == 0);
+  CHECK_FALSE(current.work->storage.expired());
   producer.work->open();
   current.work->open();
   counted.work->open();
@@ -515,7 +512,7 @@ TEST_CASE("submission recovery scheduler throttle rejects known failed blocked p
     std::this_thread::yield();
   }
   CHECK(scheduler::cpu_stream_progress(counted_token).completed >= frontier);
-  CHECK(current.work->destroyed == 1);
+  CHECK(current.work->storage.expired());
 }
 
 TEST_CASE("submission recovery secondary native receipt controls terminal ownership") {

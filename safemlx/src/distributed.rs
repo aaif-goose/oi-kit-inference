@@ -150,14 +150,26 @@ impl Group {
     fn native_rank(&self) -> usize {
         let _guard = runtime_lock::enter();
         // SAFETY: `self.native` owns a successfully initialized, non-empty group.
-        let rank = unsafe { safemlx_sys::mlx_distributed_group_rank(self.native.c_group) };
+        let mut rank = 0;
+        let status =
+            unsafe { safemlx_sys::mlx_distributed_group_get_rank(&mut rank, self.native.c_group) };
+        assert_eq!(
+            status, SUCCESS,
+            "MLX failed to read the distributed group rank"
+        );
         usize::try_from(rank).expect("MLX returned a negative distributed rank")
     }
 
     fn native_size(&self) -> usize {
         let _guard = runtime_lock::enter();
         // SAFETY: `self.native` owns a successfully initialized, non-empty group.
-        let size = unsafe { safemlx_sys::mlx_distributed_group_size(self.native.c_group) };
+        let mut size = 0;
+        let status =
+            unsafe { safemlx_sys::mlx_distributed_group_get_size(&mut size, self.native.c_group) };
+        assert_eq!(
+            status, SUCCESS,
+            "MLX failed to read the distributed group size"
+        );
         usize::try_from(size).expect("MLX returned a negative distributed group size")
     }
 

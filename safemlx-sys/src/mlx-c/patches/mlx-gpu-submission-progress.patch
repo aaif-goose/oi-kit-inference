@@ -1,8 +1,8 @@
 diff --git a/mlx/backend/cuda/device.cpp b/mlx/backend/cuda/device.cpp
-index 8b67598..6c9f4c9 100644
+index 9aa6bf9..49c0f06 100644
 --- a/mlx/backend/cuda/device.cpp
 +++ b/mlx/backend/cuda/device.cpp
-@@ -78,6 +78,7 @@ CommandEncoder::CaptureContext::CaptureContext(CommandEncoder& enc) : enc(enc) {
+@@ -81,6 +81,7 @@ CommandEncoder::CaptureContext::CaptureContext(CommandEncoder& enc) : enc(enc) {
  }
  
  CommandEncoder::CaptureContext::~CaptureContext() {
@@ -10,7 +10,7 @@ index 8b67598..6c9f4c9 100644
    if (!use_cuda_graphs()) {
      enc.node_count_++;
      return;
-@@ -88,6 +89,11 @@ CommandEncoder::CaptureContext::~CaptureContext() {
+@@ -91,6 +92,11 @@ CommandEncoder::CaptureContext::~CaptureContext() {
      return;
    }
    enc.add_graph_node(graph);
@@ -22,7 +22,7 @@ index 8b67598..6c9f4c9 100644
  }
  
  CommandEncoder::ConcurrentContext::ConcurrentContext(CommandEncoder& enc)
-@@ -96,6 +102,7 @@ CommandEncoder::ConcurrentContext::ConcurrentContext(CommandEncoder& enc)
+@@ -99,6 +105,7 @@ CommandEncoder::ConcurrentContext::ConcurrentContext(CommandEncoder& enc)
  }
  
  CommandEncoder::ConcurrentContext::~ConcurrentContext() {
@@ -30,7 +30,7 @@ index 8b67598..6c9f4c9 100644
    enc.in_concurrent_ = false;
    if (!use_cuda_graphs()) {
      return;
-@@ -124,6 +131,11 @@ CommandEncoder::ConcurrentContext::~ConcurrentContext() {
+@@ -127,6 +134,11 @@ CommandEncoder::ConcurrentContext::~ConcurrentContext() {
    for (auto o : outputs) {
      enc.node_map_.emplace(o, empty).first->second = empty;
    }
@@ -42,7 +42,7 @@ index 8b67598..6c9f4c9 100644
  }
  
  void CommandEncoder::insert_graph_dependencies(GraphNode node) {
-@@ -213,11 +225,7 @@ CommandEncoder::CommandEncoder(Device& d)
+@@ -226,11 +238,7 @@ CommandEncoder::CommandEncoder(Device& d)
  }
  
  CommandEncoder::~CommandEncoder() {
@@ -55,10 +55,12 @@ index 8b67598..6c9f4c9 100644
    worker_->stop();
  }
  
-@@ -484,44 +492,14 @@ bool CommandEncoder::needs_commit() {
+@@ -507,43 +515,6 @@ bool CommandEncoder::needs_commit() {
+       ((bytes_in_graph_ >> 20) > max_mb_per_graph_);
+ }
  
- void CommandEncoder::commit() {
-   nvtx3::scoped_range r("CommandEncoder::commit");
+-void CommandEncoder::commit() {
+-  nvtx3::scoped_range r("CommandEncoder::commit");
 -  try {
 -    commit_impl();
 -  } catch (...) {
@@ -82,9 +84,7 @@ index 8b67598..6c9f4c9 100644
 -    }
 -    // Re-throw the error.
 -    throw;
-+  if (launch_attempted_ || worker_commit_attempted_) {
-+    throw std::runtime_error("CUDA encoder has an unresolved native commit.");
-   }
+-  }
 -}
 -
 -void CommandEncoder::synchronize() {
@@ -96,7 +96,19 @@ index 8b67598..6c9f4c9 100644
 -  f.wait();
 -}
 -
+ #ifndef NDEBUG
+ void CommandEncoder::verify_graph(const char* primitive_name) {
+   if (allocator::allocator().has_invalid_memory(registered_data_ptrs_)) {
+@@ -557,9 +528,16 @@ void CommandEncoder::verify_graph(const char* primitive_name) {
+ }
+ #endif
+ 
 -void CommandEncoder::commit_impl() {
++void CommandEncoder::commit() {
++  nvtx3::scoped_range r("CommandEncoder::commit");
++  if (launch_attempted_ || worker_commit_attempted_) {
++    throw std::runtime_error("CUDA encoder has an unresolved native commit.");
++  }
 +  if (!receipt_open_) { record_submission(); }
    if (!temporaries_.empty()) {
 -    add_completed_handler([temporaries = std::move(temporaries_)]() {});
@@ -105,8 +117,8 @@ index 8b67598..6c9f4c9 100644
 +    temporaries_.clear();
    }
    if (use_cuda_graphs() && node_count_ > 0) {
-     if (!from_nodes_.empty()) {
-@@ -543,6 +521,7 @@ void CommandEncoder::commit_impl() {
+     // Give a graph with several roots a single no-op root.
+@@ -595,6 +573,7 @@ void CommandEncoder::commit_impl() {
      if (!is_graph_updatable_) {
        CudaGraphExec graph_exec;
        graph_exec.instantiate(graph_);
@@ -114,7 +126,7 @@ index 8b67598..6c9f4c9 100644
        CHECK_CUDA_ERROR(cudaGraphLaunch(graph_exec, stream_));
      } else {
        auto graph_key = graph_nodes_key_ + ":" + graph_deps_key_;
-@@ -567,6 +546,7 @@ void CommandEncoder::commit_impl() {
+@@ -619,6 +598,7 @@ void CommandEncoder::commit_impl() {
          graph_exec.instantiate(graph_);
        }
  
@@ -122,7 +134,7 @@ index 8b67598..6c9f4c9 100644
        CHECK_CUDA_ERROR(cudaGraphLaunch(graph_exec, stream_));
      }
  
-@@ -583,7 +563,15 @@ void CommandEncoder::commit_impl() {
+@@ -635,7 +615,15 @@ void CommandEncoder::commit_impl() {
    }
  
    // Put completion handlers in a batch.
@@ -139,7 +151,7 @@ index 8b67598..6c9f4c9 100644
    node_count_ = 0;
    bytes_in_graph_ = 0;
  }
-@@ -600,6 +588,52 @@ void CommandEncoder::clear_graph_state() {
+@@ -656,6 +644,52 @@ void CommandEncoder::clear_graph_state() {
    is_graph_updatable_ = true;
  }
  
@@ -192,7 +204,7 @@ index 8b67598..6c9f4c9 100644
  Device& device(int cuda_device) {
    // The devices are leak intentionally as user code may still be accessing
    // device after main thread teardown.
-@@ -618,7 +652,7 @@ Device& device(mlx::core::Device d) {
+@@ -674,7 +708,7 @@ Device& device(mlx::core::Device d) {
    return device(d.index);
  }
  
@@ -201,7 +213,7 @@ index 8b67598..6c9f4c9 100644
    auto& encoders = get_command_encoders();
    auto it = encoders.find(s.index);
    if (it == encoders.end()) {
-@@ -633,21 +667,32 @@ CommandEncoder& get_command_encoder(Stream s) {
+@@ -689,21 +723,32 @@ CommandEncoder& get_command_encoder(Stream s) {
    return it->second;
  }
  
@@ -247,7 +259,7 @@ index 8b67598..6c9f4c9 100644
 +
  } // namespace mlx::core::cu
 diff --git a/mlx/backend/cuda/device.h b/mlx/backend/cuda/device.h
-index e9ffee5..26e4972 100644
+index dfc0190..d0c5f14 100644
 --- a/mlx/backend/cuda/device.h
 +++ b/mlx/backend/cuda/device.h
 @@ -3,6 +3,7 @@
@@ -258,7 +270,7 @@ index e9ffee5..26e4972 100644
  #include "mlx/backend/cuda/allocator.h"
  #include "mlx/backend/cuda/lru_cache.h"
  #include "mlx/backend/cuda/utils.h"
-@@ -124,11 +125,18 @@ class CommandEncoder {
+@@ -128,9 +129,17 @@ class MLX_API CommandEncoder {
    }
  
    CudaStream& stream() {
@@ -266,18 +278,17 @@ index e9ffee5..26e4972 100644
      return stream_;
    }
  
-   // Wait until kernels and completion handlers are finished
-   void synchronize();
 +  void record_submission();
 +  void check_submission_admission() const { submission_state_->check_admission(); }
 +  gpu::SubmissionProgress submission_progress() const noexcept;
 +  void block_submission() noexcept { submission_state_->block(); }
 +  void progress_submission() noexcept;
 +  bool submission_idle() const noexcept { return submission_state_->idle(); }
- 
++
   private:
    cudaGraphNode_t add_kernel_node_raw(const cudaKernelNodeParams& params);
-@@ -144,11 +152,18 @@ class CommandEncoder {
+   CUgraphNode add_kernel_node_raw(const CUDA_KERNEL_NODE_PARAMS& params);
+@@ -145,11 +154,18 @@ class MLX_API CommandEncoder {
      std::string id;
    };
  
@@ -297,7 +308,7 @@ index e9ffee5..26e4972 100644
    Device& device_;
    CudaStream stream_;
    CudaGraph graph_;
-@@ -219,8 +234,10 @@ class Device {
+@@ -228,8 +244,10 @@ class MLX_API Device {
  MLX_API Device& device(int cuda_device);
  MLX_API Device& device(mlx::core::Device d);
  MLX_API CommandEncoder& get_command_encoder(Stream s);
@@ -311,7 +322,7 @@ index e9ffee5..26e4972 100644
  
  } // namespace mlx::core::cu
 diff --git a/mlx/backend/cuda/eval.cpp b/mlx/backend/cuda/eval.cpp
-index 2862f38..95bb6e4 100644
+index a690000..9577620 100644
 --- a/mlx/backend/cuda/eval.cpp
 +++ b/mlx/backend/cuda/eval.cpp
 @@ -14,6 +14,29 @@
@@ -382,8 +393,8 @@ index 2862f38..95bb6e4 100644
    // Keep used buffers alive until kernel finishes running.
    for (auto& in : arr.inputs()) {
      // Except for the donated one.
-@@ -71,10 +101,17 @@ void eval(array& arr) {
-   }
+@@ -75,10 +105,17 @@ void eval(array& arr) {
+ #endif
  
    if (encoder.needs_commit()) {
 +    auto counted = std::make_shared<std::atomic<bool>>(false);
@@ -800,7 +811,7 @@ index dab20be..13dcd4c 100644
    // CudaEvent is preferred when possible because it is fast, however we have
    // to fallback to AtomicEvent in following cases:
 diff --git a/mlx/backend/cuda/fence.cpp b/mlx/backend/cuda/fence.cpp
-index e775d73..ee47d33 100644
+index 1b29044..3c9b6b7 100644
 --- a/mlx/backend/cuda/fence.cpp
 +++ b/mlx/backend/cuda/fence.cpp
 @@ -37,7 +37,7 @@ void Fence::wait(Stream s, const array&, uint32_t value) {
@@ -812,7 +823,7 @@ index e775d73..ee47d33 100644
    }
  }
  
-@@ -65,4 +65,17 @@ uint32_t Fence::update(Stream s, const array& a, bool cross_device) {
+@@ -64,4 +64,17 @@ uint32_t Fence::update(Stream s, const array& a, bool cross_device) {
    return f.count;
  }
  
@@ -1214,10 +1225,10 @@ index 0000000..1ec03d3
 +};
 +} // namespace mlx::core::gpu
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index 5f4f77b..f8b03eb 100644
+index 4e4848a..af432b9 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
-@@ -373,11 +373,13 @@ CommandEncoder::CommandEncoder(
+@@ -393,11 +393,13 @@ CommandEncoder::CommandEncoder(
    residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
    debug_set_stream_queue_label(queue_.get(), index);
    buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
@@ -1232,15 +1243,15 @@ index 5f4f77b..f8b03eb 100644
    auto pool = new_scoped_memory_pool();
    buffer_.reset();
    queue_.reset();
-@@ -495,6 +497,7 @@ void CommandEncoder::barrier() {
+@@ -526,6 +528,7 @@ void CommandEncoder::barrier() {
  }
  
- void CommandEncoder::end_encoding() {
+ void CommandEncoder::end_encoding(bool wait_in_flight) {
 +  try {
    // Each command encoder has a unique fence. We also store a map of
    // all previous outputs of command encoders to their corresponding fence.
    // - The command encoder records its inputs and outputs.
-@@ -519,15 +522,15 @@ void CommandEncoder::end_encoding() {
+@@ -550,15 +553,15 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
  
    // Keep references to the fences we waited on and put them in the completion
    // handler so they are not prematurely released.
@@ -1259,7 +1270,16 @@ index 5f4f77b..f8b03eb 100644
          }
        }
      }
-@@ -537,11 +540,11 @@ void CommandEncoder::end_encoding() {
+@@ -567,7 +570,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+     // See https://github.com/ml-explore/mlx/pull/4689
+     if (wait_in_flight) {
+       for (auto& [_, fence] : prev_ce_outputs_) {
+-        if (waiting_on.insert(fence).second) {
++        if (waiting_on.emplace(fence.get(), fence).second) {
+           encoder_->waitForFence(fence.get());
+         }
+       }
+@@ -578,11 +581,11 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
    }
  
    encoder_->updateFence(fence_.get());
@@ -1276,7 +1296,7 @@ index 5f4f77b..f8b03eb 100644
                                     MTL::CommandBuffer*) mutable {
      std::lock_guard lk(outputs_mtx_);
      for (auto& o : all_outputs) {
-@@ -553,6 +556,10 @@ void CommandEncoder::end_encoding() {
+@@ -594,6 +597,10 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
      }
    });
  
@@ -1287,10 +1307,10 @@ index 5f4f77b..f8b03eb 100644
    encoder_->endEncoding();
    encoder_.reset();
    needs_barrier_ = false;
-@@ -563,18 +570,23 @@ void CommandEncoder::end_encoding() {
-   next_outputs_.clear();
-   concurrent_outputs_.clear();
-   all_inputs_.clear();
+@@ -607,18 +614,23 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+ #ifndef NDEBUG
+   registered_data_ptrs_.clear();
+ #endif
 +  } catch (...) {
 +    encoding_cleanup_failed_ = true;
 +    submission_state_->fail();
@@ -1313,7 +1333,7 @@ index 5f4f77b..f8b03eb 100644
  }
  
  bool CommandEncoder::needs_commit() const {
-@@ -582,61 +594,117 @@ bool CommandEncoder::needs_commit() const {
+@@ -628,61 +640,117 @@ bool CommandEncoder::needs_commit() const {
    return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
  }
  
@@ -1337,6 +1357,7 @@ index 5f4f77b..f8b03eb 100644
    residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
 -  if (timer_) {
 -    timer_->submitted();
+-  }
 +  if (commit_attempted_) {
 +    throw std::runtime_error("Metal command buffer has an unresolved commit.");
 +  }
@@ -1355,7 +1376,7 @@ index 5f4f77b..f8b03eb 100644
 +    submission_state_->open();
 +    receipt_->active = true;
 +    submission_state_->accept();
-   }
++  }
 +  auto receipt = receipt_;
 +  auto state = submission_state_;
 +  // No retry from this point: callback registration/native commit may have
@@ -1414,17 +1435,17 @@ index 5f4f77b..f8b03eb 100644
 +        for (auto& handler : receipt->handlers) {
 +          try { handler(cbuf); } catch (...) { state->fail(); failed = true; }
 +          handler = nullptr;
-+        }
-+        receipt->handlers.clear();
-+        if (completion) {
-+          try { completion(); } catch (...) { state->fail(); failed = true; }
-+          completion = nullptr;
          }
 -        // Metal won't signal the events for us on error, manually signal them
 -        // to avoid infinite waiting.
 -        if (cbuf->status() == MTL::CommandBufferStatusError) {
 -          for (auto& [event, value] : signal_events) {
 -            event.cast<EventImpl>().signal(value);
++        receipt->handlers.clear();
++        if (completion) {
++          try { completion(); } catch (...) { state->fail(); failed = true; }
++          completion = nullptr;
++        }
 +        for (auto& [event, value] : signals) {
 +          if (failed) { event.cast<EventImpl>().mark_failed(); }
 +          if (cbuf->status() == MTL::CommandBufferStatusError) {
@@ -1471,7 +1492,7 @@ index 5f4f77b..f8b03eb 100644
  void CommandEncoder::synchronize() {
    auto pool = new_scoped_memory_pool();
    auto cbuf = buffer_; // retained
-@@ -644,17 +712,20 @@ void CommandEncoder::synchronize() {
+@@ -690,8 +758,8 @@ void CommandEncoder::synchronize() {
    commit();
    cbuf->waitUntilCompleted();
  
@@ -1481,6 +1502,8 @@ index 5f4f77b..f8b03eb 100644
 +    throw std::runtime_error(*error);
    }
  }
+ 
+@@ -735,10 +803,13 @@ void CommandEncoder::verify_graph(
  
  MTL::ComputeCommandEncoder* CommandEncoder::get_command_encoder() {
    if (!encoder_) {
@@ -1495,7 +1518,7 @@ index 5f4f77b..f8b03eb 100644
    }
    return encoder_.get();
  }
-@@ -991,7 +1062,7 @@ Device& device(mlx::core::Device) {
+@@ -1079,7 +1150,7 @@ Device& device(mlx::core::Device) {
    return *metal_device;
  }
  
@@ -1504,7 +1527,7 @@ index 5f4f77b..f8b03eb 100644
    auto& encoders = get_command_encoders();
    auto it = encoders.find(s.index);
    if (it == encoders.end()) {
-@@ -1006,21 +1077,33 @@ CommandEncoder& get_command_encoder(Stream s) {
+@@ -1094,21 +1165,33 @@ CommandEncoder& get_command_encoder(Stream s) {
    return it->second;
  }
  
@@ -1549,18 +1572,18 @@ index 5f4f77b..f8b03eb 100644
    return NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
  }
 diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
-index 3e8bd73..df18f5c 100644
+index 60327bd..de6ca91 100644
 --- a/mlx/backend/metal/device.h
 +++ b/mlx/backend/metal/device.h
-@@ -10,6 +10,7 @@
- #include <unordered_set>
- 
+@@ -12,6 +12,7 @@
  #include "mlx/array.h"
+ #include "mlx/backend/common/custom_kernel.h"
+ #include "mlx/backend/metal/metal.h"
 +#include "mlx/backend/gpu/submission_progress.h"
- #include "mlx/backend/common/metal_kernel.h"
  #include "mlx/backend/metal/resident.h"
  #include "mlx/device.h"
-@@ -37,9 +38,13 @@ class MLX_API CommandEncoder {
+ 
+@@ -38,9 +39,13 @@ class MLX_API CommandEncoder {
      }
      ~ConcurrentContext() {
        enc.concurrent_ = false;
@@ -1577,10 +1600,10 @@ index 3e8bd73..df18f5c 100644
      }
  
     private:
-@@ -97,6 +102,15 @@ class MLX_API CommandEncoder {
-   bool needs_commit() const;
-   void commit(std::function<void()> completion = nullptr);
-   void synchronize();
+@@ -109,6 +114,15 @@ class MLX_API CommandEncoder {
+       const std::vector<array>& inputs,
+       const std::vector<array>& outputs);
+ #endif
 +  void record_submission();
 +  void check_submission_admission() const { submission_state_->check_admission(); }
 +  void add_completed_handler(std::function<void(MTL::CommandBuffer*)> task);
@@ -1593,7 +1616,7 @@ index 3e8bd73..df18f5c 100644
  
    MTL::CommandBuffer* get_command_buffer() const {
      return buffer_.get();
-@@ -108,6 +122,17 @@ class MLX_API CommandEncoder {
+@@ -120,6 +134,17 @@ class MLX_API CommandEncoder {
   private:
    MTL::ComputeCommandEncoder* get_command_encoder();
  
@@ -1611,7 +1634,7 @@ index 3e8bd73..df18f5c 100644
    Device& device_;
    bool exiting_{false};
  
-@@ -126,7 +151,7 @@ class MLX_API CommandEncoder {
+@@ -138,7 +163,7 @@ class MLX_API CommandEncoder {
    std::vector<std::tuple<Event, uint64_t>> signal_events_;
  
    // Error from previous commited command buffer.
@@ -1620,7 +1643,7 @@ index 3e8bd73..df18f5c 100644
    std::shared_ptr<TimerState> timer_;
  
    // Encoder for issuing GPU commands.
-@@ -148,6 +173,7 @@ class MLX_API CommandEncoder {
+@@ -163,6 +188,7 @@ class MLX_API CommandEncoder {
    // A map of prior command encoder outputs to their corresponding fence.
    std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
    std::mutex outputs_mtx_;
@@ -1628,7 +1651,7 @@ index 3e8bd73..df18f5c 100644
  };
  
  class MLX_API Device {
-@@ -256,9 +282,11 @@ class MLX_API Device {
+@@ -271,9 +297,11 @@ class MLX_API Device {
  
  MLX_API Device& device(mlx::core::Device);
  MLX_API CommandEncoder& get_command_encoder(Stream s);
@@ -1641,9 +1664,9 @@ index 3e8bd73..df18f5c 100644
 +std::unordered_map<int, std::shared_ptr<CommandEncoder>>& get_global_command_encoders();
  NS::SharedPtr<NS::AutoreleasePool> new_scoped_memory_pool();
  
- bool is_nax_available();
+ // Number of GPU cores, or 0 when it is not known.
 diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
-index 43a6fb9..0536e76 100644
+index b53feae..70d45da 100644
 --- a/mlx/backend/metal/eval.cpp
 +++ b/mlx/backend/metal/eval.cpp
 @@ -10,20 +10,48 @@
@@ -1705,7 +1728,7 @@ index 43a6fb9..0536e76 100644
    std::unordered_set<std::shared_ptr<array::Data>> buffers;
    for (auto& in : arr.inputs()) {
      buffers.insert(in.data_shared_ptr());
-@@ -58,12 +87,20 @@ void eval(array& arr) {
+@@ -62,12 +91,20 @@ void eval(array& arr) {
  
    if (encoder.needs_commit()) {
      encoder.end_encoding();
@@ -1827,19 +1850,19 @@ index 256db4c..5af43e1 100644
    NS::SharedPtr<MTL::SharedEvent> mtl_event_;
  };
 diff --git a/mlx/backend/metal/fence.cpp b/mlx/backend/metal/fence.cpp
-index 6594f55..582e943 100644
+index 3c133e5..0238d5f 100644
 --- a/mlx/backend/metal/fence.cpp
 +++ b/mlx/backend/metal/fence.cpp
-@@ -79,7 +79,7 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
-   compute_encoder.set_bytes(value, 1);
+@@ -81,7 +81,7 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
    compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
+   compute_encoder.end_encoding(true);
  
 -  compute_encoder.get_command_buffer()->addCompletedHandler(
 +  compute_encoder.add_completed_handler(
        [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
  }
  
-@@ -130,9 +130,13 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
+@@ -131,9 +131,13 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
    compute_encoder.set_bytes(f.count, 1);
    compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
  

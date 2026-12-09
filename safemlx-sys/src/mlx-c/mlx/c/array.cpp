@@ -39,9 +39,8 @@ extern "C" int mlx_array_new_host(
     }
     mlx_array_output_preparation_ publication(*result);
     auto cpp_shape = dim ? Shape(shape, shape + dim) : Shape{};
-    array value(allocator::Buffer{nullptr}, std::move(cpp_shape), cpp_dtype);
     bool zeroed;
-    value.set_data(allocator::allocator().malloc_with_zero_status(bytes, zeroed));
+    array value(allocator::malloc_with_zero_status(bytes, zeroed), std::move(cpp_shape), cpp_dtype);
     auto pointer = value.data<void>();
     if (bytes) {
       if (!pointer) {
@@ -691,13 +690,6 @@ extern "C" int _mlx_array_is_available(bool* res, const mlx_array arr) {
   return 0;
 }
 
-static bool uses_mlx_allocator(const mlx::core::array& value) {
-  const auto& data = value.data_shared_ptr();
-  using AllocatorDeleter = void (*)(mlx::core::allocator::Buffer);
-  const auto* deleter = data ? data->d.target<AllocatorDeleter>() : nullptr;
-  return deleter && *deleter == &mlx::core::allocator::free;
-}
-
 extern "C" int mlx_array_exact_metal_storage(
     mlx_array* result, mlx_array source, bool independent) {
   try {
@@ -715,13 +707,11 @@ extern "C" int mlx_array_exact_metal_storage(
       throw std::invalid_argument("Exact Metal storage requires a row-contiguous input.");
     }
     mlx_array_output_preparation_ publication(*result);
-    if (!independent && bytes && uses_mlx_allocator(input) && input.buffer_size() == bytes) {
+    if (!independent && bytes && input.data_shared_ptr()->is_owned() && input.buffer_size() == bytes) {
       publication.publish(array(input));
       return 0;
     }
-    array output(allocator::Buffer{nullptr}, input.shape(), input.dtype());
-    // Install the buffer in its owning descriptor before touching its contents.
-    output.buffer() = alloc.malloc_exact(bytes);
+    array output(allocator::malloc_exact(bytes), input.shape(), input.dtype());
     if (bytes) {
       std::memcpy(output.data<void>(), input.data<void>(), bytes);
     }
@@ -752,13 +742,13 @@ extern "C" int _mlx_array_storage_metadata(
       return 0;
     }
     const auto& data = value.data_shared_ptr();
-    if (!data || !data->buffer.ptr()) {
+    if (!data || !data->buffer().ptr()) {
       return 0;
     }
     *identity = reinterpret_cast<uintptr_t>(data.get());
     // allocator::size is unsafe for arbitrary imported buffers. A custom
     // deleter remains unknown even when it happens to free allocator storage.
-    if (uses_mlx_allocator(value)) {
+    if (data->is_owned()) {
       *allocator_owned = true;
       *allocator_capacity = value.buffer_size();
     }

@@ -29,34 +29,22 @@ impl Array {
         inclusive: impl Into<Option<bool>>,
         stream: impl AsRef<Stream>,
     ) -> Result<Array> {
-        let stream = stream.as_ref();
-
-        match axis.into() {
-            Some(axis) => Array::try_from_op(|res| unsafe {
-                safemlx_sys::mlx_cummax(
+        let reverse = reverse.into().unwrap_or(false);
+        let inclusive = inclusive.into().unwrap_or(true);
+        let stream = stream.as_ref().as_ptr();
+        Array::try_from_op(|res| unsafe {
+            match axis.into() {
+                Some(axis) => safemlx_sys::mlx_cummax_axis(
                     res,
                     self.as_ptr(),
                     axis,
-                    reverse.into().unwrap_or(false),
-                    inclusive.into().unwrap_or(true),
-                    stream.as_ptr(),
-                )
-            }),
-            None => {
-                let shape = &[-1];
-                let flat = self.reshape(shape, stream)?;
-                Array::try_from_op(|res| unsafe {
-                    safemlx_sys::mlx_cummax(
-                        res,
-                        flat.as_ptr(),
-                        0,
-                        reverse.into().unwrap_or(false),
-                        inclusive.into().unwrap_or(true),
-                        stream.as_ptr(),
-                    )
-                })
+                    reverse,
+                    inclusive,
+                    stream,
+                ),
+                None => safemlx_sys::mlx_cummax(res, self.as_ptr(), reverse, inclusive, stream),
             }
-        }
+        })
     }
 
     /// Return the cumulative minimum of the elements along the given axis returning an error if the inputs are invalid.
@@ -84,34 +72,22 @@ impl Array {
         inclusive: impl Into<Option<bool>>,
         stream: impl AsRef<Stream>,
     ) -> Result<Array> {
-        let stream = stream.as_ref();
-
-        match axis.into() {
-            Some(axis) => Array::try_from_op(|res| unsafe {
-                safemlx_sys::mlx_cummin(
+        let reverse = reverse.into().unwrap_or(false);
+        let inclusive = inclusive.into().unwrap_or(true);
+        let stream = stream.as_ref().as_ptr();
+        Array::try_from_op(|res| unsafe {
+            match axis.into() {
+                Some(axis) => safemlx_sys::mlx_cummin_axis(
                     res,
                     self.as_ptr(),
                     axis,
-                    reverse.into().unwrap_or(false),
-                    inclusive.into().unwrap_or(true),
-                    stream.as_ptr(),
-                )
-            }),
-            None => {
-                let shape = &[-1];
-                let flat = self.reshape(shape, stream)?;
-                Array::try_from_op(|res| unsafe {
-                    safemlx_sys::mlx_cummin(
-                        res,
-                        flat.as_ptr(),
-                        0,
-                        reverse.into().unwrap_or(false),
-                        inclusive.into().unwrap_or(true),
-                        stream.as_ptr(),
-                    )
-                })
+                    reverse,
+                    inclusive,
+                    stream,
+                ),
+                None => safemlx_sys::mlx_cummin(res, self.as_ptr(), reverse, inclusive, stream),
             }
-        }
+        })
     }
 
     /// Return the cumulative product of the elements along the given axis returning an error if the inputs are invalid.
@@ -139,34 +115,30 @@ impl Array {
         inclusive: impl Into<Option<bool>>,
         stream: impl AsRef<Stream>,
     ) -> Result<Array> {
-        let stream = stream.as_ref();
-
-        match axis.into() {
-            Some(axis) => Array::try_from_op(|res| unsafe {
-                safemlx_sys::mlx_cumprod(
+        let reverse = reverse.into().unwrap_or(false);
+        let inclusive = inclusive.into().unwrap_or(true);
+        let stream = stream.as_ref().as_ptr();
+        Array::try_from_op(|res| unsafe {
+            match axis.into() {
+                Some(axis) => safemlx_sys::mlx_cumprod_axis(
                     res,
                     self.as_ptr(),
                     axis,
-                    reverse.into().unwrap_or(false),
-                    inclusive.into().unwrap_or(true),
-                    stream.as_ptr(),
-                )
-            }),
-            None => {
-                let shape = &[-1];
-                let flat = self.reshape(shape, stream)?;
-                Array::try_from_op(|res| unsafe {
-                    safemlx_sys::mlx_cumprod(
-                        res,
-                        flat.as_ptr(),
-                        0,
-                        reverse.into().unwrap_or(false),
-                        inclusive.into().unwrap_or(true),
-                        stream.as_ptr(),
-                    )
-                })
+                    reverse,
+                    inclusive,
+                    super::optional_dtype_none(),
+                    stream,
+                ),
+                None => safemlx_sys::mlx_cumprod(
+                    res,
+                    self.as_ptr(),
+                    reverse,
+                    inclusive,
+                    super::optional_dtype_none(),
+                    stream,
+                ),
             }
-        }
+        })
     }
 
     /// Return the cumulative sum of the elements along the given axis returning an error if the inputs are invalid.
@@ -194,34 +166,30 @@ impl Array {
         inclusive: impl Into<Option<bool>>,
         stream: impl AsRef<Stream>,
     ) -> Result<Array> {
-        let stream = stream.as_ref();
-
-        match axis.into() {
-            Some(axis) => Array::try_from_op(|res| unsafe {
-                safemlx_sys::mlx_cumsum(
+        let reverse = reverse.into().unwrap_or(false);
+        let inclusive = inclusive.into().unwrap_or(true);
+        let stream = stream.as_ref().as_ptr();
+        Array::try_from_op(|res| unsafe {
+            match axis.into() {
+                Some(axis) => safemlx_sys::mlx_cumsum_axis(
                     res,
                     self.as_ptr(),
                     axis,
-                    reverse.into().unwrap_or(false),
-                    inclusive.into().unwrap_or(true),
-                    stream.as_ptr(),
-                )
-            }),
-            None => {
-                let shape = &[-1];
-                let flat = self.reshape(shape, stream)?;
-                Array::try_from_op(|res| unsafe {
-                    safemlx_sys::mlx_cumsum(
-                        res,
-                        flat.as_ptr(),
-                        0,
-                        reverse.into().unwrap_or(false),
-                        inclusive.into().unwrap_or(true),
-                        stream.as_ptr(),
-                    )
-                })
+                    reverse,
+                    inclusive,
+                    super::optional_dtype_none(),
+                    stream,
+                ),
+                None => safemlx_sys::mlx_cumsum(
+                    res,
+                    self.as_ptr(),
+                    reverse,
+                    inclusive,
+                    super::optional_dtype_none(),
+                    stream,
+                ),
             }
-        }
+        })
     }
 }
 

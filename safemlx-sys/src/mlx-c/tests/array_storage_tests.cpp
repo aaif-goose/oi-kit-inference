@@ -15,8 +15,8 @@ TEST_CASE("array storage custom backing never queries allocator headers") {
   size_t retired = 0;
   {
     auto deleter = [&](allocator::Buffer) { ++retired; };
-    array first(allocator::Buffer{external.data()}, {4}, float32, deleter);
-    array second(allocator::Buffer{external.data()}, {4}, float32, deleter);
+    array first(allocator::Data(allocator::Buffer{external.data()}, deleter), {4}, float32);
+    array second(allocator::Data(allocator::Buffer{external.data()}, deleter), {4}, float32);
     const auto owners = first.data_shared_ptr().use_count();
     auto first_handle = mlx_array_new_(first);
     auto second_handle = mlx_array_new_(second);

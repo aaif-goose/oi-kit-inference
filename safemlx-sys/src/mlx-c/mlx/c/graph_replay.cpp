@@ -1,3 +1,4 @@
+#include "mlx/c/private/extensions.h"
 #include "mlx/c/error.h"
 #include "mlx/c/private/mlx.h"
 #include "mlx/fast_primitives.h"
@@ -220,8 +221,8 @@ bool supported(
       return false;
     }
     const auto state = kernel->state();
-    if (std::get<6>(state).has_value() || !std::get<7>(state).empty() ||
-        std::get<8>(state) || std::get<9>(state) != 0) {
+    if (std::get<7>(state).has_value() || !std::get<8>(state).empty() ||
+        std::get<9>(state) || std::get<10>(state) != 0) {
       return false;
     }
     auto kernel_name = std::string_view(std::get<0>(state));

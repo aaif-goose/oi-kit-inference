@@ -1,8 +1,8 @@
 diff --git a/mlx/backend/metal/jit_kernels.cpp b/mlx/backend/metal/jit_kernels.cpp
-index d2ce55b..4a1fa65 100644
+index 84cdb68..6ba6bfc 100644
 --- a/mlx/backend/metal/jit_kernels.cpp
 +++ b/mlx/backend/metal/jit_kernels.cpp
-@@ -566,6 +566,7 @@ MTL::ComputePipelineState* get_steel_gemm_fused_kernel(
+@@ -572,6 +572,7 @@ MTL::ComputePipelineState* get_steel_gemm_fused_kernel(
      const std::string& hash_name,
      const metal::MTLFCList& func_consts,
      const array& out,
@@ -10,7 +10,7 @@ index d2ce55b..4a1fa65 100644
      bool transpose_a,
      bool transpose_b,
      int bm,
-@@ -588,7 +589,9 @@ MTL::ComputePipelineState* get_steel_gemm_fused_kernel(
+@@ -594,7 +595,9 @@ MTL::ComputePipelineState* get_steel_gemm_fused_kernel(
                           wm,
                           wn,
                           transpose_a,
@@ -21,7 +21,7 @@ index d2ce55b..4a1fa65 100644
      return kernel_source.str();
    });
    return d.get_kernel(kernel_name, lib, hash_name, func_consts);
-@@ -599,6 +602,7 @@ MTL::ComputePipelineState* get_steel_gemm_splitk_kernel(
+@@ -605,6 +608,7 @@ MTL::ComputePipelineState* get_steel_gemm_splitk_kernel(
      const std::string& kernel_name,
      const array& in,
      const array& out,
@@ -29,7 +29,7 @@ index d2ce55b..4a1fa65 100644
      bool transpose_a,
      bool transpose_b,
      int bm,
-@@ -626,7 +630,8 @@ MTL::ComputePipelineState* get_steel_gemm_splitk_kernel(
+@@ -632,7 +636,8 @@ MTL::ComputePipelineState* get_steel_gemm_splitk_kernel(
                           transpose_a,
                           transpose_b,
                           mn_aligned,
@@ -40,7 +40,7 @@ index d2ce55b..4a1fa65 100644
    });
    return d.get_kernel(kernel_name, lib);
 diff --git a/mlx/backend/metal/kernels.h b/mlx/backend/metal/kernels.h
-index 82c3d3d..74ae674 100644
+index 45da1db..23e7da7 100644
 --- a/mlx/backend/metal/kernels.h
 +++ b/mlx/backend/metal/kernels.h
 @@ -125,6 +125,7 @@ MTL::ComputePipelineState* get_steel_gemm_fused_kernel(
@@ -229,10 +229,10 @@ index c999fdc..7ebc40d 100644
  } // namespace steel
  } // namespace mlx
 diff --git a/mlx/backend/metal/matmul.cpp b/mlx/backend/metal/matmul.cpp
-index 5fc2c19..bb4fdd8 100644
+index 1e80e4c..55e988e 100644
 --- a/mlx/backend/metal/matmul.cpp
 +++ b/mlx/backend/metal/matmul.cpp
-@@ -16,12 +16,31 @@
+@@ -17,12 +17,31 @@
  #include "mlx/backend/metal/kernels/steel/gemm/params.h"
  #include "mlx/backend/metal/matmul.h"
  #include "mlx/backend/metal/reduce.h"
@@ -264,7 +264,7 @@ index 5fc2c19..bb4fdd8 100644
  namespace {
  
  std::tuple<bool, int64_t, array> check_transpose(
-@@ -399,6 +418,7 @@ void steel_matmul_regular_axpby(
+@@ -400,6 +419,7 @@ void steel_matmul_regular_axpby(
          << (transpose_b ? 't' : 'n')
          << "_" << type_to_name(a)
          << "_" << type_to_name(out)
@@ -272,7 +272,7 @@ index 5fc2c19..bb4fdd8 100644
          << "_bm" << bm << "_bn" << bn << "_bk" << bk
          << "_wm" << wm << "_wn" << wn; // clang-format on
  
-@@ -438,6 +458,7 @@ void steel_matmul_regular_axpby(
+@@ -439,6 +459,7 @@ void steel_matmul_regular_axpby(
        /* const std::string& hash_name = */ hash_name,
        /* const metal::MTLFCList& func_consts = */ func_consts,
        /* const array& out = */ out,
@@ -280,7 +280,7 @@ index 5fc2c19..bb4fdd8 100644
        /* bool transpose_a = */ transpose_a,
        /* bool transpose_b = */ transpose_b,
        /* int bm = */ bm,
-@@ -536,10 +557,6 @@ void steel_gemm_splitk_axpby(
+@@ -537,10 +558,6 @@ void steel_gemm_splitk_axpby(
      float beta = 0.0f) {
    using namespace mlx::steel;
  
@@ -291,7 +291,7 @@ index 5fc2c19..bb4fdd8 100644
    int bm = M < 40 ? 16 : 32;
    int bn = N < 40 ? 16 : 32;
    int bk = 16;
-@@ -547,7 +564,7 @@ void steel_gemm_splitk_axpby(
+@@ -548,7 +565,7 @@ void steel_gemm_splitk_axpby(
  
    // As _tk grows use more partitions, as _tm * _tn grow use fewer partitions
    int split_k_partitions =
@@ -300,7 +300,7 @@ index 5fc2c19..bb4fdd8 100644
    int split_k_partition_stride = M * N;
    int gemm_k_iterations = (K / bk) / split_k_partitions;
    int split_k_partition_size = gemm_k_iterations * bk;
-@@ -570,6 +587,7 @@ void steel_gemm_splitk_axpby(
+@@ -571,6 +588,7 @@ void steel_gemm_splitk_axpby(
          << (transpose_b ? 't' : 'n')
          << "_" << type_to_name(a)
          << "_" << type_to_name(C_split)
@@ -308,7 +308,7 @@ index 5fc2c19..bb4fdd8 100644
          << "_bm" << bm << "_bn" << bn << "_bk" << bk
          << "_wm" << wm << "_wn" << wn
          << "_MN_" << (mn_aligned ? "t" : "n") << "aligned"
-@@ -582,6 +600,7 @@ void steel_gemm_splitk_axpby(
+@@ -583,6 +601,7 @@ void steel_gemm_splitk_axpby(
        /* const std::string& kernel_name = */ kname.str(),
        /* const array& in = */ a,
        /* const array& out = */ C_split,
@@ -316,7 +316,7 @@ index 5fc2c19..bb4fdd8 100644
        /* bool transpose_a = */ transpose_a,
        /* bool transpose_b = */ transpose_b,
        /* int bm = */ bm,
-@@ -960,16 +979,12 @@ void steel_matmul_axpby(
+@@ -961,16 +980,12 @@ void steel_matmul_axpby(
    int _tn = (N + 16 - 1) / 16;
    int _tk = K / 16;
    int64_t matrix_size = static_cast<int64_t>(M) * N;
@@ -337,10 +337,10 @@ index 5fc2c19..bb4fdd8 100644
          /* const Stream& s = */ s,
          /* metal::Device& d = */ d,
 diff --git a/mlx/backend/metal/metal.h b/mlx/backend/metal/metal.h
-index 80452bf..f187513 100644
+index 6dcef9c..522ca2e 100644
 --- a/mlx/backend/metal/metal.h
 +++ b/mlx/backend/metal/metal.h
-@@ -9,12 +9,20 @@
+@@ -9,6 +9,8 @@
  #include <variant>
  
  #include "mlx/api.h"
@@ -349,20 +349,20 @@ index 80452bf..f187513 100644
  
  namespace mlx::core::metal {
  
- /* Check if the Metal backend is available. */
- MLX_API bool is_available();
+@@ -17,6 +19,11 @@ MLX_API bool is_available();
  
+ /* Check if MLX kernels can use the GPU neural accelerators (NAX). */
+ MLX_API bool is_nax_available();
 +/* The exact arithmetic-path predicate used by ordinary SIMD/NAX matmul
 + * dispatch. Mixed-storage GEMM implements the SIMD loader only. */
 +MLX_API bool use_nax_matmul(Dtype dtype);
 +/* Native batch-one SIMD GEMM partition count; one means no partial buffer. */
 +MLX_API int simd_gemm_split_k_partitions(int M, int N, int K, const mlx::core::Device& device);
-+
+ 
  /** Capture a GPU trace, saving it to an absolute file `path` */
  MLX_API void start_capture(std::string path = "");
- MLX_API void stop_capture();
 diff --git a/mlx/backend/metal/no_metal.cpp b/mlx/backend/metal/no_metal.cpp
-index 02e63e9..ab2cd3c 100644
+index e019626..a049e56 100644
 --- a/mlx/backend/metal/no_metal.cpp
 +++ b/mlx/backend/metal/no_metal.cpp
 @@ -8,6 +8,12 @@ namespace mlx::core {
@@ -379,7 +379,7 @@ index 02e63e9..ab2cd3c 100644
    return false;
  }
 diff --git a/mlx/backend/metal/nojit_kernels.cpp b/mlx/backend/metal/nojit_kernels.cpp
-index 07e635d..21e64a0 100644
+index 0f7f6f4..a4394c9 100644
 --- a/mlx/backend/metal/nojit_kernels.cpp
 +++ b/mlx/backend/metal/nojit_kernels.cpp
 @@ -154,6 +154,7 @@ MTL::ComputePipelineState* get_steel_gemm_fused_kernel(

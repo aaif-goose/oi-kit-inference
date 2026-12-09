@@ -1,3 +1,4 @@
+use super::optional_dtype_none;
 use std::ffi::CStr;
 
 use safemlx_internal_macros::generate_macro;
@@ -80,12 +81,6 @@ fn optional_int(value: Option<i32>, default: i32) -> safemlx_sys::mlx_optional_i
 }
 
 /// Helper to create a "no value" optional dtype
-fn optional_dtype_none() -> safemlx_sys::mlx_optional_dtype {
-    safemlx_sys::mlx_optional_dtype {
-        value: safemlx_sys::mlx_dtype__MLX_FLOAT32, // default value, ignored when has_value is false
-        has_value: false,
-    }
-}
 
 /// Quantize the matrix `w` using `bits` bits per element.
 ///
@@ -383,6 +378,7 @@ pub fn gather_qmm_with_mode(
                 optional_int(Some(group_size), DEFAULT_GROUP_SIZE),
                 optional_int(Some(bits), DEFAULT_BITS),
                 mode.as_c_str().as_ptr(),
+                safemlx_sys::mlx_array_new(),
                 sorted_indices,
                 stream.as_ref().as_ptr(),
             )

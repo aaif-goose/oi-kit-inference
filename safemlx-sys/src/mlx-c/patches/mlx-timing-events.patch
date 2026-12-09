@@ -1,8 +1,8 @@
 diff --git a/mlx/CMakeLists.txt b/mlx/CMakeLists.txt
-index d1a12c9..4c21b02 100644
+index d5a0abe..94f9e6e 100644
 --- a/mlx/CMakeLists.txt
 +++ b/mlx/CMakeLists.txt
-@@ -16,6 +16,7 @@ target_sources(
+@@ -18,6 +18,7 @@ target_sources(
            ${CMAKE_CURRENT_SOURCE_DIR}/random.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/scheduler.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/stream.cpp
@@ -11,7 +11,7 @@ index d1a12c9..4c21b02 100644
            ${CMAKE_CURRENT_SOURCE_DIR}/utils.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/linalg.cpp
 diff --git a/mlx/backend/cuda/CMakeLists.txt b/mlx/backend/cuda/CMakeLists.txt
-index f3594e2..4c41762 100644
+index b9e93a2..df53ced 100644
 --- a/mlx/backend/cuda/CMakeLists.txt
 +++ b/mlx/backend/cuda/CMakeLists.txt
 @@ -29,6 +29,7 @@ target_sources(
@@ -21,7 +21,7 @@ index f3594e2..4c41762 100644
 +          ${CMAKE_CURRENT_SOURCE_DIR}/timing.cu
            ${CMAKE_CURRENT_SOURCE_DIR}/fft.cu
            ${CMAKE_CURRENT_SOURCE_DIR}/fence.cpp
-           ${CMAKE_CURRENT_SOURCE_DIR}/gemms/block_mask.cu
+           ${CMAKE_CURRENT_SOURCE_DIR}/gated_delta_update.cu
 diff --git a/mlx/backend/cuda/event.cu b/mlx/backend/cuda/event.cu
 index a992f82..02e2557 100644
 --- a/mlx/backend/cuda/event.cu
@@ -139,10 +139,10 @@ index 0000000..7c80901
 +
 +} // namespace mlx::core::gpu
 diff --git a/mlx/backend/metal/CMakeLists.txt b/mlx/backend/metal/CMakeLists.txt
-index 336e399..ddaf662 100644
+index 0488b68..11be9e7 100644
 --- a/mlx/backend/metal/CMakeLists.txt
 +++ b/mlx/backend/metal/CMakeLists.txt
-@@ -183,6 +183,7 @@ target_sources(
+@@ -185,6 +185,7 @@ target_sources(
            ${CMAKE_CURRENT_SOURCE_DIR}/slicing.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/softmax.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/sort.cpp
@@ -151,10 +151,10 @@ index 336e399..ddaf662 100644
            ${CMAKE_CURRENT_SOURCE_DIR}/ternary.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/unary.cpp
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index d3f435a..2cef80e 100644
+index 9820959..2f0c77f 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
-@@ -11,6 +11,7 @@
+@@ -16,6 +16,7 @@
  
  #include "mlx/backend/common/utils.h"
  #include "mlx/backend/metal/device.h"
@@ -162,7 +162,7 @@ index d3f435a..2cef80e 100644
  #include "mlx/backend/metal/event.h"
  #include "mlx/backend/metal/metal.h"
  #include "mlx/backend/metal/utils.h"
-@@ -331,6 +332,23 @@ CommandEncoder::~CommandEncoder() {
+@@ -351,6 +352,23 @@ CommandEncoder::~CommandEncoder() {
    queue_.reset();
  }
  
@@ -186,7 +186,7 @@ index d3f435a..2cef80e 100644
  void CommandEncoder::set_buffer(
      const MTL::Buffer* buf,
      int idx,
-@@ -517,11 +535,18 @@ void CommandEncoder::commit(std::function<void()> completion) {
+@@ -563,11 +581,18 @@ void CommandEncoder::commit(std::function<void()> completion) {
    // Metal locks a command buffer's residency at commit time, so attach any
    // sets created since the last commit first.
    residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
@@ -206,10 +206,10 @@ index d3f435a..2cef80e 100644
            completion();
          }
 diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
-index 2d22283..3e8bd73 100644
+index c0ff6a3..60327bd 100644
 --- a/mlx/backend/metal/device.h
 +++ b/mlx/backend/metal/device.h
-@@ -20,6 +20,8 @@ using MTLFCList =
+@@ -21,6 +21,8 @@ using MTLFCList =
      std::vector<std::tuple<const void*, MTL::DataType, NS::UInteger>>;
  
  class Device;
@@ -218,7 +218,7 @@ index 2d22283..3e8bd73 100644
  
  class MLX_API CommandEncoder {
   public:
-@@ -100,6 +102,9 @@ class MLX_API CommandEncoder {
+@@ -112,6 +114,9 @@ class MLX_API CommandEncoder {
      return buffer_.get();
    }
  
@@ -228,7 +228,7 @@ index 2d22283..3e8bd73 100644
   private:
    MTL::ComputeCommandEncoder* get_command_encoder();
  
-@@ -122,6 +127,7 @@ class MLX_API CommandEncoder {
+@@ -134,6 +139,7 @@ class MLX_API CommandEncoder {
  
    // Error from previous commited command buffer.
    Error error_;
@@ -574,10 +574,10 @@ index 0000000..a9bf728
 +
 +} // namespace mlx::core
 diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
-index 053f8b4..1a0f06a 100644
+index be3da26..105cbb8 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -78,7 +78,10 @@ int& detail::InExportTracing::counter() {
+@@ -135,7 +135,10 @@ int& detail::InExportTracing::counter() {
  }
  thread_local int detail::RetainGraph::tracing_counter{0};
  
@@ -589,7 +589,7 @@ index 053f8b4..1a0f06a 100644
    std::deque<array> tape;
  
    // Make an effort to choose a good output stream, and only create the default
-@@ -233,6 +236,10 @@ array eval_impl(std::vector<array> outputs, bool async) {
+@@ -290,6 +293,10 @@ array eval_impl(std::vector<array> outputs, bool async) {
      }
    }
  
@@ -600,7 +600,7 @@ index 053f8b4..1a0f06a 100644
    std::set<Stream> open_streams;
    try {
      while (!tape.empty()) {
-@@ -345,6 +352,12 @@ array eval_impl(std::vector<array> outputs, bool async) {
+@@ -404,6 +411,12 @@ array eval_impl(std::vector<array> outputs, bool async) {
      throw;
    }
  
@@ -613,7 +613,7 @@ index 053f8b4..1a0f06a 100644
    // Signal the event in its stream
    for (auto& s : open_streams) {
      if (auto e = events.find(s.index); e != events.end()) {
-@@ -392,6 +405,45 @@ Completion async_eval_with_completion(std::vector<array> outputs) {
+@@ -451,6 +464,45 @@ Completion async_eval_with_completion(std::vector<array> outputs) {
    return Completion{synchronizer.event()};
  }
  
@@ -659,7 +659,7 @@ index 053f8b4..1a0f06a 100644
  void Completion::wait() const {
    if (event_) {
      event_->wait();
-@@ -417,6 +469,38 @@ bool Completion::is_complete() const {
+@@ -476,6 +528,38 @@ bool Completion::is_complete() const {
    return !event_ || event_->is_signaled();
  }
  

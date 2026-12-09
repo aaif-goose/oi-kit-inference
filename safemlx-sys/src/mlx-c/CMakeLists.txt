@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD 20)
 
 # ----------------------------- Configuration -----------------------------
 if(NOT MLX_C_VERSION)
-  set(MLX_C_VERSION 0.6.0)
+  set(MLX_C_VERSION 0.8.0)
 endif()
 
 option(BUILD_SHARED_LIBS "Build mlx C as a shared library" OFF)
@@ -38,8 +38,9 @@ set(MLX_BUILD_PYTHON_BINDINGS OFF)
 set(MLX_BUILD_GGUF OFF)
 
 if(MLX_C_USE_SYSTEM_MLX)
-  find_package(MLX REQUIRED)
+  find_package(MLX 0.32.5 EXACT REQUIRED)
 else()
+  set(USE_SYSTEM_FMT OFF)
   # Keep common native builds offline and reproducible. These archives are
   # shipped in the safemlx-sys crate; Cargo verifies the crate checksum and
   # CMake verifies each upstream archive before extracting it. FetchContent's
@@ -54,15 +55,53 @@ else()
   endfunction()
 
   safemlx_declare_vendored(
-    json json-v3.11.3.tar.xz
-    d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d)
+    json json-v3.12.0.tar.xz
+    42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa)
   safemlx_declare_vendored(
-    fmt fmt-12.1.0.tar.gz
-    ea7de4299689e12b6dddd392f9896f08fb0777ac7168897a244a6d6085043fea
+    fmt fmt-12.2.1.tar.gz
+    c1106d5352f722a9ed1a822ec64d8ac6513db865bd218cb5e89a6a560c35a3b6
     EXCLUDE_FROM_ALL)
   safemlx_declare_vendored(
-    metal_cpp metal-cpp-26.zip
-    4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4)
+    metal_cpp metal-cpp-27.0.1.tar.gz
+    c2f3d57088cef7264feb68c9fc552ce46e269979360db9877b16e251af368a08)
+  # Pin the optional downloads before MLX declares them.
+  if(MLX_C_BUILD_PATCH_TESTS)
+    FetchContent_Declare(
+      doctest URL "https://codeload.github.com/doctest/doctest/tar.gz/1da23a3e8119ec5cce4f9388e91b065e20bf06f5"
+      URL_HASH SHA256=3ffeeefdd63fa4978a9a835b6007dcbe8d28de45411665285516b3490ca253df)
+  endif()
+  if(WIN32)
+    FetchContent_Declare(
+      dlfcn-win32 URL "https://codeload.github.com/dlfcn-win32/dlfcn-win32/tar.gz/3b52e651f385df00045dd8966407fd9de57fc94b"
+      URL_HASH SHA256=6d148304971cfef8d74e242f2cf5518eb27fafba574131655616351fb0003bb1
+      EXCLUDE_FROM_ALL)
+    if(CMAKE_SYSTEM_PROCESSOR STREQUAL "ARM64")
+      FetchContent_Declare(
+        openblas URL "https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.33/OpenBLAS-0.3.33-woa64-dll.zip"
+        URL_HASH SHA256=bdb1047eb24a17c38d20eda6aa3fe5a9d74fd4ad95432f452bfa2ae28a9227d0)
+    else()
+      FetchContent_Declare(
+        openblas URL "https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.33/OpenBLAS-0.3.33-x64.zip"
+        URL_HASH SHA256=7ad797ef0c9a5c42e28903bf726eaaaade307dafe187ff0e923d90cd4002780c)
+    endif()
+  endif()
+  if(MLX_BUILD_CUDA)
+    FetchContent_Declare(
+      cccl URL "https://github.com/NVIDIA/cccl/releases/download/v3.1.3/cccl-v3.1.3.zip"
+      URL_HASH SHA256=30f388ef784eb691d7de9d2cf918d53ab33464672500a17945b99d16af136cd6)
+    FetchContent_Declare(
+      nvtx3 URL "https://codeload.github.com/NVIDIA/NVTX/tar.gz/6230bdf710bc94f44d433acceba735aaa9090ba5"
+      URL_HASH SHA256=1c515cf0e6c05597b62f3b3a190f7a759446597aa88a27afdc08d1730a905e29
+      SOURCE_SUBDIR c EXCLUDE_FROM_ALL)
+    FetchContent_Declare(
+      cudnn URL "https://codeload.github.com/NVIDIA/cudnn-frontend/tar.gz/be6c079be8aaffa0fc079fcf039887e637c289c7"
+      URL_HASH SHA256=bf3eef8b07394a40f73a510f6ce1d1deb11de253c5cff46a71adc9ab6fee3b00
+      EXCLUDE_FROM_ALL)
+    FetchContent_Declare(
+      cutlass URL "https://codeload.github.com/NVIDIA/cutlass/tar.gz/da5e086dab31d63815acafdac9a9c5893b1c69e2"
+      URL_HASH SHA256=7f735e3e8cf03ef3d898edf7a7329f92b5cf7bc5bb9049a0299f524d43d37919
+      SOURCE_SUBDIR include EXCLUDE_FROM_ALL)
+  endif()
   # Patch contents, not only patch paths, identify the extracted native source.
   # FetchContent otherwise reuses its successful patch stamp after an edit,
   # silently compiling an older revision. Keep the binary path stable for the
@@ -115,10 +154,11 @@ else()
     list(APPEND mlx_patch_commands
          ${CMAKE_COMMAND} "-DPATCH_FILE=${mlx_patch_path}" -P "${mlx_patch_applier}")
   endforeach()
-  string(SHA256 mlx_patch_set_hash "${mlx_patch_identity}")
+  set(mlx_archive_sha256 932473c50f96f776b60cb75914840c3e472c412558c3c9cb95c8c6fe87a93c44)
+  string(SHA256 mlx_patch_set_hash "${mlx_archive_sha256}\n${mlx_patch_identity}")
   safemlx_declare_vendored(
-    mlx mlx-v0.32.3.tar.gz
-    4129039ddcb36cb860982b616c975a5b9b8e6d8fa97efa86335b4427c29c4b4b
+    mlx mlx-v0.32.5.tar.gz
+    ${mlx_archive_sha256}
     SOURCE_DIR "${FETCHCONTENT_BASE_DIR}/mlx-${mlx_patch_set_hash}-src"
     SUBBUILD_DIR "${FETCHCONTENT_BASE_DIR}/mlx-${mlx_patch_set_hash}-subbuild"
     BINARY_DIR "${FETCHCONTENT_BASE_DIR}/mlx-build"

@@ -32,3 +32,10 @@ pub use quantization::*;
 pub use reduction::*;
 pub use shapes::*;
 pub use sort::*;
+
+fn optional_dtype_none() -> safemlx_sys::mlx_optional_dtype {
+    safemlx_sys::mlx_optional_dtype {
+        value: safemlx_sys::mlx_dtype__MLX_FLOAT32, // default value, ignored when has_value is false
+        has_value: false,
+    }
+}

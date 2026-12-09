@@ -1,3 +1,4 @@
+#include "mlx/c/private/extensions.h"
 // Append-only private backing. The safe wrapper grants each suffix once and
 // never exposes the capacity array; callers can observe only immutable prefixes.
 #include "mlx/c/private/mlx.h"

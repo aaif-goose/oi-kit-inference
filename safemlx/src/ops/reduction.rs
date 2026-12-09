@@ -542,7 +542,7 @@ impl Array {
         stream: impl AsRef<Stream>,
     ) -> Result<Array> {
         Array::try_from_op(|res| unsafe {
-            safemlx_sys::mlx_median(
+            safemlx_sys::mlx_median_axes(
                 res,
                 self.as_ptr(),
                 axes.as_ptr(),

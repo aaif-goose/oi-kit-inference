@@ -1,19 +1,19 @@
 diff --git a/mlx/backend/cpu/quantized.cpp b/mlx/backend/cpu/quantized.cpp
-index 15e00cd..c3afa46 100644
+index b018dff..b9a3db7 100644
 --- a/mlx/backend/cpu/quantized.cpp
 +++ b/mlx/backend/cpu/quantized.cpp
-@@ -319,6 +319,10 @@ void _qmm_dispatch_group(
-     int group_size,
-     bool transposed_w) {
+@@ -342,6 +342,10 @@ void _qmm_dispatch_group(
+     bool transposed_w,
+     float* acc) {
    switch (group_size) {
 +    case 16:
 +      _qmm_dispatch_transpose<T, bits, 16>(
-+          result, x, w, scales, biases, M, N, K, transposed_w);
++          result, x, w, scales, biases, M, N, K, transposed_w, acc);
 +      break;
      case 32:
        _qmm_dispatch_transpose<T, bits, 32>(
-           result, x, w, scales, biases, M, N, K, transposed_w);
-@@ -333,7 +337,7 @@ void _qmm_dispatch_group(
+           result, x, w, scales, biases, M, N, K, transposed_w, acc);
+@@ -356,7 +360,7 @@ void _qmm_dispatch_group(
        break;
      default:
        throw std::invalid_argument(
@@ -23,80 +23,49 @@ index 15e00cd..c3afa46 100644
  }
  
 diff --git a/mlx/backend/metal/kernels/quantized.metal b/mlx/backend/metal/kernels/quantized.metal
-index 069482c..7966d3a 100644
+index d33f3dd..45d41ad 100644
 --- a/mlx/backend/metal/kernels/quantized.metal
 +++ b/mlx/backend/metal/kernels/quantized.metal
-@@ -171,12 +171,30 @@
-   instantiate_quantized_types(64, bits)    \
-   instantiate_quantized_types(32, bits)
+@@ -244,7 +244,17 @@
+   instantiate_qmv_mma_all(type, group_size, 6)           \
+   instantiate_qmv_mma_all(type, group_size, 8)
  
-+// GGUF Q2_K, Q3_K, and Q6_K use 16-value affine groups. MLX's
-+// affine vector-matmul/dequantize kernels support that layout, while the
-+// matrix-matmul and quantize kernels use 32-column tiles.
++// GGUF Q2_K, Q3_K and Q6_K use vector matmul and dequantize at group size 16.
 +#define instantiate_quantized_group16(type, bits) \
-+  instantiate_quantized(affine_gather_qmv, type, 16, bits) \
-+  instantiate_quantized(affine_gather_qmv_fast, type, 16, bits) \
-+  instantiate_quantized(affine_dequantize, type, 16, bits) \
-+  instantiate_quantized_batched_wrap(affine_qmv_fast, type, 16, bits) \
-+  instantiate_quantized_batched_wrap(affine_qmv, type, 16, bits)
++  instantiate_qmv_all(type, 16, bits) \
++  instantiate_simple(affine_gather_qmv, type, 16, bits) \
++  instantiate_simple(affine_gather_qmv_fast, type, 16, bits) \
++  instantiate_simple(affine_dequantize, type, 16, bits)
 +
-+#define instantiate_quantized_group16_types(bits) \
-+  instantiate_quantized_group16(float, bits) \
-+  instantiate_quantized_group16(float16_t, bits) \
-+  instantiate_quantized_group16(bfloat16_t, bits)
-+
- #define instantiate_quantized_all() \
-   instantiate_quantized_groups(2) \
-   instantiate_quantized_groups(3) \
-   instantiate_quantized_groups(4) \
-   instantiate_quantized_groups(5) \
-   instantiate_quantized_groups(6) \
--  instantiate_quantized_groups(8)
-+  instantiate_quantized_groups(8) \
-+  instantiate_quantized_group16_types(2) \
-+  instantiate_quantized_group16_types(3) \
-+  instantiate_quantized_group16_types(6)
- 
- instantiate_quantized_all() // clang-format on
+ #define instantiate_quantized_all_groups(type) \
++  instantiate_quantized_group16(type, 2)      \
++  instantiate_quantized_group16(type, 3)      \
++  instantiate_quantized_group16(type, 6)      \
+   instantiate_quantized_all_bits(type, 32)     \
+   instantiate_quantized_all_bits(type, 64)     \
+   instantiate_quantized_all_bits(type, 128)
 diff --git a/mlx/backend/metal/quantized.cpp b/mlx/backend/metal/quantized.cpp
-index 97c418e..bcf6b18 100644
+index 561eafc..7a388bd 100644
 --- a/mlx/backend/metal/quantized.cpp
 +++ b/mlx/backend/metal/quantized.cpp
-@@ -1889,6 +1889,33 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -2314,6 +2314,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+   int M = non_batched ? x.size() / K : x.shape(-2);
+   int N = out.shape(-1);
  
-   int vector_limit = transpose_ ? get_qmv_batch_limit(K, N, d) : 4;
-   auto mode = quantization_mode_to_string(mode_);
-+  // GGUF Q2_K, Q3_K, and Q6_K use 16-value groups. The packed qmv
-+  // kernels support those groups, while the tiled qmm kernels require at
-+  // least 32 columns per group. qmv supports arbitrary row counts, so use it
-+  // for both prefill and decode without materializing dense weights.
-+  if (group_size_ == 16) {
++  // Group-16 affine blocks fit the vector kernels but not the tiled qmm kernels.
++  if (group_size_ == 16 && mode_ == QuantizationMode::Affine) {
 +    if (!transpose_) {
-+      throw std::runtime_error(
-+          "[QuantizedMatmul] Group-size-16 affine weights require the "
-+          "transposed vector-matrix layout on Metal.");
++      throw std::invalid_argument(
++          "[QuantizedMatmul] Group-size-16 affine weights require transposed matrices on Metal.");
 +    }
-+    qmv(
-+        x,
-+        w,
-+        scales,
-+        biases,
-+        std::nullopt,
-+        out,
-+        group_size_,
-+        bits_,
-+        M,
-+        N,
-+        K,
-+        d,
-+        s,
-+        mode);
++    qmv(x, w, scales, biases, std::nullopt, out, group_size_, bits_, M, N, K,
++        d, s, quantization_mode_to_string(mode_));
 +    return;
 +  }
-   // It is a matrix matrix product.
-   if (M >= vector_limit) {
-     // Use split-K qmm for small M with transposed weights (non-batched only)
-@@ -1989,6 +2016,19 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
+   if (transpose_) {
+     dispatch_qmm_t(
+         x,
+@@ -2419,6 +2429,19 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
    int vector_limit = transpose_ ? get_qmv_batch_limit(K, N, d) : 4;
    auto mode = quantization_mode_to_string(mode_);
  
