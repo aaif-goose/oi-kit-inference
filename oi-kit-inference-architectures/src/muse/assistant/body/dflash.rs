@@ -72,6 +72,10 @@ impl DFlashBodyDefinition {
         &self.geometry
     }
 
+    pub(crate) const fn target_readout_softcap(&self) -> Option<f32> {
+        self.config.target_readout_softcap
+    }
+
     pub(in crate::muse::assistant) fn memory_body(
         &self,
     ) -> oi_kit_inference_runtime::memory_forecast::ConditionedPredictionBody {
@@ -156,6 +160,7 @@ impl<B: NeuralBackend + DistributedNeuralBackend> AssistantBodyDefinition<B>
         } else if ordinal <= self.parameters.blocks.len() {
             Module::Decoder(DFlashBlock::new(
                 config,
+                config.attention_windows[ordinal - 1],
                 &self.parameters.blocks[ordinal - 1],
                 context,
             )?)
@@ -196,13 +201,17 @@ impl<B: NeuralBackend + DistributedNeuralBackend> AssistantBodyDefinition<B>
     fn begin_proposal(
         &self,
         embeddings: &B::Tensor,
-        _: &DFlashContext<B::Tensor>,
+        committed: &DFlashContext<B::Tensor>,
         _: i32,
-        _: &<B::Tensor as Tensor>::Context,
+        context: &<B::Tensor as Tensor>::Context,
     ) -> Result<(AssistantBodyState<B::Tensor>, Option<B::Tensor>), Error> {
+        let dtype = committed
+            .encoded
+            .element_type()
+            .ok_or_else(|| Error::backend("encoded DFlash context has no compute dtype"))?;
         Ok((
             AssistantBodyState {
-                hidden: embeddings.clone(),
+                hidden: embeddings.cast_float(dtype, context)?,
                 residual: None,
             },
             None,
@@ -222,15 +231,7 @@ impl<B: NeuralBackend + DistributedNeuralBackend> AssistantBodyDefinition<B>
         let Module::Decoder(block) = &mut unit.module else {
             return Err(Error::backend("DFlash decoder unit required"));
         };
-        block.forward_observed(
-            state,
-            prior,
-            retained,
-            end,
-            self.config.sliding_window,
-            context,
-            instrumentation,
-        )
+        block.forward_observed(state, prior, retained, end, context, instrumentation)
     }
     fn normalize(
         &self,

@@ -229,14 +229,21 @@ impl<B: NeuralBackend> BlockConvolution<B> {
     ) -> Result<B::Tensor, Error> {
         let g = self.geometry;
         let groups = g.hidden / g.group_size;
+        let dtype = hidden.element_type().ok_or_else(|| {
+            Error::backend("assistant convolution has no floating activation dtype")
+        })?;
         let base = self
             .base_kernel
             .as_ref()
             .index(&[Index::At(side), Index::Full, Index::Full], context)?
+            .cast_float(dtype, context)?
             .reshape(&[1, 1, g.taps, groups, g.group_size], context)?;
         // Coefficient addition, each product, and each accumulated tap retain
         // activation precision, as in the pinned serving equation.
-        let coefficients = base.add(&delta.expand_dims(-1, context)?, context)?;
+        let coefficients = base.add(
+            &delta.cast_float(dtype, context)?.expand_dims(-1, context)?,
+            context,
+        )?;
         let mut outputs = Vec::new();
         for first in (0..hidden.dim(1)).step_by(g.block_size as usize) {
             let end = first.saturating_add(g.block_size).min(hidden.dim(1));

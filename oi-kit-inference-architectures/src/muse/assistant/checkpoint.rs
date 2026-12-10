@@ -53,6 +53,7 @@ pub(super) fn safetensors_plan(
     }
     let name = match config {
         MuseAssistantConfig::Glimmer(_) => "Muse-Glimmer DFlash SafeTensors",
+        MuseAssistantConfig::GemmaDFlash(_) => return Err("Gemma DFlash requires GGUF".into()),
         MuseAssistantConfig::Spark(c) => c.released().identity().architecture(),
     };
     SafetensorsCheckpointPlan::new(name, tensors, Vec::new(), CatalogPolicy::strict())
@@ -63,37 +64,61 @@ pub(super) fn gguf_plan(
     parameters: &AssistantParameterDeclarations,
     config: &MuseAssistantConfig,
 ) -> Result<GgufCheckpointPlan, String> {
-    if !matches!(config, MuseAssistantConfig::Glimmer(_)) {
+    let flash_next =
+        matches!(config, MuseAssistantConfig::Spark(config) if config.released().flash_next());
+    if !flash_next
+        && !matches!(
+            config,
+            MuseAssistantConfig::Glimmer(_) | MuseAssistantConfig::GemmaDFlash(_)
+        )
+    {
         return Err("no released Spark assistant GGUF format is declared".into());
     }
     let mut tensors = Vec::new();
     for parameter in parameters.logical_parameters().map_err(|e| e.to_string())? {
         let name = parameter.parameter.id.as_str();
         let key = dflash_gguf_source_name(name)?;
-        let operation = match parameter.role {
-            LogicalParameterRole::Normalization => TensorOperation::Vector,
-            LogicalParameterRole::LinearWeight => TensorOperation::Matrix,
-            _ => return Err(format!("unsupported DFlash GGUF parameter {name}")),
+        let dtype = if flash_next && name.ends_with(".base_kernel") {
+            GgufTypeConstraint::Exact(oi_kit_inference_gguf::GgmlType::F32)
+        } else {
+            GgufTypeConstraint::OperationClass(match parameter.role {
+                LogicalParameterRole::Normalization => TensorOperation::Vector,
+                LogicalParameterRole::LinearWeight => TensorOperation::Matrix,
+                LogicalParameterRole::Embedding if flash_next => TensorOperation::Matrix,
+                _ => return Err(format!("unsupported DFlash GGUF parameter {name}")),
+            })
         };
-        tensors.push(GgufTensorConstraint::required(
-            key,
-            parameter.shape,
-            GgufTypeConstraint::OperationClass(operation),
-        ));
+        tensors.push(GgufTensorConstraint::required(key, parameter.shape, dtype));
     }
-    GgufCheckpointPlan::new(
-        "Muse-Glimmer DFlash GGUF",
-        tensors,
-        Vec::new(),
-        CatalogPolicy::strict(),
-    )
-    .map_err(|e| e.to_string())
+    GgufCheckpointPlan::new("DFlash GGUF", tensors, Vec::new(), CatalogPolicy::strict())
+        .map_err(|e| e.to_string())
 }
 
-const DFLASH_GGUF_STATICS: [(&str, &str); 3] = [
+const DFLASH_GGUF_STATICS: [(&str, &str); 6] = [
     ("fc.weight", "encoder.fc.weight"),
     ("enc.output_norm.weight", "encoder.output_norm_enc.weight"),
     ("output_norm.weight", "norm.weight"),
+    (
+        "selector_hidden.weight",
+        "candidate_selector.hidden_projection.weight",
+    ),
+    (
+        "selector_predecessor.weight",
+        "candidate_selector.predecessor_codebook",
+    ),
+    (
+        "selector_successor.weight",
+        "candidate_selector.successor_codebook",
+    ),
+];
+const DFLASH2_GGUF_CONVOLUTIONS: [(&str, &str); 4] = [
+    ("attn_conv_base", "attention_conv.base_kernel"),
+    (
+        "attn_conv_proj.weight",
+        "attention_conv.kernel_projection.weight",
+    ),
+    ("ffn_conv_base", "mlp_conv.base_kernel"),
+    ("ffn_conv_proj.weight", "mlp_conv.kernel_projection.weight"),
 ];
 const DFLASH_GGUF_BLOCK_FIELDS: [(&str, &str); 11] = [
     ("attn_norm", "input_layernorm"),
@@ -119,6 +144,12 @@ fn dflash_gguf_source_name(target: &str) -> Result<String, String> {
         .strip_prefix("layers.")
         .and_then(|rest| rest.split_once('.'))
     {
+        if let Some((source, _)) = DFLASH2_GGUF_CONVOLUTIONS
+            .iter()
+            .find(|(_, canonical)| *canonical == field)
+        {
+            return Ok(format!("blk.{layer}.{source}"));
+        }
         for (source, canonical) in DFLASH_GGUF_BLOCK_FIELDS {
             if field == format!("{canonical}.weight") {
                 return Ok(format!("blk.{layer}.{source}.weight"));
@@ -131,11 +162,25 @@ fn dflash_gguf_source_name(target: &str) -> Result<String, String> {
 }
 /// Translates one released DFlash GGUF tensor to neutral parameter identity.
 pub fn translate_dflash_gguf_weight_name(name: &str) -> String {
-    if let Some((_, target)) = DFLASH_GGUF_STATICS
+    // Affine GGUF projections publish scale and bias outputs beside the primary.
+    fn translate(source: &str, target: &str, name: &str) -> Option<String> {
+        if source == name {
+            return Some(target.into());
+        }
+        let module = source.strip_suffix(".weight")?;
+        let companion = name.strip_prefix(module)?.strip_prefix('.')?;
+        if !matches!(companion, "scales" | "biases") {
+            return None;
+        }
+        let target_module = target.strip_suffix(".weight").unwrap_or(target);
+        Some(format!("{target_module}.{companion}"))
+    }
+
+    if let Some(target) = DFLASH_GGUF_STATICS
         .iter()
-        .find(|(source, _)| *source == name)
+        .find_map(|(source, target)| translate(source, target, name))
     {
-        return (*target).into();
+        return target;
     }
     let Some((layer, parameter)) = name
         .strip_prefix("blk.")
@@ -143,6 +188,12 @@ pub fn translate_dflash_gguf_weight_name(name: &str) -> String {
     else {
         return name.into();
     };
+    if let Some(target) = DFLASH2_GGUF_CONVOLUTIONS
+        .iter()
+        .find_map(|(source, target)| translate(source, target, parameter))
+    {
+        return format!("layers.{layer}.{target}");
+    }
     for (source, target) in DFLASH_GGUF_BLOCK_FIELDS {
         if parameter == source || parameter.starts_with(&format!("{source}.")) {
             return format!("layers.{layer}.{}", parameter.replacen(source, target, 1));

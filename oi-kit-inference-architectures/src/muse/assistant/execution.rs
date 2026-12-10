@@ -25,6 +25,7 @@ pub(super) enum Equation {
     DFlash2 {
         body: DFlashBodyDefinition,
         selector: CandidateSelectorDefinition,
+        readout: Option<(f32, f32)>,
     },
 }
 #[path = "execution_parallel.rs"]
@@ -120,7 +121,14 @@ impl MuseAssistantDefinition {
             ));
         }
         let (embedding, projection) = match &self.equation {
-            Equation::Glimmer(_) => (Kind::TokenEmbeddings, Some(Kind::ProjectLogits)),
+            Equation::Glimmer(body) => (
+                Kind::TokenEmbeddings,
+                Some(if body.target_readout_softcap().is_some() {
+                    Kind::RawVocabularyProjection
+                } else {
+                    Kind::ProjectLogits
+                }),
+            ),
             Equation::DSpark { .. } => (Kind::RawTokenEmbeddings, None),
             Equation::DFlash2 { .. } => (
                 Kind::RawTokenEmbeddings,
@@ -154,7 +162,7 @@ impl MuseAssistantDefinition {
                     },
                 )
             }
-            Equation::DFlash2 { body, selector } => {
+            Equation::DFlash2 { body, selector, .. } => {
                 let h = selector.geometry();
                 (
                     body.memory_body(),
@@ -180,7 +188,7 @@ impl MuseAssistantDefinition {
                 }
                 (body.geometry(), Some(heads.unit_layout()))
             }
-            Equation::DFlash2 { body, selector } => {
+            Equation::DFlash2 { body, selector, .. } => {
                 if body.geometry().hidden_size() != selector.geometry().hidden {
                     return Err(Error::backend("DFlash2 body and selector widths differ"));
                 }
@@ -233,7 +241,21 @@ impl MuseAssistantDefinition {
         body: DFlashBodyDefinition,
         selector: CandidateSelectorDefinition,
     ) -> Result<Self, Error> {
-        Self::new(Equation::DFlash2 { body, selector })
+        Self::dflash2_with_readout(body, selector, Self::SPARK_DFLASH2_READOUT)
+    }
+
+    pub(super) const SPARK_DFLASH2_READOUT: Option<(f32, f32)> = Some((0.176_776_69, 20.));
+
+    pub(super) fn dflash2_with_readout(
+        body: DFlashBodyDefinition,
+        selector: CandidateSelectorDefinition,
+        readout: Option<(f32, f32)>,
+    ) -> Result<Self, Error> {
+        Self::new(Equation::DFlash2 {
+            body,
+            selector,
+            readout,
+        })
     }
     /// Retained neural placement used to validate the proposal collective context.
     pub const fn placement(&self) -> MuseAssistantPlacement {
@@ -277,7 +299,7 @@ impl MuseAssistantDefinition {
                     ))
                 }
             }
-            Equation::DFlash2 { body, selector } => {
+            Equation::DFlash2 { body, selector, .. } => {
                 if ordinal < body_count {
                     Ok(DFlashBodyProjection::wrap(
                         AssistantBodyDefinition::<B>::build_unit(body, ordinal, context)?,

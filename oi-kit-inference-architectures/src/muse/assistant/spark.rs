@@ -3,6 +3,7 @@
 mod construction;
 pub use construction::SparkAssistantLoadConfig;
 
+use oi_kit_inference_gguf::{MetadataArray, MetadataValue};
 use serde_json::Value;
 
 use super::super::{DecoderConfig, MuseIdentity};
@@ -66,6 +67,9 @@ pub struct SparkAssistantConfig {
     capture_layers: Vec<usize>,
     context: usize,
     window: usize,
+    flash_next: bool,
+    rope_theta: f32,
+    rms_epsilon: f32,
 }
 
 /// Invalid source declaration or incompatible assistant/target pairing.
@@ -309,7 +313,166 @@ impl SparkAssistantConfig {
             capture_layers,
             context: 1048576,
             window: 2048,
+            flash_next: false,
+            rope_theta: 500_000.0,
+            rms_epsilon: 1e-5,
         })
+    }
+
+    pub(crate) fn is_flash_next_gguf(
+        metadata: &std::collections::HashMap<String, MetadataValue>,
+    ) -> bool {
+        metadata
+            .get("general.base_model.0.repo_url")
+            .and_then(MetadataValue::as_str)
+            == Some("https://huggingface.co/Qwen/Qwen3.8-Flash-Next")
+            && metadata
+                .get("general.tags")
+                .and_then(MetadataValue::as_strings)
+                .is_some_and(|tags| tags.iter().any(|tag| tag == "dflash2"))
+    }
+
+    /// Reads the published Flash Next DFlash2 policy and validates the shared vocabulary geometry.
+    pub fn from_flash_next_gguf(
+        metadata: &std::collections::HashMap<String, MetadataValue>,
+        vocabulary: usize,
+    ) -> Result<Self, SparkAssistantError> {
+        let invalid =
+            |field: &str| SparkAssistantError(format!("invalid Flash Next DFlash2 {field}"));
+        let integer = |key: &str| {
+            metadata
+                .get(key)
+                .and_then(MetadataValue::as_i64)
+                .and_then(|x| i32::try_from(x).ok())
+                .filter(|&x| x > 0)
+                .map(|x| x as usize)
+                .ok_or_else(|| invalid(key))
+        };
+        if !Self::is_flash_next_gguf(metadata)
+            || metadata
+                .get("dflash.attention.causal")
+                .and_then(MetadataValue::as_bool)
+                != Some(false)
+        {
+            return Err(invalid("identity or attention policy"));
+        }
+        let layers = integer("dflash.block_count")?;
+        let context = integer("dflash.context_length")?;
+        let hidden = integer("dflash.embedding_length")?;
+        let query_heads = integer("dflash.attention.head_count")?;
+        let kv_heads = integer("dflash.attention.head_count_kv")?;
+        let head_dim = integer("dflash.attention.key_length")?;
+        let window = integer("dflash.attention.sliding_window")?;
+        let block_size = integer("dflash.block_size")?;
+        let group_size = integer("dflash.conv_group_size")?;
+        let rank = integer("dflash.selector_rank")?;
+        let top_k = integer("dflash.selector_top_k")?;
+        let mask_token = metadata
+            .get("tokenizer.ggml.mask_token_id")
+            .and_then(MetadataValue::as_i64)
+            .and_then(|x| u32::try_from(x).ok())
+            .ok_or_else(|| invalid("mask token"))?;
+        let taps = metadata
+            .get("dflash.target_layers")
+            .and_then(MetadataValue::to_u32_vec)
+            .and_then(|values| {
+                values
+                    .into_iter()
+                    .map(|one_based| one_based.checked_sub(1).map(|id| id as usize))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| invalid("target taps"))?;
+        let positive_float = |key: &str| {
+            metadata
+                .get(key)
+                .and_then(MetadataValue::as_f32)
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| invalid(key))
+        };
+        if !query_heads.is_multiple_of(kv_heads)
+            || !hidden.is_multiple_of(group_size)
+            || integer("dflash.attention.value_length")? != head_dim
+            || !head_dim.is_multiple_of(2)
+            || metadata
+                .get("dflash.rope.dimension_sections")
+                .and_then(MetadataValue::to_i64_vec)
+                .as_deref()
+                != Some(&[(head_dim / 2) as i64, 0, 0, 0])
+            || !matches!(metadata.get("dflash.attention.sliding_window_pattern"), Some(MetadataValue::Array(MetadataArray::Bool(windowed))) if windowed.len() == layers && windowed.iter().all(|&b| b))
+            || !(2..=16).contains(&block_size)
+            || window > context
+            || top_k > vocabulary
+            || vocabulary > i32::MAX as usize
+            || mask_token as usize >= vocabulary
+            || taps.is_empty()
+            || taps.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(invalid("geometry"));
+        }
+        Ok(Self {
+            identity: SparkAssistantIdentity::DFlash2,
+            equation: SparkAssistantEquation::ConvolutionSelector {
+                taps: integer("dflash.conv_kernel_size")?,
+                group_size,
+                rank,
+                top_k,
+            },
+            proposal_layout: ProposalLayout::AnchorThenMasks,
+            hidden,
+            intermediate: integer("dflash.feed_forward_length")?,
+            layers,
+            query_heads,
+            kv_heads,
+            head_dim,
+            vocabulary,
+            block_size,
+            mask_token,
+            capture_layers: taps,
+            context,
+            window,
+            flash_next: true,
+            rope_theta: positive_float("dflash.rope.freq_base")?,
+            rms_epsilon: positive_float("dflash.attention.layer_norm_rms_epsilon")?,
+        })
+    }
+
+    pub(crate) const fn flash_next(&self) -> bool {
+        self.flash_next
+    }
+
+    pub(crate) fn flash_next_capture_request(
+        &self,
+        target: &crate::qwen4_exp::config::Config,
+    ) -> Result<crate::composite_execution::ExternalPredictionCaptureRequest, SparkAssistantError>
+    {
+        if !self.flash_next
+            || self.hidden != target.hidden_size as usize
+            || self.context != target.max_positions as usize
+            || self.vocabulary != target.vocabulary as usize
+            || self
+                .capture_layers
+                .iter()
+                .any(|&layer| layer >= target.layers.len())
+        {
+            return Err(SparkAssistantError(
+                "Flash Next DFlash2 target geometry differs".into(),
+            ));
+        }
+        Ok(
+            crate::composite_execution::ExternalPredictionCaptureRequest {
+                taps: self
+                    .capture_layers
+                    .iter()
+                    .map(
+                        |&layer| oi_kit_inference_runtime::speculative::TargetActivationTap {
+                            layer,
+                            path: crate::qwen4_exp::target::draft_capture_path(layer),
+                        },
+                    )
+                    .collect(),
+                sources: Box::default(),
+            },
+        )
     }
 
     /// Distinct published assistant identity.
@@ -385,7 +548,8 @@ impl SparkAssistantConfig {
 
     /// Proves target geometry and capture availability before reading payloads.
     pub fn prove_compatibility(&self, target: &DecoderConfig) -> Result<(), SparkAssistantError> {
-        if target.identity != MuseIdentity::Spark
+        if self.flash_next
+            || target.identity != MuseIdentity::Spark
             || target.hidden_size as usize != self.hidden
             || target.vocab_size as usize != self.vocabulary
             || target.num_hidden_layers != 62
@@ -499,12 +663,18 @@ impl SparkAssistantConfig {
             num_attention_heads: self.query_heads as i32,
             num_key_value_heads: self.kv_heads as i32,
             head_dim: self.head_dim as i32,
-            rms_norm_eps: 1e-5,
-            rope_theta: 500_000.0,
+            rms_norm_eps: self.rms_epsilon,
+            rope_theta: self.rope_theta,
             sliding_window: self.window as i32,
+            attention_windows: vec![Some(self.window as i32); self.num_hidden_layers()],
+            target_readout_softcap: None,
             block_size: self.block_size,
             target_layer_ids: self.capture_layers.clone(),
-            context_projection: super::DFlashContextProjectionLayout::Root,
+            context_projection: if self.flash_next {
+                super::DFlashContextProjectionLayout::Encoder
+            } else {
+                super::DFlashContextProjectionLayout::Root
+            },
             sublayer: super::DFlashSublayerPolicy::BlockConvolution {
                 taps: taps as i32,
                 group_size: group_size as i32,
