@@ -1322,6 +1322,7 @@ fn gguf_parameters(
     }
     let converted_companions = tensor_mapping
         .iter()
+        .filter(|mapping| !metadata_sources.contains(mapping.physical_name.as_str()))
         .filter_map(|mapping| {
             mapping
                 .layout
