@@ -5,8 +5,7 @@ use super::{
 };
 use crate::qwen::vision::{VisionBlock, VisionState, VisionStatic};
 use oi_kit_inference_nn::{
-    AttentionCache, DistributedNeuralBackend, EmbeddingOperator, Error, GroupedNeuralBackend,
-    Tensor,
+    AttentionCache, DistributedNeuralBackend, Error, GroupedNeuralBackend, Tensor,
 };
 use oi_kit_inference_runtime::*;
 
@@ -440,13 +439,7 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> ConditionalKernel<B> {
             .assemble(
                 range,
                 projected,
-                |ids| {
-                    self.modules
-                        .target
-                        .statics
-                        .embedding_mut()?
-                        .forward(ids, context)
-                },
+                self.modules.target.statics.embedding_mut()?,
                 context,
             )
             .map_err(Error::invalid_input_source)?;
@@ -812,13 +805,7 @@ where
                         .clone()
                         .ok_or_else(|| Error::backend("missing media span"))?,
                     projected,
-                    |ids| {
-                        self.modules
-                            .target
-                            .statics
-                            .embedding_mut()?
-                            .forward(ids, context)
-                    },
+                    self.modules.target.statics.embedding_mut()?,
                     context,
                 )
                 .map_err(Error::invalid_input_source)?;

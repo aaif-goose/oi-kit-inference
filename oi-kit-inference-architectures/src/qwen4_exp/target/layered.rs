@@ -472,7 +472,7 @@ where
         let mut b = oi_kit_inference_runtime::BorrowedActivationObserver(observer);
         // Lexical component observations use the original decoder layer prefix.
         let path = format!("model.layers.{}", self.spec.units[index].layer());
-        self.run_equation(
+        let output = self.run_equation(
             index,
             unit,
             hidden,
@@ -483,7 +483,20 @@ where
             provider,
             context,
             &mut ComponentInstrumentation::new(&path, &mut b),
-        )
+        )?;
+        if matches!(&self.spec.units[index], UnitSpec::Decoder { .. }) {
+            let tap = super::draft_capture_path(self.spec.units[index].layer());
+            if observer.wants_tensor(&tap) {
+                let mean = B::Tensor::mean_axis(
+                    &output.cast_float(TensorElementType::F32, context)?,
+                    2,
+                    false,
+                    context,
+                )?;
+                observer.observe(&tap, &mean)?;
+            }
+        }
+        Ok(output)
     }
 }
 impl<B: GroupedNeuralBackend + DistributedNeuralBackend> TextComponentKernel<B>

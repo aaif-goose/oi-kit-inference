@@ -17,7 +17,7 @@ use oi_kit_inference_checkpoint::{
         TensorOperation,
     },
     store::{TensorSelection, WeightStoreBackend},
-    WeightQuantization,
+    LinearFormat, WeightQuantization,
 };
 
 /// Derives a hybrid text configuration whose physical matrix formats reflect
@@ -153,10 +153,60 @@ pub fn static_recipes(
     Ok(recipes)
 }
 
+/// Projects affine switch-MoE source encodings onto the fused execution bank.
+/// Widening 4-bit codes leaves their group scales and offsets intact.
+pub(super) fn resolve_switch_mlp_formats(config: &mut super::HybridPolicy) -> Result<(), String> {
+    for layer in 0..config.layer_schedule.len() {
+        let root = format!("model.layers.{layer}.mlp");
+        let key = |projection: &str| format!("{root}.switch_mlp.{projection}.weight");
+        let gate = key("gate_proj");
+        let up = key("up_proj");
+        let down = key("down_proj");
+        if ![&gate, &up, &down]
+            .iter()
+            .any(|key| config.linear_formats.contains_key(*key))
+        {
+            continue;
+        }
+        let gate = config.linear_format(&gate);
+        let up = config.linear_format(&up);
+        let gate_up = match (gate, up) {
+            (gate, up) if gate == up => gate,
+            (LinearFormat::Affine(gate), LinearFormat::Affine(up))
+                if gate.group_size == up.group_size
+                    && gate.mode == up.mode
+                    && matches!((gate.bits, up.bits), (4, 8) | (8, 4)) =>
+            {
+                LinearFormat::Affine(if gate.bits > up.bits { gate } else { up })
+            }
+            _ => {
+                return Err(format!(
+                    "Qwen switch-MoE gate and up formats cannot be fused at {root}"
+                ))
+            }
+        };
+        let down = config.linear_format(&down);
+        config
+            .linear_formats
+            .insert(format!("{root}.experts.gate_up_proj"), gate_up);
+        config
+            .linear_formats
+            .insert(format!("{root}.experts.down_proj"), down);
+    }
+    Ok(())
+}
+
 // Physical matrix companions use dotted names; grouped construction slots use
 // underscores. Namespace aliases and companion spelling stay format-owned.
 fn expert_checkpoint_aliases(name: &str) -> Vec<String> {
     let mut names = aliases(name);
+    if let Some((prefix, projection)) = name.split_once(".mlp.experts.") {
+        if matches!(projection, "gate_proj" | "up_proj" | "down_proj") {
+            let physical = format!("{prefix}.mlp.switch_mlp.{projection}.weight");
+            names.push(format!("language_model.{physical}"));
+            names.push(physical);
+        }
+    }
     for suffix in ["scales", "biases"] {
         if let Some(primary) = name.strip_suffix(&format!("_{suffix}")) {
             let dotted = format!("{primary}.{suffix}");
@@ -165,6 +215,44 @@ fn expert_checkpoint_aliases(name: &str) -> Vec<String> {
         }
     }
     names
+}
+
+fn expert_bank_recipes<C: RecipeCatalog + ?Sized>(
+    catalog: &C,
+    config: &HybridConfig,
+    source: &oi_kit_inference_nn::PackedGatedProductParameters<'_>,
+    experts: std::ops::Range<usize>,
+    selection: TensorSelection,
+) -> Result<BTreeMap<String, DerivedWeightRecipe>, String> {
+    let root = crate::qwen::checkpoint::expert_source_root(source)?;
+    let mut recipes = crate::shared_routed::checkpoint::gated_expert_recipes(
+        catalog,
+        root,
+        experts,
+        selection,
+        expert_checkpoint_aliases,
+    )?;
+    if let Some(DerivedWeightRecipe::Concatenate { inputs, .. }) = recipes.get_mut("gate_up_proj") {
+        for input in inputs {
+            let DerivedWeightRecipe::Source { key, .. } = input else {
+                continue;
+            };
+            let Some(name) = key
+                .strip_prefix("language_model.")
+                .filter(|name| name.contains(".switch_mlp."))
+            else {
+                continue;
+            };
+            let format = config.linear_format(name);
+            let target = config.linear_format(source.gate_up().parameter.id.as_str());
+            if format != target {
+                *input = DerivedWeightRecipe::WidenFourBitWords {
+                    input: Box::new(input.clone()),
+                };
+            }
+        }
+    }
+    Ok(recipes)
 }
 
 /// Returns the complete derived-weight catalog for one target or MTP unit.
@@ -207,13 +295,12 @@ pub fn unit_recipes(
     let source = bank
         .packed_parameters()
         .map_err(|error| error.to_string())?;
-    let root = crate::qwen::checkpoint::expert_source_root(&source)?;
-    for (binding, recipe) in crate::shared_routed::checkpoint::gated_expert_recipes(
+    for (binding, recipe) in expert_bank_recipes(
         store,
-        root,
+        config,
+        &source,
         0..source.group_count(),
         TensorSelection::Full,
-        expert_checkpoint_aliases,
     )? {
         let target = crate::qwen::checkpoint::expert_binding_target(&source, &binding)?;
         if recipe != DerivedWeightRecipe::source(&target, TensorSelection::Full) {
@@ -271,28 +358,29 @@ pub fn expert_recipes<C: RecipeCatalog + ?Sized>(
     let source = bank
         .packed_parameters()
         .map_err(|error| error.to_string())?;
-    selected_expert_recipes(catalog, &source, expert)
+    selected_expert_recipes(catalog, config, &source, expert)
 }
 
 /// Selects physical storage for one expert of an already resolved declaration.
 fn selected_expert_recipes<C: RecipeCatalog + ?Sized>(
     catalog: &C,
+    config: &HybridConfig,
     source: &oi_kit_inference_nn::PackedGatedProductParameters<'_>,
     expert: usize,
 ) -> Result<BTreeMap<String, DerivedWeightRecipe>, String> {
     if expert >= source.group_count() {
         return Err(format!("Qwen hybrid has no declared expert {expert}"));
     }
-    crate::shared_routed::checkpoint::gated_expert_recipes(
+    expert_bank_recipes(
         catalog,
-        crate::qwen::checkpoint::expert_source_root(source)?,
+        config,
+        source,
         expert..expert + 1,
         TensorSelection::Range {
             axis: 0,
             start: expert,
             end: expert + 1,
         },
-        expert_checkpoint_aliases,
     )
 }
 
@@ -330,7 +418,7 @@ pub fn expert_residency_catalog<C: RecipeCatalog + ?Sized>(
             .unit_path(address.group(), address.index())
             .map_err(|error| error.to_string())?;
         for expert in 0..source.group_count() {
-            let recipes = selected_expert_recipes(catalog, &source, expert)?;
+            let recipes = selected_expert_recipes(catalog, config, &source, expert)?;
             let gate_up_quantizable = !recipes.contains_key("gate_up_proj_scales")
                 && !recipes.contains_key("gate_up_proj_biases");
             let down_quantizable = !recipes.contains_key("down_proj_scales")
@@ -1197,11 +1285,14 @@ fn add_linear_attention(
     }
     let mut variants = vec![layout(config, "split", inputs)?];
     if config.variant == HybridVariant::Qwen3Next {
-        variants.push(layout(
-            config,
-            "fused",
-            fused_input_parameters(spec, root)?,
-        )?);
+        let mut fused = layout(config, "fused", fused_input_parameters(spec, root)?)?;
+        if matches!(
+            config.linear_format(&format!("{root}.linear_attn.in_proj_ba.weight")),
+            LinearFormat::Affine(_)
+        ) {
+            mark_recipe_inputs(&mut fused);
+        }
+        variants.push(fused);
     }
     groups.push(AlternativeLayoutGroup {
         id: format!("{root} linear-attention inputs"),
@@ -1284,13 +1375,33 @@ fn add_feed_forward(
     }
     let packed_parameters = expert_parameters(&spec.routed.experts)?;
     let independent = independent_expert_parameters(&spec.routed.experts)?;
+    let mut variants = vec![
+        layout(config, "packed", packed_parameters)?,
+        layout(config, "independent", independent)?,
+    ];
+    if config
+        .quantization
+        .is_some_and(|format| format.has_biases())
+    {
+        let source = spec
+            .routed
+            .experts
+            .packed_parameters()
+            .map_err(|error| error.to_string())?;
+        let inputs = [
+            ("gate_proj", source.unfused_shape()),
+            ("up_proj", source.unfused_shape()),
+            ("down_proj", source.down().shape.clone()),
+        ]
+        .map(|(name, shape)| (format!("{prefix}.switch_mlp.{name}.weight"), shape));
+        let mut mlx = layout(config, "mlx switch", inputs)?;
+        mark_recipe_inputs(&mut mlx);
+        variants.push(mlx);
+    }
     groups.push(AlternativeLayoutGroup {
         id: format!("{prefix}.experts storage"),
         required: true,
-        variants: vec![
-            layout(config, "packed", packed_parameters)?,
-            layout(config, "independent", independent)?,
-        ],
+        variants,
     });
     Ok(())
 }
@@ -1560,6 +1671,13 @@ where
         ));
     }
     Ok(())
+}
+
+fn mark_recipe_inputs(variant: &mut LayoutVariant<SafetensorsTensorConstraint>) {
+    for tensor in &mut variant.tensors {
+        tensor.role = oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput;
+        tensor.linear_companion = None;
+    }
 }
 
 fn layout(

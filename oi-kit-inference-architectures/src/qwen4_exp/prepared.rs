@@ -312,6 +312,7 @@ pub use target_preparation::{
     SelectedTargetPreparation, TargetArtifactDeclaration, TargetPreparationPlan,
 };
 
+mod mlx_safetensors;
 mod safetensors_target;
 pub use safetensors_target::SafetensorsTargetPlan;
 
@@ -326,6 +327,8 @@ pub use execution::{SelectedTargetExecution, TargetExecutionPlan, TargetSelectio
 
 mod prediction;
 pub use prediction::{PreparedPrediction, PreparedTensorPrediction};
+mod gguf_prediction;
+pub(crate) use gguf_prediction::prepare_flash_gguf_prediction;
 mod prediction_source;
 pub use prediction_source::{PredictionHeaderPlan, PreparedPredictionSource};
 /// Former name of [`PredictionHeaderPlan`], which also admits GGUF heads.

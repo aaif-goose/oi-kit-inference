@@ -1924,6 +1924,7 @@ SafeTensors prediction companion or, for Qwen4, a head-only GGUF file through
 `ExecutionPlan::with_prediction_source(path)`; a Qwen4 GGUF file that embeds the head is
 its own prediction source. Full and prediction-only companions retain source admission and
 provenance separately from the target.
+Flash Next GGUF companions with their own vocabulary weights bind them to prediction. SafeTensors and shared-vocabulary GGUF companions use the target's embedding and output projection.
 
 Text and image/video prediction prefill use causal chunks at the selected invocation
 limit. The final residual of a chunk pairs with the first original token of the next

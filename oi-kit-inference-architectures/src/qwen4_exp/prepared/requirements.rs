@@ -209,20 +209,7 @@ pub(super) fn partitioned_sources(
                 selection: TensorSelection::Range { axis, start, end },
             } => found.push(((key, *axis), *start, *end)),
             R::Source { .. } => {}
-            R::DecodeTensorFp8 { weight, scale } | R::ScaleF32 { weight, scale } => {
-                rows(weight, found);
-                rows(scale, found);
-            }
-            R::Concatenate { inputs, .. } | R::Stack { inputs, .. } => {
-                inputs.iter().for_each(|input| rows(input, found))
-            }
-            R::Select { input, .. }
-            | R::Reshape { input, .. }
-            | R::Transpose { input, .. }
-            | R::Cast { input, .. }
-            | R::View { input, .. }
-            | R::NegLog { input }
-            | R::SubtractOne { input } => rows(input, found),
+            _ => recipe.operands().for_each(|input| rows(input, found)),
         }
     }
     let mut ranges = BTreeMap::<(&str, usize), Vec<(usize, usize)>>::new();
@@ -248,7 +235,7 @@ pub(super) fn partitioned_sources(
     }
     ranges
         .into_iter()
-        .filter(|(key, ranges)| {
+        .filter(|((key, axis), ranges)| {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let disjoint = sorted

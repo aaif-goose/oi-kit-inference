@@ -48,7 +48,7 @@ impl PreparedTarget {
             .artifact
             .source_keys()
             .into_iter()
-            .filter(|key| key.starts_with("model.visual."))
+            .filter(|key| checkpoint::schema::VisionSafetensorsLayout::contains(key))
             .map(|key| {
                 crate::replicated_text::exact_physical_source(self.artifact.as_ref(), &key)
                     .map(|physical| (key, physical))

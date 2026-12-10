@@ -128,6 +128,33 @@ impl InspectedPredictionSource {
         }
     }
 
+    pub(crate) fn for_gguf_target(
+        self,
+        target: &crate::qwen4_exp::checkpoint::gguf_text::GgufTextPlan,
+    ) -> Result<Self, ArtifactError> {
+        let Source::Gguf { checkpoint, .. } = &self.source else {
+            return Ok(self);
+        };
+        let flash_layout = checkpoint.metadata().contains_key("qwen4exp.nextn_shared_target_tensors");
+        if !flash_layout {
+            if let Ok(source) = self.clone().for_target(target.config()) {
+                return Ok(source);
+            }
+        }
+        let plan = crate::qwen4_exp::prepared::prepare_flash_gguf_prediction(
+            checkpoint.clone(),
+            target,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        Ok(Self {
+            source: Source::Gguf {
+                checkpoint: checkpoint.clone(),
+                plan: Some(plan),
+            },
+            files: self.files,
+        })
+    }
+
     pub(crate) fn header_plan(&self) -> &PredictionHeaderPlan {
         match &self.source {
             Source::Safetensors(inspection) => inspection.architecture_plan(),

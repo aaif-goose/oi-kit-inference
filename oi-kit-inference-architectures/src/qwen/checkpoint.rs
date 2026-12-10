@@ -73,6 +73,65 @@ pub fn with_checkpoint_formats(
     Ok(target)
 }
 
+/// Resolves the MLX Qwen router and expert-bank layouts from exact stored matrices.
+pub(crate) fn resolve_mlx_catalog(
+    args: &ModelArgs,
+    config: &serde_json::Value,
+    catalog: &oi_kit_inference_core::checkpoint::TensorCatalog,
+) -> Result<Option<ModelArgs>, String> {
+    use oi_kit_inference_core::checkpoint::TensorDtype;
+
+    if !args.is_moe()
+        || !catalog
+            .descriptors()
+            .any(|tensor| tensor.name.contains(".mlp.switch_mlp."))
+    {
+        return Ok(None);
+    }
+    let default = args
+        .quantization
+        .ok_or("MLX Qwen MoE requires quantization metadata")?;
+    let mut formats = HashMap::new();
+    for tensor in catalog
+        .descriptors()
+        .filter(|tensor| tensor.dtype == TensorDtype::U32)
+    {
+        let module = tensor
+            .name
+            .strip_suffix(".weight")
+            .ok_or_else(|| format!("unexpected packed Qwen tensor {}", tensor.name))?;
+        let mut format = None;
+        for key in ["quantization", "quantization_config"] {
+            let Some(value) = config[key].get(module) else {
+                continue;
+            };
+            let candidate = match value {
+                serde_json::Value::Bool(true) => default,
+                serde_json::Value::Bool(false) => {
+                    return Err(format!(
+                        "Qwen matrix {module} is packed despite its dense declaration"
+                    ));
+                }
+                _ => serde_json::from_value(value.clone()).map_err(|error| error.to_string())?,
+            };
+            if format
+                .replace(candidate)
+                .is_some_and(|prior| prior != candidate)
+            {
+                return Err(format!(
+                    "Qwen matrix {module} has conflicting quantization declarations"
+                ));
+            }
+        }
+        let name = tensor.name.replace(".mlp.switch_mlp.", ".mlp.experts.");
+        formats.insert(name, format.unwrap_or(default));
+    }
+    // Normalize the physical split projections onto the existing fused runtime owners.
+    let mut dense = args.clone();
+    dense.quantization = None;
+    with_checkpoint_formats(&dense, formats).map(Some)
+}
+
 /// Builds the canonical Qwen SafeTensors catalog with its published layout alternatives.
 pub fn safetensors_plan(
     declaration: &super::Declaration,
@@ -102,9 +161,14 @@ pub fn safetensors_plan(
             continue;
         }
         for parameter in group.members() {
-            // Released routers have floating source storage, independently of
-            // the execution encoding requested for the constructed selector.
-            let format = if routers.contains(parameter.target()) {
+            // An exact checkpoint directive admits a packed router. A default
+            // load-time encoding does not change the router's source storage.
+            let format = if routers.contains(parameter.target())
+                && !args
+                    .quantized_weight_configs
+                    .as_ref()
+                    .is_some_and(|formats| formats.contains_key(parameter.target()))
+            {
                 LinearFormat::Dense
             } else {
                 parameter
@@ -220,8 +284,10 @@ pub fn expert_recipes<C: RecipeCatalog + ?Sized>(
         .packed_parameters()
         .map_err(|error| error.to_string())?;
     let prefix = expert_source_root(&source)?;
+    let mlx_prefix = mlx_expert_prefix(prefix);
+    let separate_prefix = separate_expert_prefix(catalog, prefix, &mlx_prefix);
     let separate_suffix = if catalog
-        .tensor_metadata(&format!("{prefix}.gate_proj"))
+        .tensor_metadata(&format!("{separate_prefix}.gate_proj"))
         .is_ok()
     {
         ""
@@ -242,9 +308,9 @@ pub fn expert_recipes<C: RecipeCatalog + ?Sized>(
         target_down: source.down().parameter.id.to_string(),
         packed_gate_up: source.gate_up().parameter.id.to_string(),
         packed_down: source.down().parameter.id.to_string(),
-        separate_gate: format!("{prefix}.gate_proj{separate_suffix}"),
-        separate_up: format!("{prefix}.up_proj{separate_suffix}"),
-        separate_down: format!("{prefix}.down_proj{separate_suffix}"),
+        separate_gate: format!("{separate_prefix}.gate_proj{separate_suffix}"),
+        separate_up: format!("{separate_prefix}.up_proj{separate_suffix}"),
+        separate_down: format!("{separate_prefix}.down_proj{separate_suffix}"),
         independent: independent
             .chunks_exact(3)
             .map(|names| IndependentGatedProductExpertNames {
@@ -301,6 +367,25 @@ pub fn rank_local_expert_recipes<C: RecipeCatalog + ?Sized>(
             Ok((expert_binding_target(&source, &binding)?, recipe))
         })
         .collect()
+}
+
+fn mlx_expert_prefix(prefix: &str) -> String {
+    prefix.replace(".mlp.experts", ".mlp.switch_mlp")
+}
+
+fn separate_expert_prefix<'a, C: RecipeCatalog + ?Sized>(
+    catalog: &C,
+    canonical: &'a str,
+    mlx: &'a str,
+) -> &'a str {
+    if catalog
+        .tensor_metadata(&format!("{mlx}.gate_proj.weight"))
+        .is_ok()
+    {
+        mlx
+    } else {
+        canonical
+    }
 }
 
 fn recipe_source_key<C: RecipeCatalog + ?Sized>(catalog: &C, base: &str) -> Option<String> {
@@ -360,8 +445,11 @@ pub fn expert_unit_recipes<C: RecipeCatalog + ?Sized>(
     let packed_down = source.down().parameter.id.to_string();
     let packed_gate_up_source = recipe_source_key(catalog, &packed_gate_up);
     let packed_down_source = recipe_source_key(catalog, &packed_down);
-    let split_gate_source = recipe_source_key(catalog, &format!("{prefix}.gate_proj"));
-    let split_up_source = recipe_source_key(catalog, &format!("{prefix}.up_proj"));
+    let mlx_prefix = mlx_expert_prefix(prefix);
+    let split_prefix = separate_expert_prefix(catalog, prefix, &mlx_prefix);
+    let split_gate_source = recipe_source_key(catalog, &format!("{split_prefix}.gate_proj"));
+    let split_up_source = recipe_source_key(catalog, &format!("{split_prefix}.up_proj"));
+    let split_down_source = recipe_source_key(catalog, &format!("{split_prefix}.down_proj"));
     let selection = TensorSelection::Range {
         axis: 0,
         start: expert,
@@ -387,7 +475,7 @@ pub fn expert_unit_recipes<C: RecipeCatalog + ?Sized>(
         );
     }
     if let (Some(gate), Some(up), Some(down)) =
-        (split_gate_source, split_up_source, packed_down_source)
+        (split_gate_source, split_up_source, split_down_source)
     {
         return materialize(
             oi_kit_inference_checkpoint::expert::GatedProductExpertStorageLayout::SeparatePacked,
@@ -543,6 +631,7 @@ fn expert_layout_group(
     )?;
     let gate = format!("{prefix}.gate_proj");
     let up = format!("{prefix}.up_proj");
+    let mlx = mlx_expert_prefix(prefix);
     let separate = expert_variant(
         "separate-packed",
         vec![gate.clone(), up.clone()],
@@ -551,19 +640,19 @@ fn expert_layout_group(
                 gate.clone(),
                 read_shape.clone(),
                 gate_up_quantization,
-                Vec::new(),
+                vec![format!("{mlx}.gate_proj.weight")],
             ),
             (
                 up.clone(),
                 read_shape.clone(),
                 gate_up_quantization,
-                Vec::new(),
+                vec![format!("{mlx}.up_proj.weight")],
             ),
             (
                 packed_down,
                 down_shape.clone(),
                 down_quantization,
-                Vec::new(),
+                vec![format!("{mlx}.down_proj.weight")],
             ),
         ],
     )?;

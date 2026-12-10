@@ -27,10 +27,7 @@ impl crate::SelectedPreparation {
         let descriptor = if let Some((descriptor, _)) = &retained {
             descriptor.clone()
         } else if let Some(extension) = extension {
-            crate::processor_plan::ArtifactArchitecturePlan::from_safetensors_architecture(
-                extension.complete_architecture().clone(),
-            )
-            .architecture_descriptor()
+            crate::discovery::prediction_descriptor(extension)
         } else {
             return Err(invalid(
                 "selected prediction has no retained architecture discovery",

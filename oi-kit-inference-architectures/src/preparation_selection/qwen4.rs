@@ -72,13 +72,13 @@ pub(super) fn select(
     .map_err(load_error)?;
     let embedded = request.drafting().embedded_capacity();
     let prediction = match normalized.target.gguf_source() {
-        Some(_) if embedded.is_some() => {
+        Some(target) if embedded.is_some() => {
             // A named source takes precedence; otherwise the head embedded in
             // the target file is its own prediction source.
             let source = match (request.prediction_source(), &normalized.embedded) {
                 (Some(path), _) => {
                     crate::prepared_sources::prediction::InspectedPredictionSource::inspect(path)
-                        .and_then(|source| source.for_target(normalized.target.configuration()))
+                        .and_then(|source| source.for_gguf_target(target))
                         .map(std::sync::Arc::new)
                         .map_err(std::sync::Arc::new)
                 }

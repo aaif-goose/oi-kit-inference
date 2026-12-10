@@ -1,13 +1,17 @@
 //! Table mapping from llama.cpp 2145525a4081d66ff1a87cf43ef809f95a85ac0c.
 //! Decoder/vision mappings and public GGUF admission are separate from this owner.
 use super::*;
-use oi_kit_inference_checkpoint::recipe::RecipeCatalog;
 use oi_kit_inference_checkpoint::schema::{
     GgufTensorConstraint, GgufTypeConstraint, TensorOperation,
 };
-use oi_kit_inference_gguf::{Checkpoint, LogicalDtype, MetadataValue};
+use oi_kit_inference_checkpoint::{
+    recipe::RecipeCatalog,
+    store::{TensorMetadata, TensorSourceProvenance},
+};
+use oi_kit_inference_gguf::{Checkpoint, GgmlType, LogicalDtype, MetadataValue};
 
 const TABLE: &str = "per_layer_token_embd.weight";
+const TABLE_SCALE: &str = "per_layer_token_embd.scale";
 
 /// Header-only contract for the one published physical table. Binding uses an
 /// existing exact source; it never opens another store or reader cache.
@@ -19,6 +23,7 @@ pub struct GgufTableSourcePlan {
     layers: Vec<usize>,
     metadata: oi_kit_inference_checkpoint::store::TensorMetadata,
     provenance: oi_kit_inference_checkpoint::store::TensorSourceProvenance,
+    scale: Option<(TensorMetadata, TensorSourceProvenance)>,
     encoding: RowEncoding,
 }
 impl RecipeCatalog for GgufTableSourcePlan {
@@ -26,10 +31,15 @@ impl RecipeCatalog for GgufTableSourcePlan {
         &self,
         key: &str,
     ) -> Result<oi_kit_inference_checkpoint::store::TensorMetadata, StoreError> {
-        if key != TABLE {
-            return Err(StoreError::UnknownTensor { key: key.into() });
-        }
-        let mut metadata = self.metadata.clone();
+        let mut metadata = match key {
+            TABLE => self.metadata.clone(),
+            TABLE_SCALE => self
+                .scale
+                .as_ref()
+                .map(|(metadata, _)| metadata.clone())
+                .ok_or_else(|| StoreError::UnknownTensor { key: key.into() })?,
+            _ => return Err(StoreError::UnknownTensor { key: key.into() }),
+        };
         metadata.backing_shard = None;
         Ok(metadata)
     }
@@ -81,10 +91,56 @@ impl GgufTableSourcePlan {
         if output.name != TABLE {
             return Err(invalid("GGUF row output identity differs from the table"));
         }
+        let scale = checkpoint.shards().iter().find_map(|shard| {
+            shard
+                .tensors()
+                .iter()
+                .find(|tensor| tensor.descriptor().name == TABLE_SCALE)
+                .map(|tensor| (shard, tensor.descriptor()))
+        });
+        if scale.is_some() != (output.dtype == LogicalDtype::F8E4M3) {
+            return Err(invalid(
+                "GGUF table scaling requires an E4M3 table and exactly one F32 scale",
+            ));
+        }
+        let scale = scale
+            .map(|(shard, descriptor)| {
+                if descriptor.ggml_type != GgmlType::F32 || descriptor.row_major_shape() != [1] {
+                    return Err(invalid("GGUF E4M3 table scale must be one F32 value"));
+                }
+                let metadata = TensorMetadata {
+                    name: TABLE_SCALE.into(),
+                    logical_shape: vec![1],
+                    physical_shape: vec![1],
+                    stored_dtype: StoredDtype::F32,
+                    encoded_byte_len: 4,
+                    backing_shard: Some(shard.path().to_path_buf()),
+                };
+                let provenance = TensorSourceProvenance {
+                    catalog_key: TABLE_SCALE.into(),
+                    physical_tensor: TABLE_SCALE.into(),
+                    output: TABLE_SCALE.into(),
+                    backing_shard: metadata.backing_shard.clone(),
+                    source_encoding: oi_kit_inference_checkpoint::SourceTensorEncoding::Gguf {
+                        ggml_type: GgmlType::F32,
+                        endian: shard.endian(),
+                    },
+                };
+                Ok((metadata, provenance))
+            })
+            .transpose()?;
         let (encoding, stored_dtype, scalar_bytes) = match output.dtype {
             LogicalDtype::F32 => (RowEncoding::Dense, StoredDtype::F32, 4),
             LogicalDtype::F16 => (RowEncoding::Dense, StoredDtype::F16, 2),
             LogicalDtype::Bf16 => (RowEncoding::Dense, StoredDtype::BF16, 2),
+            LogicalDtype::F8E4M3 => (
+                RowEncoding::ScalarE4M3 {
+                    scale: oi_kit_inference_nn::ParameterId::new(TABLE_SCALE)
+                        .map_err(|error| invalid(error.to_string()))?,
+                },
+                StoredDtype::F8E4M3,
+                1,
+            ),
             LogicalDtype::U8 => (
                 RowEncoding::Gguf {
                     encoding: descriptor.ggml_type,
@@ -133,7 +189,11 @@ impl GgufTableSourcePlan {
                 usize::try_from(controls.rows).map_err(|_| invalid("row count overflow"))?,
                 controls.width as usize,
             ],
-            GgufTypeConstraint::OperationClass(TensorOperation::Matrix),
+            if scale.is_some() {
+                GgufTypeConstraint::Exact(GgmlType::F8E4M3)
+            } else {
+                GgufTypeConstraint::OperationClass(TensorOperation::Matrix)
+            },
         );
         Ok(Self {
             checkpoint,
@@ -142,6 +202,7 @@ impl GgufTableSourcePlan {
             layers: config.ngram.layers.clone(),
             metadata,
             provenance,
+            scale,
             encoding,
         })
     }
@@ -153,6 +214,15 @@ impl GgufTableSourcePlan {
     pub fn constraint(&self) -> &GgufTensorConstraint {
         &self.constraint
     }
+    pub(super) fn scale_constraint(&self) -> Option<GgufTensorConstraint> {
+        self.scale.as_ref().map(|_| {
+            GgufTensorConstraint::required(
+                TABLE_SCALE,
+                vec![1],
+                GgufTypeConstraint::Exact(GgmlType::F32),
+            )
+        })
+    }
     pub(in crate::qwen4_exp) fn normalized(
         &self,
         layer: usize,
@@ -162,20 +232,26 @@ impl GgufTableSourcePlan {
                 "GGUF table owner is not a declared injection layer",
             ));
         }
+        let mut metadata = BTreeMap::from([(TABLE.into(), self.tensor_metadata(TABLE)?)]);
+        let mut provenance = BTreeMap::from([(TABLE.into(), self.provenance.clone())]);
+        if let Some((source, physical)) = &self.scale {
+            metadata.insert(TABLE_SCALE.into(), source.clone());
+            provenance.insert(TABLE_SCALE.into(), physical.clone());
+        }
         Ok(super::table::TableDeclaration {
             layer,
             rows: self.controls.rows,
             dimensions: self.controls.width,
             encoding: self.encoding.clone(),
             recipe: DerivedWeightRecipe::source(TABLE, TensorSelection::Full),
-            metadata: BTreeMap::from([(TABLE.into(), self.tensor_metadata(TABLE)?)]),
-            provenance: BTreeMap::from([(TABLE.into(), self.provenance.clone())]),
+            metadata,
+            provenance,
             literals: super::table::HashLiterals::Admitted {
                 hash: self.controls.hash.clone(),
                 metadata: self.controls.metadata.clone(),
                 table: self.provenance.clone(),
             },
-            scale_name: None,
+            scale_name: self.scale.as_ref().map(|_| TABLE_SCALE.into()),
         })
     }
     /// Declares a logical row owner from compact admitted recipes.

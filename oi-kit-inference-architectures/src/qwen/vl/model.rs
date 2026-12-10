@@ -688,6 +688,18 @@ enum PreparedPart<T> {
     },
 }
 
+/// Visual features join the decoder in the precision of its token embeddings.
+pub(crate) fn cast_visual_feature<T: Tensor>(
+    value: T,
+    element: Option<oi_kit_inference_nn::TensorElementType>,
+    context: &T::Context,
+) -> Result<T, Error> {
+    match (value.element_type(), element) {
+        (Some(source), Some(target)) if source != target => value.cast_float(target, context),
+        _ => Ok(value),
+    }
+}
+
 /// Pinned text and shared-vision modules.
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
@@ -1292,14 +1304,15 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Vl
             return Ok(output);
         };
         instrumentation.observe("deepstack.input", &output)?;
+        let features = cast_visual_feature(features.clone(), output.element_type(), context)?;
         let output = if features.shape() == output.shape() {
             if instrumentation.enabled() {
                 output.add(
-                    &instrumentation.apply("deepstack.output", features.clone())?,
+                    &instrumentation.apply("deepstack.output", features)?,
                     context,
                 )?
             } else {
-                output.add(features, context)?
+                output.add(&features, context)?
             }
         } else {
             let source = features.index(&[Index::At(0), Index::Full, Index::Full], context)?;
@@ -2091,6 +2104,19 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Vl
                 ))
             }
         }
+        let decoder_type = parts
+            .iter()
+            .find_map(|part| match part {
+                PreparedPart::Text { embeddings, .. } => embeddings.element_type(),
+                PreparedPart::Media { .. } => None,
+            })
+            .or_else(|| {
+                self.static_modules
+                    .text
+                    .embeddings
+                    .as_ref()
+                    .and_then(EmbeddingOperator::output_element_type)
+            });
         let mut offset = 0;
         let mut embeddings = Vec::with_capacity(parts.len());
         for part in parts {
@@ -2100,14 +2126,15 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Vl
                 } => embeddings.push(value.clone()),
                 PreparedPart::Media { tokens } => {
                     let length = tokens.dim(1);
-                    embeddings.push(vision.expect("validated vision output").index(
+                    let visual = vision.expect("validated vision output").index(
                         &[
                             Index::Full,
                             Index::Range(offset, offset + length),
                             Index::Full,
                         ],
                         context,
-                    )?);
+                    )?;
+                    embeddings.push(cast_visual_feature(visual, decoder_type, context)?);
                     offset += length;
                 }
             }
@@ -2521,11 +2548,14 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Vl
                 .deepstack
                 .into_iter()
                 .map(|features| {
-                    assembled.embeddings.zeros_like(context)?.masked_scatter(
-                        mask,
-                        &features.index(&[Index::At(0), Index::Full, Index::Full], context)?,
-                        context,
-                    )
+                    let rows =
+                        features.index(&[Index::At(0), Index::Full, Index::Full], context)?;
+                    let rows =
+                        cast_visual_feature(rows, assembled.embeddings.element_type(), context)?;
+                    assembled
+                        .embeddings
+                        .zeros_like(context)?
+                        .masked_scatter(mask, &rows, context)
                 })
                 .collect::<Result<Vec<_>, Error>>()?,
             None => state.deepstack,
@@ -2837,10 +2867,16 @@ where
                 if let Some(visual_mask) = forward.visual_mask.as_ref() {
                     for features in &mut forward.deepstack {
                         if !features.shape().iter().eq(assembled.embeddings.shape()) {
+                            let rows = features
+                                .index(&[Index::At(0), Index::Full, Index::Full], context)?;
+                            let rows = cast_visual_feature(
+                                rows,
+                                assembled.embeddings.element_type(),
+                                context,
+                            )?;
                             *features = assembled.embeddings.zeros_like(context)?.masked_scatter(
                                 visual_mask,
-                                &features
-                                    .index(&[Index::At(0), Index::Full, Index::Full], context)?,
+                                &rows,
                                 context,
                             )?;
                         }

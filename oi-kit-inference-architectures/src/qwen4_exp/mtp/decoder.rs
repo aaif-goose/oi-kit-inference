@@ -12,8 +12,9 @@ use crate::{
     },
 };
 use oi_kit_inference_nn::{
-    AttentionCache, DeclareLogicalParameters, DistributedNeuralBackend, GroupedNeuralBackend,
-    LinearFormatSpec, RotaryPosition, TensorElementType,
+    AttentionCache, DeclareLogicalParameters, DistributedNeuralBackend, EmbeddingOperator,
+    EmbeddingSpec, GroupedNeuralBackend, LinearFormatSpec, LinearOperator, LinearSpec,
+    RotaryPosition, TensorElementType,
 };
 use oi_kit_inference_runtime::{
     ParameterProvider, RoutedBankId, RoutedObservationPoints, RuntimeAppendStreams,
@@ -39,6 +40,8 @@ pub struct PredictionSharedSpec {
     pub fusion: PredictionFusionSpec,
     /// Prediction-specific gated collapse, without target readout parameters.
     pub readout: oi_kit_inference_nn::residual_streams::GatedResidualSpec,
+    /// Vocabulary slots owned by the companion when it supplies independent weights.
+    pub vocabulary: Option<(EmbeddingSpec, LinearSpec)>,
 }
 impl PredictionSharedSpec {
     /// Builds the shared parameter namespace independently of decoder invocation limits.
@@ -49,6 +52,7 @@ impl PredictionSharedSpec {
         let spec = Self {
             fusion: PredictionFusionSpec::from_config(config, &mut format)?,
             readout: mixer_spec(config, "mtp.hyper_connection_mixer", false, format)?,
+            vocabulary: None,
         };
         spec.validate()?;
         Ok(spec)
@@ -71,6 +75,16 @@ impl DeclareLogicalParameters for PredictionSharedSpec {
         }
         let mut parameters = self.fusion.logical_parameters()?;
         parameters.extend(self.readout.logical_parameters()?);
+        if let Some((embedding, head)) = &self.vocabulary {
+            crate::decoder::validate_vocabulary_specs(embedding, Some(head))?;
+            if embedding.dimensions != self.fusion.geometry.hidden_size() {
+                return Err(Error::backend(
+                    "prediction vocabulary differs from hidden width",
+                ));
+            }
+            parameters.extend(embedding.logical_parameters()?);
+            parameters.extend(head.logical_parameters()?);
+        }
         oi_kit_inference_nn::validate_logical_parameter_topology(&parameters)
             .map_err(Error::from)?;
         Ok(parameters)
@@ -87,7 +101,7 @@ pub struct PredictionUnitSpec {
     /// Shared/routed branch in the independent prediction bank namespace.
     pub feed_forward: FeedForwardSublayerSpec,
 }
-/// Prediction-only modules; embedding and vocabulary projection stay on the target.
+/// Prediction-only modules and the companion-owned vocabulary when present.
 #[derive(Debug, Clone)]
 pub struct PredictionSpec {
     /// Shared fusion and readout slots, independent of decoder state ownership.
@@ -307,6 +321,8 @@ impl DeclareLogicalParameters for PredictionSpec {
 pub struct PredictionShared<B: NeuralBackend> {
     fusion: PredictionFusion<B>,
     readout: ResidualBoundary<B>,
+    embedding: Option<B::Embedding>,
+    head: Option<B::Linear>,
     #[parameter(skip)]
     limits: PredictionLimits,
 }
@@ -315,14 +331,45 @@ impl<B: NeuralBackend> PredictionShared<B> {
         self.fusion.geometry
     }
 
-    /// Allocates prediction fusion/readout only; no duplicate target vocabulary weights.
+    pub(crate) fn lookup(
+        &mut self,
+        tokens: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, Error> {
+        self.embedding
+            .as_mut()
+            .map(|table| table.forward(tokens, context))
+            .transpose()
+    }
+
+    pub(crate) fn project(
+        &mut self,
+        hidden: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, Error> {
+        self.head
+            .as_mut()
+            .map(|head| head.forward(hidden, context))
+            .transpose()
+    }
+
+    /// Builds fusion, readout and any independent vocabulary weights.
     pub fn new(
         spec: &PredictionSpec,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         spec.state_layout()?;
         B::require_operator_capabilities("qwen4_exp prediction", spec.required_operators())?;
+        let (embedding, head) = match &spec.shared.vocabulary {
+            Some((embedding, head)) => (
+                Some(B::embedding(embedding.clone(), context)?),
+                Some(B::linear(head.clone(), context)?),
+            ),
+            None => (None, None),
+        };
         Ok(Self {
+            embedding,
+            head,
             fusion: PredictionFusion::new(spec.shared.fusion.clone(), context)?,
             readout: ResidualBoundary::new(spec.shared.readout.clone(), context)?,
             limits: spec.limits,
@@ -351,7 +398,7 @@ pub struct PredictionInput<'a, T> {
     /// Current rotary products or prediction cache offset.
     pub rotary: Option<RotaryPosition<'a, T>>,
 }
-/// Separate prediction capture and input to the target-owned vocabulary projection.
+/// Separate prediction capture and input to the selected vocabulary projection.
 pub struct PredictionForward<T> {
     /// Pre-collapse streams conditioning subsequent draft steps.
     pub capture: T,

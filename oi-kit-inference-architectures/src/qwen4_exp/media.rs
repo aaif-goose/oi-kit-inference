@@ -8,7 +8,7 @@ use crate::{
     media_plan::{AdmittedCompositeInput, QwenInputPartPlan},
     qwen::{ingress, vl::InputPart},
 };
-use oi_kit_inference_nn::{Error, Index, RotaryPosition, Tensor};
+use oi_kit_inference_nn::{EmbeddingOperator, Error, Index, RotaryPosition, Tensor};
 use oi_kit_inference_runtime::OriginalTokenIds;
 
 /// Invalid provenance, bounded geometry, or unsupported prepared-input contract.
@@ -149,6 +149,7 @@ impl MediaAdmissionConfig {
             media: media.clone(),
             hidden: spec.config.hidden_size,
             vocabulary: spec.config.vocabulary,
+            decoder_layers: spec.config.layers.len(),
             // Media ingress has one sequence lane. Its owned IDs, rotary products,
             // and encoder output span the full request; target work is chunked.
             max_tokens: spec.limits.history_tokens as usize,
@@ -255,7 +256,7 @@ impl<T: Tensor> PreparedMediaInput<T> {
         &self,
         range: std::ops::Range<i32>,
         vision: Option<&T>,
-        mut embed: impl FnMut(&T) -> Result<T, Error>,
+        embedding: &mut impl EmbeddingOperator<T>,
         context: &T::Context,
     ) -> Result<MediaTargetInput<T>, MediaInputError> {
         if range.start < 0 || range.start >= range.end || range.end > self.ids.dim(1) {
@@ -290,6 +291,7 @@ impl<T: Tensor> PreparedMediaInput<T> {
             let mut token_offset = 0;
             let capacity = parts.len().min((range.end - range.start) as usize);
             let mut values = Vec::with_capacity(capacity);
+            let mut decoder_type = embedding.output_element_type();
             let mut tokens = Vec::with_capacity(capacity);
             for part in parts {
                 let ids = match part {
@@ -308,7 +310,11 @@ impl<T: Tensor> PreparedMediaInput<T> {
                         .ids
                         .index(&[Index::Full, Index::Range(start, end)], context)?;
                     let value = match part {
-                        InputPart::Text(_) => embed(&ids)?,
+                        InputPart::Text(_) => {
+                            let value = embedding.forward(&ids, context)?;
+                            decoder_type = value.element_type().or(decoder_type);
+                            value
+                        }
                         InputPart::Projected { embeddings, .. } => embeddings.index(
                             &[
                                 Index::Full,
@@ -336,6 +342,10 @@ impl<T: Tensor> PreparedMediaInput<T> {
                 }
                 token_offset = part_end;
             }
+            let values = values
+                .into_iter()
+                .map(|value| crate::qwen::vl::cast_visual_feature(value, decoder_type, context))
+                .collect::<Result<Vec<_>, _>>()?;
             let ordered = tokens
                 .iter()
                 .zip(&values)
