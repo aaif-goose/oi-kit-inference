@@ -71,7 +71,7 @@ impl QuantizedEmbedding {
     ) -> Result<Self, Exception> {
         mode.validate(group_size, bits)?;
         let stream = stream.as_ref();
-        let scale_dtype = if mode == QuantizationMode::MxFp4 {
+        let scale_dtype = if mode.has_byte_scales() {
             Dtype::Uint8
         } else {
             Dtype::Float32

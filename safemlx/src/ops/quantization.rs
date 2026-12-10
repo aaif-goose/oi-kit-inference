@@ -39,6 +39,11 @@ impl QuantizationMode {
         matches!(self, Self::Affine)
     }
 
+    /// Returns whether each group scale is stored in one byte.
+    pub const fn has_byte_scales(self) -> bool {
+        matches!(self, Self::MxFp4 | Self::MxFp8 | Self::NvFp4)
+    }
+
     /// Validates the group size and bit width required by this encoding.
     pub fn validate(self, group_size: i32, bits: i32) -> Result<()> {
         if self == Self::NvFp4 && (group_size != 16 || bits != 4) {
