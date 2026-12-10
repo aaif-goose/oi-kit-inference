@@ -27,6 +27,40 @@ pub struct TensorInput<'a> {
     pub data: &'a [u8],
 }
 
+/// A physical tensor descriptor supplied independently of its payload.
+#[derive(Debug, Clone, Copy)]
+pub struct TensorLayoutInput<'a> {
+    pub name: &'a str,
+    pub dimensions: &'a [u64],
+    pub ggml_type: GgmlType,
+}
+
+struct HeaderLayout {
+    data_start: u64,
+    offsets: Vec<u64>,
+    payload_bytes: u64,
+}
+
+impl TensorLayoutInput<'_> {
+    fn byte_len(&self) -> Result<u64> {
+        let elements = self.dimensions.iter().try_fold(1u64, |a, &b| {
+            a.checked_mul(b).ok_or(Error::Overflow("tensor elements"))
+        })?;
+        let (block, bytes) = self.ggml_type.block_and_bytes()?;
+        if elements != 0
+            && (self.dimensions.first().copied().unwrap_or(1) % block != 0 || elements % block != 0)
+        {
+            return Err(Error::tensor(
+                self.name,
+                format!("shape is not divisible by block size {block}"),
+            ));
+        }
+        (elements / block)
+            .checked_mul(bytes)
+            .ok_or(Error::Overflow("tensor bytes"))
+    }
+}
+
 pub struct Writer {
     options: WriterOptions,
 }
@@ -57,6 +91,60 @@ impl Writer {
         metadata: &BTreeMap<String, MetadataValue>,
         tensors: &[TensorInput<'_>],
     ) -> Result<()> {
+        let layouts = tensors
+            .iter()
+            .map(|t| TensorLayoutInput {
+                name: t.name,
+                dimensions: t.dimensions,
+                ggml_type: t.ggml_type,
+            })
+            .collect::<Vec<_>>();
+        for (tensor, layout) in tensors.iter().zip(&layouts) {
+            let expected = layout.byte_len()?;
+            if expected != tensor.data.len() as u64 {
+                return Err(Error::tensor(
+                    tensor.name,
+                    format!(
+                        "payload has {} bytes, expected {expected}",
+                        tensor.data.len()
+                    ),
+                ));
+            }
+        }
+        let header = self.write_header_layout(&mut out, metadata, &layouts)?;
+        let mut relative = 0u64;
+        for (t, &offset) in tensors.iter().zip(&header.offsets) {
+            extend_with_zeros(&mut out, offset - relative)?;
+            out.write_all(t.data).map_err(|source| Error::Io {
+                offset: header.data_start + offset,
+                source,
+            })?;
+            relative = offset + t.data.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Writes the aligned metadata and descriptor prefix without tensor payloads.
+    /// Returns the declared full file length for use with a header-only catalog.
+    pub fn write_header<W: Write + Seek>(
+        &self,
+        mut out: W,
+        metadata: &BTreeMap<String, MetadataValue>,
+        tensors: &[TensorLayoutInput<'_>],
+    ) -> Result<u64> {
+        let header = self.write_header_layout(&mut out, metadata, tensors)?;
+        header
+            .data_start
+            .checked_add(header.payload_bytes)
+            .ok_or(Error::Overflow("file length"))
+    }
+
+    fn write_header_layout<W: Write + Seek>(
+        &self,
+        out: &mut W,
+        metadata: &BTreeMap<String, MetadataValue>,
+        tensors: &[TensorLayoutInput<'_>],
+    ) -> Result<HeaderLayout> {
         let o = self.options;
         const ALIGNMENT_KEY: &str = "general.alignment";
         let extra_alignment = match metadata.get(ALIGNMENT_KEY) {
@@ -85,35 +173,14 @@ impl Writer {
             if !names.insert(t.name) {
                 return Err(Error::DuplicateTensor(t.name.into()));
             }
-            let elements = t.dimensions.iter().try_fold(1u64, |a, &b| {
-                a.checked_mul(b).ok_or(Error::Overflow("tensor elements"))
-            })?;
-            let (block, bytes) = t.ggml_type.block_and_bytes()?;
-            if elements != 0
-                && (t.dimensions.first().copied().unwrap_or(1) % block != 0
-                    || elements % block != 0)
-            {
-                return Err(Error::tensor(
-                    t.name,
-                    format!("shape is not divisible by block size {block}"),
-                ));
-            }
-            let expected = (elements / block)
-                .checked_mul(bytes)
-                .ok_or(Error::Overflow("tensor bytes"))?;
-            if expected != t.data.len() as u64 {
-                return Err(Error::tensor(
-                    t.name,
-                    format!("payload has {} bytes, expected {expected}", t.data.len()),
-                ));
-            }
+            let expected = t.byte_len()?;
             next = align_up(next, o.alignment)?;
             offsets.push(next);
             next = next
                 .checked_add(expected)
                 .ok_or(Error::Overflow("tensor offsets"))?;
         }
-        let mut header = BufWriter::with_capacity(64 * 1024, &mut out);
+        let mut header = BufWriter::with_capacity(64 * 1024, out);
         let mut enc = Encoder {
             out: &mut header,
             endian: o.endian,
@@ -160,16 +227,11 @@ impl Writer {
             .map_err(|source| Error::Io { offset: 0, source })?;
         let data_start = align_up(pos, o.alignment)?;
         extend_with_zeros(out, data_start - pos)?;
-        let mut relative = 0u64;
-        for (t, &offset) in tensors.iter().zip(&offsets) {
-            extend_with_zeros(out, offset - relative)?;
-            out.write_all(t.data).map_err(|source| Error::Io {
-                offset: data_start + offset,
-                source,
-            })?;
-            relative = offset + t.data.len() as u64;
-        }
-        Ok(())
+        Ok(HeaderLayout {
+            data_start,
+            offsets,
+            payload_bytes: next,
+        })
     }
 }
 

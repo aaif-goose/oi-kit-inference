@@ -45,7 +45,7 @@ pub use reader::{
     DenseTensorSpan, DenseTensorSpanPlan, EncodedSpan, Limits, Reader, SelectionAlignment,
     TensorSelection, TensorSelectionPlan,
 };
-pub use writer::{TensorInput, Writer, WriterOptions};
+pub use writer::{TensorInput, TensorLayoutInput, Writer, WriterOptions};
 
 /// Canonical bit fields and microscaling values for packed word layouts.
 pub mod packed_words;
