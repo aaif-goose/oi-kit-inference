@@ -85,17 +85,23 @@ pub(crate) fn with_gguf_routed_formats(
         family.attention_scopes(),
         family.routed_scopes(),
     )?;
-    let formats = checkpoint
-        .tensors()
-        .filter_map(|tensor| {
-            if !tensor.is_mxfp4() {
-                return None;
-            }
+    let mut formats = HashMap::new();
+    for shard in checkpoint.shards() {
+        for tensor in shard.tensors() {
             let name = names.translate_family(&tensor.descriptor().name);
-            name.contains(".experts.switch_glu.")
-                .then_some((name, WeightQuantization::MxFp4))
-        })
-        .collect::<HashMap<_, _>>();
+            if !name.ends_with(".experts.switch_glu.gate_up_proj")
+                && !name.ends_with(".experts.switch_glu.down_proj")
+            {
+                continue;
+            }
+            if let Some(format @ (WeightQuantization::Affine(_) | WeightQuantization::MxFp4)) =
+                crate::linear_format::gguf_tensor_format(tensor, shard.endian())?
+                    .weight_quantization()
+            {
+                formats.insert(name, format);
+            }
+        }
+    }
     if formats.is_empty() {
         Ok(family.clone())
     } else {
