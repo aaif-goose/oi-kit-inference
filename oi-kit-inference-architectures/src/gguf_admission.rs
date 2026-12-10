@@ -307,6 +307,24 @@ fn checkpoint_linear_formats(
     Ok(formats)
 }
 
+// Gate and up are decoded before being fused. Down is a direct source and
+// keeps its selected representation, including any associated scale and bias.
+fn routed_down_formats(
+    checkpoint: &Checkpoint,
+    translate: impl Fn(&str) -> String,
+) -> Result<HashMap<String, oi_kit_inference_checkpoint::WeightQuantization>, String> {
+    Ok(checkpoint_linear_formats(checkpoint, translate)?
+        .into_iter()
+        .filter_map(|(mut name, format)| {
+            if name.ends_with(".weight") {
+                name.truncate(name.len() - ".weight".len());
+            }
+            name.ends_with(".experts.down_proj")
+                .then_some((name, format))
+        })
+        .collect())
+}
+
 // Derived expert banks and embeddings need their exact physical format before
 // cold recipes and parameter topology are constructed, including composite roots.
 fn qwen_checkpoint_formats(
@@ -407,8 +425,7 @@ fn resolve_family(
         GgufArchitecture::DeepSeek2 => {
             let args = crate::deepseek::parse_mla_moe_gguf(checkpoint, &metadata)
                 .map_err(|error| error.to_string())?;
-            let plan = crate::deepseek::mla_moe_gguf_plan(&args)?;
-            let mut formats = checkpoint_linear_formats(
+            let mut formats = routed_down_formats(
                 checkpoint,
                 crate::deepseek::translate_mla_moe_gguf_weight_name,
             )?;
@@ -432,6 +449,7 @@ fn resolve_family(
                     .map(|(name, format)| (name, format.into()))
                     .collect(),
             )?;
+            let plan = crate::deepseek::mla_moe_gguf_plan(&args)?;
             Ok((GgufModelConfig::MlaMoe(args), plan, None))
         }
         GgufArchitecture::DeepSeek4 => {
@@ -503,6 +521,14 @@ fn resolve_family(
         GgufArchitecture::Lfm2 | GgufArchitecture::Lfm2Moe => {
             let args = crate::lfm2::model_args_from_gguf_catalog(checkpoint, &metadata)
                 .map_err(|error| error.to_string())?;
+            let args = if args.has_sparse_moe_layers() {
+                let formats = routed_down_formats(checkpoint, |name| {
+                    crate::lfm2::translate_gguf_weight_name(name, true)
+                })?;
+                crate::lfm2::with_checkpoint_formats(&args, formats)?
+            } else {
+                args
+            };
             let declaration = std::sync::Arc::new(
                 crate::lfm2::Declaration::new(args.clone()).map_err(|e| e.to_string())?,
             );

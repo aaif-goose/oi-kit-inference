@@ -1544,26 +1544,38 @@ fn gguf_parameters(
         } else {
             ReplicatedTextParameterPresence::Required
         };
+        let (encoding, physical_shape) = if companion {
+            let output = source_catalog
+                .source_metadata(&mapping.layout.name)
+                .map_err(|error| {
+                    ReplicatedTextRequirementsError::InvalidArtifact(error.to_string())
+                })?;
+            (
+                SourceTensorEncoding::RecipeOutput(output.stored_dtype),
+                output.logical_shape,
+            )
+        } else {
+            let shape = tensor
+                .descriptor()
+                .row_major_shape()
+                .into_iter()
+                .map(usize::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| {
+                    ReplicatedTextRequirementsError::InvalidArtifact(format!(
+                        "GGUF physical shape for {:?} exceeds usize",
+                        mapping.physical_name
+                    ))
+                })?;
+            (source_encoding.clone(), shape)
+        };
         parameters.push(parameter_requirement(
             mapping.layout.name.clone(),
             vec![mapping.layout.name.clone()],
             vec![exact_physical_source(source_catalog, &mapping.layout.name)?],
             vec![mapping.original_name.clone()],
-            Some(source_encoding.clone()),
-            Some({
-                tensor
-                    .descriptor()
-                    .row_major_shape()
-                    .into_iter()
-                    .map(usize::try_from)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| {
-                        ReplicatedTextRequirementsError::InvalidArtifact(format!(
-                            "GGUF physical shape for {:?} exceeds usize",
-                            mapping.physical_name
-                        ))
-                    })
-            }?),
+            Some(encoding),
+            Some(physical_shape),
             logical_shape,
             if derived { LinearFormat::Dense } else { native },
             (!derived && linear_shapes.contains_key(&mapping.layout.name))
