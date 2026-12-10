@@ -24,6 +24,8 @@ use std::collections::HashMap;
 pub enum MuseAssistantConfig {
     /// Glimmer's direct DFlash decoder.
     Glimmer(DFlashConfig),
+    /// A Gemma 4 DFlash draft with mixed local and full attention.
+    GemmaDFlash(DFlashConfig),
     /// Spark's causal DSpark or convolved DFlash2 decoder.
     Spark(SparkAssistantLoadConfig),
 }
@@ -32,7 +34,7 @@ impl MuseAssistantConfig {
     /// Source configuration identity; architecture markers distinguish DFlash2 from Qwen.
     pub fn model_type(&self) -> &str {
         match self {
-            Self::Glimmer(c) => &c.model_type,
+            Self::Glimmer(c) | Self::GemmaDFlash(c) => &c.model_type,
             Self::Spark(c) => match c.released().identity() {
                 SparkAssistantIdentity::DSpark => "muse_spark_dspark",
                 SparkAssistantIdentity::DFlash2 => "qwen3",
@@ -43,6 +45,8 @@ impl MuseAssistantConfig {
     pub const fn tokenizer_model_type(&self) -> &'static str {
         match self {
             Self::Glimmer(_) => "muse_glimmer",
+            Self::GemmaDFlash(_) => "gemma4",
+            Self::Spark(c) if c.released().flash_next() => "qwen4_exp",
             Self::Spark(_) => "muse_spark",
         }
     }
@@ -50,6 +54,8 @@ impl MuseAssistantConfig {
     pub fn strategy_name(&self) -> &'static str {
         match self {
             Self::Glimmer(_) => "muse-glimmer-dflash",
+            Self::GemmaDFlash(_) => "gemma4-dflash",
+            Self::Spark(c) if c.released().flash_next() => "flash-next-dflash2",
             Self::Spark(c) => match c.released().identity() {
                 SparkAssistantIdentity::DSpark => "muse-spark-dspark",
                 SparkAssistantIdentity::DFlash2 => "muse-spark-dflash2",
@@ -59,28 +65,28 @@ impl MuseAssistantConfig {
     /// Number and meaning of sampled positions.
     pub fn proposal_layout(&self) -> ProposalLayout {
         match self {
-            Self::Glimmer(_) => ProposalLayout::AnchorThenMasks,
+            Self::Glimmer(_) | Self::GemmaDFlash(_) => ProposalLayout::AnchorThenMasks,
             Self::Spark(c) => c.released().proposal_layout(),
         }
     }
     /// Maximum candidate count for the released block.
     pub fn proposal_capacity(&self) -> usize {
         match self {
-            Self::Glimmer(c) => c.block_size.saturating_sub(1).min(15),
+            Self::Glimmer(c) | Self::GemmaDFlash(c) => c.block_size.saturating_sub(1).min(15),
             Self::Spark(c) => c.released().proposal_capacity(),
         }
     }
     /// Total evaluated positions per complete proposal block.
     pub fn block_size(&self) -> usize {
         match self {
-            Self::Glimmer(c) => c.block_size,
+            Self::Glimmer(c) | Self::GemmaDFlash(c) => c.block_size,
             Self::Spark(c) => c.released().block_size(),
         }
     }
     /// Exact checkpoint-local mask ID in the target vocabulary.
     pub fn mask_token_id(&self) -> u32 {
         match self {
-            Self::Glimmer(c) => c.mask_token_id,
+            Self::Glimmer(c) | Self::GemmaDFlash(c) => c.mask_token_id,
             Self::Spark(c) => c.released().mask_token_id(),
         }
     }
@@ -88,20 +94,21 @@ impl MuseAssistantConfig {
     pub fn sliding_window(&self) -> i32 {
         match self {
             Self::Glimmer(c) => c.sliding_window,
+            Self::GemmaDFlash(c) => c.max_position_embeddings,
             Self::Spark(c) => c.released().attention_window() as i32,
         }
     }
     /// Exact number of independently projected decoder context banks.
     pub fn num_hidden_layers(&self) -> usize {
         match self {
-            Self::Glimmer(c) => c.num_hidden_layers as usize,
+            Self::Glimmer(c) | Self::GemmaDFlash(c) => c.num_hidden_layers as usize,
             Self::Spark(c) => c.released().num_hidden_layers(),
         }
     }
     /// Encoder/decoder hidden width.
     pub fn hidden_size(&self) -> i32 {
         match self {
-            Self::Glimmer(c) => c.hidden_size,
+            Self::Glimmer(c) | Self::GemmaDFlash(c) => c.hidden_size,
             Self::Spark(c) => c.released().hidden_size() as i32,
         }
     }
@@ -114,13 +121,63 @@ impl MuseAssistantConfig {
             Self::Glimmer(c) if target.identity == MuseIdentity::Glimmer => {
                 crate::muse::model::external_assistant_capture_request(target, c)
             }
-            Self::Glimmer(_) => Err("Glimmer assistant requires a Glimmer target".into()),
+            Self::Glimmer(_) | Self::GemmaDFlash(_) => {
+                Err("DFlash assistant requires its trained target family".into())
+            }
             Self::Spark(c) => c
                 .released()
                 .capture_request(target)
                 .map_err(|e| e.to_string()),
         }
     }
+    /// Proves a Gemma target provides the ordered DFlash taps and trained token space.
+    pub fn gemma_capture_request(
+        &self,
+        target: &crate::gemma4::FamilyConfig,
+    ) -> Result<crate::composite_execution::ExternalPredictionCaptureRequest, String> {
+        let Self::GemmaDFlash(draft) = self else {
+            return Err("assistant is not a Gemma 4 DFlash draft".into());
+        };
+        if draft.hidden_size != target.text.hidden_size
+            || draft.gemma4_sparse_target != Some(target.text.num_experts.is_some())
+            || i32::try_from(draft.mask_token_id).map_or(true, |id| id >= target.text.vocab_size)
+            || draft
+                .target_layer_ids
+                .iter()
+                .any(|&layer| layer >= target.text.num_hidden_layers())
+        {
+            return Err("Gemma 4 DFlash draft is incompatible with the target width, vocabulary, or decoder topology".into());
+        }
+        Ok(
+            crate::composite_execution::ExternalPredictionCaptureRequest {
+                taps: draft
+                    .target_layer_ids
+                    .iter()
+                    .map(
+                        |&layer| oi_kit_inference_runtime::speculative::TargetActivationTap {
+                            layer,
+                            path: format!("model.language_model.layers.{layer}.output"),
+                        },
+                    )
+                    .collect(),
+                sources: Box::default(),
+            },
+        )
+    }
+
+    pub(crate) fn flash_next_capture_request(
+        &self,
+        target: &crate::qwen4_exp::config::Config,
+    ) -> Result<crate::composite_execution::ExternalPredictionCaptureRequest, String> {
+        let Self::Spark(config) = self else {
+            return Err("assistant is not a Flash Next DFlash2 draft".into());
+        };
+        config
+            .released()
+            .flash_next_capture_request(target)
+            .map_err(|error| error.to_string())
+    }
+
     /// Target-owned embedding equation selected by the trained assistant.
     pub fn embedding_operation<'a, T>(
         &self,
@@ -128,7 +185,7 @@ impl MuseAssistantConfig {
     ) -> crate::composite_execution::ExternalPredictionTargetOperation<'a, T> {
         use crate::composite_execution::ExternalPredictionTargetOperation as Op;
         match self {
-            Self::Glimmer(_) => Op::TokenEmbeddings(ids),
+            Self::Glimmer(_) | Self::GemmaDFlash(_) => Op::TokenEmbeddings(ids),
             Self::Spark(_) => Op::RawTokenEmbeddings(ids),
         }
     }
@@ -160,7 +217,7 @@ impl MuseAssistantParameterDefinition {
     pub fn new(config: &MuseAssistantConfig) -> Result<Self, String> {
         let mut parameters = crate::external_assistant::AssistantParameterDeclarations::new();
         let scopes = match config {
-            MuseAssistantConfig::Glimmer(config) => {
+            MuseAssistantConfig::Glimmer(config) | MuseAssistantConfig::GemmaDFlash(config) => {
                 config.validate_released().map_err(|e| e.to_string())?;
                 let body = body::DFlashBodyDefinition::new(config.clone().into())
                     .map_err(|e| e.to_string())?;
@@ -181,8 +238,16 @@ impl MuseAssistantParameterDefinition {
                     .map_err(|e| e.to_string())?;
                 ParameterScopes::DFlash2 {
                     released: config.released().clone(),
-                    definition: MuseAssistantDefinition::dflash2(body, selector)
-                        .map_err(|e| e.to_string())?,
+                    definition: MuseAssistantDefinition::dflash2_with_readout(
+                        body,
+                        selector,
+                        if config.released().flash_next() {
+                            None
+                        } else {
+                            MuseAssistantDefinition::SPARK_DFLASH2_READOUT
+                        },
+                    )
+                    .map_err(|e| e.to_string())?,
                 }
             }
             MuseAssistantConfig::Spark(config) => {
@@ -201,7 +266,9 @@ impl MuseAssistantParameterDefinition {
         };
         parameters.validate().map_err(|e| e.to_string())?;
         let formats = match config {
-            MuseAssistantConfig::Glimmer(c) => &c.quantized_weights,
+            MuseAssistantConfig::Glimmer(c) | MuseAssistantConfig::GemmaDFlash(c) => {
+                &c.quantized_weights
+            }
             MuseAssistantConfig::Spark(c) => c.retained_formats(),
         };
         super::checkpoint::validate_selected_formats(&parameters, formats)?;
@@ -214,7 +281,11 @@ impl MuseAssistantParameterDefinition {
 
     fn same_policy(&self, config: &MuseAssistantConfig) -> bool {
         match (&self.config, config) {
-            (MuseAssistantConfig::Glimmer(source), MuseAssistantConfig::Glimmer(target)) => {
+            (MuseAssistantConfig::Glimmer(source), MuseAssistantConfig::Glimmer(target))
+            | (
+                MuseAssistantConfig::GemmaDFlash(source),
+                MuseAssistantConfig::GemmaDFlash(target),
+            ) => {
                 let mut source = source.clone();
                 let mut target = target.clone();
                 source.quantization = None;
@@ -236,10 +307,14 @@ impl MuseAssistantParameterDefinition {
     ) -> Result<MuseAssistantConfig, String> {
         super::checkpoint::validate_formats(&self.parameters, &formats)?;
         Ok(match &self.config {
-            MuseAssistantConfig::Glimmer(source) => {
+            MuseAssistantConfig::Glimmer(source) | MuseAssistantConfig::GemmaDFlash(source) => {
                 let mut selected = source.clone();
                 selected.quantized_weights = formats;
-                MuseAssistantConfig::Glimmer(selected)
+                if selected.gemma4_sparse_target.is_some() {
+                    MuseAssistantConfig::GemmaDFlash(selected)
+                } else {
+                    MuseAssistantConfig::Glimmer(selected)
+                }
             }
             MuseAssistantConfig::Spark(source) => {
                 MuseAssistantConfig::Spark(source.select_retained_formats(formats))
@@ -261,7 +336,7 @@ impl MuseAssistantParameterDefinition {
             .map(|p| (p.parameter.id.to_string(), format))
             .collect();
         let mut config = self.with_checkpoint_formats(formats)?;
-        if let MuseAssistantConfig::Glimmer(c) = &mut config {
+        if let MuseAssistantConfig::Glimmer(c) | MuseAssistantConfig::GemmaDFlash(c) = &mut config {
             c.quantization = Some(format);
             c.quantized_weights.clear();
         }
@@ -273,7 +348,9 @@ impl MuseAssistantParameterDefinition {
             return Err("assistant encoding projection changes retained family policy".into());
         }
         let (formats, uniform) = match config {
-            MuseAssistantConfig::Glimmer(c) => (&c.quantized_weights, c.quantization),
+            MuseAssistantConfig::Glimmer(c) | MuseAssistantConfig::GemmaDFlash(c) => {
+                (&c.quantized_weights, c.quantization)
+            }
             MuseAssistantConfig::Spark(c) => (c.retained_formats(), None),
         };
         let format = |name: &str| {
@@ -298,14 +375,20 @@ impl MuseAssistantParameterDefinition {
                     released,
                     definition,
                 } => {
-                    let Equation::DFlash2 { body, selector } = &definition.equation else {
+                    let Equation::DFlash2 {
+                        body,
+                        selector,
+                        readout,
+                    } = &definition.equation
+                    else {
                         return Err(Error::backend("invalid DFlash2 construction identity"));
                     };
                     ParameterScopes::DFlash2 {
                         released: released.clone(),
-                        definition: MuseAssistantDefinition::dflash2(
+                        definition: MuseAssistantDefinition::dflash2_with_readout(
                             body.project_formats(formats, uniform)?,
                             selector.project_formats(&format)?,
+                            *readout,
                         )?,
                     }
                 }
@@ -330,7 +413,7 @@ impl MuseAssistantParameterDefinition {
                 body.append_parameters(&mut parameters)
             }
             ParameterScopes::DFlash2 { definition, .. } => {
-                let Equation::DFlash2 { body, selector } = &definition.equation else {
+                let Equation::DFlash2 { body, selector, .. } = &definition.equation else {
                     unreachable!()
                 };
                 body.append_parameters(&mut parameters)
@@ -376,43 +459,59 @@ impl MuseAssistantParameterDefinition {
         &self,
         target: Option<&DecoderConfig>,
     ) -> Result<MuseAssistantConstruction, String> {
-        let definition = match &self.scopes {
-            ParameterScopes::Glimmer(definition) => definition.clone(),
-            ParameterScopes::DFlash2 {
-                released,
-                definition,
-            } => {
-                released
-                    .prove_compatibility(
-                        target
-                            .ok_or("Spark assistant construction requires a proven Muse target")?,
+        self.construction_with_target(target, None)
+    }
+
+    pub(crate) fn construction_with_target(
+        &self,
+        target: Option<&DecoderConfig>,
+        flash: Option<&crate::qwen4_exp::config::Config>,
+    ) -> Result<MuseAssistantConstruction, String> {
+        let definition =
+            match &self.scopes {
+                ParameterScopes::Glimmer(definition) => definition.clone(),
+                ParameterScopes::DFlash2 {
+                    released,
+                    definition,
+                } => {
+                    if released.flash_next() {
+                        released
+                            .flash_next_capture_request(
+                                flash.ok_or("DFlash2 requires its Flash Next target")?,
+                            )
+                            .map_err(|error| error.to_string())?;
+                    } else {
+                        released
+                            .prove_compatibility(target.ok_or(
+                                "Spark assistant construction requires a proven Muse target",
+                            )?)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    definition.clone()
+                }
+                ParameterScopes::DSpark {
+                    released,
+                    body,
+                    heads,
+                } => {
+                    let args =
+                        released
+                            .dspark_decoder_policy(target.ok_or(
+                                "Spark assistant construction requires a proven Muse target",
+                            )?)
+                            .map_err(|e| e.to_string())?;
+                    MuseAssistantDefinition::dspark(
+                        body::DsparkBodyDefinition::from_parameters(
+                            args,
+                            body.clone(),
+                            released.block_size(),
+                        )
+                        .map_err(|e| e.to_string())?,
+                        heads.clone(),
                     )
-                    .map_err(|e| e.to_string())?;
-                definition.clone()
-            }
-            ParameterScopes::DSpark {
-                released,
-                body,
-                heads,
-            } => {
-                let args = released
-                    .dspark_decoder_policy(
-                        target
-                            .ok_or("Spark assistant construction requires a proven Muse target")?,
-                    )
-                    .map_err(|e| e.to_string())?;
-                MuseAssistantDefinition::dspark(
-                    body::DsparkBodyDefinition::from_parameters(
-                        args,
-                        body.clone(),
-                        released.block_size(),
-                    )
-                    .map_err(|e| e.to_string())?,
-                    heads.clone(),
-                )
-                .map_err(|e| e.to_string())?
-            }
-        };
+                    .map_err(|e| e.to_string())?
+                }
+            };
         Ok(MuseAssistantConstruction { definition })
     }
 }
@@ -594,6 +693,9 @@ where
     ) -> Option<crate::composite_execution::ExternalPredictionTargetOperation<'a, B::Tensor>> {
         use crate::composite_execution::ExternalPredictionTargetOperation as Op;
         match &self.definition.equation {
+            Equation::Glimmer(body) if body.target_readout_softcap().is_some() => {
+                Some(Op::RawVocabularyProjection(states))
+            }
             Equation::Glimmer(_) => Some(Op::ProjectLogits(states)),
             Equation::DSpark { .. } => None,
             Equation::DFlash2 { .. } => Some(Op::RawVocabularyProjection(states)),
@@ -613,13 +715,20 @@ where
             return Err(Error::backend("invalid Muse proposal state geometry"));
         }
         match &self.definition.equation {
-            Equation::Glimmer(_) => {
+            Equation::Glimmer(body) => {
                 let scores = target_projection
                     .ok_or_else(|| Error::backend("Glimmer proposal requires target readout"))?;
                 if scores.shape().len() != 3 || scores.shape()[..2] != states.shape()[..2] {
                     return Err(Error::backend("invalid Glimmer proposal score geometry"));
                 }
-                Ok(MuseAssistantProposal::Scores(scores.clone()))
+                let scores = match body.target_readout_softcap() {
+                    Some(cap) => scores
+                        .multiply_scalar(cap.recip(), context)?
+                        .tanh(context)?
+                        .multiply_scalar(cap, context)?,
+                    None => scores.clone(),
+                };
+                Ok(MuseAssistantProposal::Scores(scores))
             }
             Equation::DSpark { heads, .. } => {
                 if target_projection.is_some() || target_vocabulary <= 0 {
@@ -646,7 +755,9 @@ where
                     vocabulary: target_vocabulary,
                 })
             }
-            Equation::DFlash2 { selector, .. } => {
+            Equation::DFlash2 {
+                selector, readout, ..
+            } => {
                 let raw = target_projection.ok_or_else(|| {
                     Error::backend("DFlash2 proposal requires raw target projection")
                 })?;
@@ -654,7 +765,7 @@ where
                     return Err(Error::backend("invalid DFlash2 raw projection geometry"));
                 }
                 let (ids, unary) =
-                    selector.prepare_candidates::<B>(raw, 0.176_776_69, 20., context)?;
+                    selector.prepare_candidates_with_readout::<B>(raw, *readout, context)?;
                 Ok(MuseAssistantProposal::DFlash2 {
                     hidden: states.clone(),
                     ids,

@@ -432,7 +432,7 @@ fn prepare_proposal<'a, M: ExternalAssistantExecutionMechanisms>(
     let vocabulary = match &assistant.config {
         MuseAssistantConfig::Spark(c) => i32::try_from(c.released().vocabulary_size())
             .map_err(|_| M::error("Muse vocabulary exceeds i32".into()))?,
-        MuseAssistantConfig::Glimmer(_) => 0,
+        MuseAssistantConfig::Glimmer(_) | MuseAssistantConfig::GemmaDFlash(_) => 0,
     };
     // Transfer only when the architecture declares a target-owned head.
     let projected = if assistant.module.target_projection(states).is_some() {

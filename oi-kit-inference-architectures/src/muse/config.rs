@@ -496,6 +496,7 @@ pub struct DecoderPolicy {
 /// Validated decoder policy with immutable text parameter owners and invocation specs.
 #[derive(Debug, Clone)]
 pub struct DecoderConfig {
+    pub(crate) mlx_fused_projections: bool,
     policy: DecoderPolicy,
     routed: std::sync::Arc<std::collections::BTreeMap<usize, super::text::routed::Declaration>>,
     pinned: std::sync::Arc<crate::decoder::StaticModuleConstruction>,
@@ -546,6 +547,7 @@ impl DecoderConfig {
                 .map_err(|e| invalid(e.to_string()))?
         };
         let exact = Self {
+            mlx_fused_projections: false,
             policy,
             routed: std::sync::Arc::new(routed),
             pinned: std::sync::Arc::new(pinned),
@@ -637,15 +639,15 @@ impl DecoderConfig {
     }
     /// Adds independently admitted media without rebuilding text parameter ownership.
     pub fn with_gguf_projector_metadata(
-        self,
+        mut self,
         metadata: &HashMap<String, MetadataValue>,
         formats: HashMap<String, WeightQuantization>,
     ) -> Result<Self, ConfigError> {
-        let policy = self
+        self.policy = self
             .policy
             .clone()
             .with_gguf_projector_metadata(metadata, formats)?;
-        self.with_media(policy.vision_config, policy.audio_config)
+        Ok(self)
     }
     pub(crate) fn with_media(
         &self,
@@ -1386,10 +1388,9 @@ impl DecoderPolicy {
         };
         let config = Self {
             identity,
-            media_embedding_precision: match identity {
-                MuseIdentity::Glimmer => MediaEmbeddingPrecision::Preserve,
-                MuseIdentity::Spark => MediaEmbeddingPrecision::Decoder,
-            },
+            // GGUF projectors are independently encoded and may produce a different
+            // element type from the decoder's vocabulary lookup.
+            media_embedding_precision: MediaEmbeddingPrecision::Decoder,
             hidden_size,
             num_hidden_layers: layers,
             intermediate_size: if is_moe {
@@ -1509,10 +1510,6 @@ impl DecoderPolicy {
             ));
         }
         let expected = [
-            ("clip.vision.embedding_length", 1_536),
-            ("clip.vision.feed_forward_length", 8_960),
-            ("clip.vision.block_count", 50),
-            ("clip.vision.attention.head_count", 16),
             ("clip.vision.patch_size", 14),
             ("clip.vision.spatial_merge_size", 2),
             ("clip.vision.image_size", 896),
@@ -1532,7 +1529,25 @@ impl DecoderPolicy {
                 "Muse-Glimmer projector layer norm epsilon must be positive",
             ));
         }
-        let mut vision = official_gguf_vision(self.hidden_size);
+        let layers = gguf_i32(metadata, "clip.vision.block_count")?;
+        if layers <= 0 {
+            return Err(invalid("Muse vision GGUF block count must be positive"));
+        }
+        let mut vision = VisionPolicy {
+            hidden_size: gguf_i32(metadata, "clip.vision.embedding_length")?,
+            intermediate_size: gguf_i32(metadata, "clip.vision.feed_forward_length")?,
+            num_heads: gguf_i32(metadata, "clip.vision.attention.head_count")?,
+            schedule: (0..layers)
+                .map(|layer| {
+                    if layer == layers - 1 || layer % 4 == 3 {
+                        VisionAttentionPolicy::Full
+                    } else {
+                        VisionAttentionPolicy::Window
+                    }
+                })
+                .collect(),
+            ..official_gguf_vision(self.hidden_size)
+        };
         vision.layer_norm_eps = epsilon;
         if self.identity == MuseIdentity::Spark {
             vision.perception_normalization = PerceptionNormalization::Float32 {
@@ -1572,7 +1587,9 @@ impl DecoderPolicy {
                 .with_formats(audio_formats)
                 .map_err(|e| invalid(e.to_string()))?;
         }
-        self.vision_config = Some(VisionConfig::new(vision).map_err(|e| invalid(e.to_string()))?);
+        let vision = VisionConfig::new(vision).map_err(|e| invalid(e.to_string()))?;
+        self.vision_out_hidden_size = vision.declaration().statics.adapter.up.input;
+        self.vision_config = Some(vision);
         self.audio_config = audio;
         self.validate()?;
         Ok(self)
@@ -1930,7 +1947,22 @@ fn gguf_attention_schedule(
                 values.len()
             )));
         }
-        Some(_) => return Err(invalid("Muse GGUF sliding pattern must be boolean")),
+        Some(value) => {
+            let period = value
+                .as_i64()
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value > 0)
+                .ok_or_else(|| {
+                    invalid(
+                        "Muse GGUF sliding pattern must be a boolean array or positive interval",
+                    )
+                })?;
+            Some(
+                (1..=count)
+                    .map(|layer| !layer.is_multiple_of(period))
+                    .collect(),
+            )
+        }
         None => None,
     };
     let window = gguf_optional_i32(

@@ -286,11 +286,23 @@ impl CandidateSelectorDefinition {
         soft_cap: f32,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<(B::Tensor, B::Tensor), Error> {
+        self.prepare_candidates_with_readout::<B>(
+            raw_logits,
+            Some((output_multiplier, soft_cap)),
+            context,
+        )
+    }
+
+    pub(super) fn prepare_candidates_with_readout<B: NeuralBackend>(
+        &self,
+        raw_logits: &B::Tensor,
+        readout: Option<(f32, f32)>,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<(B::Tensor, B::Tensor), Error> {
         if raw_logits.shape().last().copied() != Some(self.geometry.vocabulary)
-            || !output_multiplier.is_finite()
-            || output_multiplier <= 0.0
-            || !soft_cap.is_finite()
-            || soft_cap <= 0.0
+            || readout.is_some_and(|(multiplier, cap)| {
+                !multiplier.is_finite() || multiplier <= 0.0 || !cap.is_finite() || cap <= 0.0
+            })
         {
             return Err(Error::backend("invalid candidate vocabulary projection"));
         }
@@ -300,12 +312,14 @@ impl CandidateSelectorDefinition {
                 .union(oi_kit_inference_nn::NeuralOperatorCapabilities::FULL_F32),
         )?;
         let (scores, ids) = raw_logits.ranked_topk(self.geometry.top_k, context)?;
-        let scores = scores
-            .cast_float(TensorElementType::F32, context)?
-            .multiply_scalar(output_multiplier, context)?
-            .divide(&B::Tensor::full_f32(soft_cap, &[], context)?, context)?
-            .tanh(context)?
-            .multiply_scalar(soft_cap, context)?;
+        let mut scores = scores.cast_float(TensorElementType::F32, context)?;
+        if let Some((multiplier, cap)) = readout {
+            scores = scores
+                .multiply_scalar(multiplier, context)?
+                .divide(&B::Tensor::full_f32(cap, &[], context)?, context)?
+                .tanh(context)?
+                .multiply_scalar(cap, context)?;
+        }
         Ok((ids, scores))
     }
 

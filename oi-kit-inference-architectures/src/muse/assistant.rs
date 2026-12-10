@@ -141,6 +141,10 @@ pub struct DFlashConfig {
     pub max_position_embeddings: i32,
     /// Accepted-context attention window.
     pub sliding_window: i32,
+    /// Per-block sliding-attention flags. A full-attention block retains the whole context.
+    pub sliding_layers: Vec<bool>,
+    /// Whether a Gemma target has routed experts. Muse checkpoints have no Gemma target.
+    pub gemma4_sparse_target: Option<bool>,
     /// Anchor-plus-mask proposal width.
     pub block_size: usize,
     /// Target vocabulary mask token.
@@ -198,6 +202,8 @@ impl DFlashConfig {
             rope_theta,
             max_position_embeddings: source.max_position_embeddings,
             sliding_window: source.sliding_window,
+            sliding_layers: vec![true; 5],
+            gemma4_sparse_target: None,
             block_size: source.block_size,
             mask_token_id: source.mask_token_id,
             target_layer_ids: source.target_layer_ids,
@@ -210,6 +216,19 @@ impl DFlashConfig {
         {
             return Err(DFlashConfigError::Invalid(
                 "DFlash layer, activation, or dropout policy is unsupported".into(),
+            ));
+        }
+        if config.hidden_size != 6656
+            || config.intermediate_size != 19968
+            || config.num_attention_heads != 32
+            || config.num_key_value_heads != 8
+            || config.head_dim != 128
+            || config.target_layer_ids != [1, 13, 25, 37, 49]
+            || config.sliding_window != 2048
+            || config.max_position_embeddings != 131072
+        {
+            return Err(DFlashConfigError::Invalid(
+                "assistant does not match released Muse-Glimmer SafeTensors geometry".into(),
             ));
         }
         config.validate_released()?;
@@ -270,8 +289,28 @@ impl DFlashConfig {
             i32::try_from(integer(key)?)
                 .map_err(|_| DFlashConfigError::Invalid(format!("{key} exceeds i32")))
         };
+        let gemma4_sparse_target =
+            match metadata.get("general.name").and_then(MetadataValue::as_str) {
+                Some("gemma-4-26B-A4B-it") => Some(true),
+                Some("gemma-4-31B-it") => Some(false),
+                _ => None,
+            };
+        let sliding_layers = match metadata.get("dflash.attention.sliding_window_pattern") {
+            Some(MetadataValue::Array(MetadataArray::Bool(flags))) => flags.to_vec(),
+            None if gemma4_sparse_target.is_none() => vec![true; 5],
+            _ => {
+                return Err(DFlashConfigError::Invalid(
+                    "invalid DFlash attention pattern".into(),
+                ))
+            }
+        };
         let config = Self {
-            model_type: "muse_glimmer_assistant".into(),
+            model_type: if gemma4_sparse_target.is_some() {
+                "gemma4_dflash_assistant"
+            } else {
+                "muse_glimmer_assistant"
+            }
+            .into(),
             hidden_size: i32_value("dflash.embedding_length")?,
             intermediate_size: i32_value("dflash.feed_forward_length")?,
             num_hidden_layers: i32_value("dflash.block_count")?,
@@ -282,9 +321,18 @@ impl DFlashConfig {
             rope_theta: float("dflash.rope.freq_base")?,
             max_position_embeddings: i32_value("dflash.context_length")?,
             sliding_window: i32_value("dflash.attention.sliding_window")?,
+            sliding_layers,
+            gemma4_sparse_target,
             block_size: usize::try_from(integer("dflash.block_size")?)
                 .map_err(|_| DFlashConfigError::Invalid("DFlash block size is invalid".into()))?,
-            mask_token_id: 201818,
+            mask_token_id: if gemma4_sparse_target.is_some()
+                || metadata.contains_key("tokenizer.ggml.mask_token_id")
+            {
+                u32::try_from(integer("tokenizer.ggml.mask_token_id")?)
+                    .map_err(|_| DFlashConfigError::Invalid("invalid DFlash mask token".into()))?
+            } else {
+                201818
+            },
             target_layer_ids,
             quantization: None,
             quantized_weights: HashMap::new(),
@@ -293,27 +341,46 @@ impl DFlashConfig {
         Ok(config)
     }
 
-    /// Validates exact lossless assistant/target compatibility.
+    /// Validates declared assistant geometry and the supported proposal policy.
     pub fn validate_released(&self) -> Result<(), DFlashConfigError> {
+        if self.gemma4_sparse_target.is_some() {
+            if self.model_type != "gemma4_dflash_assistant"
+                || self.sliding_layers != [true, true, true, true, false]
+                || self.num_hidden_layers != 5
+                || self.target_layer_ids.len() != 6
+                || self.sliding_window <= 0
+                || self.max_position_embeddings < self.sliding_window
+                || self.rope_theta != 1_000_000.0
+                || self.block_size != 16
+            {
+                return Err(DFlashConfigError::Invalid(
+                    "invalid Gemma 4 DFlash context or proposal geometry".into(),
+                ));
+            }
+            return DFlashDecoderConfig::from(self.clone())
+                .validate()
+                .map_err(|error| DFlashConfigError::Invalid(error.to_string()));
+        }
         if self.model_type != "muse_glimmer_assistant"
-            || self.hidden_size != 6656
-            || self.intermediate_size != 19968
+            || self.sliding_layers != [true; 5]
             || self.num_hidden_layers != 5
-            || self.num_attention_heads != 32
-            || self.num_key_value_heads != 8
-            || self.head_dim != 128
             || self.block_size != 16
-            || self.target_layer_ids != [1, 13, 25, 37, 49]
-            || self.sliding_window != 2048
-            || self.max_position_embeddings != 131072
+            || self.target_layer_ids.len() != 5
+            || self
+                .target_layer_ids
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+            || self.sliding_window <= 0
+            || self.max_position_embeddings < self.sliding_window
             || self.rope_theta != 500_000.0
-            || !self.rms_norm_eps.is_finite()
-            || self.rms_norm_eps <= 0.0
         {
             return Err(DFlashConfigError::Invalid(
-                "assistant does not match released Muse-Glimmer DFlash geometry".into(),
+                "invalid Muse-Glimmer DFlash context or proposal geometry".into(),
             ));
         }
+        DFlashDecoderConfig::from(self.clone())
+            .validate()
+            .map_err(|error| DFlashConfigError::Invalid(error.to_string()))?;
         for format in self
             .quantization
             .iter()
@@ -503,7 +570,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashAtt
         committed: &DFlashLayerContext<B::Tensor>,
         committed_len: i32,
         absolute_end: i32,
-        window: i32,
+        window: Option<i32>,
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error> {
@@ -528,21 +595,25 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashAtt
         let block_values = reshape(self.value.forward(hidden, context)?, self.key_value_heads)?;
         let keys = B::Tensor::concatenate(&[committed.keys.clone(), block_keys], 2, context)?;
         let values = B::Tensor::concatenate(&[committed.values.clone(), block_values], 2, context)?;
-        let mask = proposal_attention_mask::<B::Tensor>(
-            committed_len,
-            block,
-            absolute_end,
-            window,
-            ProposalAttentionPolicy::Bidirectional,
-            context,
-        )?;
+        let mask = window
+            .map(|window| {
+                proposal_attention_mask::<B::Tensor>(
+                    committed_len,
+                    block,
+                    absolute_end,
+                    window,
+                    ProposalAttentionPolicy::Bidirectional,
+                    context,
+                )
+            })
+            .transpose()?;
         let attended = B::attention_with_sinks(
             oi_kit_inference_nn::AttentionRequest {
                 queries,
                 keys,
                 values,
                 scale: self.scale,
-                mask: Some(&mask),
+                mask: mask.as_ref(),
                 sinks: None,
                 softcap: None,
                 arithmetic: self.arithmetic,
@@ -561,6 +632,8 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashAtt
 #[parameterized(tensor = "B::Tensor")]
 struct DFlashBlock<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> {
     #[parameter(skip)]
+    attention_window: Option<i32>,
+    #[parameter(skip)]
     equation: DFlashDecoderEquation,
     #[parameter(skip)]
     mlp_policy: oi_kit_inference_nn::GatedProductPolicy,
@@ -577,6 +650,7 @@ struct DFlashBlock<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBack
 impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashBlock<B> {
     fn new(
         config: &DFlashDecoderConfig,
+        attention_window: Option<i32>,
         spec: &dflash_specs::BlockParameters,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
@@ -587,6 +661,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashBlo
                 .transpose()
         };
         Ok(Self {
+            attention_window,
             equation: config.equation,
             mlp_policy: spec.mlp.policy,
             input_norm: B::normalization(spec.input_norm.clone(), context)?,
@@ -606,7 +681,6 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashBlo
         committed: &DFlashLayerContext<B::Tensor>,
         committed_len: i32,
         absolute_end: i32,
-        window: i32,
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<body::AssistantBodyState<B::Tensor>, Error> {
@@ -641,7 +715,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashBlo
             committed,
             committed_len,
             absolute_end,
-            window,
+            self.attention_window,
             context,
             instrumentation,
         )?;

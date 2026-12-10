@@ -91,6 +91,10 @@ pub struct DFlashDecoderConfig {
     pub rope_theta: f32,
     /// Retained committed-context window.
     pub sliding_window: i32,
+    /// Per-block span. Full-attention blocks use the checkpoint context limit.
+    pub attention_windows: Vec<Option<i32>>,
+    /// Softcap applied to the borrowed vocabulary projection after draft normalization.
+    pub target_readout_softcap: Option<f32>,
     /// Anchor plus mask positions per proposal block.
     pub block_size: usize,
     /// Ordered target states projected into each context row.
@@ -127,6 +131,15 @@ impl DFlashDecoderConfig {
             || !self.rope_theta.is_finite()
             || self.rope_theta <= 0.0
             || self.sliding_window <= 0
+            || self.attention_windows.len() != self.num_hidden_layers as usize
+            || self
+                .target_readout_softcap
+                .is_some_and(|cap| !cap.is_finite() || cap <= 0.0)
+            || self
+                .attention_windows
+                .iter()
+                .flatten()
+                .any(|&window| window <= 0 || window > self.sliding_window)
             || self.block_size < 2
             || i32::try_from(self.block_size).is_err()
             || self.target_layer_ids.is_empty()
@@ -176,7 +189,17 @@ impl From<super::DFlashConfig> for DFlashDecoderConfig {
             head_dim: config.head_dim,
             rms_norm_eps: config.rms_norm_eps,
             rope_theta: config.rope_theta,
-            sliding_window: config.sliding_window,
+            sliding_window: if config.sliding_layers.contains(&false) {
+                config.max_position_embeddings
+            } else {
+                config.sliding_window
+            },
+            attention_windows: config
+                .sliding_layers
+                .into_iter()
+                .map(|sliding| sliding.then_some(config.sliding_window))
+                .collect(),
+            target_readout_softcap: config.gemma4_sparse_target.map(|_| 30.0),
             block_size: config.block_size,
             target_layer_ids: config.target_layer_ids,
             context_projection: DFlashContextProjectionLayout::Encoder,

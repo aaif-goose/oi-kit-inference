@@ -25,6 +25,8 @@ use oi_kit_inference_checkpoint::{
 
 use super::DecoderConfig;
 
+mod mlx_layout;
+
 /// Exact source views for independently consumed media towers. Keys retain their
 /// admitted source spelling; namespace normalization only determines ownership.
 pub(crate) fn media_source_roles(
@@ -69,6 +71,20 @@ where
         .iter()
         .map(|key| canonical_safetensors_target(key))
         .collect::<Vec<_>>();
+    let mlx_fused = canonical
+        .iter()
+        .any(|key| key.ends_with(".self_attn.qkvg_proj.weight"));
+    let projected;
+    let args = if mlx_fused && !args.mlx_fused_projections {
+        let mut policy = args.policy().clone();
+        policy.residual_equation = super::ResidualEquation::StoredCoefficients;
+        let mut fused = DecoderConfig::new(policy).map_err(|error| error.to_string())?;
+        fused.mlx_fused_projections = true;
+        projected = fused;
+        &projected
+    } else {
+        args
+    };
     let target = args
         .with_media(
             args.vision_config.clone().filter(|_| {
@@ -146,12 +162,24 @@ where
         catalog
             .tensor_metadata(&weight)
             .map_err(|error| error.to_string())?;
-        let format = match quantization.get(module) {
+        let mut format = match quantization.get(module) {
             Some(value) => serde_json::from_value(value.clone())
                 .map_err(|error| format!("Muse weight {weight}: {error}"))?,
             None => default,
         };
-        formats.insert(canonical_safetensors_target(&weight), format);
+        // MLX block-only NVFP4 does not carry a second tensor multiplier.
+        if format == WeightQuantization::NvFp4 && !keys.contains(&format!("{module}.global_scale"))
+        {
+            format = WeightQuantization::NvFp4Block;
+        }
+        let canonical = canonical_safetensors_target(&weight);
+        if let Some(prefix) = canonical.strip_suffix(".self_attn.qkvg_proj.weight") {
+            for field in ["q_proj", "k_proj", "v_proj", "gate_proj"] {
+                formats.insert(format!("{prefix}.self_attn.{field}.weight"), format);
+            }
+        } else {
+            formats.insert(canonical, format);
+        }
     }
     for (module, value) in quantization
         .as_object()
@@ -751,6 +779,9 @@ pub fn safetensors_plan(args: &DecoderConfig) -> Result<SafetensorsCheckpointPla
         add_safetensors_vision(args, hidden, &mut common)?;
     }
     add_safetensors_audio(args, &mut common)?;
+    if args.mlx_fused_projections {
+        mlx_layout::project_constraints(args, &mut common)?;
+    }
     SafetensorsCheckpointPlan::new(
         format!("{} SafeTensors", args.identity.model_type()),
         common,
@@ -772,6 +803,9 @@ pub fn safetensors_recipes<C: RecipeCatalog + ?Sized>(
 ) -> Result<BTreeMap<String, DerivedWeightRecipe>, String> {
     let plan = safetensors_plan(args)?;
     let mut recipes = direct_safetensors_recipes(&plan, catalog);
+    if args.mlx_fused_projections {
+        mlx_layout::project_recipes(args, catalog, &mut recipes)?;
+    }
     if args.is_moe() {
         for layer in 0..dimension(args.num_hidden_layers, "text layer count")? {
             let expert = safetensors_expert_recipes(catalog, args, layer)?;
@@ -933,6 +967,9 @@ fn select_safetensors_recipe_group<C: RecipeCatalog + ?Sized>(
     let text_layers = dimension(args.num_hidden_layers, "text layer count")?;
     let mut selected_recipes = BTreeMap::new();
     let mut recipes = direct_safetensors_recipes(&safetensors_plan(args)?, catalog);
+    if args.mlx_fused_projections {
+        mlx_layout::project_recipes(args, catalog, &mut recipes)?;
+    }
     if let Some((1, layer)) = selected.filter(|_| args.is_moe()) {
         let expert = safetensors_expert_recipes(catalog, args, layer)?;
         recipes.extend(gated_product_materialization_recipes(catalog, &expert)?);
@@ -1211,16 +1248,32 @@ fn add_moe_layout(
                 ExpertSourceLayout::Independent => &source.source,
             },
         );
-        output.extend(
-            matrix_for_linear_format(
-                &source.source,
-                aliases,
-                source.shape,
-                args.linear_format_for(&source.canonical),
-                None,
-            )
-            .map_err(|e| e.to_string())?,
-        );
+        let format = args.linear_format_for(&source.canonical);
+        if args.mlx_fused_projections && format == oi_kit_inference_checkpoint::LinearFormat::NvFp4
+        {
+            output.extend(
+                matrix_for_nvfp4(
+                    format!("{}.weight", source.source),
+                    std::iter::empty::<String>(),
+                    source.shape,
+                    1,
+                    NvFp4Storage::PackedWords,
+                )
+                .map_err(|error| error.to_string())?,
+            );
+        } else {
+            let name = if args.mlx_fused_projections
+                && matches!(source.layout, ExpertSourceLayout::Split)
+            {
+                format!("{}.weight", source.source)
+            } else {
+                source.source
+            };
+            output.extend(
+                matrix_for_linear_format(&name, aliases, source.shape, format, None)
+                    .map_err(|error| error.to_string())?,
+            );
+        }
         Ok(())
     })?;
     alternatives.push(AlternativeLayoutGroup {
@@ -1237,7 +1290,11 @@ fn add_moe_layout(
             LayoutVariant {
                 id: "split expert banks".into(),
                 tensors: split,
-                discriminator_keys: vec![split_gate, split_up],
+                discriminator_keys: if args.mlx_fused_projections {
+                    vec![format!("{split_gate}.weight"), format!("{split_up}.weight")]
+                } else {
+                    vec![split_gate, split_up]
+                },
             },
             LayoutVariant {
                 id: "independent experts".into(),

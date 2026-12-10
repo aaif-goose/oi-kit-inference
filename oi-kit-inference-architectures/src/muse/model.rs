@@ -395,6 +395,26 @@ where
         crate::media_plan::admit_muse_input(config, input, inspector)
     }
 
+    fn prepared_prediction_token_ids(
+        input: PreparedCompositeInput<'_, B::Tensor, Self::InputPartPlan>,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error> {
+        let parts = oi_kit_inference_runtime::composite_execution::prepared_token_parts(
+            input,
+            context,
+            |part| match part {
+                MuseInputPartPlan::TextTokens { .. } => None,
+                MuseInputPartPlan::Vision { ingress, .. } => {
+                    Some((ingress.placeholder_token_id, ingress.placeholder_count))
+                }
+                MuseInputPartPlan::Audio { ingress, .. } => {
+                    Some((ingress.placeholder_token_id, ingress.placeholder_count))
+                }
+            },
+        )?;
+        B::Tensor::concatenate(&parts, 1, context)
+    }
+
     fn prepared_group_invocation(
         &self,
         group: usize,
@@ -1698,15 +1718,21 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Mu
             super::config::MediaEmbeddingPrecision::Decoder
                 if media_tokens != 0 || audio_tokens != 0 =>
             {
-                Some(
-                    self.static_modules
+                let prepared_element = parts.iter().find_map(|part| match part {
+                    PreparedPart::Text { embeddings, .. } => embeddings.element_type(),
+                    _ => None,
+                });
+                Some(match prepared_element {
+                    Some(element) => element,
+                    None => self
+                        .static_modules
                         .text
                         .embedding()?
                         .output_element_type()
                         .ok_or_else(|| {
                             Error::backend("Muse decoder embedding output precision is unavailable")
                         })?,
-                )
+                })
             }
             super::config::MediaEmbeddingPrecision::Decoder => None,
         };

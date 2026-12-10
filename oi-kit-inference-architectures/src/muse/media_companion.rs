@@ -312,6 +312,7 @@ impl Bf16MediaCompanion {
             catalog: self.catalog.shared_tensors(),
             shards: self.catalog.admitted_shards(),
             resolution: self.resolution.clone(),
+            namespace: None,
         }
     }
     /// Opens the retained component resolution without repeating artifact discovery.
