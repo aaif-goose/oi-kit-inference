@@ -467,9 +467,20 @@ impl V4UnitFactory {
             + oi_kit_inference_nn::DistributedNeuralBackend
             + GroupedNeuralBackend,
     {
+        let tensor_parallel = self.definition.parameters().partition_layout().map_or_else(
+            || {
+                self.parallel_geometry.as_ref().is_some_and(|geometry| {
+                    let output = geometry.output_range();
+                    output.local.len() != output.global_vocabulary
+                        || geometry.args().num_attention_heads != self.args.num_attention_heads
+                        || geometry.args().moe_intermediate_size != self.args.moe_intermediate_size
+                })
+            },
+            |(rank, _)| rank.tensor_parallel_size() > 1,
+        );
         crate::operator_requirements::require::<B>(
             "DeepSeek-V4",
-            if self.parallel_geometry.is_some() {
+            if tensor_parallel {
                 crate::operator_requirements::DEEPSEEK_V4
                     .union(oi_kit_inference_nn::NeuralOperatorCapabilities::SUM_PARALLEL)
             } else {
@@ -1314,6 +1325,42 @@ where
         )
     }
 
+    fn prediction_vocabulary<'a>(
+        &'a mut self,
+        vocabulary: &'a mut Option<super::mtp::V4PredictionVocabulary<B>>,
+        tokens: &B::Tensor,
+        parallel: Option<&B::ParallelContext>,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<(B::Tensor, &'a mut B::Linear), Error> {
+        if let Some(vocabulary) = vocabulary {
+            let embedded = vocabulary.embedding.forward(tokens, context)?;
+            return Ok((embedded, &mut vocabulary.head));
+        }
+        let embedding = self
+            .static_modules
+            .text
+            .embeddings
+            .as_mut()
+            .ok_or_else(|| Error::backend("V4 does not own embedding storage"))?;
+        let embedded = match parallel {
+            Some(parallel) => B::vocabulary_parallel_lookup(
+                embedding,
+                tokens,
+                EmbeddingLookupPolicy::Strict,
+                parallel,
+                context,
+            )?,
+            None => embedding.forward(tokens, context)?,
+        };
+        let head = self
+            .static_modules
+            .text
+            .lm_head
+            .as_mut()
+            .ok_or_else(|| Error::backend("V4 does not own vocabulary output storage"))?;
+        Ok((embedded, head))
+    }
+
     /// Executes one sequential embedded-prediction unit owned by the final
     /// pipeline stage.
     pub fn pipeline_forward_prediction<C>(
@@ -1327,27 +1374,15 @@ where
     where
         C: PoolingAttentionCache<B::Tensor>,
     {
-        let embedded = self
-            .static_modules
-            .text
-            .embeddings
-            .as_mut()
-            .ok_or_else(|| Error::backend("V4 does not own embedding storage"))?
-            .forward(tokens, context)?;
-        let output_head = self
-            .static_modules
-            .text
-            .lm_head
-            .as_mut()
-            .ok_or_else(|| Error::backend("V4 does not own vocabulary output storage"))?;
-        match unit {
-            Unit::Prediction(unit) => {
-                unit.forward(hidden, &embedded, tokens, cache, output_head, context)
-            }
-            Unit::Target(_) | Unit::Dspark(_) => Err(Error::backend(
+        let Unit::Prediction(unit) = unit else {
+            return Err(Error::backend(
                 "a non-sequential V4 unit cannot execute as an embedded predictor",
-            )),
-        }
+            ));
+        };
+        let mut vocabulary = unit.vocabulary.clone();
+        let (embedded, output_head) =
+            self.prediction_vocabulary(&mut vocabulary, tokens, None, context)?;
+        unit.forward(hidden, &embedded, tokens, cache, output_head, context)
     }
 
     /// Executes one sequential embedded-prediction unit with runtime-supplied
@@ -1368,34 +1403,24 @@ where
         P: oi_kit_inference_runtime::ParameterProvider<B>,
         P::Error: std::fmt::Display,
     {
-        let embedded = self
-            .static_modules
-            .text
-            .embeddings
-            .as_mut()
-            .ok_or_else(|| Error::backend("V4 does not own embedding storage"))?
-            .forward(tokens, context)?;
-        let output_head = self
-            .static_modules
-            .text
-            .lm_head
-            .as_mut()
-            .ok_or_else(|| Error::backend("V4 does not own vocabulary output storage"))?;
-        match unit {
-            Unit::Prediction(unit) => unit.forward_with_provider(
-                hidden,
-                &embedded,
-                tokens,
-                cache,
-                output_head,
-                pass,
-                provider,
-                context,
-            ),
-            Unit::Target(_) | Unit::Dspark(_) => Err(Error::backend(
+        let Unit::Prediction(unit) = unit else {
+            return Err(Error::backend(
                 "a non-sequential V4 unit cannot execute as an embedded predictor",
-            )),
-        }
+            ));
+        };
+        let mut vocabulary = unit.vocabulary.clone();
+        let (embedded, output_head) =
+            self.prediction_vocabulary(&mut vocabulary, tokens, None, context)?;
+        unit.forward_with_provider(
+            hidden,
+            &embedded,
+            tokens,
+            cache,
+            output_head,
+            pass,
+            provider,
+            context,
+        )
     }
 
     /// Executes a rank-local sequential predictor using the architecture-owned
@@ -1412,37 +1437,30 @@ where
     where
         C: PoolingAttentionCache<B::Tensor>,
     {
-        let embedded = B::vocabulary_parallel_lookup(
-            self.static_modules
-                .text
-                .embeddings
-                .as_mut()
-                .ok_or_else(|| Error::backend("V4 does not own embedding storage"))?,
-            tokens,
-            EmbeddingLookupPolicy::Strict,
-            parallel,
-            context,
-        )?;
-        let head = self
-            .static_modules
-            .text
-            .lm_head
-            .as_mut()
-            .ok_or_else(|| Error::backend("V4 does not own vocabulary output storage"))?;
-        match unit {
-            Unit::Prediction(unit) => unit.forward_parallel(
-                hidden,
-                &embedded,
-                tokens,
-                cache,
-                context,
-                |value, context| B::sum_parallel(value, parallel, context),
-                |value, context| B::vocabulary_parallel_project(head, value, parallel, context),
-            ),
-            Unit::Target(_) | Unit::Dspark(_) => Err(Error::backend(
+        let Unit::Prediction(unit) = unit else {
+            return Err(Error::backend(
                 "a non-sequential V4 unit cannot execute as an embedded predictor",
-            )),
-        }
+            ));
+        };
+        let mut vocabulary = unit.vocabulary.clone();
+        let own_vocabulary = vocabulary.is_some();
+        let (embedded, head) =
+            self.prediction_vocabulary(&mut vocabulary, tokens, Some(parallel), context)?;
+        unit.forward_parallel(
+            hidden,
+            &embedded,
+            tokens,
+            cache,
+            context,
+            |value, context| B::sum_parallel(value, parallel, context),
+            |value, context| {
+                if own_vocabulary {
+                    head.forward(value, context)
+                } else {
+                    B::vocabulary_parallel_project(head, value, parallel, context)
+                }
+            },
+        )
     }
 
     /// Executes a rank-local sequential predictor with supplied experts and
@@ -1464,39 +1482,32 @@ where
         P: oi_kit_inference_runtime::TensorParallelParameterProvider<B>,
         P::Error: std::fmt::Display,
     {
-        let embedded = B::vocabulary_parallel_lookup(
-            self.static_modules
-                .text
-                .embeddings
-                .as_mut()
-                .ok_or_else(|| Error::backend("V4 does not own embedding storage"))?,
-            tokens,
-            EmbeddingLookupPolicy::Strict,
-            parallel,
-            context,
-        )?;
-        let head = self
-            .static_modules
-            .text
-            .lm_head
-            .as_mut()
-            .ok_or_else(|| Error::backend("V4 does not own vocabulary output storage"))?;
-        match unit {
-            Unit::Prediction(unit) => unit.forward_parallel_with_provider(
-                hidden,
-                &embedded,
-                tokens,
-                cache,
-                pass,
-                provider,
-                context,
-                |value, context| B::sum_parallel(value, parallel, context),
-                |value, context| B::vocabulary_parallel_project(head, value, parallel, context),
-            ),
-            Unit::Target(_) | Unit::Dspark(_) => Err(Error::backend(
+        let Unit::Prediction(unit) = unit else {
+            return Err(Error::backend(
                 "a non-sequential V4 unit cannot execute as an embedded predictor",
-            )),
-        }
+            ));
+        };
+        let mut vocabulary = unit.vocabulary.clone();
+        let own_vocabulary = vocabulary.is_some();
+        let (embedded, head) =
+            self.prediction_vocabulary(&mut vocabulary, tokens, Some(parallel), context)?;
+        unit.forward_parallel_with_provider(
+            hidden,
+            &embedded,
+            tokens,
+            cache,
+            pass,
+            provider,
+            context,
+            |value, context| B::sum_parallel(value, parallel, context),
+            |value, context| {
+                if own_vocabulary {
+                    head.forward(value, context)
+                } else {
+                    B::vocabulary_parallel_project(head, value, parallel, context)
+                }
+            },
+        )
     }
 
     /// Executes one sequential predictor with its complete component and invocation evidence.
@@ -1522,32 +1533,10 @@ where
                 "a non-sequential V4 unit cannot execute as an embedded predictor",
             ));
         };
-        let embedded = match parallel {
-            Some(parallel) => B::vocabulary_parallel_lookup(
-                self.static_modules
-                    .text
-                    .embeddings
-                    .as_mut()
-                    .ok_or_else(|| Error::backend("V4 does not own embedding storage"))?,
-                tokens,
-                EmbeddingLookupPolicy::Strict,
-                parallel,
-                context,
-            )?,
-            None => self
-                .static_modules
-                .text
-                .embeddings
-                .as_mut()
-                .ok_or_else(|| Error::backend("V4 does not own embedding storage"))?
-                .forward(tokens, context)?,
-        };
-        let head = self
-            .static_modules
-            .text
-            .lm_head
-            .as_mut()
-            .ok_or_else(|| Error::backend("V4 does not own vocabulary output storage"))?;
+        let mut vocabulary = unit.vocabulary.clone();
+        let own_vocabulary = vocabulary.is_some();
+        let (embedded, head) =
+            self.prediction_vocabulary(&mut vocabulary, tokens, parallel, context)?;
         let path = format!("mtp.{depth}");
         match parallel {
             Some(parallel) => unit.forward_parallel_observed(
@@ -1557,7 +1546,7 @@ where
                 tokens,
                 cache,
                 head,
-                parallel,
+                (!own_vocabulary).then_some(parallel),
                 context,
                 observer,
                 |value, context| B::sum_parallel(value, parallel, context),
@@ -1603,32 +1592,10 @@ where
                 "a non-sequential V4 unit cannot execute as an embedded predictor",
             ));
         };
-        let embedded = match parallel {
-            Some(parallel) => B::vocabulary_parallel_lookup(
-                self.static_modules
-                    .text
-                    .embeddings
-                    .as_mut()
-                    .ok_or_else(|| Error::backend("V4 does not own embedding storage"))?,
-                tokens,
-                EmbeddingLookupPolicy::Strict,
-                parallel,
-                context,
-            )?,
-            None => self
-                .static_modules
-                .text
-                .embeddings
-                .as_mut()
-                .ok_or_else(|| Error::backend("V4 does not own embedding storage"))?
-                .forward(tokens, context)?,
-        };
-        let head = self
-            .static_modules
-            .text
-            .lm_head
-            .as_mut()
-            .ok_or_else(|| Error::backend("V4 does not own vocabulary output storage"))?;
+        let mut vocabulary = unit.vocabulary.clone();
+        let own_vocabulary = vocabulary.is_some();
+        let (embedded, head) =
+            self.prediction_vocabulary(&mut vocabulary, tokens, parallel, context)?;
         let path = format!("mtp.{depth}");
         match parallel {
             Some(parallel) => unit.forward_parallel_observed_with_provider(
@@ -1640,7 +1607,7 @@ where
                 head,
                 pass,
                 provider,
-                parallel,
+                (!own_vocabulary).then_some(parallel),
                 context,
                 observer,
                 |value, context| B::sum_parallel(value, parallel, context),
@@ -3983,7 +3950,7 @@ where
                     )
                     .map_err(Error::backend)?,
                 head,
-                parallel,
+                Some(parallel),
                 context,
                 observer,
                 |value, context| B::sum_parallel(value, parallel, context),
@@ -4250,7 +4217,7 @@ where
                 head,
                 pass,
                 provider,
-                parallel,
+                Some(parallel),
                 context,
                 observer,
                 |value, context| B::sum_parallel(value, parallel, context),

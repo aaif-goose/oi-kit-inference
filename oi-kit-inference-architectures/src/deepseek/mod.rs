@@ -14,6 +14,9 @@ pub mod checkpoint;
 mod component;
 /// Strict V3/R1 and V4 configuration normalization.
 pub mod config;
+pub mod draft_gguf;
+pub(crate) mod draft_safetensors;
+
 mod encoded_expert_residency;
 /// Shared routed-plus-shared expert block.
 pub mod moe;

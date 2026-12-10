@@ -93,6 +93,7 @@ pub(crate) struct PredictionSpec {
     pub embedding_norm: NormalizationConstructionSpec,
     pub hidden_norm: NormalizationConstructionSpec,
     pub output_norm: NormalizationConstructionSpec,
+    pub vocabulary: Option<(EmbeddingSpec, LinearSpec)>,
     pub hyper_head: HyperHeadSpec,
 }
 
@@ -104,6 +105,10 @@ impl DeclareLogicalParameters for PredictionSpec {
         parameters.extend(self.hidden_norm.logical_parameters()?);
         parameters.extend(self.output_norm.logical_parameters()?);
         parameters.extend(self.hyper_head.logical_parameters()?);
+        if let Some((embedding, head)) = &self.vocabulary {
+            parameters.extend(embedding.logical_parameters()?);
+            parameters.extend(head.logical_parameters()?);
+        }
         oi_kit_inference_nn::validate_logical_parameter_topology(&parameters)
             .map_err(Error::from)?;
         Ok(parameters)
@@ -127,6 +132,27 @@ pub(super) fn declare_prediction_spec(args: &V4Args, root: &str) -> Result<Predi
         embedding_norm: normalization(args, format!("{root}.enorm.weight"), args.hidden_size)?,
         hidden_norm: normalization(args, format!("{root}.hnorm.weight"), args.hidden_size)?,
         output_norm: normalization(args, format!("{root}.norm.weight"), args.hidden_size)?,
+        vocabulary: if args.split_mtp_vocabulary {
+            Some((
+                EmbeddingSpec {
+                    f32_lookup: true,
+                    vocabulary: args.vocab_size,
+                    dimensions: args.hidden_size,
+                    weight: parameter(format!("{root}.draft_embed.weight"))?,
+                    format: oi_kit_inference_nn::LinearFormatSpec::unscaled(
+                        oi_kit_inference_checkpoint::LinearFormat::Dense,
+                    )?,
+                },
+                linear(
+                    args,
+                    format!("{root}.draft_head.weight"),
+                    args.hidden_size,
+                    args.vocab_size,
+                )?,
+            ))
+        } else {
+            None
+        },
         hyper_head: declare_hyper_head_spec(args, &format!("{root}.hc_head"))?,
     };
     spec.logical_parameters()?;

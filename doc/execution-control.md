@@ -741,6 +741,19 @@ invocation admission retain the exact target selection and native group identity
 Pure TP DSpark may shard its body; DFlash2 and other selected placements use
 explicitly accounted replicas.
 
+DeepSeek V4 Flash and Flash-0731 discover optional split GGUF predictors next
+to the target. An embedded drafting plan uses the admitted BF16 or MXFP4 MTP
+or DSpark companion. GGUF MTP binds its own embedding table and output head.
+DSpark uses the target vocabulary weights and its declared target capture
+layers.
+
+A DeepSeek V4 Flash SafeTensors target without an inline predictor can discover
+the separately published `DeepSeek-V4-Flash-MTP-bf16` directory beside or inside
+the target directory. The MLX-format companion binds its MXFP8 projections and
+MXFP4 expert banks through the same embedded drafting plan and shares the
+target's vocabulary weights. The `deepseek-v4-draft` named artifact role selects
+a specific companion or disables discovery for either checkpoint format.
+
 Snapshots preserve target KV/convolution state, retained media products, pending
 preparation, projected assistant context, pending captures, positions, RNG,
 termination state and consumed budgets. Restore and fork do not refund copy,

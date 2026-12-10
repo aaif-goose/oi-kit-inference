@@ -4,9 +4,6 @@ use crate::discovery::routed_components::{self as routed_units, Site as RoutedUn
 
 pub(in crate::discovery) fn declare(g: &mut Builder, c: &V4Args, target_output: &str) {
     let text = &c.parameters().statics;
-    let embedding_spec = text.embedding_spec();
-    let embedding_prefix = declared_weight_prefix(&embedding_spec.weight);
-    let output = text.head_spec().expect("V4 declares an untied output head");
     g.node(
         "prediction",
         ArchitectureNodeKind::Prediction,
@@ -22,6 +19,16 @@ pub(in crate::discovery) fn declare(g: &mut Builder, c: &V4Args, target_output: 
             .expect("validated V4 attention declaration");
         let spec =
             v4_specs::prediction_spec(c, &parameters).expect("validated V4 prediction declaration");
+        let (embedding_spec, output) = spec.vocabulary.as_ref().map_or_else(
+            || {
+                (
+                    text.embedding_spec(),
+                    text.head_spec().expect("V4 declares an untied output head"),
+                )
+            },
+            |(embedding, output)| (embedding, output),
+        );
+        let embedding_prefix = declared_weight_prefix(&embedding_spec.weight);
         let width = spec.hyper_head.hidden_size as usize;
         let root = format!("prediction.layers.{depth}");
         let decoder = format!("{root}.decoder");
