@@ -1,7 +1,7 @@
 // Successive groups of sixteen lanes prefetch disjoint feature ranges.
 // Passing each partial sum through carry preserves the sixteen FMA chains.
-template <uint Width, uint Threads, uint Steps, typename X, typename W>
-inline float prefetched_dot16(device const X* left, device const W* right,
+template <uint Width, uint Threads, uint Steps, typename Left, typename Right>
+inline float prefetched_dot16(Left left, Right right,
                               threadgroup float* carry, uint tid) {
     uint lane = tid % 16;
     float sum = 0.0f;

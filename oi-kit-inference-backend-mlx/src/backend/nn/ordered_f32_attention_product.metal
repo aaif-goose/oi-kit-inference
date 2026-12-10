@@ -1,7 +1,7 @@
 uint index = thread_position_in_grid.x;
 uint row = thread_position_in_grid.y;
 uint heads = shape[0], rows = shape[1], width = shape[2], kv_heads = shape[3], columns = shape[4];
-if (TILE_ROWS == 8) {
+if constexpr (TILE_ROWS == 8) {
     row *= 8;
     uint head_row = row / rows;
     uint kv_row = (head_row / heads) * kv_heads + (head_row % heads) / (heads / kv_heads);
@@ -11,17 +11,17 @@ if (TILE_ROWS == 8) {
         [&](uint i, uint j, float dot) { out[(size_t(row) + i) * columns + column + j] = dot; });
     return;
 }
-if (TILE_ROWS > 1) {
+if constexpr (TILE_ROWS > 1 && TILE_ROWS != 8) {
     uint tiles = (rows - 1) / TILE_ROWS + 1;
     uint head_row = row / tiles;
     uint kv_index = (head_row / heads) * kv_heads + (head_row % heads) / (heads / kv_heads);
     uint first = row % tiles * TILE_ROWS;
     size_t weight = (size_t(kv_index) * columns + index) * 16;
-    const device packed_float4* w = reinterpret_cast<const device packed_float4*>(right + weight);
+    auto w = packed_attention_values(right + weight);
     float4 w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
     for (uint r = 0; r < TILE_ROWS && first + r < rows; ++r) {
         size_t source = size_t(head_row) * rows + first + r;
-        const device packed_float4* x = reinterpret_cast<const device packed_float4*>(left + source * 16);
+        auto x = packed_attention_values(left + source * 16);
         float4 lo = fma(float4(x[0]), w0, 0.0f) + fma(float4(x[2]), w2, 0.0f);
         float4 hi = fma(float4(x[1]), w1, 0.0f) + fma(float4(x[3]), w3, 0.0f);
         float4 v = lo + hi;
@@ -40,7 +40,7 @@ size_t b = (size_t(batch * kv_heads + head) * columns + column) * width;
 uint end = shape[6] ? width : (width / nlanes) * nlanes;
 float sum = 0.0f;
 threadgroup float carry[16];
-if (PREFETCH_STEPS) {
+if constexpr (PREFETCH_STEPS) {
     sum = prefetched_dot16<PREFETCH_WIDTH, PREFETCH_THREADS, PREFETCH_STEPS>(
         left + a, right + b, carry, tid);
     if (tid >= 16) return;

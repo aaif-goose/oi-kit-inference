@@ -2,8 +2,8 @@
 // output columns. Each dot keeps the scalar kernel's sixteen FMA chains.
 template <typename Left, typename Right, typename Store>
 inline void ordered_attention_tile(
-    const device Left* left, size_t left_row_stride, size_t left_feature_stride,
-    const device Right* right, size_t right_row_stride, size_t right_feature_stride,
+    Left left, size_t left_row_stride, size_t left_feature_stride,
+    Right right, size_t right_row_stride, size_t right_feature_stride,
     uint width, uint lane, Store store) {
     float sums[8][4] = {};
     for (uint k = lane; k < width; k += 16) {
