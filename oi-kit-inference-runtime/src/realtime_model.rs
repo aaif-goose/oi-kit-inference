@@ -250,13 +250,13 @@ fn preflight_realtime_materialization_tasks<B: CheckpointParameterBackend>(
     tasks: &[RealtimeMaterializationTask],
     source: &dyn oi_kit_inference_checkpoint::store::CheckpointSource,
 ) -> Result<(), RealtimeModelContractError> {
+    let components = tasks
+        .iter()
+        .flat_map(RealtimeMaterializationTask::components)
+        .map(|component| (component.requirement().target().as_str(), component))
+        .collect::<BTreeMap<_, _>>();
     for task in tasks {
         let transformed = task.lowering().kind().transforms_payload();
-        let targets = task
-            .components()
-            .iter()
-            .map(|component| component.requirement().target().as_str())
-            .collect::<std::collections::BTreeSet<_>>();
         for component in task.components() {
             for admitted in component.source_provenance() {
                 let actual = source
@@ -273,10 +273,19 @@ fn preflight_realtime_materialization_tasks<B: CheckpointParameterBackend>(
                     });
                 }
             }
-            if let Some(owner) = component.requirement().recipe_owner() {
-                if owner != component.requirement().target() && !targets.contains(owner.as_str()) {
+            if let Some(owner) = component
+                .requirement()
+                .recipe_owner()
+                .filter(|owner| *owner != component.requirement().target())
+            {
+                if !components.get(owner.as_str()).is_some_and(|canonical| {
+                    canonical.requirement().recipe_owner() == Some(owner)
+                        && canonical.recipe() == component.recipe()
+                        && canonical.recipe_output() == component.recipe_output()
+                        && canonical.source_provenance() == component.source_provenance()
+                }) {
                     return Err(RealtimeModelContractError::BindingPlan {
-                        detail: format!("realtime alias owner {:?} is absent", owner.as_str()),
+                        detail: format!("realtime alias lacks an exact recipe owner {owner:?}"),
                     });
                 }
             }
@@ -319,7 +328,20 @@ fn realtime_task_binding_plan(
 ) -> Result<RealtimeTaskBindingPlan, RealtimeModelContractError> {
     let mut pinned = Vec::new();
     let mut units = BTreeMap::<ParameterGroupOwner, Vec<WeightBinding>>::new();
+    let partition = |owner: &ParameterGroupOwner| {
+        matches!(owner, ParameterGroupOwner::ExecutionUnit { .. }).then(|| owner.clone())
+    };
+    let owners = tasks
+        .iter()
+        .flat_map(|task| {
+            let scope = partition(task.owner());
+            task.components()
+                .iter()
+                .map(move |component| (component.requirement().target().as_str(), scope.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
     for task in tasks {
+        let scope = partition(task.owner());
         let destination = match task.owner() {
             ParameterGroupOwner::StaticRole(_)
             | ParameterGroupOwner::StaticAnyOf(_)
@@ -358,9 +380,14 @@ fn realtime_task_binding_plan(
                     }
                 })?;
                 match requirement.recipe_owner() {
-                    Some(owner) if owner != requirement.target() => {
+                    Some(owner)
+                        if owner != requirement.target()
+                            && owners.get(owner.as_str()) == Some(&scope) =>
+                    {
                         WeightBinding::alias(target, owner.as_str(), output.byte_len())
                     }
+                    // Independently resident units materialize their own copy
+                    // of a shared checkpoint source and each charges its bytes.
                     _ => WeightBinding::from_recipe(
                         target,
                         component.recipe().cloned().ok_or_else(|| {
