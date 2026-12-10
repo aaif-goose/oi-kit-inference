@@ -746,6 +746,14 @@ pub trait Config: 'static {
     fn layer_rotary_spec(&self, _layer: usize, dimensions: i32) -> RotarySpec {
         self.rotary_spec(dimensions)
     }
+    /// Prepares the selected layer's rotary frequencies, including checkpoint-owned factors.
+    fn prepared_layer_rotary(
+        &self,
+        layer: usize,
+        dimensions: i32,
+    ) -> Result<oi_kit_inference_nn::PreparedRotarySpec, Error> {
+        self.layer_rotary_spec(layer, dimensions).prepare()
+    }
     /// Whether this decoder stack applies rotary position encoding.
     fn rotary_enabled(&self) -> bool {
         true
@@ -1942,7 +1950,7 @@ impl<B: NeuralBackend> Attention<B> {
                 .transpose()?,
             rotary: config
                 .rotary_enabled()
-                .then(|| B::rotary(config.layer_rotary_spec(layer, head).prepare()?, context))
+                .then(|| B::rotary(config.prepared_layer_rotary(layer, head)?, context))
                 .transpose()?,
             sliding_window: policy
                 .window()

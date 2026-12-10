@@ -473,8 +473,9 @@ fn resolve_family(
             Ok((GgufModelConfig::Nanbeige(args), plan, None))
         }
         GgufArchitecture::Llama | GgufArchitecture::Mistral | GgufArchitecture::Phi3 => {
-            let args = crate::llama::model_args_from_gguf_catalog(checkpoint, &metadata)
+            let mut args = crate::llama::model_args_from_gguf_catalog(checkpoint, &metadata)
                 .map_err(|error| error.to_string())?;
+            crate::llama::checkpoint::retain_rotary_factors(checkpoint, &mut args)?;
             if args.num_hidden_layers as usize > checkpoint.physical_tensor_count() {
                 return Err(format!(
                     "configured layer count {} exceeds the entire {}-tensor GGUF catalog",
