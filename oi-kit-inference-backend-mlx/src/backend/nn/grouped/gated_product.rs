@@ -200,10 +200,7 @@ impl PackedGatedProductGroups {
                             out_features,
                             in_features / quantization.group_size(),
                         ],
-                        if matches!(
-                            quantization,
-                            WeightQuantization::MxFp4 | WeightQuantization::NvFp4
-                        ) {
+                        if quantization.has_byte_scales() {
                             Dtype::Uint8
                         } else {
                             Dtype::Float16

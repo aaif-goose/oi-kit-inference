@@ -342,7 +342,7 @@ impl TopKGroupSelector {
                         config.group_count,
                         config.hidden_size / quantization.group_size(),
                     ],
-                    if quantization == WeightQuantization::MxFp4 {
+                    if quantization.has_byte_scales() {
                         Dtype::Uint8
                     } else {
                         Dtype::Float16
