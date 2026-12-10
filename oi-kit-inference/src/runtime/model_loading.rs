@@ -146,8 +146,9 @@ where
 {
     let external = match plan.drafting() {
         DraftingPlan::External { model, .. } => {
-            let mut preparation = oi_kit_inference_architectures::prepare_external_draft(model)
-                .map_err(LoadedModelLoadError::from)?;
+            let mut preparation =
+                oi_kit_inference_architectures::prepare_external_draft_for_target(model, &artifact)
+                    .map_err(LoadedModelLoadError::from)?;
             let compatibility = prove_draft_tokenizer(tokenizer, &preparation)?;
             if let oi_kit_inference_architectures::ExternalDraftPreparation::Autoregressive(
                 artifact,

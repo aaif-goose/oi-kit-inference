@@ -142,7 +142,7 @@ impl crate::SelectedPreparation {
             })
             .collect::<Result<Vec<_>, oi_kit_inference_core::resources::ResourceDescriptionError>>(
             )?;
-        let model = extension.map(|extension| extension.complete_architecture().model());
+        let model = extension.map(|extension| extension.model());
         let (mut execution_topology, missing) = if matches!(model, Some(Model::MlaMoe(_))) {
             let parameters = self
                 .execution()

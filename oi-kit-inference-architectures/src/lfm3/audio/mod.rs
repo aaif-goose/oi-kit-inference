@@ -8,8 +8,8 @@ pub use artifact::{ArtifactError, AudioTokens, BindingSource, PreparedAudio, Tex
 mod encoder;
 pub(super) mod gguf;
 pub use gguf::{
-    AdmittedAudioGguf, AudioGgufEncoding, AudioGgufError, AudioGgufSpeechBindings,
-    AudioGgufSpeechSources,
+    backbone_plan as gguf_backbone_plan, projector_plan as gguf_projector_plan, AdmittedAudioGguf,
+    AudioGgufEncoding, AudioGgufError, AudioGgufSpeechBindings, AudioGgufSpeechSources,
 };
 mod language;
 pub use language::{

@@ -146,10 +146,14 @@ pub fn unit_recipes(
     if keys.contains(&gate_up) {
         return Ok(recipes);
     }
+    if let Some(bank) = mlx_split_expert_recipes(store, prefix, &gate_up, &down)? {
+        recipes.extend(bank);
+        return Ok(recipes);
+    }
     if keys.contains(&format!("{prefix}.gate_proj")) && keys.contains(&format!("{prefix}.up_proj"))
     {
         recipes.insert(
-            gate_up,
+            gate_up.clone(),
             DerivedWeightRecipe::Concatenate {
                 axis: 1,
                 inputs: ["gate_proj", "up_proj"]
@@ -163,6 +167,13 @@ pub fn unit_recipes(
                     .collect(),
             },
         );
+        for suffix in ["scales", "biases"] {
+            if let Some(recipe) =
+                split_expert_companion(&keys, prefix, suffix, TensorSelection::Full)
+            {
+                recipes.insert(format!("{gate_up}_{suffix}"), recipe);
+            }
+        }
         return Ok(recipes);
     }
     let mut gate_up_inputs = Vec::new();
@@ -197,6 +208,60 @@ pub fn unit_recipes(
         },
     );
     Ok(recipes)
+}
+
+fn mlx_split_expert_recipes(
+    store: &(impl oi_kit_inference_checkpoint::recipe::ArtifactCatalog + ?Sized),
+    prefix: &str,
+    gate_up: &str,
+    down: &str,
+) -> Result<Option<BTreeMap<String, DerivedWeightRecipe>>, String> {
+    use oi_kit_inference_checkpoint::expert::{
+        gated_product_materialization_recipes, resolve_gated_product_expert_recipes,
+        GatedProductExpertLayoutNames,
+    };
+
+    let root = prefix
+        .strip_suffix(".experts")
+        .ok_or("LFM2 expert root lacks its bank")?;
+    let gate = format!("{root}.switch_mlp.gate_proj.weight");
+    if store.tensor_metadata(&gate).is_err() {
+        return Ok(None);
+    }
+    let names = GatedProductExpertLayoutNames {
+        target_gate_up: gate_up.into(),
+        target_down: down.into(),
+        packed_gate_up: gate_up.into(),
+        packed_down: down.into(),
+        separate_gate: gate,
+        separate_up: format!("{root}.switch_mlp.up_proj.weight"),
+        separate_down: format!("{root}.switch_mlp.down_proj.weight"),
+        independent: Vec::new(),
+    };
+    let bank =
+        resolve_gated_product_expert_recipes(store, &names).map_err(|error| error.to_string())?;
+    gated_product_materialization_recipes(store, &bank).map(Some)
+}
+
+fn split_expert_companion(
+    keys: &[String],
+    prefix: &str,
+    suffix: &str,
+    selection: TensorSelection,
+) -> Option<DerivedWeightRecipe> {
+    let inputs = ["gate_proj", "up_proj"]
+        .into_iter()
+        .map(|component| {
+            let key = [
+                format!("{prefix}.{component}.{suffix}"),
+                format!("{prefix}.{component}_{suffix}"),
+            ]
+            .into_iter()
+            .find(|key| keys.contains(key))?;
+            Some(DerivedWeightRecipe::source(key, selection.clone()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(DerivedWeightRecipe::Concatenate { axis: 1, inputs })
 }
 
 /// Returns canonical lazy-loading recipes for one LFM2 routed expert.
@@ -241,6 +306,21 @@ fn expert_recipes_for_bank(
         start: expert,
         end: expert + 1,
     };
+    if let Some(bank) = mlx_split_expert_recipes(store, prefix, &packed_gate_up, &packed_down)? {
+        return bank
+            .into_iter()
+            .map(|(target, recipe)| {
+                let name = target
+                    .rsplit_once('.')
+                    .expect("declared LFM2 bank member")
+                    .1;
+                let recipe = recipe
+                    .select_bounded(store, selection.clone())
+                    .map_err(|error| error.to_string())?;
+                Ok((name.into(), recipe))
+            })
+            .collect();
+    }
     let mut recipes = BTreeMap::new();
     if keys.contains(&packed_gate_up) && keys.contains(&packed_down) {
         for (name, key) in [
@@ -283,25 +363,19 @@ fn expert_recipes_for_bank(
             "down_proj".into(),
             DerivedWeightRecipe::source(packed_down.clone(), selection.clone()),
         );
-        for suffix in ["_scales", "_biases"] {
-            let gate = format!("{prefix}.gate_proj{suffix}");
-            let up = format!("{prefix}.up_proj{suffix}");
-            if keys.contains(&gate) && keys.contains(&up) {
-                recipes.insert(
-                    format!("gate_up_proj{suffix}"),
-                    DerivedWeightRecipe::Concatenate {
-                        axis: 1,
-                        inputs: vec![
-                            DerivedWeightRecipe::source(gate, selection.clone()),
-                            DerivedWeightRecipe::source(up, selection.clone()),
-                        ],
-                    },
-                );
+        for suffix in ["scales", "biases"] {
+            if let Some(recipe) = split_expert_companion(&keys, prefix, suffix, selection.clone()) {
+                recipes.insert(format!("gate_up_proj_{suffix}"), recipe);
             }
-            let down = format!("{packed_down}{suffix}");
-            if keys.contains(&down) {
+            if let Some(down) = [
+                format!("{packed_down}.{suffix}"),
+                format!("{packed_down}_{suffix}"),
+            ]
+            .into_iter()
+            .find(|key| keys.contains(key))
+            {
                 recipes.insert(
-                    format!("down_proj{suffix}"),
+                    format!("down_proj_{suffix}"),
                     DerivedWeightRecipe::source(down, selection.clone()),
                 );
             }
@@ -526,14 +600,7 @@ fn add_safe_moe(
     common: &mut Vec<SafetensorsTensorConstraint>,
     groups: &mut Vec<AlternativeLayoutGroup<SafetensorsTensorConstraint>>,
 ) -> Result<(), String> {
-    // The released router stays floating while expert projections may be encoded.
-    for declaration in parameters
-        .selector
-        .logical_parameters()
-        .map_err(|e| e.to_string())?
-    {
-        common.push(safe(declaration.parameter.id.as_str(), declaration.shape));
-    }
+    add_safe_spec(common, &parameters.selector)?;
     let bank = &parameters.experts;
     let source = bank.packed_parameters().map_err(|e| e.to_string())?;
     let gate_up_shape = source.gate_up().shape.clone();
@@ -579,7 +646,10 @@ fn add_safe_moe(
         let mut discriminators = Vec::new();
         visit_independent_expert_sources(&source, |_, canonical, alias, shape| {
             discriminators.push(canonical.clone());
-            tensors.push(safe(canonical, shape).with_aliases([alias]));
+            // These physical slices feed the declared grouped expert bank.
+            let mut constraint = safe(canonical, shape).with_aliases([alias]);
+            constraint.role = oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput;
+            tensors.push(constraint);
             Ok(())
         })?;
         variants.push(LayoutVariant {
@@ -680,12 +750,27 @@ fn source_matrix_constraints(
     shape: Vec<usize>,
     quantization: Option<WeightQuantization>,
 ) -> Result<Vec<SafetensorsTensorConstraint>, String> {
+    let mlx_alias = if let Some((root, projection)) = name.split_once(".feed_forward.experts.") {
+        matches!(projection, "gate_proj" | "up_proj" | "down_proj")
+            .then(|| format!("{root}.feed_forward.switch_mlp.{projection}.weight"))
+    } else {
+        [
+            (".feed_forward.w1.weight", ".feed_forward.gate_proj.weight"),
+            (".feed_forward.w2.weight", ".feed_forward.down_proj.weight"),
+            (".feed_forward.w3.weight", ".feed_forward.up_proj.weight"),
+        ]
+        .iter()
+        .find_map(|(canonical, stored)| {
+            name.strip_suffix(canonical)
+                .map(|root| format!("{root}{stored}"))
+        })
+    };
     let Some(quantization) = quantization else {
-        return Ok(vec![safe(name, shape)]);
+        return Ok(vec![safe(name, shape).with_aliases(mlx_alias)]);
     };
     oi_kit_inference_checkpoint::schema::matrix_for_packed_words(
         name,
-        Vec::<String>::new(),
+        mlx_alias,
         shape,
         quantization,
         None,

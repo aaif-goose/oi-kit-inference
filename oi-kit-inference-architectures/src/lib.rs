@@ -45,8 +45,8 @@ pub use external_assistant::{
     SelectedExternalAssistantPreparation,
 };
 pub use external_draft::{
-    prepare_execution_plan_draft, prepare_external_draft, ExternalDraftPreparation,
-    PreparedExternalDraft,
+    prepare_execution_plan_draft, prepare_external_draft, prepare_external_draft_for_target,
+    ExternalDraftPreparation, PreparedExternalDraft,
 };
 /// Backend-neutral schedules and recipes for independent expert residency.
 pub use oi_kit_inference_runtime::expert_residency;

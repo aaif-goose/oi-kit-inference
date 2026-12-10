@@ -370,6 +370,10 @@ pub fn model_args_from_config_value(value: &serde_json::Value) -> Result<ModelAr
         LayerSchedule::all_full(layers)
     }
     .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+    let mlx_quantization = value
+        .get("quantization")
+        .or_else(|| value.get("quantization_config"))
+        .filter(|metadata| metadata.get("bits").is_some() && metadata.get("group_size").is_some());
     let mut args = ModelArgs {
         value_output_start: 0,
         local_value_experts: None,
@@ -388,13 +392,17 @@ pub fn model_args_from_config_value(value: &serde_json::Value) -> Result<ModelAr
         retained_scopes: None,
         fp8: value
             .get("quantization_config")
-            .filter(|v| !v.is_null())
+            .filter(|v| !v.is_null() && mlx_quantization.is_none())
             .map(oi_kit_inference_checkpoint::fp8::BlockFp8Metadata::parse)
             .transpose()
             .map_err(ConfigError::Invalid)?,
     };
     args.validate()?;
-    super::formats::normalize_source_formats(&mut args)?;
+    if let Some(quantization) = mlx_quantization {
+        super::formats::normalize_mlx_formats(&mut args, value, quantization)?;
+    } else {
+        super::formats::normalize_source_formats(&mut args)?;
+    }
     Ok(args)
 }
 

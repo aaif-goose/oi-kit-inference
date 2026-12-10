@@ -96,7 +96,7 @@ pub fn gemma4(args: &crate::gemma4::ModelArgs) -> C {
 /// Gemma 4 operators including the configured vision activation.
 pub fn gemma4_family(args: &crate::gemma4::FamilyConfig) -> C {
     let mut requirements = gemma4(&args.text);
-    if let Some(vision) = &args.vision {
+    if let Some(vision) = args.vision.as_ref().filter(|vision| !vision.is_unified()) {
         requirements = requirements.union(if vision.published_gguf {
             C::GELU_APPROXIMATE_F16
         } else {

@@ -3229,7 +3229,7 @@ pub(crate) fn tensor_rank(
 pub(crate) fn validate_extension_contract(
     extension: &PredictionExtensionPlan,
 ) -> Result<(), oi_kit_inference_core::artifact::ArtifactError> {
-    let depth = match (extension.kind(), extension.complete_architecture().model()) {
+    let depth = match (extension.kind(), extension.model()) {
         (PredictionExtensionKind::MlaMoeMtp, SafetensorsModelConfig::MlaMoe(args)) => {
             usize::try_from(args.num_nextn_predict_layers)
         }
@@ -3270,7 +3270,7 @@ pub fn prediction_extension_capability(
     extension: &PredictionExtensionPlan,
 ) -> Result<crate::capability::CapabilityEstimate, oi_kit_inference_core::artifact::ArtifactError> {
     validate_extension_contract(extension)?;
-    match extension.complete_architecture().model() {
+    match extension.model() {
         SafetensorsModelConfig::MlaMoe(args) => crate::capability::mla_moe(args),
         SafetensorsModelConfig::DeepSeekV4(args) => crate::capability::deepseek_v4(args),
         SafetensorsModelConfig::Inkling(args) => crate::capability::inkling(args),
@@ -3333,7 +3333,7 @@ where
         execution_context,
         bindings: PredictionBindingIndex::for_extension(extension, tasks)?,
     };
-    let prepared = match extension.complete_architecture().model() {
+    let prepared = match extension.model() {
         SafetensorsModelConfig::MlaMoe(args) => construction.mla_moe(args),
         SafetensorsModelConfig::DeepSeekV4(args) => construction.deepseek_v4(args),
         SafetensorsModelConfig::Inkling(args) => construction.inkling(args),

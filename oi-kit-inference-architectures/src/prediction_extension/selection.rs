@@ -49,7 +49,7 @@ impl SelectedPredictionParameters {
                 })
                 .collect()
         };
-        let (model, scopes) = match extension.complete_architecture().model() {
+        let (model, scopes) = match extension.model() {
             SafetensorsModelConfig::MlaMoe(args) => {
                 let target = crate::deepseek::mla_moe_with_checkpoint_formats(
                     args,

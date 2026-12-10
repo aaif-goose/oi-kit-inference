@@ -467,15 +467,15 @@ impl ModelArgs {
 
     /// Returns the physical encoding for one canonical parameter identity.
     pub fn weight_quantization_for(&self, weight_name: &str) -> Option<WeightQuantization> {
-        if self.preserves_linear_source(weight_name) {
-            return None;
-        }
         if let Some(config) = self
             .quantized_weight_configs
             .as_ref()
             .and_then(|configs| configs.get(weight_name))
         {
             return Some(*config);
+        }
+        if self.preserves_linear_source(weight_name) {
+            return None;
         }
         let quantization = self.weight_quantization?;
         match &self.quantized_weights {
@@ -494,7 +494,19 @@ pub fn model_args_from_config_reader(reader: impl Read) -> Result<ModelArgs, Con
 /// Normalizes and validates Hugging Face configuration.
 pub fn model_args_from_config_value(config: &Value) -> Result<ModelArgs, ConfigError> {
     let source: ModelArgsSource = serde_json::from_value(config.clone())?;
-    let args = source.normalize()?;
+    let mut args = source.normalize()?;
+    let router_modules = args
+        .layer_schedule
+        .iter()
+        .enumerate()
+        .filter(|(_, policy)| policy.feed_forward == FeedForwardPolicy::SparseMoe)
+        .map(|(layer, _)| format!("model.layers.{layer}.feed_forward.gate"))
+        .collect::<HashSet<_>>();
+    args.quantized_weight_configs =
+        crate::format_references::mlx_weight_overrides(config, |name| {
+            router_modules.contains(name)
+        })
+        .map_err(invalid)?;
     args.validate()?;
     Ok(args)
 }

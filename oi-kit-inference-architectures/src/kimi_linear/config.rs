@@ -421,7 +421,11 @@ impl ModelArgs {
 
 /// Parses and validates one Hugging Face configuration value.
 pub fn model_args_from_config_value(value: &Value) -> Result<ModelArgs, ConfigError> {
-    serde_json::from_value::<Source>(value.clone())?.normalize()
+    let mut args = serde_json::from_value::<Source>(value.clone())?.normalize()?;
+    args.quantized_weight_configs =
+        crate::format_references::mlx_weight_overrides(value, |key| key.starts_with("model."))
+            .map_err(invalid)?;
+    Ok(args)
 }
 
 /// Reads, parses, and validates one Hugging Face configuration stream.

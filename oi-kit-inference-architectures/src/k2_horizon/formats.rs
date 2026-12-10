@@ -1,6 +1,48 @@
 //! Exact family parameter encodings derived from neutral checkpoint metadata.
 use super::{ConfigError, ModelArgs};
-use oi_kit_inference_checkpoint::LinearFormat;
+use oi_kit_inference_checkpoint::{LinearFormat, WeightQuantization};
+
+pub(crate) fn normalize_mlx_formats(
+    args: &mut ModelArgs,
+    config: &serde_json::Value,
+    quantization: &serde_json::Value,
+) -> Result<(), ConfigError> {
+    let default: WeightQuantization = serde_json::from_value(quantization.clone())
+        .map_err(|error| ConfigError::Invalid(error.to_string()))?;
+    default
+        .validate()
+        .map_err(|error| ConfigError::Invalid(error.to_string()))?;
+    let mut overrides = crate::format_references::mlx_weight_overrides(config, |name| {
+        name.starts_with("model.") || matches!(name, "lm_head" | "lm_head.weight")
+    })
+    .map_err(ConfigError::Invalid)?
+    .unwrap_or_default();
+    let source =
+        super::Declaration::new(args.clone()).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+    for parameter in super::source_parameters(&source, super::SourceLayout::Safetensors)
+        .map_err(ConfigError::Invalid)?
+    {
+        if parameter.shape.len() >= 2 {
+            let format = overrides.remove(&parameter.name).unwrap_or(default);
+            args.formats.insert(parameter.name, format.into());
+        }
+    }
+    if !overrides.is_empty() {
+        let unresolved = overrides
+            .into_keys()
+            .collect::<std::collections::BTreeSet<_>>();
+        return Err(ConfigError::Invalid(format!(
+            "K2 MLX overrides name unknown projections: {unresolved:?}"
+        )));
+    }
+    normalize_projected_formats(args, &source, super::SourceLayout::Safetensors)
+        .map_err(ConfigError::Invalid)?;
+    let selected = source
+        .with_formats(args.clone())
+        .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+    *args = selected.args().clone();
+    Ok(())
+}
 
 pub(crate) fn normalize_source_formats(args: &mut ModelArgs) -> Result<(), ConfigError> {
     let source =

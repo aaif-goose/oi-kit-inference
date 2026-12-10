@@ -47,7 +47,14 @@ fn media_projector_plan(
     declaration: &Declaration,
     basename: &str,
 ) -> Result<GgufCheckpointPlan, Error> {
-    let metadata = checkpoint.metadata();
+    media_projector_schema(checkpoint.metadata(), declaration, basename)
+}
+
+pub(in crate::lfm3) fn media_projector_schema(
+    metadata: &std::collections::BTreeMap<String, MetadataValue>,
+    declaration: &Declaration,
+    basename: &str,
+) -> Result<GgufCheckpointPlan, Error> {
     let text = |key| metadata.get(key).and_then(MetadataValue::as_str);
     if text("general.architecture") != Some("clip")
         || text("general.type") != Some("mmproj")

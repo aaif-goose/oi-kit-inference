@@ -608,18 +608,15 @@ pub struct ArtifactArchitecturePlan {
     processor: Option<NormalizedProcessorPlan>,
     gguf_special_token_ids: Option<GgufSpecialTokenIds>,
     prediction_extension: Option<crate::configuration::PredictionExtensionPlan>,
+    deepseek_gguf_draft: Option<std::sync::Arc<crate::deepseek::draft_gguf::AdmittedGgufDraft>>,
+    deepseek_mlx_draft:
+        Option<std::sync::Arc<crate::deepseek::draft_safetensors::AdmittedMlxDraft>>,
     draft_adapter:
         Option<std::sync::Arc<crate::nemotron_labs_diffusion::adapter::AdmittedDraftAdapter>>,
     media_companions: Vec<std::sync::Arc<crate::muse::media_companion::Bf16MediaCompanion>>,
 }
 
 impl ArtifactArchitecturePlan {
-    pub(crate) fn prediction_source(
-        extension: &crate::configuration::PredictionExtensionPlan,
-    ) -> Self {
-        Self::from_safetensors_architecture(extension.complete_architecture().clone())
-    }
-
     pub(crate) fn kimi_declaration(
         &self,
         args: &crate::kimi_linear::ModelArgs,
@@ -908,6 +905,8 @@ impl ArtifactArchitecturePlan {
             processor: None,
             gguf_special_token_ids: None,
             prediction_extension: None,
+            deepseek_gguf_draft: None,
+            deepseek_mlx_draft: None,
             draft_adapter: None,
             media_companions: Vec::new(),
         }
@@ -924,6 +923,8 @@ impl ArtifactArchitecturePlan {
             processor: None,
             gguf_special_token_ids: None,
             prediction_extension: None,
+            deepseek_gguf_draft: None,
+            deepseek_mlx_draft: None,
             draft_adapter: None,
             media_companions: Vec::new(),
         }
@@ -969,6 +970,29 @@ impl ArtifactArchitecturePlan {
         self
     }
 
+    pub(crate) fn with_deepseek_gguf_draft(
+        mut self,
+        draft: crate::deepseek::draft_gguf::AdmittedGgufDraft,
+    ) -> Self {
+        self.validation = Default::default();
+        self.deepseek_gguf_draft = Some(std::sync::Arc::new(draft));
+        self
+    }
+
+    /// The split DeepSeek-V4 GGUF draft admitted with this target, if selected.
+    pub fn deepseek_gguf_draft(&self) -> Option<&crate::deepseek::draft_gguf::AdmittedGgufDraft> {
+        self.deepseek_gguf_draft.as_deref()
+    }
+
+    pub(crate) fn with_deepseek_mlx_draft(
+        mut self,
+        draft: crate::deepseek::draft_safetensors::AdmittedMlxDraft,
+    ) -> Self {
+        self.validation = Default::default();
+        self.deepseek_mlx_draft = Some(std::sync::Arc::new(draft));
+        self
+    }
+
     /// Separates an admitted embedded-prediction artifact from its ordinary target plan.
     pub fn prediction_target_projection(
         &self,
@@ -1007,20 +1031,47 @@ impl ArtifactArchitecturePlan {
         Option<(Self, crate::configuration::PredictionExtensionPlan)>,
         oi_kit_inference_core::artifact::ArtifactError,
     > {
-        let ArtifactFamilyPlan::Safetensors(family) = &self.family else {
-            return Ok(None);
-        };
-        let Some((family, extension)) = family.prediction_target_projection()? else {
-            return Ok(None);
+        let (family, extension) = match &self.family {
+            ArtifactFamilyPlan::Safetensors(family) if self.deepseek_mlx_draft.is_some() => {
+                let draft = self
+                    .deepseek_mlx_draft
+                    .as_ref()
+                    .expect("selected standalone MTP");
+                let extension = crate::configuration::PredictionExtensionPlan::split_deepseek_mlx(
+                    draft.clone(),
+                )?;
+                (ArtifactFamilyPlan::Safetensors(family.clone()), extension)
+            }
+            ArtifactFamilyPlan::Safetensors(family) => {
+                let Some((family, extension)) = family.prediction_target_projection()? else {
+                    return Ok(None);
+                };
+                (ArtifactFamilyPlan::Safetensors(family), extension)
+            }
+            ArtifactFamilyPlan::Gguf(family) => {
+                let Some(draft) = &self.deepseek_gguf_draft else {
+                    return Ok(None);
+                };
+                let extension = crate::configuration::PredictionExtensionPlan::split_deepseek(
+                    family,
+                    draft.clone(),
+                )?;
+                let target = family
+                    .clone()
+                    .with_deepseek_capture(draft.args().target_capture_policy.clone())?;
+                (ArtifactFamilyPlan::Gguf(target), extension)
+            }
         };
         Ok(Some((
             Self {
                 validation: Default::default(),
-                family: ArtifactFamilyPlan::Safetensors(family),
+                family,
                 media_projector: self.media_projector.clone(),
                 processor: self.processor.clone(),
                 gguf_special_token_ids: self.gguf_special_token_ids,
                 prediction_extension: Some(extension.clone()),
+                deepseek_gguf_draft: self.deepseek_gguf_draft.clone(),
+                deepseek_mlx_draft: self.deepseek_mlx_draft.clone(),
                 draft_adapter: self.draft_adapter.clone(),
                 media_companions: self.media_companions.clone(),
             },
@@ -1054,7 +1105,12 @@ impl ArtifactArchitecturePlan {
         match &mut self.family {
             ArtifactFamilyPlan::Safetensors(plan) => {
                 plan.resolve_muse_catalog(tensors, source)?;
-                plan.resolve_packed_expert_catalog(quantization_manifest)?;
+                plan.resolve_deepseek_v3_catalog(tensors)?;
+                plan.resolve_deepseek_v4_catalog(tensors, source)?;
+                plan.resolve_gemma4_catalog(tensors)?;
+                plan.resolve_diffusion_gemma_catalog(tensors, source)?;
+                plan.resolve_qwen_catalog(tensors, source)?;
+                plan.resolve_packed_expert_catalog(tensors, quantization_manifest)?;
                 plan.admit_catalog(tensors)?;
             }
             ArtifactFamilyPlan::Gguf(_) => {
@@ -1261,6 +1317,11 @@ impl ArtifactArchitecturePlan {
                 SafetensorsModelConfig::Muse(config) => Some(
                     crate::external_assistant::ExternalAssistantTargetProfile::Muse(config.clone()),
                 ),
+                SafetensorsModelConfig::Qwen4Exp(config, _) => Some(
+                    crate::external_assistant::ExternalAssistantTargetProfile::FlashNext(
+                        config.configuration().clone(),
+                    ),
+                ),
                 SafetensorsModelConfig::Inkling2Loop(config) => {
                     crate::inkling2_loop::DsparkTargetProfile::publisher(config)
                         .map(crate::external_assistant::ExternalAssistantTargetProfile::Inkling2)
@@ -1275,6 +1336,11 @@ impl ArtifactArchitecturePlan {
                 ),
                 GgufModelConfig::Muse(config) => Some(
                     crate::external_assistant::ExternalAssistantTargetProfile::Muse(config.clone()),
+                ),
+                GgufModelConfig::Qwen4Exp(config) => Some(
+                    crate::external_assistant::ExternalAssistantTargetProfile::FlashNext(
+                        config.text_plan().config().clone(),
+                    ),
                 ),
                 GgufModelConfig::Inkling2Loop(config) => Some(
                     crate::external_assistant::ExternalAssistantTargetProfile::Inkling2(
@@ -1643,6 +1709,7 @@ struct Gemma4VisionSource {
     patch_size: usize,
     #[serde(default = "default_gemma_pooling_kernel_size")]
     pooling_kernel_size: usize,
+    model_patch_size: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1701,6 +1768,7 @@ struct Gemma4VisualPolicy {
     pooling_kernel_size: usize,
     max_soft_tokens: usize,
     min_soft_tokens: Option<usize>,
+    channel_major: bool,
 }
 
 /// Complete Gemma 4 image preprocessing plan.
@@ -1714,6 +1782,8 @@ pub struct Gemma4ImagePlan {
     pub patch_size: usize,
     /// Padded patch count emitted by the backend.
     pub max_patches: usize,
+    /// Unified GGUF patches use channel, row and column order.
+    pub channel_major: bool,
 }
 
 /// One selected and framed Gemma 4 video frame.
@@ -1736,17 +1806,21 @@ pub struct Gemma4VideoPlan {
     pub patch_size: usize,
     /// Padded patch count emitted for every frame.
     pub max_patches: usize,
+    /// Unified GGUF patches use channel, row and column order.
+    pub channel_major: bool,
     /// Ordered selected source frames and timestamp text.
     pub frames: Vec<Gemma4VideoFramePlan>,
 }
 
-/// Backend-executed Gemma 4 log-mel feature policy.
+/// Gemma 4 waveform frame or log-mel feature policy.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Gemma4AudioPlan {
     /// Family framing token IDs.
     pub framing: MediaFraming,
     /// Expected waveform sample rate.
     pub sample_rate: u32,
+    /// Raw samples per decoder position for unified audio.
+    pub waveform_width: Option<usize>,
     /// Analysis frame length in samples.
     pub frame_length: usize,
     /// Analysis hop length in samples.
@@ -1778,6 +1852,7 @@ pub struct Gemma4ProcessorPlan {
     audio_framing: Option<MediaFraming>,
     has_audio: bool,
     unpadded_audio: bool,
+    waveform_width: Option<usize>,
 }
 
 impl Gemma4ProcessorPlan {
@@ -1803,28 +1878,58 @@ impl Gemma4ProcessorPlan {
             .transpose()?
             .unwrap_or_default();
         let image_policy = vision_source.as_ref().map(|vision| Gemma4VisualPolicy {
-            patch_size: image_source.patch_size.unwrap_or(vision.patch_size),
-            pooling_kernel_size: image_source
-                .pooling_kernel_size
-                .unwrap_or(vision.pooling_kernel_size),
+            patch_size: vision
+                .model_patch_size
+                .unwrap_or_else(|| image_source.patch_size.unwrap_or(vision.patch_size)),
+            pooling_kernel_size: if vision.model_patch_size.is_some() {
+                1
+            } else {
+                image_source
+                    .pooling_kernel_size
+                    .unwrap_or(vision.pooling_kernel_size)
+            },
             max_soft_tokens: image_source
                 .max_soft_tokens
                 .unwrap_or(model.vision_soft_tokens_per_image),
             min_soft_tokens: None,
+            channel_major: false,
         });
-        let video_policy = vision_source.as_ref().map(|_| {
+        let video_policy = vision_source.as_ref().map(|vision| {
             (
                 Gemma4VisualPolicy {
-                    patch_size: video_source.patch_size,
-                    pooling_kernel_size: video_source.pooling_kernel_size,
+                    patch_size: vision.model_patch_size.unwrap_or(video_source.patch_size),
+                    pooling_kernel_size: if vision.model_patch_size.is_some() {
+                        1
+                    } else {
+                        video_source.pooling_kernel_size
+                    },
                     max_soft_tokens: video_source.max_soft_tokens,
                     min_soft_tokens: None,
+                    channel_major: false,
                 },
                 video_source.num_frames,
             )
         });
+        let audio = model
+            .audio_config
+            .as_ref()
+            .filter(|value| !crate::gemma4::family::is_media_config_stub(value));
+        let waveform_width = audio
+            .filter(|audio| {
+                crate::gemma4::family::media_config_type(audio) == Some("gemma4_unified_audio")
+            })
+            .map(|audio| {
+                audio
+                    .get("audio_samples_per_token")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|width| usize::try_from(width).ok())
+                    .filter(|&width| width > 0)
+                    .ok_or_else(|| invalid("unified Gemma 4 has no valid waveform width"))
+            })
+            .transpose()?;
         let plan = Self {
             unpadded_audio: false,
+            waveform_width,
             image: image_policy,
             video: video_policy,
             image_framing: optional_framing(
@@ -1837,10 +1942,7 @@ impl Gemma4ProcessorPlan {
                 model.eoa_token_id.or(model.eoa_token_index),
                 "Gemma 4 audio",
             )?,
-            has_audio: model
-                .audio_config
-                .as_ref()
-                .is_some_and(|value| !crate::gemma4::family::is_media_config_stub(value)),
+            has_audio: audio.is_some(),
         };
         plan.validate()?;
         if plan.image.is_none() && !plan.has_audio {
@@ -1864,6 +1966,35 @@ impl Gemma4ProcessorPlan {
         let pooling_kernel_size =
             optional_metadata_usize(projector, "clip.vision.pooling_kernel_size")?
                 .unwrap_or(default_gemma_pooling_kernel_size());
+        let channel_major = crate::gemma4::projector::unified_vision(projector);
+        let effective_patch =
+            |patch: usize, pooling: usize| -> Result<(usize, usize), ProcessorPlanError> {
+                if channel_major {
+                    let group = crate::gemma4::projector::UNIFIED_VISION_PATCH_GROUP as usize;
+                    Ok((
+                        patch
+                            .checked_mul(group)
+                            .ok_or_else(|| invalid("unified Gemma 4 patch size overflows"))?,
+                        1,
+                    ))
+                } else {
+                    Ok((patch, pooling))
+                }
+            };
+        let video_patch = optional_metadata_usize(projector, "clip.vision.video.patch_size")?
+            .unwrap_or(patch_size);
+        let video_pooling =
+            optional_metadata_usize(projector, "clip.vision.video.pooling_kernel_size")?
+                .unwrap_or(pooling_kernel_size);
+        let (patch_size, pooling_kernel_size) = effective_patch(patch_size, pooling_kernel_size)?;
+        let (video_patch, video_pooling) = effective_patch(video_patch, video_pooling)?;
+        let waveform_width = crate::gemma4::projector::unified_audio(projector)
+            .then(|| {
+                optional_metadata_usize(projector, "clip.audio.embedding_length")?
+                    .filter(|&value| value > 0)
+                    .ok_or_else(|| invalid("unified Gemma 4 has no waveform width"))
+            })
+            .transpose()?;
         let max_soft_tokens = optional_metadata_usize(projector, "clip.vision.max_soft_tokens")?
             .unwrap_or(default_gemma_soft_tokens());
         let video_max_soft_tokens =
@@ -1873,24 +2004,22 @@ impl Gemma4ProcessorPlan {
             .unwrap_or(default_gemma_video_frames());
         let plan = Self {
             unpadded_audio: crate::gemma4::projector::published_audio(projector),
+            waveform_width,
             image: has_vision.then_some(Gemma4VisualPolicy {
                 patch_size,
                 pooling_kernel_size,
                 max_soft_tokens,
                 min_soft_tokens: crate::gemma4::projector::published_vision(projector)
                     .then_some(40),
+                channel_major,
             }),
             video: has_vision.then_some((
                 Gemma4VisualPolicy {
-                    patch_size: optional_metadata_usize(projector, "clip.vision.video.patch_size")?
-                        .unwrap_or(patch_size),
-                    pooling_kernel_size: optional_metadata_usize(
-                        projector,
-                        "clip.vision.video.pooling_kernel_size",
-                    )?
-                    .unwrap_or(pooling_kernel_size),
+                    patch_size: video_patch,
+                    pooling_kernel_size: video_pooling,
                     max_soft_tokens: video_max_soft_tokens,
                     min_soft_tokens: None,
+                    channel_major,
                 },
                 video_num_frames,
             )),
@@ -1942,6 +2071,7 @@ impl Gemma4ProcessorPlan {
             transform,
             patch_size: policy.patch_size,
             max_patches,
+            channel_major: policy.channel_major,
         })
     }
 
@@ -1986,6 +2116,7 @@ impl Gemma4ProcessorPlan {
             transform,
             patch_size: policy.patch_size,
             max_patches,
+            channel_major: policy.channel_major,
             frames,
         })
     }
@@ -2001,6 +2132,7 @@ impl Gemma4ProcessorPlan {
         Ok(Gemma4AudioPlan {
             framing,
             sample_rate: 16_000,
+            waveform_width: self.waveform_width,
             frame_length: 320,
             hop_length: 160,
             fft_length: 512,

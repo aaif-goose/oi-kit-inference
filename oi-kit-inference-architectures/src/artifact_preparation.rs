@@ -24,6 +24,8 @@ pub enum PhysicalArtifactPreparation {
         shards: oi_kit_inference_checkpoint::safetensors::SafetensorsShards,
         /// Exact chosen alias and layout resolution.
         resolution: ResolvedCheckpointPlan,
+        /// A logical namespace keeps independent sources with the same physical names disjoint.
+        namespace: Option<&'static str>,
     },
     /// Header-only admission supports cold forecasting but grants no file-opening authority.
     MetadataOnly {
@@ -47,16 +49,21 @@ impl PhysicalArtifactPreparation {
                 catalog,
                 shards,
                 resolution,
+                namespace,
             },
             Self::Safetensors {
                 catalog: selected,
                 shards: selected_shards,
+                namespace: selected_namespace,
                 ..
             },
         ) = (self, other)
         else {
             return false;
         };
+        if namespace != selected_namespace {
+            return false;
+        }
         fn location<'a>(
             shards: &'a oi_kit_inference_checkpoint::safetensors::SafetensorsShards,
             key: &str,
@@ -106,13 +113,25 @@ impl PhysicalArtifactPreparation {
                 catalog,
                 shards,
                 resolution,
-            } => oi_kit_inference_checkpoint::store::open_prepared_safetensors_source(
-                shards.clone(),
-                catalog.clone(),
-                resolution.clone(),
-                cache,
-                prepared_cache,
-            )
+                namespace,
+            } => if let Some(prefix) = namespace {
+                oi_kit_inference_checkpoint::store::open_namespaced_safetensors_source(
+                    shards.clone(),
+                    catalog.clone(),
+                    resolution.clone(),
+                    cache,
+                    prepared_cache,
+                    prefix,
+                )
+            } else {
+                oi_kit_inference_checkpoint::store::open_prepared_safetensors_source(
+                    shards.clone(),
+                    catalog.clone(),
+                    resolution.clone(),
+                    cache,
+                    prepared_cache,
+                )
+            }
             .map_err(Into::into),
             Self::Gguf {
                 checkpoint,
@@ -297,7 +316,7 @@ pub(crate) fn source_declarations(
         match inspection.format() {
             oi_kit_inference_core::ArtifactFormat::SafeTensors => {
                 let target = plan.safetensors_architecture().ok_or_else(|| invalid("SafeTensors artifact omitted its architecture plan".into()))?;
-                let complete = plan.prediction_extension().map(|e| e.complete_architecture()).unwrap_or(target);
+                let complete = plan.prediction_extension().and_then(|e| e.safetensors_source()).unwrap_or(target);
                 let resolution = complete.checkpoint_resolution().ok_or_else(|| invalid("SafeTensors source omitted its admitted checkpoint resolution".into()))?.clone();
                 let target_resolution = target.checkpoint_resolution().ok_or_else(|| invalid("SafeTensors target omitted its admitted checkpoint resolution".into()))?;
                 declarations.roles.insert(ArtifactSourceRole::Target, BTreeMap::from([(PhysicalArtifactId::Primary, target_resolution.source_keys().clone())]));
@@ -317,7 +336,18 @@ pub(crate) fn source_declarations(
                     declarations.roles.insert(ArtifactSourceRole::Vision, BTreeMap::from([(PhysicalArtifactId::Primary, vision)]));
                 }
                 if let Some(extension) = plan.prediction_extension() {
-                    declarations.roles.insert(ArtifactSourceRole::Prediction, BTreeMap::from([(PhysicalArtifactId::Primary, extension.source_keys(target).map_err(|e| invalid(e.to_string()))?)]));
+                    if let Some(draft) = extension.deepseek_mlx() {
+                        draft.verify_configuration().map_err(|error| invalid(error.to_string()))?;
+                        let source = draft.source().clone();
+                        let keys = source.resolution().source_keys().iter().map(|key| {
+                            format!("{}{key}", crate::deepseek::draft_safetensors::NAMESPACE)
+                        }).collect();
+                        let id = PhysicalArtifactId::Companion(crate::deepseek::draft_gguf::artifact_role());
+                        declarations.roles.insert(ArtifactSourceRole::Prediction, BTreeMap::from([(id.clone(), keys)]));
+                        declarations.artifacts.insert(id, source);
+                    } else {
+                        declarations.roles.insert(ArtifactSourceRole::Prediction, BTreeMap::from([(PhysicalArtifactId::Primary, extension.source_keys(target).map_err(|e| invalid(e.to_string()))?)]));
+                    }
                 }
                 let physical = if inspection.metadata_provenance().is_some() {
                     PhysicalArtifactPreparation::MetadataOnly { resolution }
@@ -326,6 +356,7 @@ pub(crate) fn source_declarations(
                         catalog: oi_kit_inference_core::artifact::prepared_safetensors_metadata(inspection.tensors()).map_err(|e| invalid(e.to_string()))?,
                         shards: inspection.safetensors_shards().ok_or_else(|| invalid("SafeTensors artifact has no admitted shards".into()))?.clone(),
                         resolution,
+                        namespace: None,
                     }
                 };
                 declarations.artifacts.insert(PhysicalArtifactId::Primary, physical);
@@ -333,7 +364,24 @@ pub(crate) fn source_declarations(
             oi_kit_inference_core::ArtifactFormat::Gguf => {
                 let primary = plan.gguf_plan().ok_or_else(|| invalid("GGUF artifact omitted its architecture plan".into()))?;
                 let validated = inspection.validated_gguf().ok_or_else(|| invalid("GGUF artifact omitted its validated headers".into()))?;
-                if validated.companions().any(|(role, _)| *role != ArtifactCompanionRole::MediaProjector) { return Err(invalid("GGUF artifact retained an unsupported companion role".into())); }
+                let draft_role = crate::deepseek::draft_gguf::artifact_role();
+                if validated.companions().any(|(role, _)| {
+                    *role != ArtifactCompanionRole::MediaProjector
+                        && (*role != draft_role || plan.deepseek_gguf_draft().is_none())
+                }) {
+                    return Err(invalid("GGUF artifact retained an unsupported companion role".into()));
+                }
+                if let Some(draft) = plan.prediction_extension().and_then(|extension| extension.deepseek_gguf()) {
+                    let source = draft.source_declaration().map_err(invalid)?;
+                    let PhysicalArtifactPreparation::Gguf { checkpoint, mapping, resolution } = &source else {
+                        unreachable!("split V4 draft has a GGUF source");
+                    };
+                    let keys = oi_kit_inference_checkpoint::gguf_store::GgufCatalog::from_resolved_checkpoint(checkpoint, resolution, mapping)
+                        .map_err(|error| invalid(error.to_string()))?.keys().into_iter().collect();
+                    let id = PhysicalArtifactId::Companion(draft_role);
+                    declarations.roles.insert(ArtifactSourceRole::Prediction, BTreeMap::from([(id.clone(), keys)]));
+                    declarations.artifacts.insert(id, source);
+                }
                 let vl = plan.gguf_media_projector().and_then(|projector| match projector.model() {
                     crate::gguf_companion::GgufMediaProjectorConfig::Lfm3Vl { backbone, projector, .. } => Some((backbone.as_ref(), projector.as_ref())),
                     _ => None,
@@ -361,8 +409,14 @@ pub(crate) fn source_declarations(
                 match (plan.gguf_media_projector(), validated.companion(&ArtifactCompanionRole::MediaProjector)) {
                     (Some(projector), Some(companion)) => {
                         let checkpoint = vl.map_or_else(|| companion.checkpoint(), |(_, projector)| projector);
+                        let decoded_projector;
                         let checkpoint = match projector.model() {
                             crate::gguf_companion::GgufMediaProjectorConfig::Inkling2Loop(prepared) => prepared.as_ref(),
+                            crate::gguf_companion::GgufMediaProjectorConfig::Gemma4(_) => {
+                                decoded_projector = crate::gemma4::checkpoint::prepared_mmproj_gguf(checkpoint)
+                                    .map_err(|error| invalid(error.to_string()))?;
+                                &decoded_projector
+                            }
                             _ => checkpoint,
                         };
                         let resolution = oi_kit_inference_checkpoint::validation::resolve_gguf_plan(checkpoint, projector.checkpoint()).map_err(|e| invalid(format!("{e:?}")))?;
@@ -392,6 +446,7 @@ pub(crate) fn source_declarations(
             declarations.roles.insert(ArtifactSourceRole::Component("draft_adapter"), BTreeMap::from([(id.clone(), keys)]));
             declarations.artifacts.insert(id, PhysicalArtifactPreparation::Safetensors {
                 catalog: adapter.catalog.shared_tensors(), shards: adapter.catalog.admitted_shards(), resolution: adapter.resolution.clone(),
+                namespace: None,
             });
         }
         for companion in plan.media_companions() {

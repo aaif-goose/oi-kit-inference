@@ -380,7 +380,12 @@ pub(super) fn model_args_for_attention(
         ));
     }
     let source: ModelArgsSource = serde_json::from_value(config.clone())?;
-    let args = source.normalize(causal)?;
+    let mut args = source.normalize(causal)?;
+    args.quantized_weight_configs =
+        crate::format_references::mlx_weight_overrides(config, |name| {
+            name.starts_with("model.") || matches!(name, "lm_head" | "lm_head.weight")
+        })
+        .map_err(invalid)?;
     args.validate()?;
     Ok(args)
 }

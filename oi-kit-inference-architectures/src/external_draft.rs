@@ -52,6 +52,23 @@ pub fn prepare_external_draft(
         Err(error) => Err(error),
     }
 }
+
+/// Inspects a draft that may borrow a readout from the selected target.
+pub fn prepare_external_draft_for_target(
+    path: impl AsRef<std::path::Path>,
+    target: &ArtifactInspection<ArtifactArchitecturePlan>,
+) -> Result<ExternalDraftPreparation, ArtifactError> {
+    let path = path.as_ref();
+    if target.architecture_plan().model_kind() == crate::ModelKind::Inkling2Loop {
+        let candidate = crate::inkling2_loop::dspark_gguf::open(path)
+            .map_err(ArtifactError::InvalidArtifact)?;
+        if let Some(checkpoint) = candidate {
+            return crate::external_assistant::prepare_inkling2_gguf_sidecar(checkpoint, target)
+                .map(ExternalDraftPreparation::Assistant);
+        }
+    }
+    prepare_external_draft(path)
+}
 /// Exact prepared source and independent-draft selection.
 pub type PreparedAutoregressiveDraft =
     oi_kit_inference_runtime::speculative::PreparedAutoregressiveDraft<PreparedModelSources>;

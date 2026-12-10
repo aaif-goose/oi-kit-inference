@@ -102,6 +102,39 @@ fn expert_source(
     ))
 }
 
+fn mlx_expert_recipes(
+    store: &(impl oi_kit_inference_checkpoint::recipe::ArtifactCatalog + ?Sized),
+    root: &str,
+    gate_up: &str,
+    down: &str,
+    selection: TensorSelection,
+) -> Result<Option<BTreeMap<String, DerivedWeightRecipe>>, String> {
+    use oi_kit_inference_checkpoint::expert::{
+        gated_product_materialization_recipes, GatedProductExpertRecipes,
+        GatedProductExpertStorageLayout,
+    };
+
+    let group = format!("{root}.mlp.switch_mlp");
+    let gate = format!("{group}.gate_proj.weight");
+    if store.source_metadata(&gate).is_err() {
+        return Ok(None);
+    }
+    let bank = GatedProductExpertRecipes {
+        target_gate_up: gate_up.into(),
+        target_down: down.into(),
+        layout: GatedProductExpertStorageLayout::SeparatePacked,
+        gate_up: DerivedWeightRecipe::Concatenate {
+            axis: 1,
+            inputs: vec![
+                DerivedWeightRecipe::source(gate, selection.clone()),
+                DerivedWeightRecipe::source(format!("{group}.up_proj.weight"), selection.clone()),
+            ],
+        },
+        down: DerivedWeightRecipe::source(format!("{group}.down_proj.weight"), selection),
+    };
+    gated_product_materialization_recipes(store, &bank).map(Some)
+}
+
 /// Returns the complete neutral recipe catalog for one Kimi execution unit.
 pub fn unit_recipes(
     store: &(impl oi_kit_inference_checkpoint::recipe::ArtifactCatalog + ?Sized),
@@ -132,12 +165,15 @@ pub fn unit_recipes(
     if let MixerParameters::Kda(spec) = &scope.mixer {
         for declaration in spec.logical_parameters().map_err(|e| e.to_string())? {
             let name = declaration.parameter.id.as_str();
-            if store.source_metadata(name).is_err() {
+            let Some(physical) = physical_names(name)
+                .into_iter()
+                .find(|key| store.source_metadata(key).is_ok())
+            else {
                 continue;
-            }
+            };
             if declaration.parameter.id == spec.a_log.id {
                 let mut recipe = DerivedWeightRecipe::Reshape {
-                    input: Box::new(DerivedWeightRecipe::source(name, TensorSelection::Full)),
+                    input: Box::new(DerivedWeightRecipe::source(physical, TensorSelection::Full)),
                     shape: declaration.shape,
                 };
                 if store.source_backend().map_err(|e| e.to_string())? == WeightStoreBackend::Gguf {
@@ -154,7 +190,10 @@ pub fn unit_recipes(
                 recipes.insert(
                     name.to_owned(),
                     DerivedWeightRecipe::Reshape {
-                        input: Box::new(DerivedWeightRecipe::source(name, TensorSelection::Full)),
+                        input: Box::new(DerivedWeightRecipe::source(
+                            physical,
+                            TensorSelection::Full,
+                        )),
                         shape: declaration.shape,
                     },
                 );
@@ -172,6 +211,11 @@ pub fn unit_recipes(
     let source = bank.packed_parameters().map_err(|e| e.to_string())?;
     let gate_up = source.gate_up().parameter.id.as_str().to_owned();
     let down = source.down().parameter.id.as_str().to_owned();
+    if let Some(experts) = mlx_expert_recipes(store, &root, &gate_up, &down, TensorSelection::Full)?
+    {
+        recipes.extend(experts);
+        return Ok(recipes);
+    }
     if let (Some(gate_up_source), Some(down_source)) =
         (normalized.get(&gate_up), normalized.get(&down))
     {
@@ -284,6 +328,15 @@ fn expert_recipes_for_bank(
         start: expert,
         end: expert + 1,
     };
+    if let Some(experts) = mlx_expert_recipes(
+        store,
+        &format!("model.layers.{layer}"),
+        "gate_up_proj",
+        "down_proj",
+        selection.clone(),
+    )? {
+        return Ok(experts);
+    }
     let mut recipes = BTreeMap::new();
     if let (Some(gate_up), Some(down)) = (
         normalized.get(&packed_gate_up),
@@ -569,6 +622,25 @@ fn add_safe_moe(
         down_shape.clone(),
         down_format.weight_quantization(),
     )?);
+    let mut mlx_tensors = Vec::new();
+    let mut mlx_discriminators = Vec::new();
+    for (name, shape, format) in [
+        ("gate_proj", source.unfused_shape(), gate_up_format),
+        ("up_proj", source.unfused_shape(), gate_up_format),
+        ("down_proj", down_shape, down_format),
+    ] {
+        let key = format!("model.layers.{layer}.mlp.switch_mlp.{name}.weight");
+        mlx_tensors.extend(source_matrix_constraints(
+            &key,
+            shape,
+            format.weight_quantization(),
+        )?);
+        mlx_discriminators.push(key);
+    }
+    for tensor in &mut mlx_tensors {
+        tensor.role = oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput;
+        tensor.linear_companion = None;
+    }
     let mut split_tensors = Vec::new();
     let mut split_discriminators = Vec::new();
     visit_split_expert_sources(&source, |_, name, shape| {
@@ -587,6 +659,11 @@ fn add_safe_moe(
                 id: "packed".into(),
                 tensors: packed_tensors,
                 discriminator_keys: vec![gate_up, down],
+            },
+            LayoutVariant {
+                id: "mlx separate packed".into(),
+                tensors: mlx_tensors,
+                discriminator_keys: mlx_discriminators,
             },
             LayoutVariant {
                 id: "split".into(),
@@ -699,6 +776,21 @@ fn physical_names(canonical: &str) -> Vec<String> {
     let mut names = vec![canonical.to_string()];
     if canonical.contains(".mlp.") {
         names.push(canonical.replace(".mlp.", ".block_sparse_moe."));
+    }
+    for (runtime, mlx) in [
+        (".q_conv1d.weight", ".q_conv.conv.weight"),
+        (".k_conv1d.weight", ".k_conv.conv.weight"),
+        (".v_conv1d.weight", ".v_conv.conv.weight"),
+        (".kv_a_proj_with_mqa.", ".kv_a_proj."),
+        (".kv_a_layernorm.", ".kv_a_norm."),
+        (
+            ".mlp.gate.e_score_correction_bias",
+            ".mlp.e_score_correction_bias",
+        ),
+    ] {
+        if canonical.contains(runtime) {
+            names.push(canonical.replace(runtime, mlx));
+        }
     }
     names.sort();
     names.dedup();

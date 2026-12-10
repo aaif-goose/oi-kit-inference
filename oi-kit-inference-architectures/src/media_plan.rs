@@ -1084,8 +1084,17 @@ pub fn gemma4_input_part<Tensor>(
                 i32::try_from(valid_frames).map_err(|_| CapabilityError::ArithmeticOverflow {
                     operation: "Gemma valid audio frame count",
                 })?;
-            let ingress = crate::gemma4::AudioIngressPartPlan::new(valid_frames_i32, padded_frames)
-                .map_err(|error| unsupported(&args.model_type, error.to_string()))?;
+            let waveform = args
+                .audio
+                .as_ref()
+                .and_then(|config| config.waveform_width())
+                .is_some();
+            let ingress = if waveform {
+                crate::gemma4::AudioIngressPartPlan::for_waveform(valid_frames_i32, padded_frames)
+            } else {
+                crate::gemma4::AudioIngressPartPlan::new(valid_frames_i32, padded_frames)
+            }
+            .map_err(|error| unsupported(&args.model_type, error.to_string()))?;
             let media_shape = gemma4(args, &inspected)?;
             let valid_mask_frames = inspected
                 .audio_mask
@@ -1256,14 +1265,16 @@ fn gemma_audio(
     input: &MediaAdmissionInput,
     architecture: &str,
 ) -> Result<MediaShapePlan, CapabilityError> {
+    let waveform = config.waveform_width();
+    let feature_width = positive(waveform.unwrap_or(128), "Gemma audio frame width")?;
     if input.payload_shape.len() != 3
         || input.payload_shape[0] != 1
-        || input.payload_shape[2] != 128
+        || input.payload_shape[2] != feature_width
     {
         return Err(unsupported(
             architecture,
             format!(
-                "Gemma prepared audio tensor must be [1, frames, 128], got {:?}",
+                "Gemma prepared audio tensor must be [1, frames, {feature_width}], got {:?}",
                 input.payload_shape
             ),
         ));
@@ -1288,6 +1299,22 @@ fn gemma_audio(
                 operation: "Gemma valid audio frame count",
             }
         })?;
+    if waveform.is_some() {
+        let per_frame = checked_add(
+            checked_mul(4, feature_width, "Gemma waveform normalization workspace")?,
+            checked_mul(4, text_hidden, "Gemma waveform projection workspace")?,
+            "Gemma waveform frame workspace",
+        )?;
+        return Ok(MediaShapePlan {
+            capture_media: None,
+            decoder_positions: valid_frames,
+            execution_workspace_scalars: checked_mul(
+                frames,
+                per_frame,
+                "Gemma waveform workspace",
+            )?,
+        });
+    }
     let positions = valid_frames.div_ceil(4);
     let sequence = frames.div_ceil(4);
     let hidden = positive(config.hidden_size, "Gemma audio hidden size")?;
