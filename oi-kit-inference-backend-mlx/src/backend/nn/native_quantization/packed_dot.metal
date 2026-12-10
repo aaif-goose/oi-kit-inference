@@ -32,9 +32,10 @@ inline int4 pair_dots(device const int8_t* codes, device const uchar* w, bool q8
 
 // Parallel lanes divide only the integer subdot. Both paths apply the
 // floating scale once per pair of groups, in the same order.
-template <bool AcrossSimd = false>
+// MLX passes small activation-sum arrays through Metal's constant address space.
+template <bool AcrossSimd = false, typename Sums>
 inline float min_k_block(device const int8_t* codes, float input_scale,
-                         device const int* sums, device const uchar* w,
+                         Sums sums, device const uchar* w,
                          bool fifth_bit, float sum, uint lane = 0) {
     const float scale = packed_half(w) * input_scale;
     const float min_scale = packed_half(w + 2) * input_scale;
