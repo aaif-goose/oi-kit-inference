@@ -627,6 +627,7 @@ pub struct ModelPolicy {
 #[derive(Debug, Clone)]
 pub struct ModelArgs {
     policy: ModelPolicy,
+    pub(crate) mlx_mxfp4: bool,
     prediction: std::sync::Arc<super::mtp::PredictionParameters>,
     pinned: std::sync::Arc<super::text::PinnedParameters>,
     common: std::sync::Arc<Vec<super::text::CommonParameters>>,
@@ -660,6 +661,7 @@ impl ModelArgs {
             .map_err(|e| invalid(e.to_string()))?;
         let configuration = Self {
             policy,
+            mlx_mxfp4: false,
             prediction: std::sync::Arc::new(prediction),
             pinned: std::sync::Arc::new(pinned),
             common: std::sync::Arc::new(common),
@@ -808,7 +810,19 @@ impl ModelArgs {
     }
     /// Parses external HF policy before declaration construction.
     pub fn from_hf_json(bytes: &[u8]) -> Result<Self, ConfigError> {
-        Self::new(ModelPolicy::from_hf_json(bytes)?)
+        let json: serde_json::Value = serde_json::from_slice(bytes)?;
+        let mut policy = ModelPolicy::from_hf_json(bytes)?;
+        let packed = serde_json::json!({"group_size": 32, "bits": 4, "mode": "mxfp4"});
+        if json["quantization"] == packed && json["quantization_config"] == packed {
+            // This conversion retains the target's prediction configuration,
+            // while publishing only the backbone tensors.
+            policy.mtp_config = None;
+            let mut selected =
+                Self::new(policy)?.with_text_formats(Some(WeightQuantization::MxFp4), None)?;
+            selected.mlx_mxfp4 = true;
+            return Ok(selected);
+        }
+        Self::new(policy)
     }
     /// Parses text-only GGUF policy before declaration construction.
     pub fn from_gguf_metadata(
@@ -830,6 +844,7 @@ impl ModelArgs {
         )?;
         Ok(Self {
             policy,
+            mlx_mxfp4: self.mlx_mxfp4,
             prediction: self.prediction.clone(),
             pinned: self.pinned.clone(),
             common: self.common.clone(),
@@ -873,6 +888,7 @@ impl ModelArgs {
             .map_err(|e| invalid(e.to_string()))?;
         let configuration = Self {
             policy,
+            mlx_mxfp4: self.mlx_mxfp4,
             prediction: std::sync::Arc::new(prediction),
             pinned: std::sync::Arc::new(pinned),
             common: std::sync::Arc::new(common),
@@ -907,6 +923,7 @@ impl ModelArgs {
         policy.validate()?;
         Ok(Self {
             policy,
+            mlx_mxfp4: self.mlx_mxfp4,
             prediction: self.prediction.clone(),
             pinned: self.pinned.clone(),
             common: self.common.clone(),
@@ -922,6 +939,7 @@ impl ModelArgs {
         }
         Self {
             policy,
+            mlx_mxfp4: self.mlx_mxfp4,
             prediction: std::sync::Arc::new(super::mtp::PredictionParameters::empty()),
             pinned: self.pinned.clone(),
             common: self.common.clone(),

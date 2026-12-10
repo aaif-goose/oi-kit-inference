@@ -106,10 +106,11 @@ pub(crate) fn prepare_selected_partition<B: GroupedNeuralBackend>(
             boundary,
         )
         .map_err(PreparedExecutionError::architecture)?;
-    let weights = super::super::component::prepare_decoder_component(definition.clone(), source)
-        .and_then(|component| component.select(&local).map_err(Error::from))
-        .and_then(|component| component.select_partition(&partition).map_err(Error::from))
-        .map_err(PreparedExecutionError::architecture)?;
+    let weights =
+        super::super::component::prepare_decoder_component(text, definition.clone(), source)
+            .and_then(|component| component.select(&local).map_err(Error::from))
+            .and_then(|component| component.select_partition(&partition).map_err(Error::from))
+            .map_err(PreparedExecutionError::architecture)?;
     let independent = matches!(
         selected.base().bank_residency(),
         oi_kit_inference_runtime::ParameterBankResidency::IndependentCache(_)

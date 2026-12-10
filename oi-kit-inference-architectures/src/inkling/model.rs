@@ -1486,6 +1486,26 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> In
                 )));
             }
         }
+        // Prefill and decode share cache state, so media rows use the text embedding dtype.
+        let text_dtype = parts
+            .iter()
+            .find_map(|part| match part {
+                PreparedPart::Text { embeddings, .. } => embeddings.element_type(),
+                _ => None,
+            })
+            .or_else(|| {
+                self.static_modules
+                    .embeddings
+                    .as_ref()
+                    .and_then(EmbeddingOperator::output_element_type)
+            });
+        if let Some(dtype) = text_dtype {
+            for value in &mut embeddings {
+                if value.element_type().is_some_and(|source| source != dtype) {
+                    *value = value.cast_float(dtype, context)?;
+                }
+            }
+        }
         let hidden = B::Tensor::concatenate(&embeddings, 1, context)?;
         self.static_modules
             .embedding_norm_mut()?

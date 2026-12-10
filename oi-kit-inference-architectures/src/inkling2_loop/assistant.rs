@@ -41,11 +41,16 @@ pub struct DsparkAssistantGeometry {
     pub(super) vocabulary: usize,
     pub(super) softcap: f32,
     pub(super) layout: ExecutionUnitLayout,
+    pub(crate) mainline: bool,
+    affine_readout: Option<oi_kit_inference_checkpoint::AffineQuantization>,
     shapes: Arc<[ParameterSlot]>,
 }
 
 impl DsparkAssistantGeometry {
     pub(super) fn derived_parameter_bytes(&self) -> Option<u64> {
+        if self.mainline {
+            return Some(0);
+        }
         let columns = u64::try_from(self.draft.markov_rank).ok()?.checked_add(1)?;
         u64::try_from(self.vocabulary)
             .ok()?
@@ -121,11 +126,19 @@ impl DsparkAssistantGeometry {
         let plan = super::draft_plan(config)
             .map_err(Error::other_source)?
             .ok_or_else(|| Error::backend("Inkling 2 has no DSpark sidecar declaration"))?;
-        let text = config.text();
         let draft = config
             .mtp_config
             .clone()
             .expect("draft plan requires configuration");
+        Self::from_plan(config.text(), draft, plan, false)
+    }
+
+    pub(super) fn from_plan(
+        text: &super::Text,
+        draft: Draft,
+        plan: oi_kit_inference_checkpoint::schema::SafetensorsCheckpointPlan,
+        mainline: bool,
+    ) -> Result<Self, Error> {
         let layers = draft.num_hidden_layers;
         let graph = ExecutionGraph::new(
             vec![
@@ -153,7 +166,7 @@ impl DsparkAssistantGeometry {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(Error::from)?;
                 let ordinal = match key.as_str() {
-                    "mask_embed" | "fuse_weight" => 0,
+                    "mask_embed" | "fuse_weight" | "token_embd_norm.weight" => 0,
                     TARGET_HEAD => layers + 2,
                     "norm.weight" => layers + 1,
                     name if name.starts_with("markov_head.") => layers + 1,
@@ -175,6 +188,8 @@ impl DsparkAssistantGeometry {
         Ok(Self {
             draft,
             layout,
+            mainline,
+            affine_readout: None,
             decoder: text.clone(),
             vocabulary: text.unpadded_vocab_size,
             softcap: text.final_logit_softcapping,
@@ -193,6 +208,80 @@ impl DsparkAssistantGeometry {
             .filter(|slot| ordinal.is_none_or(|ordinal| slot.ordinal == ordinal))
             .map(|slot| (slot.key.as_str(), slot.shape.as_slice()));
         DsparkUnit::new(slots, context)
+    }
+
+    pub(crate) fn readout_plan(
+        mut self,
+        config: &serde_json::Value,
+        catalog: &oi_kit_inference_checkpoint::safetensors::SafetensorsMetadataCatalog,
+    ) -> Result<
+        (
+            Self,
+            oi_kit_inference_checkpoint::schema::SafetensorsCheckpointPlan,
+        ),
+        Error,
+    > {
+        use oi_kit_inference_checkpoint::{
+            schema::{
+                CatalogPolicy, SafetensorsCheckpointPlan, SafetensorsTensorConstraint,
+                StoredDtypeConstraint, TensorRole,
+            },
+            AffineQuantization, StoredDtype,
+        };
+        let head_shape = self.head_shape();
+        let members = catalog.tensors();
+        let constraints = if members.contains_key(TARGET_HEAD) {
+            if MLX_READOUT_KEYS
+                .iter()
+                .any(|key| members.contains_key(*key))
+            {
+                return Err(Error::backend("ambiguous Inkling 2 target readout"));
+            }
+            vec![SafetensorsTensorConstraint::required(
+                TARGET_HEAD,
+                head_shape,
+                StoredDtypeConstraint::Exact(StoredDtype::BF16),
+            )]
+        } else {
+            let quantization = config
+                .get("quantization")
+                .or_else(|| config.get("quantization_config"))
+                .ok_or_else(|| {
+                    Error::backend("packed Inkling 2 readout requires MLX quantization")
+                })?;
+            let format: AffineQuantization =
+                serde_json::from_value(quantization.get("lm_head").unwrap_or(quantization).clone())
+                    .map_err(Error::other_source)?;
+            let packed = WeightQuantization::Affine(format)
+                .packed_word_geometry(head_shape[1])
+                .map_err(Error::other_source)?;
+            self.affine_readout = Some(format);
+            let [weight, scales, biases] = MLX_READOUT_KEYS;
+            [
+                (weight, packed.word_columns(), StoredDtype::U32),
+                (scales, packed.group_columns(), StoredDtype::BF16),
+                (biases, packed.group_columns(), StoredDtype::BF16),
+            ]
+            .into_iter()
+            .map(|(key, columns, dtype)| {
+                let mut constraint = SafetensorsTensorConstraint::required(
+                    key,
+                    [head_shape[0], columns],
+                    StoredDtypeConstraint::Exact(dtype),
+                );
+                constraint.role = TensorRole::RecipeInput;
+                constraint
+            })
+            .collect()
+        };
+        let plan = SafetensorsCheckpointPlan::new(
+            "inkling2_loop.dspark.shared_target_readout",
+            constraints,
+            Vec::new(),
+            CatalogPolicy::non_strict(),
+        )
+        .map_err(Error::other_source)?;
+        Ok((self, plan))
     }
 
     pub(crate) fn hidden_size(&self) -> usize {
@@ -349,8 +438,21 @@ impl ExternalAssistantConstruction for Inkling2DsparkAssistant {
 
 impl crate::external_assistant::sealed::Sealed for Inkling2DsparkAssistant {}
 
+/// Retained DSpark parameter declarations and the target readout's source format.
+#[derive(Debug, Clone)]
+pub struct DsparkAssistantDefinition {
+    declarations: AssistantParameterDeclarations,
+    affine_readout: Option<oi_kit_inference_checkpoint::AffineQuantization>,
+}
+
+const MLX_READOUT_KEYS: [&str; 3] = ["lm_head.weight", "lm_head.scales", "lm_head.biases"];
+
+pub(crate) fn is_readout_member(name: &str) -> bool {
+    name == TARGET_HEAD || MLX_READOUT_KEYS.contains(&name)
+}
+
 impl ExternalAssistantArchitecture for Inkling2DsparkAssistant {
-    type ParameterDefinition = AssistantParameterDeclarations;
+    type ParameterDefinition = DsparkAssistantDefinition;
     type ModuleConfig = DsparkAssistantGeometry;
 
     fn memory_topology(
@@ -440,11 +542,14 @@ impl ExternalAssistantArchitecture for Inkling2DsparkAssistant {
     }
 
     fn with_checkpoint_formats(
-        _: &Self::Config,
+        config: &Self::Config,
         _: &Self::ParameterDefinition,
-        _: HashMap<String, WeightQuantization>,
+        formats: HashMap<String, WeightQuantization>,
     ) -> Result<Self::Config, String> {
-        Err("Inkling 2 DSpark uses the publisher SafeTensors sidecar".into())
+        if !formats.is_empty() {
+            return Err("Inkling 2 DSpark requires dense prepared projections".into());
+        }
+        Ok(config.clone())
     }
 
     fn parameter_definition(config: &Self::Config) -> Result<Self::ParameterDefinition, String> {
@@ -485,7 +590,10 @@ impl ExternalAssistantArchitecture for Inkling2DsparkAssistant {
                 )
                 .map_err(|error| error.to_string())?;
         }
-        Ok(definition)
+        Ok(DsparkAssistantDefinition {
+            declarations: definition,
+            affine_readout: config.affine_readout,
+        })
     }
 
     fn selected_parameter_definition(
@@ -498,7 +606,39 @@ impl ExternalAssistantArchitecture for Inkling2DsparkAssistant {
     fn parameter_declarations(
         definition: &Self::ParameterDefinition,
     ) -> &AssistantParameterDeclarations {
-        definition
+        &definition.declarations
+    }
+
+    fn source_recipes(
+        definition: &Self::ParameterDefinition,
+        _catalog: &dyn oi_kit_inference_checkpoint::recipe::RecipeCatalog,
+    ) -> Result<
+        std::collections::BTreeMap<
+            String,
+            oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe,
+        >,
+        String,
+    > {
+        use oi_kit_inference_checkpoint::{
+            recipe::{DerivedWeightRecipe as Recipe, RecipeDtype},
+            store::TensorSelection,
+        };
+        let Some(format) = definition.affine_readout else {
+            return Ok(Default::default());
+        };
+        let decode = Recipe::DecodeAffine {
+            format,
+            operands: Box::new(
+                MLX_READOUT_KEYS.map(|name| Recipe::source(name, TensorSelection::Full)),
+            ),
+        };
+        Ok(std::collections::BTreeMap::from([(
+            TARGET_HEAD.into(),
+            Recipe::Cast {
+                dtype: RecipeDtype::BF16,
+                input: Box::new(decode),
+            },
+        )]))
     }
 }
 
@@ -777,20 +917,25 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
         } else {
             flush_context::<M>(assistant, &mut seed, context)?;
             let ids = M::target_tokens(&[anchor], context)?;
-            let embedding = M::target_operation(
-                target,
-                ExternalPredictionTargetOperation::TokenEmbeddings(&ids),
-                context,
-            )?;
+            let operation = if assistant.config.mainline {
+                ExternalPredictionTargetOperation::RawTokenEmbeddings(&ids)
+            } else {
+                ExternalPredictionTargetOperation::TokenEmbeddings(&ids)
+            };
+            let embedding = M::target_operation(target, operation, context)?;
             let embedding = M::transfer(
                 &embedding,
                 ExternalAssistantTransfer::TargetToDraft,
                 context,
             )?;
             let neural = M::neural_context(context, ExternalAssistantTensorPlacement::Draft);
-            let embedding = embedding
-                .cast_float(oi_kit_inference_nn::TensorElementType::Bf16, neural)
-                .map_err(M::neural_error)?;
+            let embedding = if assistant.config.mainline {
+                embedding
+            } else {
+                embedding
+                    .cast_float(oi_kit_inference_nn::TensorElementType::Bf16, neural)
+                    .map_err(M::neural_error)?
+            };
             Some(
                 assistant
                     .module

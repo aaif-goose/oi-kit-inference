@@ -213,6 +213,20 @@ impl Text {
         rows: usize,
         columns: usize,
     ) -> Result<ExpertProjection, Error> {
+        if let Some(mlx) = &self.mlx {
+            let (weight, encoding) = mlx
+                .experts
+                .get(&(physical, projection.to_owned()))
+                .ok_or_else(|| Error::backend("missing admitted MLX expert projection"))?;
+            return ExpertProjection::new(
+                source,
+                weight.clone(),
+                encoding.clone(),
+                [self.n_routed_experts, rows, columns],
+                projection == "w13",
+            )
+            .map_err(Error::from);
+        }
         let name = self.expert_projection_name(physical, projection);
         let weight = layout.parameter_key(&name)?.into_owned();
         let encoding = match source
@@ -235,7 +249,12 @@ impl Text {
                 scale: format!("{weight}_scale"),
             },
             StoredDtype::F32 | StoredDtype::F16 | StoredDtype::BF16 => {
-                ExpertProjectionEncoding::Dense
+                self.scaled_expert_projections.get(&weight).map_or(
+                    ExpertProjectionEncoding::Dense,
+                    |scale| ExpertProjectionEncoding::DenseScaled {
+                        scale: scale.clone(),
+                    },
+                )
             }
             dtype => {
                 return Err(Error::backend(format!(

@@ -4,7 +4,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use oi_kit_inference_checkpoint::{
     gguf_store::GgufWeightStore,
-    schema::{CatalogPolicy, GgufCheckpointPlan, GgufTensorConstraint, GgufTypeConstraint},
+    schema::{
+        CatalogPolicy, GgufCheckpointPlan, GgufTensorConstraint, GgufTypeConstraint,
+        TensorOperation,
+    },
     store::{PreparedCheckpointSource, SharedCheckpointSource, StoreError},
     validation::{resolve_gguf_plan, CheckpointValidation, ResolvedCheckpointPlan},
 };
@@ -24,11 +27,13 @@ type Metadata = BTreeMap<String, MetadataValue>;
 pub struct GgufDecoderConfig {
     text: Text,
     prepared: Arc<Checkpoint>,
+    layout: DecoderLayout,
 }
 
 impl GgufDecoderConfig {
     pub(crate) fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, GgufArtifactError> {
-        let mut text = admitted_decoder_config(checkpoint.metadata())?;
+        let decoder_layout = decoder_layout(checkpoint.metadata())?;
+        let mut text = admitted_decoder_config(checkpoint.metadata(), decoder_layout)?;
         let gain = checkpoint
             .tensors()
             .map(|tensor| tensor.descriptor())
@@ -67,6 +72,22 @@ impl GgufDecoderConfig {
                 })
             })
             .collect();
+        let names = checkpoint
+            .tensors()
+            .map(|tensor| tensor.descriptor().name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        text.scaled_expert_projections = checkpoint
+            .tensors()
+            .map(|tensor| tensor.descriptor())
+            .filter(|tensor| is_expert_projection(&tensor.name))
+            .filter_map(|tensor| {
+                let scale = format!("{}.scale", tensor.name.trim_end_matches(".weight"));
+                // NVFP4 requires its outer scale. Requantized banks can retain
+                // the same per-expert scale with a different block encoding.
+                (tensor.ggml_type == GgmlType::NvFp4 || names.contains(scale.as_str()))
+                    .then(|| (tensor.name.clone(), scale))
+            })
+            .collect();
         text.packed_expert_projections = checkpoint
             .shards()
             .iter()
@@ -75,8 +96,8 @@ impl GgufDecoderConfig {
                     let tensor = tensor.descriptor();
                     (shard.endian() == Endian::Little
                         && matches!(tensor.ggml_type, GgmlType::IQ4NL | GgmlType::Q8_0)
-                        && (tensor.name.ends_with(".ffn_gate_up_exps.weight")
-                            || tensor.name.ends_with(".ffn_down_exps.weight")))
+                        && is_expert_projection(&tensor.name)
+                        && !text.scaled_expert_projections.contains_key(&tensor.name))
                     .then(|| {
                         (
                             tensor.name.clone(),
@@ -100,7 +121,11 @@ impl GgufDecoderConfig {
             !text.packed_projections.contains_key(&tensor.name)
                 && !text.packed_expert_projections.contains_key(&tensor.name)
         })?);
-        Ok(Self { text, prepared })
+        Ok(Self {
+            text,
+            prepared,
+            layout: decoder_layout,
+        })
     }
 
     pub(crate) fn prepared_checkpoint(&self) -> &Checkpoint {
@@ -111,11 +136,15 @@ impl GgufDecoderConfig {
         &self,
         metadata: &Metadata,
     ) -> Result<GgufCheckpointPlan, CheckpointError> {
-        target_plan(metadata, &self.text)
+        target_plan(metadata, &self.text, self.layout)
     }
 
     pub(crate) fn text(&self) -> &Text {
         &self.text
+    }
+
+    pub(crate) const fn layout(&self) -> DecoderLayout {
+        self.layout
     }
 }
 
@@ -191,11 +220,126 @@ fn is_attention_projection(name: &str) -> bool {
     )
 }
 
-fn admitted_decoder_config(metadata: &Metadata) -> Result<Text, CheckpointError> {
-    if string(metadata, "general.architecture") != Some("inkling2_loop") {
-        return Err(layout("expected the Inkling 2 looped GGUF architecture"));
+fn is_expert_projection(name: &str) -> bool {
+    name.ends_with(".ffn_gate_up_exps.weight") || name.ends_with(".ffn_down_exps.weight")
+}
+
+fn decoder_layout(metadata: &Metadata) -> Result<DecoderLayout, CheckpointError> {
+    match string(metadata, "general.architecture") {
+        Some("inkling2_loop") => Ok(DecoderLayout::Gguf),
+        Some("inkling2") => Ok(DecoderLayout::LegacyGguf),
+        _ => Err(layout("expected the Inkling 2 looped GGUF architecture")),
+    }
+}
+
+fn admitted_decoder_config(
+    metadata: &Metadata,
+    decoder_layout: DecoderLayout,
+) -> Result<Text, CheckpointError> {
+    if decoder_layout == DecoderLayout::LegacyGguf {
+        return decoder_config(&legacy_decoder_metadata(metadata)?);
     }
     decoder_config(metadata)
+}
+
+fn legacy_decoder_metadata(metadata: &Metadata) -> Result<Metadata, CheckpointError> {
+    use crate::decoder::repeated::RepeatedDecoderSchedule;
+
+    let start = integer(metadata, "inkling2.loop.core_start")?;
+    let end = integer(metadata, "inkling2.loop.core_end")?;
+    let passes = integer(metadata, "inkling2.num_loops")?;
+    let logical = integer(metadata, "inkling2.block_count")?;
+    let Some(MetadataArray::Bool(sliding)) = metadata
+        .get("inkling2.attention.sliding_window_pattern")
+        .and_then(MetadataValue::as_array)
+    else {
+        return Err(layout("missing legacy Inkling 2 sliding-window pattern"));
+    };
+    if sliding.len() != logical {
+        return Err(layout(
+            "legacy Inkling 2 sliding-window pattern differs from the visit count",
+        ));
+    }
+    let physical = end
+        .checked_sub(start)
+        .and_then(|length| length.checked_mul(passes.checked_sub(1)?))
+        .and_then(|extra| logical.checked_sub(extra))
+        .ok_or_else(|| layout("invalid legacy Inkling 2 repeat geometry"))?;
+    let schedule = RepeatedDecoderSchedule::new(physical, start..end, passes).map_err(layout)?;
+    let visit_to_layer = schedule
+        .visits()
+        .map(|visit| visit.physical_block)
+        .collect::<Vec<_>>();
+    if visit_to_layer.len() != logical {
+        return Err(layout(
+            "legacy Inkling 2 block count differs from the visit schedule",
+        ));
+    }
+    let mut normalized = metadata
+        .iter()
+        .filter_map(|(name, value)| {
+            name.strip_prefix("inkling2.")
+                .map(|name| (format!("inkling2_loop.{name}"), value.clone()))
+        })
+        .collect::<Metadata>();
+    for (name, value) in [
+        ("block_count", physical),
+        ("loop.start", start),
+        ("loop.end", end),
+        ("loop.count", passes),
+    ] {
+        normalized.insert(
+            format!("inkling2_loop.{name}"),
+            MetadataValue::Uint64(value as u64),
+        );
+    }
+    normalized.insert(
+        "inkling2_loop.loop.varying".into(),
+        MetadataValue::Bool(false),
+    );
+    for name in ["attention.head_count", "attention.head_count_kv"] {
+        let values = integers(metadata, &format!("inkling2.{name}"), logical)?;
+        let projected = fold_legacy_visits(values.into_iter(), &visit_to_layer, physical, name)?;
+        let values = projected.into_iter().map(|value| value as u64).collect();
+        normalized.insert(
+            format!("inkling2_loop.{name}"),
+            MetadataValue::Array(MetadataArray::Uint64(values)),
+        );
+    }
+    let sliding = fold_legacy_visits(
+        sliding.iter().copied(),
+        &visit_to_layer,
+        physical,
+        "sliding-window pattern",
+    )?;
+    normalized.insert(
+        "inkling2_loop.attention.sliding_window_pattern".into(),
+        MetadataValue::Array(MetadataArray::Bool(sliding.into())),
+    );
+    Ok(normalized)
+}
+
+fn fold_legacy_visits<T: Copy + Eq>(
+    values: impl Iterator<Item = T>,
+    visit_to_layer: &[usize],
+    physical: usize,
+    name: &str,
+) -> Result<Vec<T>, CheckpointError> {
+    let mut layers = vec![None; physical];
+    for (&layer, value) in visit_to_layer.iter().zip(values) {
+        if layers[layer]
+            .replace(value)
+            .is_some_and(|earlier| earlier != value)
+        {
+            return Err(layout(format!(
+                "legacy Inkling 2 {name} differs between visits to layer {layer}"
+            )));
+        }
+    }
+    layers
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or_else(|| layout(format!("legacy Inkling 2 {name} omits a physical layer")))
 }
 
 pub(crate) fn prepare_projector(
@@ -216,7 +360,9 @@ fn decode_checkpoint_where(
     let encoded = checkpoint
         .tensors()
         .map(|tensor| tensor.descriptor())
-        .filter(|tensor| matches!(tensor.ggml_type, GgmlType::Q8_0 | GgmlType::IQ4NL))
+        .filter(|tensor| {
+            oi_kit_inference_gguf::BlockDecoder::new(tensor.ggml_type, Endian::Little).is_ok()
+        })
         .filter(|tensor| should_decode(tensor))
         .map(|tensor| tensor.name.clone())
         .collect::<Vec<_>>();
@@ -251,6 +397,7 @@ pub enum GgufArtifactError {
 /// Target and optional projector with retained exact GGUF header resolutions.
 pub struct AdmittedGguf {
     text: Text,
+    layout: DecoderLayout,
     definition: oi_kit_inference_runtime::ComponentDefinition,
     target: (Checkpoint, ResolvedCheckpointPlan),
     projector: Option<((Checkpoint, ResolvedCheckpointPlan), Vision)>,
@@ -284,8 +431,9 @@ impl AdmittedGguf {
         let config = GgufDecoderConfig::from_checkpoint(&target)?;
         let plan = config.checkpoint(target.metadata())?;
         let target = config.prepared_checkpoint().clone();
+        let decoder_layout = config.layout;
         let text = config.text;
-        let definition = super::component::gguf_definition(&text, &plan)?;
+        let definition = super::component::gguf_definition(&text, decoder_layout, &plan)?;
         let width = text.hidden_size;
         let resolution =
             resolve_gguf_plan(&target, &plan).map_err(|validation| GgufArtifactError::Schema {
@@ -308,6 +456,7 @@ impl AdmittedGguf {
             .transpose()?;
         Ok(Self {
             text,
+            layout: decoder_layout,
             definition,
             target: (target, resolution),
             projector,
@@ -343,12 +492,12 @@ impl AdmittedGguf {
         let source = open(self.target, max_cached_readers)?;
         let experts = self
             .text
-            .declare_expert_source(source.as_ref(), DecoderLayout::Gguf)?;
+            .declare_expert_source(source.as_ref(), self.layout)?;
         Ok(PreparedGguf {
             decoder: PreparedDecoder {
                 text: self.text,
                 source,
-                layout: DecoderLayout::Gguf,
+                layout: self.layout,
                 definition: self.definition,
                 experts,
             },
@@ -402,7 +551,10 @@ fn decoder_config(metadata: &Metadata) -> Result<Text, CheckpointError> {
         q8_input_projections: Default::default(),
         packed_projections: Default::default(),
         packed_expert_projections: Default::default(),
+        scaled_expert_projections: Default::default(),
         direct_nvfp4_experts: false,
+        packed_vocabulary: Default::default(),
+        mlx: None,
         model_type: "inkling2_loop_text".into(),
         model_max_length: metadata
             .get("inkling2_loop.context_length")
@@ -468,7 +620,7 @@ fn sliding_pattern(metadata: &Metadata, count: usize) -> Result<&[bool], Checkpo
     }
 }
 
-pub(super) fn decoder_key(name: &str) -> Result<String, oi_kit_inference_nn::Error> {
+pub(super) fn decoder_key(name: &str, legacy: bool) -> Result<String, oi_kit_inference_nn::Error> {
     let missing =
         || oi_kit_inference_nn::Error::backend(format!("no Inkling 2 GGUF tensor for {name}"));
     let name = name.strip_prefix("model.llm.").ok_or_else(missing)?;
@@ -478,6 +630,8 @@ pub(super) fn decoder_key(name: &str) -> Result<String, oi_kit_inference_nn::Err
         "unembed.weight" => "output.weight",
         "norm.weight" => "output_norm.weight",
         "attn_res.output_query" => "output_res_query.weight",
+        "middle_cycle_cross_pass_queries" if legacy => "loop_res_query.weight",
+        "middle_cycle_cross_pass_kv_queries" if legacy => "loop_kv_res_query.weight",
         _ => "",
     };
     if !pinned.is_empty() {
@@ -538,7 +692,10 @@ pub(super) fn decoder_key(name: &str) -> Result<String, oi_kit_inference_nn::Err
                 _ => return Err(missing()),
             };
             let projection = projection.strip_suffix("_weight").ok_or_else(missing)?;
-            return Ok(format!("blk.{layer}.loop_{role}_ctrl_{projection}.weight"));
+            return Ok(format!(
+                "blk.{layer}.{}",
+                controller_slot(role, projection, legacy)
+            ));
         }
     };
     Ok(format!("blk.{layer}.{key}"))
@@ -546,11 +703,35 @@ pub(super) fn decoder_key(name: &str) -> Result<String, oi_kit_inference_nn::Err
 
 /// Builds the published target's tensor constraints from its physical geometry.
 pub fn gguf_target_plan(metadata: &Metadata) -> Result<GgufCheckpointPlan, CheckpointError> {
-    target_plan(metadata, &admitted_decoder_config(metadata)?)
+    let decoder_layout = decoder_layout(metadata)?;
+    target_plan(
+        metadata,
+        &admitted_decoder_config(metadata, decoder_layout)?,
+        decoder_layout,
+    )
 }
 
-fn target_plan(metadata: &Metadata, text: &Text) -> Result<GgufCheckpointPlan, CheckpointError> {
-    let read = |key| integer(metadata, &format!("inkling2_loop.{key}"));
+fn controller_slot(branch: &str, projection: &str, legacy: bool) -> String {
+    if legacy {
+        let branch = match branch {
+            "q" => "attn",
+            "ffn" => "mlp",
+            other => other,
+        };
+        format!("loop_{branch}_{projection}.weight")
+    } else {
+        format!("loop_{branch}_ctrl_{projection}.weight")
+    }
+}
+
+fn target_plan(
+    metadata: &Metadata,
+    text: &Text,
+    decoder_layout: DecoderLayout,
+) -> Result<GgufCheckpointPlan, CheckpointError> {
+    let legacy = decoder_layout == DecoderLayout::LegacyGguf;
+    let prefix = if legacy { "inkling2" } else { "inkling2_loop" };
+    let read = |key| integer(metadata, &format!("{prefix}.{key}"));
     let count = text.num_hidden_layers;
     let schedule = text.schedule()?;
     let full_dim = text.head_dim;
@@ -592,6 +773,12 @@ fn target_plan(metadata: &Metadata, text: &Text) -> Result<GgufCheckpointPlan, C
             &[width],
             Encoding::Dense,
         );
+    }
+    if legacy {
+        let rows = product(2, schedule.repeated_range().len())?;
+        for name in ["loop_res_query.weight", "loop_kv_res_query.weight"] {
+            tensor(&mut tensors, name, &[rows, width], Encoding::Dense);
+        }
     }
     for layer in 0..count {
         let mut add = |name: &str, shape: &[usize], encoding| {
@@ -664,25 +851,27 @@ fn target_plan(metadata: &Metadata, text: &Text) -> Result<GgufCheckpointPlan, C
         add(
             "ffn_gate_up_exps.weight",
             &[experts, product(2, intermediate)?, width],
-            Encoding::Expert,
+            Encoding::Matrix,
         );
         add(
             "ffn_down_exps.weight",
             &[experts, width, intermediate],
-            Encoding::Expert,
+            Encoding::Matrix,
         );
         if schedule.repeated_range().contains(&layer) {
-            add("loop_msg_query.weight", &[4, width], Encoding::Dense);
+            if !legacy {
+                add("loop_msg_query.weight", &[4, width], Encoding::Dense);
+            }
             let input = product(2, width)?;
             for branch in ["q", "k", "v", "ffn"] {
                 add(
-                    &format!("loop_{branch}_ctrl_down.weight"),
+                    &controller_slot(branch, "down", legacy),
                     &[rank, input],
                     Encoding::Dense,
                 );
                 for gate in ["forget", "gain"] {
                     add(
-                        &format!("loop_{branch}_ctrl_{gate}.weight"),
+                        &controller_slot(branch, gate, legacy),
                         &[width, rank],
                         Encoding::Dense,
                     );
@@ -690,7 +879,23 @@ fn target_plan(metadata: &Metadata, text: &Text) -> Result<GgufCheckpointPlan, C
             }
         }
     }
-    finish("inkling2_loop.gguf.target", tensors)
+    for scale in text.scaled_expert_projections.values() {
+        let mut constraint = GgufTensorConstraint::required(
+            scale,
+            [experts],
+            GgufTypeConstraint::Exact(GgmlType::F32),
+        );
+        constraint.role = oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput;
+        tensors.push(constraint);
+    }
+    finish(
+        if legacy {
+            "inkling2.gguf.target"
+        } else {
+            "inkling2_loop.gguf.target"
+        },
+        tensors,
+    )
 }
 
 /// Builds the published vision sidecar's constraints and checks its paired output width.
@@ -891,7 +1096,6 @@ impl Vision {
 enum Encoding {
     Dense,
     Matrix,
-    Expert,
 }
 
 fn tensor(
@@ -900,16 +1104,14 @@ fn tensor(
     shape: &[usize],
     encoding: Encoding,
 ) {
-    use GgmlType::{Bf16, F16, F32, IQ4NL, Q8_0};
-    let allowed = match encoding {
-        Encoding::Dense => vec![F32, F16, Bf16],
-        Encoding::Matrix => vec![F32, F16, Bf16, Q8_0],
-        Encoding::Expert => vec![F32, F16, Bf16, Q8_0, IQ4NL],
+    let operation = match encoding {
+        Encoding::Dense => TensorOperation::Dense,
+        Encoding::Matrix => TensorOperation::Matrix,
     };
     tensors.push(GgufTensorConstraint::required(
         name,
         shape,
-        GgufTypeConstraint::OneOf(allowed),
+        GgufTypeConstraint::OperationClass(operation),
     ));
 }
 

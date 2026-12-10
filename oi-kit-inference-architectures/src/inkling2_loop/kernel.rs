@@ -384,7 +384,7 @@ where
         selected.bank_residency(),
         oi_kit_inference_runtime::ParameterBankResidency::IndependentCache(_)
     );
-    let component = super::component::prepare_decoder_component(definition, source)
+    let component = super::component::prepare_decoder_component(text, definition, source)
         .map_err(PreparedExecutionError::mechanism)?;
     let identity = crate::inkling2_loop::prompt_cache_fingerprint(text);
     let kernel = TextKernel::from_component::<B>(
@@ -779,6 +779,19 @@ impl<T: Tensor> TextKernel<T> {
         ids: &T,
         context: &T::Context,
     ) -> Result<T, Error> {
+        let embedded = self.raw_embeddings(ids, context)?;
+        let gain = self
+            .pinned
+            .embedding
+            .as_ref()
+            .ok_or_else(|| Error::backend("Inkling 2 rank does not own token embedding"))?
+            .get("model.llm.embed_norm.weight")?;
+        let dtype = self.text.arithmetic.activation();
+        let embedded = embedded.cast_float(dtype, context)?;
+        super::forward::norm::<B>(&embedded, gain, self.text.rms_norm_eps, dtype, context)
+    }
+
+    pub(super) fn raw_embeddings(&self, ids: &T, context: &T::Context) -> Result<T, Error> {
         let [batch, tokens] = *ids.shape() else {
             return Err(Error::backend(
                 "Inkling 2 token IDs must have batch and sequence axes",
@@ -790,14 +803,10 @@ impl<T: Tensor> TextKernel<T> {
             .as_ref()
             .ok_or_else(|| Error::backend("Inkling 2 rank does not own token embedding"))?;
         let table = embedding.get("model.llm.embed.weight")?;
-        let gain = embedding.get("model.llm.embed_norm.weight")?;
         let ids = ids.reshape(&[-1], context)?;
-        let embedded = table
+        table
             .take_axis(&ids, 0, context)?
-            .reshape(&[batch, tokens, table.dim(1)], context)?;
-        let dtype = self.text.arithmetic.activation();
-        let embedded = embedded.cast_float(dtype, context)?;
-        super::forward::norm::<B>(&embedded, gain, self.text.rms_norm_eps, dtype, context)
+            .reshape(&[batch, tokens, table.dim(1)], context)
     }
 
     fn build_expert_bank<B: GroupedNeuralBackend<Tensor = T>>(

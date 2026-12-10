@@ -21,6 +21,14 @@ use crate::processor_plan::ArtifactArchitecturePlan;
 
 const GROUP: &str = "decoder";
 
+fn projected_parameter(text: &Text, name: &str) -> Option<DerivedWeightRecipe> {
+    text.mlx
+        .as_ref()
+        .and_then(|mlx| mlx.parameters.get(name))
+        .map(|(_, recipe)| recipe.clone())
+        .or_else(|| text.packed_vocabulary_recipe(name))
+}
+
 impl PreparedDecoder {
     /// Prepares ordinary parameters and canonical expert banks.
     /// Repeated invocations share the same bank bindings.
@@ -52,7 +60,7 @@ impl PreparedDecoder {
             ),
             None => self.source().clone(),
         };
-        prepare_decoder_component(definition, source)
+        prepare_decoder_component(&self.text, definition, source)
     }
 }
 
@@ -76,14 +84,16 @@ fn without_experts(
 }
 
 pub(super) fn prepare_decoder_component(
+    text: &Text,
     definition: Arc<ComponentDefinition>,
     source: SharedCheckpointSource,
 ) -> Result<PreparedComponent<Arc<ComponentDefinition>>, Error> {
     PreparedComponent::prepare(definition.id(), definition.clone(), source, |member| {
-        Ok::<_, Error>(DerivedWeightRecipe::source(
-            member.target(),
-            TensorSelection::Full,
-        ))
+        Ok::<_, Error>(
+            projected_parameter(text, member.target()).unwrap_or_else(|| {
+                DerivedWeightRecipe::source(member.target(), TensorSelection::Full)
+            }),
+        )
     })
 }
 
@@ -111,11 +121,11 @@ impl ArtifactArchitecturePlan {
                 return definition(
                     config.text(),
                     DecoderLayout::Safetensors,
-                    plan.checkpoint()
-                        .common_tensors
-                        .iter()
-                        .filter(|tensor| tensor.key.starts_with("model.llm."))
-                        .map(|tensor| (tensor.key.as_str(), tensor.shape.as_slice())),
+                    decoder_safetensors_slots(
+                        config.text(),
+                        plan.checkpoint(),
+                        &[config.text().vocab_size, config.text().hidden_size],
+                    ),
                     vision,
                 )
                 .map(Some);
@@ -125,7 +135,7 @@ impl ArtifactArchitecturePlan {
             if let GgufModelConfig::Inkling2Loop(config) = plan.model() {
                 return definition(
                     config.text(),
-                    DecoderLayout::Gguf,
+                    config.layout(),
                     plan.checkpoint()
                         .common_tensors
                         .iter()
@@ -180,7 +190,15 @@ pub(crate) fn routed_requirements(
         .ok_or_else(|| Failure::Invalid("missing expert source declaration".into()))?;
     let raw = crate::replicated_text::artifact::target_catalog(inspection)
         .map_err(|error| invalid(&error))?;
-    let vision = if image {
+    let vision = if let Some(mlx) = text.mlx.as_ref().filter(|_| image) {
+        mlx.parameters
+            .iter()
+            .filter(|(key, _)| key.starts_with("model.visual."))
+            .map(|(key, (shape, _))| {
+                ParameterMemberSpec::new(key, shape.as_slice(), MemberSharding::Replicated)
+            })
+            .collect()
+    } else if image {
         let packed = inspection
             .validated_gguf()
             .and_then(|gguf| {
@@ -193,7 +211,9 @@ pub(crate) fn routed_requirements(
             .into_iter()
             .filter(|key| match layout {
                 DecoderLayout::Safetensors => key.starts_with("model.visual."),
-                DecoderLayout::Gguf => key.starts_with("v.") || key.starts_with("mm."),
+                DecoderLayout::Gguf | DecoderLayout::LegacyGguf => {
+                    key.starts_with("v.") || key.starts_with("mm.")
+                }
             })
             .map(|key| {
                 if let Some(spec) = super::gguf::packed_projector_spec(&packed, &key, None, None)
@@ -232,6 +252,8 @@ pub(crate) fn routed_requirements(
         .ok_or(Failure::Ineligible)?;
     let description = component.parameters();
     let mut parameters = Vec::new();
+    let mut recipes = std::collections::BTreeMap::new();
+    let mut outputs = std::collections::BTreeMap::new();
     let expert_keys = experts
         .source_keys()
         .into_iter()
@@ -241,6 +263,68 @@ pub(crate) fn routed_requirements(
             .map_err(|error| invalid(&error))?;
         for member in group.members() {
             let key = member.target();
+            if let Some(recipe) = projected_parameter(text, key) {
+                let output = recipe
+                    .infer(raw.as_ref())
+                    .map_err(|error| invalid(&error))?;
+                if output.shape != member.global_shape() {
+                    return Err(Failure::Invalid(format!(
+                        "MLX projection shape differs for {key}"
+                    )));
+                }
+                let keys = recipe
+                    .source_keys()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let physical = keys
+                    .iter()
+                    .map(|name| {
+                        crate::replicated_text::exact_physical_source(raw.as_ref(), name)
+                            .map_err(|error| invalid(&error))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let parameter = ReplicatedTextParameterRequirement::new(
+                    key,
+                    keys,
+                    physical,
+                    Vec::new(),
+                    Some(
+                        oi_kit_inference_checkpoint::SourceTensorEncoding::RecipeOutput(
+                            output.dtype.clone().into(),
+                        ),
+                    ),
+                    Some(output.shape.clone()),
+                    output.shape.clone(),
+                    oi_kit_inference_checkpoint::LinearFormat::Dense,
+                    if key == "model.llm.embed.weight" {
+                        Role::Embedding
+                    } else {
+                        Role::LinearWeight
+                    },
+                    owner.clone(),
+                    ReplicatedTextParameterPresence::Derived {
+                        recipe: key.to_owned(),
+                    },
+                    ParameterTransformConstraint::None,
+                )
+                .map_err(|error| invalid(&error))?;
+                let parameter = if let Some(config) = image_config.as_ref().filter(|_| {
+                    matches!(group.owner(), ParameterGroupOwner::StaticRole(role) if role == "vision")
+                }) {
+                    let ordinal = config.weight_ordinal(key).map_err(|error| invalid(&error))?;
+                    parameter.with_auxiliary_residency(
+                        oi_kit_inference_runtime::AuxiliaryModuleResidency::independent_sequence("inkling2.vision", ordinal)
+                            .map_err(|error| invalid(&error))?
+                    )
+                } else {
+                    parameter
+                };
+                parameters.push(parameter);
+                recipes.insert(key.to_owned(), recipe);
+                outputs.insert(key.to_owned(), output);
+                continue;
+            }
             let expert = expert_keys.contains(key);
             let catalog: &dyn ArtifactCatalog = if expert { experts } else { raw.as_ref() };
             let metadata = catalog
@@ -354,6 +438,13 @@ pub(crate) fn routed_requirements(
             super::kernel::vision_normalization(inspection).required_operator_capabilities(),
         );
     }
+    let mut seen = std::collections::BTreeSet::new();
+    let shared = recipes
+        .values()
+        .flat_map(|recipe| recipe.source_keys())
+        .filter(|key| !seen.insert(*key))
+        .map(str::to_owned)
+        .collect();
     let requirements = ReplicatedTextRequirements::new(
         "inkling2_loop",
         operators,
@@ -364,6 +455,9 @@ pub(crate) fn routed_requirements(
         state_access,
         parameters,
     )
+    .and_then(|requirements| {
+        requirements.with_derived_recipes_and_shared_sources(recipes, outputs, shared)
+    })
     .and_then(|requirements| {
         requirements
             .with_chunked_prefill(text.arithmetic() == super::DecoderArithmetic::OrderedFloat32)
@@ -388,6 +482,30 @@ pub(crate) fn routed_requirements(
     )
 }
 
+fn decoder_safetensors_slots<'a>(
+    text: &'a Text,
+    plan: &'a oi_kit_inference_checkpoint::schema::SafetensorsCheckpointPlan,
+    vocabulary_shape: &'a [usize; 2],
+) -> Vec<(&'a str, &'a [usize])> {
+    if let Some(mlx) = &text.mlx {
+        return mlx
+            .parameters
+            .iter()
+            .filter(|(key, _)| key.starts_with("model.llm."))
+            .map(|(key, (shape, _))| (key.as_str(), shape.as_slice()))
+            .collect();
+    }
+    plan.common_tensors
+        .iter()
+        .filter(|tensor| tensor.key.starts_with("model.llm."))
+        .map(|tensor| (tensor.key.as_str(), tensor.shape.as_slice()))
+        .chain(
+            text.packed_vocabulary_names()
+                .map(|key| (key, vocabulary_shape.as_slice())),
+        )
+        .collect()
+}
+
 pub(super) fn safetensors_definition(
     text: &Text,
     plan: &oi_kit_inference_checkpoint::schema::SafetensorsCheckpointPlan,
@@ -395,23 +513,24 @@ pub(super) fn safetensors_definition(
     definition(
         text,
         DecoderLayout::Safetensors,
-        plan.common_tensors
-            .iter()
-            .filter(|tensor| tensor.key.starts_with("model.llm."))
-            .map(|tensor| (tensor.key.as_str(), tensor.shape.as_slice())),
+        decoder_safetensors_slots(text, plan, &[text.vocab_size, text.hidden_size]),
         Vec::new(),
     )
 }
 
 pub(super) fn gguf_definition(
     text: &Text,
+    layout: DecoderLayout,
     plan: &oi_kit_inference_checkpoint::schema::GgufCheckpointPlan,
 ) -> Result<ComponentDefinition, Error> {
     definition(
         text,
-        DecoderLayout::Gguf,
+        layout,
         plan.common_tensors
             .iter()
+            .filter(|tensor| {
+                tensor.role != oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput
+            })
             .map(|tensor| (tensor.key.as_str(), tensor.shape.as_slice())),
         Vec::new(),
     )
@@ -445,7 +564,7 @@ fn definition<'a>(
     for (name, shape) in tensors {
         let raw_expert = match checkpoint {
             DecoderLayout::Safetensors => name.contains(".mlp.experts."),
-            DecoderLayout::Gguf => {
+            DecoderLayout::Gguf | DecoderLayout::LegacyGguf => {
                 name.ends_with(".ffn_gate_up_exps.weight")
                     || name.ends_with(".ffn_down_exps.weight")
             }
@@ -663,7 +782,7 @@ fn attention_sharding(layout: DecoderLayout, name: &str) -> MemberSharding {
                 _ => return MemberSharding::Replicated,
             }
         }
-        DecoderLayout::Gguf => {
+        DecoderLayout::Gguf | DecoderLayout::LegacyGguf => {
             let suffix = name.splitn(3, '.').nth(2);
             match suffix {
                 Some(
@@ -697,9 +816,10 @@ fn owner(layout: DecoderLayout, name: &str) -> Result<Owner, Error> {
     };
     let result = match (layout, name) {
         (DecoderLayout::Safetensors, "model.llm.embed.weight" | "model.llm.embed_norm.weight")
-        | (DecoderLayout::Gguf, "token_embd.weight" | "token_embd_norm.weight") => {
-            Some(Owner::Ingress)
-        }
+        | (
+            DecoderLayout::Gguf | DecoderLayout::LegacyGguf,
+            "token_embd.weight" | "token_embd_norm.weight",
+        ) => Some(Owner::Ingress),
         (
             DecoderLayout::Safetensors,
             "model.llm.unembed.weight"
@@ -707,14 +827,17 @@ fn owner(layout: DecoderLayout, name: &str) -> Result<Owner, Error> {
             | "model.llm.attn_res.output_query",
         )
         | (
-            DecoderLayout::Gguf,
+            DecoderLayout::Gguf | DecoderLayout::LegacyGguf,
             "output.weight" | "output_norm.weight" | "output_res_query.weight",
         ) => Some(Owner::Output),
         (
             DecoderLayout::Safetensors,
             "model.llm.middle_cycle_cross_pass_queries"
             | "model.llm.middle_cycle_cross_pass_kv_queries",
-        ) => Some(Owner::LoopMessages),
+        )
+        | (DecoderLayout::LegacyGguf, "loop_res_query.weight" | "loop_kv_res_query.weight") => {
+            Some(Owner::LoopMessages)
+        }
         (DecoderLayout::Safetensors, _) => indexed(name, "model.llm.layers.")
             .or_else(|| {
                 indexed(name, "model.llm.attn_res.attn_queries.")
@@ -722,7 +845,9 @@ fn owner(layout: DecoderLayout, name: &str) -> Result<Owner, Error> {
             })
             .or_else(|| indexed(name, "model.llm.attn_res.mlp_queries."))
             .map(Owner::Block),
-        (DecoderLayout::Gguf, _) => indexed(name, "blk.").map(Owner::Block),
+        (DecoderLayout::Gguf | DecoderLayout::LegacyGguf, _) => {
+            indexed(name, "blk.").map(Owner::Block)
+        }
     };
     result
         .ok_or_else(|| Error::backend(format!("Inkling 2 decoder parameter has no owner: {name}")))

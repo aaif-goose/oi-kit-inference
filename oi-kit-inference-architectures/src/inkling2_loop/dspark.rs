@@ -231,7 +231,8 @@ where
         &mut self,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Option<Vec<B::Tensor>>, Error> {
-        if self.folded_head.is_some()
+        if self.geometry.mainline
+            || self.folded_head.is_some()
             || !B::Tensor::matmul_cast_uses_separate_executor(TensorElementType::F64, context)?
         {
             return Ok(None);
@@ -334,27 +335,31 @@ where
         let window = dim(draft.sliding_window_size)?;
         let mut forward = LayerwisePolicyForward::begin(&mut self.policy, &taps[0], context)
             .map_err(Into::into)?;
-        let stem = acquire(geometry, &mut forward, 0)?;
-        let fusion = stem
-            .weight("fuse_weight")?
-            .cast_float(F32, context)?
-            .softmax_axis(-1, true, context)?
-            .cast_float(BF16, context)?;
-        forward
-            .complete(&fusion, std::iter::empty(), taps.iter())
-            .map_err(Into::into)?;
+        let fusion = if geometry.mainline {
+            None
+        } else {
+            let stem = acquire(geometry, &mut forward, 0)?;
+            let weights = stem
+                .weight("fuse_weight")?
+                .cast_float(F32, context)?
+                .softmax_axis(-1, true, context)?
+                .cast_float(BF16, context)?;
+            forward
+                .complete(&weights, std::iter::empty(), taps.iter())
+                .map_err(Into::into)?;
+            Some(weights)
+        };
         let mut layers = Vec::with_capacity(draft.num_hidden_layers);
         for index in 0..draft.num_hidden_layers {
             let unit = acquire(geometry, &mut forward, index + 1)?;
             let layer = unit.layer(index)?;
-            let mixed = mix::<B>(
-                &taps,
-                &fusion,
-                index,
-                &layer.mix_gain,
-                draft.rms_norm_eps,
-                context,
-            )?;
+            let alpha = match &fusion {
+                Some(weights) => weights.index(&[Index::At(dim(index)?)], context)?,
+                None => unit
+                    .weight(&format!("layers.{index}.ctx_mix.weight"))?
+                    .clone(),
+            };
+            let mixed = mix::<B>(&taps, &alpha, &layer.mix_gain, draft.rms_norm_eps, context)?;
             let projected = kv::<B>(
                 &layer.context,
                 &mixed,
@@ -380,7 +385,8 @@ where
                 .complete(
                     &retained[0],
                     std::iter::once(&retained[1]),
-                    std::iter::once(&fusion)
+                    fusion
+                        .iter()
                         .chain(taps.iter())
                         .chain(prior.into_iter().flatten()),
                 )
@@ -392,10 +398,13 @@ where
             .map(|value| value.index(&[Index::Full, Index::Range(tokens - 1, tokens)], context))
             .collect::<Result<Vec<_>, _>>()?;
         let readout = acquire(geometry, &mut forward, draft.num_hidden_layers + 1)?;
+        let alpha = match &fusion {
+            Some(weights) => weights.index(&[Index::At(dim(draft.num_hidden_layers)?)], context)?,
+            None => readout.weight("markov_head.ctx_mix.weight")?.clone(),
+        };
         let last_context = mix::<B>(
             &last,
-            &fusion,
-            draft.num_hidden_layers,
+            &alpha,
             readout.weight("markov_head.dflare_norm.weight")?,
             draft.rms_norm_eps,
             context,
@@ -404,7 +413,7 @@ where
             .complete(
                 &last_context,
                 std::iter::empty(),
-                last.iter().chain(std::iter::once(&fusion)),
+                last.iter().chain(fusion.iter()),
             )
             .map_err(Into::into)?;
         forward.finish(&last_context).map_err(Into::into)?;
@@ -430,7 +439,7 @@ where
         let rank = dim(draft.markov_rank)?;
         let batch = committed.last_context.dim(0);
         if anchor_embedding.shape() != [batch, 1, width]
-            || anchor_embedding.element_type() != Some(BF16)
+            || !geometry.mainline && anchor_embedding.element_type() != Some(BF16)
             || maximum == 0
             || maximum > self.proposal_capacity()
             || committed.layers.len() != draft.num_hidden_layers
@@ -444,11 +453,27 @@ where
             LayerwisePolicyForward::begin(&mut self.policy, anchor_embedding, context)
                 .map_err(Into::into)?;
         let stem = acquire(geometry, &mut forward, 0)?;
-        let masks = stem
-            .weight("mask_embed")?
-            .reshape(&[1, 1, width], context)?
-            .broadcast_to(&[batch, block - 1, width], context)?;
-        let mut sum = B::Tensor::concatenate(&[anchor_embedding.clone(), masks], 1, context)?;
+        let (anchor, masks) = if geometry.mainline {
+            let anchor = norm::<B>(
+                anchor_embedding,
+                stem.weight("token_embd_norm.weight")?,
+                draft.rms_norm_eps,
+                BF16,
+                context,
+            )?;
+            let masks = stem.weight("mask_embed")?.expand_dims(0, context)?;
+            (anchor, masks)
+        } else {
+            (
+                anchor_embedding.clone(),
+                stem.weight("mask_embed")?
+                    .reshape(&[1, 1, width], context)?,
+            )
+        };
+        let masks = masks
+            .broadcast_to(&[batch, block - 1, width], context)?
+            .cast_float(BF16, context)?;
+        let mut sum = B::Tensor::concatenate(&[anchor, masks], 1, context)?;
         forward
             .complete(&sum, std::iter::empty(), std::iter::once(anchor_embedding))
             .map_err(Into::into)?;
@@ -548,7 +573,7 @@ where
                 .cast_float(F32, context)?,
             context,
         )?;
-        let basis = if self.folded_head.is_none() {
+        let basis = if !geometry.mainline && self.folded_head.is_none() {
             Some(head_basis(readout, context)?)
         } else {
             None
@@ -651,16 +676,24 @@ where
             .multiply(&candidate, context)?
             .cast_float(BF16, context)?;
         let state = retained.add(&update, context)?.cast_float(BF16, context)?;
-        let folded_head = self
-            .folded_head
-            .as_ref()
-            .ok_or_else(|| Error::backend("DSpark projected vocabulary is absent"))?;
+        let (correction_weight, correction_bias) = if geometry.mainline {
+            (
+                readout.weight("markov_head.fold.weight")?.clone(),
+                readout.weight("markov_head.fold.bias")?.clone(),
+            )
+        } else {
+            let folded = self
+                .folded_head
+                .as_ref()
+                .ok_or_else(|| Error::backend("DSpark projected vocabulary is absent"))?;
+            (folded.weight.clone(), folded.bias.clone())
+        };
         let correction = project(
             &latent.cast_float(F32, context)?,
-            &folded_head.weight,
+            &correction_weight,
             context,
         )?
-        .add(&folded_head.bias.cast_float(F32, context)?, context)?
+        .add(&correction_bias.cast_float(F32, context)?, context)?
         .cast_float(BF16, context)?;
         let base = proposal
             .base
@@ -683,8 +716,8 @@ where
                     &proposal.base,
                     &proposal.recurrent,
                     previous_ids,
-                    &folded_head.weight,
-                    &folded_head.bias,
+                    &correction_weight,
+                    &correction_bias,
                 ]
                 .into_iter(),
             )
@@ -741,16 +774,17 @@ fn recurrent_columns<T: Tensor>(
 }
 
 fn head_basis<T: Tensor>(readout: &DsparkUnit<T>, context: &T::Context) -> Result<T, Error> {
-    T::concatenate(
-        &[
-            readout.weight("markov_head.hidden_out.weight")?.clone(),
-            readout
-                .weight("markov_head.hidden_out.bias")?
-                .expand_dims(1, context)?,
-        ],
-        1,
-        context,
-    )
+    let weight = readout.weight("markov_head.hidden_out.weight")?;
+    let bias = readout.weight("markov_head.hidden_out.bias")?;
+    let (weight, bias) = if weight.element_type() == bias.element_type() {
+        (weight.clone(), bias.clone())
+    } else {
+        (
+            weight.cast_float(F32, context)?,
+            bias.cast_float(F32, context)?,
+        )
+    };
+    T::concatenate(&[weight, bias.expand_dims(1, context)?], 1, context)
 }
 
 fn head_tiles<T: Tensor>(
@@ -803,15 +837,12 @@ fn check_positions(start: i32, positions: i32, draft: &Draft) -> Result<i32, Err
 
 fn mix<B: NeuralBackend>(
     taps: &[B::Tensor],
-    fusion: &B::Tensor,
-    row: usize,
+    alpha: &B::Tensor,
     gain: &B::Tensor,
     epsilon: f32,
     context: &<B::Tensor as Tensor>::Context,
 ) -> Result<B::Tensor, Error> {
-    let alpha = fusion
-        .index(&[Index::At(dim(row)?)], context)?
-        .cast_float(F32, context)?;
+    let alpha = alpha.cast_float(F32, context)?;
     let initial = B::Tensor::full_f32(0., taps[0].shape(), context)?;
     let value = taps
         .iter()
@@ -879,7 +910,7 @@ fn kv<B: NeuralBackend>(
     )?;
     Ok([
         rotate::<B>(rotary, &keys, start, context)?,
-        view(&project(input, &projection.value, context)?)?,
+        view(&project(input, &projection.value, context)?)?.cast_float(BF16, context)?,
     ])
 }
 
