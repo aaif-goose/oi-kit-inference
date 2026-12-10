@@ -390,7 +390,7 @@ impl Text {
         // admitted layouts store different axis orders.
         let profile = match layout {
             DecoderLayout::Safetensors => profile.transpose(context)?,
-            DecoderLayout::Gguf => profile,
+            DecoderLayout::Gguf | DecoderLayout::LegacyGguf => profile,
         };
         let profile = if self.arithmetic == DecoderArithmetic::OrderedFloat32 {
             profile.cast_float(TensorElementType::F32, context)?

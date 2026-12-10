@@ -128,6 +128,16 @@ pub(in crate::inkling2_loop) fn vision_normalization(
     if let Some(patch) = inspection
         .tensors()
         .get("model.visual.backbone.embeddings.patch_embedding.weight")
+        .or_else(|| {
+            inspection
+                .tensors()
+                .get("vision_tower.backbone.embeddings.patch_embedding.weight")
+        })
+        .or_else(|| {
+            inspection
+                .tensors()
+                .get("model.vision_tower.embeddings.patch_embedding.weight")
+        })
     {
         let dtype = match patch.dtype {
             TensorDtype::Bf16 => Some(TensorElementType::Bf16),
@@ -186,7 +196,9 @@ pub(in crate::inkling2_loop) fn image_config(
                 == super::super::DecoderArithmetic::OrderedFloat32,
         }));
     }
-    let Some((text, DecoderLayout::Gguf)) = plan.inkling2_decoder_geometry() else {
+    let Some((text, DecoderLayout::Gguf | DecoderLayout::LegacyGguf)) =
+        plan.inkling2_decoder_geometry()
+    else {
         return Ok(None);
     };
     let Some(projector) = inspection.validated_gguf().and_then(|gguf| {
@@ -196,7 +208,16 @@ pub(in crate::inkling2_loop) fn image_config(
     };
     let (_, vision) = projector_declaration(projector.checkpoint().metadata(), text.hidden_size)
         .map_err(|error| error.to_string())?;
-    let image_token_id = super::super::default_image_token_id();
+    let tokens = inspection
+        .gguf_checkpoint()
+        .and_then(|checkpoint| checkpoint.metadata().get("tokenizer.ggml.tokens"))
+        .and_then(oi_kit_inference_gguf::MetadataValue::as_strings);
+    let image_token_id = tokens
+        .and_then(|tokens| tokens.iter().position(|token| token == "<|unused_200054|>"))
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_else(super::super::default_image_token_id);
     if image_token_id as usize >= text.unpadded_vocab_size {
         return Err("Inkling 2 image token is outside the admitted GGUF vocabulary".into());
     }
@@ -285,8 +306,9 @@ pub(crate) fn prepare_composite<B: GroupedNeuralBackend>(
         selected.bank_residency(),
         oi_kit_inference_runtime::ParameterBankResidency::IndependentCache(_)
     );
-    let weights = super::super::component::prepare_decoder_component(definition.clone(), source)
-        .map_err(|error| error.to_string())?;
+    let weights =
+        super::super::component::prepare_decoder_component(text, definition.clone(), source)
+            .map_err(|error| error.to_string())?;
     let identity = image.as_ref().map_or_else(
         || prompt_cache_fingerprint(text),
         |image| image.prompt_cache_fingerprint(text),
@@ -444,6 +466,9 @@ where
             ExternalPredictionTargetOperation::TokenEmbeddings(tokens) => {
                 self.normalized_embeddings::<B>(tokens, context).map(Some)
             }
+            ExternalPredictionTargetOperation::RawTokenEmbeddings(tokens) => {
+                self.raw_embeddings(tokens, context).map(Some)
+            }
             _ => Ok(None),
         }
     }
@@ -459,6 +484,7 @@ where
         Ok(matches!(
             operation,
             ExternalPredictionTargetOperation::TokenEmbeddings(_)
+                | ExternalPredictionTargetOperation::RawTokenEmbeddings(_)
         )
         .then_some(normalized))
     }

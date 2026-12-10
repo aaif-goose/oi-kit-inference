@@ -63,11 +63,10 @@ struct AdmittedSource {
 
 impl AdmittedSource {
     fn inspect(
-        path: &Path,
+        catalog: SafetensorsMetadataCatalog,
         role: &'static str,
         plan: SafetensorsCheckpointPlan,
     ) -> Result<Self, SafetensorsError> {
-        let catalog = SafetensorsMetadataCatalog::discover(path)?;
         let resolution = resolve_safetensors_plan(&catalog, &plan)
             .map_err(|validation| SafetensorsError::Schema { role, validation })?;
         Ok(Self {
@@ -107,9 +106,18 @@ impl AdmittedSafetensors {
     pub fn inspect(root: &Path) -> Result<Self, SafetensorsError> {
         let mut config: Config = serde_json::from_reader(open_metadata(root, "config.json")?)
             .map_err(CheckpointError::from)?;
-        let quantization = serde_json::from_reader(open_metadata(root, "hf_quant_config.json")?)
-            .map_err(CheckpointError::from)?;
-        let target = AdmittedSource::inspect(root, "target", target_plan(&config, quantization)?)?;
+        let catalog = SafetensorsMetadataCatalog::discover(root)?;
+        config.resolve_packed_vocabulary(&catalog)?;
+        let plan = match config.resolve_mlx(&catalog)? {
+            Some(plan) => plan,
+            None => {
+                let quantization =
+                    serde_json::from_reader(open_metadata(root, "hf_quant_config.json")?)
+                        .map_err(CheckpointError::from)?;
+                target_plan(&config, quantization)?
+            }
+        };
+        let target = AdmittedSource::inspect(catalog, "target", plan)?;
         config.resolve_decoder_arithmetic(&target.catalog)?;
         Ok(Self {
             text: config.text_config,
@@ -194,6 +202,7 @@ fn open_metadata(root: &Path, member: &str) -> Result<BufReader<File>, Safetenso
 pub(crate) enum DecoderLayout {
     Safetensors,
     Gguf,
+    LegacyGguf,
 }
 
 impl DecoderLayout {
@@ -203,7 +212,10 @@ impl DecoderLayout {
     ) -> Result<std::borrow::Cow<'a, str>, oi_kit_inference_nn::Error> {
         match self {
             Self::Safetensors => Ok(std::borrow::Cow::Borrowed(name)),
-            Self::Gguf => Ok(std::borrow::Cow::Owned(super::gguf::decoder_key(name)?)),
+            Self::Gguf | Self::LegacyGguf => Ok(std::borrow::Cow::Owned(super::gguf::decoder_key(
+                name,
+                self == Self::LegacyGguf,
+            )?)),
         }
     }
 }
@@ -235,9 +247,16 @@ pub(crate) const EXPERT_SOURCE_ROLE: &str = "inkling2_loop.experts";
 pub(crate) fn safetensors_source_keys(
     keys: &BTreeSet<String>,
 ) -> (BTreeSet<String>, BTreeSet<String>) {
-    keys.iter()
-        .cloned()
-        .partition(|name| name.starts_with("model.llm."))
+    keys.iter().cloned().partition(|name| {
+        name.starts_with("model.llm.")
+            || name.starts_with("model.layers.")
+            || name.starts_with("model.language_model.")
+            || matches!(
+                name.as_str(),
+                "model.embed_norm.weight" | "model.norm.weight" | "model.final_input.query"
+            )
+            || super::packed_vocabulary::is_packed_vocabulary_source(name)
+    })
 }
 
 impl crate::processor_plan::ArtifactArchitecturePlan {
@@ -252,7 +271,7 @@ impl crate::processor_plan::ArtifactArchitecturePlan {
                 Some((config.text(), DecoderLayout::Safetensors))
             }
             (_, Some(GgufModelConfig::Inkling2Loop(config))) => {
-                Some((config.text(), DecoderLayout::Gguf))
+                Some((config.text(), config.layout()))
             }
             _ => None,
         }

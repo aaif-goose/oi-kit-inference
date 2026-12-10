@@ -3,17 +3,18 @@
 use std::collections::{BTreeMap, HashMap};
 
 use oi_kit_inference_checkpoint::{
-    recipe::{DerivedWeightRecipe, RecipeCatalog},
+    recipe::{DerivedWeightRecipe, RecipeCatalog, RecipeDtype},
     schema::{
         AlternativeLayoutGroup, CatalogPolicy, GgufCheckpointPlan, GgufTensorConstraint,
-        GgufTypeConstraint, LayoutVariant, SafetensorsCheckpointPlan, SafetensorsTensorConstraint,
-        StoredDtypeConstraint, TensorOperation,
+        GgufTypeConstraint, LayoutVariant, LinearCompanionKind, SafetensorsCheckpointPlan,
+        SafetensorsTensorConstraint, StoredDtypeConstraint, TensorOperation, TensorRole,
     },
     store::TensorSelection,
-    WeightQuantization,
+    LinearFormat, StoredDtype, WeightQuantization,
 };
 
 use super::{FeedForwardPolicy, ModelArgs};
+pub(crate) mod mlx;
 
 /// Derives an Inkling configuration whose text matrix formats reflect
 /// load-time quantization instead of checkpoint-specific selections.
@@ -49,6 +50,50 @@ pub fn with_checkpoint_formats(
     args.with_text_formats(None, (!formats.is_empty()).then_some(formats))
         .and_then(|target| target.with_media_formats(audio, vision))
         .map_err(|e| e.to_string())
+}
+
+/// Selects the official NVFP4 routed expert layout from its physical catalog.
+pub(crate) fn resolve_safetensors_formats(
+    args: &ModelArgs,
+    catalog: &impl RecipeCatalog,
+    nvfp4_manifest: bool,
+) -> Result<ModelArgs, String> {
+    if args.mlx_mxfp4 {
+        return Ok(args.clone());
+    }
+    let mut formats = HashMap::new();
+    for (layer, parameters) in args.sparse_layers() {
+        let declared = parameters
+            .routed
+            .packed_parameters()
+            .map_err(|error| error.to_string())?;
+        for (physical, parameter) in [
+            ("w13_weight", declared.gate_up()),
+            ("w2_weight", declared.down()),
+        ] {
+            let key = format!("model.llm.layers.{layer}.mlp.experts.{physical}");
+            if catalog
+                .tensor_metadata(&key)
+                .is_ok_and(|tensor| tensor.stored_dtype == StoredDtype::U8)
+            {
+                formats.insert(
+                    parameter.parameter.id.to_string(),
+                    WeightQuantization::NvFp4,
+                );
+            } else if nvfp4_manifest {
+                return Err(format!(
+                    "Inkling NVFP4 is missing the packed expert bank {key}"
+                ));
+            }
+        }
+    }
+    if formats.is_empty() {
+        return Ok(args.clone());
+    }
+    if !nvfp4_manifest {
+        return Err("Inkling NVFP4 requires its hf_quant_config.json declaration".into());
+    }
+    with_checkpoint_formats(args, formats)
 }
 
 /// Canonical target and released source identity.
@@ -249,12 +294,21 @@ fn project_dense_source_matrices(
 /// Builds the complete released SafeTensors catalog, including native media
 /// towers and embedded prediction depths.
 pub fn safetensors_plan(args: &ModelArgs) -> Result<SafetensorsCheckpointPlan, String> {
+    if args.mlx_mxfp4 {
+        return mlx::plan(args);
+    }
     let text = &args.text_config;
     if text.weight_quantization.is_some()
         || text
             .quantized_weight_configs
             .as_ref()
-            .is_some_and(|formats| !formats.is_empty())
+            .is_some_and(|formats| {
+                formats.iter().any(|(name, format)| {
+                    *format != WeightQuantization::NvFp4
+                        || !(name.ends_with(".moe.experts.gate_up_proj")
+                            || name.ends_with(".moe.experts.down_proj"))
+                })
+            })
         || args
             .audio_config
             .as_ref()
@@ -266,7 +320,10 @@ pub fn safetensors_plan(args: &ModelArgs) -> Result<SafetensorsCheckpointPlan, S
             .and_then(|vision| vision.quantized_weight_configs.as_ref())
             .is_some_and(|formats| !formats.is_empty())
     {
-        return Err("Inkling SafeTensors requires floating source weights; select executable quantization through the load request".into());
+        return Err(
+            "Inkling SafeTensors accepts floating weights and the published NVFP4 routed banks"
+                .into(),
+        );
     }
     let layers = dimension(text.num_hidden_layers, "layer count")?;
     let mut common = Vec::new();
@@ -770,14 +827,70 @@ fn add_feed_forward_layout(
                     (source.gate_up, declared.gate_up()),
                     (source.down, declared.down()),
                 ] {
-                    common.push(safe_alias(
-                        format!("{released}.{suffix}"),
-                        parameter.parameter.id.as_str(),
-                        parameter.shape.clone(),
-                    ));
+                    let physical = format!("{released}.{suffix}");
+                    if parameter
+                        .linear_format
+                        .is_some_and(|format| format.encoding() == LinearFormat::NvFp4)
+                    {
+                        add_nvfp4_expert_layout(common, &physical, parameter)?;
+                    } else {
+                        common.push(safe_alias(
+                            physical,
+                            parameter.parameter.id.as_str(),
+                            parameter.shape.clone(),
+                        ));
+                    }
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn add_nvfp4_expert_layout(
+    output: &mut Vec<SafetensorsTensorConstraint>,
+    physical: &str,
+    parameter: &oi_kit_inference_nn::LogicalParameterDeclaration<'_>,
+) -> Result<(), String> {
+    let &[experts, rows, columns] = parameter.shape.as_slice() else {
+        return Err(format!("invalid NVFP4 expert bank geometry for {physical}"));
+    };
+    let format = oi_kit_inference_checkpoint::nvfp4::NvFp4MatrixFormat::new(rows, columns, 1)
+        .map_err(|error| error.to_string())?;
+    let add = |name, shape, dtype| {
+        SafetensorsTensorConstraint::required(name, shape, StoredDtypeConstraint::Exact(dtype))
+    };
+    output.push(
+        add(
+            physical.into(),
+            vec![experts, rows, format.packed_shape()[1]],
+            StoredDtype::U8,
+        )
+        .with_linear_format(LinearFormat::NvFp4),
+    );
+    output.push(
+        add(
+            format!("{physical}.scale"),
+            vec![experts, rows, format.block_scale_shape()[1]],
+            StoredDtype::F8E4M3,
+        )
+        .linear_companion(physical, LinearCompanionKind::Scale),
+    );
+    output.push(
+        add(
+            format!("{physical}.scale2"),
+            vec![experts],
+            StoredDtype::F32,
+        )
+        .linear_companion(physical, LinearCompanionKind::GlobalScale),
+    );
+    for (suffix, shape, dtype) in [
+        ("input_amax", vec![1], StoredDtype::BF16),
+        ("original_shape", vec![3], StoredDtype::I64),
+    ] {
+        let mut metadata = add(format!("{physical}.{suffix}"), shape, dtype);
+        metadata.role = TensorRole::ArtifactMetadata;
+        output.push(metadata);
     }
     Ok(())
 }
@@ -971,6 +1084,9 @@ pub fn safetensors_recipes<C: RecipeCatalog + ?Sized>(
     args: &ModelArgs,
     catalog: &C,
 ) -> Result<BTreeMap<String, DerivedWeightRecipe>, String> {
+    if args.mlx_mxfp4 {
+        return mlx::recipes(args, catalog);
+    }
     let mut recipes = BTreeMap::new();
     for alias in safetensors_aliases(args)? {
         if has_tensor(catalog, &alias.source) {
@@ -1337,6 +1453,30 @@ fn add_expert_recipes<C: RecipeCatalog + ?Sized>(
             .packed_parameters()
             .map_err(|error| error.to_string())?;
         let gate_up = declared.gate_up();
+        let packed = |parameter: &oi_kit_inference_nn::LogicalParameterDeclaration<'_>| {
+            parameter
+                .linear_format
+                .is_some_and(|format| format.encoding() == LinearFormat::NvFp4)
+        };
+        if packed(declared.down()) {
+            add_nvfp4_expert_recipes(
+                catalog,
+                &format!("{released}.{}", source.down),
+                declared.down(),
+                false,
+                recipes,
+            )?;
+        }
+        if packed(gate_up) {
+            add_nvfp4_expert_recipes(
+                catalog,
+                &format!("{released}.{}", source.gate_up),
+                gate_up,
+                true,
+                recipes,
+            )?;
+            continue;
+        }
         let bank_root = gate_up
             .parameter
             .id
@@ -1371,6 +1511,63 @@ fn add_expert_recipes<C: RecipeCatalog + ?Sized>(
             );
         }
     }
+    Ok(())
+}
+
+fn add_nvfp4_expert_recipes(
+    catalog: &(impl RecipeCatalog + ?Sized),
+    physical: &str,
+    parameter: &oi_kit_inference_nn::LogicalParameterDeclaration<'_>,
+    interleaved: bool,
+    recipes: &mut BTreeMap<String, DerivedWeightRecipe>,
+) -> Result<(), String> {
+    let &[experts, rows, columns] = parameter.shape.as_slice() else {
+        return Err(format!("invalid NVFP4 expert bank geometry for {physical}"));
+    };
+    let format = parameter
+        .linear_format
+        .ok_or("missing NVFP4 expert format")?;
+    let block = format.scale().ok_or("missing NVFP4 block scales")?;
+    let global = format.global_scale().ok_or("missing NVFP4 global scale")?;
+    let view = |key: &str, physical_columns, logical_columns, dtype| {
+        let input = if interleaved {
+            DerivedWeightRecipe::Concatenate {
+                axis: 1,
+                inputs: interleaved_recipes(catalog, key, &[experts, rows, physical_columns], 1)?
+                    .into(),
+            }
+        } else {
+            DerivedWeightRecipe::source(key, TensorSelection::Full)
+        };
+        Ok::<_, String>(DerivedWeightRecipe::View {
+            input: Box::new(input),
+            dtype,
+            shape: vec![experts, rows, logical_columns],
+        })
+    };
+    recipes.insert(
+        parameter.parameter.id.to_string(),
+        view(physical, columns / 2, columns / 8, RecipeDtype::U32)?,
+    );
+    recipes.insert(
+        block.id.to_string(),
+        view(
+            &format!("{physical}.scale"),
+            columns / 16,
+            columns / 16,
+            RecipeDtype::U8,
+        )?,
+    );
+    let scale = DerivedWeightRecipe::source(format!("{physical}.scale2"), TensorSelection::Full);
+    let scale = if interleaved {
+        DerivedWeightRecipe::Stack {
+            axis: 1,
+            inputs: vec![scale.clone(), scale],
+        }
+    } else {
+        scale
+    };
+    recipes.insert(global.id.to_string(), scale);
     Ok(())
 }
 

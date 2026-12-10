@@ -3,7 +3,9 @@
 mod artifact;
 pub(crate) use artifact::{safetensors_source_keys, DECODER_SOURCE_ROLE, EXPERT_SOURCE_ROLE};
 pub(crate) use dspark::TARGET_HEAD;
-mod assistant;
+pub(crate) mod assistant;
+pub(crate) mod mlx;
+mod packed_vocabulary;
 pub use artifact::{AdmittedSafetensors, PreparedDecoder, PreparedSafetensors, SafetensorsError};
 pub(crate) use assistant::{decoder_input_capture, FINAL_NORMALIZED_CAPTURE};
 pub use assistant::{
@@ -12,6 +14,7 @@ pub use assistant::{
 };
 mod attention;
 mod dspark;
+pub(crate) mod dspark_gguf;
 pub use dspark::{Dspark, DsparkCommitted, DsparkProposal};
 mod component;
 pub use attention::DecoderAttention;
@@ -77,6 +80,7 @@ pub struct Config {
     text_config: Text,
     vision_config: Vision,
     mtp_config: Option<Draft>,
+    quantization: Option<Value>,
     #[serde(default = "default_image_token_id")]
     image_token_id: u32,
 }
@@ -134,7 +138,13 @@ pub(crate) struct Text {
     packed_expert_projections:
         std::collections::BTreeMap<String, oi_kit_inference_checkpoint::LinearFormat>,
     #[serde(skip)]
+    scaled_expert_projections: std::collections::BTreeMap<String, String>,
+    #[serde(skip)]
     direct_nvfp4_experts: bool,
+    #[serde(skip)]
+    packed_vocabulary: BTreeMap<String, packed_vocabulary::PackedVocabularyMatrix>,
+    #[serde(skip)]
+    mlx: Option<std::sync::Arc<mlx::MlxPlan>>,
 }
 
 /// Decoder activation and reduction policy selected from the admitted
@@ -324,10 +334,13 @@ impl Config {
         catalog: &impl oi_kit_inference_checkpoint::validation::SafetensorsCatalog,
     ) -> Result<(), CheckpointError> {
         let gain = catalog
-            .metadata("model.llm.embed_norm.weight")
+            .metadata(self.text_config.safetensors_embed_norm())
             .map_err(layout)?;
         let text = &mut self.text_config;
         text.arithmetic = DecoderArithmetic::from_gain(&gain.stored_dtype)?;
+        if text.mlx.is_some() {
+            return Ok(());
+        }
         for physical in 0..text.num_hidden_layers {
             for projection in ["w13", "w2"] {
                 let weight = text.expert_projection_name(physical, projection);
@@ -399,6 +412,7 @@ impl Config {
         let mut tensors = Vec::new();
         let mut layouts = Vec::new();
         declare_text(text, experts, &mut tensors, &mut layouts)?;
+        text.apply_packed_vocabulary_schema(&mut tensors)?;
         declare_vision(&self.vision_config, text.hidden_size, &mut tensors)?;
         Ok(SafetensorsCheckpointPlan::new(
             "inkling2_loop.safetensors.target",
@@ -427,6 +441,13 @@ pub(crate) fn draft_plan(
     let Some(draft) = &config.mtp_config else {
         return Ok(None);
     };
+    draft_plan_for(text, draft).map(Some)
+}
+
+fn draft_plan_for(
+    text: &Text,
+    draft: &Draft,
+) -> Result<SafetensorsCheckpointPlan, CheckpointError> {
     let visits = text.schedule()?.logical_count();
     let taps = &draft.target_layer_ids;
     if draft.hidden_size != text.hidden_size
@@ -519,12 +540,12 @@ pub(crate) fn draft_plan(
             &[width, draft.intermediate_size],
         );
     }
-    Ok(Some(SafetensorsCheckpointPlan::new(
+    Ok(SafetensorsCheckpointPlan::new(
         "inkling2_loop.safetensors.dspark",
         tensors,
         vec![],
         CatalogPolicy::strict(),
-    )?))
+    )?)
 }
 
 impl Text {
@@ -598,6 +619,11 @@ impl Text {
         }
     }
 
+    pub(crate) fn safetensors_embed_norm(&self) -> &'static str {
+        self.mlx
+            .as_ref()
+            .map_or("model.llm.embed_norm.weight", |mlx| mlx.embed_norm)
+    }
     pub(crate) const fn arithmetic(&self) -> DecoderArithmetic {
         self.arithmetic
     }
