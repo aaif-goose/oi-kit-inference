@@ -1223,7 +1223,16 @@ fn product_kernel() -> Result<MetalKernel, Exception> {
         concat!(
             "#pragma clang fp contract(off)\n",
             include_str!("ordered_dot_prefetch.metal"),
-            include_str!("ordered_f32_attention_tile.metal")
+            include_str!("ordered_f32_attention_tile.metal"),
+            r#"
+            // MLX may bind small operands in the constant address space.
+            inline device const packed_float4* packed_attention_values(device const float* values) {
+                return reinterpret_cast<device const packed_float4*>(values);
+            }
+            inline constant const packed_float4* packed_attention_values(constant const float* values) {
+                return reinterpret_cast<constant const packed_float4*>(values);
+            }
+            "#
         ),
         true,
         false,
