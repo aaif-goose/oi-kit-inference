@@ -290,6 +290,22 @@ Checked-in verification consists of family-level reference acceptance and a smal
 shared execution-conformance layer. Keep this surface stable and inexpensive to
 maintain. Test count and passing-result volume are not measures of completeness.
 
+### Generated checkpoint coverage
+
+When changing architecture admission, checkpoint formats, quantization,
+published variant support, companion roles or fixture execution, update
+`validation/generated_checkpoints/catalog.json` with the affected coverage.
+Use end-user checkpoints published by the official model publisher, ggml-org,
+Unsloth or mlx-community as provenance. Generate weights and companions
+locally for CI and pin publication evidence in the catalog.
+
+When adding, moving or changing code that can affect generated checkpoint
+cases, update `validation/generated_checkpoints/dependencies.json` as part of
+the same change. Include shared and transitive consumers, including models
+that use a component through a companion. Narrow a rule only when its scope
+is established. When ownership or effects are uncertain, select the broader
+set of cases. Unclassified changes require full catalog coverage.
+
 ### Durable acceptance and conformance
 
 - For each checkpoint format, use an official upstream checkpoint for acceptance
