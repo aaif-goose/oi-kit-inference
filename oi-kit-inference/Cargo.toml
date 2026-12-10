@@ -387,3 +387,6 @@ required-features = ["candle"]
 [[example]]
 name = "candle_gguf_reference"
 required-features = ["candle"]
+
+[[example]]
+name = "generated_checkpoint"

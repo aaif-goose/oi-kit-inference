@@ -1,0 +1,136 @@
+//! Run deterministic generated checkpoints on the selected native device.
+#![recursion_limit = "256"]
+#[cfg(any(feature = "candle", feature = "mlx"))]
+use anyhow::{Context, Result};
+#[cfg(any(feature = "candle", feature = "mlx"))]
+use clap::{Parser, ValueEnum};
+#[cfg(any(feature = "candle", feature = "mlx"))]
+use oi_kit_inference_core::DevicePlan;
+#[cfg(any(feature = "candle", feature = "mlx"))]
+use std::sync::OnceLock;
+
+#[cfg(feature = "candle")]
+#[path = "support/generated_checkpoints/candle_backend.rs"]
+mod candle_backend;
+#[cfg(feature = "mlx")]
+#[path = "support/generated_checkpoints/mlx_backend.rs"]
+mod mlx_backend;
+
+#[cfg(feature = "candle")]
+mod candle {
+    use super::candle_backend as backend;
+    include!("support/generated_checkpoints/suite.rs");
+}
+
+#[cfg(feature = "mlx")]
+mod mlx {
+    use super::mlx_backend as backend;
+    include!("support/generated_checkpoints/suite.rs");
+}
+
+#[cfg(any(feature = "candle", feature = "mlx"))]
+static DEVICE: OnceLock<DevicePlan> = OnceLock::new();
+
+#[cfg(any(feature = "candle", feature = "mlx"))]
+#[derive(Clone, Copy, ValueEnum)]
+enum Backend {
+    Candle,
+    Mlx,
+}
+
+#[cfg(any(feature = "candle", feature = "mlx"))]
+impl Backend {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Candle => "candle",
+            Self::Mlx => "mlx",
+        }
+    }
+
+    fn check(self) -> Result<()> {
+        match self {
+            #[cfg(feature = "candle")]
+            Self::Candle => candle_backend::open_context().map(drop),
+            #[cfg(not(feature = "candle"))]
+            Self::Candle => anyhow::bail!("this example was built without Candle"),
+            #[cfg(feature = "mlx")]
+            Self::Mlx => mlx_backend::open_context().map(drop),
+            #[cfg(not(feature = "mlx"))]
+            Self::Mlx => anyhow::bail!("this example was built without MLX"),
+        }
+    }
+
+    fn run(self, _args: &Args) -> Result<()> {
+        match self {
+            #[cfg(feature = "candle")]
+            Self::Candle => candle::run(_args),
+            #[cfg(not(feature = "candle"))]
+            Self::Candle => anyhow::bail!("this example was built without Candle"),
+            #[cfg(feature = "mlx")]
+            Self::Mlx => mlx::run(_args),
+            #[cfg(not(feature = "mlx"))]
+            Self::Mlx => anyhow::bail!("this example was built without MLX"),
+        }
+    }
+}
+
+#[cfg(any(feature = "candle", feature = "mlx"))]
+#[derive(Parser)]
+struct Args {
+    #[arg(required_unless_present_any = ["list_families", "check_device"])]
+    recipe: Option<String>,
+    /// Print the registered architecture families as JSON.
+    #[arg(long, conflicts_with = "recipe")]
+    list_families: bool,
+    /// Open the requested device before starting a batch.
+    #[arg(long, conflicts_with_all = ["recipe", "list_families"])]
+    check_device: bool,
+    #[arg(long)]
+    backend: Option<Backend>,
+    #[arg(long, default_value = "cpu:0")]
+    device: String,
+    #[arg(long, requires = "recipe")]
+    family: Option<String>,
+    #[arg(long, requires = "recipe")]
+    format: Option<String>,
+    #[arg(long, requires = "recipe")]
+    quantization: Option<String>,
+}
+
+#[cfg(any(feature = "candle", feature = "mlx"))]
+fn selected_device() -> Result<&'static DevicePlan> {
+    DEVICE
+        .get()
+        .context("generated checkpoint device was not initialized")
+}
+
+#[cfg(any(feature = "candle", feature = "mlx"))]
+fn main() -> Result<()> {
+    let args = Args::parse();
+    if args.list_families {
+        use oi_kit_inference_architectures::configuration::ModelKind;
+        println!(
+            "{}",
+            serde_json::to_string(&ModelKind::ALL.map(ModelKind::canonical_name))?
+        );
+        return Ok(());
+    }
+    let backend = args.backend.unwrap_or(if cfg!(feature = "candle") {
+        Backend::Candle
+    } else {
+        Backend::Mlx
+    });
+    DEVICE
+        .set(DevicePlan::new(backend.name(), &args.device)?)
+        .map_err(|_| anyhow::anyhow!("duplicate generated checkpoint device"))?;
+    if args.check_device {
+        return backend.check();
+    }
+    backend.run(&args)
+}
+
+#[cfg(not(any(feature = "candle", feature = "mlx")))]
+fn main() -> std::process::ExitCode {
+    eprintln!("generated_checkpoint requires the candle or mlx feature");
+    std::process::ExitCode::FAILURE
+}

@@ -2,30 +2,9 @@ use oi_kit_inference_checkpoint::{schema::StoredDtypeConstraint, StoredDtype};
 use safetensors::tensor::{serialize_to_file, Dtype as SafeDtype, TensorView};
 use std::path::Path;
 
-const TINY_NATIVE_CONFIG: &str = r#"{
-    "model_type": "moshi",
-    "dim": 32,
-    "text_card": 32,
-    "n_q": 2,
-    "dep_q": 1,
-    "generated_audio_codebooks": 1,
-    "card": 32,
-    "num_heads": 4,
-    "num_layers": 1,
-    "dim_feedforward": 48,
-    "causal": true,
-    "context": 7,
-    "max_period": 10000.0,
-    "positional_embedding": "rope",
-    "depformer_dim": 32,
-    "depformer_dim_feedforward": 48,
-    "depformer_num_heads": 4,
-    "depformer_num_layers": 1,
-    "depformer_context": 3,
-    "depformer_max_period": 10000.0,
-    "depformer_pos_emb": "none",
-    "delays": [0, 0, 1]
-}"#;
+#[path = "../support/moshi_config.rs"]
+mod moshi_config;
+use moshi_config::TINY_NATIVE_CONFIG;
 
 pub(super) fn write_tiny_native_artifact(directory: &Path) {
     let config_json = TINY_NATIVE_CONFIG;
