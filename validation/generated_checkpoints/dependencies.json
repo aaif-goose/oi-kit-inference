@@ -1,0 +1,872 @@
+{
+  "rules": [
+    {
+      "path": "oi-kit-inference-backend-candle/src/tensor.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-core/src/checkpoint_mechanisms/recipe_execution.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/external_assistant.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/muse/assistant/",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/preparation_selection.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-backend-candle/src/checkpoint.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/generated_checkpoint.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/suite.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/candle_backend.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/mlx_backend.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/causal.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/categorical.rs",
+      "tags": [
+        "moshi-checkpoint"
+      ]
+    },
+    {
+      "prefix": "safemlx/",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-backend-mlx/",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-checkpoint/",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/packed_profiles.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/text_gguf_layouts.json",
+      "tags": [
+        "gpt-oss-checkpoint",
+        "llama-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/nemotron_gguf_layouts.json",
+      "tags": [
+        "nemotron-h-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/deepseek_v3_gguf_layouts.json",
+      "tags": [
+        "deepseek-v3-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/dense_profiles.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/lfm2_gguf.rs",
+      "tags": [
+        "lfm2-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/lfm2_gguf_layouts.json",
+      "tags": [
+        "lfm2-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/lfm3_optiq_layout.json",
+      "tags": [
+        "lfm3-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/format_references.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/lfm3/config.rs",
+      "tags": [
+        "lfm3-checkpoint",
+        "lfm3-vision",
+        "lfm3-audio",
+        "lfm3-omni"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/lfm3/omni.rs",
+      "tags": [
+        "lfm3-omni",
+        "lfm3-audio",
+        "lfm3-vision"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/lfm3/omni/",
+      "tags": [
+        "lfm3-omni",
+        "lfm3-audio",
+        "lfm3-vision"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/lfm3/audio/",
+      "tags": [
+        "lfm3-audio",
+        "lfm3-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/audio.rs",
+      "tags": [
+        "lfm3-audio",
+        "liquidcodec"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-codec/src/liquid/",
+      "tags": [
+        "liquidcodec"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/inkling/",
+      "tags": [
+        "inkling-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/inkling.rs",
+      "tags": [
+        "inkling-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/inkling2_loop.rs",
+      "tags": [
+        "inkling2-checkpoint"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/inkling2_loop/",
+      "tags": [
+        "inkling2-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/inkling2.rs",
+      "tags": [
+        "inkling2-checkpoint"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/qwen4_exp/checkpoint/",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/conditional.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/vision.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/vision_plan.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/target.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/target/layered.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/conditional/composite.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/media.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/media/admission.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/flash_next_gguf.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/flash_next_gguf_layouts.json",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-gguf/src/",
+      "tags": [
+        "gguf"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/llama/checkpoint.rs",
+      "tags": [
+        "llama-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen/checkpoint.rs",
+      "tags": [
+        "qwen-checkpoint",
+        "qwen-vision"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/qwen/vl/",
+      "tags": [
+        "qwen-vision"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/gemma4/",
+      "tags": [
+        "gemma4-checkpoint",
+        "gemma4-assistant",
+        "diffusion-gemma-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/gemma4_gguf.rs",
+      "tags": [
+        "gemma4-unsloth-text"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/gemma4_gguf_layouts.json",
+      "tags": [
+        "gemma4-unsloth-text"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/discovery/components/deepseek_v4/",
+      "tags": [
+        "deepseek-v4-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/mtp.rs",
+      "tags": [
+        "deepseek-v3-checkpoint",
+        "deepseek-v4-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/diffusion_gemma/checkpoint.rs",
+      "tags": [
+        "diffusion-gemma-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/diffusion_gemma/composite.rs",
+      "tags": [
+        "diffusion-gemma-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen/hybrid/checkpoint.rs",
+      "tags": [
+        "qwen-checkpoint",
+        "qwen-hybrid"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen/hybrid/config.rs",
+      "tags": [
+        "qwen-checkpoint",
+        "qwen-hybrid"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen/hybrid/safetensors.rs",
+      "tags": [
+        "qwen-checkpoint",
+        "qwen-hybrid"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen/hybrid/conditional.rs",
+      "tags": [
+        "qwen-hybrid"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/checkpoint.rs",
+      "tags": [
+        "deepseek-v3-checkpoint",
+        "deepseek-v4-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/draft_gguf.rs",
+      "tags": [
+        "deepseek-v4-gguf-draft"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/draft_safetensors.rs",
+      "tags": [
+        "deepseek-v4-checkpoint",
+        "embedded-prediction"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/artifact_preparation.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/k2_horizon/",
+      "tags": [
+        "k2-horizon-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/gpt_oss/checkpoint.rs",
+      "tags": [
+        "gpt-oss-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/moshi/checkpoint.rs",
+      "tags": [
+        "moshi-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/moshi/config.rs",
+      "tags": [
+        "moshi-checkpoint"
+      ]
+    },
+    {
+      "tags": [
+        "muse-checkpoint",
+        "gemma4-assistant"
+      ],
+      "prefix": "oi-kit-inference-architectures/src/muse/"
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/kimi_linear/checkpoint.rs",
+      "tags": [
+        "kimi-linear-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/kimi_linear/config.rs",
+      "tags": [
+        "kimi-linear-checkpoint"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/lfm2/",
+      "tags": [
+        "lfm2-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/configuration.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/nanbeige/",
+      "tags": [
+        "llama-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/lfm3/checkpoint.rs",
+      "tags": [
+        "lfm3-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/nemotron_labs_diffusion/checkpoint.rs",
+      "tags": [
+        "nemotron-labs-diffusion-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/nemotron_h/checkpoint.rs",
+      "tags": [
+        "nemotron-h-checkpoint",
+        "voicechat-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-gguf/src/writer.rs",
+      "tags": [
+        "gguf"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-gguf/src/catalog.rs",
+      "tags": [
+        "gguf",
+        "safetensors"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-backend-candle/",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "prefix": "doc/",
+      "tags": []
+    },
+    {
+      "path": "README.md",
+      "tags": []
+    },
+    {
+      "path": "CHANGELOG.md",
+      "tags": []
+    },
+    {
+      "path": "LICENSE-APACHE",
+      "tags": []
+    },
+    {
+      "path": "LICENSE-MIT",
+      "tags": []
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/replicated_text/lfm3_vl.rs",
+      "tags": [
+        "lfm3-vision"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/attention/v4.rs",
+      "tags": [
+        "deepseek-v4-checkpoint",
+        "deepseek-v4-gguf-draft"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/deepseek/checkpoint/",
+      "tags": [
+        "deepseek-v3-checkpoint",
+        "deepseek-v4-checkpoint"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/voicechat/",
+      "tags": [
+        "voicechat-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/realtime.rs",
+      "tags": [
+        "voicechat-checkpoint",
+        "moshi-checkpoint",
+        "lfm3-audio",
+        "lfm3-omni"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/src/api/realtime.rs",
+      "tags": [
+        "voicechat-checkpoint",
+        "moshi-checkpoint",
+        "lfm3-audio",
+        "lfm3-omni"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/v4.rs",
+      "tags": [
+        "deepseek-v4-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/voicechat.rs",
+      "tags": [
+        "voicechat-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/multimodal.rs",
+      "tags": [
+        "image-video",
+        "inkling-checkpoint",
+        "gemma4-checkpoint",
+        "lfm3-vision",
+        "qwen-vision"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/qwen35_gguf.rs",
+      "tags": [
+        "qwen-hybrid",
+        "qwen-vision"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/qwen35_gguf_layouts.json",
+      "tags": [
+        "qwen-hybrid",
+        "qwen-vision"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/muse_gguf.rs",
+      "tags": [
+        "muse-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/muse_glimmer_gguf.rs",
+      "tags": [
+        "muse-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/muse_glimmer_gguf_layouts.json",
+      "tags": [
+        "muse-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/diffusion.rs",
+      "tags": [
+        "diffusion-gemma-checkpoint",
+        "nemotron-labs-diffusion-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-runtime/src/replicated_text.rs",
+      "tags": [
+        "gguf",
+        "safetensors"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/replicated_text.rs",
+      "tags": [
+        "gguf",
+        "safetensors"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/diffusion_gemma/composite.rs",
+      "tags": [
+        "diffusion-gemma-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/speculative.rs",
+      "tags": [
+        "embedded-prediction",
+        "gemma4-assistant"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/lfm3/vision/",
+      "tags": [
+        "lfm3-vision",
+        "lfm3-audio"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/config.rs",
+      "tags": [
+        "deepseek-v3-checkpoint",
+        "deepseek-v4-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/deepseek_draft.rs",
+      "tags": [
+        "deepseek-v4-gguf-draft"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-checkpoint/src/expert/",
+      "tags": [
+        "gguf",
+        "safetensors"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/processor_plan/muse_media_sources.rs",
+      "tags": [
+        "muse-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/gguf_admission.rs",
+      "tags": [
+        "gguf"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/checkpoint/v4_mlx.rs",
+      "tags": [
+        "deepseek-v4-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/processor_plan.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/prepared_sources.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-core/src/artifact.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/discovery.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/discovery/families.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/prediction_extension.rs",
+      "tags": [
+        "embedded-prediction"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/prediction_extension/resources.rs",
+      "tags": [
+        "embedded-prediction"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/replicated_text/artifact.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/lfm3/vision/artifact.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/preparation.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen/mod.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/qwen_gguf_layouts.json",
+      "tags": [
+        "qwen-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/nemotron_h/config.rs",
+      "tags": [
+        "nemotron-h-checkpoint",
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/requirements.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/gguf_prediction.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/prediction_source.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/prediction_plan.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/preparation_selection/qwen4.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/prepared_sources/prediction.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/flash_next_gguf_mtp_layouts.json",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/qwen4_exp/mtp/",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/prediction_extension/qwen4_exp.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-checkpoint/src/word_quantization.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/flash_next.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/safetensors_target.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/mlx_safetensors.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-checkpoint/src/expert/projection.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    }
+  ]
+}
