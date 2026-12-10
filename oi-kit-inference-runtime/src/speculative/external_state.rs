@@ -150,10 +150,26 @@ impl<C> ExternalAssistantCache<C> {
         {
             Ok(())
         } else {
-            Err(
-                "target attention reads differ from the selected publishers or admitted frontier"
-                    .into(),
-            )
+            let observed = reads
+                .iter()
+                .map(|(source, read)| {
+                    (
+                        source.layer,
+                        read.row(),
+                        read.positions(),
+                        read.requires_materialization(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Err(format!(
+                "target attention reads differ from the selected publishers or admitted frontier {}: expected layers and storage {:?}, observed (layer, row, range, paged) {observed:?}",
+                self.frontier,
+                sources
+                    .iter()
+                    .zip(self.selected.state().attention_storage())
+                    .map(|(source, storage)| (source.layer, storage))
+                    .collect::<Vec<_>>(),
+            ))
         }
     }
 

@@ -641,6 +641,12 @@
       ]
     },
     {
+      "path": "oi-kit-inference-runtime/src/speculative/external_state.rs",
+      "tags": [
+        "candle-cpu"
+      ]
+    },
+    {
       "path": "oi-kit-inference-architectures/src/replicated_text.rs",
       "tags": [
         "gguf",
