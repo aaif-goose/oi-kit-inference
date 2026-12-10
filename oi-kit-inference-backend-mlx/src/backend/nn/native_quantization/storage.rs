@@ -427,10 +427,14 @@ impl NativeQuantizedTensor {
             )));
         }
         let outer = input.size() as i32 / expected;
-        let input = input.as_dtype(Dtype::Float32, stream)?;
+        let input = input
+            .as_dtype(Dtype::Float32, stream)?
+            .contiguous(false, stream)?;
         eval([&input, self.storage.bytes()])?;
         let evaluated_input = input.evaluated()?;
-        let input_values = evaluated_input.as_slice::<f32>();
+        let input_values = evaluated_input
+            .try_as_slice::<f32>()
+            .map_err(|error| Exception::custom(error.to_string()))?;
         let evaluated_storage = self.storage.bytes.evaluated()?;
         let raw = evaluated_storage.as_slice::<u8>();
 
