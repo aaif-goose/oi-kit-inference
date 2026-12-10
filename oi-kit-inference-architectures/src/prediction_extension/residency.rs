@@ -30,7 +30,7 @@ pub(crate) fn module_residency(
 }
 
 pub(crate) fn parameter_residencies(
-    architecture: &crate::configuration::SafetensorsArchitecturePlan,
+    model: &SafetensorsModelConfig,
     depth: usize,
     definition: &oi_kit_inference_runtime::ComponentDefinition,
 ) -> Result<
@@ -61,7 +61,7 @@ pub(crate) fn parameter_residencies(
         Ok(())
     };
 
-    if let SafetensorsModelConfig::Inkling(args) = architecture.model() {
+    if let SafetensorsModelConfig::Inkling(args) = model {
         // Placement pins the complete prediction role; bounded materialization
         // leases each typed depth independently and retains only the chain norm.
         let parameters = args.prediction();

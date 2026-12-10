@@ -43,7 +43,7 @@ impl TargetExecutionPlan {
                 .artifact
                 .source_keys()
                 .into_iter()
-                .filter(|key| !key.starts_with("model.visual."))
+                .filter(|key| !checkpoint::schema::VisionSafetensorsLayout::contains(key))
                 .collect(),
         )?);
         let source: SharedCheckpointSource = Arc::new(
@@ -289,7 +289,9 @@ impl SelectedConditionalExecution {
         vision.linear_formats.clear();
         let text = self.selected.selected.text();
         for (name, format) in text.matrix_formats_for(text.requirements()) {
-            if name.starts_with("model.visual.") {
+            if name.starts_with("model.visual.")
+                && format != oi_kit_inference_checkpoint::LinearFormat::Dense
+            {
                 vision.linear_formats.insert(name, format);
             }
         }

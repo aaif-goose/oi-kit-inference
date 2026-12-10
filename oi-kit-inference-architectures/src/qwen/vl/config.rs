@@ -262,9 +262,6 @@ pub fn model_args_from_gguf_parts(
     vision
         .validate_for(VisionMode::DeepStack)
         .map_err(|error| invalid(error.to_string()))?;
-    if !text.tie_word_embeddings {
-        return Err(invalid("Qwen3-VL GGUF requires tied word embeddings"));
-    }
     let architecture = metadata
         .get("general.architecture")
         .and_then(MetadataValue::as_str)

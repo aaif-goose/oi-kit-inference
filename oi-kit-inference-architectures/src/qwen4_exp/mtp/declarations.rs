@@ -67,6 +67,13 @@ impl PredictionParameters {
         )?;
         linear_formats(&mut projected.shared.fusion.hidden_projection, &mut format)?;
         residual_formats(&mut projected.shared.readout, &mut format)?;
+        if let Some((embedding, head)) = &mut projected.shared.vocabulary {
+            embedding.format = crate::qwen4_exp::target::declarations::storage_format(
+                &embedding.format,
+                format(&embedding.weight, &embedding.format)?,
+            )?;
+            linear_formats(head, &mut format)?;
+        }
         unit_formats(&mut projected.units, &mut format, &mut experts)?;
         validate_format_projection(self, &projected)?;
         Ok(projected)

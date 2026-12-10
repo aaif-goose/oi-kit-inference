@@ -23,6 +23,7 @@ pub struct MediaAdmissionConfig {
     pub(super) media: MediaTokens,
     pub(super) hidden: i32,
     pub(super) vocabulary: i32,
+    pub(crate) decoder_layers: usize,
     /// Complete single-lane request, independently of one target invocation.
     pub(super) max_tokens: usize,
     pub(super) maximum_chunk_tokens: usize,

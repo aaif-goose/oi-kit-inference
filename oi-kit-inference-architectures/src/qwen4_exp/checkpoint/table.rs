@@ -84,8 +84,13 @@ impl TableDeclaration {
                     unreachable!("declared scalar encoding")
                 };
                 let metadata = self.tensor_metadata(name)?;
-                let encoding = oi_kit_inference_checkpoint::SourceTensorEncoding::Safetensors(
-                    metadata.stored_dtype.clone(),
+                let encoding = self.provenance.get(name).map_or_else(
+                    || {
+                        oi_kit_inference_checkpoint::SourceTensorEncoding::Safetensors(
+                            metadata.stored_dtype.clone(),
+                        )
+                    },
+                    |source| source.source_encoding.clone(),
                 );
                 Ok::<_, NGramArtifactError>(RowScaleDescriptor::new(
                     scale.clone(),
@@ -168,9 +173,25 @@ impl TableDeclaration {
                 selection: TensorSelection::Full,
                 policy: ReadPolicy::RequireBounded,
             })?;
-            let bytes = lease
-                .encoded_bytes()
-                .ok_or_else(|| invalid("scale has no encoded bytes"))?;
+            if !lease.bounded_read_proof().physically_bounded {
+                return Err(invalid("FP8 table scale requires a bounded read"));
+            }
+            let gguf;
+            let bytes = match &lease {
+                oi_kit_inference_checkpoint::store::CheckpointLease::Gguf(lease) => {
+                    use oi_kit_inference_gguf::{ConvertedTensor, DenseDtype};
+                    gguf = lease.materialize_portable()?.into_converted();
+                    match &gguf {
+                        ConvertedTensor::Dense(scale) if scale.dtype == DenseDtype::F32 => {
+                            scale.data.as_slice()
+                        }
+                        _ => return Err(invalid("GGUF table scale requires dense F32 storage")),
+                    }
+                }
+                _ => lease
+                    .encoded_bytes()
+                    .ok_or_else(|| invalid("scale has no encoded bytes"))?,
+            };
             let value = match (&self.metadata[name].stored_dtype, bytes) {
                 (StoredDtype::BF16, [a, b]) => {
                     half::bf16::from_bits(u16::from_le_bytes([*a, *b])).to_f32()
@@ -185,10 +206,8 @@ impl TableDeclaration {
                     ))
                 }
             };
-            if !value.is_finite() || value <= 0. || !lease.bounded_read_proof().physically_bounded {
-                return Err(invalid(
-                    "FP8 table scale must be finite, positive and bounded",
-                ));
+            if !value.is_finite() || value <= 0. {
+                return Err(invalid("FP8 table scale must be finite and positive"));
             }
             Some(PreparedRowScale {
                 parameter: match &lookup.encoding {

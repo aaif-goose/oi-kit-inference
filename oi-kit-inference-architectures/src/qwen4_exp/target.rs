@@ -468,7 +468,7 @@ impl TargetSpec {
         source: &dyn oi_kit_inference_checkpoint::store::CheckpointSource,
     ) -> Result<BTreeMap<String, oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe>, String>
     {
-        use super::checkpoint::recipes::{parameter_recipes, ParameterScope};
+        use super::checkpoint::recipes::{parameter_recipes_with_depthwise_layout, ParameterScope};
         let scope = match self
             .units
             .get(index)
@@ -477,7 +477,7 @@ impl TargetSpec {
             UnitSpec::Lexical { layer, .. } => ParameterScope::Lexical(*layer),
             UnitSpec::Decoder { layer, .. } => ParameterScope::Target(*layer),
         };
-        parameter_recipes(source.source_keys(), &self.config, scope)
+        parameter_recipes_with_depthwise_layout(source, source.source_keys(), &self.config, scope)
     }
 }
 
@@ -608,6 +608,10 @@ pub type TargetModel<B> = oi_kit_inference_runtime::ComponentAdapter<
     TargetKernel<B>,
     oi_kit_inference_runtime::KernelParameterModules,
 >;
+
+pub(crate) fn draft_capture_path(layer: usize) -> String {
+    format!("model.layers.{layer}.draft_residual_mean")
+}
 
 /// Family equations and construction geometry for independently leased target units.
 /// Standalone execution and media composition borrow the same typed kernel.

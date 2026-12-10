@@ -3,20 +3,20 @@ use oi_kit_inference_nn::{GroupedGatedProductSpec, PackedGatedProductParameters,
 
 /// Released source organization, independent of runtime residency and invocation ownership.
 #[derive(Clone, Copy)]
-pub(super) enum SourceLayout {
+pub(in crate::qwen4_exp) enum SourceLayout {
     Packed,
     Separate,
     SplitBanks,
 }
 
 /// A physical source references one authoritative logical bank slot.
-pub(super) struct ExpertSource {
+pub(in crate::qwen4_exp) struct ExpertSource {
     pub name: String,
     pub logical: ParameterId,
     pub shape: Vec<usize>,
 }
 
-pub(super) fn sources(
+pub(in crate::qwen4_exp) fn sources(
     experts: &GroupedGatedProductSpec,
     layout: SourceLayout,
 ) -> Result<Vec<ExpertSource>, String> {

@@ -7,6 +7,7 @@ use crate::{
 };
 use oi_kit_inference_core::input::PreparedInputInspector;
 use oi_kit_inference_core::PreparedModelInput;
+use oi_kit_inference_nn::EmbeddingOperator;
 
 impl<B, S> oi_kit_inference_runtime::composite_execution::CompositeComponentKernel<B, S>
     for ConditionalKernel<B>
@@ -39,6 +40,74 @@ where
     type AdmissionConfig = MediaAdmissionConfig;
     fn supports_retained_prefill() -> bool {
         true
+    }
+
+    fn supports_external_assistant(_: &Self::AdmissionConfig) -> bool {
+        true
+    }
+
+    fn external_prediction_capture_paths(
+        config: &Self::AdmissionConfig,
+        request: &crate::composite_execution::ExternalPredictionCaptureRequest,
+    ) -> Result<Option<Vec<String>>, Self::Error> {
+        if !request.sources.is_empty()
+            || request.taps.is_empty()
+            || request.taps.iter().any(|tap| {
+                tap.layer >= config.decoder_layers
+                    || tap.path != crate::qwen4_exp::target::draft_capture_path(tap.layer)
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            request.taps.iter().map(|tap| tap.path.clone()).collect(),
+        ))
+    }
+
+    fn external_prediction_target_contribution(
+        &mut self,
+        operation: crate::composite_execution::ExternalPredictionTargetOperation<'_, B::Tensor>,
+        parallel: Option<&B::ParallelContext>,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, Self::Error> {
+        use crate::composite_execution::ExternalPredictionTargetOperation as Op;
+        let statics = &mut self.modules.target.statics;
+        match operation {
+            Op::RawTokenEmbeddings(tokens) => match parallel {
+                Some(parallel) => B::vocabulary_parallel_lookup(
+                    statics.embedding_mut()?,
+                    tokens,
+                    oi_kit_inference_nn::EmbeddingLookupPolicy::Strict,
+                    parallel,
+                    context,
+                )
+                .map(Some),
+                None => statics.embedding_mut()?.forward(tokens, context).map(Some),
+            },
+            Op::RawVocabularyProjection(hidden) => statics
+                .project_instrumented(
+                    hidden,
+                    parallel,
+                    context,
+                    &mut crate::decoder::ComponentInstrumentation::disabled(),
+                )
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn finish_external_prediction_target_operation(
+        &self,
+        operation: crate::composite_execution::ExternalPredictionTargetOperation<'_, B::Tensor>,
+        combined: B::Tensor,
+        _context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, Self::Error> {
+        use crate::composite_execution::ExternalPredictionTargetOperation as Op;
+        Ok(matches!(
+            operation,
+            Op::RawTokenEmbeddings(_) | Op::RawVocabularyProjection(_)
+        )
+        .then_some(combined))
     }
 
     type PrefillRequest = super::prefill::MediaPrefillRequest<B::Tensor>;
@@ -431,13 +500,7 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> ConditionalKernel<B> {
             .assemble(
                 0..prepared.token_ids().dim(1),
                 None,
-                |ids| {
-                    this.modules
-                        .target
-                        .statics
-                        .embedding_mut()?
-                        .forward(ids, context)
-                },
+                this.modules.target.statics.embedding_mut()?,
                 context,
             )
             .map_err(Error::invalid_input_source)?;

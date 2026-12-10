@@ -312,6 +312,7 @@ pub use target_preparation::{
     SelectedTargetPreparation, TargetArtifactDeclaration, TargetPreparationPlan,
 };
 
+mod mlx_safetensors;
 mod safetensors_target;
 pub use safetensors_target::SafetensorsTargetPlan;
 
@@ -326,8 +327,12 @@ pub use execution::{SelectedTargetExecution, TargetExecutionPlan, TargetSelectio
 
 mod prediction;
 pub use prediction::{PreparedPrediction, PreparedTensorPrediction};
+mod gguf_prediction;
 mod prediction_source;
-pub use prediction_source::{PreparedPredictionSource, SafetensorsPredictionPlan};
+pub(crate) use gguf_prediction::prepare_gguf_prediction;
+pub use prediction_source::{PredictionSourcePlan, PreparedPredictionSource};
+/// Prediction source plan constructed from a SafeTensors catalog.
+pub type SafetensorsPredictionPlan = PredictionSourcePlan;
 
 mod prediction_plan;
 pub use prediction_plan::PreparedPredictionExecution;

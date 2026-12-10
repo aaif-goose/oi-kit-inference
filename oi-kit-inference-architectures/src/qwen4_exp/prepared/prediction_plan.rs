@@ -1,5 +1,5 @@
 //! Prediction requirements selected together with their retained target artifact.
-use super::requirements::ParameterRequirements;
+use super::requirements::{partitioned_sources, ParameterRequirements};
 use super::*;
 use crate::qwen4_exp::mtp::{PredictionLimits, PredictionSpec};
 use crate::{
@@ -248,10 +248,16 @@ pub(super) fn prediction_requirements<
             ("prediction", format!("{prediction:?}")),
         ],
     );
+    let shared_sources = partitioned_sources(&declared.derived);
     let text = target_requirements
         .text()
         .clone()
-        .with_auxiliary_parameters(declared.parameters, declared.derived, declared.outputs)
+        .with_auxiliary_parameters_and_shared_sources(
+            declared.parameters,
+            declared.derived,
+            declared.outputs,
+            shared_sources,
+        )
         .map_err(invalid)?
         .with_replicated_static_roles(["embedding", "output"])
         .map_err(invalid)?

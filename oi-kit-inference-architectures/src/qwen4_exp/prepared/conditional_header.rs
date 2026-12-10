@@ -143,7 +143,7 @@ impl ConditionalHeaderExecutionPlan {
         self.target.prediction_spec()
     }
     /// Separate GGUF predictor headers, when admitted.
-    pub fn prediction_header(&self) -> Option<&SafetensorsPredictionPlan> {
+    pub fn prediction_header(&self) -> Option<&PredictionSourcePlan> {
         self.target.prediction_header()
     }
     /// Source-independent geometry, original-ID and sequence-limit policy.

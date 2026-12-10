@@ -1,7 +1,10 @@
 //! Retained physical names and bounded ownership for target, prediction and vision.
 use super::schema::canonical_name;
 use crate::qwen4_exp::config::Config;
-use oi_kit_inference_checkpoint::{recipe::DerivedWeightRecipe, store::TensorSelection};
+use oi_kit_inference_checkpoint::{
+    recipe::{DerivedWeightRecipe, RecipeCatalog},
+    store::TensorSelection,
+};
 use std::collections::BTreeMap;
 
 /// Static parameters and layer-sized execution units have separate source views.
@@ -84,6 +87,29 @@ pub fn parameter_recipes(
             .is_some()
         {
             return Err(format!("ambiguous parameter namespace for {name}"));
+        }
+    }
+    Ok(recipes)
+}
+
+pub(in crate::qwen4_exp) fn parameter_recipes_with_depthwise_layout(
+    catalog: &(impl RecipeCatalog + ?Sized),
+    source_keys: impl IntoIterator<Item = String>,
+    config: &Config,
+    scope: ParameterScope,
+) -> Result<BTreeMap<String, DerivedWeightRecipe>, String> {
+    let mut recipes = parameter_recipes(source_keys, config, scope)?;
+    for (name, recipe) in &mut recipes {
+        if !super::schema::is_depthwise_kernel(name) {
+            continue;
+        }
+        let output = recipe.infer(catalog).map_err(|error| error.to_string())?;
+        if let &[channels, taps, 1] = output.shape() {
+            // Moving the singleton axis leaves the encoded tap order unchanged.
+            *recipe = DerivedWeightRecipe::Reshape {
+                input: Box::new(recipe.clone()),
+                shape: vec![channels, 1, taps],
+            };
         }
     }
     Ok(recipes)

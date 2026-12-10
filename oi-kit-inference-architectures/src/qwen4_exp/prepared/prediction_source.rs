@@ -1,4 +1,5 @@
-//! Separately prepared prediction authority; target vocabulary stays target-owned.
+//! Separately prepared prediction parameters and retained source authority.
+use super::mlx_safetensors::MlxSources;
 use super::safetensors_target::HeaderCatalog;
 use super::*;
 use crate::qwen4_exp::mtp::{PredictionLimits, PredictionSpec};
@@ -8,21 +9,21 @@ use oi_kit_inference_checkpoint::{
 };
 use oi_kit_inference_runtime::ReplicatedTextPhysicalSource;
 
-/// Immutable prediction-only SafeTensors headers and physical provenance. A full
-/// checkpoint is accepted, but target, vision and table tensors are not retained.
+/// Immutable prediction-only headers and physical provenance.
 #[derive(Debug, Clone)]
-pub struct SafetensorsPredictionPlan {
-    config: Config,
+pub struct PredictionSourcePlan {
+    pub(super) config: Config,
     pub(super) parameters: Arc<crate::qwen4_exp::mtp::declarations::PredictionParameters>,
     pub(super) formats: ParameterFormats,
     pub(super) banks: BTreeMap<String, Arc<ParameterBankRecipes>>,
-    shared_recipes: BTreeMap<String, DerivedWeightRecipe>,
-    unit_recipes: Vec<BTreeMap<String, DerivedWeightRecipe>>,
-    catalog: HeaderCatalog,
-    resolution: ResolvedCheckpointPlan,
-    physical: BTreeMap<String, ReplicatedTextPhysicalSource>,
+    pub(super) shared_recipes: BTreeMap<String, DerivedWeightRecipe>,
+    pub(super) unit_recipes: Vec<BTreeMap<String, DerivedWeightRecipe>>,
+    pub(super) catalog: HeaderCatalog,
+    pub(super) gguf: Option<oi_kit_inference_checkpoint::gguf_store::GgufCatalog>,
+    pub(super) resolution: ResolvedCheckpointPlan,
+    pub(super) physical: BTreeMap<String, ReplicatedTextPhysicalSource>,
 }
-impl SafetensorsPredictionPlan {
+impl PredictionSourcePlan {
     /// Resolves prediction aliases and companions without reading any payload.
     pub fn prepare<C: SafetensorsCatalog + ?Sized>(
         catalog: &C,
@@ -112,29 +113,51 @@ impl SafetensorsPredictionPlan {
         let catalog = HeaderCatalog(headers);
         let checkpoint = checkpoint::schema::prediction_safetensors_plan(&parameters, &encoding)
             .map_err(PreparationError::Contract)?;
+        let (checkpoint, mlx) = match &encoding.affine {
+            Some(policy) => {
+                let (checkpoint, sources) = MlxSources::admit(
+                    checkpoint,
+                    &catalog,
+                    policy,
+                    parameters
+                        .units
+                        .iter()
+                        .filter_map(|unit| unit.expert_bank()),
+                )?;
+                (checkpoint, Some(sources))
+            }
+            None => (checkpoint, None),
+        };
         let resolution = resolve_safetensors_plan(&catalog, &checkpoint)
             .map_err(|error| PreparationError::Contract(format!("{error:?}")))?;
         let keys = resolution.source_keys().iter().cloned().collect::<Vec<_>>();
         let depth = parameters.units.len();
-        let (formats, banks) = safetensors_formats_and_banks(
-            &catalog,
-            &keys,
-            &encoding,
-            parameters
-                .units
-                .iter()
-                .filter_map(|unit| unit.expert_bank()),
-        )?;
+        let (formats, banks) = if let Some(mlx) = &mlx {
+            (mlx.formats.clone(), mlx.banks.clone())
+        } else {
+            safetensors_formats_and_banks(
+                &catalog,
+                &keys,
+                &encoding,
+                parameters
+                    .units
+                    .iter()
+                    .filter_map(|unit| unit.expert_bank()),
+            )?
+        };
         let parameters = Arc::new(prediction_parameters_from_formats(&parameters, &formats)?);
-        let mut shared_recipes =
-            recipes::parameter_recipes(keys.clone(), &config, ParameterScope::Static)
-                .map_err(PreparationError::Contract)?;
+        let scope = |scope| {
+            if let Some(mlx) = &mlx {
+                mlx.scope(&config, scope)
+            } else {
+                recipes::parameter_recipes(keys.clone(), &config, scope)
+                    .map_err(PreparationError::Contract)
+            }
+        };
+        let mut shared_recipes = scope(ParameterScope::Static)?;
         shared_recipes.retain(|name, _| name.starts_with("mtp."));
         let unit_recipes = (0..depth)
-            .map(|d| {
-                recipes::parameter_recipes(keys.clone(), &config, ParameterScope::Prediction(d))
-                    .map_err(PreparationError::Contract)
-            })
+            .map(|d| scope(ParameterScope::Prediction(d)))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             parameters,
@@ -144,6 +167,7 @@ impl SafetensorsPredictionPlan {
             shared_recipes,
             unit_recipes,
             catalog,
+            gguf: None,
             resolution,
             physical: BTreeMap::new(),
         })
@@ -214,7 +238,7 @@ impl SafetensorsPredictionPlan {
         let keys: BTreeSet<_> = source
             .source_keys()
             .into_iter()
-            .filter(|key| key.starts_with("mtp."))
+            .filter(|key| self.gguf.is_some() || key.starts_with("mtp."))
             .collect();
         if keys != *self.resolution.source_keys()
             && keys != self.catalog.0.keys().cloned().collect()
@@ -230,11 +254,11 @@ impl SafetensorsPredictionPlan {
         )?);
         for key in self.resolution.source_keys() {
             let metadata = artifact.source_metadata(key)?;
-            let admitted = &self.catalog.0[key];
-            if metadata.logical_shape != admitted.shape
-                || metadata.physical_shape != admitted.shape
+            let admitted = self.tensor_metadata(key)?;
+            if metadata.logical_shape != admitted.logical_shape
+                || metadata.physical_shape != admitted.physical_shape
                 || metadata.stored_dtype != admitted.stored_dtype
-                || Some(metadata.encoded_byte_len) != HeaderCatalog::tensor_bytes(admitted)
+                || metadata.encoded_byte_len != admitted.encoded_byte_len
             {
                 return Err(PreparationError::Contract(format!(
                     "prediction source changed for {key}"
@@ -260,12 +284,16 @@ impl SafetensorsPredictionPlan {
         })
     }
 }
-impl RecipeCatalog for SafetensorsPredictionPlan {
+impl RecipeCatalog for PredictionSourcePlan {
     fn tensor_metadata(
         &self,
         key: &str,
     ) -> Result<oi_kit_inference_checkpoint::store::TensorMetadata, StoreError> {
-        self.catalog.tensor_metadata(key)
+        if let Some(gguf) = &self.gguf {
+            gguf.metadata(key)
+        } else {
+            self.catalog.tensor_metadata(key)
+        }
     }
 }
 
@@ -293,7 +321,7 @@ impl PreparedPredictionSource {
         config: Config,
         encoding: SafetensorsEncoding,
     ) -> Result<Self, PreparationError> {
-        SafetensorsPredictionPlan::prepare_metadata(source.as_ref(), config, encoding)?.bind(source)
+        PredictionSourcePlan::prepare_metadata(source.as_ref(), config, encoding)?.bind(source)
     }
 
     /// Exact prediction-only source, retaining original physical provenance.
@@ -304,8 +332,8 @@ impl PreparedPredictionSource {
 
 impl PreparedTarget {
     /// Attaches independently prepared prediction weights before cold selection.
-    /// Existing prediction authority cannot be replaced. The original target's
-    /// embedding/output parameters are reused even when their encoding differs.
+    /// Existing prediction authority cannot be replaced. A shared-vocabulary
+    /// source reuses the already admitted target embedding and readout.
     pub fn with_prediction_source(
         mut self,
         source: PreparedPredictionSource,

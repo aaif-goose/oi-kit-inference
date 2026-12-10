@@ -10,6 +10,7 @@ mod parameters;
 mod positions;
 
 pub(crate) use checkpoint::source_linear_shapes;
+pub(crate) use model::cast_visual_feature;
 
 pub use checkpoint::{
     load_time_quantization, projector_gguf_plan, rank_local_unit_recipes, safetensors_plan,

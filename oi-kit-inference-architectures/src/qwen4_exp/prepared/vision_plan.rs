@@ -1,4 +1,5 @@
 //! Source-free vision declarations and exact retained source binding.
+use super::checkpoint::schema::VisionSafetensorsLayout;
 use super::*;
 use crate::qwen::vision::{self, VisionConfig, VisionMode};
 use crate::qwen4_exp::config::MediaTokens;
@@ -97,7 +98,8 @@ impl VisionPlan {
             .media
             .clone()
             .ok_or(PreparationError::MissingVision)?;
-        let expected = physical.into_iter().filter(|(key, _)| key.starts_with("model.visual."))
+        let layout = VisionSafetensorsLayout::from_keys(physical.keys().map(String::as_str));
+        let expected = physical.into_iter().filter(|(key, _)| VisionSafetensorsLayout::contains(key))
             .map(|(key, physical)| {
                 let mut metadata = catalog.tensor_metadata(&key)?;
                 // The released conversion excludes the vision tower from FP8.
@@ -129,17 +131,22 @@ impl VisionPlan {
                 };
                 Ok((key, PreparedTensorSource { metadata, provenance }))
             }).collect::<Result<BTreeMap<_, _>, StoreError>>()?;
-        let checkpoint = vision::safetensors_plan(&config).map_err(PreparationError::Contract)?;
+        let checkpoint = layout.schema(&config).map_err(PreparationError::Contract)?;
         resolve_safetensors_plan(&expected, &checkpoint).map_err(|error| {
             PreparationError::Contract(format!("vision contract did not resolve: {error:?}"))
         })?;
         let recipes = expected
             .keys()
             .map(|key| {
-                (
-                    key.clone(),
-                    DerivedWeightRecipe::source(key, TensorSelection::Full),
-                )
+                let source = DerivedWeightRecipe::source(key, TensorSelection::Full);
+                let recipe = match layout.kernel_axes(key) {
+                    Some(axes) => DerivedWeightRecipe::Transpose {
+                        input: Box::new(source),
+                        axes,
+                    },
+                    None => source,
+                };
+                (layout.canonical_name(key), recipe)
             })
             .collect();
         let plan = Self::new(config, media, expected, recipes)?;

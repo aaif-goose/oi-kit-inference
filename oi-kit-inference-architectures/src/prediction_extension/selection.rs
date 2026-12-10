@@ -49,7 +49,7 @@ impl SelectedPredictionParameters {
                 })
                 .collect()
         };
-        let (model, scopes) = match extension.complete_architecture().model() {
+        let (model, scopes) = match extension.model() {
             SafetensorsModelConfig::DeepSeekV3(args) => {
                 let target = crate::deepseek::v3_with_checkpoint_formats(
                     args,

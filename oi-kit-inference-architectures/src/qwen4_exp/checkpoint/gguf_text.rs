@@ -12,7 +12,7 @@ use oi_kit_inference_checkpoint::{
     recipe::{DerivedWeightRecipe as Recipe, RecipeDtype},
     schema::{
         CatalogPolicy, GgufCheckpointPlan, GgufTensorConstraint, GgufTypeConstraint,
-        TensorOperation,
+        TensorOperation, TensorRole,
     },
     store::{
         PreparedCheckpointSource, PreparedTensorSource, SharedCheckpointSource, TensorSelection,
@@ -20,7 +20,7 @@ use oi_kit_inference_checkpoint::{
     validation::{resolve_gguf_plan, ResolvedCheckpointPlan},
     LinearFormat,
 };
-use oi_kit_inference_gguf::{Checkpoint, QuantizedTensorRepresentation};
+use oi_kit_inference_gguf::{Checkpoint, GgmlType, QuantizedTensorRepresentation};
 use oi_kit_inference_runtime::PreparedParameterRecipes;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -28,22 +28,22 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-struct Transform {
-    offset: bool,
+pub(in crate::qwen4_exp) struct Transform {
+    pub(in crate::qwen4_exp) offset: bool,
     neg_log: bool,
     heads: Option<(usize, usize)>, // axis and unchanged prefix
     reshape: Option<Vec<usize>>,
 }
 #[derive(Clone)]
-struct Entry {
-    physical: String,
-    canonical: String,
-    shape: Vec<usize>,
+pub(in crate::qwen4_exp) struct Entry {
+    pub(in crate::qwen4_exp) physical: String,
+    pub(in crate::qwen4_exp) canonical: String,
+    pub(in crate::qwen4_exp) shape: Vec<usize>,
     scope: ParameterScope,
-    expert: bool,
-    transform: Transform,
+    pub(in crate::qwen4_exp) expert: bool,
+    pub(in crate::qwen4_exp) transform: Transform,
     /// Output-row range inside a merged physical tensor.
-    rows: Option<(usize, usize)>,
+    pub(in crate::qwen4_exp) rows: Option<(usize, usize)>,
 }
 impl Entry {
     fn new(
@@ -107,12 +107,12 @@ impl Entry {
     }
 }
 /// One published split projection, referring to its fused logical slot.
-struct IndexerSourceProjection {
-    canonical: String,
-    logical: oi_kit_inference_nn::ParameterId,
+pub(in crate::qwen4_exp) struct IndexerSourceProjection {
+    pub(in crate::qwen4_exp) canonical: String,
+    pub(in crate::qwen4_exp) logical: oi_kit_inference_nn::ParameterId,
     shape: Vec<usize>,
 }
-fn indexer_sources(
+pub(in crate::qwen4_exp) fn indexer_sources(
     parameters: &crate::qwen4_exp::indexed::IndexedParameters,
 ) -> Result<[IndexerSourceProjection; 2], String> {
     use oi_kit_inference_nn::DeclareLogicalParameters;
@@ -139,6 +139,18 @@ fn indexer_sources(
         shape: vec![rows, projection.shape[1]],
     }))
 }
+pub(in crate::qwen4_exp) fn prediction_block_entries(
+    config: &Config,
+    units: &[UnitParameters],
+) -> Result<Vec<Entry>, String> {
+    let mut parameters = super::schema::target_parameters(config)?;
+    parameters.units = units.to_vec();
+    Ok(entries(&parameters)?
+        .into_iter()
+        .filter(|e| matches!(e.scope, ParameterScope::Target(_)))
+        .collect())
+}
+
 fn entries(parameters: &TargetParameters) -> Result<Vec<Entry>, String> {
     use oi_kit_inference_nn::DeclareLogicalParameters;
     parameters.logical_parameters().map_err(|e| e.to_string())?;
@@ -470,7 +482,10 @@ const MERGED_ROWS: [(&str, [&str; 2]); 4] = [
 ];
 /// Points member entries at a published merged tensor and its row range. A layer
 /// must use either the merged tensor or all of its members, never both.
-fn use_merged_rows(entries: &mut [Entry], checkpoint: &Checkpoint) -> Result<(), String> {
+pub(in crate::qwen4_exp) fn use_merged_rows(
+    entries: &mut [Entry],
+    checkpoint: &Checkpoint,
+) -> Result<(), String> {
     let descriptors: BTreeMap<&str, _> = checkpoint
         .tensors()
         .map(|t| (t.descriptor().name.as_str(), t.descriptor()))
@@ -535,6 +550,7 @@ pub struct GgufTextPlan {
     resolution: ResolvedCheckpointPlan,
     catalog: GgufCatalog,
     entries: Vec<Entry>,
+    expert_scales: BTreeMap<String, String>,
     pub(in crate::qwen4_exp) formats: BTreeMap<String, LinearFormat>,
 }
 impl GgufTextPlan {
@@ -592,6 +608,49 @@ impl GgufTextPlan {
             }
         }
         let mut decoded = Vec::new();
+        let mut expert_scales = BTreeMap::new();
+        let mut scaled_constraints = Vec::new();
+        for entry in entries.iter().filter(|entry| entry.expert) {
+            let Some(prefix) = entry.physical.strip_suffix(".weight") else {
+                continue;
+            };
+            let scale = format!("{prefix}.scale");
+            let input_scale = format!("{prefix}.input_scale");
+            let has_tensor = |key: &str| {
+                checkpoint
+                    .tensors()
+                    .any(|tensor| tensor.descriptor().name == key)
+            };
+            if has_tensor(scale.as_str()) {
+                let is_nvfp4 = checkpoint.tensors().any(|tensor| {
+                    tensor.descriptor().name == entry.physical
+                        && tensor.descriptor().ggml_type == GgmlType::NvFp4
+                });
+                if !is_nvfp4 {
+                    return Err(fail(format!("{scale} requires an NVFP4 expert bank")));
+                }
+                decoded.push(entry.physical.clone());
+                let mut constraint = GgufTensorConstraint::required(
+                    &scale,
+                    [entry.shape[0]],
+                    GgufTypeConstraint::Exact(GgmlType::F32),
+                );
+                constraint.role = TensorRole::RecipeInput;
+                scaled_constraints.push(constraint);
+                expert_scales.insert(entry.canonical.clone(), scale);
+            }
+            if has_tensor(input_scale.as_str()) {
+                // Dense F32 execution consumes weight scales; activation scales
+                // belong to native A4 execution over the original packed bank.
+                let mut constraint = GgufTensorConstraint::required(
+                    &input_scale,
+                    [entry.shape[0]],
+                    GgufTypeConstraint::Exact(GgmlType::F32),
+                );
+                constraint.role = TensorRole::ArtifactMetadata;
+                scaled_constraints.push(constraint);
+            }
+        }
         // A head permutation across a GGML block requires scalar decoding before
         // reordering. Whole-block permutations keep encoded weights/companions.
         for entry in &entries {
@@ -703,6 +762,8 @@ impl GgufTextPlan {
             )
         }));
         constraints.push(table.constraint().clone());
+        constraints.extend(table.scale_constraint());
+        constraints.extend(scaled_constraints);
         // All owners share one physical source; each binding projects its exact keys.
         let plan = GgufCheckpointPlan::new(
             "qwen4_exp target weights",
@@ -780,6 +841,7 @@ impl GgufTextPlan {
             resolution,
             catalog,
             entries,
+            expert_scales,
             formats,
         };
         // Validate transformed shape/dtype contracts now without reading payloads.
@@ -1105,7 +1167,14 @@ impl GgufTextPlan {
         .map_err(PreparationError::Contract)?;
         for recipe in recipes.values_mut() {
             if let Recipe::Concatenate { inputs, .. } = recipe {
-                *inputs = self.uniform_inputs(std::mem::take(inputs))?;
+                *inputs = self.uniform_inputs(
+                    std::mem::take(inputs)
+                        .into_iter()
+                        .map(|input| self.apply_expert_weight_scale(input))
+                        .collect(),
+                )?;
+            } else {
+                *recipe = self.apply_expert_weight_scale(recipe.clone());
             }
         }
         self.validate_recipes(
@@ -1117,6 +1186,18 @@ impl GgufTextPlan {
                 .collect::<Result<_, _>>()
                 .map_err(PreparationError::Contract)?,
         )
+    }
+
+    fn apply_expert_weight_scale(&self, recipe: Recipe) -> Recipe {
+        if let Recipe::Source { key, .. } = &recipe {
+            if let Some(scale) = self.expert_scales.get(key) {
+                return Recipe::ScaleF32 {
+                    weight: Box::new(recipe),
+                    scale: Box::new(Recipe::source(scale, TensorSelection::Full)),
+                };
+            }
+        }
+        recipe
     }
 }
 

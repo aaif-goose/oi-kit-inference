@@ -71,12 +71,16 @@ pub(super) fn select(
     )
     .map_err(load_error)?;
     let embedded = request.drafting().embedded_capacity();
-    let prediction = if embedded.is_some() && normalized.target.gguf_source().is_some() {
+    let prediction = if let Some(target) = normalized
+        .target
+        .gguf_source()
+        .filter(|_| embedded.is_some())
+    {
         let path = request.prediction_source().ok_or_else(|| {
             load_error(crate::qwen4_exp::prepared::PreparationError::MissingPrediction.into())
         })?;
         Some(std::sync::Arc::new(
-            crate::prepared_sources::prediction::InspectedPredictionSource::inspect(path)
+            crate::prepared_sources::prediction::InspectedPredictionSource::inspect(path, target)
                 .map_err(|e| PreparationSelectionError::PredictionSource(std::sync::Arc::new(e)))?,
         ))
     } else {

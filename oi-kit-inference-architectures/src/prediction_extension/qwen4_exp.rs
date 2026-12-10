@@ -67,8 +67,8 @@ where
     }
 }
 
-/// Typed prediction strategy for the common speculative driver. Vocabulary stays
-/// with the target; providers and module owners are independent of lane snapshots.
+/// Typed prediction strategy for the common speculative driver. Providers and
+/// module owners are independent of lane snapshots.
 /// Construction of selected owners and public family admission are separate steps.
 pub struct MaterializedQwen4Prediction<B, M, P>
 where
@@ -195,8 +195,11 @@ where
         };
         M::invoke_module_with_shared(self.unit, Some(self.shared), context, |unit, shared| {
             let outcome = (|| {
-                let embedded = architecture.prediction_embedding(self.tokens, context)?;
                 let shared = shared.expect("Qwen4 declares shared prediction weights");
+                let embedded = match shared.lookup(self.tokens, context)? {
+                    Some(embedding) => embedding,
+                    None => architecture.prediction_embedding(self.tokens, context)?,
+                };
                 let input = mtp::PredictionInput {
                     embeddings: &embedded,
                     residual: self.hidden,
@@ -222,9 +225,17 @@ where
                         &mut instrumentation,
                     ),
                 }?;
-                let logits = instrumentation.with_scope("readout", |instrumentation| {
-                    architecture.prediction_logits(&output.hidden, context, instrumentation)
-                })?;
+                let logits =
+                    instrumentation.with_scope("readout", |instrumentation| {
+                        match shared.project(&output.hidden, context)? {
+                            Some(logits) => Ok(logits),
+                            None => architecture.prediction_logits(
+                                &output.hidden,
+                                context,
+                                instrumentation,
+                            ),
+                        }
+                    })?;
                 let logits = instrumentation.apply("logits", logits)?;
                 Ok(crate::speculative_execution::EmbeddedPredictionOutput {
                     logits,

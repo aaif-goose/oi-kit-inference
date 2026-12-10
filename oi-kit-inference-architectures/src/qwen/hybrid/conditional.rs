@@ -1848,6 +1848,19 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
                 vision.map(|value| value.shape()),
             )));
         }
+        let decoder_type = parts
+            .iter()
+            .find_map(|part| match part {
+                PreparedPart::Text { embeddings, .. } => embeddings.element_type(),
+                PreparedPart::Media { .. } => None,
+            })
+            .or_else(|| {
+                self.static_modules
+                    .text
+                    .embeddings
+                    .as_ref()
+                    .and_then(EmbeddingOperator::output_element_type)
+            });
         let mut offset = 0;
         let mut embeddings = Vec::with_capacity(parts.len());
         for part in parts {
@@ -1866,12 +1879,17 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
                 }
                 PreparedPart::Media { tokens } => {
                     let length = tokens.dim(1);
-                    embeddings.push(vision.expect("validated vision output").index(
+                    let visual = vision.expect("validated vision output").index(
                         &[
                             Index::Full,
                             Index::Range(offset, offset + length),
                             Index::Full,
                         ],
+                        context,
+                    )?;
+                    embeddings.push(crate::qwen::vl::cast_visual_feature(
+                        visual,
+                        decoder_type,
                         context,
                     )?);
                     offset += length;

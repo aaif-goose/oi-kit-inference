@@ -206,7 +206,7 @@ fn embedded_family_contract(
     validate_extension_contract(extension)?;
     let depth = NonZeroUsize::new(extension.depth())
         .ok_or_else(|| invalid("embedded prediction depth must be positive"))?;
-    let model = extension.complete_architecture().model();
+    let model = extension.model();
     let grouped = model
         .uses_grouped_routed_experts()
         .then_some(SpeculativeMechanism::GroupedNeuralOperations);
@@ -3225,7 +3225,7 @@ pub(crate) fn tensor_rank(
 pub(crate) fn validate_extension_contract(
     extension: &PredictionExtensionPlan,
 ) -> Result<(), oi_kit_inference_core::artifact::ArtifactError> {
-    let depth = match (extension.kind(), extension.complete_architecture().model()) {
+    let depth = match (extension.kind(), extension.model()) {
         (PredictionExtensionKind::DeepSeekV3Mtp, SafetensorsModelConfig::DeepSeekV3(args)) => {
             usize::try_from(args.num_nextn_predict_layers)
         }
@@ -3266,7 +3266,7 @@ pub fn prediction_extension_capability(
     extension: &PredictionExtensionPlan,
 ) -> Result<crate::capability::CapabilityEstimate, oi_kit_inference_core::artifact::ArtifactError> {
     validate_extension_contract(extension)?;
-    match extension.complete_architecture().model() {
+    match extension.model() {
         SafetensorsModelConfig::DeepSeekV3(args) => crate::capability::deepseek_v3(args),
         SafetensorsModelConfig::DeepSeekV4(args) => crate::capability::deepseek_v4(args),
         SafetensorsModelConfig::Inkling(args) => crate::capability::inkling(args),
@@ -3329,7 +3329,7 @@ where
         execution_context,
         bindings: PredictionBindingIndex::for_extension(extension, tasks)?,
     };
-    let prepared = match extension.complete_architecture().model() {
+    let prepared = match extension.model() {
         SafetensorsModelConfig::DeepSeekV3(args) => construction.deepseek_v3(args),
         SafetensorsModelConfig::DeepSeekV4(args) => construction.deepseek_v4(args),
         SafetensorsModelConfig::Inkling(args) => construction.inkling(args),
@@ -3410,12 +3410,10 @@ where
         let local = crate::deepseek::v3::V3UnitFactory::from_definition(
             target_args.clone(),
             self.selected.definition().clone(),
-            Some(geometry),
+            (self.topology.tensor_parallel_size() > 1).then_some(geometry),
         )
         .map_err(PreparedExecutionError::architecture)?;
-        let descriptor =
-            crate::processor_plan::ArtifactArchitecturePlan::prediction_source(extension)
-                .architecture_descriptor();
+        let descriptor = crate::discovery::prediction_descriptor(extension);
         let mut units = Vec::with_capacity(extension.depth());
         for depth in 0..extension.depth() {
             let source_unit = source
@@ -3499,9 +3497,7 @@ where
         let target = usize::try_from(args.num_hidden_layers).map_err(|_| {
             PreparedExecutionError::architecture("DeepSeek-V4 target count exceeds usize")
         })?;
-        let descriptor =
-            crate::processor_plan::ArtifactArchitecturePlan::prediction_source(extension)
-                .architecture_descriptor();
+        let descriptor = crate::discovery::prediction_descriptor(extension);
         let mut units = Vec::with_capacity(extension.depth());
         let mut state = Vec::with_capacity(extension.depth());
         for depth in 0..extension.depth() {
@@ -3695,9 +3691,7 @@ where
         let target = usize::try_from(args.text.num_hidden_layers).map_err(|_| {
             PreparedExecutionError::architecture("Qwen hybrid target count exceeds usize")
         })?;
-        let descriptor =
-            crate::processor_plan::ArtifactArchitecturePlan::prediction_source(extension)
-                .architecture_descriptor();
+        let descriptor = crate::discovery::prediction_descriptor(extension);
         let unit_parameters = (0..extension.depth())
             .map(|depth| {
                 let source_config = source_geometry
@@ -3841,9 +3835,7 @@ where
                 "Nemotron-H prediction source and local invocations differ",
             ));
         }
-        let descriptor =
-            crate::processor_plan::ArtifactArchitecturePlan::prediction_source(extension)
-                .architecture_descriptor();
+        let descriptor = crate::discovery::prediction_descriptor(extension);
         let mut groups = Vec::with_capacity(extension.depth());
         for prediction in 0..extension.depth() {
             let mut units = Vec::with_capacity(pattern);

@@ -21,12 +21,51 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct SafetensorsEncoding {
     block: Option<BlockFp8Format>,
     excluded: BTreeSet<String>,
+    pub(in crate::qwen4_exp) affine: Option<MlxAffinePolicy>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::qwen4_exp) struct MlxAffinePolicy {
+    default: oi_kit_inference_checkpoint::AffineQuantization,
+    overrides: BTreeMap<String, oi_kit_inference_checkpoint::AffineQuantization>,
+}
+
+impl MlxAffinePolicy {
+    fn parse(value: &Value) -> Result<Self, String> {
+        use oi_kit_inference_checkpoint::WeightQuantization;
+        let parse = |value: &Value| match serde_json::from_value(value.clone()) {
+            Ok(WeightQuantization::Affine(format)) => {
+                format.validate().map_err(|error| error.to_string())?;
+                Ok(format)
+            }
+            Ok(_) => Err("Flash Next MLX requires affine quantization".into()),
+            Err(error) => Err(format!("invalid Flash Next affine policy: {error}")),
+        };
+        let default = parse(value)?;
+        let overrides = value
+            .as_object()
+            .ok_or("invalid Flash Next affine policy")?
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "mode" | "bits" | "group_size"))
+            .map(|(name, value)| Ok((name.clone(), parse(value)?)))
+            .collect::<Result<_, String>>()?;
+        Ok(Self { default, overrides })
+    }
+
+    pub fn format(&self, module: &str) -> oi_kit_inference_checkpoint::AffineQuantization {
+        self.overrides.get(module).copied().unwrap_or(self.default)
+    }
 }
 
 /// Normalizes only the released namespace aliases, never arbitrary suffix matches.
 pub fn canonical_name(name: &str) -> String {
-    if let Some(relative) = name.strip_prefix("model.language_model.") {
+    if let Some(relative) = name
+        .strip_prefix("model.language_model.")
+        .or_else(|| name.strip_prefix("language_model.model."))
+    {
         format!("model.{relative}")
+    } else if let Some(head) = name.strip_prefix("language_model.lm_head.") {
+        format!("lm_head.{head}")
     } else if name.starts_with("layers.")
         || name.starts_with("embed_tokens.")
         || name.starts_with("hyper_connection_mixer.")
@@ -41,7 +80,13 @@ pub(in crate::qwen4_exp) fn aliases(name: &str) -> Vec<String> {
         .strip_prefix("model.")
         .filter(|s| !s.starts_with("visual."))
     {
-        vec![format!("model.language_model.{relative}"), relative.into()]
+        vec![
+            format!("model.language_model.{relative}"),
+            format!("language_model.model.{relative}"),
+            relative.into(),
+        ]
+    } else if let Some(head) = name.strip_prefix("lm_head.") {
+        vec![format!("language_model.lm_head.{head}")]
     } else {
         Vec::new()
     }
@@ -49,10 +94,23 @@ pub(in crate::qwen4_exp) fn aliases(name: &str) -> Vec<String> {
 impl SafetensorsEncoding {
     /// Parses the published block-FP8 policy without routing table scales through it.
     pub fn from_json(root: &Value) -> Result<Self, String> {
-        let Some(q) = root.get("quantization_config").filter(|v| !v.is_null()) else {
+        let quantization = root.get("quantization").filter(|v| !v.is_null());
+        let config = root.get("quantization_config").filter(|v| !v.is_null());
+        if let Some(q) = config.or(quantization).filter(|q| q.get("mode").is_some()) {
+            if config.zip(quantization).is_some_and(|(a, b)| a != b) {
+                return Err("Flash Next MLX quantization declarations disagree".into());
+            }
             return Ok(Self {
                 block: None,
                 excluded: BTreeSet::new(),
+                affine: Some(MlxAffinePolicy::parse(q)?),
+            });
+        }
+        let Some(q) = config.or(quantization) else {
+            return Ok(Self {
+                block: None,
+                excluded: BTreeSet::new(),
+                affine: None,
             });
         };
         if q.get("quant_method").and_then(Value::as_str) != Some("fp8")
@@ -87,6 +145,7 @@ impl SafetensorsEncoding {
                     .map_err(|e| e.to_string())?,
             ),
             excluded,
+            affine: None,
         })
     }
     /// Exact parameter format; exclusions apply to a module and its descendants.
@@ -146,13 +205,30 @@ fn ordinary_parameters(
 ) -> Result<(), String> {
     for parameter in spec.logical_parameters().map_err(|e| e.to_string())? {
         let name = parameter.parameter.id.to_string();
-        if parameter.linear_format.is_some() {
+        if let Some(alternate) = mlx_depthwise_shape(&name, &parameter.shape) {
+            tensors.push(
+                Constraint::required(&name, parameter.shape, StoredDtypeConstraint::Floating)
+                    .with_aliases(aliases(&name))
+                    .with_alternate_shapes([alternate]),
+            );
+        } else if parameter.linear_format.is_some() {
             matrix(encoding, tensors, name, parameter.shape)?;
         } else {
             dense(tensors, name, parameter.shape);
         }
     }
     Ok(())
+}
+
+fn mlx_depthwise_shape(name: &str, canonical: &[usize]) -> Option<Vec<usize>> {
+    let [channels, 1, taps] = canonical else {
+        return None;
+    };
+    is_depthwise_kernel(name).then(|| vec![*channels, *taps, 1])
+}
+
+pub(super) fn is_depthwise_kernel(name: &str) -> bool {
+    name.ends_with(".linear_attn.conv1d.weight") || name.ends_with(".ple.conv1d.weight")
 }
 
 fn block(
@@ -223,11 +299,19 @@ pub(in crate::qwen4_exp) fn safetensors_plan(
     tables: &BTreeMap<usize, SafetensorsTableSourcePlan>,
     parameters: &TargetParameters,
     prediction: Option<&PredictionParameters>,
+    vision_layout: VisionSafetensorsLayout,
 ) -> Result<SafetensorsCheckpointPlan, String> {
     if tables.keys().copied().collect::<Vec<_>>() != config.ngram.layers {
         return Err("prepared tables do not match injection layers".into());
     }
-    safetensors_plan_inner(config, encoding, Some(tables), parameters, prediction)
+    safetensors_plan_inner(
+        config,
+        encoding,
+        Some(tables),
+        parameters,
+        prediction,
+        vision_layout,
+    )
 }
 
 /// Preliminary configuration contract. Physical table geometry is added only
@@ -242,6 +326,7 @@ pub(crate) fn safetensors_config_plan(
         None,
         &declaration.target_parameters,
         declaration.prediction_parameters.as_deref(),
+        VisionSafetensorsLayout::Canonical,
     )
 }
 
@@ -251,6 +336,7 @@ fn safetensors_plan_inner(
     tables: Option<&BTreeMap<usize, SafetensorsTableSourcePlan>>,
     parameters: &TargetParameters,
     prediction: Option<&PredictionParameters>,
+    vision_layout: VisionSafetensorsLayout,
 ) -> Result<SafetensorsCheckpointPlan, String> {
     let mut tensors = Vec::new();
     let mut groups = Vec::new();
@@ -336,7 +422,7 @@ fn safetensors_plan_inner(
                 ));
             }
         }
-        let vision = crate::qwen::vision::safetensors_plan(parameters)?;
+        let vision = vision_layout.schema(parameters)?;
         tensors.extend(vision.common_tensors);
         groups.extend(vision.layout_groups);
     }
@@ -344,6 +430,60 @@ fn safetensors_plan_inner(
     policy.allowed_suffixes.push("rotary_emb.inv_freq".into());
     SafetensorsCheckpointPlan::new("qwen4_exp SafeTensors", tensors, groups, policy)
         .map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::qwen4_exp) enum VisionSafetensorsLayout {
+    Canonical,
+    Mlx,
+}
+
+impl VisionSafetensorsLayout {
+    pub fn from_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> Self {
+        if keys.into_iter().any(|key| key.starts_with("vision_tower.")) {
+            Self::Mlx
+        } else {
+            Self::Canonical
+        }
+    }
+
+    pub fn contains(key: &str) -> bool {
+        key.starts_with("model.visual.") || key.starts_with("vision_tower.")
+    }
+
+    pub fn kernel_axes(&self, key: &str) -> Option<Vec<usize>> {
+        (matches!(self, Self::Mlx) && key == "vision_tower.patch_embed.proj.weight")
+            .then(|| vec![0, 4, 1, 2, 3])
+    }
+
+    pub fn canonical_name(&self, key: &str) -> String {
+        key.strip_prefix("vision_tower.")
+            .map_or_else(|| key.into(), |name| format!("model.visual.{name}"))
+    }
+
+    pub fn schema(
+        &self,
+        vision: &crate::qwen::vision::Declaration,
+    ) -> Result<SafetensorsCheckpointPlan, String> {
+        let mut plan = crate::qwen::vision::safetensors_plan(vision)?;
+        if let Self::Mlx = self {
+            for tensor in &mut plan.common_tensors {
+                let name = tensor
+                    .key
+                    .strip_prefix("model.visual.")
+                    .ok_or("unexpected vision namespace")?;
+                tensor.key = format!("vision_tower.{name}");
+                if self.kernel_axes(&tensor.key).is_some() {
+                    // The MLX Conv3d source stores channels on the innermost axis.
+                    let [output, input, time, height, width] = tensor.shape.as_slice() else {
+                        return Err("MLX patch projection requires rank five".into());
+                    };
+                    tensor.shape = vec![*output, *time, *height, *width, *input];
+                }
+            }
+        }
+        Ok(plan)
+    }
 }
 
 fn prediction_tensors(

@@ -428,7 +428,7 @@ impl TargetPartitionExecutionPlan {
         self.prediction.as_ref().map(|(_, state)| state)
     }
     /// Separate SafeTensors prediction headers retained for a GGUF target.
-    pub fn prediction_header(&self) -> Option<&SafetensorsPredictionPlan> {
+    pub fn prediction_header(&self) -> Option<&PredictionSourcePlan> {
         self.header.prediction_header()
     }
     pub(super) fn select_prediction(

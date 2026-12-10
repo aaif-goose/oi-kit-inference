@@ -1,7 +1,9 @@
 //! Header-only table contracts and deferred, bounded literal acquisition.
 use super::*;
 use oi_kit_inference_checkpoint::validation::{CatalogTensorMetadata, SafetensorsCatalog};
-use oi_kit_inference_checkpoint::{recipe::RecipeCatalog, store::TensorMetadata};
+use oi_kit_inference_checkpoint::{
+    recipe::RecipeCatalog, store::TensorMetadata, AffineQuantization, WeightQuantization,
+};
 
 /// One admitted injection table. Header admission needs no readable source;
 /// binding pins physical metadata and provenance before acquiring any literals.
@@ -14,6 +16,7 @@ pub struct SafetensorsTableSourcePlan {
     total: u64,
     pub(super) catalog: BTreeMap<String, CatalogTensorMetadata>,
     pub(super) shards: Vec<String>,
+    shard_recipes: Vec<DerivedWeightRecipe>,
     names: [String; 3],
     pub(super) scale_name: Option<String>,
 }
@@ -25,7 +28,7 @@ impl RecipeCatalog for SafetensorsTableSourcePlan {
             .ok_or_else(|| StoreError::UnknownTensor { key: key.into() })?;
         let scalar_bytes = match header.stored_dtype {
             StoredDtype::I64 => 8,
-            StoredDtype::F32 => 4,
+            StoredDtype::F32 | StoredDtype::U32 => 4,
             StoredDtype::BF16 | StoredDtype::F16 => 2,
             StoredDtype::F8E4M3 => 1,
             _ => unreachable!("admitted scalar encoding"),
@@ -87,6 +90,7 @@ impl SafetensorsTableSourcePlan {
         let keys = source.keys();
         let roots: Vec<_> = [
             format!("model.language_model.layers.{layer}.ple.ple_embedding"),
+            format!("language_model.model.layers.{layer}.ple.ple_embedding"),
             format!("model.layers.{layer}.ple.ple_embedding"),
             format!("layers.{layer}.ple.ple_embedding"),
         ]
@@ -99,37 +103,95 @@ impl SafetensorsTableSourcePlan {
             ));
         }
         let root = &roots[0];
-        let prefix = format!("{root}.ngram_embedding.shard_");
-        if keys.iter().filter(|key| key.starts_with(&prefix)).count() != shards {
+        let dense_prefix = format!("{root}.ngram_embedding.shard_");
+        let affine_prefix = format!("{root}.ngram_embedding.shards.");
+        let count = |prefix: &str| keys.iter().filter(|key| key.starts_with(prefix)).count();
+        let affine = count(&affine_prefix) != 0;
+        if (affine
+            && (count(&dense_prefix) != 0 || count(&affine_prefix) != shards.saturating_mul(3)))
+            || (!affine && count(&dense_prefix) != shards)
+        {
             return Err(invalid("table shard count differs from the declared split"));
         }
+        let prefix = if affine { affine_prefix } else { dense_prefix };
         let width = config.ngram.embedding_dim / heads as i32;
         let mut catalog = BTreeMap::new();
-        let mut shard_names = Vec::with_capacity(shards);
+        let mut shard_names = Vec::new();
+        let mut shard_recipes = Vec::with_capacity(shards);
         let mut total = 0u64;
         let mut dtype = None;
         for shard in 0..shards {
-            let name = format!("{prefix}{shard}.weight");
+            let module = format!("{prefix}{shard}");
+            let name = format!("{module}.weight");
             let meta = source.metadata(&name).map_err(invalid)?;
             if meta.shape.len() != 2
                 || meta.shape[0] == 0
-                || meta.shape[1] != width as usize
-                || !matches!(
-                    meta.stored_dtype,
-                    StoredDtype::BF16 | StoredDtype::F16 | StoredDtype::F32 | StoredDtype::F8E4M3
-                )
                 || dtype
                     .as_ref()
                     .is_some_and(|dtype| dtype != &meta.stored_dtype)
             {
                 return Err(invalid(format!("malformed table shard {name}")));
             }
+            let recipe = if affine {
+                let [rows, words] = [meta.shape[0], meta.shape[1]];
+                let [scales, biases] = ["scales", "biases"].map(|slot| format!("{module}.{slot}"));
+                let scale = source.metadata(&scales).map_err(invalid)?;
+                let bias = source.metadata(&biases).map_err(invalid)?;
+                let width = width as usize;
+                if meta.stored_dtype != StoredDtype::U32
+                    || scale.stored_dtype != StoredDtype::BF16
+                    || scale.stored_dtype != bias.stored_dtype
+                    || scale.shape != bias.shape
+                    || scale.shape.len() != 2
+                    || scale.shape[0] != rows
+                    || scale.shape[1] == 0
+                    || !width.is_multiple_of(scale.shape[1])
+                {
+                    return Err(invalid(format!("malformed affine companions for {name}")));
+                }
+                let bits = words
+                    .checked_mul(32)
+                    .filter(|bits| bits.is_multiple_of(width))
+                    .and_then(|bits| i32::try_from(bits / width).ok())
+                    .ok_or_else(|| invalid("invalid affine table bit width"))?;
+                let group =
+                    i32::try_from(width / scale.shape[1]).map_err(|e| invalid(e.to_string()))?;
+                let format =
+                    AffineQuantization::new(group, bits).map_err(|e| invalid(e.to_string()))?;
+                WeightQuantization::Affine(format)
+                    .packed_word_geometry(width)
+                    .map_err(|e| invalid(e.to_string()))?;
+                shard_names.extend([scales.clone(), biases.clone()]);
+                catalog.insert(scales.clone(), scale);
+                catalog.insert(biases.clone(), bias);
+                DerivedWeightRecipe::DecodeAffine {
+                    format,
+                    operands: Box::new(
+                        [name.clone(), scales, biases]
+                            .map(|key| DerivedWeightRecipe::source(key, TensorSelection::Full)),
+                    ),
+                }
+            } else {
+                if meta.shape[1] != width as usize
+                    || !matches!(
+                        meta.stored_dtype,
+                        StoredDtype::BF16
+                            | StoredDtype::F16
+                            | StoredDtype::F32
+                            | StoredDtype::F8E4M3
+                    )
+                {
+                    return Err(invalid(format!("malformed table shard {name}")));
+                }
+                DerivedWeightRecipe::source(&name, TensorSelection::Full)
+            };
             total = total
                 .checked_add(meta.shape[0] as u64)
                 .ok_or_else(|| invalid("table row count overflow"))?;
             dtype = Some(meta.stored_dtype.clone());
             catalog.insert(name.clone(), meta);
             shard_names.push(name);
+            shard_recipes.push(recipe);
         }
         if total > i64::MAX as u64 || !total.is_multiple_of(vocabulary_alignment) {
             return Err(invalid("table row count differs from vocabulary alignment"));
@@ -153,10 +215,11 @@ impl SafetensorsTableSourcePlan {
         }
         let scale_name = format!("{root}.ngram_embedding.weight_scale");
         let fp8 = dtype == Some(StoredDtype::F8E4M3);
-        if !fp8 && keys.contains(&scale_name) {
+        let affine_scale = affine && keys.contains(&scale_name);
+        if !fp8 && !affine_scale && keys.contains(&scale_name) {
             return Err(invalid("dense table unexpectedly has an FP8 scale"));
         }
-        let scale_name = if fp8 {
+        if fp8 || affine_scale {
             let meta = source.metadata(&scale_name).map_err(invalid)?;
             if !matches!(meta.shape.as_slice(), [] | [1])
                 || !matches!(
@@ -164,15 +227,32 @@ impl SafetensorsTableSourcePlan {
                     StoredDtype::BF16 | StoredDtype::F16 | StoredDtype::F32
                 )
             {
-                return Err(invalid(
-                    "FP8 table scale must be a single floating scalar, not an expert block scale",
-                ));
+                return Err(invalid("table scale must be a single floating scalar"));
             }
             catalog.insert(scale_name.clone(), meta);
-            Some(scale_name)
-        } else {
-            None
-        };
+        }
+        if affine_scale {
+            // These exports quantize the unscaled rows and retain their original
+            // scalar. Apply it only to the rows selected by the bounded lookup.
+            let scale = DerivedWeightRecipe::Reshape {
+                input: Box::new(DerivedWeightRecipe::Cast {
+                    input: Box::new(DerivedWeightRecipe::source(
+                        &scale_name,
+                        TensorSelection::Full,
+                    )),
+                    dtype: oi_kit_inference_checkpoint::recipe::RecipeDtype::F32,
+                }),
+                shape: Vec::new(),
+            };
+            for recipe in &mut shard_recipes {
+                *recipe = DerivedWeightRecipe::ScaleF32 {
+                    weight: Box::new(recipe.clone()),
+                    scale: Box::new(scale.clone()),
+                };
+            }
+            shard_names.push(scale_name.clone());
+        }
+        let scale_name = fp8.then_some(scale_name);
         Ok(Self {
             config: config.clone(),
             layer,
@@ -181,6 +261,7 @@ impl SafetensorsTableSourcePlan {
             total,
             catalog,
             shards: shard_names,
+            shard_recipes,
             names,
             scale_name,
         })
@@ -221,11 +302,7 @@ impl SafetensorsTableSourcePlan {
             }),
             recipe: DerivedWeightRecipe::Concatenate {
                 axis: 0,
-                inputs: self
-                    .shards
-                    .iter()
-                    .map(|key| DerivedWeightRecipe::source(key, TensorSelection::Full))
-                    .collect(),
+                inputs: self.shard_recipes.clone(),
             },
             metadata: self
                 .catalog

@@ -8,7 +8,7 @@ use oi_kit_inference_runtime::{
 
 impl PredictionSpec {
     /// Complete shared and depth-local storage, including retained encoding companions.
-    /// Target embedding and vocabulary parameters remain with their target owner.
+    /// An independent prediction vocabulary is part of the shared parameter group.
     pub fn parameter_description(&self) -> Result<ArchitectureParameterDescription, Error> {
         self.logical_parameters()?;
         let graph = ExecutionGraph::chain([PREDICTION_EXECUTION_GROUP])

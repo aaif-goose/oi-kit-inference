@@ -36,8 +36,10 @@ pub(crate) fn catalog_plan(
             config.text = config.text.without_prediction();
         }
     }
+    let converted_next = config.text.variant == HybridVariant::Qwen3Next
+        && keys.iter().any(|key| is_switch_mlp(key));
     let mut plan = composite_safetensors_plan(&config)?;
-    if converted {
+    if converted || converted_next {
         for tensor in plan
             .common_tensors
             .iter_mut()
@@ -48,8 +50,15 @@ pub(crate) fn catalog_plan(
                     .flat_map(|variant| variant.tensors.iter_mut())
             }))
         {
-            if let Some(physical) = physical_name(&tensor.key) {
-                tensor.aliases = vec![physical.clone()];
+            let physical = if converted {
+                physical_name(&tensor.key)
+            } else {
+                Some(tensor.key.clone())
+            };
+            if let Some(physical) = physical {
+                if physical != tensor.key {
+                    tensor.aliases = vec![physical.clone()];
+                }
                 let mut shape = tensor.shape.clone();
                 if tensor.key.ends_with(".linear_attn.conv1d.weight") {
                     shape.swap(1, 2);
@@ -73,6 +82,10 @@ pub(crate) fn catalog_plan(
         }
     }
     Ok((config, plan))
+}
+
+fn is_switch_mlp(key: &str) -> bool {
+    key.starts_with("model.layers.") && key.contains(".mlp.switch_mlp.")
 }
 
 fn physical_name(canonical: &str) -> Option<String> {
@@ -106,8 +119,12 @@ pub(super) fn recipes(
     if store.source_backend().map_err(|error| error.to_string())? == WeightStoreBackend::Gguf {
         return Ok(recipes);
     }
-    for physical in store.source_keys() {
-        let Some(canonical) = canonical_name(&physical) else {
+    let keys = store.source_keys();
+    let converted_next = keys.iter().any(|key| is_switch_mlp(key));
+    for physical in keys {
+        let Some(canonical) =
+            canonical_name(&physical).or_else(|| converted_next.then(|| physical.clone()))
+        else {
             continue;
         };
         if !owns(&canonical) {

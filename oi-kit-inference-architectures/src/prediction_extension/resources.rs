@@ -26,10 +26,7 @@ impl crate::SelectedPreparation {
         let descriptor = if let Some((descriptor, _)) = &retained {
             descriptor.clone()
         } else if let Some(extension) = extension {
-            crate::processor_plan::ArtifactArchitecturePlan::from_safetensors_architecture(
-                extension.complete_architecture().clone(),
-            )
-            .architecture_descriptor()
+            crate::discovery::prediction_descriptor(extension)
         } else {
             return Err(invalid(
                 "selected prediction has no retained architecture discovery",
@@ -168,7 +165,7 @@ impl crate::SelectedPreparation {
                 Vec::new(),
             )
         } else {
-            let model = extension.map(|extension| extension.complete_architecture().model());
+            let model = extension.map(|extension| extension.model());
             use crate::configuration::SafetensorsModelConfig as Model;
             match model {
                 Some(Model::QwenHybrid(args)) => (

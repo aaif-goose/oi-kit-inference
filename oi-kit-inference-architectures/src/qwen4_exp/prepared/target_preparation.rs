@@ -25,7 +25,7 @@ pub struct TargetArtifactDeclaration {
     pub(super) banks: BTreeMap<String, Arc<ParameterBankRecipes>>,
     pub(super) static_recipes: BTreeMap<String, DerivedWeightRecipe>,
     pub(super) unit_recipes: Vec<BTreeMap<String, DerivedWeightRecipe>>,
-    pub(super) embedded_prediction: Option<SafetensorsPredictionPlan>,
+    pub(super) embedded_prediction: Option<PredictionSourcePlan>,
     pub(super) vision_reset: Option<Result<u32, ()>>,
 }
 impl RecipeCatalog for TargetArtifactDeclaration {
@@ -305,7 +305,7 @@ pub struct TargetPreparationPlan {
     capability: crate::capability::CapabilityEstimate,
     pub(super) load_selection: Option<RoutedTextSelectionRequest>,
     prediction: Option<(
-        SafetensorsPredictionPlan,
+        PredictionSourcePlan,
         bool,
         PredictionSpec,
         ParameterFormats,
@@ -366,7 +366,7 @@ impl TargetPreparationPlan {
     /// Adds a compatible separately admitted prediction role.
     pub fn with_prediction_source(
         self,
-        header: SafetensorsPredictionPlan,
+        header: PredictionSourcePlan,
         limits: PredictionLimits,
         streams: Vec<AppendStreamBinding>,
     ) -> Result<Self, PreparationError> {
@@ -378,7 +378,7 @@ impl TargetPreparationPlan {
     }
     fn add_prediction(
         mut self,
-        companion: SafetensorsPredictionPlan,
+        companion: PredictionSourcePlan,
         separate: bool,
         limits: PredictionLimits,
         streams: Vec<AppendStreamBinding>,
@@ -407,7 +407,7 @@ impl TargetPreparationPlan {
         Ok(self)
     }
     /// Separate prediction source authority, if required by this preparation.
-    pub fn prediction_header(&self) -> Option<&SafetensorsPredictionPlan> {
+    pub fn prediction_header(&self) -> Option<&PredictionSourcePlan> {
         self.prediction
             .as_ref()
             .and_then(|(h, separate, _, _, _)| separate.then_some(h))
@@ -575,7 +575,7 @@ impl SelectedTargetPreparation {
     }
 
     /// Retained companion metadata, never a reopened artifact.
-    pub fn prediction_header(&self) -> Option<&SafetensorsPredictionPlan> {
+    pub fn prediction_header(&self) -> Option<&PredictionSourcePlan> {
         self.plan.prediction_header()
     }
     /// Exact independent state realization retained from joint cold selection.
@@ -625,7 +625,7 @@ pub(super) fn validate_row_requests(
 /// The two source namespaces stay distinct; only metadata is composed here.
 struct PredictionCatalog<'a> {
     target: &'a dyn RecipeCatalog,
-    prediction: &'a SafetensorsPredictionPlan,
+    prediction: &'a PredictionSourcePlan,
 }
 impl RecipeCatalog for PredictionCatalog<'_> {
     fn tensor_metadata(

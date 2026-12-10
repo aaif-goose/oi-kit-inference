@@ -5,25 +5,53 @@ use std::{collections::BTreeMap, path::Path};
 use oi_kit_inference_core::{
     artifact::{ArtifactError, ArtifactFile},
     checkpoint::TensorCatalog,
-    ArtifactFormat, ArtifactInspection, GgufCompanionRequirement, ModelConfiguration,
-    ModelConfigurationResolver, ResolvedModelConfiguration, ValidatedGguf,
+    ArtifactFormat, GgufCompanionRequirement, ModelConfiguration, ModelConfigurationResolver,
+    ResolvedModelConfiguration, ValidatedGguf,
 };
 
 use crate::{
     configuration::{ModelConfigurations, PortableSafetensorsCatalog, SafetensorsModelConfig},
     qwen4_exp::{
-        checkpoint::schema::SafetensorsEncoding, prepared::SafetensorsPredictionPlan, Declaration,
+        checkpoint::schema::SafetensorsEncoding, prepared::PredictionSourcePlan, Declaration,
     },
 };
 
 #[derive(Debug, Clone)]
 pub(crate) struct InspectedPredictionSource {
-    inspection: ArtifactInspection<SafetensorsPredictionPlan>,
+    header: PredictionSourcePlan,
+    physical: crate::artifact_preparation::PhysicalArtifactPreparation,
     files: Vec<ArtifactFile>,
 }
 
 impl InspectedPredictionSource {
-    pub(crate) fn inspect(path: &Path) -> Result<Self, ArtifactError> {
+    pub(crate) fn inspect(
+        path: &Path,
+        target: &crate::qwen4_exp::checkpoint::gguf_text::GgufTextPlan,
+    ) -> Result<Self, ArtifactError> {
+        use crate::artifact_preparation::PhysicalArtifactPreparation;
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        {
+            let checkpoint = oi_kit_inference_gguf::Checkpoint::open(path)
+                .map_err(|error| invalid(error.to_string()))?;
+            let files = checkpoint
+                .shards()
+                .iter()
+                .enumerate()
+                .map(|(index, shard)| {
+                    ArtifactFile::new(format!("prediction/shard-{index}"), shard.path())
+                })
+                .collect();
+            let (header, physical) =
+                crate::qwen4_exp::prepared::prepare_gguf_prediction(checkpoint, target)
+                    .map_err(|error| invalid(error.to_string()))?;
+            return Ok(Self {
+                header,
+                physical,
+                files,
+            });
+        }
         let inspection =
             oi_kit_inference_core::artifact::inspect_artifact(path, &PredictionResolver)?;
         let PredictionPlan::Admitted(header) = inspection.architecture_plan() else {
@@ -42,32 +70,29 @@ impl InspectedPredictionSource {
             "prediction/config.json",
             inspection.path().join("config.json"),
         ));
+        let physical = PhysicalArtifactPreparation::Safetensors {
+            catalog: oi_kit_inference_core::artifact::prepared_safetensors_metadata(
+                inspection.tensors(),
+            )?,
+            shards: shards.clone(),
+            resolution: header.resolution().clone(),
+            namespace: None,
+        };
         Ok(Self {
-            inspection: inspection.map_architecture_plan(|_| header),
+            header,
+            physical,
             files,
         })
     }
 
-    pub(crate) fn header_plan(&self) -> &SafetensorsPredictionPlan {
-        self.inspection.architecture_plan()
+    pub(crate) fn header_plan(&self) -> &PredictionSourcePlan {
+        &self.header
     }
 
     pub(crate) fn artifact_declaration(
         &self,
-    ) -> Result<crate::artifact_preparation::PhysicalArtifactPreparation, ArtifactError> {
-        let shards = self
-            .inspection
-            .safetensors_shards()
-            .ok_or_else(|| invalid("prediction companion has no retained SafeTensors shards"))?;
-        Ok(
-            crate::artifact_preparation::PhysicalArtifactPreparation::Safetensors {
-                catalog: oi_kit_inference_core::artifact::prepared_safetensors_metadata(
-                    self.inspection.tensors(),
-                )?,
-                shards: shards.clone(),
-                resolution: self.header_plan().resolution().clone(),
-            },
-        )
+    ) -> crate::artifact_preparation::PhysicalArtifactPreparation {
+        self.physical.clone()
     }
 
     pub(crate) fn files(&self) -> Vec<ArtifactFile> {
@@ -78,7 +103,7 @@ impl InspectedPredictionSource {
 #[derive(Debug, Clone)]
 enum PredictionPlan {
     Unadmitted(std::sync::Arc<Declaration>, SafetensorsEncoding),
-    Admitted(SafetensorsPredictionPlan),
+    Admitted(PredictionSourcePlan),
 }
 
 struct PredictionResolver;
@@ -162,7 +187,7 @@ impl ModelConfigurationResolver for PredictionResolver {
                 Ok((tensor.name.clone(), source))
             })
             .collect::<Result<BTreeMap<_, _>, ArtifactError>>()?;
-        SafetensorsPredictionPlan::prepare(
+        PredictionSourcePlan::prepare(
             &PortableSafetensorsCatalog(tensors),
             config,
             encoding,

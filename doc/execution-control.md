@@ -1904,11 +1904,12 @@ capture; shared generation supplies fresh collectors per cursor advancement.
 
 Default loading runs the target even when MTP weights are present. Explicit embedded
 prediction installs separately selected prediction state and the shared speculative
-executor. Target residual capture preserves every stream before collapse, and the
-target owns shared embedding/output parameters. A GGUF target accepts a matching
-SafeTensors prediction companion through `ExecutionPlan::with_prediction_source(path)`;
-full and prediction-only companions retain source admission and provenance separately
-from the target.
+executor. Target residual capture preserves every stream before collapse. A
+Flash Next GGUF target accepts a matching SafeTensors or GGUF prediction companion
+through `ExecutionPlan::with_prediction_source(path)`. SafeTensors and
+shared-vocabulary GGUF companions use the target's embedding and output projection.
+GGUF companions with their own vocabulary weights bind those weights to prediction.
+Every companion retains source admission and provenance separately from the target.
 
 Text and image/video prediction prefill use causal chunks at the selected invocation
 limit. The final residual of a chunk pairs with the first original token of the next

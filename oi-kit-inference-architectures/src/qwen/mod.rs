@@ -12,6 +12,7 @@ pub(crate) use parallel::parameter_description;
 pub mod vision;
 pub mod vl;
 
+pub(crate) use checkpoint::resolve_mlx_catalog;
 pub use checkpoint::{
     expert_recipes, expert_residency_catalog, expert_unit_recipes, gguf_plan,
     load_time_quantization, rank_local_expert_recipes, safetensors_plan,

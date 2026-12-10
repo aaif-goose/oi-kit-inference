@@ -663,6 +663,52 @@ pub fn model_args_from_config_value(
     }
     text.fp8 = top.quantization_config.or(text.fp8);
     text.quantization = top.quantization.or(text.quantization);
+    if variant == HybridVariant::Qwen3Next {
+        let overrides = crate::format_references::mlx_weight_overrides(value, |key| {
+            key.starts_with("model.layers.")
+                && (key.ends_with(".mlp.gate") || key.ends_with(".mlp.shared_expert_gate"))
+        })
+        .map_err(invalid)?;
+        if let (Some(format), Some(overrides)) = (text.quantization, overrides) {
+            text.linear_formats.extend(
+                overrides
+                    .into_iter()
+                    .map(|(name, format)| (name, format.into())),
+            );
+            for (layer, policy) in text.layer_schedule.iter().enumerate() {
+                if *policy == HybridLayerPolicy::LinearAttention {
+                    for projection in ["in_proj_ba", "in_proj_b", "in_proj_a"] {
+                        text.linear_formats.insert(
+                            format!("model.layers.{layer}.linear_attn.{projection}.weight"),
+                            format.into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if matches!(
+        variant,
+        HybridVariant::Qwen35Dense | HybridVariant::Qwen35Moe
+    ) && text.quantization.is_some()
+    {
+        let overrides = crate::format_references::mlx_weight_overrides(value, |key| {
+            key.starts_with("language_model.model.") || key == "language_model.lm_head"
+        })
+        .map_err(invalid)?;
+        if let Some(overrides) = overrides {
+            text.linear_formats
+                .extend(overrides.into_iter().map(|(physical, format)| {
+                    let canonical = physical
+                        .strip_prefix("language_model.")
+                        .expect("filtered text module");
+                    (canonical.to_owned(), format.into())
+                }));
+        }
+    }
+    if variant == HybridVariant::Qwen35Moe {
+        super::checkpoint::resolve_switch_mlp_formats(&mut text).map_err(invalid)?;
+    }
     if let Some(tied) = top.tie_word_embeddings {
         text.tie_word_embeddings = tied;
     }
@@ -794,7 +840,17 @@ pub(crate) fn gguf_config_and_prediction_blocks(
             .collect(),
     )
     .map_err(|error| invalid(format!("hybrid {error}")))?;
-    let vocab_size = gguf_i32(metadata, &key("vocab_size"))?;
+    let vocab_size = if metadata.contains_key(&key("vocab_size")) {
+        gguf_i32(metadata, &key("vocab_size"))?
+    } else if let Some(MetadataValue::Array(oi_kit_inference_gguf::MetadataArray::String(tokens))) =
+        metadata.get("tokenizer.ggml.tokens")
+    {
+        i32::try_from(tokens.len()).map_err(|_| invalid("GGUF vocabulary length exceeds i32"))?
+    } else {
+        return Err(invalid(
+            "GGUF requires a vocabulary size or tokenizer tokens",
+        ));
+    };
     let declared_experts = gguf_optional_i64(metadata, &key("expert_count"))?
         .map(i32::try_from)
         .transpose()

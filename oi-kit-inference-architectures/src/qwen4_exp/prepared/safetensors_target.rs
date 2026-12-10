@@ -1,4 +1,5 @@
 //! Complete header admission followed by exact source binding and bounded literals.
+use super::mlx_safetensors::MlxSources;
 use super::*;
 use crate::qwen4_exp::mtp::{PredictionLimits, PredictionSpec};
 use crate::routed_text::SelectedRoutedTextRealization;
@@ -16,7 +17,7 @@ use oi_kit_inference_runtime::{ReplicatedTextPhysicalSource, SelectedRowLookupPl
 #[derive(Debug, Clone)]
 pub struct SafetensorsTargetPlan {
     declaration: Arc<crate::qwen4_exp::Declaration>,
-    prediction: Option<SafetensorsPredictionPlan>,
+    prediction: Option<PredictionSourcePlan>,
     parameters: Arc<TargetParameters>,
     formats: ParameterFormats,
     banks: BTreeMap<String, Arc<ParameterBankRecipes>>,
@@ -24,6 +25,7 @@ pub struct SafetensorsTargetPlan {
     checkpoint: SafetensorsCheckpointPlan,
     resolution: ResolvedCheckpointPlan,
     tables: BTreeMap<usize, SafetensorsTableSourcePlan>,
+    mlx: Option<MlxSources>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +46,7 @@ impl HeaderCatalog {
         use oi_kit_inference_checkpoint::StoredDtype;
         let width = match metadata.stored_dtype {
             StoredDtype::I64 => 8u64,
-            StoredDtype::F32 => 4,
+            StoredDtype::F32 | StoredDtype::U32 => 4,
             StoredDtype::BF16 | StoredDtype::F16 => 2,
             StoredDtype::F8E4M3 => 1,
             _ => return None,
@@ -107,7 +109,6 @@ impl SafetensorsTargetPlan {
         declaration: Arc<crate::qwen4_exp::Declaration>,
         encoding: SafetensorsEncoding,
     ) -> Result<Self, PreparationError> {
-        let config = declaration.configuration();
         let mut headers = BTreeMap::new();
         for key in catalog.keys() {
             let metadata = catalog.metadata(&key).map_err(PreparationError::Contract)?;
@@ -118,6 +119,18 @@ impl SafetensorsTargetPlan {
             }
         }
         let catalog = HeaderCatalog(headers);
+        let declaration = if encoding.affine.is_some()
+            && declaration.prediction_parameters.is_some()
+            && !catalog.0.keys().any(|key| key.starts_with("mtp."))
+        {
+            // Target-only conversions retain the publisher's prediction config.
+            let mut config = declaration.configuration().clone();
+            config.prediction = None;
+            Arc::new(crate::qwen4_exp::Declaration::new(config)?)
+        } else {
+            declaration
+        };
+        let config = declaration.configuration();
         let tables = config
             .ngram
             .layers
@@ -137,14 +150,37 @@ impl SafetensorsTargetPlan {
             &tables,
             &parameters,
             prediction_parameters.as_deref(),
+            checkpoint::schema::VisionSafetensorsLayout::from_keys(
+                catalog.0.keys().map(String::as_str),
+            ),
         )
         .map_err(PreparationError::Contract)?;
+        let (checkpoint, mlx) = match &encoding.affine {
+            Some(policy) => {
+                let (checkpoint, sources) = MlxSources::admit(
+                    checkpoint,
+                    &catalog,
+                    policy,
+                    parameters
+                        .units
+                        .iter()
+                        .chain(
+                            prediction_parameters
+                                .iter()
+                                .flat_map(|parameters| &parameters.units),
+                        )
+                        .filter_map(|unit| unit.expert_bank()),
+                )?;
+                (checkpoint, Some(sources))
+            }
+            None => (checkpoint, None),
+        };
         let resolution = resolve_safetensors_plan(&catalog, &checkpoint)
             .map_err(|error| PreparationError::Contract(format!("{error:?}")))?;
         let keys = resolution.source_keys().iter().cloned().collect::<Vec<_>>();
         let prediction = prediction_parameters
             .map(|parameters| {
-                SafetensorsPredictionPlan::prepare_from_parameters(
+                PredictionSourcePlan::prepare_from_parameters(
                     &catalog,
                     config.clone(),
                     encoding.clone(),
@@ -157,15 +193,19 @@ impl SafetensorsTargetPlan {
             .filter(|key| !key.starts_with("mtp."))
             .cloned()
             .collect::<Vec<_>>();
-        let (mut formats, mut banks) = safetensors_formats_and_banks(
-            &catalog,
-            &target_keys,
-            &encoding,
-            parameters
-                .units
-                .iter()
-                .filter_map(|unit| unit.expert_bank()),
-        )?;
+        let (mut formats, mut banks) = if let Some(mlx) = &mlx {
+            (mlx.formats.clone(), mlx.banks.clone())
+        } else {
+            safetensors_formats_and_banks(
+                &catalog,
+                &target_keys,
+                &encoding,
+                parameters
+                    .units
+                    .iter()
+                    .filter_map(|unit| unit.expert_bank()),
+            )?
+        };
         if let Some(prediction) = &prediction {
             formats.0.extend(prediction.formats.0.clone());
             formats.1.extend(prediction.formats.1.clone());
@@ -185,6 +225,7 @@ impl SafetensorsTargetPlan {
             checkpoint,
             resolution,
             tables,
+            mlx,
         })
     }
 
@@ -230,26 +271,27 @@ impl SafetensorsTargetPlan {
             .collect::<Vec<_>>();
         let formats = self.formats.clone();
         let banks = self.banks.clone();
-        let mut static_recipes = recipes::parameter_recipes(
-            keys.clone(),
-            self.declaration.configuration(),
-            ParameterScope::Static,
-        )
-        .map_err(PreparationError::Contract)?;
+        let scope = |scope| {
+            if let Some(mlx) = &self.mlx {
+                mlx.scope(self.declaration.configuration(), scope)
+            } else {
+                recipes::parameter_recipes_with_depthwise_layout(
+                    &self.catalog,
+                    keys.clone(),
+                    self.declaration.configuration(),
+                    scope,
+                )
+                .map_err(PreparationError::Contract)
+            }
+        };
+        let mut static_recipes = scope(ParameterScope::Static)?;
         static_recipes.retain(|name, _| {
             name.starts_with("model.embed_tokens.")
                 || name.starts_with("model.hyper_connection_mixer.")
                 || name.starts_with("lm_head.")
         });
         let unit_recipes = TargetInvocation::schedule(self.declaration.configuration())
-            .map(|invocation| {
-                recipes::parameter_recipes(
-                    keys.clone(),
-                    self.declaration.configuration(),
-                    invocation.parameter_scope(),
-                )
-                .map_err(PreparationError::Contract)
-            })
+            .map(|invocation| scope(invocation.parameter_scope()))
             .collect::<Result<Vec<_>, _>>()?;
         let prediction = self
             .prediction
@@ -334,6 +376,20 @@ impl SafetensorsTargetPlan {
     /// Source declaration retained from configuration through complete header admission.
     pub fn parameter_declaration(&self) -> &Arc<crate::qwen4_exp::Declaration> {
         &self.declaration
+    }
+
+    pub(crate) fn mlx_embedding_dtype_source(&self) -> Option<&str> {
+        let recipe = self
+            .mlx
+            .as_ref()?
+            .recipes
+            .get("model.embed_tokens.weight")?;
+        if let DerivedWeightRecipe::Cast { input, .. } = recipe {
+            if let DerivedWeightRecipe::DecodeAffine { operands, .. } = input.as_ref() {
+                return operands[1].source_keys().into_iter().next();
+            }
+        }
+        recipe.source_keys().into_iter().next()
     }
 
     /// Declares the integrated tower from this admission's exact tensor headers.
