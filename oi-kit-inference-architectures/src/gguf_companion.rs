@@ -420,7 +420,8 @@ pub(crate) fn resolve_media_projector(
         _ => primary_plan.tensor_mapping().to_vec(),
     };
     let tensor_mapping = if let Some(names) = gemma_projector_names {
-        projector
+        crate::gemma4::checkpoint::prepared_mmproj_gguf(projector)
+            .map_err(|error| error.to_string())?
             .translated_outputs(|name| names.get(name).cloned().unwrap_or_else(|| name.into()))
             .map_err(|error| error.to_string())?
     } else {

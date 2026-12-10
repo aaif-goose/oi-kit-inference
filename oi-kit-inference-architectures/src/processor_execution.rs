@@ -716,6 +716,16 @@ where
     M: ProcessorOperations,
     E: std::fmt::Display,
 {
+    let waveform = AudioWaveform::new(audio.samples(), audio.sample_rate()).map_err(media_error)?;
+    if let Some(width) = plan.waveform_width {
+        let samples = oi_kit_inference_media::audio::resample_hann_sinc(waveform, plan.sample_rate)
+            .map_err(media_error)?;
+        let valid_samples = samples.len().min(plan.max_samples);
+        let frames = valid_samples.div_ceil(width);
+        let mut values = samples[..valid_samples].to_vec();
+        values.resize(frames * width, 0.0);
+        return gemma4_audio_part(values, &[1, frames, width], &vec![true; frames], mechanisms);
+    }
     let request = AudioFeatureRequest::SemicausalHtk {
         config: LogMelConfig {
             sample_rate: plan.sample_rate,
@@ -731,7 +741,6 @@ where
         },
         arithmetic: plan.arithmetic,
     };
-    let waveform = AudioWaveform::new(audio.samples(), audio.sample_rate()).map_err(media_error)?;
     let features = extract_audio_features(waveform, &request).map_err(media_error)?;
     if features.values.len() != features.frames.saturating_mul(features.mel_bins)
         || features.mask.len() != features.frames
@@ -741,12 +750,30 @@ where
             "audio mechanism returned inconsistent feature geometry".into(),
         ));
     }
-    let valid_frames = features.mask.iter().filter(|valid| **valid).count();
+    gemma4_audio_part(
+        features.values,
+        &[1, features.frames, features.mel_bins],
+        &features.mask,
+        mechanisms,
+    )
+}
+
+fn gemma4_audio_part<M, E>(
+    values: Vec<f32>,
+    shape: &[usize; 3],
+    valid: &[bool],
+    mechanisms: &mut M,
+) -> Result<PreparedInputPart<M::Tensor>, ProcessorExecutionError<E, M::Error>>
+where
+    M: ProcessorOperations,
+    E: std::fmt::Display,
+{
+    let valid_frames = valid.iter().filter(|frame| **frame).count();
     let payload = mechanisms
-        .tensor_f32(features.values, &[1, features.frames, features.mel_bins])
+        .tensor_f32(values, shape)
         .map_err(mechanism_error)?;
     let mask = mechanisms
-        .tensor_bool(&features.mask, &[1, features.frames])
+        .tensor_bool(valid, &[1, shape[1]])
         .map_err(optional_mechanism_error)?;
     PreparedInputPart::new_with_extents(
         InputModality::Audio,
@@ -781,8 +808,12 @@ where
     E: std::fmt::Display,
 {
     let image = normalize_rgb(image, plan.transform).map_err(media_error)?;
-    let (values, positions, grid, extent, shape) =
-        pack_gemma4(&image, plan.patch_size, plan.max_patches)?;
+    let (values, positions, grid, extent, shape) = pack_gemma4(
+        &image,
+        plan.patch_size,
+        plan.max_patches,
+        plan.channel_major,
+    )?;
     let payload = mechanisms
         .tensor_f32(values, &shape)
         .map_err(mechanism_error)?;
@@ -829,6 +860,7 @@ where
             transform: plan.transform,
             patch_size: plan.patch_size,
             max_patches: plan.max_patches,
+            channel_major: plan.channel_major,
         };
         parts.push(gemma4_image(
             InputModality::Video,
@@ -847,6 +879,7 @@ fn pack_gemma4<E, M>(
     image: &NormalizedImage,
     patch_size: usize,
     max_patches: usize,
+    channel_major: bool,
 ) -> Result<Gemma4Packed, ProcessorExecutionError<E, M>>
 where
     E: std::fmt::Display,
@@ -880,13 +913,17 @@ where
                 .map_err(|_| ProcessorExecutionError::Plan("patch column exceeds i32".into()))?;
             positions[index * 2 + 1] = i32::try_from(patch_y)
                 .map_err(|_| ProcessorExecutionError::Plan("patch row exceeds i32".into()))?;
-            let mut output = index * width;
             for y in 0..patch_size {
                 for x in 0..patch_size {
                     for channel in 0..3 {
+                        let offset = if channel_major {
+                            (channel * patch_size + y) * patch_size + x
+                        } else {
+                            (y * patch_size + x) * 3 + channel
+                        };
+                        let output = index * width + offset;
                         values[output] =
                             image.get(channel, patch_y * patch_size + y, patch_x * patch_size + x);
-                        output += 1;
                     }
                 }
             }

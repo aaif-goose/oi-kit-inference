@@ -1645,7 +1645,7 @@ fn retained_source_declarations(
     }
     if let Some(prediction) = selected.prediction_source() {
         let id = PhysicalArtifactId::Companion(ArtifactCompanionRole::Named("prediction".into()));
-        let artifact = prediction.artifact_declaration()?;
+        let artifact = prediction.artifact_declaration();
         declarations.roles.insert(
             ArtifactSourceRole::Prediction,
             BTreeMap::from([(id.clone(), artifact.resolution().source_keys().clone())]),
@@ -1875,6 +1875,14 @@ fn source_graph_identity(
                 )
             }));
             for (role, companion) in validated.companions() {
+                if *role == crate::deepseek::draft_gguf::artifact_role()
+                    && inspection
+                        .architecture_plan()
+                        .prediction_extension()
+                        .is_none()
+                {
+                    continue;
+                }
                 let role = match role {
                     ArtifactCompanionRole::MediaProjector => "media-projector".to_owned(),
                     ArtifactCompanionRole::Named(name) => format!("named/{name}"),
@@ -1901,6 +1909,14 @@ fn source_graph_identity(
     if let Some(prediction) = prediction {
         files.extend(prediction.files());
     }
+    let mlx_draft = inspection
+        .architecture_plan()
+        .prediction_extension()
+        .and_then(|extension| extension.deepseek_mlx());
+    if let Some(draft) = mlx_draft {
+        draft.verify_configuration()?;
+        files.extend(draft.files().iter().cloned());
+    }
     if let Some(adapter) = inspection.architecture_plan().draft_adapter() {
         adapter
             .verify_configuration()
@@ -1914,6 +1930,9 @@ fn source_graph_identity(
         files.extend(source.files().iter().cloned());
     }
     let identity = DeferredArtifactIdentity::filesystem(execution_identity, files)?;
+    if let Some(draft) = mlx_draft {
+        draft.verify_configuration()?;
+    }
     if let Some(adapter) = inspection.architecture_plan().draft_adapter() {
         adapter
             .verify_configuration()
@@ -1973,6 +1992,15 @@ fn prepare_ordinary_sources(
         .physical
         .remove(&PhysicalArtifactId::Primary)
         .expect("primary declaration");
+    if let Some(crate::configuration::SafetensorsModelConfig::Inkling(args)) = architecture
+        .safetensors_architecture()
+        .map(|plan| plan.model())
+    {
+        if args.mlx_mxfp4 {
+            crate::inkling::checkpoint::mlx::validate_expert_scales(args, primary.as_ref())
+                .map_err(PreparedModelSourcesError::InvalidSelection)?;
+        }
+    }
     let companions = bound
         .physical
         .into_iter()
@@ -2012,6 +2040,8 @@ fn prepare_ordinary_sources(
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
+    let mut target_companions = companion_resolutions.clone();
+    target_companions.remove(&crate::deepseek::draft_gguf::artifact_role());
     Ok(PreparedModelSourceGraph {
         prediction_placement: Arc::default(),
         source_identity,
@@ -2028,7 +2058,7 @@ fn prepare_ordinary_sources(
         resolutions: PreparedSourceResolutions {
             primary: primary_resolution,
             target: target_resolution,
-            target_companions: companion_resolutions.clone(),
+            target_companions,
             companions: companion_resolutions,
         },
         retained_construction: None,

@@ -466,16 +466,33 @@ impl Source {
 
 /// Parses and normalizes a Hugging Face configuration stream.
 pub fn model_args_from_config_reader(reader: impl Read) -> Result<ModelArgs, ConfigError> {
-    serde_json::from_reader::<_, Source>(reader)
-        .map_err(|error| ConfigError::Decode(error.to_string()))?
-        .normalize()
+    let value =
+        serde_json::from_reader(reader).map_err(|error| ConfigError::Decode(error.to_string()))?;
+    model_args_from_config_value(&value)
 }
 
 /// Parses and normalizes a Hugging Face configuration value.
 pub fn model_args_from_config_value(value: &Value) -> Result<ModelArgs, ConfigError> {
-    serde_json::from_value::<Source>(value.clone())
+    let mut args = serde_json::from_value::<Source>(value.clone())
         .map_err(|error| ConfigError::Decode(error.to_string()))?
-        .normalize()
+        .normalize()?;
+    if let Some(overrides) = crate::format_references::mlx_weight_overrides(value, |key| {
+        key.starts_with("backbone.") || key == "lm_head"
+    })
+    .map_err(invalid)?
+    {
+        args.quantized_weight_configs = Some(
+            overrides
+                .into_iter()
+                .map(|(raw, format)| {
+                    super::checkpoint::normalized_parameter_key(&raw, &args)
+                        .map(|name| (name, format))
+                })
+                .collect::<Result<_, _>>()
+                .map_err(invalid)?,
+        );
+    }
+    Ok(args)
 }
 /// Normalizes model arguments from pure GGUF metadata and tensor presence.
 pub fn model_args_from_gguf_catalog(
@@ -651,7 +668,11 @@ pub fn model_args_from_gguf_catalog(
             default_topk_group()
         },
         norm_topk_prob: if is_moe {
-            gguf_optional_i64(metadata, &key("expert_weights_norm"))?.unwrap_or(1) != 0
+            let key = key("expert_weights_norm");
+            match metadata.get(&key) {
+                Some(MetadataValue::Bool(norm)) => *norm,
+                _ => gguf_optional_i64(metadata, &key)?.unwrap_or(1) != 0,
+            }
         } else {
             true
         },

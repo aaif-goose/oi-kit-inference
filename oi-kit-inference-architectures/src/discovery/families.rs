@@ -1332,7 +1332,7 @@ pub(super) fn deepseek_v3_unit(
     output
 }
 
-fn deepseek_v4(g: &mut Builder, c: &crate::deepseek::V4Args) {
+pub(super) fn deepseek_v4(g: &mut Builder, c: &crate::deepseek::V4Args) {
     let statics = &c.parameters().statics;
     let width = statics.embedding_spec().dimensions as usize;
     let mut previous = declared_static_input(g, statics);

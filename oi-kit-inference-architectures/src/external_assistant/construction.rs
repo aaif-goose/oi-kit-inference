@@ -302,7 +302,20 @@ impl CompatibleExternalAssistantPreparation {
                 )
             }
             (
-                DispatchedNormalizedExternalAssistant::Inkling2(_),
+                DispatchedNormalizedExternalAssistant::Muse(_),
+                ExternalAssistantTargetProfile::Gemma4(args),
+            ) => {
+                let definition =
+                    crate::replicated_text::executable_component(execution.text_realization())
+                        .map_err(invalid_assistant)?;
+                (
+                    muse_invocations.expect("conditioned invocations resolved above"),
+                    definition.parameters().clone(),
+                    TargetStaticDescription::gemma4(args),
+                )
+            }
+            (
+                DispatchedNormalizedExternalAssistant::Inkling2(assistant),
                 ExternalAssistantTargetProfile::Inkling2(profile),
             ) => {
                 let definition =
@@ -314,7 +327,14 @@ impl CompatibleExternalAssistantPreparation {
                 )
                 .map_err(invalid_assistant)?;
                 (
-                    vec![(Kind::TokenEmbeddings, vec![1, 1])],
+                    vec![(
+                        if assistant.selected.config.mainline {
+                            Kind::RawTokenEmbeddings
+                        } else {
+                            Kind::TokenEmbeddings
+                        },
+                        vec![1, 1],
+                    )],
                     definition.parameters().clone(),
                     description,
                 )

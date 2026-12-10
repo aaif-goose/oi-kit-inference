@@ -77,8 +77,20 @@ pub(crate) fn from_config(
         }
         CompositeConfig::Gemma4(args) => {
             for (group, width) in [
-                (0, args.vision.as_ref().map(|vision| vision.hidden_size)),
-                (1, args.audio.as_ref().map(|audio| audio.hidden_size)),
+                (
+                    0,
+                    args.vision
+                        .as_ref()
+                        .filter(|vision| vision.num_hidden_layers > 0)
+                        .map(|vision| vision.hidden_size),
+                ),
+                (
+                    1,
+                    args.audio
+                        .as_ref()
+                        .filter(|audio| audio.num_hidden_layers > 0)
+                        .map(|audio| audio.hidden_size),
+                ),
             ] {
                 if let Some(width) = width {
                     plan = plan.with_boundary(

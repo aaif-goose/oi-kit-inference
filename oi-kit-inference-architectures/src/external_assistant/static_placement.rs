@@ -36,6 +36,9 @@ impl TargetStaticDescription {
         }
         match crate::replicated_text::composite_config(plan).map_err(|e| e.to_string())? {
             Some(crate::replicated_text::CompositeConfig::Muse(args)) => Ok(Some(Self::muse(args))),
+            Some(crate::replicated_text::CompositeConfig::Gemma4(args)) => {
+                Ok(Some(Self::gemma4(args)))
+            }
             _ => Ok(None),
         }
     }
@@ -70,6 +73,21 @@ impl TargetStaticDescription {
             norm: "model.norm.weight".into(),
             hidden: args.hidden_size,
             vocabulary: args.vocab_size,
+        }
+    }
+
+    pub(super) fn gemma4(args: &crate::gemma4::FamilyConfig) -> Self {
+        let pinned = args.pinned();
+        let embedding = pinned.embedding().weight.id.to_string();
+        Self {
+            projection: pinned
+                .ordinary
+                .head_spec()
+                .map_or_else(|| embedding.clone(), |head| head.weight.id.to_string()),
+            embedding,
+            norm: format!("{}.norm.weight", pinned.root()),
+            hidden: args.text.hidden_size,
+            vocabulary: args.text.vocab_size,
         }
     }
 

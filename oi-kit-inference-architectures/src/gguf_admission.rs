@@ -17,13 +17,68 @@ use crate::{
     GgufArchitecture,
 };
 
+/// Selects logical floating rows for the split matrices consumed by gate/up fusion.
+fn prepare_split_expert_rows(
+    checkpoint: &oi_kit_inference_gguf::Checkpoint,
+    shared: bool,
+) -> Result<Option<oi_kit_inference_gguf::Checkpoint>, String> {
+    use oi_kit_inference_gguf::QuantizedTensorRepresentation;
+    let split = checkpoint
+        .tensors()
+        .map(|tensor| tensor.descriptor())
+        .filter(|tensor| {
+            let projection = tensor
+                .name
+                .strip_suffix(".weight")
+                .and_then(|name| name.rsplit('.').next());
+            (matches!(projection, Some("ffn_gate_exps" | "ffn_up_exps"))
+                || (shared && matches!(projection, Some("ffn_gate_shexp" | "ffn_up_shexp"))))
+                && tensor
+                    .ggml_type
+                    .block_and_bytes()
+                    .is_ok_and(|(values, _)| values > 1)
+        })
+        .map(|tensor| tensor.name.clone())
+        .collect::<Vec<_>>();
+    if split.is_empty() {
+        return Ok(None);
+    }
+    checkpoint
+        .clone()
+        .into_tensor_representation(split, QuantizedTensorRepresentation::DecodedF32)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
 pub(crate) fn resolve(
     architecture: GgufArchitecture,
     checkpoint: &Checkpoint,
 ) -> Result<(GgufArchitecturePlan, CheckpointValidation), ArtifactError> {
+    let prepared = match architecture {
+        GgufArchitecture::DeepSeek2 => {
+            crate::deepseek::checkpoint::prepare_v3_gguf_recipes(checkpoint)?
+        }
+        GgufArchitecture::DeepSeek4 => {
+            crate::deepseek::checkpoint::prepare_v4_gguf_values(checkpoint)?
+        }
+        GgufArchitecture::Lfm2Moe
+        | GgufArchitecture::Inkling
+        | GgufArchitecture::MuseGlimmer
+        | GgufArchitecture::MuseSpark => {
+            prepare_split_expert_rows(checkpoint, true).map_err(ArtifactError::InvalidArtifact)?
+        }
+        GgufArchitecture::Qwen35Moe | GgufArchitecture::Qwen3Next => {
+            prepare_split_expert_rows(checkpoint, false).map_err(ArtifactError::InvalidArtifact)?
+        }
+        _ => None,
+    };
+    let checkpoint = prepared.as_ref().unwrap_or(checkpoint);
     let (model, mut plan, validation, lfm2, lfm3, kimi, nemotron, dense, gpt_oss, qwen, k2) =
         resolve_family(architecture, checkpoint).map_err(ArtifactError::InvalidArtifact)?;
-    if dense.is_some() || matches!(&model, GgufModelConfig::QwenHybrid(args) if !args.text.is_moe())
+    if dense.is_some()
+        || matches!(&model, GgufModelConfig::QwenHybrid(args) if !args.text.is_moe())
+        || (matches!(&model, GgufModelConfig::Lfm3(_))
+            && !crate::lfm3::vision::gguf::is_released_backbone(checkpoint))
     {
         admit_dense_nvfp4(checkpoint, &mut plan)?;
     }
@@ -44,7 +99,8 @@ pub(crate) fn resolve(
             gpt_oss,
             qwen,
             k2,
-        ),
+        )
+        .with_prepared_checkpoint(prepared),
         validation,
     ))
 }
@@ -358,6 +414,7 @@ fn resolve_family(
             let args =
                 crate::deepseek::parse_v4_gguf(&metadata).map_err(|error| error.to_string())?;
             let plan = crate::deepseek::v4_gguf_plan(&args)?;
+            let args = crate::deepseek::checkpoint::v4_gguf_expert_formats(checkpoint, &args)?;
             Ok((GgufModelConfig::DeepSeekV4(args), plan, None))
         }
         GgufArchitecture::DiffusionGemma => {
@@ -381,6 +438,7 @@ fn resolve_family(
                 .map_err(|error| error.to_string())?;
             let family = crate::gemma4::family_from_gguf_metadata(text, &metadata, None)
                 .map_err(|error| error.to_string())?;
+            let family = crate::gemma4::checkpoint::with_gguf_routed_formats(&family, checkpoint)?;
             let plan = crate::gemma4::gguf_plan(&family)?;
             Ok((GgufModelConfig::Gemma4(family), plan, None))
         }
@@ -438,11 +496,6 @@ fn resolve_family(
             let plan = if crate::lfm3::vision::gguf::is_released_backbone(checkpoint) {
                 crate::lfm3::vision::gguf::vl_backbone_plan(checkpoint, &declaration)?
             } else {
-                if checkpoint.tensors().any(|tensor| {
-                    tensor.descriptor().ggml_type == oi_kit_inference_gguf::GgmlType::NvFp4
-                }) {
-                    return Err("LFM3 NVFP4 requires the released VL scale layout".into());
-                }
                 crate::lfm3::gguf_plan(&declaration)?
             };
             lfm3 = Some(declaration);

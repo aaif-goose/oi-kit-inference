@@ -1,8 +1,9 @@
 //! Physical admission for the released Omni backbone and combined media projector.
 
-use oi_kit_inference_checkpoint::validation::ResolvedCheckpointPlan;
-use oi_kit_inference_gguf::Checkpoint;
+use oi_kit_inference_checkpoint::{schema::GgufCheckpointPlan, validation::ResolvedCheckpointPlan};
+use oi_kit_inference_gguf::{Checkpoint, MetadataValue};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use super::{vision_declaration, ArtifactError};
 use crate::lfm3::{
@@ -13,6 +14,18 @@ use crate::lfm3::{
 /// An admitted Omni GGUF pair with the canonical component bindings checked.
 pub struct AdmittedOmniGguf {
     pair: AdmittedAudioGguf,
+}
+
+/// Describes the visual tensors in a combined Omni GGUF media projector.
+pub fn gguf_vision_projector_schema(
+    metadata: &BTreeMap<String, MetadataValue>,
+    config: &Value,
+) -> Result<GgufCheckpointPlan, ArtifactError> {
+    Ok(vision::gguf::media_projector_schema(
+        metadata,
+        &vision_declaration(config)?,
+        "LFM3-Omni",
+    )?)
 }
 
 impl AdmittedOmniGguf {

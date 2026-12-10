@@ -238,18 +238,15 @@ pub(super) fn normalize(
                         recipe_source,
                     )?;
                     if let Some(projector_plan) = plan.gguf_media_projector() {
-                        let companion = inspection
-                            .validated_gguf()
-                            .and_then(|validated| {
-                                validated.companion(
-                                    &oi_kit_inference_core::artifact::ArtifactCompanionRole::MediaProjector,
-                                )
-                            })
-                            .ok_or_else(|| {
-                                ReplicatedTextRequirementsError::InvalidArtifact(
-                            "admitted GGUF media-projector plan omitted its exact companion".into(),
-                        )
-                            })?;
+                        use crate::artifact_preparation::{PhysicalArtifactId, PhysicalArtifactPreparation};
+                        let id = PhysicalArtifactId::Companion(
+                            oi_kit_inference_core::artifact::ArtifactCompanionRole::MediaProjector,
+                        );
+                        let Some(PhysicalArtifactPreparation::Gguf { checkpoint, .. }) = sources.artifacts().get(&id) else {
+                            return Err(ReplicatedTextRequirementsError::InvalidArtifact(
+                                "admitted GGUF media-projector plan omitted its exact companion".into(),
+                            ));
+                        };
                         let mappings = projector_plan
                             .tensor_mapping()
                             .iter()
@@ -262,7 +259,7 @@ pub(super) fn normalize(
                                     &mut source_recipes,
                                     &mappings,
                                     projector_plan.checkpoint(),
-                                    companion.checkpoint(),
+                                    checkpoint,
                                     config,
                                     recipe_source,
                                 )?
@@ -317,7 +314,7 @@ pub(super) fn normalize(
             let prediction = plan
                 .prediction_extension()
                 .map(|extension| {
-                    prediction_extension_materialization_parameters(inspection, extension)
+                    prediction_extension_materialization_parameters(inspection, extension, catalog.as_ref())
                 })
                 .transpose()?;
             let physical = catalog
@@ -388,8 +385,11 @@ pub(super) fn nonparameter_sources(
     if let Some(adapter) = plan.draft_adapter() {
         candidates.extend(safetensors(&adapter.schema));
     }
-    if let Some(extension) = plan.prediction_extension() {
-        candidates.extend(safetensors(extension.complete_architecture().checkpoint()));
+    if let Some(source) = plan
+        .prediction_extension()
+        .and_then(|extension| extension.safetensors_source())
+    {
+        candidates.extend(safetensors(source.checkpoint()));
     }
     for companion in plan.media_companions() {
         candidates.extend(safetensors(companion.schema()));
@@ -409,6 +409,7 @@ pub(super) fn nonparameter_sources(
 }
 #[derive(Debug)]
 pub(super) struct InspectionCheckpointSource {
+    namespace: Option<&'static str>,
     pub(super) recipes: oi_kit_inference_checkpoint::recipe::RecipeInferenceCache,
     pub(super) metadata: BTreeMap<String, oi_kit_inference_checkpoint::store::TensorMetadata>,
     pub(super) backend: oi_kit_inference_checkpoint::store::WeightStoreBackend,
@@ -451,7 +452,11 @@ impl ArtifactCatalog for InspectionCheckpointSource {
         let m = self.source_metadata(key)?;
         Ok(oi_kit_inference_checkpoint::store::TensorSourceProvenance {
             catalog_key: key.into(),
-            physical_tensor: key.into(),
+            physical_tensor: self
+                .namespace
+                .and_then(|prefix| key.strip_prefix(prefix))
+                .unwrap_or(key)
+                .into(),
             output: key.into(),
             backing_shard: m.backing_shard,
             source_encoding: SourceTensorEncoding::Safetensors(m.stored_dtype),
@@ -658,13 +663,21 @@ pub(crate) fn physical_catalog(
         PhysicalArtifactPreparation::Safetensors {
             catalog,
             resolution,
+            namespace,
             ..
         } => Arc::new(InspectionCheckpointSource {
+            namespace: *namespace,
             recipes: Default::default(),
             metadata: catalog
                 .iter()
                 .filter(|(key, _)| resolution.source_keys().contains(*key))
-                .map(|(key, value)| (key.clone(), value.clone()))
+                .map(|(_, value)| {
+                    let mut value = value.clone();
+                    if let Some(prefix) = namespace {
+                        value.name.insert_str(0, prefix);
+                    }
+                    (value.name.clone(), value)
+                })
                 .collect(),
             backend: oi_kit_inference_checkpoint::store::WeightStoreBackend::Safetensors,
         }),
@@ -735,6 +748,7 @@ fn safetensors_inspection_catalog(
         );
     }
     Ok(Arc::new(InspectionCheckpointSource {
+        namespace: None,
         recipes: Default::default(),
         metadata,
         backend: oi_kit_inference_checkpoint::store::WeightStoreBackend::Safetensors,

@@ -72,10 +72,9 @@ impl ModelArgs {
     }
     /// Physical encoding of one checkpoint parameter.
     pub fn weight_quantization_for(&self, name: &str) -> Option<WeightQuantization> {
-        self.dense.weight_quantization_for(name).or_else(|| {
-            self.parameter_source(name)
-                .and_then(|source| self.dense.weight_quantization_for(&source))
-        })
+        let source = self.parameter_source(name);
+        self.dense
+            .weight_quantization_for(source.as_deref().unwrap_or(name))
     }
 }
 
@@ -194,8 +193,13 @@ pub fn model_args_from_config_value(value: &Value) -> Result<ModelArgs, ConfigEr
     object
         .entry("tie_word_embeddings")
         .or_insert(Value::Bool(false));
-    let dense = crate::llama::model_args_from_config_value(&dense_value)
+    let mut dense = crate::llama::model_args_from_config_value(&dense_value)
         .map_err(|e| invalid(e.to_string()))?;
+    dense.quantized_weight_configs =
+        crate::format_references::mlx_weight_overrides(value, |name| {
+            name.starts_with("model.") || matches!(name, "lm_head" | "lm_head.weight")
+        })
+        .map_err(invalid)?;
     if dense.head_dim % 2 != 0 {
         return Err(invalid("head_dim must be even".into()));
     }

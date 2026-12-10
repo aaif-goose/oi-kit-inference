@@ -367,7 +367,8 @@ impl AdmittedAudioGguf {
     }
 }
 
-pub(in crate::lfm3) fn backbone_plan(
+/// Describes the physical language tensors in an LFM3 Audio GGUF bundle.
+pub fn backbone_plan(
     declaration: &super::super::Declaration,
     encoding: AudioGgufEncoding,
 ) -> Result<GgufCheckpointPlan, AudioGgufError> {
@@ -527,12 +528,13 @@ pub(in crate::lfm3) fn input_projector_tensors(
     Ok(projector_plan(encoding, false)?.common_tensors)
 }
 
-/// Physical shapes below follow GGUF axis order, fastest first.
-fn projector_plan(
+/// Describes the speech input tensors and, when selected, the depth and codec tensors.
+pub fn projector_plan(
     encoding: AudioGgufEncoding,
     include_generation: bool,
 ) -> Result<GgufCheckpointPlan, AudioGgufError> {
     let mut tensors = Vec::new();
+    // The converter's physical shapes are listed in GGUF axis order.
     let mut add = |name: String, shape: &[usize], matrix: bool| {
         if !include_generation && name.starts_with("a.gen.") {
             return;

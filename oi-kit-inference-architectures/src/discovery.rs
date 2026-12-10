@@ -15,6 +15,24 @@ pub(crate) const OPAQUE_PREDICTION_DESCRIPTION: &str =
 pub(crate) const UNENUMERATED_PREDICTION_CAPTURES: &str =
     "Embedded prediction capture paths are not enumerated";
 
+pub(crate) fn prediction_descriptor(
+    extension: &crate::configuration::PredictionExtensionPlan,
+) -> ArchitectureDescriptor {
+    if let Some(draft) = extension.deepseek_mlx() {
+        let mut graph = Builder::new();
+        families::deepseek_v4(&mut graph, draft.args());
+        return graph.finish();
+    }
+    let source = if let Some(source) = extension.safetensors_source() {
+        ArtifactArchitecturePlan::from_safetensors_architecture(source.clone())
+    } else {
+        ArtifactArchitecturePlan::from_gguf_architecture(
+            extension.gguf_source().expect("split GGUF source").clone(),
+        )
+    };
+    source.architecture_descriptor()
+}
+
 impl ArtifactArchitecturePlan {
     /// Describes admitted family semantics and implemented observation points.
     /// This only reads the retained plan; it never opens weights or creates a device.

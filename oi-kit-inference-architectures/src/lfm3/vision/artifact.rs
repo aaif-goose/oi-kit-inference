@@ -248,6 +248,8 @@ pub struct VisionLanguageDeclaration {
     pub(crate) vision: Declaration,
     tokens: MediaTokens,
     language_recipes: BTreeMap<String, DerivedWeightRecipe>,
+    vision_recipes: BTreeMap<String, DerivedWeightRecipe>,
+    floating_state_parameter: String,
     checkpoint: SafetensorsCheckpointPlan,
     vision_keys: BTreeSet<String>,
     component: Arc<oi_kit_inference_runtime::ComponentDefinition>,
@@ -255,6 +257,15 @@ pub struct VisionLanguageDeclaration {
 }
 
 impl VisionLanguageDeclaration {
+    /// Derives the physical GGUF projector schema from the admitted VL geometry
+    /// and projector metadata. No tensor payloads or backend resources are opened.
+    pub fn gguf_projector_schema(
+        &self,
+        metadata: &BTreeMap<String, oi_kit_inference_gguf::MetadataValue>,
+    ) -> Result<oi_kit_inference_checkpoint::schema::GgufCheckpointPlan, Error> {
+        super::gguf::media_projector_schema(metadata, &self.vision, "LFM3-VL")
+    }
+
     pub(crate) fn from_config(config: &Value) -> Result<Self, Error> {
         if config["model_type"] != "lfm3_vl"
             || config["architectures"] != serde_json::json!(["Lfm3VlForConditionalGeneration"])
@@ -477,8 +488,31 @@ impl VisionLanguageDeclaration {
         identity: &str,
         tokens: Option<MediaTokens>,
     ) -> Result<Self, Error> {
-        let args = crate::lfm3::model_args_from_config_value(&config["text_config"])
+        let optiq = config["optiq_vision"]["sidecar"].as_str() == Some("optiq_vision.safetensors");
+        let mut args = crate::lfm3::model_args_from_config_value(&config["text_config"])
             .map_err(Error::invalid_input_source)?;
+        if optiq {
+            let formats = crate::format_references::mlx_weight_overrides(config, |name| {
+                name.starts_with("language_model.")
+            })
+            .map_err(Error::backend)?
+            .ok_or_else(|| Error::backend("LFM3 VL OptiQ requires language matrix formats"))?;
+            args = crate::lfm3::checkpoint::with_checkpoint_formats(
+                &args,
+                formats
+                    .into_iter()
+                    .map(|(name, format)| {
+                        (
+                            name.strip_prefix("language_model.")
+                                .expect("filtered decoder format")
+                                .to_owned(),
+                            format,
+                        )
+                    })
+                    .collect(),
+            )
+            .map_err(Error::backend)?;
+        }
         let projector = ProjectorConfig::from_config_value(config)?;
         if projector.text_hidden_size != args.hidden_size {
             return Err(Error::backend("vision projector and decoder widths differ"));
@@ -511,19 +545,54 @@ impl VisionLanguageDeclaration {
         )?;
         let mut language_plan =
             crate::lfm3::safetensors_plan(&language, false).map_err(Error::backend)?;
+        let language_source = |key: &str| {
+            if optiq {
+                format!("language_model.{key}")
+            } else {
+                key.strip_prefix("model.").map_or_else(
+                    || key.to_owned(),
+                    |suffix| format!("model.language_model.{suffix}"),
+                )
+            }
+        };
         let mut language_recipes = BTreeMap::new();
         for tensor in &mut language_plan.common_tensors {
-            let source = tensor.key.strip_prefix("model.").map_or_else(
-                || tensor.key.clone(),
-                |suffix| format!("model.language_model.{suffix}"),
-            );
-            language_recipes.insert(
-                tensor.key.clone(),
-                DerivedWeightRecipe::source(&source, TensorSelection::Full),
-            );
+            let source = language_source(&tensor.key);
+            let mut recipe = DerivedWeightRecipe::source(&source, TensorSelection::Full);
+            if optiq && source.ends_with(".conv.conv.weight") {
+                tensor.shape.swap(1, 2);
+                tensor.alternate_shapes.clear();
+                recipe = DerivedWeightRecipe::Transpose {
+                    input: Box::new(recipe),
+                    axes: vec![0, 2, 1],
+                };
+            }
+            language_recipes.insert(tensor.key.clone(), recipe);
             tensor.key = source;
+            if let Some(companion) = &mut tensor.linear_companion {
+                companion.primary = language_source(&companion.primary);
+            }
         }
-        let vision_plan = vision.safetensors_plan()?;
+        let mut vision_plan = vision.safetensors_plan()?;
+        let mut vision_recipes = BTreeMap::new();
+        if optiq {
+            for tensor in &mut vision_plan.common_tensors {
+                let source = tensor
+                    .key
+                    .strip_prefix("model.")
+                    .expect("vision model scope");
+                let mut recipe = DerivedWeightRecipe::source(source, TensorSelection::Full);
+                if source.ends_with(".conv.spatial_conv.weight") {
+                    tensor.shape[1..].rotate_left(1);
+                    recipe = DerivedWeightRecipe::Transpose {
+                        input: Box::new(recipe),
+                        axes: vec![0, 3, 1, 2],
+                    };
+                }
+                vision_recipes.insert(tensor.key.clone(), recipe);
+                tensor.key = source.to_owned();
+            }
+        }
         let vision_keys = vision_plan
             .common_tensors
             .iter()
@@ -549,6 +618,12 @@ impl VisionLanguageDeclaration {
             vision,
             tokens,
             language_recipes,
+            vision_recipes,
+            floating_state_parameter: language_source(if optiq {
+                "model.embedding_norm.weight"
+            } else {
+                "model.embed_tokens.weight"
+            }),
             checkpoint: plan,
             vision_keys,
             component,
@@ -577,17 +652,23 @@ impl VisionLanguageDeclaration {
         &self.architecture_fingerprint
     }
 
-    pub(crate) fn physical_parameter_key<'a>(&'a self, target: &'a str) -> Result<&'a str, Error> {
-        match self.language_recipes.get(target) {
-            Some(DerivedWeightRecipe::Source {
-                key,
-                selection: TensorSelection::Full,
-            }) => Ok(key),
-            None if self.vision_keys.contains(target) => Ok(target),
-            _ => Err(Error::backend(format!(
-                "VL parameter {target:?} has no direct checkpoint source"
-            ))),
-        }
+    pub(crate) fn floating_state_parameter(&self) -> &str {
+        &self.floating_state_parameter
+    }
+
+    pub(crate) fn safetensors_recipe(&self, target: &str) -> Result<DerivedWeightRecipe, Error> {
+        self.language_recipes
+            .get(target)
+            .or_else(|| self.vision_recipes.get(target))
+            .cloned()
+            .or_else(|| {
+                self.vision_keys
+                    .contains(target)
+                    .then(|| DerivedWeightRecipe::source(target, TensorSelection::Full))
+            })
+            .ok_or_else(|| {
+                Error::backend(format!("VL parameter {target:?} has no checkpoint source"))
+            })
     }
 
     /// Derives prepared-input admission from normalized geometry alone.
@@ -746,7 +827,10 @@ impl PreparedVisionLanguage {
                 super::gguf::projector_recipes(vision_source.as_ref(), &declaration.vision)?,
             )
         } else {
-            (declaration.language_recipes.clone(), BTreeMap::new())
+            (
+                declaration.language_recipes.clone(),
+                declaration.vision_recipes.clone(),
+            )
         };
         Ok(Self {
             language: declaration.language.clone(),

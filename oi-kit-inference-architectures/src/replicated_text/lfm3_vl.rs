@@ -107,12 +107,7 @@ pub fn lfm3_vl_requirements(
                     .remove(&target)
                     .ok_or_else(|| invalid(format!("missing VL recipe for {target}")))?
             } else {
-                DerivedWeightRecipe::source(
-                    declaration
-                        .physical_parameter_key(&target)
-                        .map_err(invalid)?,
-                    TensorSelection::Full,
-                )
+                declaration.safetensors_recipe(&target).map_err(invalid)?
             };
             let sources = recipe
                 .source_keys()
@@ -144,7 +139,7 @@ pub fn lfm3_vl_requirements(
                         ..
                     }
                 );
-            let (encoding, physical_shape) = if direct && parameter.companion.is_none() {
+            let (encoding, physical_shape) = if direct {
                 (physical_encoding.clone(), metadata.physical_shape)
             } else {
                 (
@@ -228,7 +223,6 @@ pub fn lfm3_vl_requirements(
         NeuralOperatorCapabilities::CONV2D
             .union(NeuralOperatorCapabilities::FROM_I32_SLICE)
             .union(NeuralOperatorCapabilities::MULTI_AXIS_ROTARY_EMBEDDINGS)
-            .union(NeuralOperatorCapabilities::ROPE_WITH_FREQUENCIES)
             .union(NeuralOperatorCapabilities::SIGMOID)
             .union(NeuralOperatorCapabilities::CAST_FLOAT),
         description.graph().clone(),

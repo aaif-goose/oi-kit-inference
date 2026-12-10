@@ -81,6 +81,8 @@ pub enum ExternalAssistantTargetProfile {
     Muse(muse::DecoderConfig),
     /// Inkling 2 target with its published DSpark declaration.
     Inkling2(inkling2_loop::DsparkTargetProfile),
+    /// Flash Next target for its published DFlash2 draft.
+    FlashNext(crate::qwen4_exp::config::Config),
 }
 
 impl ExternalAssistantTargetProfile {
@@ -105,6 +107,13 @@ impl ExternalAssistantTargetProfile {
                 "inkling2-dspark-target/geometry={}",
                 inkling2_loop::prompt_cache_fingerprint(&config.text),
             ),
+            Self::FlashNext(config) => format!(
+                "flash-next-target/geometry={}",
+                oi_kit_inference_core::cache::derive_prompt_cache_architecture_fingerprint(
+                    "flash-next-dflash2-target",
+                    [("configuration", format!("{config:?}"))],
+                ),
+            ),
         };
         external_contract_identity(identity)
     }
@@ -114,6 +123,7 @@ impl ExternalAssistantTargetProfile {
         let maximum = match self {
             Self::Gemma4(config) => config.text.max_position_embeddings,
             Self::Muse(config) => config.max_position_embeddings,
+            Self::FlashNext(config) => config.max_positions,
             Self::Inkling2(config) => {
                 return config
                     .maximum_sequence()
@@ -150,7 +160,17 @@ pub enum ExternalAssistantCheckpoint {
         resolution: ResolvedCheckpointPlan,
         /// Canonical physical-to-logical tensor mapping resolved during admission.
         tensor_mapping: Vec<oi_kit_inference_gguf::TranslatedTensorLayout>,
+        /// Target vocabulary projection borrowed by a converted assistant.
+        target_readout: Option<Box<SharedGgufReadout>>,
     },
+}
+
+/// Exact target source selected for an assistant which borrows its vocabulary projection.
+#[derive(Debug, Clone)]
+pub struct SharedGgufReadout {
+    checkpoint: Checkpoint,
+    resolution: ResolvedCheckpointPlan,
+    mapping: Vec<oi_kit_inference_gguf::TranslatedTensorLayout>,
 }
 
 /// One schema-scoped SafeTensors member set in an assistant checkpoint.
@@ -232,6 +252,7 @@ impl ExternalAssistantCheckpoint {
                 checkpoint: _,
                 resolution,
                 tensor_mapping,
+                ..
             } => {
                 let mapping = tensor_mapping
                     .iter()
@@ -680,10 +701,12 @@ impl ExternalAssistantArchitecture for MuseAssistantArchitecture {
         definition: &Self::ParameterDefinition,
         target: Option<&ExternalAssistantTargetProfile>,
     ) -> Result<Self::ModuleConfig, String> {
-        definition.construction(match target {
-            Some(ExternalAssistantTargetProfile::Muse(target)) => Some(target),
-            _ => None,
-        })
+        let (muse, flash) = match target {
+            Some(ExternalAssistantTargetProfile::Muse(target)) => (Some(target), None),
+            Some(ExternalAssistantTargetProfile::FlashNext(target)) => (None, Some(target)),
+            _ => (None, None),
+        };
+        definition.construction_with_target(muse, flash)
     }
     fn execution_unit_layout(
         config: &Self::ModuleConfig,
@@ -701,7 +724,9 @@ impl ExternalAssistantArchitecture for MuseAssistantArchitecture {
     ) -> crate::external_draft::ExternalDraftTokenizerSource {
         use crate::external_draft::ExternalDraftTokenizerSource;
         match config {
-            MuseAssistantConfig::Spark(_) => ExternalDraftTokenizerSource::Target,
+            MuseAssistantConfig::Spark(_) | MuseAssistantConfig::GemmaDFlash(_) => {
+                ExternalDraftTokenizerSource::Target
+            }
             MuseAssistantConfig::Glimmer(_) => ExternalDraftTokenizerSource::Artifact {
                 model_type: config.tokenizer_model_type(),
             },
@@ -716,7 +741,7 @@ impl ExternalAssistantArchitecture for MuseAssistantArchitecture {
         config: &Self::Config,
     ) -> Option<oi_kit_inference_checkpoint::WeightQuantization> {
         match config {
-            MuseAssistantConfig::Glimmer(c) => c.quantization,
+            MuseAssistantConfig::Glimmer(c) | MuseAssistantConfig::GemmaDFlash(c) => c.quantization,
             MuseAssistantConfig::Spark(_) => None,
         }
     }
@@ -1067,6 +1092,27 @@ impl<A: ExternalAssistantArchitecture> SelectedExternalAssistant<A> {
                     }),
                 )?
             }
+            ExternalAssistantCheckpoint::Gguf {
+                checkpoint,
+                target_readout: Some(readout),
+                ..
+            } => DeferredArtifactIdentity::filesystem(
+                "oi-kit-inference.external-assistant.shared-gguf.v1",
+                [("assistant", checkpoint), ("target", &readout.checkpoint)]
+                    .into_iter()
+                    .flat_map(|(role, checkpoint)| {
+                        checkpoint
+                            .shards()
+                            .iter()
+                            .enumerate()
+                            .map(move |(index, shard)| {
+                                oi_kit_inference_core::artifact::ArtifactFile::new(
+                                    format!("{role}/{index}"),
+                                    shard.path(),
+                                )
+                            })
+                    }),
+            )?,
             ExternalAssistantCheckpoint::Gguf { checkpoint, .. } => DeferredArtifactIdentity::gguf(
                 "oi-kit-inference.external-assistant.gguf.v1",
                 checkpoint,
@@ -1088,11 +1134,7 @@ impl<A: ExternalAssistantArchitecture> SelectedExternalAssistant<A> {
                     )
                 }
             }
-            ExternalAssistantCheckpoint::Gguf {
-                checkpoint: _,
-                resolution: _,
-                tensor_mapping: _,
-            } => prepared_source.ok_or_else(|| {
+            ExternalAssistantCheckpoint::Gguf { .. } => prepared_source.ok_or_else(|| {
                 ArtifactError::InvalidArtifact(
                     "selected GGUF assistant omitted its singular prepared source".into(),
                 )
@@ -1684,6 +1726,14 @@ impl SelectedExternalAssistantPreparation {
                 ExternalAssistantTargetProfile::Muse(target),
             ) => prepared.config().capture_request(target),
             (
+                DispatchedSelectedExternalAssistant::Muse(prepared),
+                ExternalAssistantTargetProfile::Gemma4(target),
+            ) => prepared.config().gemma_capture_request(target),
+            (
+                DispatchedSelectedExternalAssistant::Muse(prepared),
+                ExternalAssistantTargetProfile::FlashNext(target),
+            ) => prepared.config().flash_next_capture_request(target),
+            (
                 DispatchedSelectedExternalAssistant::Inkling2(prepared),
                 ExternalAssistantTargetProfile::Inkling2(target),
             ) => prepared
@@ -1795,15 +1845,26 @@ fn selected_checkpoint_catalog(
             checkpoint,
             resolution,
             tensor_mapping,
-        } => Ok(SelectedCheckpointCatalog::Source(Arc::new(
-            oi_kit_inference_checkpoint::gguf_store::GgufWeightStore::builder()
+            target_readout,
+        } => {
+            let mut builder = oi_kit_inference_checkpoint::gguf_store::GgufWeightStore::builder()
                 .max_cached_readers(max_cached_sources)
                 .map_err(|error| error.to_string())?
                 .add_resolved_checkpoint(checkpoint.clone(), resolution, tensor_mapping)
-                .map_err(|error| error.to_string())?
-                .build()
-                .map_err(|error| error.to_string())?,
-        ))),
+                .map_err(|error| error.to_string())?;
+            if let Some(readout) = target_readout {
+                builder = builder
+                    .add_resolved_checkpoint(
+                        readout.checkpoint.clone(),
+                        &readout.resolution,
+                        &readout.mapping,
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(SelectedCheckpointCatalog::Source(Arc::new(
+                builder.build().map_err(|error| error.to_string())?,
+            )))
+        }
     }
 }
 
@@ -1841,7 +1902,9 @@ fn gguf_checkpoint_formats(
             else {
                 continue;
             };
-            let format = if let Some((bits, group_size)) = tensor.affine() {
+            let format = if tensor.is_decoded_f32() {
+                None
+            } else if let Some((bits, group_size)) = tensor.affine() {
                 let group_size = i32::try_from(group_size)
                     .map_err(|_| "GGUF affine group size exceeds i32".to_owned())?;
                 Some(WeightQuantization::Affine(
@@ -2142,15 +2205,7 @@ where
                 .into_iter()
                 .map(|key| exact_physical_source(&store, key))
                 .collect::<Result<Vec<_>, _>>()?;
-            let dtype = admitted
-                .tensor_metadata(recipe.source_keys()[0])
-                .map_err(|error| error.to_string())?
-                .stored_dtype;
-            if output.dtype != dtype.clone().into() {
-                return Err(format!(
-                    "assistant recipe {name:?} changes source scalar representation"
-                ));
-            }
+            let dtype = output.dtype.clone().into();
             (
                 sources,
                 output.shape.clone(),
@@ -2463,19 +2518,39 @@ fn external_speculative_contract(
         }
         (
             DispatchedNormalizedExternalAssistant::Muse(prepared),
-            ExternalAssistantTargetProfile::Muse(target),
+            target @ (ExternalAssistantTargetProfile::Muse(_)
+            | ExternalAssistantTargetProfile::Gemma4(_)
+            | ExternalAssistantTargetProfile::FlashNext(_)),
         ) => {
             let taps = &compatible.capture.taps;
             let target_layers: Vec<_> = taps.iter().map(|tap| tap.layer).collect();
             let assistant = prepared.selected.config();
-            assistant
-                .capture_request(target)
-                .map_err(invalid_assistant)?;
+            let (hidden, routed) = match target {
+                ExternalAssistantTargetProfile::Muse(target) => {
+                    assistant
+                        .capture_request(target)
+                        .map_err(invalid_assistant)?;
+                    (target.hidden_size, target.num_experts > 0)
+                }
+                ExternalAssistantTargetProfile::Gemma4(target) => {
+                    assistant
+                        .gemma_capture_request(target)
+                        .map_err(invalid_assistant)?;
+                    (target.text.hidden_size, target.text.num_experts.is_some())
+                }
+                ExternalAssistantTargetProfile::FlashNext(target) => {
+                    assistant
+                        .flash_next_capture_request(target)
+                        .map_err(invalid_assistant)?;
+                    (target.hidden_size, target.experts.count > 0)
+                }
+                _ => unreachable!("selected conditioned target"),
+            };
             let family = assistant.strategy_name();
             let capacity = NonZeroUsize::new(assistant.proposal_capacity()).ok_or_else(|| {
-                invalid_assistant("Muse-Glimmer assistant proposal capacity is zero")
+                invalid_assistant("conditioned assistant proposal capacity is zero")
             })?;
-            let hidden = external_positive(target.hidden_size, "Muse-Glimmer target hidden size")?;
+            let hidden = external_positive(hidden, "conditioned target hidden size")?;
             let entries = taps
                 .iter()
                 .enumerate()
@@ -2532,7 +2607,7 @@ fn external_speculative_contract(
                         .map(str::to_owned),
                     ),
                 },
-                MuseAssistantConfig::Glimmer(_) => {}
+                MuseAssistantConfig::Glimmer(_) | MuseAssistantConfig::GemmaDFlash(_) => {}
             }
             let assistant_identity = external_contract_identity(format!(
                 "{family}/model={};block={};layers={};hidden={};targets={target_layers:?}",
@@ -2559,7 +2634,7 @@ fn external_speculative_contract(
                 ),
                 capture,
                 state,
-                target.num_experts > 0,
+                routed,
             )
         }
         (
@@ -2902,6 +2977,28 @@ fn prepare_inspected_assistant(
                 || gemma4::assistant_safetensors_plan(&definition),
                 || gemma4::assistant_gguf_plan(&definition),
                 |name| names.translate(name),
+                |checkpoint| {
+                    use oi_kit_inference_gguf::QuantizedTensorRepresentation;
+                    if !config.use_ordered_embeddings {
+                        return Ok(checkpoint.clone());
+                    }
+                    let vocabulary_weights = checkpoint.tensors().filter_map(|tensor| {
+                        let descriptor = tensor.descriptor();
+                        let is_ordered = matches!(
+                            descriptor.name.as_str(),
+                            "token_embd.weight" | "mtp.centroids.weight" | "nextn.centroids.weight"
+                        );
+                        let (block, _) = descriptor.ggml_type.block_and_bytes().ok()?;
+                        (is_ordered && block > 1).then(|| descriptor.name.clone())
+                    });
+                    checkpoint
+                        .clone()
+                        .into_tensor_representation(
+                            vocabulary_weights,
+                            QuantizedTensorRepresentation::DecodedF32,
+                        )
+                        .map_err(|error| ArtifactError::InvalidArtifact(error.to_string()))
+                },
             )?;
             Ok(ExternalAssistantPreparation {
                 dispatched: DispatchedExternalAssistantPreparation::Gemma4(
@@ -2914,7 +3011,7 @@ fn prepare_inspected_assistant(
                 ),
             })
         }
-        "muse_glimmer_assistant" => {
+        "muse_glimmer_assistant" | "gemma4_dflash_assistant" => {
             let config = match inspection.format() {
                 ArtifactFormat::SafeTensors => muse::DFlashConfig::from_hf_json(
                     &serde_json::to_vec(config_json.expect("SafeTensors inspection has JSON"))?,
@@ -2930,7 +3027,11 @@ fn prepare_inspected_assistant(
                     ));
                 }
             };
-            let config = MuseAssistantConfig::Glimmer(config);
+            let config = if config.gemma4_sparse_target.is_some() {
+                MuseAssistantConfig::GemmaDFlash(config)
+            } else {
+                MuseAssistantConfig::Glimmer(config)
+            };
             let definition = MuseAssistantArchitecture::parameter_definition(&config)
                 .map_err(invalid_assistant)?;
             let checkpoint = prepared_checkpoint(
@@ -2938,6 +3039,7 @@ fn prepare_inspected_assistant(
                 || definition.safetensors_plan(),
                 || definition.gguf_plan(),
                 muse::translate_dflash_gguf_weight_name,
+                |checkpoint| Ok(checkpoint.clone()),
             )?;
             Ok(ExternalAssistantPreparation {
                 dispatched: DispatchedExternalAssistantPreparation::Muse(
@@ -2950,15 +3052,23 @@ fn prepare_inspected_assistant(
                 ),
             })
         }
-        "muse_spark_assistant" => {
-            let released = muse::assistant::spark::SparkAssistantConfig::from_hf_value(
-                config_json.ok_or_else(|| {
-                    invalid_assistant(
-                        "Spark assistants require their released SafeTensors configuration",
-                    )
-                })?,
-            )
-            .map_err(invalid_assistant)?;
+        "muse_spark_assistant" | "flash_next_dflash2_assistant" => {
+            let flash_next = inspection.configuration().family() == "flash_next_dflash2_assistant";
+            let released = if flash_next {
+                flash_next_dflash2_config(
+                    inspection
+                        .gguf_checkpoint()
+                        .ok_or_else(|| invalid_assistant("missing DFlash2 checkpoint"))?,
+                    metadata.as_ref().expect("GGUF inspection has metadata"),
+                )?
+            } else {
+                muse::assistant::spark::SparkAssistantConfig::from_hf_value(
+                    config_json.ok_or_else(|| {
+                        invalid_assistant("missing Spark assistant configuration")
+                    })?,
+                )
+                .map_err(invalid_assistant)?
+            };
             let config = MuseAssistantConfig::Spark(
                 muse::assistant::spark::SparkAssistantLoadConfig::new(released),
             );
@@ -2968,7 +3078,12 @@ fn prepare_inspected_assistant(
                 &inspection,
                 || definition.safetensors_plan(),
                 || definition.gguf_plan(),
-                str::to_owned,
+                if flash_next {
+                    muse::translate_dflash_gguf_weight_name
+                } else {
+                    str::to_owned
+                },
+                |checkpoint| Ok(checkpoint.clone()),
             )?;
             Ok(ExternalAssistantPreparation {
                 dispatched: DispatchedExternalAssistantPreparation::Muse(
@@ -2990,6 +3105,7 @@ fn prepared_checkpoint(
     safetensors_plan: impl FnOnce() -> Result<SafetensorsCheckpointPlan, String>,
     gguf_plan: impl FnOnce() -> Result<oi_kit_inference_checkpoint::schema::GgufCheckpointPlan, String>,
     gguf_translate: impl FnMut(&str) -> String,
+    project_gguf: impl FnOnce(&Checkpoint) -> Result<Checkpoint, ArtifactError>,
 ) -> Result<ExternalAssistantCheckpoint, ArtifactError> {
     match inspection.format() {
         ArtifactFormat::SafeTensors => {
@@ -3019,13 +3135,15 @@ fn prepared_checkpoint(
                     "external assistant checkpoint contract did not resolve: {validation:?}"
                 ))
             })?;
+            let checkpoint = project_gguf(checkpoint)?;
             let tensor_mapping = checkpoint
                 .translated_outputs(gguf_translate)
                 .map_err(|error| ArtifactError::InvalidArtifact(error.to_string()))?;
             Ok(ExternalAssistantCheckpoint::Gguf {
-                checkpoint: checkpoint.clone(),
+                checkpoint,
                 resolution,
                 tensor_mapping,
+                target_readout: None,
             })
         }
         _ => Err(ArtifactError::InvalidArtifact(
@@ -3039,41 +3157,27 @@ fn prepare_inkling2_sidecar(
     sidecar: &Path,
     json: &Value,
 ) -> Result<ExternalAssistantPreparation, ArtifactError> {
-    use oi_kit_inference_checkpoint::{
-        safetensors::SafetensorsMetadataCatalog,
-        schema::{CatalogPolicy, SafetensorsTensorConstraint, StoredDtypeConstraint},
-        StoredDtype,
-    };
+    use oi_kit_inference_checkpoint::safetensors::SafetensorsMetadataCatalog;
     let config = inkling2_loop::Config::from_value(json).map_err(invalid_assistant)?;
     let geometry = DsparkAssistantGeometry::from_config(&config).map_err(invalid_assistant)?;
     let draft_plan = inkling2_loop::draft_plan(&config)
         .map_err(invalid_assistant)?
         .ok_or_else(|| invalid_assistant("target did not declare the DSpark sidecar"))?;
-    let head_plan = SafetensorsCheckpointPlan::new(
-        "inkling2_loop.dspark.shared_target_readout",
-        vec![SafetensorsTensorConstraint::required(
-            inkling2_loop::TARGET_HEAD,
-            geometry.head_shape(),
-            StoredDtypeConstraint::Exact(StoredDtype::BF16),
-        )],
-        Vec::new(),
-        CatalogPolicy::non_strict(),
+    let readout = SafetensorsMetadataCatalog::discover_members_matching(
+        root,
+        inkling2_loop::assistant::is_readout_member,
     )
     .map_err(invalid_assistant)?;
+    let (geometry, head_plan) = geometry
+        .readout_plan(json, &readout)
+        .map_err(invalid_assistant)?;
+    let draft = SafetensorsMetadataCatalog::discover(sidecar).map_err(invalid_assistant)?;
     let members = [
-        ("assistant", sidecar, draft_plan),
-        ("target_readout", root, head_plan),
+        ("assistant", draft, draft_plan),
+        ("target_readout", readout, head_plan),
     ]
     .into_iter()
-    .map(|(role, path, plan)| {
-        let headers = if role == "target_readout" {
-            SafetensorsMetadataCatalog::discover_members_matching(path, |name| {
-                name == inkling2_loop::TARGET_HEAD
-            })
-        } else {
-            SafetensorsMetadataCatalog::discover(path)
-        }
-        .map_err(invalid_assistant)?;
+    .map(|(role, headers, plan)| {
         let catalog = oi_kit_inference_core::artifact::safetensors_tensor_catalog(
             headers.tensors(),
             |key| headers.tensor_offset(key),
@@ -3097,8 +3201,97 @@ fn prepare_inkling2_sidecar(
     })
 }
 
+pub(crate) fn prepare_inkling2_gguf_sidecar(
+    checkpoint: Checkpoint,
+    target: &oi_kit_inference_core::ArtifactInspection<
+        crate::processor_plan::ArtifactArchitecturePlan,
+    >,
+) -> Result<ExternalAssistantPreparation, ArtifactError> {
+    use inkling2_loop::dspark_gguf::{decode_matrices, plan as dspark_plan};
+    use oi_kit_inference_checkpoint::schema::{
+        CatalogPolicy, GgufCheckpointPlan, GgufTensorConstraint, GgufTypeConstraint,
+        TensorOperation,
+    };
+    let Some(ExternalAssistantTargetProfile::Inkling2(profile)) = target
+        .architecture_plan()
+        .external_assistant_target_profile()
+    else {
+        return Err(invalid_assistant(
+            "Inkling 2 DSpark requires an Inkling 2 target",
+        ));
+    };
+    let target = target.gguf_checkpoint().ok_or_else(|| {
+        invalid_assistant("the Inkling 2 GGUF DSpark companion requires a GGUF target")
+    })?;
+    let (geometry, plan, names) = dspark_plan(&checkpoint, &profile).map_err(invalid_assistant)?;
+    let resolution = resolve_gguf_plan(&checkpoint, &plan)
+        .map_err(|error| invalid_assistant(format!("Inkling 2 DSpark checkpoint: {error:?}")))?;
+    let checkpoint =
+        decode_matrices(checkpoint, names.keys().cloned()).map_err(invalid_assistant)?;
+    let tensor_mapping = checkpoint
+        .translated_outputs(|name| names[name].clone())
+        .map_err(invalid_assistant)?;
+    let readout_plan = GgufCheckpointPlan::new(
+        "Inkling 2 GGUF target readout",
+        vec![GgufTensorConstraint::required(
+            "output.weight",
+            geometry.head_shape(),
+            GgufTypeConstraint::OperationClass(TensorOperation::Matrix),
+        )],
+        Vec::new(),
+        CatalogPolicy::non_strict(),
+    )
+    .map_err(invalid_assistant)?;
+    let readout_resolution = resolve_gguf_plan(target, &readout_plan)
+        .map_err(|error| invalid_assistant(format!("Inkling 2 target readout: {error:?}")))?;
+    let target = decode_matrices(target.clone(), std::iter::once("output.weight".into()))
+        .map_err(invalid_assistant)?;
+    let readout_mapping = target
+        .translated_outputs(|name| {
+            if name == "output.weight" {
+                inkling2_loop::TARGET_HEAD.into()
+            } else {
+                name.into()
+            }
+        })
+        .map_err(invalid_assistant)?;
+    let definition =
+        Inkling2DsparkAssistant::parameter_definition(&geometry).map_err(invalid_assistant)?;
+    Ok(ExternalAssistantPreparation {
+        dispatched: DispatchedExternalAssistantPreparation::Inkling2(PreparedExternalAssistant {
+            checkpoint: ExternalAssistantCheckpoint::Gguf {
+                checkpoint,
+                resolution,
+                tensor_mapping,
+                target_readout: Some(Box::new(SharedGgufReadout {
+                    checkpoint: target,
+                    resolution: readout_resolution,
+                    mapping: readout_mapping,
+                })),
+            },
+            config: geometry,
+            definition: Arc::new(definition),
+            _architecture: PhantomData,
+        }),
+    })
+}
+
 fn invalid_assistant(error: impl std::fmt::Display) -> ArtifactError {
     ArtifactError::InvalidArtifact(error.to_string())
+}
+
+fn flash_next_dflash2_config(
+    checkpoint: &Checkpoint,
+    metadata: &HashMap<String, MetadataValue>,
+) -> Result<muse::assistant::spark::SparkAssistantConfig, ArtifactError> {
+    let vocabulary = checkpoint
+        .tensors()
+        .find(|tensor| tensor.descriptor().name == "selector_predecessor.weight")
+        .and_then(|tensor| tensor.descriptor().row_major_shape().first().copied())
+        .and_then(|size| usize::try_from(size).ok())
+        .ok_or_else(|| invalid_assistant("DFlash2 checkpoint has no predecessor vocabulary"))?;
+    muse::assistant::spark::SparkAssistantConfig::from_flash_next_gguf(metadata, vocabulary)
+        .map_err(invalid_assistant)
 }
 
 fn gguf_metadata(checkpoint: &Checkpoint) -> HashMap<String, MetadataValue> {
@@ -3131,7 +3324,7 @@ impl ModelConfigurationResolver for AssistantConfigurations {
             "muse_spark_assistant"
         } else {
             match model_type {
-                "gemma4_assistant" => {
+                "gemma4_assistant" | "gemma4_unified_assistant" => {
                     gemma4::AssistantConfig::from_json(&bytes).map_err(invalid_assistant)?;
                     "gemma4_assistant"
                 }
@@ -3166,9 +3359,20 @@ impl ModelConfigurationResolver for AssistantConfigurations {
                     .map_err(invalid_assistant)?;
                 "gemma4_assistant"
             }
+            "dflash"
+                if muse::assistant::spark::SparkAssistantConfig::is_flash_next_gguf(&metadata) =>
+            {
+                flash_next_dflash2_config(checkpoint, &metadata)?;
+                "flash_next_dflash2_assistant"
+            }
             "dflash" => {
-                muse::DFlashConfig::from_gguf_metadata(&metadata).map_err(invalid_assistant)?;
-                "muse_glimmer_assistant"
+                let config =
+                    muse::DFlashConfig::from_gguf_metadata(&metadata).map_err(invalid_assistant)?;
+                if config.gemma4_sparse_target.is_some() {
+                    "gemma4_dflash_assistant"
+                } else {
+                    "muse_glimmer_assistant"
+                }
             }
             other => return Err(ArtifactError::UnsupportedGgufArchitecture(other.into())),
         };

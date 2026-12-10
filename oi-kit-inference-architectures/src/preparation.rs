@@ -403,8 +403,11 @@ pub fn prepared_safetensors_floating_state_dtype_source(
         SafetensorsModelConfig::GptOss(args) => {
             format!("{}.embed_tokens.weight", args.parameter_root)
         }
+        SafetensorsModelConfig::Inkling(args) if args.mlx_mxfp4 => {
+            crate::inkling::checkpoint::mlx::EMBEDDING_NORM.into()
+        }
         SafetensorsModelConfig::Inkling(_) => "model.llm.embed.weight".into(),
-        SafetensorsModelConfig::Inkling2Loop(_) => "model.llm.embed_norm.weight".into(),
+        SafetensorsModelConfig::Inkling2Loop(args) => args.text().safetensors_embed_norm().into(),
         SafetensorsModelConfig::NemotronH(_) => "backbone.embeddings.weight".into(),
         SafetensorsModelConfig::Qwen(args) => {
             format!("{}.embed_tokens.weight", args.parameter_root)
@@ -417,8 +420,28 @@ pub fn prepared_safetensors_floating_state_dtype_source(
                 "Realtime floating-state dtype belongs to the realtime loader contract",
             ));
         }
-        SafetensorsModelConfig::Lfm3Vl(_) => "model.language_model.embed_tokens.weight".into(),
+        SafetensorsModelConfig::Lfm3Vl(declaration) => {
+            declaration.floating_state_parameter().into()
+        }
         SafetensorsModelConfig::DeepSeekV4(_) => "embed.weight".into(),
+        SafetensorsModelConfig::Qwen4Exp(_, _) => {
+            if let Some(key) = architecture
+                .qwen4_exp_target_plan()
+                .and_then(|header| header.mlx_embedding_dtype_source())
+            {
+                let tensor = tensors.get(key).ok_or_else(|| {
+                    invalid(format!(
+                        "missing admitted floating-state dtype source {key}"
+                    ))
+                })?;
+                return Ok(FloatingStateDtypeSource::new(
+                    "model.embed_tokens.weight".into(),
+                    key.into(),
+                    tensor.dtype.clone(),
+                ));
+            }
+            "model.embed_tokens.weight".into()
+        }
         SafetensorsModelConfig::DeepSeekV3(_)
         | SafetensorsModelConfig::K2Horizon(_)
         | SafetensorsModelConfig::KimiLinear(_)
@@ -427,8 +450,7 @@ pub fn prepared_safetensors_floating_state_dtype_source(
         | SafetensorsModelConfig::Nanbeige(_)
         | SafetensorsModelConfig::Lfm2(_)
         | SafetensorsModelConfig::Lfm3(_)
-        | SafetensorsModelConfig::QwenHybrid(_)
-        | SafetensorsModelConfig::Qwen4Exp(_, _) => "model.embed_tokens.weight".into(),
+        | SafetensorsModelConfig::QwenHybrid(_) => "model.embed_tokens.weight".into(),
     };
     resolve_floating_state_dtype_source(architecture.checkpoint(), &parameter, tensors)
 }

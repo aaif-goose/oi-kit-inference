@@ -1739,9 +1739,8 @@ pub(crate) fn selected_deepseek_v3_args(
     crate::deepseek::v3_with_checkpoint_formats(
         args,
         selected
-            .parameters()
-            .iter()
-            .map(|parameter| (parameter.name().to_owned(), parameter.executable()))
+            .matrix_formats_for(selected.requirements())
+            .into_iter()
             .collect(),
     )
 }
@@ -1754,9 +1753,8 @@ pub(crate) fn source_deepseek_v3_args(
         args,
         selected
             .requirements()
-            .parameters()
-            .iter()
-            .map(|parameter| (parameter.name().to_owned(), parameter.native_executable()))
+            .native_matrix_formats()
+            .into_iter()
             .collect(),
     )
 }
@@ -3191,12 +3189,9 @@ impl EligibleConfig<'_> {
             Self::DeepSeekV4(args) => {
                 let parameters = self.parameter_description()?;
                 for ordinal in 0..parameters.unit_layout().len() {
-                    let expert = crate::deepseek::v4_expert_recipes(source, args, ordinal)?;
-                    extend(
-                        oi_kit_inference_checkpoint::expert::gated_product_materialization_recipes(
-                            source, &expert,
-                        )?,
-                    )?;
+                    extend(crate::deepseek::checkpoint::v4_unit_recipes(
+                        source, args, ordinal,
+                    )?)?;
                 }
             }
             Self::DiffusionGemma(args) => {
@@ -3216,6 +3211,9 @@ impl EligibleConfig<'_> {
                 for ordinal in 0..self.unit_count()? {
                     extend(crate::gemma4::unit_recipes(source, args, ordinal)?)?;
                 }
+            }
+            Self::Inkling(args) if args.mlx_mxfp4 => {
+                extend(crate::inkling::safetensors_recipes(args, source)?)?;
             }
             Self::Inkling(args) => {
                 extend(crate::inkling::static_safetensors_recipes(args, source)?)?;
@@ -3330,6 +3328,16 @@ impl EligibleConfig<'_> {
                 .map(str::to_owned)
                 .collect();
         }
+        if matches!(self, Self::Muse(args) if args.mlx_fused_projections) {
+            return recipes
+                .values()
+                .flat_map(|recipe| recipe.source_keys())
+                .filter(|source| {
+                    source.contains(".self_attn.qkvg_proj.") || source.contains(".attn.qkv_proj.")
+                })
+                .map(str::to_owned)
+                .collect();
+        }
         if !matches!(self, Self::QwenHybrid(_) | Self::Inkling(_)) {
             return BTreeSet::new();
         }
@@ -3393,6 +3401,13 @@ impl EligibleConfig<'_> {
         }
         if matches!(self, Self::Muse(_)) {
             return crate::muse::checkpoint::canonical_safetensors_target(name);
+        }
+        if matches!(self, Self::Gemma4(_)) {
+            if let Some(weight) =
+                crate::gemma4::checkpoint::canonical_safetensors_expert_weight(name)
+            {
+                return weight.to_owned();
+            }
         }
         if matches!(self, Self::NemotronH(_)) {
             let canonical = aliases
@@ -4901,6 +4916,13 @@ fn replicated_text_requirements_for_structure(
     if let Some(extension) = plan.prediction_extension() {
         use crate::configuration::PredictionExtensionKind;
         let roles: &[&str] = match extension.kind() {
+            PredictionExtensionKind::DeepSeekV4Embedded
+                if extension
+                    .deepseek_gguf()
+                    .is_some_and(|draft| draft.args().split_mtp_vocabulary) =>
+            {
+                &[]
+            }
             PredictionExtensionKind::DeepSeekV3Mtp => &["embedding"],
             // These extensions consume the target vocabulary head.
             // Every independently executing prediction replica needs its selected
@@ -4917,8 +4939,27 @@ fn replicated_text_requirements_for_structure(
             })?;
     }
     if let Some((parameters, recipes, outputs)) = auxiliary {
+        let mut shared_sources = config.shared_derived_source_keys(&recipes);
+        if plan
+            .prediction_extension()
+            .and_then(|extension| extension.deepseek_gguf())
+            .is_some()
+        {
+            shared_sources.extend(
+                recipes
+                    .values()
+                    .flat_map(|recipe| recipe.source_keys())
+                    .filter(|key| key.ends_with(".nextn.eh_proj.weight"))
+                    .map(str::to_owned),
+            );
+        }
         requirements = requirements
-            .with_auxiliary_parameters(parameters, recipes, outputs)
+            .with_auxiliary_parameters_and_shared_sources(
+                parameters,
+                recipes,
+                outputs,
+                shared_sources,
+            )
             .map_err(|error| {
                 ReplicatedTextRequirementsError::InvalidArchitecture(error.to_string())
             })?;
@@ -4931,8 +4972,27 @@ fn replicated_text_requirements_for_structure(
 fn prediction_extension_materialization_parameters(
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
     extension: &crate::configuration::PredictionExtensionPlan,
+    catalog: &impl oi_kit_inference_checkpoint::recipe::ArtifactCatalog,
 ) -> Result<FinalizedMaterializationParameters, ReplicatedTextRequirementsError> {
-    let complete = extension.complete_architecture();
+    if let Some(draft) = extension.deepseek_gguf() {
+        return split_deepseek_materialization_parameters(extension, draft, catalog);
+    }
+    if let Some(draft) = extension.deepseek_mlx() {
+        let recipes = draft
+            .recipes(catalog)
+            .map_err(ReplicatedTextRequirementsError::InvalidArtifact)?;
+        return split_prediction_materialization_parameters(extension, catalog, |name, _| {
+            Ok(recipes
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| draft.source_recipe(name)))
+        });
+    }
+    let complete = extension.safetensors_source().ok_or_else(|| {
+        ReplicatedTextRequirementsError::InvalidArtifact(
+            "prediction source is not SafeTensors".into(),
+        )
+    })?;
     let recipe_source = safetensors_inspection_recipe_source(inspection, complete)?;
     let config = match complete.model() {
         SafetensorsModelConfig::DeepSeekV3(args) => EligibleConfig::DeepSeekV3(args),
@@ -5024,6 +5084,96 @@ fn prediction_extension_materialization_parameters(
     Ok((parameters, recipes, outputs))
 }
 
+fn split_deepseek_materialization_parameters(
+    extension: &crate::configuration::PredictionExtensionPlan,
+    draft: &crate::deepseek::draft_gguf::AdmittedGgufDraft,
+    catalog: &impl oi_kit_inference_checkpoint::recipe::ArtifactCatalog,
+) -> Result<FinalizedMaterializationParameters, ReplicatedTextRequirementsError> {
+    let source = crate::deepseek::draft_gguf::GgufDraftRecipes::new(draft.checkpoint());
+    split_prediction_materialization_parameters(extension, catalog, |name, owner| {
+        if matches!(
+            owner,
+            Some(ReplicatedTextParameterOwner::ExecutionUnit { .. })
+        ) {
+            let depth = name
+                .strip_prefix("mtp.")
+                .and_then(|name| name.split_once('.'))
+                .and_then(|(depth, _)| depth.parse().ok())
+                .ok_or_else(|| format!("missing prediction depth in {name}"))?;
+            source.unit_recipe(draft.args(), depth, name, catalog)
+        } else {
+            source.static_recipe(draft.args(), name, catalog)
+        }
+    })
+}
+
+fn split_prediction_materialization_parameters(
+    extension: &crate::configuration::PredictionExtensionPlan,
+    catalog: &impl oi_kit_inference_checkpoint::recipe::ArtifactCatalog,
+    recipe_for: impl Fn(
+        &str,
+        Option<&ReplicatedTextParameterOwner>,
+    ) -> Result<oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe, String>,
+) -> Result<FinalizedMaterializationParameters, ReplicatedTextRequirementsError> {
+    let invalid = ReplicatedTextRequirementsError::InvalidArtifact;
+    let definition = extension.definition();
+    let declared = declared_parameters(
+        definition.parameters(),
+        &BTreeMap::new(),
+        "embed.weight",
+        false,
+    )
+    .map_err(ReplicatedTextRequirementsError::InvalidArchitecture)?;
+    let mut parameters = Vec::new();
+    let mut recipes = BTreeMap::new();
+    let mut outputs = BTreeMap::new();
+    for (name, residency) in extension.parameter_residencies() {
+        let declaration = &declared[name];
+        let recipe = recipe_for(name, declaration.owner.as_ref()).map_err(invalid)?;
+        let output = recipe
+            .infer(catalog)
+            .map_err(|error| invalid(error.to_string()))?;
+        let native = declaration.native.expect("declared prediction format");
+        let shape = derived_parameter_shape(name, declaration, &output, native, None)?;
+        let sources = recipe
+            .source_keys()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let physical = sources
+            .iter()
+            .map(|key| exact_physical_source(catalog, key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut parameter = parameter_requirement(
+            name.clone(),
+            sources,
+            physical,
+            Vec::new(),
+            Some(SourceTensorEncoding::RecipeOutput(recipe_stored_dtype(
+                &output.dtype,
+            )?)),
+            Some(output.shape.clone()),
+            shape,
+            native,
+            None,
+            declaration.role,
+            declared_parameter_owner(&declared, name)?,
+            ReplicatedTextParameterPresence::Derived {
+                recipe: format!("architecture-output:{name}"),
+            },
+        )?;
+        if let Some((kind, primary)) = &declaration.companion {
+            parameter = parameter
+                .with_linear_companion(*kind, primary.to_string())
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        parameters.push(parameter.with_auxiliary_residency(residency.clone()));
+        outputs.insert(name.clone(), output);
+        recipes.insert(name.clone(), recipe);
+    }
+    Ok((parameters, recipes, outputs))
+}
+
 fn prediction_extension_recipes(
     extension: &crate::configuration::PredictionExtensionPlan,
     source: &(impl oi_kit_inference_checkpoint::recipe::ArtifactCatalog + ?Sized),
@@ -5046,7 +5196,7 @@ fn prediction_extension_recipes(
         }
         Ok(())
     };
-    match extension.complete_architecture().model() {
+    match extension.model() {
         SafetensorsModelConfig::DeepSeekV3(args) => {
             let target = usize::try_from(args.num_hidden_layers).map_err(|_| {
                 ReplicatedTextRequirementsError::InvalidArchitecture(
@@ -5067,13 +5217,9 @@ fn prediction_extension_recipes(
                 )
             })?;
             for depth in 0..extension.depth() {
-                let expert = crate::deepseek::v4_expert_recipes(source, args, target + depth)
-                    .map_err(ReplicatedTextRequirementsError::InvalidArtifact)?;
                 extend(
-                    oi_kit_inference_checkpoint::expert::gated_product_materialization_recipes(
-                        source, &expert,
-                    )
-                    .map_err(ReplicatedTextRequirementsError::InvalidArtifact)?,
+                    crate::deepseek::checkpoint::v4_unit_recipes(source, args, target + depth)
+                        .map_err(ReplicatedTextRequirementsError::InvalidArtifact)?,
                 )?;
             }
         }
@@ -7368,7 +7514,13 @@ fn composite_processor_requirements(
         );
     }
     if modalities.audio {
-        let mut primitives = if raw {
+        let waveform = matches!(
+            config,
+            CompositeConfig::Gemma4(args) if args.audio.as_ref().is_some_and(|audio| audio.waveform_width().is_some())
+        );
+        let mut primitives = if raw && waveform {
+            vec![Primitive::TensorBool]
+        } else if raw {
             vec![
                 Primitive::AudioWindow,
                 Primitive::AudioSpectrum,

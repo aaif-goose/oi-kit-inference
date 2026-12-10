@@ -63,6 +63,11 @@ impl ModelConfigurationResolver for ModelConfigurations {
         architecture: &str,
         checkpoint: &GgufCheckpoint,
     ) -> Result<Vec<GgufCompanionRequirement>, ArtifactError> {
+        if architecture == "deepseek4" {
+            return Ok(crate::deepseek::draft_gguf::discovery(checkpoint)?
+                .into_iter()
+                .collect());
+        }
         if crate::lfm3::vision::gguf::is_released_backbone(checkpoint) {
             return GgufCompanionRequirement::new(
                 ArtifactCompanionRole::MediaProjector,
@@ -108,12 +113,17 @@ impl ModelConfigurationResolver for ModelConfigurations {
 
     fn sidecar_names(&self, plan: &Self::ArtifactPlan) -> &[&str] {
         match plan.model_kind() {
+            ModelKind::Inkling => &["hf_quant_config.json"],
             ModelKind::Inkling2Loop => &[
                 "hf_quant_config.json",
                 crate::processor_plan::COMBINED_PROCESSOR_CONFIG_FILENAME,
             ],
-            ModelKind::DiffusionGemma
-            | ModelKind::Gemma4
+            ModelKind::DiffusionGemma => &[
+                crate::processor_plan::PROCESSOR_CONFIG_FILENAME,
+                crate::processor_plan::VIDEO_PROCESSOR_CONFIG_FILENAME,
+                "optiq_metadata.json",
+            ],
+            ModelKind::Gemma4
             | ModelKind::Qwen3Vl
             | ModelKind::Qwen3VlMoe
             | ModelKind::Qwen35
@@ -126,6 +136,25 @@ impl ModelConfigurationResolver for ModelConfigurations {
             }
             _ => &[],
         }
+    }
+
+    fn safetensors_additional_members(
+        &self,
+        plan: &Self::ArtifactPlan,
+        sidecars: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<&[&str], ArtifactError> {
+        if plan.model_kind() == ModelKind::DiffusionGemma {
+            if let Some(metadata) = sidecars.get("optiq_metadata.json") {
+                let metadata: Value = serde_json::from_slice(metadata)?;
+                if metadata["method"] == "optiq"
+                    && metadata["model_type"] == "diffusion"
+                    && metadata["vision_towers"] == "bf16"
+                {
+                    return Ok(&["optiq/optiq_vision.safetensors"]);
+                }
+            }
+        }
+        Ok(&[])
     }
 
     fn artifact_plan(
@@ -200,6 +229,26 @@ impl ModelConfigurationResolver for ModelConfigurations {
                         "GGUF inspection omitted its validated checkpoint".into(),
                     )
                 })?;
+                let resolved_plan = if let Some(companion) =
+                    validated.companion(&crate::deepseek::draft_gguf::artifact_role())
+                {
+                    let Some(GgufModelConfig::DeepSeekV4(args)) =
+                        resolved_plan.gguf_plan().map(|plan| plan.model())
+                    else {
+                        return Err(ArtifactError::InvalidArchitecturePlan(
+                            "V4 GGUF draft selected for an unrelated target".into(),
+                        ));
+                    };
+                    let draft = crate::deepseek::draft_gguf::AdmittedGgufDraft::admit(
+                        validated.checkpoint(),
+                        args,
+                        companion.checkpoint(),
+                    )
+                    .map_err(ArtifactError::InvalidArchitecturePlan)?;
+                    resolved_plan.with_deepseek_gguf_draft(draft)
+                } else {
+                    resolved_plan
+                };
                 let projector = validated
                     .companion(&ArtifactCompanionRole::MediaProjector)
                     .map(|companion| companion.checkpoint());
@@ -285,17 +334,12 @@ pub fn gguf_companion_requirements(
         GgufMediaProjectorRequirement::Optional => false,
         GgufMediaProjectorRequirement::Required => true,
     };
-    let encoding = if architecture == GgufArchitecture::Gemma4 {
-        GgufCompanionEncoding::DenseRequired
-    } else {
-        GgufCompanionEncoding::DensePreferred
-    };
     GgufCompanionRequirement::new(
         ArtifactCompanionRole::MediaProjector,
         required,
         "mmproj",
         1,
-        encoding,
+        GgufCompanionEncoding::DensePreferred,
     )
     .map(|requirement| vec![requirement])
 }
@@ -621,7 +665,7 @@ impl GgufArchitecture {
             "deepseek4" => Ok(Self::DeepSeek4),
             "gpt-oss" => Ok(Self::GptOss),
             "inkling" => Ok(Self::Inkling),
-            "inkling2_loop" => Ok(Self::Inkling2Loop),
+            "inkling2_loop" | "inkling2" => Ok(Self::Inkling2Loop),
             "diffusion-gemma" => Ok(Self::DiffusionGemma),
             "gemma4" => Ok(Self::Gemma4),
             "llama" => Ok(Self::Llama),
@@ -1154,6 +1198,21 @@ pub struct GgufArchitecturePlan {
 }
 
 impl GgufArchitecturePlan {
+    pub(crate) fn with_deepseek_capture(
+        mut self,
+        capture: Option<crate::deepseek::config::V4TargetCapturePolicy>,
+    ) -> Result<Self, ArtifactError> {
+        let GgufModelConfig::DeepSeekV4(args) = &mut self.model else {
+            return Err(ArtifactError::InvalidArchitecturePlan(
+                "split prediction requires a V4 GGUF target".into(),
+            ));
+        };
+        *args = args
+            .with_target_capture(capture)
+            .map_err(|error| ArtifactError::InvalidArchitecturePlan(error.to_string()))?;
+        Ok(self)
+    }
+
     pub(crate) fn replace_muse_execution_config(&mut self, config: crate::muse::DecoderConfig) {
         match &mut self.model {
             GgufModelConfig::Muse(current) => *current = config,
@@ -1218,6 +1277,11 @@ impl GgufArchitecturePlan {
         }
     }
 
+    pub(crate) fn with_prepared_checkpoint(mut self, checkpoint: Option<GgufCheckpoint>) -> Self {
+        self.prepared = checkpoint.map(std::sync::Arc::new);
+        self
+    }
+
     /// Projects the admitted primary checkpoint onto the selected tensor rank.
     pub(crate) fn for_recurrent_output_shard(
         &self,
@@ -1227,15 +1291,15 @@ impl GgufArchitecturePlan {
         let GgufModelConfig::QwenHybrid(args) = &self.model else {
             return Ok(None);
         };
-        let prepared =
-            crate::qwen::hybrid::prepare_recurrent_output_shard(&args.text, admitted, rank)?;
-        if prepared.is_none() && self.prepared.is_none() {
+        let admitted = self.prepared_checkpoint(admitted);
+        let Some(prepared) =
+            crate::qwen::hybrid::prepare_recurrent_output_shard(&args.text, admitted, rank)?
+        else {
             return Ok(None);
-        }
-        let checkpoint = prepared.as_deref().unwrap_or(admitted);
-        let mapping = crate::qwen::hybrid::gguf_tensor_mapping(checkpoint, &self.checkpoint)?;
+        };
+        let mapping = crate::qwen::hybrid::gguf_tensor_mapping(&prepared, &self.checkpoint)?;
         Ok(Some(Self {
-            prepared,
+            prepared: Some(prepared),
             tensor_mapping: mapping,
             ..self.clone()
         }))
@@ -1550,6 +1614,105 @@ impl SafetensorsArchitecturePlan {
         )))
     }
 
+    pub(crate) fn resolve_deepseek_v3_catalog(
+        &mut self,
+        tensors: &TensorCatalog,
+    ) -> Result<(), ArtifactError> {
+        use oi_kit_inference_checkpoint::LinearFormat;
+
+        let SafetensorsModelConfig::DeepSeekV3(args) = &self.model else {
+            return Ok(());
+        };
+        // MLX may retain upstream prediction depth in a target-only export.
+        // If any prediction layer tensors are present, validate the full extension.
+        if args.mlx_switch_mlp && args.num_nextn_predict_layers > 0 {
+            let has_prediction = tensors.descriptors().any(|tensor| {
+                tensor
+                    .name
+                    .strip_prefix("model.layers.")
+                    .is_some_and(|suffix| {
+                        suffix.split_once('.').is_some_and(|(layer, _)| {
+                            layer
+                                .parse::<i32>()
+                                .is_ok_and(|layer| layer >= args.num_hidden_layers)
+                        })
+                    })
+            });
+            if !has_prediction {
+                let config = args
+                    .prediction_target()
+                    .map_err(|error| invalid_configuration(self.kind, error))?;
+                self.checkpoint = crate::deepseek::v3_safetensors_plan(&config, true)
+                    .map_err(|error| invalid_configuration(self.kind, error))?;
+                self.model = SafetensorsModelConfig::DeepSeekV3(config);
+            }
+            return Ok(());
+        }
+        // The BF16 conversion retains the upstream FP8 declaration. The first
+        // dense block identifies the conversion, and the complete catalog
+        // must lack FP8 weights and scale companions to select its dense plan.
+        if !matches!(args.linear_format, LinearFormat::E4M3BlockFp8(_))
+            || !tensors
+                .get("model.layers.0.mlp.gate_proj.weight")
+                .is_some_and(|tensor| tensor.dtype == TensorDtype::Bf16)
+            || tensors.descriptors().any(|tensor| {
+                tensor.name.ends_with(".weight_scale_inv")
+                    || matches!(&tensor.dtype, TensorDtype::Encoded(name) if name == "F8_E4M3")
+            })
+        {
+            return Ok(());
+        }
+        let config = args
+            .with_formats(LinearFormat::Dense, Default::default())
+            .map_err(|error| invalid_configuration(self.kind, error))?;
+        self.checkpoint = crate::deepseek::v3_safetensors_plan(&config, true)
+            .map_err(|error| invalid_configuration(self.kind, error))?;
+        self.model = SafetensorsModelConfig::DeepSeekV3(config);
+        Ok(())
+    }
+
+    pub(crate) fn resolve_deepseek_v4_catalog(
+        &mut self,
+        tensors: &TensorCatalog,
+        source: &Value,
+    ) -> Result<(), ArtifactError> {
+        if let SafetensorsModelConfig::DeepSeekV4(args) = &self.model {
+            let mlx = crate::deepseek::checkpoint::v4_mlx::resolve(args, source, tensors)
+                .map_err(ArtifactError::InvalidArchitecturePlan)?;
+            let config = match mlx {
+                Some(mlx) => Some(mlx),
+                None => crate::deepseek::checkpoint::resolve_v4_expert_dtype(source, tensors)
+                    .map_err(ArtifactError::InvalidArchitecturePlan)?,
+            };
+            if let Some(config) = config {
+                self.checkpoint = crate::deepseek::v4_safetensors_plan(&config)
+                    .map_err(ArtifactError::InvalidArchitecturePlan)?;
+                self.model = SafetensorsModelConfig::DeepSeekV4(config);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_qwen_catalog(
+        &mut self,
+        tensors: &TensorCatalog,
+        source: &Value,
+    ) -> Result<(), ArtifactError> {
+        if let SafetensorsModelConfig::Qwen(args) = &self.model {
+            if let Some(args) = crate::qwen::resolve_mlx_catalog(args, source, tensors)
+                .map_err(ArtifactError::InvalidArchitecturePlan)?
+            {
+                let declaration = crate::qwen::Declaration::new(args.clone())
+                    .map_err(|error| invalid_configuration(self.kind, error))?;
+                self.checkpoint = crate::qwen::safetensors_plan(&declaration, true)
+                    .map_err(ArtifactError::InvalidArchitecturePlan)?;
+                self.qwen = Some(std::sync::Arc::new(declaration));
+                self.model = SafetensorsModelConfig::Qwen(args);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn resolve_muse_catalog(
         &mut self,
         tensors: &TensorCatalog,
@@ -1569,11 +1732,60 @@ impl SafetensorsArchitecturePlan {
         Ok(())
     }
 
+    pub(crate) fn resolve_gemma4_catalog(
+        &mut self,
+        tensors: &TensorCatalog,
+    ) -> Result<(), ArtifactError> {
+        if let SafetensorsModelConfig::Gemma4(config) = &self.model {
+            if let Some(config) =
+                crate::gemma4::checkpoint::resolve_mlx_dense_projections(config, tensors)
+                    .map_err(ArtifactError::InvalidArchitecturePlan)?
+            {
+                self.checkpoint = crate::gemma4::safetensors_plan(&config)
+                    .map_err(ArtifactError::InvalidArchitecturePlan)?;
+                self.model = SafetensorsModelConfig::Gemma4(config);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_diffusion_gemma_catalog(
+        &mut self,
+        tensors: &TensorCatalog,
+        source: &Value,
+    ) -> Result<(), ArtifactError> {
+        if let SafetensorsModelConfig::DiffusionGemma(config) = &self.model {
+            let selected = crate::diffusion_gemma::resolve_safetensors_formats(
+                config,
+                source,
+                &PortableSafetensorsCatalog(tensors),
+            )
+            .map_err(ArtifactError::InvalidArchitecturePlan)?;
+            if let Some(config) = selected {
+                self.checkpoint = crate::diffusion_gemma::safetensors_plan(&config)
+                    .map_err(ArtifactError::InvalidArchitecturePlan)?;
+                self.model = SafetensorsModelConfig::DiffusionGemma(config);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn resolve_packed_expert_catalog(
         &mut self,
+        tensors: &TensorCatalog,
         manifest: Option<&[u8]>,
     ) -> Result<(), ArtifactError> {
-        if let SafetensorsModelConfig::Inkling2Loop(config) = &self.model {
+        if let SafetensorsModelConfig::Inkling2Loop(config) = &mut self.model {
+            config
+                .resolve_packed_vocabulary(&PortableSafetensorsCatalog(tensors))
+                .map_err(|error| invalid_configuration(self.kind, error))?;
+            if let Some(checkpoint) = config
+                .resolve_mlx(&PortableSafetensorsCatalog(tensors))
+                .map_err(|error| invalid_configuration(self.kind, error))?
+            {
+                self.checkpoint = checkpoint;
+                return Ok(());
+            }
             let manifest = manifest.ok_or_else(|| {
                 ArtifactError::InvalidArchitecturePlan(
                     "Inkling 2 looped SafeTensors requires hf_quant_config.json".into(),
@@ -1582,6 +1794,23 @@ impl SafetensorsArchitecturePlan {
             self.checkpoint =
                 crate::inkling2_loop::target_plan(config, serde_json::from_slice(manifest)?)
                     .map_err(|error| invalid_configuration(self.kind, error))?;
+        }
+        if let SafetensorsModelConfig::Inkling(config) = &self.model {
+            let manifest = manifest.map(serde_json::from_slice::<Value>).transpose()?;
+            let nvfp4 = manifest
+                .as_ref()
+                .and_then(|json| json.pointer("/quantization/quant_algo"))
+                .and_then(Value::as_str)
+                == Some("NVFP4");
+            let config = crate::inkling::checkpoint::resolve_safetensors_formats(
+                config,
+                &PortableSafetensorsCatalog(tensors),
+                nvfp4,
+            )
+            .map_err(ArtifactError::InvalidArchitecturePlan)?;
+            self.checkpoint = crate::inkling::safetensors_plan(&config)
+                .map_err(ArtifactError::InvalidArchitecturePlan)?;
+            self.model = SafetensorsModelConfig::Inkling(config);
         }
         Ok(())
     }
@@ -1597,6 +1826,10 @@ impl SafetensorsArchitecturePlan {
             .map_err(|error| ArtifactError::InvalidArchitecturePlan(error.to_string()))?;
             self.checkpoint = header.checkpoint().clone();
             self.checkpoint_resolution = Some(header.resolution().clone());
+            self.model = SafetensorsModelConfig::Qwen4Exp(
+                header.parameter_declaration().clone(),
+                encoding.clone(),
+            );
             self.qwen4_exp_target = Some(std::sync::Arc::new(header));
             return Ok(());
         }
@@ -1666,12 +1899,26 @@ impl PredictionScopes {
     }
 }
 
+#[derive(Debug, Clone)]
+enum PredictionSource {
+    Safetensors(SafetensorsArchitecturePlan),
+    DeepSeekMlx {
+        draft: std::sync::Arc<crate::deepseek::draft_safetensors::AdmittedMlxDraft>,
+        model: SafetensorsModelConfig,
+    },
+    DeepSeekGguf {
+        architecture: GgufArchitecturePlan,
+        draft: std::sync::Arc<crate::deepseek::draft_gguf::AdmittedGgufDraft>,
+        model: SafetensorsModelConfig,
+    },
+}
+
 /// Exact prediction extension separated from an ordinary target architecture.
 #[derive(Debug, Clone)]
 pub struct PredictionExtensionPlan {
     kind: PredictionExtensionKind,
     depth: usize,
-    complete_architecture: SafetensorsArchitecturePlan,
+    source: PredictionSource,
     scopes: PredictionScopes,
     parameter_residencies: std::sync::Arc<
         std::collections::BTreeMap<String, oi_kit_inference_runtime::AuxiliaryModuleResidency>,
@@ -1679,6 +1926,24 @@ pub struct PredictionExtensionPlan {
 }
 
 impl PredictionExtensionPlan {
+    pub(crate) fn split_deepseek_mlx(
+        draft: std::sync::Arc<crate::deepseek::draft_safetensors::AdmittedMlxDraft>,
+    ) -> Result<Self, ArtifactError> {
+        let args = draft.args();
+        let definition = crate::deepseek::v4::component_definition(args, None)
+            .map_err(|error| ArtifactError::InvalidArchitecturePlan(error.to_string()))?;
+        let model = SafetensorsModelConfig::DeepSeekV4(args.clone());
+        let parameter_residencies =
+            crate::prediction_extension::residency::parameter_residencies(&model, 1, &definition)?;
+        Ok(Self {
+            kind: PredictionExtensionKind::DeepSeekV4Embedded,
+            depth: 1,
+            source: PredictionSource::DeepSeekMlx { draft, model },
+            scopes: PredictionScopes::Component(std::sync::Arc::new(definition)),
+            parameter_residencies: std::sync::Arc::new(parameter_residencies),
+        })
+    }
+
     fn new(
         kind: PredictionExtensionKind,
         depth: usize,
@@ -1736,7 +2001,7 @@ impl PredictionExtensionPlan {
         let definition = scopes.definition();
         let parameter_residencies = std::sync::Arc::new(
             crate::prediction_extension::residency::parameter_residencies(
-                complete_architecture,
+                complete_architecture.model(),
                 depth,
                 definition,
             )?,
@@ -1744,7 +2009,7 @@ impl PredictionExtensionPlan {
         Ok(Self {
             kind,
             depth,
-            complete_architecture: complete_architecture.clone(),
+            source: PredictionSource::Safetensors(complete_architecture.clone()),
             scopes,
             parameter_residencies,
         })
@@ -1760,14 +2025,74 @@ impl PredictionExtensionPlan {
         self.depth
     }
 
-    /// Complete admitted architecture that owns the extension equations and sources.
-    ///
-    /// The ordinary target projection deliberately removes prediction policy;
-    /// this retained value preserves DSpark/MTP mode, prediction-layer
-    /// schedules, and every family dimension needed to materialize only the
-    /// extension.
-    pub const fn complete_architecture(&self) -> &SafetensorsArchitecturePlan {
-        &self.complete_architecture
+    pub(crate) fn split_deepseek(
+        target: &GgufArchitecturePlan,
+        draft: std::sync::Arc<crate::deepseek::draft_gguf::AdmittedGgufDraft>,
+    ) -> Result<Self, ArtifactError> {
+        let args = draft.args();
+        let depth = usize::try_from(args.num_nextn_predict_layers)
+            .map_err(|error| ArtifactError::InvalidArchitecturePlan(error.to_string()))?;
+        let definition = crate::deepseek::v4::component_definition(args, None)
+            .map_err(|error| ArtifactError::InvalidArchitecturePlan(error.to_string()))?;
+        let model = SafetensorsModelConfig::DeepSeekV4(args.clone());
+        let parameter_residencies = crate::prediction_extension::residency::parameter_residencies(
+            &model,
+            depth,
+            &definition,
+        )?;
+        let mut architecture = target.clone();
+        architecture.model = GgufModelConfig::DeepSeekV4(args.clone());
+        Ok(Self {
+            kind: PredictionExtensionKind::DeepSeekV4Embedded,
+            depth,
+            source: PredictionSource::DeepSeekGguf {
+                architecture,
+                draft,
+                model,
+            },
+            scopes: PredictionScopes::Component(std::sync::Arc::new(definition)),
+            parameter_residencies: std::sync::Arc::new(parameter_residencies),
+        })
+    }
+
+    /// Retained family equations and geometry for construction.
+    pub const fn model(&self) -> &SafetensorsModelConfig {
+        match &self.source {
+            PredictionSource::Safetensors(plan) => plan.model(),
+            PredictionSource::DeepSeekGguf { model, .. }
+            | PredictionSource::DeepSeekMlx { model, .. } => model,
+        }
+    }
+
+    /// Complete physical SafeTensors admission for predictors stored with the target.
+    pub const fn safetensors_source(&self) -> Option<&SafetensorsArchitecturePlan> {
+        match &self.source {
+            PredictionSource::Safetensors(source) => Some(source),
+            PredictionSource::DeepSeekGguf { .. } | PredictionSource::DeepSeekMlx { .. } => None,
+        }
+    }
+
+    pub(crate) fn gguf_source(&self) -> Option<&GgufArchitecturePlan> {
+        match &self.source {
+            PredictionSource::DeepSeekGguf { architecture, .. } => Some(architecture),
+            PredictionSource::Safetensors(_) | PredictionSource::DeepSeekMlx { .. } => None,
+        }
+    }
+
+    pub(crate) fn deepseek_gguf(&self) -> Option<&crate::deepseek::draft_gguf::AdmittedGgufDraft> {
+        match &self.source {
+            PredictionSource::DeepSeekGguf { draft, .. } => Some(draft),
+            PredictionSource::Safetensors(_) | PredictionSource::DeepSeekMlx { .. } => None,
+        }
+    }
+
+    pub(crate) fn deepseek_mlx(
+        &self,
+    ) -> Option<&crate::deepseek::draft_safetensors::AdmittedMlxDraft> {
+        match &self.source {
+            PredictionSource::DeepSeekMlx { draft, .. } => Some(draft),
+            _ => None,
+        }
     }
 
     /// Validated complete execution declaration retained before target projection.
@@ -1803,10 +2128,22 @@ impl PredictionExtensionPlan {
             && self.depth == other.depth
             && self.definition() == other.definition()
             && self.parameter_residencies == other.parameter_residencies
-            && self.complete_architecture.model_kind() == other.complete_architecture.model_kind()
-            && self.complete_architecture.checkpoint() == other.complete_architecture.checkpoint()
-            && self.complete_architecture.checkpoint_resolution()
-                == other.complete_architecture.checkpoint_resolution()
+            && match (&self.source, &other.source) {
+                (PredictionSource::Safetensors(left), PredictionSource::Safetensors(right)) => {
+                    left.model_kind() == right.model_kind()
+                        && left.checkpoint() == right.checkpoint()
+                        && left.checkpoint_resolution() == right.checkpoint_resolution()
+                }
+                (
+                    PredictionSource::DeepSeekGguf { draft: left, .. },
+                    PredictionSource::DeepSeekGguf { draft: right, .. },
+                ) => std::sync::Arc::ptr_eq(left, right),
+                (
+                    PredictionSource::DeepSeekMlx { draft: left, .. },
+                    PredictionSource::DeepSeekMlx { draft: right, .. },
+                ) => std::sync::Arc::ptr_eq(left, right),
+                _ => false,
+            }
     }
 
     /// Returns the exact admitted physical sources owned only by this extension.
@@ -1820,8 +2157,8 @@ impl PredictionExtensionPlan {
         target: &SafetensorsArchitecturePlan,
     ) -> Result<BTreeSet<String>, ArtifactError> {
         let resolution = self
-            .complete_architecture
-            .checkpoint_resolution()
+            .safetensors_source()
+            .and_then(SafetensorsArchitecturePlan::checkpoint_resolution)
             .ok_or_else(|| {
                 ArtifactError::InvalidArchitecturePlan(
                     "prediction extension has no admitted checkpoint resolution".into(),
@@ -1883,7 +2220,7 @@ impl PredictionExtensionPlan {
                 "prediction target invocation bounds must be positive".into(),
             ));
         }
-        let (rank, dimensions) = match self.complete_architecture.model() {
+        let (rank, dimensions) = match self.model() {
             SafetensorsModelConfig::DeepSeekV3(args) => (3, vec![args.hidden_size]),
             SafetensorsModelConfig::DeepSeekV4(args) if args.dspark.is_none() => {
                 (4, vec![args.hc_mult, args.hidden_size])
@@ -2350,7 +2687,7 @@ pub fn inspect_artifact(
     oi_kit_inference_core::ArtifactInspection<crate::processor_plan::ArtifactArchitecturePlan>,
     ArtifactError,
 > {
-    oi_kit_inference_core::inspect_artifact(path, &MODEL_CONFIGURATIONS)
+    inspect_artifact_source(&oi_kit_inference_core::artifact::ArtifactSource::new(path))
 }
 
 /// Admits explicitly selected local primary and companion artifacts.
@@ -2360,5 +2697,57 @@ pub fn inspect_artifact_source(
     oi_kit_inference_core::ArtifactInspection<crate::processor_plan::ArtifactArchitecturePlan>,
     oi_kit_inference_core::artifact::ArtifactError,
 > {
-    oi_kit_inference_core::artifact::inspect_artifact_source(source, &MODEL_CONFIGURATIONS)
+    use oi_kit_inference_core::artifact::CompanionSelection;
+
+    let role = crate::deepseek::draft_gguf::artifact_role();
+    let selection = source.companion_selection(&role);
+    if !source.path().is_dir()
+        || source
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+    {
+        return oi_kit_inference_core::artifact::inspect_artifact_source(
+            source,
+            &MODEL_CONFIGURATIONS,
+        );
+    }
+    let primary = source
+        .clone()
+        .with_companion(role, CompanionSelection::Discover);
+    let inspection =
+        oi_kit_inference_core::artifact::inspect_artifact_source(&primary, &MODEL_CONFIGURATIONS)?;
+    let target = inspection
+        .architecture_plan()
+        .safetensors_architecture()
+        .map(|plan| plan.model());
+    let Some(SafetensorsModelConfig::DeepSeekV4(args)) = target else {
+        return if selection == CompanionSelection::Discover {
+            Ok(inspection)
+        } else {
+            Err(ArtifactError::InvalidArchitecturePlan(
+                "standalone DeepSeek V4 MTP selected for an unrelated target".into(),
+            ))
+        };
+    };
+    if args.num_nextn_predict_layers != 0 {
+        return if matches!(selection, CompanionSelection::Explicit(_)) {
+            Err(ArtifactError::InvalidArchitecturePlan(
+                "DeepSeek V4 target already stores an inline predictor".into(),
+            ))
+        } else {
+            Ok(inspection)
+        };
+    }
+    let Some(path) = crate::deepseek::draft_safetensors::discover(primary.path(), selection)?
+    else {
+        return Ok(inspection);
+    };
+    let config = inspection.configuration().json().ok_or_else(|| {
+        ArtifactError::InvalidArchitecturePlan(
+            "DeepSeek V4 target has no retained SafeTensors config".into(),
+        )
+    })?;
+    let draft = crate::deepseek::draft_safetensors::AdmittedMlxDraft::admit(&path, args, config)?;
+    Ok(inspection.map_architecture_plan(|plan| plan.with_deepseek_mlx_draft(draft)))
 }

@@ -26,7 +26,7 @@ fn checkpoint(error: impl std::fmt::Display) -> ArtifactError {
 }
 
 mod gguf;
-pub use gguf::AdmittedOmniGguf;
+pub use gguf::{gguf_vision_projector_schema, AdmittedOmniGguf};
 
 #[cfg(feature = "audio")]
 mod turn;

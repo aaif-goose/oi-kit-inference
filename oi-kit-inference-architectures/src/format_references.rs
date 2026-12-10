@@ -6,6 +6,38 @@ use oi_kit_inference_checkpoint::{
 use oi_kit_inference_nn::{DeclareLogicalParameters, Error, LogicalParameterDeclaration};
 use std::collections::BTreeMap;
 
+/// Resolves per-module MLX quantization entries as exact weight identities.
+pub(crate) fn mlx_weight_overrides(
+    config: &serde_json::Value,
+    retain: impl Fn(&str) -> bool,
+) -> Result<
+    Option<std::collections::HashMap<String, oi_kit_inference_checkpoint::WeightQuantization>>,
+    String,
+> {
+    let mut formats = std::collections::HashMap::new();
+    for metadata in ["quantization", "quantization_config"]
+        .into_iter()
+        .filter_map(|field| config.get(field).and_then(serde_json::Value::as_object))
+    {
+        for (module, value) in metadata.iter().filter(|(module, _)| retain(module)) {
+            let format: oi_kit_inference_checkpoint::WeightQuantization =
+                serde_json::from_value(value.clone())
+                    .map_err(|error| format!("{module}: {error}"))?;
+            format
+                .validate()
+                .map_err(|error| format!("{module}: {error}"))?;
+            let weight = format!("{}.weight", module.trim_end_matches(".weight"));
+            if formats
+                .insert(weight, format)
+                .is_some_and(|prior| prior != format)
+            {
+                return Err(format!("quantization declarations disagree for {module}"));
+            }
+        }
+    }
+    Ok((!formats.is_empty()).then_some(formats))
+}
+
 #[derive(Debug, thiserror::Error)]
 enum ReferenceError {
     #[error("unresolved parameter format reference {0}")]

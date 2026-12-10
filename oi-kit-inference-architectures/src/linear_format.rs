@@ -179,10 +179,12 @@ pub(crate) fn matrix_linear_format(
             format,
             companion(weight_name, format!("{prefix}.weight_scale_inv"), "scale")?,
         ),
-        LinearFormat::MxFp4 => LinearFormatSpec::scaled(
-            format,
-            companion(weight_name, format!("{prefix}.scales"), "scale")?,
-        ),
+        LinearFormat::MxFp4 | LinearFormat::MxFp8 | LinearFormat::NvFp4Block => {
+            LinearFormatSpec::scaled(
+                format,
+                companion(weight_name, format!("{prefix}.scales"), "scale")?,
+            )
+        }
         LinearFormat::NvFp4 => LinearFormatSpec::nvfp4(
             companion(weight_name, format!("{prefix}.scales"), "scale")?,
             companion(
@@ -220,7 +222,10 @@ pub(crate) fn standard_expert_format(
 ) -> Result<LinearFormatSpec, Error> {
     let declaration = match format {
         LinearFormat::Dense | LinearFormat::GgufIQuant { .. } => LinearFormatSpec::unscaled(format),
-        LinearFormat::MxFp4 | LinearFormat::E4M3BlockFp8(_) => LinearFormatSpec::scaled(
+        LinearFormat::MxFp4
+        | LinearFormat::MxFp8
+        | LinearFormat::NvFp4Block
+        | LinearFormat::E4M3BlockFp8(_) => LinearFormatSpec::scaled(
             format,
             companion(
                 weight_name,
@@ -339,7 +344,10 @@ pub(crate) fn selected_linear_format(
             }
             LinearFormatSpec::affine(encoding, required(scale)?, required(bias)?)
         }
-        LinearFormat::MxFp4 | LinearFormat::E4M3BlockFp8(_) => {
+        LinearFormat::MxFp4
+        | LinearFormat::MxFp8
+        | LinearFormat::NvFp4Block
+        | LinearFormat::E4M3BlockFp8(_) => {
             if bias.is_some() || global.is_some() {
                 return Err(Error::backend(
                     "scaled selected format declares unexpected companions",
@@ -509,13 +517,11 @@ pub(crate) fn gguf_tensor_format(
         ))
     } else if tensor.is_mxfp4() {
         Ok(LinearFormat::MxFp4)
-    } else if tensor.descriptor().ggml_type.block_and_bytes().is_ok()
-        && !matches!(
-            tensor.descriptor().ggml_type,
-            oi_kit_inference_gguf::GgmlType::F16
-                | oi_kit_inference_gguf::GgmlType::F32
-                | oi_kit_inference_gguf::GgmlType::Bf16
-        )
+    } else if tensor
+        .descriptor()
+        .ggml_type
+        .block_and_bytes()
+        .is_ok_and(|(elements, _)| elements > 1)
     {
         Ok(LinearFormat::GgufIQuant {
             ggml_type: tensor.descriptor().ggml_type,

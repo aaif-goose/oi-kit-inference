@@ -83,7 +83,23 @@ pub fn normalized_parameter_key(raw: &str, args: &ModelArgs) -> Result<String, S
                     ))
                 }
             };
-            format!("model.layers.{layer}.{field}.{suffix}")
+            let converted = suffix.strip_prefix("switch_mlp.").and_then(|projection| {
+                let (name, member) = projection.split_once('.')?;
+                let runtime = match name {
+                    "fc1" => "up_proj",
+                    "fc2" => "down_proj",
+                    _ => return None,
+                };
+                Some(if member == "weight" {
+                    format!("experts.{runtime}")
+                } else {
+                    format!("experts.{runtime}.{member}")
+                })
+            });
+            format!(
+                "model.layers.{layer}.{field}.{}",
+                converted.as_deref().unwrap_or(suffix)
+            )
         } else {
             format!("model.layers.{layer}.{suffix}")
         }
@@ -195,47 +211,46 @@ pub fn unit_recipes(
         })
         .collect::<BTreeMap<_, _>>();
     if let super::declarations::TargetOperatorParameters::Mamba(spec) = &scope.operator {
-        let a_log = format!("{root}.mamba.A_log");
-        // SafeTensors stores A_log directly; GGUF stores the transition -exp(A_log).
-        if store.source_backend().map_err(|error| error.to_string())?
-            == oi_kit_inference_checkpoint::store::WeightStoreBackend::Gguf
+        let gguf = store.source_backend().map_err(|error| error.to_string())?
+            == oi_kit_inference_checkpoint::store::WeightStoreBackend::Gguf;
+        let transformable = [
+            &spec.a_log.id,
+            &spec.d.id,
+            &spec.norm_weight.id,
+            &spec.convolution.weight.id,
+        ];
+        for parameter in spec
+            .logical_parameters()
+            .map_err(|error| error.to_string())?
         {
-            if let Some(raw) = normalized.get(&a_log) {
-                recipes.insert(
-                    a_log,
-                    DerivedWeightRecipe::NegLog {
-                        input: Box::new(DerivedWeightRecipe::source(
-                            raw.clone(),
-                            TensorSelection::Full,
-                        )),
-                    },
-                );
+            if !transformable.contains(&&parameter.parameter.id) {
+                continue;
             }
-        }
-        let conv = format!("{root}.mamba.conv1d.weight");
-        if let Some(raw) = normalized.get(&conv) {
-            let recipe = DerivedWeightRecipe::source(raw.clone(), TensorSelection::Full);
-            let expected = spec
-                .convolution
-                .logical_parameters()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|d| d.parameter.id == spec.convolution.weight.id)
-                .expect("declared convolution weight")
-                .shape;
-            if recipe
+            let name = parameter.parameter.id.as_str();
+            let Some(raw) = normalized.get(name) else {
+                continue;
+            };
+            let mut recipe = DerivedWeightRecipe::source(raw.clone(), TensorSelection::Full);
+            let reshape = recipe
                 .infer(store)
                 .map_err(|error| error.to_string())?
                 .shape()
-                != expected
-            {
-                recipes.insert(
-                    conv,
-                    DerivedWeightRecipe::Reshape {
-                        input: Box::new(recipe),
-                        shape: expected,
-                    },
-                );
+                != parameter.shape;
+            if reshape {
+                recipe = DerivedWeightRecipe::Reshape {
+                    input: Box::new(recipe),
+                    shape: parameter.shape,
+                };
+            }
+            // GGUF stores the transition as -exp(A_log).
+            let transition = gguf && parameter.parameter.id == spec.a_log.id;
+            if transition {
+                recipe = DerivedWeightRecipe::NegLog {
+                    input: Box::new(recipe),
+                };
+            }
+            if reshape || transition {
+                recipes.insert(name.to_owned(), recipe);
             }
         }
     }
@@ -643,6 +658,12 @@ fn add_safe_mamba(
             .strip_prefix(&format!("{prefix}."))
             .expect("declared mixer prefix");
         add_safe_declaration(output, &format!("{official}.mixer.{field}"), &declaration)?;
+        if field == "conv1d.weight" {
+            let constraint = output.last_mut().expect("declared convolution tensor");
+            let mut mlx_shape = constraint.shape.clone();
+            mlx_shape.swap(1, 2);
+            constraint.alternate_shapes.push(mlx_shape);
+        }
     }
     Ok(())
 }
@@ -767,33 +788,66 @@ fn add_safe_moe(
         )?);
         Ok(())
     })?;
+    let mut variants = vec![
+        LayoutVariant {
+            id: "packed".into(),
+            discriminator_keys: packed
+                .iter()
+                .filter(|tensor| {
+                    tensor.role == oi_kit_inference_checkpoint::schema::TensorRole::Tensor
+                })
+                .map(|tensor| tensor.key.clone())
+                .collect(),
+            tensors: packed,
+        },
+        LayoutVariant {
+            id: "split".into(),
+            discriminator_keys: split
+                .iter()
+                .filter(|tensor| {
+                    tensor.role == oi_kit_inference_checkpoint::schema::TensorRole::Tensor
+                })
+                .map(|tensor| tensor.key.clone())
+                .collect(),
+            tensors: split,
+        },
+    ];
+    if [bank.up(), bank.down()].iter().any(|slot| {
+        slot.format()
+            .encoding()
+            .weight_quantization()
+            .is_some_and(|format| format.has_biases())
+    }) {
+        let mut tensors = Vec::new();
+        let mut keys = Vec::new();
+        for (physical, slot) in [("fc1", bank.up()), ("fc2", bank.down())] {
+            let key = format!("{official}.mixer.switch_mlp.{physical}.weight");
+            let declaration = declarations
+                .iter()
+                .find(|p| p.parameter.id == slot.weight().id)
+                .expect("declared packed expert projection");
+            tensors.extend(safe_alias_constraints(
+                &key,
+                &key,
+                declaration.shape.clone(),
+                Some(slot.format().encoding()),
+            )?);
+            keys.push(key);
+        }
+        for tensor in &mut tensors {
+            tensor.role = oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput;
+            tensor.linear_companion = None;
+        }
+        variants.push(LayoutVariant {
+            id: "mlx switch".into(),
+            discriminator_keys: keys,
+            tensors,
+        });
+    }
     groups.push(AlternativeLayoutGroup {
         id: format!("Nemotron-H {label} routed experts"),
         required: true,
-        variants: vec![
-            LayoutVariant {
-                id: "packed".into(),
-                discriminator_keys: packed
-                    .iter()
-                    .filter(|tensor| {
-                        tensor.role == oi_kit_inference_checkpoint::schema::TensorRole::Tensor
-                    })
-                    .map(|tensor| tensor.key.clone())
-                    .collect(),
-                tensors: packed,
-            },
-            LayoutVariant {
-                id: "split".into(),
-                discriminator_keys: split
-                    .iter()
-                    .filter(|tensor| {
-                        tensor.role == oi_kit_inference_checkpoint::schema::TensorRole::Tensor
-                    })
-                    .map(|tensor| tensor.key.clone())
-                    .collect(),
-                tensors: split,
-            },
-        ],
+        variants,
     });
     Ok(())
 }
@@ -1081,7 +1135,17 @@ fn add_gguf_mamba(
             "A_log" => TensorOperation::Dense,
             _ => TensorOperation::Vector,
         };
-        output.push(gguf(format!("{block}.{name}"), shape, operation));
+        let alternate = match field {
+            "A_log" | "D" => Some(vec![shape[0], 1]),
+            "norm.weight" => {
+                let groups = spec.geometry.groups() as usize;
+                Some(vec![groups, shape[0] / groups])
+            }
+            _ => None,
+        };
+        let mut tensor = gguf(format!("{block}.{name}"), shape, operation);
+        tensor.alternate_shapes.extend(alternate);
+        output.push(tensor);
     }
     Ok(())
 }

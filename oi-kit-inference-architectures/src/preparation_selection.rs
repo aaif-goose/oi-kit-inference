@@ -638,7 +638,9 @@ fn select_inspected_preparation(
         return Err(PreparationSelectionError::PredictionSourceUnsupported);
     }
     if kind == crate::ModelKind::Qwen4Exp {
-        return qwen4::select(inspection, request, mechanisms, admission);
+        return qwen4::select(inspection, request, mechanisms, admission).map(|selection| {
+            selection.with_retained_architecture(inspection.architecture_plan().clone())
+        });
     }
     if kind == crate::ModelKind::Lfm3Vl {
         return select_lfm3_vl(inspection, request, mechanisms, admission);

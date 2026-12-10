@@ -1,12 +1,12 @@
 //! Retained cold selection and exact prepared bindings for the replicated VL graph.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use oi_kit_inference_core::{ArtifactInspection, SessionCapabilities};
 use oi_kit_inference_nn::{DistributedNeuralBackend, Error, GroupedNeuralBackend, Tensor};
 use oi_kit_inference_runtime::{
     ComponentDefinition, PreparedComponent, ProcessorSelectionRequest,
-    ReplicatedTextSelectionRequest, SelectedCompositeRealization, WeightLoweringKind,
+    ReplicatedTextSelectionRequest, SelectedCompositeRealization,
 };
 
 use crate::{
@@ -405,39 +405,30 @@ impl PreparedVlGraph {
             .requirements()
             .shared_component_definition()
             .ok_or_else(|| Error::backend("selected VL execution omitted the component"))?;
-        let recipes = execution
-            .materialization_tasks()
-            .iter()
-            .map(|task| {
-                if !matches!(
-                    task.lowering(),
-                    WeightLoweringKind::Direct | WeightLoweringKind::Derived
-                ) || !task.output_companions().is_empty()
-                {
-                    return Err(Error::backend(
-                        "VL graph requires a direct dense parameter binding",
-                    ));
-                }
-                let recipe = task.source_recipe().map_err(Error::other_source)?;
-                Ok((task.name(), recipe))
-            })
-            .collect::<Result<BTreeMap<_, _>, Error>>()?;
-        let component = PreparedComponent::prepare(
-            definition.id(),
-            definition.clone(),
-            source,
-            |member| -> Result<_, oi_kit_inference_runtime::ComponentPreparationError> {
-                recipes.get(member.target()).cloned().ok_or_else(|| {
-                    oi_kit_inference_runtime::ComponentPreparationError::ArchitectureMismatch(
-                        format!(
-                            "selected VL execution omitted parameter {:?}",
-                            member.target(),
-                        ),
-                    )
-                })
-            },
+        let tasks = oi_kit_inference_runtime::MaterializationTaskIndex::new(
+            execution.materialization_tasks(),
         )
-        .map_err(Error::from)?;
+        .map_err(Error::other_source)?;
+        let component =
+            PreparedComponent::prepare(definition.id(), definition.clone(), source, |member| {
+                use oi_kit_inference_runtime::ComponentPreparationError;
+                let invalid = ComponentPreparationError::ArchitectureMismatch;
+                let task = tasks.get(member.target()).ok_or_else(|| {
+                    invalid(format!(
+                        "selected VL execution omitted parameter {:?}",
+                        member.target()
+                    ))
+                })?;
+                if task.lowering().transforms_payload() {
+                    return Err(invalid(format!(
+                        "VL parameter {:?} requires a payload transform",
+                        member.target()
+                    )));
+                }
+                task.source_recipe()
+                    .map_err(|error| invalid(error.to_string()))
+            })
+            .map_err(Error::from)?;
         Ok(PreparedVlGraph {
             artifact,
             component,
