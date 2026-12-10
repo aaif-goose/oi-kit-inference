@@ -158,6 +158,8 @@ pub fn gguf_plan(declaration: &super::Declaration) -> Result<GgufCheckpointPlan,
             tensors.push(
                 if let Some(prefix) = key.strip_suffix(".attn_sinks.weight") {
                     constraint.with_aliases([format!("{prefix}.attn_sinks")])
+                } else if let Some(prefix) = key.strip_suffix(".attn_post_norm.weight") {
+                    constraint.with_aliases([format!("{prefix}.post_attention_norm.weight")])
                 } else {
                     constraint
                 },
@@ -273,6 +275,7 @@ const GGUF_ROOT_NAMES: &[(&str, &str)] = &[
 const GGUF_LAYER_NAMES: &[(&str, &str)] = &[
     ("attn_norm", "input_layernorm"),
     ("attn_post_norm", "post_attention_layernorm"),
+    ("post_attention_norm", "post_attention_layernorm"),
     ("attn_q", "self_attn.q_proj"),
     ("attn_k", "self_attn.k_proj"),
     ("attn_v", "self_attn.v_proj"),
