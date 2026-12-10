@@ -67,6 +67,10 @@ pub(crate) fn supports_direct(descriptor: &WeightLoweringDescriptor) -> bool {
                 oi_kit_inference_gguf::GgmlType::F16
                     | oi_kit_inference_gguf::GgmlType::F32
                     | oi_kit_inference_gguf::GgmlType::Bf16
+                    | oi_kit_inference_gguf::GgmlType::I8
+                    | oi_kit_inference_gguf::GgmlType::I16
+                    | oi_kit_inference_gguf::GgmlType::I32
+                    | oi_kit_inference_gguf::GgmlType::I64
             ) || oi_kit_inference_gguf::BlockDecoder::new(*ggml_type, *endian).is_ok()
         }
         (SourceTensorEncoding::Gguf { ggml_type, .. }, LinearFormat::Affine(format)) => {
