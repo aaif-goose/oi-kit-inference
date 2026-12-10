@@ -64,8 +64,9 @@ pub use speech::{
 };
 
 pub use oi_kit_inference_architectures::realtime::{
-    prepare_realtime_model, PreparedRealtimeArtifact, RealtimeArtifactRequest,
-    RealtimeArtifactSource, RealtimeAssetDirectories, RealtimePreparationError,
+    prepare_realtime_model, prepare_voicechat_model_with_manifest, PreparedRealtimeArtifact,
+    RealtimeArtifactRequest, RealtimeArtifactSource, RealtimeAssetDirectories,
+    RealtimePreparationError, VoiceChatArtifactManifest,
 };
 
 pub use oi_kit_inference_architectures::voicechat::silence::{
