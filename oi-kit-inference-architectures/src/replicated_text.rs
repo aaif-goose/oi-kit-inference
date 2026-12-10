@@ -3253,10 +3253,9 @@ impl EligibleConfig<'_> {
                             .map_err(|_| "invalid Muse-Glimmer text layer count".to_owned())?;
                         for layer in 0..text_layers {
                             let expert = crate::muse::expert_recipes(source, args, layer)?;
-                            extend(BTreeMap::from([
-                                (expert.target_gate_up, expert.gate_up),
-                                (expert.target_down, expert.down),
-                            ]))?;
+                            extend(oi_kit_inference_checkpoint::expert::gated_product_materialization_recipes(
+                                source, &expert,
+                            )?)?;
                         }
                     }
                     return Ok(recipes);

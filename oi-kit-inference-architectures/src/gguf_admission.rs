@@ -583,6 +583,13 @@ fn resolve_family(
         GgufArchitecture::MuseGlimmer | GgufArchitecture::MuseSpark => {
             let args = crate::muse::DecoderConfig::from_gguf_catalog(checkpoint, &metadata)
                 .map_err(|error| error.to_string())?;
+            let args = if args.is_moe() {
+                let names = crate::muse::TextGgufNames::new(&args)?;
+                let formats = routed_down_formats(checkpoint, |name| names.translate(name))?;
+                crate::muse::with_checkpoint_formats(&args, formats)?
+            } else {
+                args
+            };
             let plan = crate::muse::gguf_plan(&args)?;
             Ok((GgufModelConfig::Muse(args), plan, None))
         }
