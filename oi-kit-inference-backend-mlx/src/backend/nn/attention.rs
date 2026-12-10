@@ -308,10 +308,10 @@ pub fn sliding_window_prefill_attention_with_softcap(
         && query_position_offset == 0
         && seq_len <= window_size
     {
-        return safemlx::fast::scaled_dot_product_attention(
-            queries,
-            keys,
-            values,
+        return fused_attention(
+            &queries,
+            &keys,
+            &values,
             scale,
             Some(ScaledDotProductAttentionMask::Causal),
             sinks,
@@ -473,27 +473,12 @@ pub fn attention_with_softcap(
         .as_dtype(output_type, stream);
     }
     if memory_path(0, 0, arithmetic, softcap.is_some()) == AttentionMemoryPath::Fused {
-        // Additive visibility masks do not select projection or cache precision.
-        // Native SDPA promotes its result when a wider floating mask is supplied.
-        let dtype = Dtype::from_promoting_types(
-            Dtype::from_promoting_types(queries.dtype(), keys.dtype()),
-            values.dtype(),
-        );
-        let mask = mask
-            .map(|mask| {
-                if mask.dtype() == Dtype::Bool {
-                    Ok(mask.clone())
-                } else {
-                    mask.as_dtype(dtype, stream)
-                }
-            })
-            .transpose()?;
-        return safemlx::fast::scaled_dot_product_attention(
+        return fused_attention(
             queries,
             keys,
             values,
             scale,
-            mask.as_ref().map(ScaledDotProductAttentionMask::Array),
+            mask.map(ScaledDotProductAttentionMask::Array),
             sinks,
             stream,
         );
@@ -545,6 +530,50 @@ pub fn attention_with_softcap(
     let prepared =
         PreparedAttentionKeyValues::new(queries, keys, values, arithmetic, false, stream)?;
     attention_with_prepared_key_values(queries, &prepared, scale, mask, sinks, softcap, stream)
+}
+
+fn fused_attention(
+    queries: &Array,
+    keys: &Array,
+    values: &Array,
+    scale: f32,
+    mask: Option<ScaledDotProductAttentionMask<'_>>,
+    sinks: Option<&Array>,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    let output_dtype = Dtype::from_promoting_types(
+        Dtype::from_promoting_types(queries.dtype(), keys.dtype()),
+        values.dtype(),
+    );
+    // Native SDPA requires sink logits to fit the compute dtype. Widen the
+    // computation when necessary and preserve the Q/K/V output contract.
+    let compute_dtype = sinks.map_or(output_dtype, |sinks| {
+        Dtype::from_promoting_types(output_dtype, sinks.dtype())
+    });
+    // Additive visibility masks do not select attention precision.
+    let converted_mask;
+    let mask = match mask {
+        Some(ScaledDotProductAttentionMask::Array(mask)) if mask.dtype() != Dtype::Bool => {
+            converted_mask = mask.as_dtype(compute_dtype, stream)?;
+            Some(ScaledDotProductAttentionMask::Array(&converted_mask))
+        }
+        mask => mask,
+    };
+    if compute_dtype == output_dtype {
+        return safemlx::fast::scaled_dot_product_attention(
+            queries, keys, values, scale, mask, sinks, stream,
+        );
+    }
+    safemlx::fast::scaled_dot_product_attention(
+        queries.as_dtype(compute_dtype, stream)?,
+        keys.as_dtype(compute_dtype, stream)?,
+        values.as_dtype(compute_dtype, stream)?,
+        scale,
+        mask,
+        sinks,
+        stream,
+    )?
+    .as_dtype(output_dtype, stream)
 }
 
 /// Invocation-local layouts shared by every full-key query tile. Native
