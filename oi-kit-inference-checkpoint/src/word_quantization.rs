@@ -2,6 +2,14 @@
 
 use crate::{recipe::RecipeDtype, Error, PackedWordGeometry, StoredDtype, WeightQuantization};
 
+/// Widens eight unsigned 4-bit codes into two words of four 8-bit codes.
+/// The order and value of each code remain unchanged.
+pub fn widen_four_bit_word(word: u32) -> [u32; 2] {
+    [word & 0xffff, word >> 16].map(|half| {
+        (half & 0x000f) | ((half & 0x00f0) << 4) | ((half & 0x0f00) << 8) | ((half & 0xf000) << 12)
+    })
+}
+
 /// One little-endian packed output from a prepared quantization tile.
 pub struct WordTileOutput {
     /// Storage scalar represented by the byte buffer.
@@ -154,6 +162,57 @@ pub fn encode(
         });
     }
     Ok(outputs)
+}
+
+/// Expands complete little-endian affine rows to F32 in row-major order.
+pub fn decode_affine(
+    words: &[u32],
+    scales: &[f32],
+    biases: &[f32],
+    groups_per_row: usize,
+    format: crate::AffineQuantization,
+) -> Result<Vec<f32>, Error> {
+    let columns = groups_per_row
+        .checked_mul(format.group_size as usize)
+        .ok_or_else(|| Error::invalid("affine rows exceed addressable width"))?;
+    let geometry = WeightQuantization::Affine(format).packed_word_geometry(columns)?;
+    let rows = scales
+        .len()
+        .checked_div(groups_per_row)
+        .filter(|&rows| rows > 0 && rows.checked_mul(groups_per_row) == Some(scales.len()))
+        .ok_or_else(|| Error::invalid("affine scales must cover complete rows"))?;
+    if scales.len() != biases.len()
+        || rows.checked_mul(geometry.word_columns()) != Some(words.len())
+    {
+        return Err(Error::invalid(
+            "affine words, scales and biases must cover the same rows",
+        ));
+    }
+    let output_len = rows
+        .checked_mul(columns)
+        .ok_or_else(|| Error::invalid("decoded affine output exceeds addressable size"))?;
+    let group = format.group_size as usize;
+    let bits = format.bits as usize;
+    let mask = (1_u64 << bits) - 1;
+    let mut output = Vec::with_capacity(output_len);
+    for (row, weights) in words.chunks_exact(geometry.word_columns()).enumerate() {
+        let start = row * groups_per_row;
+        for column in 0..columns {
+            let bit = column * bits;
+            let word = bit / 32;
+            let shift = bit % 32;
+            let low = u64::from(weights[word]);
+            let window = if shift + bits > 32 {
+                low | (u64::from(weights[word + 1]) << 32)
+            } else {
+                low
+            };
+            let code = (window >> shift) & mask;
+            let companion = start + column / group;
+            output.push((code as f32).mul_add(scales[companion], biases[companion]));
+        }
+    }
+    Ok(output)
 }
 
 fn nearest_fp4(value: f32, scale: f64) -> u8 {

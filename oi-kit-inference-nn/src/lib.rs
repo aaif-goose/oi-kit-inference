@@ -1286,9 +1286,11 @@ impl LinearFormatSpec {
         }
         let expected = match self.format {
             LinearFormat::Dense | LinearFormat::GgufIQuant { .. } => (false, false),
-            LinearFormat::MxFp4 | LinearFormat::NvFp4 | LinearFormat::E4M3BlockFp8(_) => {
-                (true, false)
-            }
+            LinearFormat::MxFp4
+            | LinearFormat::MxFp8
+            | LinearFormat::NvFp4Block
+            | LinearFormat::NvFp4
+            | LinearFormat::E4M3BlockFp8(_) => (true, false),
             LinearFormat::Affine(_) => (true, true),
         };
         if (self.scale.is_some(), self.affine_bias.is_some()) != expected {

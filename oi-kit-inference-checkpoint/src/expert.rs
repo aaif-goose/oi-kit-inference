@@ -166,6 +166,29 @@ pub fn gated_product_materialization_recipes<C: RecipeCatalog + ?Sized>(
     ) -> Result<Option<DerivedWeightRecipe>, String> {
         let (axis, inputs, stack) = match weight {
             DerivedWeightRecipe::Source { key, selection } => {
+                if let Some(prefix) = key.strip_suffix(".weight_packed") {
+                    if !matches!(selection, TensorSelection::Full) {
+                        return Err(
+                            "compressed NVFP4 experts require independently stored matrices".into(),
+                        );
+                    }
+                    let source = |suffix| {
+                        DerivedWeightRecipe::source(
+                            format!("{prefix}.{suffix}"),
+                            TensorSelection::Full,
+                        )
+                    };
+                    return Ok(match kind {
+                        Companion::Bias => None,
+                        Companion::Scale => Some(source("weight_scale")),
+                        Companion::GlobalScale => Some(DerivedWeightRecipe::ReciprocalF32Scale {
+                            input: Box::new(DerivedWeightRecipe::Reshape {
+                                input: Box::new(source("weight_global_scale")),
+                                shape: vec![],
+                            }),
+                        }),
+                    });
+                }
                 let prefix = key.strip_suffix(".weight").unwrap_or(key);
                 let names = match kind {
                     Companion::Bias => vec![format!("{key}_biases"), format!("{prefix}.biases")],

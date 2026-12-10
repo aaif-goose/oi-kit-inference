@@ -34,10 +34,16 @@ pub(super) fn supported(
                 && layout.companion(LinearCompanionRole::AffineBias).is_some()
                 && packed_geometry(layout, actual_shape, config.bits, config.group_size)
         }
-        LinearFormat::MxFp4 => {
+        format @ (LinearFormat::MxFp4 | LinearFormat::MxFp8 | LinearFormat::NvFp4Block) => {
+            let quantization = format.weight_quantization().expect("packed format");
             actual_dtype == Dtype::Uint32
                 && layout.companion(LinearCompanionRole::Scale).is_some()
-                && packed_geometry(layout, actual_shape, 4, 32)
+                && packed_geometry(
+                    layout,
+                    actual_shape,
+                    quantization.bits(),
+                    quantization.group_size(),
+                )
         }
         LinearFormat::NvFp4 => {
             actual_dtype == Dtype::Uint32
@@ -182,15 +188,21 @@ pub(super) fn effective(
                 stream,
             )?
         }
-        LinearFormat::MxFp4 => safemlx::ops::dequantize_with_mode(
-            weight,
-            scale()?,
-            None,
-            32,
-            4,
-            safemlx::ops::QuantizationMode::MxFp4,
-            stream,
-        )?,
+        format @ (LinearFormat::MxFp4 | LinearFormat::MxFp8 | LinearFormat::NvFp4Block) => {
+            let quantization = format.weight_quantization().expect("packed format");
+            let mode = crate::backend::runtime::checkpoint::quantization::mlx_quantization_mode(
+                quantization,
+            )?;
+            safemlx::ops::dequantize_with_mode(
+                weight,
+                scale()?,
+                None,
+                quantization.group_size(),
+                quantization.bits(),
+                mode,
+                stream,
+            )?
+        }
         LinearFormat::NvFp4 => crate::backend::nn::nvfp4::dequantize(
             weight,
             scale()?,

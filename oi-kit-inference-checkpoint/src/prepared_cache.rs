@@ -207,25 +207,10 @@ fn hash_recipe_leaves(
                 hash_part(hash, bytes);
             }
         }
-        DerivedWeightRecipe::DecodeTensorFp8 { weight, scale }
-        | DerivedWeightRecipe::ScaleF32 { weight, scale } => {
-            hash_recipe_leaves(source, weight, bound, hash)?;
-            hash_recipe_leaves(source, scale, bound, hash)?;
-        }
-        DerivedWeightRecipe::Concatenate { inputs, .. }
-        | DerivedWeightRecipe::Stack { inputs, .. } => {
-            for input in inputs {
+        _ => {
+            for input in recipe.operands() {
                 hash_recipe_leaves(source, input, bound, hash)?;
             }
-        }
-        DerivedWeightRecipe::Select { input, .. }
-        | DerivedWeightRecipe::Reshape { input, .. }
-        | DerivedWeightRecipe::Transpose { input, .. }
-        | DerivedWeightRecipe::Cast { input, .. }
-        | DerivedWeightRecipe::View { input, .. }
-        | DerivedWeightRecipe::NegLog { input }
-        | DerivedWeightRecipe::SubtractOne { input } => {
-            hash_recipe_leaves(source, input, bound, hash)?
         }
     }
     Ok(())

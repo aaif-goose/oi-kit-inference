@@ -150,7 +150,10 @@ fn describe_selected(
                     weight_element: None,
                     ..
                 } | Projection {
-                    format: LinearFormat::Affine(_) | LinearFormat::MxFp4,
+                    format: LinearFormat::Affine(_)
+                        | LinearFormat::MxFp4
+                        | LinearFormat::MxFp8
+                        | LinearFormat::NvFp4Block,
                     ..
                 } | ExpertDispatch { .. }
                     | Convolution { .. }

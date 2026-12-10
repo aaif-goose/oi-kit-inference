@@ -136,7 +136,7 @@ impl Error {
 }
 
 /// Per-group affine integer quantization stored alongside a checkpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash, Eq, Serialize, Deserialize)]
 pub struct AffineQuantization {
     /// Number of adjacent input values sharing one scale and bias.
     pub group_size: i32,
@@ -197,7 +197,7 @@ const fn default_affine_mode() -> AffineQuantizationMode {
 }
 
 /// Portable affine quantization mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AffineQuantizationMode {
     /// Per-group scale-and-bias affine quantization.
@@ -212,6 +212,10 @@ pub enum WeightQuantization {
     Affine(AffineQuantization),
     /// Microscaling FP4 with E2M1 values and E8M0 scales.
     MxFp4,
+    /// Microscaling FP8 with E4M3FN values and E8M0 scales.
+    MxFp8,
+    /// NVIDIA E2M1 FP4 with block-16 E4M3 scales and no outer multiplier.
+    NvFp4Block,
     /// NVIDIA E2M1 FP4 with block-16 E4M3 and F32 global scales.
     NvFp4,
     /// Checkpoint-native GGML blocks.
@@ -307,6 +311,10 @@ pub enum LinearFormat {
     Affine(AffineQuantization),
     /// Microscaling FP4 with E2M1 values and E8M0 scales.
     MxFp4,
+    /// Microscaling FP8 with E4M3FN values and E8M0 scales.
+    MxFp8,
+    /// NVIDIA E2M1 FP4 with block-16 E4M3 scales and no outer multiplier.
+    NvFp4Block,
     /// NVIDIA E2M1 FP4 with block-16 E4M3 and F32 global scales.
     NvFp4,
     /// Checkpoint-native GGML blocks.
@@ -339,6 +347,8 @@ impl LinearFormat {
             Self::Dense => Ok(()),
             Self::Affine(config) => config.validate(),
             Self::MxFp4 => WeightQuantization::MxFp4.validate(),
+            Self::MxFp8 => WeightQuantization::MxFp8.validate(),
+            Self::NvFp4Block => WeightQuantization::NvFp4Block.validate(),
             Self::NvFp4 => WeightQuantization::NvFp4.validate(),
             Self::GgufIQuant { ggml_type, endian } => {
                 WeightQuantization::GgufIQuant { ggml_type, endian }.validate()
@@ -354,6 +364,8 @@ impl LinearFormat {
             Self::Dense | Self::E4M3BlockFp8(_) => None,
             Self::Affine(config) => Some(WeightQuantization::Affine(config)),
             Self::MxFp4 => Some(WeightQuantization::MxFp4),
+            Self::MxFp8 => Some(WeightQuantization::MxFp8),
+            Self::NvFp4Block => Some(WeightQuantization::NvFp4Block),
             Self::NvFp4 => Some(WeightQuantization::NvFp4),
             Self::GgufIQuant { ggml_type, endian } => {
                 Some(WeightQuantization::GgufIQuant { ggml_type, endian })
@@ -367,6 +379,8 @@ impl From<WeightQuantization> for LinearFormat {
         match value {
             WeightQuantization::Affine(config) => Self::Affine(config),
             WeightQuantization::MxFp4 => Self::MxFp4,
+            WeightQuantization::MxFp8 => Self::MxFp8,
+            WeightQuantization::NvFp4Block => Self::NvFp4Block,
             WeightQuantization::NvFp4 => Self::NvFp4,
             WeightQuantization::GgufIQuant { ggml_type, endian } => {
                 Self::GgufIQuant { ggml_type, endian }
@@ -414,8 +428,8 @@ impl WeightQuantization {
     pub fn group_size(self) -> i32 {
         match self {
             Self::Affine(config) => config.group_size,
-            Self::MxFp4 => Self::MXFP4_GROUP_SIZE,
-            Self::NvFp4 => 16,
+            Self::MxFp4 | Self::MxFp8 => Self::MXFP4_GROUP_SIZE,
+            Self::NvFp4 | Self::NvFp4Block => 16,
             Self::GgufIQuant { ggml_type, .. } => {
                 ggml_type.block_and_bytes().expect("validated GGML type").0 as i32
             }
@@ -426,7 +440,8 @@ impl WeightQuantization {
     pub fn bits(self) -> i32 {
         match self {
             Self::Affine(config) => config.bits,
-            Self::MxFp4 | Self::NvFp4 => Self::MXFP4_BITS,
+            Self::MxFp4 | Self::NvFp4 | Self::NvFp4Block => Self::MXFP4_BITS,
+            Self::MxFp8 => 8,
             Self::GgufIQuant { ggml_type, .. } => {
                 ggml_type.block_and_bytes().expect("validated GGML type").1 as i32
             }
@@ -436,6 +451,14 @@ impl WeightQuantization {
     /// Returns whether the encoding stores affine bias companions.
     pub const fn has_biases(self) -> bool {
         matches!(self, Self::Affine(_))
+    }
+
+    /// Whether per-group scales are stored as bytes.
+    pub const fn has_byte_scales(self) -> bool {
+        matches!(
+            self,
+            Self::MxFp4 | Self::MxFp8 | Self::NvFp4Block | Self::NvFp4
+        )
     }
 
     /// Returns checkpoint-native GGML metadata, when present.
@@ -450,7 +473,7 @@ impl WeightQuantization {
     pub fn validate(self) -> Result<(), Error> {
         match self {
             Self::Affine(config) => config.validate(),
-            Self::MxFp4 | Self::NvFp4 => Ok(()),
+            Self::MxFp4 | Self::MxFp8 | Self::NvFp4Block | Self::NvFp4 => Ok(()),
             Self::GgufIQuant { ggml_type, .. } => ggml_type
                 .block_and_bytes()
                 .map(|_| ())
@@ -485,6 +508,8 @@ impl Serialize for WeightQuantization {
         let mode = match self {
             Self::Affine(_) => "affine",
             Self::MxFp4 => "mxfp4",
+            Self::MxFp8 => "mxfp8",
+            Self::NvFp4Block => "nvfp4-block",
             Self::NvFp4 => "nvfp4",
             Self::GgufIQuant { .. } => {
                 return Err(serde::ser::Error::custom(
@@ -516,6 +541,10 @@ impl<'de> Deserialize<'de> for WeightQuantization {
                     && metadata.bits == Self::MXFP4_BITS =>
             {
                 Ok(Self::MxFp4)
+            }
+            "mxfp8" if metadata.group_size == 32 && metadata.bits == 8 => Ok(Self::MxFp8),
+            "nvfp4-block" if metadata.group_size == 16 && metadata.bits == 4 => {
+                Ok(Self::NvFp4Block)
             }
             "nvfp4" if metadata.group_size == 16 && metadata.bits == 4 => Ok(Self::NvFp4),
             "nvfp4" => Err(de::Error::custom(format!(

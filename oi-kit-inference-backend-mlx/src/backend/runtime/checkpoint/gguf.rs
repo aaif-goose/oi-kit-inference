@@ -468,6 +468,7 @@ fn convert_tensor(
                 DenseDtype::I32 => Array::try_from_native_bytes::<i32>(bytes, &shape),
                 DenseDtype::I64 => Array::try_from_native_bytes::<i64>(bytes, &shape),
                 DenseDtype::F64 => Array::try_from_native_bytes::<f64>(bytes, &shape),
+                DenseDtype::F8E4M3 => Array::try_from_native_bytes::<u8>(bytes, &shape),
             }?;
             Ok(GgufTensor::Dense(GgufArray { name, array }))
         }

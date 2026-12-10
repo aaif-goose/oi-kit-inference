@@ -35,9 +35,10 @@ pub enum CheckpointMetadata {
     SafeTensors {
         /// Exact `config.json` bytes.
         config: Vec<u8>,
-        /// Exact index bytes; required for multiple shards.
+        /// Exact primary index bytes, required for multiple primary shards.
         index: Option<Vec<u8>>,
-        /// Complete header set, including each full source object length.
+        /// Complete primary and architecture-declared supplemental headers,
+        /// including each full source object length.
         headers: Vec<SafetensorsHeader>,
     },
     /// GGUF metadata and tensor descriptors for the primary and companions.
@@ -91,7 +92,12 @@ pub fn inspect_artifact_metadata<R: ModelConfigurationResolver>(
         } => {
             let json: Value = serde_json::from_slice(config)?;
             let (configuration, plan) = resolver.resolve_safetensors(&json)?.into_parts();
-            let catalog = SafetensorsHeaderCatalog::from_headers(headers, index.as_deref())?;
+            let members = resolver.safetensors_additional_members(&plan, &metadata.sidecars)?;
+            let catalog = SafetensorsHeaderCatalog::from_headers_with_members(
+                headers,
+                index.as_deref(),
+                members,
+            )?;
             let tensors =
                 safetensors_tensor_catalog(catalog.tensors(), |name| catalog.tensor_offset(name))?;
             finish_safetensors_inspection(

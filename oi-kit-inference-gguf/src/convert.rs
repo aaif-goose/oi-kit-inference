@@ -9,6 +9,7 @@ pub enum DenseDtype {
     F32,
     F16,
     Bf16,
+    F8E4M3,
     I8,
     I16,
     I32,
@@ -150,6 +151,7 @@ pub(crate) fn conversion_kind(ty: GgmlType, endian: Endian) -> Result<Conversion
 /// Bit width and group size of the canonical affine representation.
 pub fn affine_layout(ty: GgmlType) -> Option<(u8, u32)> {
     Some(match ty {
+        GgmlType::Q2_0 => (2, 64),
         GgmlType::Q2K => (2, 16),
         GgmlType::Q3K => (3, 16),
         GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q4K => (4, 32),
@@ -291,6 +293,7 @@ fn dense_dtype(ty: GgmlType) -> Option<DenseDtype> {
         GgmlType::F32 => DenseDtype::F32,
         GgmlType::F16 => DenseDtype::F16,
         GgmlType::Bf16 => DenseDtype::Bf16,
+        GgmlType::F8E4M3 => DenseDtype::F8E4M3,
         GgmlType::I8 => DenseDtype::I8,
         GgmlType::I16 => DenseDtype::I16,
         GgmlType::I32 => DenseDtype::I32,
@@ -302,7 +305,7 @@ fn dense_dtype(ty: GgmlType) -> Option<DenseDtype> {
 
 fn normalize_dense(raw: &mut [u8], dtype: DenseDtype, endian: Endian) {
     let width = match dtype {
-        DenseDtype::I8 => 1,
+        DenseDtype::I8 | DenseDtype::F8E4M3 => 1,
         DenseDtype::F16 | DenseDtype::Bf16 | DenseDtype::I16 => 2,
         DenseDtype::F32 | DenseDtype::I32 => 4,
         DenseDtype::I64 | DenseDtype::F64 => 8,
@@ -401,6 +404,20 @@ fn affine(desc: &TensorDescriptor, raw: &[u8], endian: Endian) -> Result<AffineT
             q45k(raw, endian, desc.ggml_type == GgmlType::Q5K, &mut out)
         }
         GgmlType::Q6K => q6k(raw, endian, &mut out),
+        GgmlType::Q2_0 => {
+            for block in raw.as_chunks::<18>().0 {
+                let scale = half(block, endian);
+                out.scales.push(scale);
+                out.biases.push(scale ^ 0x8000);
+                out.weights.extend(
+                    block[2..]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|word| u32::from_le_bytes(*word)),
+                );
+            }
+        }
         GgmlType::Q2K => q2k(raw, endian, &mut out),
         GgmlType::Q3K => q3k(raw, endian, &mut out),
         _ => unreachable!(),

@@ -30,6 +30,8 @@ impl WordProjection {
         let encoding = match spec.encoding() {
             LinearFormat::Affine(affine) => WeightQuantization::Affine(affine),
             LinearFormat::MxFp4 => WeightQuantization::MxFp4,
+            LinearFormat::MxFp8 => WeightQuantization::MxFp8,
+            LinearFormat::NvFp4Block => WeightQuantization::NvFp4Block,
             _ => return Ok(None),
         };
         let geometry = encoding
@@ -46,7 +48,7 @@ impl WordProjection {
                     .and_then(|zero| zero.broadcast_as(shape.as_slice())),
             )
         };
-        let scale_dtype = if encoding == WeightQuantization::MxFp4 {
+        let scale_dtype = if encoding.has_byte_scales() {
             DType::U8
         } else {
             DType::F32
@@ -169,6 +171,35 @@ impl WordProjection {
             candle_core::bail!("packed words and companion shapes differ from admission");
         }
         let weights = read_tile::<u32>(weight)?;
+        if matches!(
+            self.encoding,
+            WeightQuantization::MxFp8 | WeightQuantization::NvFp4Block
+        ) {
+            let packed = weights
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<_>>();
+            let scales = read_tile::<u8>(scale)?;
+            let limit = rows * self.columns * size_of::<f32>();
+            let values = match self.encoding {
+                WeightQuantization::MxFp8 => {
+                    use oi_kit_inference_checkpoint::mxfp8::MxFp8MatrixFormat;
+                    MxFp8MatrixFormat::new(rows, self.columns)
+                        .and_then(|format| format.decode_rows(&packed, &scales, 0..rows, limit))
+                        .map_err(candle_core::Error::wrap)?
+                }
+                WeightQuantization::NvFp4Block => {
+                    use oi_kit_inference_checkpoint::nvfp4::NvFp4MatrixFormat;
+                    NvFp4MatrixFormat::new(rows, self.columns, 1)
+                        .and_then(|format| {
+                            format.decode_rows(&packed, &scales, &[1.0], 0..rows, limit)
+                        })
+                        .map_err(candle_core::Error::wrap)?
+                }
+                _ => unreachable!("checked block format"),
+            };
+            return NativeTensor::from_vec(values, (rows, self.columns), weight.device());
+        }
         let mut values = Vec::with_capacity(rows * self.columns);
         match self.encoding {
             WeightQuantization::MxFp4 => {

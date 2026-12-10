@@ -173,6 +173,12 @@ pub fn conservative_workspace_bytes<C: RecipeCatalog + ?Sized>(
             .map_err(|error| error.to_string())?
             .byte_len();
         match recipe {
+            DerivedWeightRecipe::DecodeAffine { operands, .. } => operands.iter().try_fold(
+                output
+                    .checked_mul(2)
+                    .ok_or("affine decode output workspace overflow")?,
+                |bytes, input| add(bytes, buffers(input, source)?),
+            ),
             DerivedWeightRecipe::DecodeTensorFp8 { weight, scale }
             | DerivedWeightRecipe::ScaleF32 { weight, scale } => add(
                 add(buffers(weight, source)?, buffers(scale, source)?)?,
@@ -200,6 +206,16 @@ pub fn conservative_workspace_bytes<C: RecipeCatalog + ?Sized>(
                     .ok_or("native index buffers overflow")?;
                 add(add(buffers(input, source)?, output)?, index_bytes)
             }
+            DerivedWeightRecipe::WidenFourBitWords { input } => add(
+                buffers(input, source)?,
+                output
+                    .checked_mul(3)
+                    .ok_or("packed word widening workspace overflow")?,
+            ),
+            DerivedWeightRecipe::ReciprocalF32Scale { input } => add(
+                buffers(input, source)?,
+                output.checked_mul(3).ok_or("scale workspace overflow")?,
+            ),
             DerivedWeightRecipe::NegLog { input } => {
                 // Negation output plus the sign-validation boolean tensor.
                 let metadata = input.infer(source).map_err(|error| error.to_string())?;

@@ -270,10 +270,16 @@ impl PhysicalLinear {
                 ],
                 Dtype::Uint32,
             ),
-            LinearFormat::MxFp4 | LinearFormat::NvFp4 => (
+            LinearFormat::MxFp4
+            | LinearFormat::MxFp8
+            | LinearFormat::NvFp4Block
+            | LinearFormat::NvFp4 => (
                 vec![
                     output_dimensions,
-                    quantized_packed_dimension(input_dimensions, WeightQuantization::MXFP4_BITS),
+                    quantized_packed_dimension(
+                        input_dimensions,
+                        format.weight_quantization().expect("packed format").bits(),
+                    ),
                 ],
                 Dtype::Uint32,
             ),
@@ -339,10 +345,7 @@ impl PhysicalLinear {
                         output_dimensions,
                         input_dimensions / quantization.group_size(),
                     ],
-                    if matches!(
-                        quantization,
-                        WeightQuantization::MxFp4 | WeightQuantization::NvFp4
-                    ) {
+                    if quantization.has_byte_scales() {
                         Dtype::Uint8
                     } else {
                         Dtype::Float32

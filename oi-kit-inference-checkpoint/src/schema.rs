@@ -425,12 +425,20 @@ pub fn matrix_for_packed_words(
         StoredDtypeConstraint::Exact(StoredDtype::U32),
     )
     .with_aliases(aliases.clone())];
+    let scale_dtype = if matches!(
+        quantization,
+        crate::WeightQuantization::MxFp8 | crate::WeightQuantization::NvFp4Block
+    ) {
+        StoredDtypeConstraint::Exact(StoredDtype::U8)
+    } else {
+        companion_dtype()
+    };
     let scale = scale_companion.unwrap_or_else(|| MatrixScaleNames {
         key: format!("{prefix}.scales"),
         aliases: companion_alias("scales"),
     });
     constraints.push(
-        SafetensorsTensorConstraint::required(scale.key, companion.clone(), companion_dtype())
+        SafetensorsTensorConstraint::required(scale.key, companion.clone(), scale_dtype)
             .with_aliases(scale.aliases)
             .linear_companion(name.clone(), LinearCompanionKind::Scale),
     );
@@ -739,6 +747,7 @@ pub fn gguf_encoding_supported(operation: TensorOperation, encoding: GgufType) -
                 | GgufType::I32
                 | GgufType::I64
                 | GgufType::F64
+                | GgufType::F8E4M3
                 | GgufType::RemovedIQ4NL4_4
                 | GgufType::RemovedIQ4NL4_8
                 | GgufType::RemovedIQ4NL8_8

@@ -277,7 +277,10 @@ pub(crate) fn matrix_slot(
     }
     match format.encoding() {
         LinearFormat::Dense => Ok((CandleTensor::unloaded_f32(&[rows, columns], context)?, None)),
-        encoding @ (LinearFormat::Affine(_) | LinearFormat::MxFp4)
+        encoding @ (LinearFormat::Affine(_)
+        | LinearFormat::MxFp4
+        | LinearFormat::MxFp8
+        | LinearFormat::NvFp4Block)
             if context.placement().supports_word_matrix(2) =>
         {
             let width = encoding

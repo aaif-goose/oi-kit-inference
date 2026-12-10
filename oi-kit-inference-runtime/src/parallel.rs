@@ -1082,9 +1082,11 @@ pub fn expand_linear_format_parameter(
         LinearFormat::GgufIQuant { ggml_type, .. } => {
             expand_gguf_parameter(source, declaration, &primary, ggml_type)
         }
-        LinearFormat::Affine(_) | LinearFormat::MxFp4 | LinearFormat::NvFp4 => {
-            expand_packed_parameter(source, declaration, &primary)
-        }
+        LinearFormat::Affine(_)
+        | LinearFormat::MxFp4
+        | LinearFormat::MxFp8
+        | LinearFormat::NvFp4Block
+        | LinearFormat::NvFp4 => expand_packed_parameter(source, declaration, &primary),
     }
 }
 

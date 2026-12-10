@@ -1166,7 +1166,7 @@ fn logical_units_per_block(
 
 fn logical_byte_len(name: &str, dtype: LogicalDtype, shape: &[usize]) -> Result<u64, StoreError> {
     let width = match dtype {
-        LogicalDtype::U8 | LogicalDtype::I8 => 1u64,
+        LogicalDtype::U8 | LogicalDtype::I8 | LogicalDtype::F8E4M3 => 1u64,
         LogicalDtype::F16 | LogicalDtype::Bf16 | LogicalDtype::I16 => 2,
         LogicalDtype::F32 | LogicalDtype::U32 | LogicalDtype::I32 => 4,
         LogicalDtype::I64 | LogicalDtype::F64 => 8,
@@ -1187,6 +1187,7 @@ fn stored_dtype(dtype: LogicalDtype) -> StoredDtype {
         LogicalDtype::F32 => StoredDtype::F32,
         LogicalDtype::F16 => StoredDtype::F16,
         LogicalDtype::Bf16 => StoredDtype::BF16,
+        LogicalDtype::F8E4M3 => StoredDtype::F8E4M3,
         LogicalDtype::I8 => StoredDtype::I8,
         LogicalDtype::I16 => StoredDtype::I16,
         LogicalDtype::U8 => StoredDtype::U8,

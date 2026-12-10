@@ -21,7 +21,7 @@ pub(crate) const MAX_HEADER_BYTES: u64 = 100_000_000;
 /// The full member length is supplied separately; no payload bytes are needed.
 #[derive(Debug, Clone)]
 pub struct SafetensorsHeader {
-    /// Relative member name, matching the index when present.
+    /// Relative member name. Primary members match the index when present.
     pub member: String,
     /// Eight-byte length prefix followed by exactly the JSON header bytes.
     pub bytes: Vec<u8>,
@@ -44,7 +44,21 @@ impl SafetensorsHeaderCatalog {
         headers: &[SafetensorsHeader],
         index: Option<&[u8]>,
     ) -> Result<Self, SafetensorsShardError> {
+        Self::from_headers_with_members(headers, index, &[])
+    }
+
+    /// Validates a complete primary header set plus explicitly required out-of-index members.
+    /// The primary set still requires exact index membership when indexed.
+    pub fn from_headers_with_members(
+        headers: &[SafetensorsHeader],
+        index: Option<&[u8]>,
+        additional_members: &[&str],
+    ) -> Result<Self, SafetensorsShardError> {
         let index_path = Path::new("model.safetensors.index.json");
+        let additional = additional_members.iter().copied().collect::<BTreeSet<_>>();
+        if additional.len() != additional_members.len() {
+            return Err(malformed_shard(index_path, "duplicate supplemental member"));
+        }
         let expected = index
             .map(|bytes| {
                 serde_json::from_slice::<SafetensorsIndex>(bytes)
@@ -55,18 +69,18 @@ impl SafetensorsHeaderCatalog {
                     })
             })
             .transpose()?;
-        if headers.is_empty() || (expected.is_none() && headers.len() != 1) {
-            return Err(malformed_shard(
-                index_path,
-                "a complete shard set and an index for multiple shards are required",
-            ));
-        }
         if let Some(expected) = &expected {
             if expected.is_empty() || expected.keys().any(String::is_empty) {
                 return Err(malformed_shard(index_path, "empty index or tensor name"));
             }
             for member in expected.values() {
                 validate_relative_shard_path(Path::new(member))?;
+                if additional.contains(member.as_str()) {
+                    return Err(malformed_shard(
+                        index_path,
+                        "supplemental member is in the index",
+                    ));
+                }
             }
         }
         let mut members = BTreeSet::new();
@@ -105,28 +119,37 @@ impl SafetensorsHeaderCatalog {
                 );
             }
         }
+        if !additional.is_subset(&members) {
+            return Err(malformed_shard(
+                index_path,
+                "missing supplemental member header",
+            ));
+        }
+        let primary_members = members.difference(&additional);
         if let Some(expected) = expected {
             let expected_members = expected
                 .values()
                 .map(String::as_str)
                 .collect::<BTreeSet<_>>();
-            let index_matches =
-                expected
+            let primary_index = tensors.iter().filter_map(|(name, tensor)| {
+                let member = tensor.backing_shard.as_deref()?.to_str()?;
+                (!additional.contains(member)).then_some((name.as_str(), member))
+            });
+            if !primary_members.eq(expected_members.iter())
+                || !primary_index.eq(expected
                     .iter()
-                    .zip(&tensors)
-                    .all(|((key, member), (name, tensor))| {
-                        key == name
-                            && tensor
-                                .backing_shard
-                                .as_ref()
-                                .is_some_and(|path| path.as_os_str() == member.as_str())
-                    });
-            if expected.len() != tensors.len() || members != expected_members || !index_matches {
+                    .map(|(name, member)| (name.as_str(), member.as_str())))
+            {
                 return Err(malformed_shard(
                     index_path,
                     "index does not exactly match supplied shard headers",
                 ));
             }
+        } else if primary_members.count() != 1 {
+            return Err(malformed_shard(
+                index_path,
+                "a complete shard set and an index for multiple shards are required",
+            ));
         }
         Ok(Self { tensors, offsets })
     }
@@ -425,6 +448,62 @@ impl SafetensorsMetadataCatalog {
     /// Discovers an exact shard set and validates all tensor metadata from headers only.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self, SafetensorsShardError> {
         Self::from_admitted(SafetensorsShards::discover(path)?)
+    }
+
+    /// Admits specified out-of-index members alongside a strictly validated primary index.
+    /// Every member must resolve inside the checkpoint's access roots and own unique tensor keys.
+    pub fn discover_with_members(
+        root: &Path,
+        members: &[&str],
+    ) -> Result<Self, SafetensorsShardError> {
+        let primary = Self::discover(root)?;
+        if members.is_empty() {
+            return Ok(primary);
+        }
+        let catalog = &primary.shards.0;
+        let mut logical_payload_paths = catalog.logical_payload_paths.clone();
+        let mut admissions = catalog.admissions.clone();
+        let mut tensors = Arc::unwrap_or_clone(primary.tensors);
+        for &member in members {
+            let path = checkpoint_member_path(root, Path::new(member))?;
+            if admissions.contains_key(&path) || logical_payload_paths.contains_key(member) {
+                return Err(malformed_shard(&path, "duplicate supplemental member"));
+            }
+            let admission = AdmittedShard::new(&path, None)
+                .map_err(|error| malformed_shard(&path, error.to_string()))?;
+            let header = admission
+                .header(&path)
+                .map_err(|error| malformed_shard(&path, error.to_string()))?;
+            for (name, tensor) in header.tensors.iter() {
+                if tensors.insert(name.clone(), tensor.clone()).is_some() {
+                    return Err(malformed_shard(
+                        &path,
+                        format!("tensor {name:?} occurs in more than one admitted shard"),
+                    ));
+                }
+            }
+            logical_payload_paths.insert(member.into(), path.clone());
+            admissions.insert(path, Arc::new(admission));
+        }
+        let tensor_locations = tensors
+            .iter()
+            .map(|(name, tensor)| {
+                (
+                    name.clone(),
+                    tensor.backing_shard.clone().expect("validated shard"),
+                )
+            })
+            .collect();
+        Ok(Self {
+            shards: SafetensorsShards(Arc::new(ShardCatalog {
+                payload_paths: admissions.keys().cloned().collect(),
+                logical_payload_paths,
+                tensor_locations: Some(Arc::new(tensor_locations)),
+                admissions,
+                recipes: Default::default(),
+            })),
+            tensors: Arc::new(tensors),
+        })
     }
 
     /// Admits complete physical members touched by matching tensor names.

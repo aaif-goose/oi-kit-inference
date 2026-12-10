@@ -4,7 +4,10 @@ use oi_kit_inference::api::{
     ArtifactMetadata, CheckpointMetadata, GgufCompanionMetadata, GgufHeader, MetadataProvenance,
     SafetensorsHeader,
 };
-use oi_kit_inference_core::artifact::ArtifactCompanionRole;
+use oi_kit_inference_architectures::configuration::MODEL_CONFIGURATIONS;
+use oi_kit_inference_core::artifact::{
+    ArtifactCompanionRole, ArtifactError, ModelConfigurationResolver,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 const HEADER_LIMIT: usize = 16 * 1024 * 1024;
@@ -27,14 +30,21 @@ pub(crate) async fn fetch_metadata(
     let checkpoint = if variant.format == "safetensors" {
         let config = hub.file(repo, revision, "config.json").await?;
         let json = serde_json::from_slice(&config)?;
-        if let Err(oi_kit_inference_core::artifact::ArtifactError::UnsupportedModelType(
-            model_type,
-        )) = oi_kit_inference_architectures::configuration::resolve_model_identity(&json)
-        {
-            return Ok(Err(vec![format!(
-                "Architecture {model_type} is unsupported by oi-kit-inference."
-            )]));
+        let (_, plan) = match MODEL_CONFIGURATIONS.resolve_safetensors(&json) {
+            Ok(resolved) => resolved.into_parts(),
+            Err(ArtifactError::UnsupportedModelType(model_type)) => {
+                return Ok(Err(vec![format!(
+                    "Architecture {model_type} is unsupported by oi-kit-inference."
+                )]));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for &name in MODEL_CONFIGURATIONS.sidecar_names(&plan) {
+            if names.contains(name) {
+                sidecars.insert(name.into(), hub.file(repo, revision, name).await?);
+            }
         }
+        let supplemental = MODEL_CONFIGURATIONS.safetensors_additional_members(&plan, &sidecars)?;
         let index = if names.contains("model.safetensors.index.json") {
             Some(
                 hub.file(repo, revision, "model.safetensors.index.json")
@@ -43,7 +53,7 @@ pub(crate) async fn fetch_metadata(
         } else {
             None
         };
-        let members: BTreeSet<String> = match &index {
+        let mut members: BTreeSet<String> = match &index {
             Some(index) => serde_json::from_slice::<Value>(index)?["weight_map"]
                 .as_object()
                 .ok_or_else(|| anyhow::anyhow!("Invalid SafeTensors index"))?
@@ -60,6 +70,7 @@ pub(crate) async fn fetch_metadata(
                 .map(|name| (*name).into())
                 .collect(),
         };
+        members.extend(supplemental.iter().map(|member| (*member).to_owned()));
         ensure!(
             !members.is_empty() && members.len() <= 256,
             "Incomplete or oversized SafeTensors shard set"
@@ -68,7 +79,7 @@ pub(crate) async fn fetch_metadata(
         for member in members {
             ensure!(
                 names.contains(member.as_str()),
-                "Missing indexed SafeTensors shard"
+                "Missing required SafeTensors member {member:?}"
             );
             let (prefix, file_len) = hub.range(repo, revision, &member, 0, 7).await?;
             let length = u64::from_le_bytes(
@@ -95,15 +106,6 @@ pub(crate) async fn fetch_metadata(
                 bytes,
                 file_len,
             });
-        }
-        for name in [
-            "preprocessor_config.json",
-            "video_preprocessor_config.json",
-            "processor_config.json",
-        ] {
-            if names.contains(name) {
-                sidecars.insert(name.into(), hub.file(repo, revision, name).await?);
-            }
         }
         CheckpointMetadata::SafeTensors {
             config,

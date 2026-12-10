@@ -495,6 +495,15 @@ pub trait ModelConfigurationResolver {
         &[]
     }
 
+    /// Declares required out-of-index SafeTensors members described by admitted sidecars.
+    fn safetensors_additional_members(
+        &self,
+        _plan: &Self::ArtifactPlan,
+        _sidecars: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<&[&str], ArtifactError> {
+        Ok(&[])
+    }
+
     /// Sidecars read beside a local GGUF primary during architecture admission.
     fn gguf_sidecar_names(&self, _plan: &Self::ArtifactPlan) -> &[&str] {
         &[]
@@ -659,6 +668,14 @@ impl ArtifactSource {
     /// Primary checkpoint path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns the caller's selection, or the architecture's discovery default.
+    pub fn companion_selection(&self, role: &ArtifactCompanionRole) -> CompanionSelection {
+        self.companions
+            .get(role)
+            .cloned()
+            .unwrap_or(CompanionSelection::Discover)
     }
 }
 
@@ -1547,12 +1564,12 @@ fn inspect_safetensors<R: ModelConfigurationResolver>(
     let config_path = path.join("config.json");
     let json: Value = serde_json::from_reader(File::open(&config_path)?)?;
     let (configuration, resolved_plan) = resolver.resolve_safetensors(&json)?.into_parts();
-    let catalog =
-        oi_kit_inference_checkpoint::safetensors::SafetensorsMetadataCatalog::discover(path)?;
+    let sidecars = read_artifact_sidecars(path, resolver.sidecar_names(&resolved_plan))?;
+    let members = resolver.safetensors_additional_members(&resolved_plan, &sidecars)?;
+    let catalog = oi_kit_inference_checkpoint::safetensors::SafetensorsMetadataCatalog::discover_with_members(path, members)?;
     let shards = catalog.admitted_shards();
     let tensors =
         safetensors_tensor_catalog(catalog.tensors(), |name| catalog.tensor_offset(name))?;
-    let sidecars = read_artifact_sidecars(path, resolver.sidecar_names(&resolved_plan))?;
     finish_safetensors_inspection(
         path,
         configuration,
@@ -1679,6 +1696,7 @@ fn gguf_dtype(dtype: GgmlType) -> TensorDtype {
         GgmlType::I32 => TensorDtype::I32,
         GgmlType::I64 => TensorDtype::I64,
         GgmlType::F64 => TensorDtype::F64,
+        GgmlType::F8E4M3 => TensorDtype::Encoded("F8_E4M3".into()),
         encoded => TensorDtype::Encoded(format!("{encoded:?}")),
     }
 }

@@ -332,8 +332,11 @@ pub(crate) fn preflight_mlx_recipe_metadata<C: RecipeCatalog + ?Sized>(
                     mlx_dtype(dtype)?;
                 }
                 DerivedWeightRecipe::Reshape { .. }
+                | DerivedWeightRecipe::WidenFourBitWords { .. }
+                | DerivedWeightRecipe::ReciprocalF32Scale { .. }
                 | DerivedWeightRecipe::NegLog { .. }
                 | DerivedWeightRecipe::SubtractOne { .. }
+                | DerivedWeightRecipe::DecodeAffine { .. }
                 | DerivedWeightRecipe::DecodeTensorFp8 { .. }
                 | DerivedWeightRecipe::ScaleF32 { .. } => {}
             }
@@ -563,6 +566,20 @@ impl RecipeExecution for MlxRecipeExecution<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(array.transpose_axes(&axes, stream)?)
             }
+            DecodeAffine { format, .. } => {
+                let weight = next();
+                let scales = next().as_dtype(Dtype::Float32, stream)?;
+                let biases = next().as_dtype(Dtype::Float32, stream)?;
+                Ok(safemlx::ops::dequantize_with_mode(
+                    &weight,
+                    &scales,
+                    Some(&biases),
+                    format.group_size,
+                    format.bits,
+                    safemlx::ops::QuantizationMode::Affine,
+                    stream,
+                )?)
+            }
             DecodeTensorFp8 { .. } | ScaleF32 { .. } => {
                 let weight = next();
                 let scale = next();
@@ -570,8 +587,14 @@ impl RecipeExecution for MlxRecipeExecution<'_> {
                     vec![weight, scale],
                     std::mem::take(sources),
                 )?;
-                let value = prepared.inputs()[1].clone().try_item::<f32>(stream)?;
-                if !value.is_finite() || value <= 0.0 {
+                let values = prepared.inputs()[1]
+                    .evaluated()?
+                    .try_to_vec::<f32>()
+                    .map_err(|error| WeightRecipeError::Preflight(error.to_string()))?;
+                if values
+                    .iter()
+                    .any(|value| !value.is_finite() || *value <= 0.0)
+                {
                     prepared.finish()?;
                     return Err(if matches!(recipe, DecodeTensorFp8 { .. }) {
                         WeightRecipeError::InvalidTensorFp8Scale
@@ -585,8 +608,12 @@ impl RecipeExecution for MlxRecipeExecution<'_> {
                     weight
                         .from_fp8(Dtype::Float32, stream)?
                         .multiply(scale, stream)?
-                } else {
+                } else if scale.shape().is_empty() {
                     weight.multiply(scale, stream)?
+                } else {
+                    let mut shape = vec![1; weight.shape().len()];
+                    shape[0] = scale.shape()[0];
+                    weight.multiply(&scale.reshape(&shape, stream)?, stream)?
                 };
                 sources.extend(prepared.finish_preparation()?);
                 Ok(output)
@@ -604,6 +631,43 @@ impl RecipeExecution for MlxRecipeExecution<'_> {
                 Ok(array
                     .view_dtype(mlx_dtype(dtype)?, stream)?
                     .reshape(&shape, stream)?)
+            }
+            WidenFourBitWords { .. } => {
+                let array = next();
+                let mut shape = array.shape().to_vec();
+                *shape.last_mut().expect("validated packed word dimension") *= 2;
+                let input = WeightMaterialization::submit_retained(array, std::mem::take(sources))?
+                    .synchronize()?;
+                let words = input
+                    .evaluated()?
+                    .try_to_vec::<u32>()
+                    .map_err(|error| WeightRecipeError::Preflight(error.to_string()))?;
+                let widened = words
+                    .into_iter()
+                    .flat_map(oi_kit_inference_checkpoint::word_quantization::widen_four_bit_word)
+                    .collect::<Vec<_>>();
+                Ok(Array::from_slice(&widened, &shape))
+            }
+            ReciprocalF32Scale { .. } => {
+                let input = next();
+                let prepared =
+                    WeightMaterialization::prepare_retained(vec![input], std::mem::take(sources))?;
+                let array = &prepared.inputs()[0];
+                if array
+                    .evaluated()?
+                    .try_to_vec::<f32>()
+                    .map_err(|error| WeightRecipeError::Preflight(error.to_string()))?
+                    .into_iter()
+                    .any(|value| !value.is_finite() || value <= 0. || !value.recip().is_finite())
+                {
+                    prepared.finish()?;
+                    return Err(WeightRecipeError::Preflight(
+                        "inverse scale must yield a positive finite multiplier".into(),
+                    ));
+                }
+                let output = array.reciprocal(stream)?;
+                sources.extend(prepared.finish_preparation()?);
+                Ok(output)
             }
             NegLog { .. } => {
                 let array = next();

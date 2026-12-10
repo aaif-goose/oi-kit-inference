@@ -28,13 +28,39 @@ pub enum ExpertProjectionEncoding {
         /// Shared F32 outer-scale denominator.
         denominator: String,
     },
+    /// U32 NVFP4 words and raw E4M3 scales with one amax per expert.
+    MlxNvFp4 {
+        /// Per-group block scale bytes.
+        scales: String,
+        /// Per-member maximum before division by the FP4 and FP8 maxima.
+        amax: String,
+    },
     /// E4M3FN weights with E8M0 scale bytes.
     MxFp8 {
         /// Per-expert E8M0 scale bytes.
         scale: String,
     },
+    /// MLX MXFP8 words containing four E4M3FN bytes per word.
+    MlxMxFp8 {
+        /// Per-member E8M0 scale bytes.
+        scale: String,
+    },
+    /// MLX affine words with BF16 per-group companions.
+    Affine {
+        /// Group size and bit width from the converter configuration.
+        format: crate::AffineQuantization,
+        /// Per-member scales.
+        scales: String,
+        /// Per-member affine biases.
+        biases: String,
+    },
     /// A source admitted to expose dense floating-point values.
     Dense,
+    /// A decoded bank with one separately stored F32 multiplier per expert.
+    DenseScaled {
+        /// Per-expert multiplier.
+        scale: String,
+    },
     /// A block-encoded bank with the canonical gate/up row order.
     Packed {
         /// Encoding of the admitted blocks.
@@ -127,6 +153,22 @@ impl ExpertProjection {
                 check(amax, &[experts], StoredDtype::F32)?;
                 check(denominator, &[1], StoredDtype::F32)?;
             }
+            ExpertProjectionEncoding::MlxNvFp4 { scales, amax } => {
+                let storage = crate::WeightQuantization::NvFp4Block
+                    .packed_word_geometry(columns)
+                    .map_err(|error| invalid(&error.to_string()))?;
+                check(
+                    weight,
+                    &[experts, rows, storage.word_columns()],
+                    StoredDtype::U32,
+                )?;
+                check(
+                    scales,
+                    &[experts, rows, storage.group_columns()],
+                    StoredDtype::U8,
+                )?;
+                check(amax, &[experts], StoredDtype::F32)?;
+            }
             ExpertProjectionEncoding::MxFp8 { scale } => {
                 let format =
                     MxFp8MatrixFormat::new(rows, columns).map_err(|e| invalid(&e.to_string()))?;
@@ -134,7 +176,43 @@ impl ExpertProjection {
                 check(weight, &shape, StoredDtype::F8E4M3)?;
                 check(scale, &[experts, rows, blocks], StoredDtype::U8)?;
             }
-            ExpertProjectionEncoding::Dense => {
+            ExpertProjectionEncoding::MlxMxFp8 { scale } => {
+                let storage = crate::WeightQuantization::MxFp8
+                    .packed_word_geometry(columns)
+                    .map_err(|error| invalid(&error.to_string()))?;
+                check(
+                    weight,
+                    &[experts, rows, storage.word_columns()],
+                    StoredDtype::U32,
+                )?;
+                check(
+                    scale,
+                    &[experts, rows, storage.group_columns()],
+                    StoredDtype::U8,
+                )?;
+            }
+            ExpertProjectionEncoding::Affine {
+                format,
+                scales,
+                biases,
+            } => {
+                let storage = crate::WeightQuantization::Affine(*format)
+                    .packed_word_geometry(columns)
+                    .map_err(|error| invalid(&error.to_string()))?;
+                check(
+                    weight,
+                    &[experts, rows, storage.word_columns()],
+                    StoredDtype::U32,
+                )?;
+                for key in [scales, biases] {
+                    check(
+                        key,
+                        &[experts, rows, storage.group_columns()],
+                        StoredDtype::BF16,
+                    )?;
+                }
+            }
+            ExpertProjectionEncoding::Dense | ExpertProjectionEncoding::DenseScaled { .. } => {
                 let metadata = source.tensor_metadata(weight)?;
                 if metadata.logical_shape != shape
                     || !matches!(
@@ -145,6 +223,9 @@ impl ExpertProjection {
                     return Err(invalid(
                         "projection requires admitted dense floating output",
                     ));
+                }
+                if let ExpertProjectionEncoding::DenseScaled { scale } = &self.encoding {
+                    check(scale, &[experts], StoredDtype::F32)?;
                 }
             }
             ExpertProjectionEncoding::Packed { ggml_type, .. } => {
@@ -182,7 +263,15 @@ impl ExpertProjection {
                 Some(amax.as_str()),
                 Some(denominator.as_str()),
             ],
-            ExpertProjectionEncoding::MxFp8 { scale } => [Some(scale.as_str()), None, None],
+            ExpertProjectionEncoding::MxFp8 { scale }
+            | ExpertProjectionEncoding::MlxMxFp8 { scale } => [Some(scale.as_str()), None, None],
+            ExpertProjectionEncoding::MlxNvFp4 { scales, amax } => {
+                [Some(scales.as_str()), Some(amax.as_str()), None]
+            }
+            ExpertProjectionEncoding::Affine { scales, biases, .. } => {
+                [Some(scales.as_str()), Some(biases.as_str()), None]
+            }
+            ExpertProjectionEncoding::DenseScaled { scale } => [Some(scale.as_str()), None, None],
             ExpertProjectionEncoding::Dense | ExpertProjectionEncoding::Packed { .. } => [None; 3],
         };
         std::iter::once(self.weight.as_str()).chain(companions.into_iter().flatten())
@@ -358,7 +447,36 @@ impl ExpertProjection {
                 }
                 .map_err(|e| invalid(&e.to_string()))?
             }
-            ExpertProjectionEncoding::MxFp8 { scale } => {
+            ExpertProjectionEncoding::MlxNvFp4 { scales, amax } => {
+                let scales = read(scales, axis())?;
+                let amax = read(amax, axis())?;
+                let amax = f32::from_le_bytes(
+                    encoded(&amax)?
+                        .try_into()
+                        .map_err(|_| invalid("invalid MLX expert amax"))?,
+                );
+                let storage = NvFp4MatrixFormat::new(rows, columns, 1)
+                    .map_err(|error| invalid(&error.to_string()))?;
+                let weights = crate::nvfp4::AmaxScaledWeights {
+                    packed: encoded(&weight)?,
+                    block_scales: encoded(&scales)?,
+                    amax,
+                    denominator: 448.0 * 6.0,
+                };
+                match dtype {
+                    ExpertProjectionDtype::F32 => storage
+                        .decode_amax_rows_as(weights, decode_rows, required, f32::to_le_bytes)
+                        .map(Vec::into_flattened),
+                    ExpertProjectionDtype::Bf16 => storage
+                        .decode_amax_rows_as(weights, decode_rows, required, |value| {
+                            half::bf16::from_f32(value).to_le_bytes()
+                        })
+                        .map(Vec::into_flattened),
+                }
+                .map_err(|error| invalid(&error.to_string()))?
+            }
+            ExpertProjectionEncoding::MxFp8 { scale }
+            | ExpertProjectionEncoding::MlxMxFp8 { scale } => {
                 let scale = read(scale, axis())?;
                 let weights = encoded(&weight)?;
                 let scales = encoded(&scale)?;
@@ -376,7 +494,34 @@ impl ExpertProjection {
                 }
                 .map_err(|e| invalid(&e.to_string()))?
             }
-            ExpertProjectionEncoding::Dense => {
+            ExpertProjectionEncoding::Affine {
+                format,
+                scales,
+                biases,
+            } => {
+                let scales = read(scales, axis())?;
+                let biases = read(biases, axis())?;
+                let floats = |lease| -> Result<Vec<f32>, StoreError> {
+                    Ok(encoded(lease)?
+                        .chunks_exact(2)
+                        .map(|pair| half::bf16::from_le_bytes([pair[0], pair[1]]).to_f32())
+                        .collect())
+                };
+                let words = encoded(&weight)?
+                    .chunks_exact(4)
+                    .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                    .collect::<Vec<_>>();
+                let values = crate::word_quantization::decode_affine(
+                    &words,
+                    &floats(&scales)?,
+                    &floats(&biases)?,
+                    columns / format.group_size as usize,
+                    *format,
+                )
+                .map_err(|error| invalid(&error.to_string()))?;
+                dtype.encode(values.into_iter())
+            }
+            ExpertProjectionEncoding::Dense | ExpertProjectionEncoding::DenseScaled { .. } => {
                 use oi_kit_inference_gguf::{ConvertedTensor, DenseDtype};
                 let stored_dtype = &weight.metadata().stored_dtype;
                 let data = if let CheckpointLease::Gguf(lease) = &weight {
@@ -400,26 +545,50 @@ impl ExpertProjection {
                 } else {
                     std::borrow::Cow::Borrowed(encoded(&weight)?)
                 };
+                let factor = if let ExpertProjectionEncoding::DenseScaled { scale } = &self.encoding
+                {
+                    let lease = read(scale, axis())?;
+                    let bytes = if let CheckpointLease::Gguf(lease) = &lease {
+                        let ConvertedTensor::Dense(tensor) =
+                            lease.materialize_portable()?.into_converted()
+                        else {
+                            return Err(invalid("expected dense expert multiplier"));
+                        };
+                        tensor.data
+                    } else {
+                        encoded(&lease)?.to_vec()
+                    };
+                    let factor = f32::from_le_bytes(
+                        bytes
+                            .try_into()
+                            .map_err(|_| invalid("expected one F32 expert multiplier"))?,
+                    );
+                    if !factor.is_finite() || factor < 0.0 {
+                        return Err(invalid("invalid expert multiplier"));
+                    }
+                    factor
+                } else {
+                    1.0
+                };
                 match stored_dtype {
-                    StoredDtype::F32 if data.len() == required => match dtype {
-                        ExpertProjectionDtype::F32 => match weight {
+                    StoredDtype::F32 if data.len() == required => match (dtype, factor == 1.0) {
+                        (ExpertProjectionDtype::F32, true) => match weight {
                             CheckpointLease::Safetensors(lease) => lease.into_bytes(),
                             _ => data.into_owned(),
                         },
-                        ExpertProjectionDtype::Bf16 => {
-                            dtype.encode(data.chunks_exact(4).map(|word| {
-                                f32::from_le_bytes(word.try_into().expect("four bytes"))
-                            }))
-                        }
+                        _ => dtype.encode(data.chunks_exact(4).map(|word| {
+                            f32::from_le_bytes(word.try_into().expect("four bytes")) * factor
+                        })),
                     },
                     StoredDtype::BF16 | StoredDtype::F16 if data.len() == required / 2 => dtype
                         .encode(data.chunks_exact(2).map(|word| {
                             let word = word.try_into().expect("two bytes");
-                            if *stored_dtype == StoredDtype::BF16 {
+                            let value = if *stored_dtype == StoredDtype::BF16 {
                                 half::bf16::from_le_bytes(word).to_f32()
                             } else {
                                 half::f16::from_le_bytes(word).to_f32()
-                            }
+                            };
+                            value * factor
                         })),
                     _ => return Err(invalid("dense expert bytes do not match its geometry")),
                 }
@@ -765,7 +934,10 @@ impl CheckpointSource for PreparedExpertSource {
         // or a dense source still needs to gather rows from physical order.
         let (decode_rows, reorder_rows) = match (&projection.encoding, projection.output) {
             (
-                ExpertProjectionEncoding::NvFp4Amax { .. } | ExpertProjectionEncoding::MxFp8 { .. },
+                ExpertProjectionEncoding::NvFp4Amax { .. }
+                | ExpertProjectionEncoding::MlxNvFp4 { .. }
+                | ExpertProjectionEncoding::MlxMxFp8 { .. }
+                | ExpertProjectionEncoding::MxFp8 { .. },
                 ProjectionOutput::Matrix,
             ) if alternating => (DecodeRows::EvenThenOdd, false),
             _ => (DecodeRows::Contiguous(0..rows_per_member), alternating),
