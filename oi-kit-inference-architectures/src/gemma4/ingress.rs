@@ -201,6 +201,16 @@ impl AudioIngressPartPlan {
             decoder_positions: valid_subsampled_frames,
         })
     }
+
+    pub(crate) fn for_waveform(
+        valid_frames: i32,
+        padded_frames: i32,
+    ) -> Result<Self, IngressPlanError> {
+        let mut plan = Self::new(valid_frames, padded_frames)?;
+        plan.valid_subsampled_frames = valid_frames;
+        plan.decoder_positions = valid_frames;
+        Ok(plan)
+    }
 }
 
 /// Architecture-owned masks and geometry for a padded audio batch.

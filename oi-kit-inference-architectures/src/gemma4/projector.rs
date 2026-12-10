@@ -105,18 +105,25 @@ pub fn validate_projector_identity(
             "Gemma 4 projector must contain a vision encoder, an audio encoder, or both",
         ));
     }
-    for (enabled, key, component, published) in [
+    for (enabled, key, component, published, unified) in [
         (
             has_vision,
             "clip.vision.projector_type",
             "vision",
             "gemma4v",
+            "gemma4uv",
         ),
-        (has_audio, "clip.audio.projector_type", "audio", "gemma4a"),
+        (
+            has_audio,
+            "clip.audio.projector_type",
+            "audio",
+            "gemma4a",
+            "gemma4ua",
+        ),
     ] {
         if enabled {
             let kind = required_string(metadata, key)?;
-            if kind != "gemma4" && kind != published {
+            if kind != "gemma4" && kind != published && kind != unified {
                 return Err(invalid(format!(
                     "Gemma 4 {component} projector type is unsupported: {kind:?}"
                 )));
@@ -131,8 +138,28 @@ fn vision_config(
     checkpoint: Option<&Checkpoint>,
 ) -> Result<VisionConfig, FamilyConfigError> {
     let hidden = required_i32(metadata, "clip.vision.embedding_length")?;
+    if unified_vision(metadata) {
+        validate_unified_depth(metadata, "vision")?;
+        let patch = required_i32(metadata, "clip.vision.patch_size")?
+            .checked_mul(UNIFIED_VISION_PATCH_GROUP)
+            .ok_or_else(|| invalid("unified Gemma 4 patch size overflows"))?;
+        return Ok(VisionConfig::unified(
+            hidden,
+            patch,
+            tensor_dimension(checkpoint, "v.position_embd.weight", 1)?,
+            required_f32(metadata, "clip.vision.attention.layer_norm_epsilon")?,
+            true,
+        )?);
+    }
     let heads = required_i32(metadata, "clip.vision.attention.head_count")?;
     let published = published_vision(metadata);
+    let has_tensor = |name| {
+        checkpoint.is_some_and(|source| {
+            source
+                .tensors()
+                .any(|tensor| tensor.descriptor().name == name)
+        })
+    };
     let position_size = if published {
         tensor_dimension(checkpoint, "v.position_embd.weight", 1)?
     } else {
@@ -168,9 +195,15 @@ fn vision_config(
             .unwrap_or("gelu_pytorch_tanh")
             .to_owned(),
         input_score_arithmetic: false,
-        standardize: optional_bool(metadata, "clip.vision.standardize")?.unwrap_or(false),
+        standardize: optional_bool(metadata, "clip.vision.standardize")?.unwrap_or_else(|| {
+            published && (has_tensor("v.std_bias") || has_tensor("v.std_scale"))
+        }),
         use_clipped_linears: optional_bool(metadata, "clip.vision.use_clipped_linears")?
-            .unwrap_or(true),
+            .unwrap_or_else(|| {
+                !published
+                    || has_tensor("v.blk.0.attn_q.input_min")
+                    || has_tensor("v.blk.0.ffn_gate.input_min")
+            }),
         rope_parameters: Some(HashMap::from([(
             "rope_theta".into(),
             RopeValue::Float(
@@ -192,6 +225,14 @@ fn audio_config(
     metadata: &HashMap<String, MetadataValue>,
     checkpoint: Option<&Checkpoint>,
 ) -> Result<AudioConfig, FamilyConfigError> {
+    if unified_audio(metadata) {
+        validate_unified_depth(metadata, "audio")?;
+        return Ok(AudioConfig::unified(
+            required_i32(metadata, "clip.audio.embedding_length")?,
+            required_f32(metadata, "clip.audio.attention.layer_norm_epsilon")?,
+            true,
+        )?);
+    }
     let published = published_audio(metadata);
     let channels = if published {
         ["a.conv1d.0.weight", "a.conv1d.1.weight"]
@@ -225,7 +266,11 @@ fn audio_config(
         hidden_size: required_i32(metadata, "clip.audio.embedding_length")?,
         num_hidden_layers: required_i32(metadata, "clip.audio.block_count")?,
         num_attention_heads: required_i32(metadata, "clip.audio.attention.head_count")?,
-        output_proj_dims: required_i32(metadata, "clip.audio.projection_dim")?,
+        output_proj_dims: if published {
+            tensor_dimension(checkpoint, "a.pre_encode.out.weight", 1)?
+        } else {
+            required_i32(metadata, "clip.audio.projection_dim")?
+        },
         conv_kernel_size: if published {
             tensor_dimension(checkpoint, "a.blk.0.conv_dw.weight", 0)?
         } else {
@@ -251,14 +296,44 @@ pub(crate) fn published_vision(metadata: &HashMap<String, MetadataValue>) -> boo
     metadata
         .get("clip.vision.projector_type")
         .and_then(MetadataValue::as_str)
-        == Some("gemma4v")
+        .is_some_and(|kind| matches!(kind, "gemma4v" | "gemma4uv"))
 }
 
 pub(crate) fn published_audio(metadata: &HashMap<String, MetadataValue>) -> bool {
     metadata
         .get("clip.audio.projector_type")
         .and_then(MetadataValue::as_str)
-        == Some("gemma4a")
+        .is_some_and(|kind| matches!(kind, "gemma4a" | "gemma4ua"))
+}
+
+/// Unified vision combines each three-by-three group into one raw patch.
+pub(crate) const UNIFIED_VISION_PATCH_GROUP: i32 = 3;
+
+pub(crate) fn unified_vision(metadata: &HashMap<String, MetadataValue>) -> bool {
+    metadata
+        .get("clip.vision.projector_type")
+        .and_then(MetadataValue::as_str)
+        == Some("gemma4uv")
+}
+
+pub(crate) fn unified_audio(metadata: &HashMap<String, MetadataValue>) -> bool {
+    metadata
+        .get("clip.audio.projector_type")
+        .and_then(MetadataValue::as_str)
+        == Some("gemma4ua")
+}
+
+fn validate_unified_depth(
+    metadata: &HashMap<String, MetadataValue>,
+    component: &str,
+) -> Result<(), FamilyConfigError> {
+    for field in ["block_count", "attention.head_count", "feed_forward_length"] {
+        let key = format!("clip.{component}.{field}");
+        if required_i32(metadata, &key)? != 0 {
+            return Err(invalid(format!("unified Gemma 4 requires zero {key}")));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn media_token(

@@ -54,8 +54,9 @@ fn committed_publisher(
     layer: usize,
 ) -> Option<oi_kit_inference_runtime::speculative::CommittedAttentionSource> {
     let policy = target.text.layer_schedule.get(layer)?;
-    policy.key_value.publishes_state().then(|| {
-        oi_kit_inference_runtime::speculative::CommittedAttentionSource {
+    let (owner, _) = target.text.assistant_attention_owner(policy.attention)?;
+    (layer == owner).then(
+        || oi_kit_inference_runtime::speculative::CommittedAttentionSource {
             layer,
             key_path: format!("model.language_model.layers.{layer}.shared_attention.keys").into(),
             value_path: format!("model.language_model.layers.{layer}.shared_attention.values")
@@ -63,8 +64,8 @@ fn committed_publisher(
             policy: policy.attention,
             key_value_heads: policy.num_key_value_heads.get() as i32,
             head_dim: policy.head_dim.get() as i32,
-        }
-    })
+        },
+    )
 }
 
 /// Proves one external assistant against a target and returns its exact capture request.
@@ -222,6 +223,36 @@ impl<T> PreparedCompositeIngress<T> {
             valid_subsampled_frames: &audio.valid,
         })
     }
+}
+
+/// Retains the exact semantic token sequence, including expanded media placeholders.
+pub(crate) fn composite_token_ids<T: Tensor>(
+    input: PreparedCompositeInput<'_, T, Gemma4InputPartPlan>,
+    context: &T::Context,
+) -> Result<T, Error> {
+    let parts = oi_kit_inference_runtime::composite_execution::prepared_token_parts(
+        input,
+        context,
+        |plan| match plan {
+            Gemma4InputPartPlan::TextTokens { .. } => None,
+            Gemma4InputPartPlan::Projected {
+                placeholder_token_id,
+                positions,
+                ..
+            } => Some((*placeholder_token_id, *positions)),
+            Gemma4InputPartPlan::Audio {
+                placeholder_token_id,
+                shape,
+                ..
+            }
+            | Gemma4InputPartPlan::Vision {
+                placeholder_token_id,
+                shape,
+                ..
+            } => Some((*placeholder_token_id, shape.decoder_positions)),
+        },
+    )?;
+    T::concatenate(&parts, 1, context)
 }
 
 /// Interprets one admitted Gemma 4 input using neutral tensor operations.
@@ -566,29 +597,7 @@ where
         input: PreparedCompositeInput<'_, B::Tensor, Self::InputPartPlan>,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
-        let parts = oi_kit_inference_runtime::composite_execution::prepared_token_parts(
-            input,
-            context,
-            |plan| match plan {
-                Gemma4InputPartPlan::TextTokens { .. } => None,
-                Gemma4InputPartPlan::Projected {
-                    placeholder_token_id,
-                    positions,
-                    ..
-                } => Some((*placeholder_token_id, *positions)),
-                Gemma4InputPartPlan::Audio {
-                    placeholder_token_id,
-                    shape,
-                    ..
-                }
-                | Gemma4InputPartPlan::Vision {
-                    placeholder_token_id,
-                    shape,
-                    ..
-                } => Some((*placeholder_token_id, shape.decoder_positions)),
-            },
-        )?;
-        B::Tensor::concatenate(&parts, 1, context)
+        composite_token_ids(input, context)
     }
 
     fn prepared_group_invocation(
@@ -829,8 +838,9 @@ where
             .iter()
             .map(|source| {
                 let (keys, values) = forward
-                    .shared
+                    .assistant_attention
                     .get(&source.policy)
+                    .or_else(|| forward.shared.get(&source.policy))
                     .ok_or_else(|| Error::backend("missing declared attention publisher"))?;
                 let cache = state.layer(source.layer).map_err(Error::backend)?;
                 if cache.offset() != end
@@ -853,7 +863,7 @@ where
         Ok(Some(reads))
     }
 
-    fn external_prediction_target_operation(
+    fn external_prediction_target_contribution(
         &mut self,
         operation: ExternalPredictionTargetOperation<'_, B::Tensor>,
         parallel: Option<&B::ParallelContext>,
@@ -861,20 +871,46 @@ where
     ) -> Result<Option<B::Tensor>, Self::Error> {
         match operation {
             ExternalPredictionTargetOperation::TokenEmbeddings(tokens) => match parallel {
-                Some(parallel) => scale_embedding(
-                    &B::vocabulary_parallel_lookup(
-                        self.static_modules.text.embeddings_mut()?,
-                        tokens,
-                        oi_kit_inference_nn::EmbeddingLookupPolicy::Strict,
-                        parallel,
-                        context,
-                    )?,
-                    self.args.text.hidden_size,
+                Some(parallel) => B::vocabulary_parallel_lookup(
+                    self.static_modules.text.embeddings_mut()?,
+                    tokens,
+                    oi_kit_inference_nn::EmbeddingLookupPolicy::Strict,
+                    parallel,
                     context,
                 )
                 .map(Some),
-                None => self.token_embeddings(tokens, context).map(Some),
+                None => self
+                    .static_modules
+                    .text
+                    .embeddings_mut()?
+                    .forward(tokens, context)
+                    .map(Some),
             },
+            ExternalPredictionTargetOperation::RawVocabularyProjection(hidden) => self
+                .static_modules
+                .text
+                .project_vocabulary_instrumented(
+                    hidden,
+                    parallel,
+                    context,
+                    &mut crate::decoder::ComponentInstrumentation::disabled(),
+                )
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn finish_external_prediction_target_operation(
+        &self,
+        operation: ExternalPredictionTargetOperation<'_, B::Tensor>,
+        combined: B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, Self::Error> {
+        match operation {
+            ExternalPredictionTargetOperation::TokenEmbeddings(_) => {
+                scale_embedding(&combined, self.args.text.hidden_size, context).map(Some)
+            }
+            ExternalPredictionTargetOperation::RawVocabularyProjection(_) => Ok(Some(combined)),
             _ => Ok(None),
         }
     }
@@ -907,6 +943,7 @@ pub struct ForwardContext<T> {
     per_layer_token_override: Option<T>,
     per_layer_inputs: Option<T>,
     shared: SharedAttentionStates<T>,
+    assistant_attention: SharedAttentionStates<T>,
     shared_pending: bool,
     vision_state: Option<VisionState<T>>,
     vision_initial: Option<T>,
@@ -914,6 +951,29 @@ pub struct ForwardContext<T> {
     audio_valid: Option<Vec<i32>>,
     audio_initial: Option<T>,
     audio_output: Option<T>,
+}
+
+fn attention_publications<'a, T>(
+    args: &super::ModelArgs,
+    layer: usize,
+    shared: &'a mut SharedAttentionStates<T>,
+    assistant: &'a mut SharedAttentionStates<T>,
+) -> super::AttentionPublications<'a, T> {
+    let captures_local_state = args.layer_policy(layer).is_some_and(|policy| {
+        !policy.key_value.publishes_state()
+            && args
+                .assistant_attention_owner(policy.attention)
+                .map(|(owner, _)| owner)
+                == Some(layer)
+    });
+    if captures_local_state {
+        super::AttentionPublications::InvocationWithCapture {
+            shared,
+            capture: assistant,
+        }
+    } else {
+        super::AttentionPublications::Invocation(shared)
+    }
 }
 
 impl<T> ForwardContext<T> {
@@ -1324,11 +1384,17 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
             .projector(super::media::ProjectionKind::Vision)
             .map(|spec| {
                 ModalityProjector::new(spec.clone(), context).map(|projector| {
-                    projector.with_rounded_weight_inputs(
-                        args.vision
-                            .as_ref()
-                            .is_some_and(|vision| vision.published_gguf),
-                    )
+                    projector
+                        .with_rounded_weight_inputs(
+                            args.vision
+                                .as_ref()
+                                .is_some_and(|vision| vision.published_gguf),
+                        )
+                        .with_normalization_at_weight_precision(
+                            args.vision.as_ref().is_some_and(|vision| {
+                                vision.is_unified() && !vision.published_gguf
+                            }),
+                        )
                 })
             })
             .transpose()?;
@@ -1341,11 +1407,15 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
             .projector(super::media::ProjectionKind::Audio)
             .map(|spec| {
                 ModalityProjector::new(spec.clone(), context).map(|projector| {
-                    projector.with_rounded_weight_inputs(
-                        args.audio
-                            .as_ref()
-                            .is_some_and(|audio| audio.published_gguf),
-                    )
+                    projector
+                        .with_rounded_weight_inputs(
+                            args.audio
+                                .as_ref()
+                                .is_some_and(|audio| audio.published_gguf),
+                        )
+                        .with_normalization_at_weight_precision(args.audio.as_ref().is_some_and(
+                            |audio| audio.waveform_width().is_some() && !audio.published_gguf,
+                        ))
                 })
             })
             .transpose()?;
@@ -1436,17 +1506,29 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
         )?;
         self.definition.select_partition(partition)?;
         self.partition_state_offset = geometry.text_units().start;
-        self.partition_media_inputs = [
-            geometry
-                .vision_units()
-                .is_some_and(|units| units.start == 0),
-            geometry.audio_units().is_some_and(|units| units.start == 0),
-        ];
         let roles: std::collections::BTreeSet<_> = partition
             .parameter_bindings()
             .iter()
             .filter_map(|group| group.owner().static_storage_role())
             .collect();
+        let unified_audio = self
+            .args
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.waveform_width().is_some());
+        self.partition_media_inputs = [
+            geometry
+                .vision_units()
+                .is_some_and(|units| units.start == 0)
+                || (roles.contains("vision")
+                    && self
+                        .args
+                        .vision
+                        .as_ref()
+                        .is_some_and(|vision| vision.is_unified())),
+            geometry.audio_units().is_some_and(|units| units.start == 0)
+                || (unified_audio && roles.contains("audio_projection")),
+        ];
         let modules = &mut self.static_modules;
         if !roles.contains("embedding") {
             modules.text.embeddings = None;
@@ -1472,7 +1554,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
         if !roles.contains("vision_projection") {
             modules.vision_projection = None;
         }
-        if !roles.contains("audio") {
+        if !roles.contains("audio") && !(unified_audio && roles.contains("audio_projection")) {
             modules.audio = None;
         }
         if !roles.contains("audio_projection") {
@@ -1583,7 +1665,11 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
             .as_ref()
             .ok_or_else(|| Error::backend("Gemma has no audio configuration"))?;
         let frames = input.features.dim(1);
-        let frames = (frames / 2 + frames % 2 + 1) / 2;
+        let frames = if config.waveform_width().is_some() {
+            frames
+        } else {
+            (frames / 2 + frames % 2 + 1) / 2
+        };
         let hidden = B::Tensor::full_f32(
             0.0,
             &[input.features.dim(0), frames, config.hidden_size],
@@ -1775,6 +1861,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                 per_layer_token_override: None,
                 per_layer_inputs: None,
                 shared: HashMap::new(),
+                assistant_attention: HashMap::new(),
                 shared_pending: false,
                 vision_state: None,
                 vision_initial: None,
@@ -1831,6 +1918,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                 per_layer_token_override: None,
                 per_layer_inputs: None,
                 shared: HashMap::new(),
+                assistant_attention: HashMap::new(),
                 shared_pending: false,
                 vision_state: None,
                 vision_initial: None,
@@ -1874,6 +1962,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                 per_layer_token_override: None,
                 per_layer_inputs,
                 shared: HashMap::new(),
+                assistant_attention: HashMap::new(),
                 shared_pending: false,
                 vision_state: None,
                 vision_initial: None,
@@ -2057,6 +2146,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                 per_layer_token_override: input.per_layer_tokens.cloned(),
                 per_layer_inputs,
                 shared: HashMap::new(),
+                assistant_attention: HashMap::new(),
                 shared_pending: false,
                 vision_state: None,
                 vision_initial: None,
@@ -2095,7 +2185,12 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                         .layer(self.attention_state_ordinal(index, state.layout().len())?)
                         .map_err(Error::backend)?,
                 ),
-                shared: crate::gemma4::AttentionPublications::Invocation(&mut forward.shared),
+                shared: attention_publications(
+                    &self.args.text,
+                    index,
+                    &mut forward.shared,
+                    &mut forward.assistant_attention,
+                ),
                 per_layer_input: per_layer_input.as_ref(),
                 rotary_position: Some(RotaryPosition::Offset(forward.position_offset)),
             },
@@ -2135,7 +2230,12 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                         .layer(self.attention_state_ordinal(index, state.layout().len())?)
                         .map_err(Error::backend)?,
                 ),
-                shared: crate::gemma4::AttentionPublications::Invocation(&mut forward.shared),
+                shared: attention_publications(
+                    &self.args.text,
+                    index,
+                    &mut forward.shared,
+                    &mut forward.assistant_attention,
+                ),
                 per_layer_input: per_layer_input.as_ref(),
                 rotary_position: Some(RotaryPosition::Offset(forward.position_offset)),
             },
@@ -2201,7 +2301,12 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                         .layer(self.attention_state_ordinal(index, state.layout().len())?)
                         .map_err(Error::backend)?,
                 ),
-                shared: crate::gemma4::AttentionPublications::Invocation(&mut forward.shared),
+                shared: attention_publications(
+                    &self.args.text,
+                    index,
+                    &mut forward.shared,
+                    &mut forward.assistant_attention,
+                ),
                 per_layer_input: per_layer_input.as_ref(),
                 rotary_position: Some(RotaryPosition::Offset(forward.position_offset)),
             },
@@ -2386,6 +2491,28 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                         context,
                     )?);
                     audio_offset += length;
+                }
+            }
+        }
+        // A GGUF media tower can return F32 activations alongside BF16 text rows.
+        // Match ordinary decoding so prefill and subsequent tokens share a cache dtype.
+        let text_dtype = parts
+            .iter()
+            .find_map(|part| match part {
+                PreparedPart::Text { embeddings, .. } => embeddings.element_type(),
+                _ => None,
+            })
+            .or_else(|| {
+                self.static_modules
+                    .text
+                    .embeddings
+                    .as_ref()
+                    .and_then(EmbeddingOperator::output_element_type)
+            });
+        if let Some(dtype) = text_dtype {
+            for value in &mut embeddings {
+                if value.element_type().is_some_and(|source| source != dtype) {
+                    *value = value.cast_float(dtype, context)?;
                 }
             }
         }
@@ -2656,41 +2783,48 @@ pub(crate) mod model_text {
             instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
         ) -> Result<B::Tensor, Error> {
             let hidden = instrumentation.normalize_readout(hidden, self.norm_mut()?, context)?;
-            let logits = match (parallel, self.head.as_mut()) {
+            let logits =
+                self.project_vocabulary_instrumented(&hidden, parallel, context, instrumentation)?;
+            let logits = instrumentation.apply("linear", logits)?;
+            args_cap::<B>(logits, cap, context)
+        }
+
+        pub(super) fn project_vocabulary_instrumented(
+            &mut self,
+            hidden: &B::Tensor,
+            parallel: Option<&B::ParallelContext>,
+            context: &<B::Tensor as Tensor>::Context,
+            instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
+        ) -> Result<B::Tensor, Error> {
+            match (parallel, self.head.as_mut()) {
                 (Some(parallel), Some(head)) => instrumentation.project_vocabulary::<B>(
                     "projection_input",
                     head,
-                    &hidden,
+                    hidden,
                     parallel,
                     context,
-                )?,
+                ),
                 (Some(parallel), None) => instrumentation.project_vocabulary_embedding::<B>(
                     "projection_input",
                     self.embeddings
                         .as_mut()
                         .ok_or_else(|| Error::backend("Gemma does not own embedding storage"))?,
-                    &hidden,
+                    hidden,
                     parallel,
                     context,
-                )?,
-                (None, Some(head)) => instrumentation.project::<B>(
-                    "projection_input",
-                    head,
-                    &hidden,
-                    None,
-                    context,
-                )?,
+                ),
+                (None, Some(head)) => {
+                    instrumentation.project::<B>("projection_input", head, hidden, None, context)
+                }
                 (None, None) => instrumentation.project_embedding(
                     "projection_input",
                     self.embeddings
                         .as_mut()
                         .ok_or_else(|| Error::backend("Gemma does not own embedding storage"))?,
-                    &hidden,
+                    hidden,
                     context,
-                )?,
-            };
-            let logits = instrumentation.apply("linear", logits)?;
-            args_cap::<B>(logits, cap, context)
+                ),
+            }
         }
     }
 
@@ -2871,7 +3005,11 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend>
         if let Some(module) = &modules.vision_projection {
             visitor.visit("vision_projection", module)?;
         }
-        if let Some(module) = &modules.audio {
+        if let Some(module) = modules
+            .audio
+            .as_ref()
+            .filter(|module| module.config().pinned().is_some())
+        {
             visitor.visit("audio", module)?;
         }
         if let Some(module) = &modules.audio_projection {
@@ -2908,7 +3046,11 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend>
         if let Some(module) = &mut modules.vision_projection {
             visitor.visit_mut("vision_projection", module)?;
         }
-        if let Some(module) = &mut modules.audio {
+        if let Some(module) = modules
+            .audio
+            .as_mut()
+            .filter(|module| module.config().pinned().is_some())
+        {
             visitor.visit_mut("audio", module)?;
         }
         if let Some(module) = &mut modules.audio_projection {
@@ -3069,8 +3211,11 @@ where
                                 .layer(self.attention_state_ordinal(index, state.layout().len())?)
                                 .map_err(Error::backend)?,
                         ),
-                        shared: crate::gemma4::AttentionPublications::Invocation(
+                        shared: attention_publications(
+                            &self.args.text,
+                            index,
                             &mut forward.shared,
+                            &mut forward.assistant_attention,
                         ),
                         per_layer_input: per_layer_input.as_ref(),
                         rotary_position: Some(RotaryPosition::Offset(forward.position_offset)),
@@ -3659,6 +3804,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                 per_layer_token_override: input.per_layer_tokens.cloned(),
                 per_layer_inputs: None,
                 shared: HashMap::new(),
+                assistant_attention: HashMap::new(),
                 shared_pending: false,
                 vision_state,
                 vision_initial,
@@ -3727,6 +3873,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                 per_layer_token_override: input.per_layer_tokens.cloned(),
                 per_layer_inputs: None,
                 shared: HashMap::new(),
+                assistant_attention: HashMap::new(),
                 shared_pending: false,
                 vision_state,
                 vision_initial,

@@ -566,9 +566,12 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> CompositeKernel<B> {
         let mut token_position = 0;
         let mut vision_position = 0;
         let mut parts = Vec::new();
+        let decoder_element = embedding.element_type().ok_or_else(|| {
+            Error::backend("DiffusionGemma token embedding precision is unavailable")
+        })?;
         for (tokens, projected, native_vision) in &forward.segments {
             let positions = tokens.dim(1);
-            parts.push(if let Some(projected) = projected {
+            let part = if let Some(projected) = projected {
                 projected.clone()
             } else if *native_vision {
                 let output = forward
@@ -596,6 +599,11 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> CompositeKernel<B> {
                     ],
                     context,
                 )?
+            };
+            parts.push(if part.element_type() == Some(decoder_element) {
+                part
+            } else {
+                part.cast_float(decoder_element, context)?
             });
             token_position += positions;
         }
@@ -730,6 +738,12 @@ where
     ) -> Result<AdmittedCompositeInput<Gemma4InputPartPlan>, oi_kit_inference_core::CapabilityError>
     {
         crate::media_plan::admit_gemma4_input(&ingress_config(config), input, inspector)
+    }
+    fn prepared_prediction_token_ids(
+        input: PreparedCompositeInput<'_, B::Tensor, Self::InputPartPlan>,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error> {
+        crate::gemma4::model::composite_token_ids(input, context)
     }
     fn prepared_group_invocation(
         &self,
