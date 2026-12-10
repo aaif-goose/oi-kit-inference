@@ -1,0 +1,87 @@
+name: Generated checkpoints
+
+on:
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  generated:
+    name: Generated checkpoint coverage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Plan checkpoint cases
+        id: plan
+        env:
+          FULL: ${{ inputs.full }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PREVIOUS: ${{ github.event.before }}
+        run: |
+          args=()
+          if [[ "$FULL" == true ]]; then
+            args+=(--full)
+          elif [[ -n "$PR_BASE" ]]; then
+            args+=(--base "$PR_BASE")
+          elif [[ -n "$PREVIOUS" ]]; then
+            args+=(--previous "$PREVIOUS")
+          fi
+          plan="$RUNNER_TEMP/generated-checkpoint-plan.json"
+          python3 validation/generated_checkpoints/plan.py "${args[@]}" --output "$plan"
+          count=$(jq '.cases | length' "$plan")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          jq -r '"Generated checkpoint coverage: \(.mode), \(.cases | length) cases" +
+            (if .inventory_complete then "" else " (partial catalog)" end)' "$plan" >> "$GITHUB_STEP_SUMMARY"
+      - name: Restore Cargo downloads
+        if: steps.plan.outputs.count != '0'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: generated-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: generated-cargo-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build checkpoint runner
+        if: steps.plan.outputs.count != '0'
+        run: cargo build --locked --profile conformance -p oi-kit-inference --no-default-features --features candle,image,audio --example generated_checkpoint
+      - name: Run planned cases
+        run: |
+          python3 validation/generated_checkpoints/run.py \
+            --plan "$RUNNER_TEMP/generated-checkpoint-plan.json" \
+            --executable target/conformance/examples/generated_checkpoint \
+            --results "$RUNNER_TEMP/generated-checkpoint-results"
+      - name: Summarize generated coverage
+        if: always() && steps.plan.outcome == 'success'
+        run: |
+          results="$RUNNER_TEMP/generated-checkpoint-results/results.json"
+          if [[ -f "$results" ]]; then
+            jq -r '"Generated cases passed: \([.cases[] | select(.passed)] | length)/\(.cases | length)" +
+              (if .missing_registry_families == null then "" else
+                "\nRegistered families without generated cases: \(.missing_registry_families | length)" +
+                "\nRegistered families without generated execution: \(.missing_execution_families | length)"
+               end) + "\nKnown generated coverage gaps: \(.coverage_gaps | length)"' "$results" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: generated-checkpoints
+          path: |
+            ${{ runner.temp }}/generated-checkpoint-plan.json
+            ${{ runner.temp }}/generated-checkpoint-results/
+          retention-days: 7

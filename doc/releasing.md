@@ -108,7 +108,7 @@ packaged targets. Packaging does not need an Apple or NVIDIA runner:
 target-native Metal and CUDA coverage remains in the platform workflows.
 
 Routine **CI** checks workspace formatting with the pinned Rust toolchain and
-runs three test jobs on code pull requests and main pushes:
+runs these checks on code pull requests and main pushes:
 
 - **Portable workspace** on Linux runs the portable crate tests, including host
   media processing, facade/backend conformance, and validation-tooling tests.
@@ -116,6 +116,11 @@ runs three test jobs on code pull requests and main pushes:
   native CLI tests, sharing one native build and Rust cache.
 - **Candle CPU facade and CLI** on Linux checks the facade with image, audio and
   tensor capture enabled and runs the CLI decision tests.
+- **Generated checkpoints** on Linux runs cases selected from the pull
+  request's merge-base diff or the fast-forward push's old and new tips.
+  Release preparation runs all entries in the generated checkpoint catalog.
+  The job reports the current inventory scope separately from released
+  checkpoint acceptance. See the [validation guide](../validation/VALIDATION.md#generated-checkpoint-coverage).
 
 Documentation-only changes skip these jobs. New commits cancel superseded runs.
 Vendored MLX patch, test, or archive changes add one focused Linux patch-test job
@@ -125,7 +130,7 @@ matrix, package archives, ignored Ring smoke tests, or native integration/doctes
 sweeps.
 
 The **Native release gate** runs weekly and by manual dispatch or reusable-workflow
-call. Its `full` input
+call. It runs all generated checkpoint catalog entries. Its `full` input
 is enabled by default and selects workspace tests, all six Apple cross targets
 (including tvOS and visionOS device/simulator pairs), Linux CPU/MSRV/CUDA/NCCL,
 Windows CPU and CUDA 12.9.1/13.0.2, and package validation on stable and at each declared minimum.
@@ -229,7 +234,7 @@ pull-request write access. Set up a protected `crates-io` environment with
 maintainer reviewers and deployment restricted to `main`.
 
 After bootstrap, enable the repository variable `RELEASE_AUTOMATION_ENABLED=true`.
-Squash-merge the reviewed release-plz PR after ordinary PR CI passes.
+Rebase and fast-forward the reviewed release-plz PR after ordinary PR CI passes.
 On the merge push, CI builds the selected archives alongside the portable
 and native tests. It retains the receipts and archives together. Successful
 CI for that exact SHA makes the release eligible for protected publication.

@@ -101,6 +101,11 @@ jobs:
     with:
       packages: ${{ needs.plan.outputs.packages }}
 
+  generated-checkpoints:
+    uses: ./.github/workflows/generated-checkpoints.yml
+    with:
+      full: true
+
   cache-maintenance:
     needs: [native, apple, linux, windows, packages]
     if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

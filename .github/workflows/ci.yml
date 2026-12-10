@@ -51,6 +51,12 @@ jobs:
     with:
       full: false
 
+  generated-checkpoints:
+    needs: format
+    uses: ./.github/workflows/generated-checkpoints.yml
+    with:
+      full: ${{ needs.format.outputs.release == 'true' }}
+
   release-archives:
     needs: format
     if: needs.format.outputs.release == 'true'
@@ -64,7 +70,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify the squash merge
+      - name: Verify the release tip has one parent
         run: test "$(git show -s --format=%P HEAD | wc -w)" -eq 1
       - name: Install native build tools
         run: |
