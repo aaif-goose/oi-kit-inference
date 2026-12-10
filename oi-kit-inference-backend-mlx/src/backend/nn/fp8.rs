@@ -1,9 +1,8 @@
 //! Architecture-neutral block-scaled FP8 projections.
 //!
-//! Checkpoints store E4M3 bytes together with one inverse scale per 128x128
-//! weight block. Conventional ungrouped and grouped projections dynamically
-//! quantize each 128-value activation block to E4M3 using the checkpoint's
-//! declared block-scaled FP8 execution scheme. GPU operations consume both
+//! Checkpoints store E4M3 bytes together with one inverse scale per declared
+//! weight block. Projections dynamically quantize each activation block to
+//! E4M3 using the same column geometry. Grouped banks use 128x128 blocks. GPU operations consume both
 //! packed representations directly, including rank-3 grouped banks, without
 //! expanding a complete weight bank. CPU execution uses a deliberately slow
 //! dequantized reference path for correctness tests and functional fallback.
@@ -50,6 +49,7 @@ thread_local! {
 const OUT_TILE: i32 = 16;
 const REDUCTION_TILE: i32 = 16;
 pub(crate) const SCALE_BLOCK: i32 = 128;
+pub(crate) const STANDARD_BLOCK: [i32; 2] = [SCALE_BLOCK; 2];
 #[cfg(not(feature = "cuda"))]
 const TILED_ROW_THRESHOLD: i32 = 8;
 
@@ -85,6 +85,7 @@ fn linear_tiled_config(
     in_dim: i32,
     out_dim: i32,
     scale_cols: i32,
+    block: [i32; 2],
 ) -> CustomKernelConfig {
     let out_grid = ceil_div(out_dim, OUT_TILE) * OUT_TILE;
     CustomKernelConfig::new()
@@ -92,7 +93,8 @@ fn linear_tiled_config(
         .with_template_arg_int("OUT_DIM", out_dim)
         .with_template_arg_int("OUT_TILE", OUT_TILE)
         .with_template_arg_int("REDUCTION_TILE", REDUCTION_TILE)
-        .with_template_arg_int("SCALE_BLOCK", SCALE_BLOCK)
+        .with_template_arg_int("SCALE_BLOCK", block[1])
+        .with_template_arg_int("SCALE_BLOCK_ROWS", block[0])
         .with_template_arg_int("SCALE_COLS", scale_cols)
         .with_grid([out_grid, rows * REDUCTION_TILE, 1])
         .with_thread_group([OUT_TILE, REDUCTION_TILE, 1])
@@ -106,7 +108,7 @@ fn grouped_tiled_config(
     scale_cols: i32,
     row_width: i32,
 ) -> CustomKernelConfig {
-    linear_tiled_config(routes, in_dim, out_dim, scale_cols)
+    linear_tiled_config(routes, in_dim, out_dim, scale_cols, STANDARD_BLOCK)
         .with_template_arg_int("SCALE_OUT", scale_out)
         .with_template_arg_int("ROW_WIDTH", row_width)
         .with_template_arg_int("ROW_SCALES", ceil_div(row_width, SCALE_BLOCK))
@@ -138,13 +140,18 @@ fn is_cpu_stream(stream: &Stream) -> Result<bool, Exception> {
     Ok(stream.get_device()?.get_type()? == DeviceType::Cpu)
 }
 
-fn dequantize_blocks(weight: &Array, scale: &Array, stream: &Stream) -> Result<Array, Exception> {
+fn dequantize_blocks(
+    weight: &Array,
+    scale: &Array,
+    block: [i32; 2],
+    stream: &Stream,
+) -> Result<Array, Exception> {
     let rows = weight.dim(-2);
     let cols = weight.dim(-1);
     let scale = decode_scale(scale, stream)?;
     let weights = weight.from_fp8(Dtype::Float32, stream)?;
-    let block_rows = rows.min(SCALE_BLOCK);
-    let block_cols = cols.min(SCALE_BLOCK);
+    let block_rows = rows.min(block[0]);
+    let block_cols = cols.min(block[1]);
     let row_blocks = scale.dim(-2);
     let col_blocks = scale.dim(-1);
     if block_rows > 0
@@ -163,8 +170,8 @@ fn dequantize_blocks(weight: &Array, scale: &Array, stream: &Stream) -> Result<A
             .multiply(scale, stream)?
             .reshape(weight.shape(), stream);
     }
-    let scale = Array::repeat_axis::<f32>(scale, SCALE_BLOCK, -2, stream)?;
-    let scale = Array::repeat_axis::<f32>(scale, SCALE_BLOCK, -1, stream)?;
+    let scale = Array::repeat_axis::<f32>(scale, block[0], -2, stream)?;
+    let scale = Array::repeat_axis::<f32>(scale, block[1], -1, stream)?;
     let scale = if weight.ndim() == 3 {
         scale.try_index_device((.., ..rows, ..cols), stream)?
     } else {
@@ -213,18 +220,20 @@ fn quantize_activations(
     input: &Array,
     rows: i32,
     in_dim: i32,
+    block_width: i32,
     stream: &Stream,
 ) -> Result<QuantizedActivations, Exception> {
-    let scale_cols = ceil_div(in_dim, SCALE_BLOCK);
-    if is_cpu_stream(stream)? {
+    let scale_cols = ceil_div(in_dim, block_width);
+    let tiled = (block_width as u32).is_power_of_two() && block_width <= SCALE_BLOCK;
+    if !tiled || is_cpu_stream(stream)? {
         let input = input
             .as_dtype(Dtype::Float32, stream)?
             .reshape(&[rows, in_dim], stream)?;
         let mut values = Vec::with_capacity(scale_cols as usize);
         let mut scales = Vec::with_capacity(scale_cols as usize);
-        for start in (0..in_dim).step_by(SCALE_BLOCK as usize) {
+        for start in (0..in_dim).step_by(block_width as usize) {
             let block =
-                input.try_index_device((.., start..(start + SCALE_BLOCK).min(in_dim)), stream)?;
+                input.try_index_device((.., start..(start + block_width).min(in_dim)), stream)?;
             let scale = safemlx::ops::maximum(
                 block.abs(stream)?.max_axis(-1, true, stream)?,
                 Array::from_f32(1.0e-4),
@@ -242,9 +251,9 @@ fn quantize_activations(
     let config = CustomKernelConfig::new()
         .with_template_arg_int("IN_DIM", in_dim)
         .with_template_arg_int("SCALE_COLS", scale_cols)
-        .with_template_arg_int("SCALE_BLOCK", SCALE_BLOCK)
-        .with_grid([rows * scale_cols * SCALE_BLOCK, 1, 1])
-        .with_thread_group([SCALE_BLOCK, 1, 1])
+        .with_template_arg_int("SCALE_BLOCK", block_width)
+        .with_grid([rows * scale_cols * block_width, 1, 1])
+        .with_thread_group([block_width, 1, 1])
         .with_output_arg([rows, in_dim], Dtype::Uint8)
         .with_output_arg([rows, scale_cols], Dtype::Float32);
 
@@ -285,25 +294,29 @@ fn activation_reference(
     input: &Array,
     rows: i32,
     in_dim: i32,
+    block_width: i32,
     stream: &Stream,
 ) -> Result<Array, Exception> {
-    let quantized = quantize_activations(input, rows, in_dim, stream)?;
-    dequantize_activations(&quantized, input.shape(), stream)
+    let quantized = quantize_activations(input, rows, in_dim, block_width, stream)?;
+    dequantize_activations(&quantized, input.shape(), block_width, stream)
 }
 
 fn dequantize_activations(
     quantized: &QuantizedActivations,
     shape: &[i32],
+    block_width: i32,
     stream: &Stream,
 ) -> Result<Array, Exception> {
     let in_dim = *shape
         .last()
         .ok_or_else(|| Exception::custom("activation input has no feature axis"))?;
-    let scales = Array::repeat_axis::<f32>(quantized.scales.clone(), SCALE_BLOCK, 1, stream)?;
+    let columns = Array::arange::<_, i32>(None, in_dim, None, stream)?;
+    let blocks = columns.floor_divide(Array::from_int(block_width), stream)?;
+    let scales = quantized.scales.take_axis(&blocks, 1, stream)?;
     quantized
         .values
         .from_fp8(Dtype::Float32, stream)?
-        .multiply(scales.try_index_device((.., ..in_dim), stream)?, stream)?
+        .multiply(scales, stream)?
         .reshape(shape, stream)
 }
 
@@ -398,6 +411,16 @@ pub fn dequantize_with_row_layout(
     layout: oi_kit_inference_nn::LinearRowLayout,
     stream: &Stream,
 ) -> Result<Array, Exception> {
+    dequantize_with_block_geometry(weight, scale, layout, STANDARD_BLOCK, stream)
+}
+
+pub(crate) fn dequantize_with_block_geometry(
+    weight: &Array,
+    scale: &Array,
+    layout: oi_kit_inference_nn::LinearRowLayout,
+    block: [i32; 2],
+    stream: &Stream,
+) -> Result<Array, Exception> {
     if layout != oi_kit_inference_nn::LinearRowLayout::Contiguous {
         if !(2..=3).contains(&weight.ndim())
             || weight.ndim() != scale.ndim()
@@ -414,10 +437,10 @@ pub fn dequantize_with_row_layout(
             .rows_per_partition(rows as usize)
             .map_err(|error| Exception::custom(error.to_string()))?;
         let scale_rows = layout
-            .scale_rows(rows as usize, SCALE_BLOCK as usize)
+            .scale_rows(rows as usize, block[0] as usize)
             .map_err(|error| Exception::custom(error.to_string()))?;
         if scale.dim(-2) as usize != scale_rows
-            || scale.dim(-1) != ceil_div(columns, SCALE_BLOCK)
+            || scale.dim(-1) != ceil_div(columns, block[1])
             || (weight.ndim() == 3 && scale.dim(0) != groups)
         {
             return Err(Exception::custom(
@@ -437,7 +460,7 @@ pub fn dequantize_with_row_layout(
             ],
             stream,
         )?;
-        return dequantize_blocks(&weight_parts, &scale_parts, stream)?
+        return dequantize_blocks(&weight_parts, &scale_parts, block, stream)?
             .reshape(weight.shape(), stream);
     }
     if weight.ndim() == 3 && scale.ndim() == 3 {
@@ -445,21 +468,21 @@ pub fn dequantize_with_row_layout(
             || weight.dim(1) <= 0
             || weight.dim(2) <= 0
             || scale.dim(0) != weight.dim(0)
-            || scale.dim(1) != ceil_div(weight.dim(1), SCALE_BLOCK)
-            || scale.dim(2) != ceil_div(weight.dim(2), SCALE_BLOCK)
+            || scale.dim(1) != ceil_div(weight.dim(1), block[0])
+            || scale.dim(2) != ceil_div(weight.dim(2), block[1])
         {
             return Err(Exception::custom(
                 "invalid grouped block-FP8 scale geometry",
             ));
         }
-        return dequantize_blocks(weight, scale, stream);
+        return dequantize_blocks(weight, scale, block, stream);
     }
     if weight.ndim() != 2 || scale.ndim() != 2 {
         return Err(Exception::custom(
             "block-FP8 dequantization expects matching rank-2 or rank-3 weight and scale arrays",
         ));
     }
-    dequantize_blocks(weight, scale, stream)
+    dequantize_blocks(weight, scale, block, stream)
 }
 
 /// Applies a rank-2 block-scaled E4M3 weight matrix.
@@ -469,13 +492,14 @@ pub fn linear(
     scale: &Array,
     stream: &Stream,
 ) -> Result<Array, Exception> {
-    linear_with_input_observer(input, weight, scale, stream, None)
+    linear_with_input_observer(input, weight, scale, STANDARD_BLOCK, stream, None)
 }
 
 pub(crate) fn linear_with_input_observer(
     input: &Array,
     weight: &Array,
     scale: &Array,
+    block: [i32; 2],
     stream: &Stream,
     observer: Option<&mut dyn super::linear::NativeProjectionInputObserver>,
 ) -> Result<Array, Exception> {
@@ -492,8 +516,8 @@ pub(crate) fn linear_with_input_observer(
     if in_dim <= 0
         || out_dim <= 0
         || weight.dim(1) != in_dim
-        || scale.dim(0) != ceil_div(out_dim, SCALE_BLOCK)
-        || scale.dim(1) != ceil_div(in_dim, SCALE_BLOCK)
+        || scale.dim(0) != ceil_div(out_dim, block[0])
+        || scale.dim(1) != ceil_div(in_dim, block[1])
     {
         return Err(Exception::custom(
             "invalid block-FP8 linear weight or scale dimensions",
@@ -501,8 +525,8 @@ pub(crate) fn linear_with_input_observer(
     }
     let rows = (input.size() as i32) / in_dim;
     if is_cpu_stream(stream)? {
-        let weight = dequantize(weight, &scale, stream)?;
-        let input = activation_reference(input, rows, in_dim, stream)?;
+        let weight = dequantize_blocks(weight, &scale, block, stream)?;
+        let input = activation_reference(input, rows, in_dim, block[1], stream)?;
         if let Some(observer) = observer {
             observer.observe(&input)?;
         }
@@ -511,19 +535,17 @@ pub(crate) fn linear_with_input_observer(
     }
     let prototype = input;
     let input = input.reshape(&[rows, in_dim], stream)?;
-    let input = quantize_activations(&input, rows, in_dim, stream)?;
+    let input = quantize_activations(&input, rows, in_dim, block[1], stream)?;
     if let Some(observer) = observer {
-        // Repeated scales retain complete blocks even when the feature axis is
-        // narrower than 128. Include that padding before offering the factory.
         let creation_bytes =
-            projection_input_capture_storage(prototype.size() as u64, rows as u64, in_dim as u64)
+            projection_input_capture_storage(prototype.size() as u64, in_dim as u64)
                 .ok_or_else(|| Exception::custom("projection-input capture storage overflow"))?;
         let source = oi_kit_inference_nn::GeneratedTensorSource {
             creation_bytes,
             element_type: Some(oi_kit_inference_nn::TensorElementType::F32),
         };
         observer.observe_generated(prototype, &source, &mut || {
-            dequantize_activations(&input, input_shape, stream)
+            dequantize_activations(&input, input_shape, block[1], stream)
         })?;
     }
     #[cfg(feature = "cuda")]
@@ -537,27 +559,26 @@ pub(crate) fn linear_with_input_observer(
             in_dim,
             out_dim,
             scale.dim(1),
+            block,
             stream,
         )?,
         output_dtype,
         stream,
     )?;
     #[cfg(not(feature = "cuda"))]
-    let out = linear_metal(&input, weight, &scale, output_dtype, stream)?;
+    let out = linear_metal(&input, weight, &scale, block, output_dtype, stream)?;
     let mut output_shape = input_shape.to_vec();
     *output_shape.last_mut().expect("linear input rank") = out_dim;
     out.reshape(&output_shape, stream)
 }
 
 /// Logical factory bound shared by live FP8 input capture and cold admission.
-pub(crate) fn projection_input_capture_storage(
-    elements: u64,
-    rows: u64,
-    width: u64,
-) -> Option<u64> {
-    rows.checked_mul(width.div_ceil(SCALE_BLOCK as u64))?
-        .checked_mul(SCALE_BLOCK as u64 * 4)?
-        .checked_add(elements.checked_mul(12)?)?
+pub(crate) fn projection_input_capture_storage(elements: u64, width: u64) -> Option<u64> {
+    // Scale gathering visits exactly the logical columns regardless of block
+    // geometry. Count the two column-index arrays as well as tensor scratch.
+    elements
+        .checked_mul(16)?
+        .checked_add(width.checked_mul(8)?)?
         .checked_add(4096)
 }
 
@@ -572,13 +593,14 @@ fn linear_tiled_cuda(
     in_dim: i32,
     out_dim: i32,
     scale_cols: i32,
+    block: [i32; 2],
     stream: &Stream,
 ) -> Result<Array, Exception> {
     LINEAR_KERNEL.with(|cell| -> Result<_, Exception> {
         if cell.borrow().is_none() {
             *cell.borrow_mut() = Some(linear_kernel_cuda()?);
         }
-        let config = linear_tiled_config(rows, in_dim, out_dim, scale_cols)
+        let config = linear_tiled_config(rows, in_dim, out_dim, scale_cols, block)
             .with_output_arg([rows, out_dim], Dtype::Float32);
         cell.borrow()
             .as_ref()
@@ -605,7 +627,7 @@ fn linear_kernel_cuda() -> Result<CudaKernel, Exception> {
             "  float x = fp8_e4m3_to_float(input[row * IN_DIM + k]);",
             "  uint32_t scale_col = k / SCALE_BLOCK;",
             "  float xs = float(input_scale[row * SCALE_COLS + scale_col]);",
-            "  float ws = float(scale[(out_col / SCALE_BLOCK) * SCALE_COLS + scale_col]);",
+            "  float ws = float(scale[(out_col / SCALE_BLOCK_ROWS) * SCALE_COLS + scale_col]);",
             "  acc += x * fp8_e4m3_to_float(raw) * xs * ws;",
             " }",
             "}",
@@ -628,6 +650,7 @@ fn linear_metal(
     input: &QuantizedActivations,
     weight: &Array,
     scale: &Array,
+    block: [i32; 2],
     output_dtype: Dtype,
     stream: &Stream,
 ) -> Result<Array, Exception> {
@@ -639,7 +662,7 @@ fn linear_metal(
     let (kernel, config) = if tiled {
         (
             &LINEAR_KERNEL,
-            linear_tiled_config(rows, in_dim, out_dim, scale_cols),
+            linear_tiled_config(rows, in_dim, out_dim, scale_cols, block),
         )
     } else {
         (
@@ -647,7 +670,8 @@ fn linear_metal(
             CustomKernelConfig::new()
                 .with_template_arg_int("IN_DIM", in_dim)
                 .with_template_arg_int("OUT_DIM", out_dim)
-                .with_template_arg_int("SCALE_BLOCK", SCALE_BLOCK)
+                .with_template_arg_int("SCALE_BLOCK", block[1])
+                .with_template_arg_int("SCALE_BLOCK_ROWS", block[0])
                 .with_template_arg_int("SCALE_COLS", scale_cols)
                 .with_grid([rows * out_dim, 1, 1])
                 .with_thread_group([256, 1, 1]),
@@ -695,7 +719,7 @@ fn linear_kernel() -> Result<MetalKernel, Exception> {
             "  float x = fp8_e4m3_to_float(input[input_base + k]);",
             "  uint scale_col = k / SCALE_BLOCK;",
             "  float xs = float(input_scale[row * SCALE_COLS + scale_col]);",
-            "  float ws = float(scale[(out_col / SCALE_BLOCK) * SCALE_COLS + scale_col]);",
+            "  float ws = float(scale[(out_col / SCALE_BLOCK_ROWS) * SCALE_COLS + scale_col]);",
             "  acc += x * fp8_e4m3_to_float(raw) * xs * ws;",
             " }",
             "}",
@@ -726,7 +750,7 @@ fn linear_scalar_kernel() -> Result<MetalKernel, Exception> {
             "float acc = 0.0f;",
             "uint weight_base = out_col * IN_DIM;",
             "uint input_base = row * IN_DIM;",
-            "uint scale_row = out_col / SCALE_BLOCK;",
+            "uint scale_row = out_col / SCALE_BLOCK_ROWS;",
             "for (uint k = 0; k < IN_DIM; ++k) {",
             " float w = fp8_e4m3_to_float(weight[weight_base + k]);",
             " uint scale_col = k / SCALE_BLOCK;",
@@ -845,7 +869,7 @@ pub(super) fn grouped_projection(
         return restore_activation_dtype(output, output_dtype, stream);
     }
     let scale = decode_scale(scale, stream)?;
-    let input = quantize_activations(input, input.dim(0), in_dim, stream)?;
+    let input = quantize_activations(input, input.dim(0), in_dim, SCALE_BLOCK, stream)?;
 
     #[cfg(feature = "cuda")]
     let out = restore_activation_dtype(
@@ -910,7 +934,7 @@ fn grouped_reference(
         (weight.clone(), scale.clone(), group_ids.clone())
     };
     let weight = dequantize_with_row_layout(&weight, &scale, layout, stream)?;
-    let input = activation_reference(input, routes, input.dim(1), stream)?;
+    let input = activation_reference(input, routes, input.dim(1), SCALE_BLOCK, stream)?;
     grouped_matmul(
         &input,
         &weight.swap_axes(-1, -2, stream)?,

@@ -123,9 +123,9 @@ pub(super) fn host_conversion_bytes(
     }
 }
 pub(super) fn conversion_bytes(layout: &EffectiveParameterLayout) -> Result<u64, ParameterError> {
-    // FP8 decoding expands both scale axes to complete 128-value blocks.
+    // FP8 decoding expands both scale axes to complete declared blocks.
     // This scratch extent can greatly exceed a small logical matrix.
-    if matches!(layout.format, LinearFormat::E4M3BlockFp8(_)) {
+    if let LinearFormat::E4M3BlockFp8(format) = layout.format {
         let (groups, rows, columns) = match layout.shape.as_slice() {
             [rows, columns] => (1, *rows, *columns),
             [groups, rows, columns] => (*groups, *rows, *columns),
@@ -135,11 +135,12 @@ pub(super) fn conversion_bytes(layout: &EffectiveParameterLayout) -> Result<u64,
             .row_layout
             .scale_rows(
                 usize::try_from(rows).map_err(|_| ParameterError::Overflow)?,
-                128,
+                format.block_rows as usize,
             )
             .map_err(|error| ParameterError::Invalid(error.to_string()))? as u64;
-        let rows = mul(rows, 128)?;
-        let columns = mul(add(columns, 127)? / 128, 128)?;
+        let rows = mul(rows, format.block_rows as u64)?;
+        let block_columns = format.block_columns as u64;
+        let columns = mul(columns.div_ceil(block_columns), block_columns)?;
         Ok(mul(mul(mul(groups, rows)?, columns)?, 8)?)
     } else {
         Ok(0)
@@ -213,12 +214,15 @@ pub(super) fn effective(
             layout.nvfp4_outer_factor,
             stream,
         )?,
-        LinearFormat::E4M3BlockFp8(_) => crate::backend::nn::fp8::dequantize_with_row_layout(
-            weight,
-            scale()?,
-            layout.row_layout,
-            stream,
-        )?,
+        LinearFormat::E4M3BlockFp8(format) => {
+            crate::backend::nn::fp8::dequantize_with_block_geometry(
+                weight,
+                scale()?,
+                layout.row_layout,
+                [format.block_rows, format.block_columns],
+                stream,
+            )?
+        }
         LinearFormat::GgufIQuant { ggml_type, endian } => {
             let shape = layout
                 .shape
