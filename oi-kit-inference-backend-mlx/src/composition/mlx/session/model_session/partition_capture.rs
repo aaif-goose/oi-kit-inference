@@ -39,8 +39,7 @@ pub(in crate::composition::mlx::session) fn generated_creation_bytes(
         .last()
         .copied()
         .ok_or_else(|| CaptureError::Invalid("scalar observation capture".into()))?;
-    let rows = elements(&shape[..shape.len() - 1])?;
-    crate::backend::nn::fp8::projection_input_capture_storage(elements(shape)?, rows, width)
+    crate::backend::nn::fp8::projection_input_capture_storage(elements(shape)?, width)
         .ok_or(CaptureError::Overflow)
 }
 

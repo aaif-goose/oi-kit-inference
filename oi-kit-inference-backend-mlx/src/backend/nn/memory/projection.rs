@@ -3,7 +3,7 @@ use oi_kit_inference_checkpoint::LinearFormat;
 use oi_kit_inference_nn::{mechanism_memory::*, Error, TensorElementType};
 
 use super::{allocation, bytes};
-use crate::backend::nn::{fp8, native_quantization, nvfp4};
+use crate::backend::nn::{native_quantization, nvfp4};
 
 pub(super) fn record(
     result: &mut MechanismMemoryContract,
@@ -243,7 +243,7 @@ pub(super) fn record(
                 "GGUF device selection is unknown (direct Metal vs host row-wise decoding)".into(),
             ),
         },
-        LinearFormat::E4M3BlockFp8(_) => {
+        LinearFormat::E4M3BlockFp8(format) => {
             result.storage.push(allocation(
                 "fp8_activations",
                 bytes(&[rows, input], 1)?,
@@ -252,7 +252,7 @@ pub(super) fn record(
             ));
             result.storage.push(allocation(
                 "fp8_activation_scales",
-                bytes(&[rows, input.div_ceil(fp8::SCALE_BLOCK as u64)], 4)?,
+                bytes(&[rows, input.div_ceil(format.block_columns as u64)], 4)?,
                 MechanismStorageRole::Scratch,
                 StorageRetention::Evaluation,
             ));

@@ -1,6 +1,8 @@
 //! Linear layers, embeddings, and language-model output heads.
 
-use oi_kit_inference_checkpoint::{BlockFp8ScaleEncoding, LinearFormat, WeightQuantization};
+use oi_kit_inference_checkpoint::{
+    BlockFp8Format, BlockFp8ScaleEncoding, LinearFormat, WeightQuantization,
+};
 
 use oi_kit_inference_backend_mlx_macros::PhysicalParameters;
 use safemlx::{
@@ -211,6 +213,7 @@ pub struct PhysicalLinear {
     pub mode: QuantizationMode,
     /// Checkpoint-native GGUF format, when values remain block encoded.
     pub gguf: Option<WeightQuantization>,
+    block_fp8: Option<BlockFp8Format>,
     /// Portable exact-zero input hint; permits no approximate pruning.
     pub exact_zero_inputs: bool,
     /// Applies the NVFP4 global factor after block dequantization.
@@ -300,13 +303,7 @@ impl PhysicalLinear {
                     Dtype::Uint8,
                 )
             }
-            LinearFormat::E4M3BlockFp8(fp8) => {
-                if fp8.block_rows != 128 || fp8.block_columns != 128 {
-                    return Err(Exception::custom(format!(
-                        "MLX block-FP8 kernels require [128, 128] blocks, got [{}, {}]",
-                        fp8.block_rows, fp8.block_columns
-                    )));
-                }
+            LinearFormat::E4M3BlockFp8(_) => {
                 (vec![output_dimensions, input_dimensions], Dtype::Uint8)
             }
         };
@@ -385,6 +382,7 @@ impl PhysicalLinear {
             bits: affine.map_or(0, WeightQuantization::bits),
             mode,
             gguf: quantization.filter(|value| value.gguf_iquant().is_some()),
+            block_fp8: fp8,
             exact_zero_inputs: false,
             nvfp4_outer_factor: false,
             arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
@@ -501,10 +499,14 @@ impl PhysicalLinear {
                 )?,
             }
         } else if let Some(scale) = self.weight_scale_inv.as_ref() {
+            let format = self
+                .block_fp8
+                .ok_or_else(|| Exception::custom("FP8 weight scale has no block format"))?;
             super::fp8::linear_with_input_observer(
                 input,
                 self.weight.as_ref(),
                 scale,
+                [format.block_rows, format.block_columns],
                 stream,
                 observer,
             )?
