@@ -233,6 +233,61 @@ impl VisionConfig {
         exact.validate()?;
         Ok(exact)
     }
+
+    pub(super) fn unified(
+        hidden_size: i32,
+        patch_size: i32,
+        position_embedding_size: i32,
+        rms_norm_eps: f32,
+        published_gguf: bool,
+    ) -> Result<Self, VisionConfigError> {
+        if hidden_size <= 0
+            || patch_size <= 0
+            || position_embedding_size <= 0
+            || !rms_norm_eps.is_finite()
+            || rms_norm_eps <= 0.0
+        {
+            return Err(VisionConfigError::Invalid(
+                "invalid unified Gemma 4 vision geometry".into(),
+            ));
+        }
+        let owner = VisionOwner::Gemma4;
+        let policy = VisionPolicy {
+            hidden_size,
+            intermediate_size: 0,
+            num_hidden_layers: 0,
+            num_attention_heads: 0,
+            num_key_value_heads: 0,
+            head_dim: 0,
+            patch_size,
+            pooling_kernel_size: 1,
+            position_embedding_size,
+            rms_norm_eps,
+            hidden_activation: default_hidden_activation(),
+            input_score_arithmetic: false,
+            standardize: false,
+            use_clipped_linears: false,
+            rope_parameters: None,
+            weight_quantization: None,
+            quantized_weights: None,
+            quantized_weight_configs: None,
+        };
+        let pinned = specs::StaticSpec::unified(&policy, owner.root(), published_gguf)
+            .map_err(vision_declaration_error)?;
+        let config = Self {
+            policy,
+            owner,
+            published_gguf,
+            pinned: pinned.into(),
+            layers: Vec::new().into(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub(crate) fn is_unified(&self) -> bool {
+        self.pinned.patch_norms.is_some()
+    }
     /// Parses a standalone Gemma 4 image configuration and prepares its owners.
     pub fn from_json(bytes: &[u8]) -> Result<Self, VisionConfigError> {
         Ok(serde_json::from_slice(bytes)?)
@@ -265,7 +320,9 @@ impl VisionConfig {
     }
     /// Validates complete geometry, topology and storage-extension references.
     pub fn validate(&self) -> Result<(), VisionConfigError> {
-        self.policy.validate()?;
+        if !self.is_unified() {
+            self.policy.validate()?;
+        }
         let parameters = self
             .logical_parameters()
             .map_err(vision_declaration_error)?;
@@ -303,7 +360,9 @@ impl VisionConfig {
         exact.policy.weight_quantization = default;
         exact.policy.quantized_weights = names;
         exact.policy.quantized_weight_configs = formats;
-        exact.policy.validate()?;
+        if !exact.is_unified() {
+            exact.policy.validate()?;
+        }
         let mut pinned = self.pinned.as_ref().clone();
         pinned
             .project_formats(&exact.policy)
@@ -459,19 +518,82 @@ pub struct VisionInput<'a, T> {
 pub struct PatchEmbedder<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> {
     /// Flattened patch projection.
     pub input_projection: B::Linear,
-    /// Learned table shaped `[2, positions, hidden]`.
+    /// Learned table with one coordinate axis and one position axis.
     pub position_table: Parameter<B::Tensor>,
+    #[parameter(skip)]
+    coordinate_axis: usize,
+    norms: Option<PatchNorms<B::Tensor>>,
+}
+
+#[derive(Debug, Clone, Parameterized)]
+#[parameterized(tensor = "T")]
+struct PatchNorms<T: Tensor> {
+    before_projection: PatchNorm<T>,
+    after_projection: PatchNorm<T>,
+    after_position: PatchNorm<T>,
+}
+
+#[derive(Debug, Clone, Parameterized)]
+#[parameterized(tensor = "T")]
+struct PatchNorm<T: Tensor> {
+    weight: Option<Parameter<T>>,
+    bias: Option<Parameter<T>>,
+    #[parameter(skip)]
+    epsilon: f32,
+}
+
+impl<T: Tensor> PatchNorm<T> {
+    fn new(
+        spec: oi_kit_inference_nn::LayerNormalizationConstructionSpec,
+        context: &T::Context,
+    ) -> Result<Self, Error> {
+        spec.validate()?;
+        Ok(Self {
+            weight: spec
+                .weight
+                .map(|slot| Parameter::unloaded(slot, &[spec.dimensions], context))
+                .transpose()?,
+            bias: spec
+                .bias
+                .map(|slot| Parameter::unloaded(slot, &[spec.dimensions], context))
+                .transpose()?,
+            epsilon: spec.epsilon,
+        })
+    }
+
+    fn forward(&self, input: &T, context: &T::Context) -> Result<T, Error> {
+        T::layer_norm(
+            input,
+            self.weight.as_ref().map(Parameter::as_ref),
+            self.bias.as_ref().map(Parameter::as_ref),
+            self.epsilon,
+            oi_kit_inference_nn::LayerNormalizationArithmetic::Native,
+            context,
+        )
+    }
 }
 
 impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> PatchEmbedder<B> {
     fn new(
         projection: oi_kit_inference_nn::LinearSpec,
         position: specs::PositionSpec,
+        norms: Option<[oi_kit_inference_nn::LayerNormalizationConstructionSpec; 3]>,
+        coordinate_axis: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         Ok(Self {
             input_projection: B::linear(projection, context)?,
             position_table: Parameter::unloaded(position.table, &position.shape, context)?,
+            coordinate_axis,
+            norms: norms
+                .map(|[a, b, c]| {
+                    Ok::<_, Error>(PatchNorms {
+                        before_projection: PatchNorm::new(a, context)?,
+                        after_projection: PatchNorm::new(b, context)?,
+                        after_position: PatchNorm::new(c, context)?,
+                    })
+                })
+                .transpose()?,
         })
     }
 
@@ -486,14 +608,13 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> PatchEmbe
         let y = input
             .position_ids
             .index(&[Index::Full, Index::Full, Index::At(1)], context)?;
-        let x_table = self
-            .position_table
-            .as_ref()
-            .index(&[Index::At(0), Index::Full, Index::Full], context)?;
-        let y_table = self
-            .position_table
-            .as_ref()
-            .index(&[Index::At(1), Index::Full, Index::Full], context)?;
+        let coordinate_table = |axis| {
+            let mut indices = [Index::Full, Index::Full, Index::Full];
+            indices[self.coordinate_axis] = Index::At(axis);
+            self.position_table.as_ref().index(&indices, context)
+        };
+        let x_table = coordinate_table(0)?;
+        let y_table = coordinate_table(1)?;
         let positions = x_table
             .take_axis(&x, 0, context)?
             .add(&y_table.take_axis(&y, 0, context)?, context)?
@@ -507,6 +628,19 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> PatchEmbe
                 )?,
                 context,
             )?;
+        if let Some(norms) = &self.norms {
+            let patches = match self.input_projection.parameter_element_type() {
+                Some(element) => input.patches.cast_float(element, context)?,
+                None => input.patches.clone(),
+            };
+            let patches = norms.before_projection.forward(&patches, context)?;
+            let hidden = self.input_projection.forward(&patches, context)?;
+            let hidden = norms
+                .after_projection
+                .forward(&hidden, context)?
+                .add(&positions, context)?;
+            return norms.after_position.forward(&hidden, context);
+        }
         let patches = input
             .patches
             .subtract(
@@ -758,16 +892,14 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> VisionLay
 /// Prepared rotary and mask values retained across streamed image blocks.
 #[derive(Debug, Clone)]
 pub struct VisionState<T> {
-    key_mask: T,
-    cosine: T,
-    sine: T,
+    attention: Option<[T; 3]>,
     grid_extents: Vec<(i32, i32)>,
 }
 
 impl<T> VisionState<T> {
     /// Returns tensors that must remain live while image blocks are submitted.
-    pub fn retained_values(&self) -> [&T; 3] {
-        [&self.key_mask, &self.cosine, &self.sine]
+    pub fn retained_values(&self) -> impl Iterator<Item = &T> {
+        self.attention.iter().flatten()
     }
 }
 
@@ -780,6 +912,12 @@ impl<T: Tensor> VisionState<T> {
     ) -> Result<Self, Error> {
         config.validate().map_err(Error::invalid_input_source)?;
         validate_input(config, &input)?;
+        if config.is_unified() {
+            return Ok(Self {
+                attention: None,
+                grid_extents: input.grid_extents.to_vec(),
+            });
+        }
         let (cosine, sine) = multi_axis_rotary_embeddings(
             input.position_ids,
             &MultiAxisRotarySpec {
@@ -800,9 +938,7 @@ impl<T: Tensor> VisionState<T> {
             context,
         )?;
         Ok(VisionState {
-            key_mask: input.key_mask.clone(),
-            cosine,
-            sine,
+            attention: Some([input.key_mask.clone(), cosine, sine]),
             grid_extents: input.grid_extents.to_vec(),
         })
     }
@@ -817,14 +953,11 @@ impl<T: Tensor> VisionState<T> {
         hidden: &T,
         context: &T::Context,
     ) -> Result<T, Error> {
-        layer.forward(
-            hidden,
-            &self.key_mask,
-            &self.cosine,
-            &self.sine,
-            epsilon,
-            context,
-        )
+        let [mask, cosine, sine] = self
+            .attention
+            .as_ref()
+            .ok_or_else(|| Error::backend("unified Gemma 4 vision has no attention layers"))?;
+        layer.forward(hidden, mask, cosine, sine, epsilon, context)
     }
     /// Pools request geometry using only the declared optional standardization parameters.
     pub fn finish(
@@ -850,26 +983,29 @@ impl<T: Tensor> VisionState<T> {
             let real_patches = height * width;
             let pooled_height = height / kernel;
             let pooled_width = width / kernel;
-            let item = hidden
-                .index(
-                    &[
-                        Index::Range(batch as i32, batch as i32 + 1),
-                        Index::Range(0, real_patches),
-                        Index::Full,
-                    ],
-                    context,
-                )?
-                .reshape(
-                    &[
-                        1,
-                        pooled_height,
-                        kernel,
-                        pooled_width,
-                        kernel,
-                        config.hidden_size,
-                    ],
-                    context,
-                )?;
+            let item = hidden.index(
+                &[
+                    Index::Range(batch as i32, batch as i32 + 1),
+                    Index::Range(0, real_patches),
+                    Index::Full,
+                ],
+                context,
+            )?;
+            if config.is_unified() {
+                pooled.push(item);
+                continue;
+            }
+            let item = item.reshape(
+                &[
+                    1,
+                    pooled_height,
+                    kernel,
+                    pooled_width,
+                    kernel,
+                    config.hidden_size,
+                ],
+                context,
+            )?;
             // Average each spatial cell as a weighted FP32 product, rounding
             // once to the tower precision before magnitude scaling.
             let item = item
@@ -893,7 +1029,11 @@ impl<T: Tensor> VisionState<T> {
                 context,
             )?);
         }
-        let mut hidden = T::concatenate(&pooled, 1, context)?
+        let pooled = T::concatenate(&pooled, 1, context)?;
+        if config.is_unified() {
+            return Ok(pooled);
+        }
+        let mut hidden = pooled
             .cast_float(element, context)?
             .cast_float(TensorElementType::F32, context)?
             .multiply_scalar((config.hidden_size as f32).sqrt(), context)?;
@@ -933,7 +1073,13 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> VisionSta
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         let spec = config.pinned(root)?.clone();
-        let patch_embedder = PatchEmbedder::new(spec.patch, spec.position, context)?;
+        let patch_embedder = PatchEmbedder::new(
+            spec.patch,
+            spec.position,
+            spec.patch_norms,
+            usize::from(config.is_unified() && !config.published_gguf),
+            context,
+        )?;
         let (standardization_bias, standardization_scale) = match spec.standardization {
             Some(spec) => (
                 Some(Parameter::unloaded(spec.bias, &[spec.dimensions], context)?),

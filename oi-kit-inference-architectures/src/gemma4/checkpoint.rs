@@ -23,6 +23,14 @@ use oi_kit_inference_checkpoint::{
 use super::{FamilyConfig, FeedForwardPolicy, ModelArgs};
 
 const RELEASED_LAYER_ROOT: &str = "model.language_model.layers";
+mod compressed_nvfp4;
+
+pub(crate) fn resolve_compressed_nvfp4(
+    family: &FamilyConfig,
+    source: &serde_json::Value,
+) -> Result<Option<FamilyConfig>, String> {
+    compressed_nvfp4::resolve(family, source)
+}
 
 /// Derives a Gemma 4 family configuration whose text and aligned media
 /// matrix formats reflect load-time quantization.
@@ -65,6 +73,36 @@ pub fn with_checkpoint_formats(
     )
 }
 
+pub(crate) fn with_gguf_routed_formats(
+    family: &FamilyConfig,
+    checkpoint: &oi_kit_inference_gguf::Checkpoint,
+) -> Result<FamilyConfig, String> {
+    let names = TextGgufNames::new(
+        &family.text,
+        family.pinned(),
+        family.blocks(),
+        family.dense_scopes(),
+        family.attention_scopes(),
+        family.routed_scopes(),
+    )?;
+    let formats = checkpoint
+        .tensors()
+        .filter_map(|tensor| {
+            if !tensor.is_mxfp4() {
+                return None;
+            }
+            let name = names.translate_family(&tensor.descriptor().name);
+            name.contains(".experts.switch_glu.")
+                .then_some((name, WeightQuantization::MxFp4))
+        })
+        .collect::<HashMap<_, _>>();
+    if formats.is_empty() {
+        Ok(family.clone())
+    } else {
+        with_checkpoint_formats(family, formats)
+    }
+}
+
 pub(crate) fn with_matrix_formats(
     config: &FamilyConfig,
     formats: HashMap<String, oi_kit_inference_checkpoint::LinearFormat>,
@@ -79,12 +117,16 @@ pub(crate) fn with_matrix_formats(
             if matches!(
                 encoding,
                 oi_kit_inference_checkpoint::LinearFormat::GgufIQuant { .. }
+                    | oi_kit_inference_checkpoint::LinearFormat::E4M3BlockFp8(_)
             ) {
                 packed.insert(name, encoding);
             }
             continue;
         };
-        if name.starts_with("model.vision_tower.") || name.starts_with("model.embed_vision.") {
+        if name.starts_with("model.vision_tower.")
+            || name.starts_with("model.vision_embedder.")
+            || name.starts_with("model.embed_vision.")
+        {
             vision.insert(name.clone(), format);
             if name.starts_with("model.embed_vision.") {
                 text.insert(name, format);
@@ -101,7 +143,7 @@ pub(crate) fn with_matrix_formats(
     target.text.weight_quantization = None;
     target.text.quantized_weights = None;
     target.text.quantized_weight_configs = (!text.is_empty()).then_some(text);
-    target.text.packed_linear_formats = packed;
+    target.text.explicit_linear_formats = packed;
     if let Some(config) = target.vision.as_mut() {
         *config = config
             .with_formats(None, None, (!vision.is_empty()).then_some(vision))
@@ -431,7 +473,15 @@ pub(crate) fn shared_safetensors_plan(
     // file retains otherwise unused key/value projection parameters.
     for (layer, attention) in attention_scopes.iter().enumerate() {
         if attention.key.is_none() {
-            for suffix in ["k_proj.weight", "v_proj.weight", "k_norm.weight"] {
+            for suffix in [
+                "k_proj.weight",
+                "k_proj.scales",
+                "k_proj.biases",
+                "v_proj.weight",
+                "v_proj.scales",
+                "v_proj.biases",
+                "k_norm.weight",
+            ] {
                 let name = format!("{}.self_attn.{suffix}", released_layer_path(layer));
                 policy
                     .explicitly_allowed_keys
@@ -444,9 +494,12 @@ pub(crate) fn shared_safetensors_plan(
     policy.allowed_prefixes.extend([
         "multi_modal_projector.".into(),
         "model.multi_modal_projector.".into(),
-        "model.vision_embedder.".into(),
-        "vision_embedder.".into(),
     ]);
+    if vision.is_none_or(|vision| !vision.is_unified()) {
+        policy
+            .allowed_prefixes
+            .extend(["model.vision_embedder.".into(), "vision_embedder.".into()]);
+    }
     // A text-only conversion may keep the media-to-text projections of the
     // towers it dropped; with no encoder declared they are dead weight, not an
     // unexpected tensor.
@@ -474,6 +527,7 @@ fn mlx_vlm_physical_name(name: &str) -> Option<String> {
         ("model.language_model.", "language_model.model."),
         ("lm_head.", "language_model.lm_head."),
         ("model.vision_tower.", "vision_tower."),
+        ("model.vision_embedder.", "vision_embedder."),
         ("model.embed_vision.", "embed_vision."),
         ("model.audio_tower.", "audio_tower."),
         ("model.embed_audio.", "embed_audio."),
@@ -483,6 +537,77 @@ fn mlx_vlm_physical_name(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Resolves dense projections retained alongside packed matrices in MLX checkpoints.
+pub(crate) fn resolve_mlx_dense_projections(
+    config: &FamilyConfig,
+    catalog: &oi_kit_inference_core::checkpoint::TensorCatalog,
+) -> Result<Option<FamilyConfig>, String> {
+    use oi_kit_inference_checkpoint::LinearFormat;
+    use oi_kit_inference_core::checkpoint::TensorDtype;
+    use oi_kit_inference_nn::DeclareLogicalParameters;
+
+    fn tower_formats(
+        tower: &impl DeclareLogicalParameters,
+    ) -> Result<HashMap<String, WeightQuantization>, String> {
+        Ok(tower
+            .logical_parameters()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter_map(|parameter| {
+                let format = parameter.linear_format?.encoding().weight_quantization()?;
+                Some((parameter.parameter.id.as_str().to_owned(), format))
+            })
+            .collect())
+    }
+
+    const SOURCE: &str = "language_model.model.per_layer_model_projection.weight";
+    let target = super::config::canonical_weight_name(SOURCE);
+    let is_dense = |name: &str| {
+        catalog.get(name).is_some_and(|tensor| {
+            matches!(
+                tensor.dtype,
+                TensorDtype::Bf16 | TensorDtype::F16 | TensorDtype::F32
+            )
+        })
+    };
+    let layer_input_dense = config.text.hidden_size_per_layer_input > 0
+        && config.text.linear_format_for(&target) != LinearFormat::Dense
+        && is_dense(SOURCE);
+    let dense_projector = |kind| {
+        config.projector(kind).is_some_and(|spec| {
+            spec.projection.format.encoding() != LinearFormat::Dense
+                && mlx_vlm_physical_name(spec.projection.weight.id.as_str())
+                    .is_some_and(|name| is_dense(&name))
+        })
+    };
+    let vision_dense = dense_projector(super::media::ProjectionKind::Vision);
+    let audio_dense = dense_projector(super::media::ProjectionKind::Audio);
+    if !layer_input_dense && !vision_dense && !audio_dense {
+        return Ok(None);
+    }
+    let mut policy = config.policy().clone();
+    if layer_input_dense {
+        policy
+            .text
+            .explicit_linear_formats
+            .insert(target, LinearFormat::Dense);
+    }
+    if let Some(tower) = policy.vision.as_mut().filter(|_| vision_dense) {
+        *tower = tower
+            .with_formats(None, None, Some(tower_formats(tower)?))
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some(tower) = policy.audio.as_mut().filter(|_| audio_dense) {
+        *tower = tower
+            .with_formats(None, None, Some(tower_formats(tower)?))
+            .map_err(|error| error.to_string())?;
+    }
+    config
+        .project_storage(policy)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 /// Exact optional audio bias presence across admitted primary and companion sources.
@@ -537,6 +662,12 @@ pub fn mmproj_gguf_plan(family: &FamilyConfig) -> Result<GgufCheckpointPlan, Str
     mmproj_gguf_layout(family, false, false).map(|(plan, _)| plan)
 }
 
+/// Physical names and tensor geometry emitted by the published Gemma 4 projector converter.
+pub fn published_mmproj_gguf_plan(family: &FamilyConfig) -> Result<GgufCheckpointPlan, String> {
+    mmproj_gguf_layout(family, family.vision.is_some(), family.audio.is_some())
+        .map(|(plan, _)| plan)
+}
+
 pub(crate) fn mmproj_gguf_layout(
     family: &FamilyConfig,
     published_vision: bool,
@@ -569,7 +700,12 @@ pub(crate) fn mmproj_gguf_layout(
             })?;
             if shape.is_empty() {
                 shape = vec![1];
-            } else if key == "v.patch_embd.weight" {
+            } else if key == "v.patch_embd.weight"
+                && family
+                    .vision
+                    .as_ref()
+                    .is_some_and(|vision| !vision.is_unified())
+            {
                 let patch = family
                     .vision
                     .as_ref()
@@ -584,12 +720,22 @@ pub(crate) fn mmproj_gguf_layout(
             alternate_shapes.clear();
         }
         names.insert(key.clone(), tensor.key);
-        let mut constraint = GgufTensorConstraint::required(
-            key,
-            shape,
-            GgufTypeConstraint::OperationClass(TensorOperation::Dense),
-        )
-        .with_alternate_shapes(alternate_shapes);
+        let encoding = if published
+            && shape.len() >= 2
+            && shape.last().is_some_and(|axis| axis.is_multiple_of(32))
+        {
+            use oi_kit_inference_gguf::GgmlType;
+            GgufTypeConstraint::OneOf(vec![
+                GgmlType::F32,
+                GgmlType::F16,
+                GgmlType::Bf16,
+                GgmlType::Q8_0,
+            ])
+        } else {
+            GgufTypeConstraint::OperationClass(TensorOperation::Dense)
+        };
+        let mut constraint = GgufTensorConstraint::required(key, shape, encoding)
+            .with_alternate_shapes(alternate_shapes);
         constraint.element_count = tensor.element_count;
         if tensor.requirement == TensorRequirement::Optional {
             constraint.requirement = TensorRequirement::Optional;
@@ -609,6 +755,19 @@ pub(crate) fn mmproj_gguf_layout(
     .map_err(|error| error.to_string())
 }
 
+pub(crate) fn prepared_mmproj_gguf(
+    projector: &oi_kit_inference_gguf::Checkpoint,
+) -> Result<oi_kit_inference_gguf::Checkpoint, oi_kit_inference_gguf::Error> {
+    use oi_kit_inference_gguf::{GgmlType, QuantizedTensorRepresentation};
+    projector.clone().into_tensor_representation(
+        projector
+            .tensors()
+            .filter(|tensor| tensor.descriptor().ggml_type == GgmlType::Q8_0)
+            .map(|tensor| tensor.descriptor().name.clone()),
+        QuantizedTensorRepresentation::DecodedF32,
+    )
+}
+
 fn published_projector_name(name: &str) -> Option<String> {
     let direct = match name {
         "audio_tower.output_proj.weight" => "a.pre_encode.out.weight",
@@ -619,6 +778,7 @@ fn published_projector_name(name: &str) -> Option<String> {
         "embed_audio.embedding_projection.weight" => "mm.a.input_projection.weight",
         "embed_vision.embedding_projection.weight" => "mm.input_projection.weight",
         "vision_tower.patch_embedder.input_proj.weight" => "v.patch_embd.weight",
+        "vision_tower.patch_embedder.input_proj.bias" => "v.patch_embd.bias",
         "vision_tower.patch_embedder.position_embedding_table" => "v.position_embd.weight",
         "vision_tower.std_bias" => "v.std_bias",
         "vision_tower.std_scale" => "v.std_scale",
@@ -626,6 +786,9 @@ fn published_projector_name(name: &str) -> Option<String> {
     };
     if !direct.is_empty() {
         return Some(direct.into());
+    }
+    if let Some(slot) = name.strip_prefix("vision_tower.patch_embedder.patch_norm.") {
+        return Some(format!("v.patch_norm.{slot}"));
     }
     if let Some(rest) = name.strip_prefix("audio_tower.subsample_conv_projection.layer") {
         let (index, slot) = rest.split_once('.')?;
@@ -755,13 +918,21 @@ fn add_safetensors_layer(
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    add_safetensors_block(layer, &spec, &released_layer_path(layer), common, groups)
+    add_safetensors_block(
+        layer,
+        &spec,
+        &released_layer_path(layer),
+        args.compressed_nvfp4,
+        common,
+        groups,
+    )
 }
 
 pub(crate) fn add_safetensors_block(
     layer: usize,
     spec: &super::text::specs::DecoderBlockSpec,
     released: &str,
+    compressed: bool,
     common: &mut Vec<SafetensorsTensorConstraint>,
     groups: &mut Vec<AlternativeLayoutGroup<SafetensorsTensorConstraint>>,
 ) -> Result<(), String> {
@@ -783,22 +954,37 @@ pub(crate) fn add_safetensors_block(
             .ok_or("Gemma ordinary extension references another invocation")?;
         let source = format!("{released}.{local}");
         if parameter.role == oi_kit_inference_nn::LogicalParameterRole::LinearWeight {
-            add_text_matrix(
-                parameter
-                    .linear_format
-                    .ok_or("matrix slot has no declared encoding")?
-                    .encoding(),
-                common,
-                &source,
-                target,
-                parameter.shape,
-            )?;
+            use oi_kit_inference_checkpoint::LinearFormat;
+            let format = parameter
+                .linear_format
+                .ok_or("matrix slot has no declared encoding")?
+                .encoding();
+            match format {
+                LinearFormat::E4M3BlockFp8(_) if compressed => {
+                    common.extend(compressed_nvfp4::attention_constraints(
+                        &source,
+                        target,
+                        parameter.shape,
+                        format,
+                    )?)
+                }
+                LinearFormat::NvFp4 if compressed => {
+                    common.extend(compressed_nvfp4::weight_constraints(
+                        compressed_nvfp4::stem(&source)?,
+                        &parameter.shape,
+                    )?)
+                }
+                _ => add_text_matrix(format, common, &source, target, parameter.shape)?,
+            }
         } else {
             common.push(safe_alias(source, target, parameter.shape));
         }
     }
     if let Some(routed) = &spec.routed {
-        add_safetensors_experts(routed, released, &canonical, common, groups)?;
+        add_safetensors_experts(routed, released, &canonical, compressed, common, groups)?;
+    }
+    if compressed {
+        common.extend(compressed_nvfp4::kv_cache_constraints(released));
     }
     Ok(())
 }
@@ -807,6 +993,7 @@ fn add_safetensors_experts(
     declaration: &super::text::routed::Declaration,
     released: &str,
     canonical: &str,
+    compressed: bool,
     common: &mut Vec<SafetensorsTensorConstraint>,
     groups: &mut Vec<AlternativeLayoutGroup<SafetensorsTensorConstraint>>,
 ) -> Result<(), String> {
@@ -858,6 +1045,21 @@ fn add_safetensors_experts(
         .as_str()
         .strip_suffix(".gate_up_proj")
         .ok_or("unresolved Gemma expert source root")?;
+    if compressed {
+        for expert in 0..source.group_count() {
+            for (slot, shape) in [
+                ("gate_proj", &split_shape),
+                ("up_proj", &split_shape),
+                ("down_proj", &down_shape),
+            ] {
+                common.extend(compressed_nvfp4::weight_constraints(
+                    &format!("{released}.experts.{expert}.{slot}"),
+                    &shape[1..],
+                )?);
+            }
+        }
+        return Ok(());
+    }
     let mut split = Vec::new();
     let split_gate = format!("{released_root}.gate_proj.weight");
     let split_up = format!("{released_root}.up_proj.weight");
@@ -870,18 +1072,34 @@ fn add_safetensors_experts(
     {
         add_text_matrix(format, &mut split, source, &target, split_shape.clone())?;
     }
-    let fused = format!("{released_root}.gate_up_proj.weight");
-    let mut packed = Vec::new();
-    add_text_matrix(
-        gate_up
+    let add_packed_bank = |slot: &str,
+                           parameter: &oi_kit_inference_nn::LogicalParameterDeclaration<'_>,
+                           shape: Vec<usize>,
+                           output: &mut Vec<SafetensorsTensorConstraint>|
+     -> Result<(), String> {
+        let source = format!("{released_root}.{slot}.weight");
+        let format = parameter
             .linear_format
             .ok_or("expert bank has no declared encoding")?
-            .encoding(),
-        &mut packed,
-        &fused,
-        gate_up.parameter.id.as_str(),
-        fused_shape,
-    )?;
+            .encoding();
+        let first = output.len();
+        add_text_matrix(
+            format,
+            output,
+            &source,
+            parameter.parameter.id.as_str(),
+            shape,
+        )?;
+        if format == oi_kit_inference_checkpoint::LinearFormat::Dense {
+            output[first]
+                .aliases
+                .push(publisher_expert_name(released, slot));
+        }
+        Ok(())
+    };
+    let fused = format!("{released_root}.gate_up_proj.weight");
+    let mut packed = Vec::new();
+    add_packed_bank("gate_up_proj", gate_up, fused_shape, &mut packed)?;
     groups.push(AlternativeLayoutGroup {
         id: format!("{canonical_root} gate/up storage"),
         required: true,
@@ -898,15 +1116,7 @@ fn add_safetensors_experts(
             },
         ],
     });
-    add_text_matrix(
-        down.linear_format
-            .ok_or("expert bank has no declared encoding")?
-            .encoding(),
-        common,
-        &format!("{released_root}.down_proj.weight"),
-        down.parameter.id.as_str(),
-        down_shape,
-    )?;
+    add_packed_bank("down_proj", down, down_shape, common)?;
     Ok(())
 }
 
@@ -942,7 +1152,9 @@ fn add_safetensors_vision(
         vision_root,
         spec.logical_parameters().map_err(|e| e.to_string())?,
     )?;
-    for layer in 0..dimension(config.num_hidden_layers, "vision layer count")? {
+    for layer in 0..usize::try_from(config.num_hidden_layers)
+        .map_err(|_| "invalid Gemma 4 vision layer count")?
+    {
         let spec = config
             .layer(layer, vision_root)
             .map_err(|e| e.to_string())?;
@@ -979,7 +1191,9 @@ fn add_safetensors_audio(
     output: &mut Vec<SafetensorsTensorConstraint>,
 ) -> Result<(), String> {
     use oi_kit_inference_nn::DeclareLogicalParameters;
-    let pinned = config.pinned();
+    let Some(pinned) = config.pinned() else {
+        return Ok(());
+    };
     add_audio_parameters(
         output,
         pinned.logical_parameters().map_err(|e| e.to_string())?,
@@ -1015,8 +1229,8 @@ fn audio_convolution_layouts(
 ) -> impl Iterator<Item = (&str, Vec<usize>, &'static [usize])> {
     config
         .pinned()
-        .subsampling
-        .iter()
+        .into_iter()
+        .flat_map(|spec| &spec.subsampling)
         .map(|spec| {
             (
                 spec.weight.id.as_str(),
@@ -1190,13 +1404,6 @@ fn safe_alias(
 
 fn safe(name: impl Into<String>, shape: Vec<usize>) -> SafetensorsTensorConstraint {
     SafetensorsTensorConstraint::required(name, shape, StoredDtypeConstraint::Floating)
-}
-
-fn dimension(value: i32, name: &str) -> Result<usize, String> {
-    usize::try_from(value)
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| format!("Gemma 4 {name} must be positive, got {value}"))
 }
 
 // Bias ownership follows the same projection schedule as the executable.
@@ -1888,22 +2095,63 @@ pub fn expert_recipes<C: RecipeCatalog + ?Sized>(
         .routed(layer)
         .map_err(|e| e.to_string())?
         .ok_or("layer has no routed source")?;
-    expert_recipes_for_declaration(catalog, declaration)
+    expert_recipes_for_declaration(catalog, declaration, layer, config.text.compressed_nvfp4)
+}
+
+fn publisher_expert_name(layer: &str, slot: &str) -> String {
+    format!("{layer}.experts.{slot}")
+}
+
+pub(crate) fn canonical_safetensors_expert_weight(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".weight")?;
+    [
+        ".experts.switch_glu.gate_up_proj",
+        ".experts.switch_glu.down_proj",
+    ]
+    .iter()
+    .any(|suffix| stem.ends_with(suffix))
+    .then_some(stem)
 }
 
 fn expert_recipes_for_declaration<C: RecipeCatalog + ?Sized>(
     catalog: &C,
     declaration: &super::text::routed::Declaration,
+    layer: usize,
+    compressed: bool,
 ) -> Result<GatedProductExpertRecipes, String> {
+    let released = released_layer_path(layer);
     let source = |base: &str| {
-        if catalog.tensor_metadata(base).is_ok() {
-            base.to_owned()
-        } else {
-            format!("{base}.weight")
-        }
+        let weighted = format!("{base}.weight");
+        let slot = base.rsplit('.').next().expect("expert source has a slot");
+        let publisher = publisher_expert_name(&released, slot);
+        let released = format!("{released}.experts.switch_glu.{slot}.weight");
+        [
+            base.to_owned(),
+            weighted.clone(),
+            publisher,
+            released.clone(),
+            format!("model.layers.{layer}.experts.switch_glu.{slot}.weight"),
+        ]
+        .into_iter()
+        .chain(mlx_vlm_physical_name(&released))
+        .find(|name| catalog.tensor_metadata(name).is_ok())
+        .unwrap_or(weighted)
     };
-    let names = expert_layout_names(declaration, source)?;
-    resolve_gated_product_expert_recipes(catalog, &names).map_err(|error| error.to_string())
+    let mut names = expert_layout_names(declaration, source)?;
+    if compressed {
+        names.independent = (0..declaration.routed.experts.group_count())
+            .map(|expert| {
+                let root = format!("{released}.experts.{expert}");
+                oi_kit_inference_checkpoint::expert::IndependentGatedProductExpertNames {
+                    gate: format!("{root}.gate_proj.weight_packed"),
+                    up: format!("{root}.up_proj.weight_packed"),
+                    down: format!("{root}.down_proj.weight_packed"),
+                }
+            })
+            .collect();
+    }
+    resolve_gated_product_expert_recipes(catalog, &names)
+        .map_err(|error| format!("Gemma 4 layer {layer} expert sources {names:?}: {error}"))
 }
 
 pub(super) fn expert_layout_names(
@@ -1965,15 +2213,28 @@ pub fn unit_recipes<C: RecipeCatalog + ?Sized>(
             "Gemma 4 execution ordinal {ordinal} is outside its architecture layout"
         ));
     }
+    let mut recipes = if family.text.compressed_nvfp4 {
+        let mut recipes = compressed_nvfp4::dense_recipes(&family.dense_scopes()[layer], layer)?;
+        recipes.extend(compressed_nvfp4::attention_recipes(
+            &family.attention_scopes()[layer],
+        )?);
+        recipes
+    } else {
+        BTreeMap::new()
+    };
     if family
         .text
         .layer_policy(layer)
-        .is_none_or(|policy| policy.feed_forward != FeedForwardPolicy::DenseWithSparseMoe)
+        .is_some_and(|policy| policy.feed_forward == FeedForwardPolicy::DenseWithSparseMoe)
     {
-        return Ok(BTreeMap::new());
+        let resolved = expert_recipes(catalog, family, layer)?;
+        recipes.extend(
+            oi_kit_inference_checkpoint::expert::gated_product_materialization_recipes(
+                catalog, &resolved,
+            )?,
+        );
     }
-    let resolved = expert_recipes(catalog, family, layer)?;
-    oi_kit_inference_checkpoint::expert::gated_product_materialization_recipes(catalog, &resolved)
+    Ok(recipes)
 }
 
 /// Builds the complete architecture-owned schedule for independently resident experts.
@@ -1992,7 +2253,7 @@ pub fn expert_residency_catalog<C: RecipeCatalog + ?Sized>(
     let owner_group = oi_kit_inference_runtime::ExecutionGroupId::new(super::TEXT_EXECUTION_GROUP)
         .map_err(|error| error.to_string())?;
     let banks = config.routed_layers().map(|(layer, declaration)| {
-        expert_recipes_for_declaration(catalog, declaration)
+        expert_recipes_for_declaration(catalog, declaration, layer, config.text.compressed_nvfp4)
             .map(|recipes| (layer, released_layer_path(layer), recipes))
     });
     crate::expert_residency::gated_product_residency_catalog(

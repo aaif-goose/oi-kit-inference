@@ -4,6 +4,59 @@ use oi_kit_inference_checkpoint::schema::{
 
 use super::FamilyConfig;
 
+/// Applies the per-module MLX encodings declared by a released SafeTensors catalog.
+pub(crate) fn resolve_safetensors_formats(
+    config: &FamilyConfig,
+    source: &serde_json::Value,
+    catalog: &impl oi_kit_inference_checkpoint::validation::SafetensorsCatalog,
+) -> Result<Option<FamilyConfig>, String> {
+    use oi_kit_inference_checkpoint::WeightQuantization;
+
+    let quantization = match (
+        source.get("quantization"),
+        source.get("quantization_config"),
+    ) {
+        (Some(first), Some(second)) if first != second => {
+            return Err("DiffusionGemma quantization declarations disagree".into());
+        }
+        (Some(value), _) | (_, Some(value)) => value,
+        _ => return Ok(None),
+    };
+    let default: WeightQuantization =
+        serde_json::from_value(quantization.clone()).map_err(|error| error.to_string())?;
+    let mut formats = std::collections::HashMap::new();
+    for key in catalog.keys() {
+        let Some(module) = key.strip_suffix(".scales") else {
+            continue;
+        };
+        let weight = format!("{module}.weight");
+        catalog.metadata(&weight)?;
+        let mut format = quantization
+            .get(module)
+            .map_or(Ok(default), |override_value| {
+                serde_json::from_value(override_value.clone()).map_err(|error| error.to_string())
+            })?;
+        if format == WeightQuantization::NvFp4
+            && catalog.metadata(&format!("{module}.global_scale")).is_err()
+        {
+            format = WeightQuantization::NvFp4Block;
+        }
+        let canonical = canonical_safetensors_target(&physical_name(&weight));
+        if formats.insert(canonical.clone(), format).is_some() {
+            return Err(format!(
+                "multiple DiffusionGemma matrices resolve to {canonical:?}"
+            ));
+        }
+    }
+    if formats.is_empty() {
+        return Err("DiffusionGemma MLX quantization declares no encoded matrices".into());
+    }
+    config
+        .with_checkpoint_formats(formats)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
 /// Resolves admitted physical or canonical routed tensors into the shared bank's
 /// logical projections. No parameter replication is introduced by invocation.
 pub fn expert_recipes<C: oi_kit_inference_checkpoint::recipe::RecipeCatalog + ?Sized>(
@@ -157,9 +210,6 @@ fn physical_name(name: &str) -> String {
     }
     if name.contains(".experts.switch_glu.") {
         name = name.replace(".experts.switch_glu.", ".experts.");
-        if let Some(key) = name.strip_suffix(".weight") {
-            name = key.to_owned();
-        }
     }
     name
 }
@@ -172,6 +222,11 @@ fn map_constraint(tensor: &mut SafetensorsTensorConstraint) {
         .map(|name| physical_name(name))
         .filter(|name| name != &tensor.key)
         .collect();
+    if tensor.key.starts_with("model.encoder.vision_tower.")
+        || tensor.key.starts_with("model.encoder.embed_vision.")
+    {
+        tensor.aliases.push(tensor.key["model.".len()..].to_owned());
+    }
     if let Some(companion) = &mut tensor.linear_companion {
         companion.primary = physical_name(&companion.primary);
     }
@@ -258,7 +313,6 @@ pub fn gguf_plan(
 ) -> Result<oi_kit_inference_checkpoint::schema::GgufCheckpointPlan, String> {
     use oi_kit_inference_checkpoint::schema::{
         GgufCheckpointPlan, GgufTensorConstraint, GgufTypeConstraint, TensorOperation,
-        TensorRequirement,
     };
     let mut shared = crate::gemma4::checkpoint::shared_gguf_plan(
         &config.text,
@@ -298,17 +352,6 @@ pub fn gguf_plan(
             ),
         ));
     }
-    let full_head = config
-        .text
-        .layer_schedule
-        .iter()
-        .map(|policy| policy.head_dim.get() as usize)
-        .max()
-        .ok_or("empty diffusion rotary schedule")?;
-    let mut frequencies = vector("rope_freqs.weight".into(), vec![full_head / 2]);
-    frequencies.requirement = TensorRequirement::Optional;
-    frequencies.role = oi_kit_inference_checkpoint::schema::TensorRole::ArtifactMetadata;
-    shared.common_tensors.push(frequencies);
     GgufCheckpointPlan::new(
         "DiffusionGemma GGUF",
         shared.common_tensors,
@@ -425,11 +468,14 @@ impl GgufNames {
 
 /// Exact canonical targets of released shared routed projections and companions.
 pub fn canonical_safetensors_target(name: &str) -> String {
-    let mut name = if name.contains(".experts.") && !name.contains(".experts.switch_glu.") {
-        name.replace(".experts.", ".experts.switch_glu.")
-    } else {
-        name.to_owned()
-    };
+    let mut name =
+        if name.starts_with("encoder.vision_tower.") || name.starts_with("encoder.embed_vision.") {
+            format!("model.{name}")
+        } else if name.contains(".experts.") && !name.contains(".experts.switch_glu.") {
+            name.replace(".experts.", ".experts.switch_glu.")
+        } else {
+            name.to_owned()
+        };
     if name.contains(".experts.switch_glu.") {
         if let Some(prefix) = name.strip_suffix(".weight") {
             name = prefix.to_owned();

@@ -436,7 +436,7 @@ struct AssistantSource {
     block_size: usize,
     text_config: serde_json::Value,
     #[serde(default)]
-    quantization: Option<WeightQuantization>,
+    quantization: Option<serde_json::Value>,
 }
 
 const ASSISTANT_MODEL_TYPE: &str = "gemma4_assistant";
@@ -485,12 +485,16 @@ impl AssistantConfig {
     /// Parses and validates a released assistant configuration.
     pub fn from_json(bytes: &[u8]) -> Result<Self, AssistantConfigError> {
         let source: AssistantSource = serde_json::from_slice(bytes)?;
-        if source.model_type != ASSISTANT_MODEL_TYPE {
-            return Err(AssistantConfigError::Invalid(format!(
-                "unsupported Gemma 4 assistant model_type {:?}",
-                source.model_type
-            )));
-        }
+        let expected_text = match source.model_type.as_str() {
+            ASSISTANT_MODEL_TYPE => ASSISTANT_TEXT_MODEL_TYPE,
+            "gemma4_unified_assistant" => "gemma4_unified_text",
+            _ => {
+                return Err(AssistantConfigError::Invalid(format!(
+                    "unsupported Gemma 4 assistant model_type {:?}",
+                    source.model_type
+                )))
+            }
+        };
         let mut text_value = source.text_config;
         let object = text_value.as_object_mut().ok_or_else(|| {
             AssistantConfigError::Invalid("assistant text_config must be an object".into())
@@ -503,7 +507,7 @@ impl AssistantConfig {
                     "Gemma 4 assistant text_config is missing string model_type".into(),
                 )
             })?;
-        if text_model_type != ASSISTANT_TEXT_MODEL_TYPE {
+        if text_model_type != expected_text {
             return Err(AssistantConfigError::Invalid(format!(
                 "unsupported Gemma 4 assistant text_config.model_type {text_model_type:?}"
             )));
@@ -514,8 +518,13 @@ impl AssistantConfig {
         );
         let mut text_config = ModelArgs::from_assistant_hf_json(&serde_json::to_vec(&text_value)?)?;
         text_config.tie_word_embeddings = source.tie_word_embeddings;
-        if source.quantization.is_some() {
-            text_config.weight_quantization = source.quantization;
+        let quantization = source
+            .quantization
+            .map(super::family::mlx_quantization)
+            .map(serde_json::from_value)
+            .transpose()?;
+        if quantization.is_some() {
+            text_config.weight_quantization = quantization;
             text_config.quantized_weights = None;
             text_config.quantized_weight_configs = None;
         }
@@ -528,7 +537,7 @@ impl AssistantConfig {
             tie_word_embeddings: source.tie_word_embeddings,
             block_size: source.block_size,
             text_config,
-            quantization: source.quantization,
+            quantization,
         };
         config.validate()?;
         Ok(config)
@@ -596,15 +605,13 @@ impl AssistantConfig {
             ));
         }
         if self.use_ordered_embeddings
-            && (self.quantization.is_some()
-                || self.num_centroids <= 0
+            && (self.num_centroids <= 0
                 || self.centroid_intermediate_top_k <= 0
                 || self.centroid_intermediate_top_k > self.num_centroids
                 || self.text_config.vocab_size % self.num_centroids != 0)
         {
             return Err(AssistantConfigError::Invalid(
-                "ordered Gemma 4 assistant embeddings require dense weights and integral centroid groups"
-                    .into(),
+                "ordered Gemma 4 assistant embeddings require integral centroid groups".into(),
             ));
         }
         if self
@@ -668,13 +675,8 @@ impl AssistantConfig {
 
         let mut target_publisher_layers = Vec::with_capacity(self.text_config.num_hidden_layers());
         for (assistant_layer, draft_policy) in self.text_config.layer_schedule.iter().enumerate() {
-            let Some((target_layer, target_policy)) = target
-                .layer_schedule
-                .iter()
-                .enumerate()
-                .find(|(_, policy)| {
-                    policy.attention == draft_policy.attention && policy.key_value.publishes_state()
-                })
+            let Some((target_layer, target_policy)) =
+                target.assistant_attention_owner(draft_policy.attention)
             else {
                 return Err(AssistantCompatibilityError::MissingPublisher {
                     assistant_layer,
@@ -719,15 +721,7 @@ pub fn assistant_safetensors_plan(
     }
     for parameter in static_slots {
         let name = parameter.parameter.id.as_str();
-        let dense_centroids = matches!(&definition.static_parameters.vocabulary,
-            Vocabulary::Ordered(spec) if spec.centroids.weight.id == parameter.parameter.id);
-        if dense_centroids {
-            common.push(SafetensorsTensorConstraint::required(
-                name,
-                parameter.shape,
-                StoredDtypeConstraint::Floating,
-            ));
-        } else if let Some(format) = parameter.linear_format {
+        if let Some(format) = parameter.linear_format {
             common.extend(
                 matrix_for_linear_format(
                     name,
@@ -757,6 +751,7 @@ pub fn assistant_safetensors_plan(
             layer,
             block,
             &format!("model.language_model.layers.{layer}"),
+            false,
             &mut common,
             &mut groups,
         )?;
@@ -958,7 +953,8 @@ pub struct AssistantOutput<T> {
 struct MaskedHead<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> {
     centroids: B::Linear,
     token_ordering: Parameter<B::Tensor>,
-    output_weight: Parameter<B::Tensor>,
+    output_weight: Option<Parameter<B::Tensor>>,
+    packed_output: Option<B::Embedding>,
     #[parameter(skip)]
     top_k: i32,
 }
@@ -970,6 +966,8 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> MaskedHea
         gguf: bool,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
+        let table = &spec.table;
+        let dense = table.format.encoding() == oi_kit_inference_checkpoint::LinearFormat::Dense;
         Ok(Self {
             centroids: B::linear(spec.centroids.clone(), context)?,
             token_ordering: if gguf {
@@ -985,11 +983,18 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> MaskedHea
                     context,
                 )?
             },
-            output_weight: Parameter::unloaded(
-                spec.table.weight.clone(),
-                &[spec.table.vocabulary, spec.table.dimensions],
-                context,
-            )?,
+            output_weight: dense
+                .then(|| {
+                    Parameter::unloaded(
+                        table.weight.clone(),
+                        &[table.vocabulary, table.dimensions],
+                        context,
+                    )
+                })
+                .transpose()?,
+            packed_output: (!dense)
+                .then(|| B::embedding(table.clone(), context))
+                .transpose()?,
             top_k,
         })
     }
@@ -1000,10 +1005,52 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> MaskedHea
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
         let centroid_logits = self.centroids.forward(hidden, context)?;
+        if let Some(embedding) = &mut self.packed_output {
+            let batch = hidden.dim(0);
+            let tokens = hidden.dim(1);
+            let width = hidden.dim(2);
+            let vocabulary = self.token_ordering.as_ref().dim(0);
+            let centroids = centroid_logits.dim(2);
+            let per_centroid = vocabulary / centroids;
+            let selected = self.top_k * per_centroid;
+            let (_, top) = centroid_logits.ranked_topk(self.top_k, context)?;
+            let ids = self
+                .token_ordering
+                .as_ref()
+                .reshape(&[centroids, per_centroid], context)?
+                .take_axis(&top.reshape(&[-1], context)?, 0, context)?
+                .reshape(&[batch, tokens, selected], context)?;
+            let rows = embedding
+                .forward(&ids, context)?
+                .reshape(&[batch, tokens, selected, width], context)?
+                .swap_axes(-1, -2, context)?;
+            let hidden = hidden.cast_float(
+                rows.element_type()
+                    .ok_or_else(|| Error::backend("unknown ordered output dtype"))?,
+                context,
+            )?;
+            let logits = B::Tensor::matmul(&hidden.expand_dims(-2, context)?, &rows, context)?
+                .squeeze_axes(&[-2], context)?;
+            let flat = logits.reshape(&[-1], context)?;
+            let minimum = flat.take_axis(
+                &B::Tensor::argmin_axis(&flat, 0, true, context)?,
+                0,
+                context,
+            )?;
+            let fill =
+                minimum.subtract(&B::Tensor::from_f32_slice(&[1.0], &[1], context)?, context)?;
+            return fill
+                .broadcast_to(&[batch, tokens, vocabulary], context)?
+                .scatter_last_axis(&ids, &logits, context);
+        }
+        let output_weight = self
+            .output_weight
+            .as_ref()
+            .ok_or_else(|| Error::backend("ordered output table is absent"))?;
         masked_output_projection(
             MaskedOutputProjectionInput {
                 hidden,
-                output_weight: self.output_weight.as_ref(),
+                output_weight: output_weight.as_ref(),
                 centroid_logits: &centroid_logits,
                 token_ordering: self.token_ordering.as_ref(),
                 top_centroids: self.top_k,
@@ -1084,8 +1131,16 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> As
         state: &mut AssistantState<B::Tensor>,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
+        let dtype = self
+            .pre_projection
+            .parameter_element_type()
+            .or_else(|| scaled_target_token_embedding.element_type())
+            .ok_or_else(|| Error::backend("unknown Gemma 4 assistant fusion precision"))?;
         let input = B::Tensor::concatenate(
-            &[scaled_target_token_embedding.clone(), state.hidden.clone()],
+            &[
+                scaled_target_token_embedding.cast_float(dtype, context)?,
+                state.hidden.cast_float(dtype, context)?,
+            ],
             -1,
             context,
         )?;

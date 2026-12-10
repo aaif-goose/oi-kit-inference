@@ -21,6 +21,7 @@ pub enum TextInvocationPhase {
     Refinement,
 }
 
+pub(crate) use checkpoint::resolve_safetensors_formats;
 pub use checkpoint::{
     canonical_safetensors_target, expert_recipes, expert_residency_catalog, gguf_plan,
     safetensors_plan, unit_recipes, GgufNames,

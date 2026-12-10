@@ -154,7 +154,8 @@ pub struct ModelArgs {
     pub quantized_weights: Option<HashSet<String>>,
     /// Exact per-parameter encodings for mixed GGUF artifacts.
     pub quantized_weight_configs: Option<HashMap<String, WeightQuantization>>,
-    pub(super) packed_linear_formats: HashMap<String, LinearFormat>,
+    pub(super) explicit_linear_formats: HashMap<String, LinearFormat>,
+    pub(super) compressed_nvfp4: bool,
     pub(super) gguf_source: bool,
 }
 
@@ -373,6 +374,19 @@ impl ModelArgs {
         self.layer_schedule.len()
     }
 
+    pub(crate) fn assistant_attention_owner(
+        &self,
+        attention: AttentionPolicy,
+    ) -> Option<(usize, &LayerPolicy)> {
+        self.layer_schedule
+            .iter()
+            .enumerate()
+            .filter(|(_, policy)| {
+                policy.attention == attention && policy.key_value.value().is_some()
+            })
+            .last()
+    }
+
     /// Balances decoder layers across pipeline stages. Shared publications use
     /// bounded current-position transport and declared receiver cache replicas.
     pub fn pipeline_layer_ranges(&self, stages: usize) -> Result<Vec<Range<usize>>, ConfigError> {
@@ -535,7 +549,7 @@ impl ModelArgs {
             .chain(self.gguf_source.then(|| {
                 (
                     "gguf_decoder_arithmetic",
-                    crate::cache_identity::debug_map(Some(&self.packed_linear_formats)),
+                    crate::cache_identity::debug_map(Some(&self.explicit_linear_formats)),
                 )
             }))
             .chain(self.gguf_source.then(|| {
@@ -553,11 +567,10 @@ impl ModelArgs {
     /// modules under a released layer root look them up by that root, so
     /// the raw name is tried first and the canonical one second.
     pub fn linear_format_for(&self, name: &str) -> LinearFormat {
-        if let Some(format) = self
-            .packed_linear_formats
-            .get(name)
-            .or_else(|| self.packed_linear_formats.get(&canonical_weight_name(name)))
-        {
+        if let Some(format) = self.explicit_linear_formats.get(name).or_else(|| {
+            self.explicit_linear_formats
+                .get(&canonical_weight_name(name))
+        }) {
             return *format;
         }
         if let Some(format) = self.quantized_weight_configs.as_ref().and_then(|formats| {
@@ -593,6 +606,7 @@ pub(crate) fn canonical_weight_name(key: &str) -> String {
         format!("lm_head{rest}")
     } else if [
         "vision_tower.",
+        "vision_embedder.",
         "audio_tower.",
         "embed_vision.",
         "embed_audio.",
@@ -871,7 +885,8 @@ fn normalize_geometry(
         weight_quantization: source.weight_quantization,
         quantized_weights: source.quantized_weights,
         quantized_weight_configs: source.quantized_weight_configs,
-        packed_linear_formats: HashMap::new(),
+        explicit_linear_formats: HashMap::new(),
+        compressed_nvfp4: false,
         gguf_source: false,
     })
 }

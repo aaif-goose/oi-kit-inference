@@ -32,9 +32,14 @@ pub(crate) fn media_transport(
             ArchitectureGroupKind::AudioEncoder,
             args.audio
                 .as_ref()
+                .filter(|audio| audio.waveform_width().is_none())
                 .map_or_else(Vec::new, |_| vec!["audio".into()]),
-            args.audio.as_ref().map_or_else(Vec::new, |_| {
-                vec!["audio".into(), "audio_projection".into()]
+            args.audio.as_ref().map_or_else(Vec::new, |audio| {
+                if audio.waveform_width().is_some() {
+                    vec!["audio_projection".into()]
+                } else {
+                    vec!["audio".into(), "audio_projection".into()]
+                }
             }),
         ),
         _ => unreachable!("Gemma media group"),

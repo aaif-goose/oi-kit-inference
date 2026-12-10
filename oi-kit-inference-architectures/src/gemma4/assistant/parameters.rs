@@ -1,7 +1,6 @@
 //! Assistant-owned fusion and vocabulary slots, independent of shared-KV invocation state.
 
 use super::AssistantConfig;
-use oi_kit_inference_checkpoint::LinearFormat;
 use oi_kit_inference_nn::{
     DeclareLogicalParameters, EmbeddingSpec, Error, LinearSpec, LogicalParameterDeclaration,
     LogicalParameterRole, NormalizationConstructionSpec, ParameterSpec,
@@ -88,14 +87,12 @@ impl StaticParameters {
             }
             Vocabulary::Output(head) => linear(head)?,
             Vocabulary::Ordered(ordered) => {
-                if args.linear_format_for(ordered.table.weight.id.as_str()) != LinearFormat::Dense
-                    || args.linear_format_for(ordered.centroids.weight.id.as_str())
-                        != LinearFormat::Dense
-                {
-                    return Err(Error::backend(
-                        "ordered assistant vocabulary slots require dense storage",
-                    ));
-                }
+                linear(&mut ordered.centroids)?;
+                ordered.table.format = crate::linear_format::project_matrix_format(
+                    &ordered.table.weight,
+                    &ordered.table.format,
+                    args.linear_format_for(ordered.table.weight.id.as_str()),
+                )?;
             }
         }
         oi_kit_inference_nn::validate_logical_parameter_topology(&projected.logical_parameters()?)
@@ -134,27 +131,19 @@ impl StaticParameters {
             })
         };
         let vocabulary = if config.use_ordered_embeddings {
-            if args.linear_format_for("model.embed_tokens.weight") != LinearFormat::Dense
-                || args.linear_format_for("masked_embedding.centroids.weight")
-                    != LinearFormat::Dense
-            {
-                return Err(Error::backend(
-                    "ordered assistant vocabulary slots require dense storage",
-                ));
-            }
             Vocabulary::Ordered(OrderedParameters {
                 centroids: linear(
                     "masked_embedding.centroids.weight",
                     args.hidden_size,
                     config.num_centroids,
-                    LinearFormat::Dense,
+                    format("masked_embedding.centroids.weight"),
                 )?,
                 ordering: OrderingSpec {
                     parameter: ParameterSpec::trainable("masked_embedding.token_ordering")
                         .map_err(Error::backend)?,
                     shape: [args.vocab_size],
                 },
-                table: table(LinearFormat::Dense)?,
+                table: table(args.linear_format_for("model.embed_tokens.weight"))?,
             })
         } else if config.tie_word_embeddings {
             Vocabulary::Tied(table(args.linear_format_for("model.embed_tokens.weight"))?)

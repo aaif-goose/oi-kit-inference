@@ -275,7 +275,7 @@ impl DeclareLogicalParameters for BlockSpec {
 pub struct PositionSpec {
     /// Authoritative position-table identity.
     pub table: ParameterSpec,
-    /// Axis count, positions per axis, and hidden width.
+    /// Dimensions in the checkpoint's table order.
     pub shape: [i32; 3],
 }
 impl DeclareLogicalParameters for PositionSpec {
@@ -326,35 +326,68 @@ pub struct StaticSpec {
     pub position: PositionSpec,
     /// Complete optional pooled-output standardization equation.
     pub standardization: Option<StandardizationSpec>,
+    /// Affine normalizations around the unified patch and position projections.
+    pub patch_norms: Option<[oi_kit_inference_nn::LayerNormalizationConstructionSpec; 3]>,
 }
 impl StaticSpec {
     /// Declares the family's pinned image parameter scope without tensor allocation.
     pub(super) fn at(config: &VisionPolicy, tower: &str) -> Result<Self, Error> {
         config.validate().map_err(Error::invalid_input_source)?;
+        Self::patch_parameters(config, tower, false, 0)
+    }
+
+    pub(super) fn unified(config: &VisionPolicy, tower: &str, gguf: bool) -> Result<Self, Error> {
+        Self::patch_parameters(config, tower, true, usize::from(!gguf))
+    }
+
+    fn patch_parameters(
+        config: &VisionPolicy,
+        tower: &str,
+        unified: bool,
+        coordinate_axis: usize,
+    ) -> Result<Self, Error> {
         let input = config
             .patch_size
             .checked_mul(config.patch_size)
             .and_then(|area| area.checked_mul(3))
             .ok_or_else(|| Error::backend("vision patch width overflows"))?;
-        let weight = format!("{tower}.patch_embedder.input_proj.weight");
+        let (patch, position, norms) = if coordinate_axis == 1 {
+            let root = "model.vision_embedder";
+            (
+                format!("{root}.patch_dense"),
+                format!("{root}.pos_embedding"),
+                ["patch_ln1", "patch_ln2", "pos_norm"].map(|name| format!("{root}.{name}")),
+            )
+        } else {
+            (
+                format!("{tower}.patch_embedder.input_proj"),
+                format!("{tower}.patch_embedder.position_embedding_table"),
+                [1, 2, 3].map(|index| format!("{tower}.patch_embedder.patch_norm.{index}")),
+            )
+        };
+        let weight = format!("{patch}.weight");
         let spec = Self {
             root: format!("{tower}.static"),
             patch: oi_kit_inference_nn::LinearSpec {
                 input,
                 output: config.hidden_size,
                 weight: ParameterSpec::trainable(&weight).map_err(Error::backend)?,
-                bias: None,
+                bias: unified
+                    .then(|| ParameterSpec::trainable(format!("{patch}.bias")))
+                    .transpose()
+                    .map_err(Error::backend)?,
                 format: crate::linear_format::standard_linear_format(
                     &weight,
                     config.linear_format_for(&weight, input),
                 )?,
             },
             position: PositionSpec {
-                table: ParameterSpec::trainable(format!(
-                    "{tower}.patch_embedder.position_embedding_table"
-                ))
-                .map_err(Error::backend)?,
-                shape: [2, config.position_embedding_size, config.hidden_size],
+                table: ParameterSpec::trainable(position).map_err(Error::backend)?,
+                shape: if coordinate_axis == 0 {
+                    [2, config.position_embedding_size, config.hidden_size]
+                } else {
+                    [config.position_embedding_size, 2, config.hidden_size]
+                },
             },
             standardization: config
                 .standardize
@@ -366,6 +399,30 @@ impl StaticSpec {
                             .map_err(Error::backend)?,
                         dimensions: config.hidden_size,
                     })
+                })
+                .transpose()?,
+            patch_norms: unified
+                .then(|| {
+                    let norm = |root: &str, dimensions| {
+                        Ok::<_, Error>(oi_kit_inference_nn::LayerNormalizationConstructionSpec {
+                            dimensions,
+                            epsilon: 1e-5,
+                            weight: Some(
+                                ParameterSpec::trainable(format!("{root}.weight"))
+                                    .map_err(Error::backend)?,
+                            ),
+                            bias: Some(
+                                ParameterSpec::trainable(format!("{root}.bias"))
+                                    .map_err(Error::backend)?,
+                            ),
+                            arithmetic: oi_kit_inference_nn::LayerNormalizationArithmetic::Native,
+                        })
+                    };
+                    Ok::<_, Error>([
+                        norm(&norms[0], input)?,
+                        norm(&norms[1], config.hidden_size)?,
+                        norm(&norms[2], config.hidden_size)?,
+                    ])
                 })
                 .transpose()?,
         };
@@ -380,6 +437,11 @@ impl DeclareLogicalParameters for StaticSpec {
         parameters.extend(self.position.logical_parameters()?);
         if let Some(spec) = &self.standardization {
             parameters.extend(spec.logical_parameters()?);
+        }
+        if let Some(norms) = &self.patch_norms {
+            for norm in norms {
+                parameters.extend(norm.logical_parameters()?);
+            }
         }
         Ok(parameters)
     }

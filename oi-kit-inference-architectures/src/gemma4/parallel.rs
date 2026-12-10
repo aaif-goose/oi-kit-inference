@@ -41,7 +41,9 @@ fn audio_parameter_groups(
 pub fn audio_static_parameter_groups(
     config: &super::AudioConfig,
 ) -> Result<Vec<ParameterGroupSpec>, ParallelPlanError> {
-    let spec = config.pinned();
+    let Some(spec) = config.pinned() else {
+        return Ok(Vec::new());
+    };
     let selected = spec.selected();
     audio_parameter_groups(&spec.root, &selected)
 }
@@ -306,19 +308,21 @@ fn expected_partition_static_roles(
                 .map_or(0, |a| a.num_hidden_layers as usize),
         ),
     ] {
-        let Some(units) = units else {
-            continue;
+        let (first, last) = match units {
+            Some(units) => (units.start == 0, units.end == count),
+            None if count == 0 && geometry.text_units.start == 0 => (true, true),
+            None => continue,
         };
         let transport = super::pipeline::media_transport(args, group);
         for role in transport
             .first_owner_static_roles
             .into_iter()
-            .filter(|_| units.start == 0)
+            .filter(|_| first)
             .chain(
                 transport
                     .last_owner_static_roles
                     .into_iter()
-                    .filter(|_| units.end == count),
+                    .filter(|_| last),
             )
         {
             if !roles.contains(&role) {

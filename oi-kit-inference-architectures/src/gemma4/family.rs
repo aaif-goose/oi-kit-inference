@@ -48,6 +48,8 @@ struct FamilySource {
     tie_word_embeddings: bool,
     #[serde(default)]
     quantization: Option<serde_json::Value>,
+    #[serde(default)]
+    quantization_config: serde_json::Value,
 }
 
 fn default_model_type() -> String {
@@ -171,22 +173,52 @@ impl FamilyPolicy {
 /// Full tower configurations and malformed non-object values remain subject
 /// to ordinary geometry validation.
 pub(crate) fn is_media_config_stub(value: &serde_json::Value) -> bool {
-    value.as_object().is_some_and(|object| {
-        !object.contains_key("num_hidden_layers")
-            && matches!(
-                object.get("model_type").and_then(serde_json::Value::as_str),
-                Some("gemma4_unified_vision" | "gemma4_unified_audio")
-            )
-    })
+    let geometry = match media_config_type(value) {
+        Some("gemma4_unified_vision") => ["model_patch_size", "mm_posemb_size", "mm_embed_dim"],
+        Some("gemma4_unified_audio") => {
+            ["audio_samples_per_token", "audio_embed_dim", "hidden_size"]
+        }
+        _ => return false,
+    };
+    value.get("num_hidden_layers").is_none() && geometry.iter().all(|key| value.get(key).is_none())
+}
+
+pub(crate) fn media_config_type(value: &serde_json::Value) -> Option<&str> {
+    value.get("model_type").and_then(serde_json::Value::as_str)
+}
+
+#[derive(serde::Deserialize)]
+struct UnifiedVisionSource {
+    model_patch_size: i32,
+    mm_posemb_size: i32,
+    mm_embed_dim: i32,
+    output_proj_dims: i32,
+    rms_norm_eps: f32,
+}
+
+#[derive(serde::Deserialize)]
+struct UnifiedAudioSource {
+    audio_samples_per_token: i32,
+    audio_embed_dim: i32,
+    hidden_size: i32,
+    output_proj_dims: i32,
+    rms_norm_eps: f32,
+}
+
+pub(super) fn mlx_quantization(mut value: serde_json::Value) -> serde_json::Value {
+    if value.get("mode").and_then(serde_json::Value::as_str) == Some("nvfp4") {
+        value["mode"] = "nvfp4-block".into();
+    }
+    value
 }
 
 /// Splits a Hugging Face `quantization` object into the default weight
 /// format and the per-tensor overrides that mixed-precision conversions carry
 /// as nested objects keyed by physical tensor name without the `.weight`
 /// suffix (for example `language_model.model.layers.3.mlp.down_proj`). Each
-/// override inherits the fields it omits (typically `mode`) from the default
-/// and is re-keyed by the canonical `model.*.weight` name the checkpoint plan
-/// resolves formats with.
+/// override inherits omitted geometry from the default. MLX uses affine
+/// arithmetic for an override without an explicit mode, including inside
+/// microscaled checkpoints. The checkpoint plan uses canonical weight names.
 fn split_quantization(
     value: serde_json::Value,
 ) -> Result<
@@ -221,10 +253,14 @@ fn split_quantization(
             unreachable!("only objects are collected");
         };
         let mut merged = default.clone();
+        merged.remove("mode");
         merged.extend(fields);
         let canonical = crate::gemma4::config::canonical_weight_name(&key);
         if overrides
-            .insert(canonical.clone(), serde_json::Value::Object(merged))
+            .insert(
+                canonical.clone(),
+                mlx_quantization(serde_json::Value::Object(merged)),
+            )
             .is_some()
         {
             return Err(FamilyConfigError::Invalid(format!(
@@ -232,7 +268,22 @@ fn split_quantization(
             )));
         }
     }
-    Ok((serde_json::Value::Object(default), overrides))
+    let mut fused = Vec::new();
+    for (name, gate) in &overrides {
+        let Some(root) = name.strip_suffix(".experts.switch_glu.gate_proj.weight") else {
+            continue;
+        };
+        let up_name = format!("{root}.experts.switch_glu.up_proj.weight");
+        let fused_name = format!("{root}.experts.switch_glu.gate_up_proj.weight");
+        if overrides.get(&up_name) == Some(gate) && !overrides.contains_key(&fused_name) {
+            fused.push((fused_name, gate.clone()));
+        }
+    }
+    overrides.extend(fused);
+    Ok((
+        mlx_quantization(serde_json::Value::Object(default)),
+        overrides,
+    ))
 }
 
 impl FamilyConfig {
@@ -584,7 +635,11 @@ impl FamilyConfig {
 
     /// Parses and validates one top-level Hugging Face configuration.
     pub fn from_hf_json(bytes: &[u8]) -> Result<Self, FamilyConfigError> {
-        let source: FamilySource = serde_json::from_slice(bytes)?;
+        let json: serde_json::Value = serde_json::from_slice(bytes)?;
+        let audio_disabled = json
+            .get("audio_config")
+            .is_some_and(serde_json::Value::is_null);
+        let source: FamilySource = serde_json::from_value(json)?;
         if !matches!(source.model_type.as_str(), "gemma4" | "gemma4_unified") {
             return Err(FamilyConfigError::Invalid(format!(
                 "unsupported Gemma 4 family model_type {:?}",
@@ -609,7 +664,29 @@ impl FamilyConfig {
                 );
             }
         }
-        let text = ModelArgs::from_hf_json(&serde_json::to_vec(&text_value)?)?;
+        let mut text = ModelArgs::from_hf_json(&serde_json::to_vec(&text_value)?)?;
+        // A shared consumer reads the publisher's K/V. MLX files may retain
+        // their original projection tensors and the corresponding format directives.
+        let mut unused_kv = std::collections::HashSet::new();
+        for layer in 0..text.num_hidden_layers() {
+            if text
+                .layer_policy(layer)
+                .is_some_and(|policy| !policy.key_value.owns_state())
+            {
+                for projection in ["k_proj", "v_proj"] {
+                    unused_kv.insert(format!(
+                        "model.layers.{layer}.self_attn.{projection}.weight"
+                    ));
+                }
+            }
+        }
+        if let Some(formats) = text.quantized_weight_configs.as_mut() {
+            formats
+                .retain(|name, _| !unused_kv.contains(&super::config::canonical_weight_name(name)));
+        }
+        if let Some(names) = text.quantized_weights.as_mut() {
+            names.retain(|name| !unused_kv.contains(&super::config::canonical_weight_name(name)));
+        }
         let vision_stub = source
             .vision_config
             .as_ref()
@@ -622,6 +699,37 @@ impl FamilyConfig {
             .vision_config
             .filter(|_| !vision_stub)
             .map(|value| -> Result<VisionConfig, FamilyConfigError> {
+                if media_config_type(&value) == Some("gemma4_unified_vision") {
+                    let source: UnifiedVisionSource = serde_json::from_value(value)?;
+                    if source.mm_embed_dim != source.output_proj_dims {
+                        return Err(FamilyConfigError::Invalid(
+                            "Gemma 4 unified vision embedding and projector widths differ".into(),
+                        ));
+                    }
+                    let config = VisionConfig::unified(
+                        source.mm_embed_dim,
+                        source.model_patch_size,
+                        source.mm_posemb_size,
+                        source.rms_norm_eps,
+                        false,
+                    )?;
+                    let formats = [
+                        "model.vision_embedder.patch_dense.weight",
+                        super::media::ProjectionKind::Vision.gemma_weight(),
+                    ]
+                    .into_iter()
+                    .filter_map(|name| {
+                        text.linear_format_for(name)
+                            .weight_quantization()
+                            .map(|format| (name.to_owned(), format))
+                    })
+                    .collect::<std::collections::HashMap<_, _>>();
+                    return Ok(config.with_formats(
+                        None,
+                        None,
+                        (!formats.is_empty()).then_some(formats),
+                    )?);
+                }
                 let mut config: super::vision::VisionPolicy = serde_json::from_value(value)?;
                 // Media-to-text projections use the conversion's decoder encoding.
                 // Store it in the media configuration so admission and construction
@@ -652,6 +760,32 @@ impl FamilyConfig {
             .audio_config
             .filter(|_| !audio_stub)
             .map(|value| -> Result<AudioConfig, FamilyConfigError> {
+                if media_config_type(&value) == Some("gemma4_unified_audio") {
+                    let source: UnifiedAudioSource = serde_json::from_value(value)?;
+                    if [
+                        source.audio_embed_dim,
+                        source.hidden_size,
+                        source.output_proj_dims,
+                    ]
+                    .iter()
+                    .any(|&width| width != source.audio_samples_per_token)
+                    {
+                        return Err(FamilyConfigError::Invalid(
+                            "Gemma 4 unified waveform and projector widths differ".into(),
+                        ));
+                    }
+                    let config = AudioConfig::unified(
+                        source.audio_samples_per_token,
+                        source.rms_norm_eps,
+                        false,
+                    )?;
+                    let projection = super::media::ProjectionKind::Audio.gemma_weight();
+                    let formats = text
+                        .linear_format_for(projection)
+                        .weight_quantization()
+                        .map(|format| [(projection.to_owned(), format)].into());
+                    return Ok(config.with_formats(None, None, formats)?);
+                }
                 let mut config: super::audio::AudioPolicy = serde_json::from_value(value)?;
                 // Media-to-text projections use the conversion's decoder encoding.
                 // Store it in the media configuration so admission and construction
@@ -675,17 +809,14 @@ impl FamilyConfig {
                 Ok(AudioConfig::new(config)?)
             })
             .transpose()?;
-        // A text-only conversion keeps the placeholder ids of the towers it
-        // reduced to stubs; without an encoder they admit nothing, so they are
-        // cleared rather than reported as a modality the artifact cannot serve.
-        // A placeholder with no media configuration at all is still an orphan
-        // and is rejected by `validate`.
+        // Stub and explicitly disabled towers can retain reserved token IDs.
+        // Clear their placeholders before validating the executable modalities.
         let (image_token_id, video_token_id) = if vision_stub {
             (None, None)
         } else {
             (source.image_token_id, source.video_token_id)
         };
-        let audio_token_id = if audio_stub {
+        let audio_token_id = if audio_stub || audio_disabled {
             None
         } else {
             source.audio_token_id
@@ -699,7 +830,16 @@ impl FamilyConfig {
             audio,
             audio_token_id,
         };
-        Self::new(policy)
+        let family = Self::new(policy)?;
+        if let Some(mut compressed) =
+            super::checkpoint::resolve_compressed_nvfp4(&family, &source.quantization_config)
+                .map_err(FamilyConfigError::Invalid)?
+        {
+            compressed.policy.text.compressed_nvfp4 = true;
+            Ok(compressed)
+        } else {
+            Ok(family)
+        }
     }
 
     /// Validates cross-component policy and retained projector references.
@@ -736,6 +876,7 @@ impl FamilyConfig {
             },
         );
         let vision = match &self.vision {
+            Some(config) if config.is_unified() => format!("{vision}:unified_patch"),
             Some(config) if config.published_gguf => format!("{vision}:gelu_f16"),
             _ => vision,
         };

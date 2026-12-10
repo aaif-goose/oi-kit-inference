@@ -31,6 +31,13 @@ pub type SharedAttentionStates<T> = HashMap<AttentionPolicy, (T, T)>;
 pub enum AttentionPublications<'a, T> {
     /// Earlier layers may publish projections for later layers of this forward.
     Invocation(&'a mut SharedAttentionStates<T>),
+    /// Retains a state-owning layer's operands separately for a draft assistant.
+    InvocationWithCapture {
+        /// Shared states consumed by invocation-local layers.
+        shared: &'a mut SharedAttentionStates<T>,
+        /// Selected state-owner operands for the assistant.
+        capture: &'a mut SharedAttentionStates<T>,
+    },
     /// An assistant queries a fixed target interval without transient positions.
     Committed(&'a oi_kit_inference_nn::RetainedAttention<T>),
 }
@@ -174,7 +181,16 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Attention
                 }
                 read.attend::<B>(queries, 1.0, self.arithmetic, input.mask, context)?
             }
-            AttentionPublications::Invocation(shared) => {
+            invocation => {
+                let (shared, capture) = match invocation {
+                    AttentionPublications::Invocation(shared) => (shared, None),
+                    AttentionPublications::InvocationWithCapture { shared, capture } => {
+                        (shared, Some(capture))
+                    }
+                    AttentionPublications::Committed(_) => {
+                        unreachable!("committed attention handled above")
+                    }
+                };
                 let (keys, values) = if self.state_source == AttentionStateSource::Shared {
                     shared.get(&self.policy).cloned().ok_or_else(|| {
                         Error::backend(format!(
@@ -226,6 +242,9 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Attention
                     };
                     if self.state_source.publishes_state() {
                         shared.insert(self.policy, (keys.clone(), values.clone()));
+                    }
+                    if let Some(capture) = capture {
+                        capture.insert(self.policy, (keys.clone(), values.clone()));
                     }
                     (keys, values)
                 };

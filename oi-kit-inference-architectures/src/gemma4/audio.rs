@@ -176,7 +176,7 @@ impl AudioPolicy {
 pub struct AudioConfig {
     policy: AudioPolicy,
     pub(crate) published_gguf: bool,
-    pinned: std::sync::Arc<specs::StaticSpec>,
+    pinned: Option<std::sync::Arc<specs::StaticSpec>>,
     layers: std::sync::Arc<Vec<specs::BlockSpec>>,
 }
 impl AudioConfig {
@@ -184,10 +184,10 @@ impl AudioConfig {
         &self,
     ) -> oi_kit_inference_nn::NeuralOperatorCapabilities {
         use oi_kit_inference_nn::NeuralOperatorCapabilities as C;
-        if !self.published_gguf {
+        let Some(pinned) = self.pinned.as_ref().filter(|_| self.published_gguf) else {
             return C::NONE;
-        }
-        self.pinned
+        };
+        pinned
             .subsampling
             .iter()
             .fold(C::FUSED_F16_PROJECTION, |capabilities, layer| {
@@ -214,11 +214,51 @@ impl AudioConfig {
         let config = Self {
             policy,
             published_gguf,
-            pinned: pinned.into(),
+            pinned: Some(pinned.into()),
             layers: layers.into(),
         };
         config.validate()?;
         Ok(config)
+    }
+
+    pub(super) fn unified(
+        width: i32,
+        epsilon: f32,
+        published_gguf: bool,
+    ) -> Result<Self, AudioConfigError> {
+        if width <= 0 || !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(AudioConfigError::Invalid(
+                "invalid unified Gemma 4 waveform geometry".into(),
+            ));
+        }
+        Ok(Self {
+            policy: AudioPolicy {
+                hidden_size: width,
+                output_proj_dims: width,
+                rms_norm_eps: epsilon,
+                num_hidden_layers: 0,
+                num_attention_heads: 0,
+                conv_kernel_size: 0,
+                attention_chunk_size: 0,
+                attention_context_left: 0,
+                attention_context_right: 0,
+                attention_invalid_logits_value: 0.0,
+                attention_logit_cap: 0.0,
+                residual_weight: 0.0,
+                subsampling_conv_channels: Vec::new(),
+                output_projection_bias: false,
+                weight_quantization: None,
+                quantized_weights: None,
+                quantized_weight_configs: None,
+            },
+            published_gguf,
+            pinned: None,
+            layers: Vec::new().into(),
+        })
+    }
+
+    pub(crate) fn waveform_width(&self) -> Option<i32> {
+        self.pinned.is_none().then_some(self.hidden_size)
     }
     /// Parses one embedded audio configuration and retains its validated declarations.
     pub fn from_json(bytes: &[u8]) -> Result<Self, AudioConfigError> {
@@ -228,8 +268,8 @@ impl AudioConfig {
     pub fn policy(&self) -> &AudioPolicy {
         &self.policy
     }
-    pub(crate) fn pinned(&self) -> &specs::StaticSpec {
-        &self.pinned
+    pub(crate) fn pinned(&self) -> Option<&specs::StaticSpec> {
+        self.pinned.as_deref()
     }
     pub(crate) fn layers(&self) -> &[specs::BlockSpec] {
         &self.layers
@@ -241,7 +281,9 @@ impl AudioConfig {
     }
     /// Validates identities, sharing, geometry, and storage-extension references.
     pub fn validate(&self) -> Result<(), AudioConfigError> {
-        self.policy.validate()?;
+        if self.pinned.is_some() {
+            self.policy.validate()?;
+        }
         let parameters = self.logical_parameters().map_err(audio_declaration_error)?;
         oi_kit_inference_nn::validate_logical_parameter_topology(&parameters)
             .map_err(|e| AudioConfigError::Invalid(e.to_string()))?;
@@ -274,30 +316,32 @@ impl AudioConfig {
         exact.policy.weight_quantization = default;
         exact.policy.quantized_weights = weights;
         exact.policy.quantized_weight_configs = formats;
-        exact.policy.validate()?;
-        let mut pinned = self.pinned.as_ref().clone();
-        pinned
-            .project_formats(&exact.policy)
-            .map_err(audio_declaration_error)?;
+        if let Some(pinned) = &mut exact.pinned {
+            exact.policy.validate()?;
+            std::sync::Arc::make_mut(pinned)
+                .project_formats(&exact.policy)
+                .map_err(audio_declaration_error)?;
+        }
         let mut layers = self.layers.as_ref().clone();
         for layer in &mut layers {
             layer
                 .project_formats(&exact.policy)
                 .map_err(audio_declaration_error)?;
         }
-        exact.pinned = pinned.into();
         exact.layers = layers.into();
         exact.validate()?;
         Ok(exact)
     }
     /// Selects the admitted optional bias while retaining its source slot and all layers.
     pub fn with_output_projection_bias(&self, present: bool) -> Self {
-        if present == self.output_projection_bias {
+        if present == self.output_projection_bias || self.pinned.is_none() {
             return self.clone();
         }
         let mut exact = self.clone();
         exact.policy.output_projection_bias = present;
-        std::sync::Arc::make_mut(&mut exact.pinned).output_bias_enabled = present;
+        if let Some(pinned) = &mut exact.pinned {
+            std::sync::Arc::make_mut(pinned).output_bias_enabled = present;
+        }
         exact
     }
 }
@@ -320,7 +364,11 @@ impl DeclareLogicalParameters for AudioConfig {
     fn logical_parameters(
         &self,
     ) -> Result<Vec<oi_kit_inference_nn::LogicalParameterDeclaration<'_>>, Error> {
-        let mut parameters = self.pinned.logical_parameters()?;
+        let mut parameters = self
+            .pinned()
+            .map(|spec| spec.logical_parameters())
+            .transpose()?
+            .unwrap_or_default();
         parameters.extend(self.layers.as_slice().logical_parameters()?);
         Ok(parameters)
     }
@@ -926,8 +974,8 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioLaye
 pub struct AudioStatic<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> {
     #[parameter(skip)]
     config: AudioConfig,
-    subsampling: SubsampleProjection<B>,
-    output_projection: B::Linear,
+    subsampling: Option<SubsampleProjection<B>>,
+    output_projection: Option<B::Linear>,
 }
 
 impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioStatic<B> {
@@ -936,10 +984,19 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioStat
         config: AudioConfig,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
-        let spec = config.pinned().clone();
-        let output_projection = B::linear(spec.output_construction(), context)?;
-        let subsampling =
-            SubsampleProjection::new(spec.subsampling, spec.input, config.published_gguf, context)?;
+        let (subsampling, output_projection) = match config.pinned().cloned() {
+            Some(spec) => {
+                let output = B::linear(spec.output_construction(), context)?;
+                let subsampling = SubsampleProjection::new(
+                    spec.subsampling,
+                    spec.input,
+                    config.published_gguf,
+                    context,
+                )?;
+                (Some(subsampling), Some(output))
+            }
+            None => (None, None),
+        };
         Ok(Self {
             config,
             subsampling,
@@ -953,9 +1010,22 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioStat
         input: AudioInput<'_, B::Tensor>,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<(B::Tensor, Vec<i32>), Error> {
-        validate_input(&input)?;
         let valid = input.valid_subsampled_frames.to_vec();
-        Ok((self.subsampling.forward(&input, context)?, valid))
+        let hidden = if let Some(subsampling) = &mut self.subsampling {
+            validate_input(&input)?;
+            subsampling.forward(&input, context)?
+        } else {
+            let [batch, frames, width] = <[i32; 3]>::try_from(input.features.shape())
+                .map_err(|_| Error::backend("unified Gemma waveform must have rank three"))?;
+            if width != self.config.hidden_size
+                || valid.len() != batch as usize
+                || valid.iter().any(|&count| count <= 0 || count > frames)
+            {
+                return Err(Error::backend("invalid unified Gemma waveform geometry"));
+            }
+            input.features.clone()
+        };
+        Ok((hidden, valid))
     }
 
     /// Crops padding and projects encoder output into the declared media width.
@@ -981,12 +1051,15 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioStat
             })
             .collect::<Result<Vec<_>, _>>()?;
         let hidden = B::Tensor::concatenate(&hidden, 1, context)?;
-        super::media::forward_linear(
-            &mut self.output_projection,
-            &hidden,
-            self.config.published_gguf,
-            context,
-        )
+        match &mut self.output_projection {
+            Some(projection) => super::media::forward_linear(
+                projection,
+                &hidden,
+                self.config.published_gguf,
+                context,
+            ),
+            None => Ok(hidden),
+        }
     }
 
     /// Validated configuration retained by the tower.
