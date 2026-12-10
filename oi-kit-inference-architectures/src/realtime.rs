@@ -14,10 +14,12 @@ use crate::voicechat::{
         AdmissionError, AdmittedVoiceChatSource, RetainedVoiceChatArtifacts, VoiceChatArtifactPlan,
     },
     assets::{
-        PreparedVoiceChatAssets, VoiceChatAssetError, VoiceChatAssetRole, VOICECHAT_ASSET_MODEL,
+        PreparedVoiceChatAssets, VoiceChatAssetError, VoiceChatAssetRequest, VoiceChatAssetRole,
+        VOICECHAT_ASSET_REQUESTS, VOICECHAT_BASE_MODEL,
     },
     checkpoint::{Component, GgufLayout},
     config::VoiceChatConfig,
+    controls::VOICECHAT_INTEGER_BUFFERS,
 };
 use crate::{configuration::resolve_model_identity, moshi::MoshiPreparationPlan, ModelKind};
 
@@ -200,6 +202,40 @@ pub enum RealtimePreparationError {
 pub fn prepare_realtime_model(
     request: &RealtimeArtifactRequest,
 ) -> Result<PreparedRealtimeArtifact, RealtimePreparationError> {
+    prepare_realtime_model_with_pins(request, None)
+}
+
+/// Independently trusted auxiliary and control-buffer pins for a local VoiceChat snapshot.
+///
+/// The application supplies this policy outside the checkpoint directory. It applies
+/// to the complete SafeTensors layout with the published VoiceChat architecture.
+#[derive(Debug, Clone)]
+pub struct VoiceChatArtifactManifest {
+    /// Exact assets in the same role order as the published asset contract.
+    pub assets: [VoiceChatAssetRequest; 7],
+    /// SHA-256 digests in the same order as the published integer-buffer contract.
+    pub control_sha256: [&'static str; 6],
+}
+
+/// Prepares a complete SafeTensors VoiceChat artifact using independently trusted local pins.
+///
+/// Ordinary realtime preparation uses the built-in release pins. Both entry points
+/// enforce the same architecture geometry, source contracts and host asset semantics.
+pub fn prepare_voicechat_model_with_manifest(
+    request: &RealtimeArtifactRequest,
+    manifest: &VoiceChatArtifactManifest,
+) -> Result<PreparedRealtimeArtifact, RealtimePreparationError> {
+    prepare_realtime_model_with_pins(request, Some(manifest))
+}
+
+fn prepare_realtime_model_with_pins(
+    request: &RealtimeArtifactRequest,
+    manifest: Option<&VoiceChatArtifactManifest>,
+) -> Result<PreparedRealtimeArtifact, RealtimePreparationError> {
+    if manifest.is_some() && !matches!(&request.source, RealtimeArtifactSource::SafeTensors { .. })
+    {
+        return Err(RealtimePreparationError::SourceLayout(ModelKind::VoiceChat));
+    }
     let default_model = match &request.source {
         RealtimeArtifactSource::SafeTensors { path } => Some(if path.is_dir() {
             path.as_path()
@@ -217,8 +253,8 @@ pub fn prepare_realtime_model(
     let config_bytes = match std::fs::read(model_root.join("config.json")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if let (RealtimeArtifactSource::SafeTensors { path }, None) =
-                (&request.source, &request.assets.model)
+            if let (None, RealtimeArtifactSource::SafeTensors { path }, None) =
+                (manifest, &request.source, &request.assets.model)
             {
                 // Released native Moshi has no configuration document. Its complete
                 // strict header schema is the identity contract, not the directory name.
@@ -232,6 +268,9 @@ pub fn prepare_realtime_model(
     };
     let config: serde_json::Value = serde_json::from_slice(&config_bytes)?;
     let family = resolve_model_identity(&config)?.kind;
+    if manifest.is_some() && family != ModelKind::VoiceChat {
+        return Err(RealtimePreparationError::SourceLayout(family));
+    }
     match family {
         ModelKind::Moshi => {
             let RealtimeArtifactSource::SafeTensors { path } = &request.source else {
@@ -268,14 +307,18 @@ pub fn prepare_realtime_model(
                 RealtimePreparationError::MissingAssetDirectory("text backbone"),
             )?;
             let mut config_bytes = Some(config_bytes);
-            let assets = PreparedVoiceChatAssets::resolve(|asset| {
+            let requests = manifest.map_or(&VOICECHAT_ASSET_REQUESTS, |pins| &pins.assets);
+            let assets = PreparedVoiceChatAssets::resolve_pinned(requests, |asset| {
                 if asset.role == VoiceChatAssetRole::Configuration {
                     return Ok(config_bytes.take().expect("configuration requested once"));
                 }
-                let root = if asset.model == VOICECHAT_ASSET_MODEL {
-                    model_root
-                } else {
+                let root = if VOICECHAT_ASSET_REQUESTS
+                    .iter()
+                    .any(|role| role.role == asset.role && role.model == VOICECHAT_BASE_MODEL)
+                {
                     text_root
+                } else {
+                    model_root
                 };
                 std::fs::read(root.join(asset.filename))
             })?;
@@ -337,12 +380,20 @@ pub fn prepare_realtime_model(
                 Component::CodecQuantizer,
                 Component::Controls,
             ]);
+            let mut controls = VOICECHAT_INTEGER_BUFFERS;
+            if let Some(pins) = manifest {
+                for (control, digest) in controls.iter_mut().zip(pins.control_sha256) {
+                    control.sha256 = digest;
+                }
+            }
             let artifacts =
-                VoiceChatArtifactPlan::new(&architecture, sources, companion, required)?.retain(
-                    assets,
-                    2,
-                    request.prepared_checkpoint_cache.as_ref(),
-                )?;
+                VoiceChatArtifactPlan::new(&architecture, sources, companion, required)?
+                    .retain_with_controls(
+                        assets,
+                        2,
+                        request.prepared_checkpoint_cache.as_ref(),
+                        &controls,
+                    )?;
             Ok(PreparedRealtimeArtifact::VoiceChat(artifacts))
         }
         other => Err(RealtimePreparationError::NotRealtime(other)),

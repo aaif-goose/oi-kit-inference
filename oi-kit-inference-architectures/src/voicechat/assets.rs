@@ -212,10 +212,29 @@ impl PreparedVoiceChatAssets {
     /// The caller controls local caching or downloading. Successful preparation
     /// removes that resolver from every construction and execution path.
     pub fn resolve<E: Error + Send + Sync + 'static>(
+        resolver: impl FnMut(&VoiceChatAssetRequest) -> Result<Vec<u8>, E>,
+    ) -> Result<Self, VoiceChatAssetError> {
+        Self::resolve_pinned(&VOICECHAT_ASSET_REQUESTS, resolver)
+    }
+
+    pub(crate) fn resolve_pinned<E: Error + Send + Sync + 'static>(
+        requests: &[VoiceChatAssetRequest; 7],
         mut resolver: impl FnMut(&VoiceChatAssetRequest) -> Result<Vec<u8>, E>,
     ) -> Result<Self, VoiceChatAssetError> {
+        if requests
+            .iter()
+            .zip(VOICECHAT_ASSET_REQUESTS)
+            .any(|(actual, layout)| {
+                actual.role != layout.role || actual.filename != layout.filename
+            })
+        {
+            return Err(VoiceChatAssetError::Inconsistent(
+                "local VoiceChat pins must declare every auxiliary role at its canonical path"
+                    .into(),
+            ));
+        }
         let mut assets = BTreeMap::new();
-        for request in VOICECHAT_ASSET_REQUESTS {
+        for &request in requests {
             let bytes = resolver(&request).map_err(|source| VoiceChatAssetError::Resolve {
                 role: request.role,
                 source: Box::new(source),

@@ -147,6 +147,7 @@ impl AdmittedVoiceChatSource {
                 catalog: catalog.shared_tensors(),
                 shards: catalog.admitted_shards(),
                 resolution,
+                namespace: None,
             },
             parameters,
             layout: None,
@@ -461,6 +462,23 @@ impl VoiceChatArtifactPlan {
             &oi_kit_inference_checkpoint::prepared_cache::PreparedCheckpointCachePolicy,
         >,
     ) -> Result<RetainedVoiceChatArtifacts, AdmissionError> {
+        self.retain_with_controls(
+            assets,
+            max_cached_readers,
+            prepared_cache,
+            &super::controls::VOICECHAT_INTEGER_BUFFERS,
+        )
+    }
+
+    pub(crate) fn retain_with_controls(
+        self,
+        assets: PreparedVoiceChatAssets,
+        max_cached_readers: usize,
+        prepared_cache: Option<
+            &oi_kit_inference_checkpoint::prepared_cache::PreparedCheckpointCachePolicy,
+        >,
+        control_contracts: &[super::controls::IntegerBufferContract; 6],
+    ) -> Result<RetainedVoiceChatArtifacts, AdmissionError> {
         let mut asset_config = VoiceChatConfig::from_value(assets.configuration())?;
         asset_config.linear_formats = self.config.linear_formats.clone();
         if asset_config != self.config {
@@ -480,7 +498,7 @@ impl VoiceChatArtifactPlan {
             }
         }
         let sources = self.declarations.bind(max_cached_readers, prepared_cache)?;
-        let controls = super::controls::VOICECHAT_INTEGER_BUFFERS
+        let controls = control_contracts
             .iter()
             .filter(|c| self.parameters.contains_key(c.key))
             .copied()
