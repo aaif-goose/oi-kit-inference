@@ -54,6 +54,8 @@ pub enum ArtifactProfile {
     NativeConfig,
     /// Published PersonaPlex 7B v1 artifact.
     PersonaPlex7bV1,
+    /// Explicit geometry using the PersonaPlex 7B v1 checkpoint conventions.
+    PersonaPlexConfigured,
 }
 
 impl ArtifactProfile {
@@ -62,6 +64,7 @@ impl ArtifactProfile {
             Self::NativeV0_1 => "native_v0_1",
             Self::NativeConfig => "native_config",
             Self::PersonaPlex7bV1 => "personaplex_7b_v1",
+            Self::PersonaPlexConfigured => "personaplex_configured",
         }
     }
 }
@@ -849,6 +852,8 @@ struct PersonaPlexSource {
     model_type: String,
     version: String,
     #[serde(default)]
+    geometry: Option<NativeSource>,
+    #[serde(default)]
     quantization: Option<WeightQuantization>,
 }
 
@@ -918,18 +923,42 @@ fn normalize_personaplex(source: PersonaPlexSource) -> Result<MoshiConfig, Moshi
             source.version,
         )));
     }
-    let mut values = native_v0_1_source();
+    let (mut values, profile) = match source.geometry {
+        Some(geometry) => {
+            if geometry.model_type.is_some() || geometry.quantization.is_some() {
+                return Err(invalid(
+                    "PersonaPlex geometry cannot override top-level model_type or quantization",
+                ));
+            }
+            if geometry.n_q != 16
+                || geometry.dep_q != 16
+                || geometry.generated_audio_codebooks != Some(8)
+                || geometry.card != 2048
+                || geometry.delays != released_delays()
+                || geometry.existing_text_padding_id != Some(3)
+            {
+                return Err(invalid(
+                    "PersonaPlex geometry requires the released audio slots, vocabulary and delays, and text padding ID 3",
+                ));
+            }
+            (geometry, ArtifactProfile::PersonaPlexConfigured)
+        }
+        None => {
+            let mut values = native_v0_1_source();
+            values.existing_text_padding_id = Some(3);
+            values.dep_q = 16;
+            values.generated_audio_codebooks = Some(8);
+            values.dim_feedforward = Some(16_896);
+            values.depformer_dim_feedforward = Some(4_224);
+            (values, ArtifactProfile::PersonaPlex7bV1)
+        }
+    };
     values.model_type = Some("personaplex".into());
-    values.existing_text_padding_id = Some(3);
-    values.dep_q = 16;
-    values.generated_audio_codebooks = Some(8);
-    values.dim_feedforward = Some(16_896);
-    values.depformer_dim_feedforward = Some(4_224);
     values.quantization = source.quantization;
     normalize(
         values,
         EffectiveModelType::PersonaPlex,
-        ArtifactProfile::PersonaPlex7bV1,
+        profile,
         CheckpointLayout::PersonaPlexPytorch,
         RealtimeFrameConvention::AbsoluteDelayedSlots,
         ParameterSharing::SharedDepthNorms,
