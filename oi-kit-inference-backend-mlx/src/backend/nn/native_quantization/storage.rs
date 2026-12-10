@@ -311,8 +311,14 @@ impl NativeQuantizedTensor {
                 .linear_with_arithmetic(&input.copy(&cpu)?, transpose, arithmetic, &cpu)?
                 .copy(stream);
         }
+        // Retain original activation values unless projected arithmetic selects
+        // packed activation dots or the encoding's native projection uses them.
+        let packed_activations = integer_kernel
+            || q8_reduction.is_some()
+            || self.format() == NativeQuantizationFormat::GgufQ5_0;
         if let Some(encoding) = self.format().ggml_type().filter(|ty| {
             transpose
+                && packed_activations
                 && input.dtype() == Dtype::Float32
                 && ((backend == NativeExecutionBackend::Metal
                     && !matches!(ty, GgmlType::NvFp4 | GgmlType::IQ4NL))
