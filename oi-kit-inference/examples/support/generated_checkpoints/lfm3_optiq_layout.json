@@ -1,0 +1,14 @@
+[
+  ["conv",["conv.in_proj","conv.out_proj","feed_forward.w1","feed_forward.w2","feed_forward.w3"]],
+  ["conv",["conv.in_proj","conv.out_proj","feed_forward.w2","feed_forward.w3"]],
+  ["full_attention",["feed_forward.w1","feed_forward.w2","feed_forward.w3","self_attn.gate_proj","self_attn.k_proj","self_attn.o_proj","self_attn.q_proj","self_attn.v_proj"]],
+  ["sliding_attention",["self_attn.gate_proj","self_attn.k_proj","self_attn.o_proj","self_attn.v_proj"]],
+  ["conv",["conv.out_proj"]],
+  ["full_attention",["self_attn.gate_proj","self_attn.k_proj","self_attn.o_proj","self_attn.q_proj","self_attn.v_proj"]],
+  ["conv",["conv.out_proj","feed_forward.w2"]],
+  ["sliding_attention",["self_attn.gate_proj","self_attn.o_proj","self_attn.v_proj"]],
+  ["full_attention",["feed_forward.w2","self_attn.gate_proj","self_attn.o_proj","self_attn.v_proj"]],
+  ["full_attention",["self_attn.gate_proj","self_attn.k_proj","self_attn.o_proj","self_attn.v_proj"]],
+  ["full_attention",["feed_forward.w2","self_attn.gate_proj","self_attn.q_proj","self_attn.v_proj"]],
+  ["full_attention",["self_attn.gate_proj","self_attn.o_proj","self_attn.v_proj"]]
+]

@@ -19,6 +19,9 @@ include = [
     "tests/**",
     "examples/*.rs",
     "examples/support/**",
+    # The generated checkpoint runner and its layouts are repository CI inputs.
+    "!examples/generated_checkpoint.rs",
+    "!examples/support/generated_checkpoints/**",
     "README.md",
     "LICENSE-MIT",
     "LICENSE-APACHE",
@@ -392,3 +395,6 @@ required-features = ["candle"]
 [[example]]
 name = "candle_gguf_reference"
 required-features = ["candle"]
+
+[[example]]
+name = "generated_checkpoint"
