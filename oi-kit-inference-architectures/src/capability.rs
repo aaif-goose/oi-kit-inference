@@ -245,6 +245,7 @@ fn qwen_spec(
             attention_bias: args.variant == QwenVariant::Qwen2,
             mlp_bias: false,
             rope_scaling: args.rope_scaling.clone(),
+            rope_frequency_factors: None,
             attention_schedule: args.attention_schedule.clone(),
             quantization: None,
             quantized_weights: None,

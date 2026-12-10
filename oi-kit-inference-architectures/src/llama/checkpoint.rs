@@ -171,13 +171,25 @@ pub fn gguf_plan(
     let declarations = declaration
         .parameter_description(args, crate::decoder::ParameterEncoding::Logical)
         .map_err(|error| error.to_string())?;
-    gguf_plan_from_parameters(
+    let mut plan = gguf_plan_from_parameters(
         args,
         declarations
             .groups()
             .iter()
             .flat_map(|group| group.members()),
-    )
+    )?;
+    let mut rotary = GgufTensorConstraint::required(
+        "rope_freqs.weight",
+        vec![args.head_dim as usize / 2],
+        GgufTypeConstraint::Exact(oi_kit_inference_gguf::GgmlType::F32),
+    );
+    rotary.requirement = oi_kit_inference_checkpoint::schema::TensorRequirement::Optional;
+    rotary.role = oi_kit_inference_checkpoint::schema::TensorRole::ArtifactMetadata;
+    plan.catalog_policy
+        .allowed_prefixes
+        .retain(|prefix| prefix != "rope_freqs.");
+    plan.common_tensors.push(rotary);
+    Ok(plan)
 }
 
 pub(crate) fn gguf_plan_from_parameters<'a>(
@@ -223,4 +235,66 @@ pub(crate) fn gguf_parameter_name(name: &str, args: &ModelArgs) -> String {
     } else {
         name
     }
+}
+
+/// Retains the exact, bounded rotary divisors of a Llama-family GGUF.
+pub(crate) fn retain_rotary_factors(
+    checkpoint: &oi_kit_inference_gguf::Checkpoint,
+    args: &mut ModelArgs,
+) -> Result<(), String> {
+    use oi_kit_inference_gguf::{Endian, GgmlType};
+    use oi_kit_inference_nn::{RotaryAlgorithm, RotaryArithmetic};
+    const NAME: &str = "rope_freqs.weight";
+    let Some(tensor) = checkpoint
+        .tensors()
+        .find(|tensor| tensor.descriptor().name == NAME)
+    else {
+        return Ok(());
+    };
+    let pairs = args.head_dim as usize / 2;
+    let descriptor = tensor.descriptor();
+    if pairs > 4096
+        || descriptor.dimensions != [pairs as u64]
+        || descriptor.ggml_type != GgmlType::F32
+    {
+        return Err("GGUF rotary divisors have invalid geometry or encoding".into());
+    }
+    if !matches!(
+        crate::rotary::normalize_algorithm(args.rope_scaling.as_ref())?,
+        RotaryAlgorithm::Default | RotaryAlgorithm::Linear { .. }
+    ) {
+        return Err("GGUF rotary divisors require uniform position scaling".into());
+    }
+    args.rotary_arithmetic = RotaryArithmetic::Native;
+    if checkpoint.has_payload_access() {
+        let payload = checkpoint
+            .materializer()
+            .raw_tensor(NAME)
+            .map_err(|err| err.to_string())?;
+        let factors = payload
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| match payload.endian() {
+                Endian::Little => f32::from_le_bytes(*bytes),
+                Endian::Big => f32::from_be_bytes(*bytes),
+            })
+            .collect::<Vec<_>>();
+        if factors.len() != pairs
+            || factors
+                .iter()
+                .any(|factor| !factor.is_finite() || *factor <= 0.0)
+        {
+            return Err(
+                "GGUF rotary divisors must contain one finite positive F32 value per rotary pair"
+                    .into(),
+            );
+        }
+        args.rope_frequency_factors = Some(factors.into());
+        use crate::decoder::Config as _;
+        args.prepared_layer_rotary(0, args.head_dim)
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
 }

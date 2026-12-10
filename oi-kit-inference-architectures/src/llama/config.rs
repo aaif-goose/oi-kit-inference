@@ -66,6 +66,8 @@ pub struct ModelArgs {
     pub mlp_bias: bool,
     /// External RoPE scaling metadata retained for identity and plan emission.
     pub rope_scaling: Option<HashMap<String, RopeValue>>,
+    /// GGUF divisors for the frequencies of individual rotary pairs.
+    pub rope_frequency_factors: Option<std::sync::Arc<[f32]>>,
     /// Exact ordered attention policy for every decoder layer.
     pub attention_schedule: LayerSchedule<AttentionPolicy>,
     /// Canonical model-wide stored weight encoding.
@@ -273,6 +275,45 @@ impl Config for ModelArgs {
                 .expect("validated Llama RoPE algorithm"),
         }
     }
+
+    fn prepared_layer_rotary(
+        &self,
+        layer: usize,
+        dimensions: i32,
+    ) -> Result<oi_kit_inference_nn::PreparedRotarySpec, oi_kit_inference_nn::Error> {
+        let mut prepared = self.layer_rotary_spec(layer, dimensions).prepare()?;
+        let Some(factors) = &self.rope_frequency_factors else {
+            return Ok(prepared);
+        };
+        use oi_kit_inference_nn::{Error, PreparedRotaryAlgorithm};
+        let PreparedRotaryAlgorithm::Standard { factor } = prepared.algorithm else {
+            return Err(Error::backend(
+                "GGUF rotary divisors require uniform position scaling",
+            ));
+        };
+        if factors.len() != (dimensions / 2) as usize {
+            return Err(Error::backend(
+                "GGUF rotary divisor count differs from rotary geometry",
+            ));
+        }
+        let denominators = factors
+            .iter()
+            .enumerate()
+            .map(|(index, divisor)| {
+                prepared.base.powf(2.0 * index as f32 / dimensions as f32) * divisor * factor
+            })
+            .collect::<Vec<_>>();
+        if denominators
+            .iter()
+            .any(|value| !value.is_finite() || *value <= 0.0)
+        {
+            return Err(Error::backend(
+                "GGUF rotary frequency denominator is invalid",
+            ));
+        }
+        prepared.algorithm = PreparedRotaryAlgorithm::FrequencyTable(denominators);
+        Ok(prepared)
+    }
 }
 
 /// Reads and normalizes a Hugging Face configuration document.
@@ -395,6 +436,7 @@ pub fn model_args_from_gguf_catalog(
         attention_bias: arrays.any(&mut attention_bias),
         mlp_bias: arrays.any(&mut mlp_bias),
         rope_scaling,
+        rope_frequency_factors: None,
         attention_schedule,
         quantization: None,
         quantized_weights: None,
@@ -575,6 +617,7 @@ fn normalize_model_args(mut source: ModelArgsSource) -> Result<ModelArgs, Config
         attention_bias: source.attention_bias,
         mlp_bias: source.mlp_bias,
         rope_scaling: source.rope_scaling,
+        rope_frequency_factors: None,
         attention_schedule,
         quantization,
         quantized_weights: None,
@@ -745,6 +788,16 @@ pub fn prompt_cache_architecture_fingerprint(args: &ModelArgs) -> String {
             ),
         ]
         .into_iter()
+        .chain(args.rope_frequency_factors.as_ref().map(|factors| {
+            (
+                "rope_frequency_factors",
+                factors
+                    .iter()
+                    .map(|factor| format!("{:08x}", factor.to_bits()))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        }))
         .chain(
             args.packed_activation_dots
                 .then(|| ("packed_activation_dots", "true".into())),

@@ -454,6 +454,7 @@ fn gguf_fixture(
                 .filter_map(|g| g.variants.first())
                 .flat_map(|v| &v.tensors),
         )
+        .filter(|t| family == "llama" || t.key != "rope_freqs.weight")
         .map(|t| {
             let dtype = if t.shape.len() == 2 {
                 encoding
@@ -461,8 +462,14 @@ fn gguf_fixture(
                 GgmlType::F32
             };
             let (block, bytes) = dtype.block_and_bytes().unwrap();
-            let bytes =
-                vec![0; t.shape.iter().product::<usize>() / block as usize * bytes as usize];
+            let elements = t.shape.iter().product::<usize>();
+            let bytes = if t.key == "rope_freqs.weight" {
+                (0..elements)
+                    .flat_map(|pair| (1.0_f32 + pair as f32 / 4.0).to_le_bytes())
+                    .collect()
+            } else {
+                vec![0; elements / block as usize * bytes as usize]
+            };
             (
                 t.key.clone(),
                 t.shape.iter().rev().map(|n| *n as u64).collect::<Vec<_>>(),
