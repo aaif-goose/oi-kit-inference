@@ -580,6 +580,120 @@ pub fn open_prepared_safetensors_source(
     )))
 }
 
+/// Opens a separate SafeTensors artifact in a disjoint logical namespace.
+/// Physical filenames, tensor identities and byte selections remain exact.
+pub fn open_namespaced_safetensors_source(
+    shards: SafetensorsShards,
+    catalog: Arc<BTreeMap<String, TensorMetadata>>,
+    resolution: crate::validation::ResolvedCheckpointPlan,
+    max_cached_shards: usize,
+    cache: Option<&crate::prepared_cache::PreparedCheckpointCachePolicy>,
+    prefix: &'static str,
+) -> Result<SharedCheckpointSource, StoreError> {
+    if prefix.is_empty() {
+        return Err(StoreError::Internal(
+            "checkpoint source namespace is empty".into(),
+        ));
+    }
+    Ok(Arc::new(NamespacedSafetensorsSource {
+        source: open_prepared_safetensors_source(
+            shards,
+            catalog,
+            resolution,
+            max_cached_shards,
+            cache,
+        )?,
+        prefix,
+        recipes: Default::default(),
+    }))
+}
+
+struct NamespacedSafetensorsSource {
+    source: SharedCheckpointSource,
+    prefix: &'static str,
+    recipes: RecipeInferenceCache,
+}
+
+impl NamespacedSafetensorsSource {
+    fn physical<'a>(&self, key: &'a str) -> Result<&'a str, StoreError> {
+        key.strip_prefix(self.prefix)
+            .ok_or_else(|| StoreError::UnknownTensor { key: key.into() })
+    }
+}
+
+impl CheckpointSource for NamespacedSafetensorsSource {
+    fn has_direct_encoded_leases(&self) -> bool {
+        self.source.has_direct_encoded_leases()
+    }
+    fn retained_payload_bytes_upper_bound(&self) -> Option<u64> {
+        self.source.retained_payload_bytes_upper_bound()
+    }
+    fn prepared_cache_policy(
+        &self,
+    ) -> Option<&crate::prepared_cache::PreparedCheckpointCachePolicy> {
+        self.source.prepared_cache_policy()
+    }
+    fn recipe_cache(&self) -> Option<&RecipeInferenceCache> {
+        Some(&self.recipes)
+    }
+    fn source_keys(&self) -> Vec<String> {
+        self.source
+            .source_keys()
+            .into_iter()
+            .map(|key| format!("{}{key}", self.prefix))
+            .collect()
+    }
+    fn source_metadata(&self, key: &str) -> Result<TensorMetadata, StoreError> {
+        let mut metadata = self.source.source_metadata(self.physical(key)?)?;
+        metadata.name = key.into();
+        Ok(metadata)
+    }
+    fn source_provenance(&self, key: &str) -> Result<TensorSourceProvenance, StoreError> {
+        let mut provenance = self.source.source_provenance(self.physical(key)?)?;
+        provenance.catalog_key = key.into();
+        provenance.output = key.into();
+        Ok(provenance)
+    }
+    fn acquire_lease(&self, request: TensorReadRequest) -> Result<CheckpointLease, StoreError> {
+        let physical = TensorReadRequest {
+            key: self.physical(&request.key)?.into(),
+            ..request.clone()
+        };
+        let CheckpointLease::Safetensors(mut lease) = self.source.acquire_lease(physical)? else {
+            return Err(StoreError::Internal(
+                "namespaced SafeTensors source returned another lease type".into(),
+            ));
+        };
+        lease.metadata.name = request.key;
+        Ok(CheckpointLease::Safetensors(lease))
+    }
+    fn prepare_encoded_read(
+        &self,
+        requests: &[TensorReadRequest],
+    ) -> Result<Option<EncodedReadBatch>, StoreError> {
+        let requests = requests
+            .iter()
+            .map(|request| {
+                Ok(TensorReadRequest {
+                    key: self.physical(&request.key)?.into(),
+                    ..request.clone()
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let mut batch = self.source.prepare_encoded_read(&requests)?;
+        if let Some(batch) = batch.as_mut() {
+            batch.prefix_tensor_names(self.prefix);
+        }
+        Ok(batch)
+    }
+    fn source_diagnostics(&self) -> Result<WeightStoreDiagnostics, StoreError> {
+        self.source.source_diagnostics()
+    }
+    fn is_checkpoint_contract_resolved(&self) -> bool {
+        true
+    }
+}
+
 /// Opens one admitted SafeTensors source and proves its retained schema resolution still holds.
 ///
 /// Header and provenance validation happen before the resolved view is published. Payload bytes

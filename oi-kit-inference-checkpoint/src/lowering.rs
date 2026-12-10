@@ -124,7 +124,8 @@ impl WeightLoweringDescriptor {
                 }
                 let bits = match self.executable() {
                     LinearFormat::Affine(format) => usize::try_from(format.bits).ok(),
-                    LinearFormat::MxFp4 | LinearFormat::NvFp4 => Some(4),
+                    LinearFormat::MxFp4 | LinearFormat::NvFp4 | LinearFormat::NvFp4Block => Some(4),
+                    LinearFormat::MxFp8 => Some(8),
                     _ => None,
                 };
                 bits.is_some_and(|bits| {
@@ -222,8 +223,8 @@ impl WeightLoweringDescriptor {
                         .ok()
                         .is_some_and(|group| extent.is_multiple_of(group))
             }
-            LinearFormat::MxFp4 => extent.is_multiple_of(32),
-            LinearFormat::NvFp4 => extent.is_multiple_of(16),
+            LinearFormat::MxFp4 | LinearFormat::MxFp8 => extent.is_multiple_of(32),
+            LinearFormat::NvFp4 | LinearFormat::NvFp4Block => extent.is_multiple_of(16),
             LinearFormat::GgufIQuant { ggml_type, .. } => ggml_type
                 .block_and_bytes()
                 .ok()

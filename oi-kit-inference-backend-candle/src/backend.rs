@@ -70,11 +70,14 @@ impl CandleNeuralBackend {
             .union(NeuralOperatorCapabilities::SIGN)
             .union(NeuralOperatorCapabilities::SQRT)
             .union(NeuralOperatorCapabilities::CAST_FLOAT)
+            .union(NeuralOperatorCapabilities::CASCADED_RMS)
             .union(NeuralOperatorCapabilities::CASCADED_LAYER_NORM)
             .union(NeuralOperatorCapabilities::CONV2D)
             .union(NeuralOperatorCapabilities::EQUAL_I32);
 
     pub(crate) const LOCAL_OPERATORS: NeuralOperatorCapabilities = Self::ACCELERATOR_OPERATORS
+        .union(NeuralOperatorCapabilities::CHANNEL_MAJOR_RMS)
+        .union(NeuralOperatorCapabilities::JOINT_GROUP_SELECTION)
         .union(NeuralOperatorCapabilities::RELATIVE_ATTENTION)
         .union(NeuralOperatorCapabilities::INDEXED_ATTENTION)
         .union(NeuralOperatorCapabilities::ATTENTION_SOFTCAP)
@@ -86,7 +89,9 @@ impl CandleNeuralBackend {
         .union(NeuralOperatorCapabilities::SOFTPLUS)
         .union(NeuralOperatorCapabilities::L2_NORMALIZE)
         .union(NeuralOperatorCapabilities::GATED_DELTA_SCAN)
-        .union(NeuralOperatorCapabilities::WEIGHTED_EMBEDDING);
+        .union(NeuralOperatorCapabilities::WEIGHTED_EMBEDDING)
+        .union(NeuralOperatorCapabilities::RANKED_TOPK)
+        .union(NeuralOperatorCapabilities::SCATTER_LAST_AXIS);
 
     pub(crate) const REALTIME_OPERATORS: NeuralOperatorCapabilities =
         NeuralOperatorCapabilities::SIN_COS
@@ -99,8 +104,13 @@ impl CandleNeuralBackend {
 }
 
 impl NeuralBackend for CandleNeuralBackend {
-    const OPERATOR_CAPABILITIES: NeuralOperatorCapabilities =
-        Self::LOCAL_OPERATORS.union(Self::REALTIME_OPERATORS);
+    const OPERATOR_CAPABILITIES: NeuralOperatorCapabilities = Self::LOCAL_OPERATORS
+        .union(Self::REALTIME_OPERATORS)
+        .union(NeuralOperatorCapabilities::GROUPED_LINEAR)
+        .union(NeuralOperatorCapabilities::POOLED_ATTENTION)
+        .union(NeuralOperatorCapabilities::POOLED_POSITION_SELECTION)
+        .union(NeuralOperatorCapabilities::POOLED_MASK_GATHER)
+        .union(NeuralOperatorCapabilities::ROPE_WITH_FREQUENCIES);
 
     type Tensor = CandleTensor;
     type Linear = CandleLinear;
@@ -418,6 +428,44 @@ impl NeuralBackend for CandleNeuralBackend {
         context: &CandleContext,
     ) -> Result<CandleTensor, Error> {
         crate::attention::resident_indexed_attention(&input, context)
+    }
+
+    fn pooled_attention(
+        input: oi_kit_inference_nn::PooledAttentionInput<'_, CandleTensor>,
+        context: &CandleContext,
+    ) -> Result<CandleTensor, Error> {
+        let local = input.local.expand_dims(1, context)?;
+        let pooled = input.pooled.expand_dims(1, context)?;
+        let keys = CandleTensor::concatenate(&[local, pooled], 2, context)?;
+        let mask = crate::attention::pooled_mask(&input)?;
+        Self::attention_with_sinks(
+            oi_kit_inference_nn::AttentionRequest {
+                queries: input.queries.clone(),
+                values: keys.clone(),
+                keys,
+                scale: input.scale,
+                mask: mask.as_ref(),
+                sinks: input.sinks,
+                softcap: None,
+                arithmetic: oi_kit_inference_nn::AttentionArithmetic::Fused,
+            },
+            context,
+        )
+    }
+
+    fn select_pooled_positions(
+        input: oi_kit_inference_nn::PooledPositionInput<'_, CandleTensor>,
+        _: &CandleContext,
+    ) -> Result<CandleTensor, Error> {
+        crate::attention::select_pooled_positions(&input)
+    }
+
+    fn gather_pooled_mask(
+        mask: &CandleTensor,
+        selected_positions: &CandleTensor,
+        _: &CandleContext,
+    ) -> Result<CandleTensor, Error> {
+        crate::attention::gather_pooled_mask(mask, selected_positions)
     }
 
     fn sliding_window_attention(

@@ -18,7 +18,8 @@ impl BlockDecoder {
     pub fn new(encoding: GgmlType, endian: Endian) -> Result<Self> {
         if !matches!(
             encoding,
-            GgmlType::Q4_0
+            GgmlType::Q2_0
+                | GgmlType::Q4_0
                 | GgmlType::Q4_1
                 | GgmlType::Q5_0
                 | GgmlType::Q5_1
@@ -162,6 +163,15 @@ impl BlockDecoder {
     }
     fn block<T>(self, b: &[u8], y: &mut [T], encode: &impl Fn(f32) -> T) {
         match self.encoding {
+            GgmlType::Q2_0 => {
+                let scale = self.half(b);
+                for (value, code) in y.as_chunks_mut::<4>().0.iter_mut().zip(&b[2..]) {
+                    for (shift, output) in value.iter_mut().enumerate() {
+                        let code = (code >> (shift * 2)) & 3;
+                        *output = encode(scale * (f32::from(code) - 1.0));
+                    }
+                }
+            }
             GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 => {
                 let d = self.half(b);
                 let asymmetric = matches!(self.encoding, GgmlType::Q4_1 | GgmlType::Q5_1);

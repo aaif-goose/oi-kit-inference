@@ -210,7 +210,10 @@ impl ReplicatedTextMechanismSupport for CandlePreparation {
             (
                 SourceTensorEncoding::Safetensors(StoredDtype::U32)
                 | SourceTensorEncoding::RecipeOutput(StoredDtype::U32),
-                LinearFormat::Affine(_) | LinearFormat::MxFp4,
+                LinearFormat::Affine(_)
+                | LinearFormat::MxFp4
+                | LinearFormat::MxFp8
+                | LinearFormat::NvFp4Block,
             ) => self
                 .0
                 .supports_word_matrix(descriptor.logical_shape().len()),
@@ -252,13 +255,12 @@ impl ReplicatedTextMechanismSupport for CandlePreparation {
                         },
                     )
             }
-            (SourceTensorEncoding::Gguf { ggml_type, .. }, LinearFormat::Dense) => {
+            (SourceTensorEncoding::Gguf { ggml_type, endian }, LinearFormat::Dense) => {
                 matches!(
                     ggml_type,
                     GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::I32
                 ) || (self.0.supports_local_text_extensions()
-                    && (*ggml_type == GgmlType::MxFp4
-                        || oi_kit_inference_gguf::affine_layout(*ggml_type).is_some()))
+                    && oi_kit_inference_gguf::BlockDecoder::new(*ggml_type, *endian).is_ok())
             }
             (
                 SourceTensorEncoding::Gguf { ggml_type, endian },
@@ -534,7 +536,17 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
             mechanisms
                 .into_iter()
                 .filter(|_| self.0.supports_local_text_extensions())
-                .chain(self.0.is_cpu().then_some(M::SameDeviceAttentionBorrow)),
+                .chain(
+                    self.0
+                        .is_cpu()
+                        .then_some([
+                            M::SameDeviceAttentionBorrow,
+                            M::GroupedNeuralOperations,
+                            M::HyperNeuralOperations,
+                        ])
+                        .into_iter()
+                        .flatten(),
+                ),
         )
     }
 

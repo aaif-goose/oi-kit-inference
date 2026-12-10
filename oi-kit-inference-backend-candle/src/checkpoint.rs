@@ -35,6 +35,15 @@ pub(crate) fn native_dtype(dtype: &RecipeDtype) -> Result<DType, Error> {
     }
 }
 
+fn recipe_storage_dtype(dtype: &RecipeDtype) -> Result<DType, Error> {
+    // Candle imports signed byte payloads as raw bytes for packed word views.
+    if *dtype == RecipeDtype::I8 {
+        Ok(DType::U8)
+    } else {
+        native_dtype(dtype)
+    }
+}
+
 fn recipe_dtype(dtype: DType) -> Option<RecipeDtype> {
     Some(match dtype {
         DType::F16 => RecipeDtype::F16,
@@ -81,7 +90,7 @@ pub(crate) fn import_bytes(
     } else {
         shape
     };
-    let dtype = native_dtype(dtype)?;
+    let dtype = recipe_storage_dtype(dtype)?;
     check_recipe_shape(shape)?;
     let expected = shape
         .iter()
@@ -107,9 +116,13 @@ fn validate_recipe_node(
 ) -> Result<(), Error> {
     match recipe {
         DerivedWeightRecipe::Source { key, .. } => match encoding(key).map_err(Error::from)? {
-            SourceTensorEncoding::Safetensors(dtype) => native_dtype(&dtype.into()).map(|_| ()),
+            SourceTensorEncoding::Safetensors(dtype)
+            | SourceTensorEncoding::RecipeOutput(dtype) => {
+                recipe_storage_dtype(&dtype.into()).map(|_| ())
+            }
             SourceTensorEncoding::Gguf {
-                ggml_type: GgmlType::F16 | GgmlType::Bf16 | GgmlType::F32 | GgmlType::I32,
+                ggml_type:
+                    GgmlType::F16 | GgmlType::Bf16 | GgmlType::F32 | GgmlType::F8E4M3 | GgmlType::I32,
                 ..
             } => Ok(()),
             SourceTensorEncoding::Gguf { ggml_type, endian }
@@ -127,7 +140,10 @@ fn validate_recipe_node(
         | DerivedWeightRecipe::Concatenate { .. }
         | DerivedWeightRecipe::Stack { .. }
         | DerivedWeightRecipe::Select { .. }
+        | DerivedWeightRecipe::WidenFourBitWords { .. }
+        | DerivedWeightRecipe::ReciprocalF32Scale { .. }
         | DerivedWeightRecipe::NegLog { .. }
+        | DerivedWeightRecipe::DecodeAffine { .. }
         | DerivedWeightRecipe::DecodeTensorFp8 { .. }
         | DerivedWeightRecipe::ScaleF32 { .. } => Ok(()),
         DerivedWeightRecipe::Cast { dtype, .. }
@@ -158,7 +174,7 @@ pub(crate) fn preflight_recipe_catalog(
             // Native byte reinterprets have an exact input and output storage type.
             if let DerivedWeightRecipe::View { input, .. } = node {
                 let input = input.infer(catalog).map_err(Error::classified)?;
-                if !matches!(native_dtype(input.dtype())?, DType::U8 | DType::U32) {
+                if !matches!(recipe_storage_dtype(input.dtype())?, DType::U8 | DType::U32) {
                     return Err(Error::backend(
                         "byte reinterpretation requires U8 or U32 storage",
                     ));
@@ -168,10 +184,10 @@ pub(crate) fn preflight_recipe_catalog(
                 let input = input.infer(catalog).map_err(Error::classified)?;
                 if matches!(
                     input.dtype(),
-                    RecipeDtype::F4 | RecipeDtype::F8E4M3 | RecipeDtype::F8E8M0
+                    RecipeDtype::I8 | RecipeDtype::F4 | RecipeDtype::F8E4M3 | RecipeDtype::F8E8M0
                 ) {
                     return Err(Error::backend(
-                        "encoded FP8 values require an exact decoder",
+                        "encoded checkpoint bytes require a storage view or exact decoder",
                     ));
                 }
             }
@@ -196,7 +212,7 @@ pub(crate) fn preflight_recipe_catalog(
                     "negative logarithm requires floating checkpoint values",
                 ));
             }
-            native_dtype(output.dtype())?;
+            recipe_storage_dtype(output.dtype())?;
             check_recipe_shape(output.shape())
         },
         &Error::classified,
@@ -333,6 +349,33 @@ impl RecipeExecution for CandleContext {
             DerivedWeightRecipe::View { dtype, shape, .. } => {
                 reinterpret_bytes(unary()?, dtype, shape, self)
             }
+            DerivedWeightRecipe::WidenFourBitWords { .. } => {
+                let input = unary()?;
+                let mut shape = input.dims().to_vec();
+                *shape.last_mut().expect("validated packed word dimension") *= 2;
+                CandleTensor::wrap((|| {
+                    let input = input.flatten_all()?.to_vec1::<u32>()?;
+                    let output = input
+                        .into_iter()
+                        .flat_map(
+                            oi_kit_inference_checkpoint::word_quantization::widen_four_bit_word,
+                        )
+                        .collect::<Vec<_>>();
+                    NativeTensor::from_vec(output, shape.as_slice(), &self.device)
+                })())
+            }
+            DerivedWeightRecipe::ReciprocalF32Scale { .. } => CandleTensor::wrap((|| {
+                let input = unary().map_err(candle_core::Error::wrap)?;
+                if input
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .into_iter()
+                    .any(|value| !value.is_finite() || value <= 0. || !value.recip().is_finite())
+                {
+                    candle_core::bail!("inverse scale must yield a positive finite multiplier");
+                }
+                input.recip()
+            })()),
             DerivedWeightRecipe::NegLog { .. } => {
                 let input = unary()?;
                 CandleTensor::wrap((|| {
@@ -349,6 +392,34 @@ impl RecipeExecution for CandleContext {
                     wide.neg()?.log()?.to_dtype(input.dtype())
                 })())
             }
+            DerivedWeightRecipe::DecodeAffine { format, .. } => {
+                let [weight, scales, biases] = operands.as_slice() else {
+                    return Err(Error::backend("expected affine words, scales and biases"));
+                };
+                CandleTensor::wrap((|| {
+                    let mut shape = scales.value.dims().to_vec();
+                    let groups = shape.last_mut().expect("validated affine shape");
+                    let groups_per_row = *groups;
+                    *groups *= format.group_size as usize;
+                    let decoded = oi_kit_inference_checkpoint::word_quantization::decode_affine(
+                        &weight.value.flatten_all()?.to_vec1::<u32>()?,
+                        &scales
+                            .value
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?,
+                        &biases
+                            .value
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?,
+                        groups_per_row,
+                        *format,
+                    )
+                    .map_err(candle_core::Error::wrap)?;
+                    NativeTensor::from_vec(decoded, shape.as_slice(), &self.device)
+                })())
+            }
             DerivedWeightRecipe::DecodeTensorFp8 { .. } | DerivedWeightRecipe::ScaleF32 { .. } => {
                 let [weight, scale] = operands.as_slice() else {
                     return Err(Error::backend("expected weight and scalar recipe operands"));
@@ -360,11 +431,19 @@ impl RecipeExecution for CandleContext {
                     );
                 }
                 CandleTensor::wrap((|| {
-                    let scalar = scale.value.reshape(())?.to_scalar::<f32>()?;
-                    if !scalar.is_finite() || scalar <= 0. {
+                    let scales = scale.value.flatten_all()?.to_vec1::<f32>()?;
+                    if scales
+                        .iter()
+                        .any(|factor| !factor.is_finite() || *factor <= 0.)
+                    {
                         candle_core::bail!("checkpoint scale must be positive and finite");
                     }
-                    weight.value.affine(f64::from(scalar), 0.)
+                    if scale.value.dims().is_empty() {
+                        return weight.value.affine(f64::from(scales[0]), 0.);
+                    }
+                    let mut shape = vec![1; weight.value.rank()];
+                    shape[0] = scales.len();
+                    weight.value.broadcast_mul(&scale.value.reshape(shape)?)
                 })())
             }
             DerivedWeightRecipe::Cast { dtype, .. } => {
@@ -483,6 +562,7 @@ fn materialize_gguf(
                 DenseDtype::F32 => RecipeDtype::F32,
                 DenseDtype::F16 => RecipeDtype::F16,
                 DenseDtype::Bf16 => RecipeDtype::BF16,
+                DenseDtype::F8E4M3 => RecipeDtype::F8E4M3,
                 DenseDtype::I32 => RecipeDtype::I32,
                 _ => return Err(Error::backend("unsupported dense GGUF dtype")),
             };

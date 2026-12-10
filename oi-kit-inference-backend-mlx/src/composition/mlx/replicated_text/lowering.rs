@@ -33,7 +33,10 @@ pub(crate) fn supports_direct(descriptor: &WeightLoweringDescriptor) -> bool {
         }
         (
             SourceTensorEncoding::Safetensors(StoredDtype::U32),
-            LinearFormat::MxFp4 | LinearFormat::NvFp4,
+            LinearFormat::MxFp4
+            | LinearFormat::MxFp8
+            | LinearFormat::NvFp4Block
+            | LinearFormat::NvFp4,
         ) => true,
         (SourceTensorEncoding::Safetensors(StoredDtype::U8), LinearFormat::MxFp4) => true,
         (SourceTensorEncoding::Safetensors(StoredDtype::F4), LinearFormat::MxFp4) => true,
@@ -42,7 +45,10 @@ pub(crate) fn supports_direct(descriptor: &WeightLoweringDescriptor) -> bool {
         }
         (
             SourceTensorEncoding::RecipeOutput(StoredDtype::U32),
-            LinearFormat::MxFp4 | LinearFormat::NvFp4,
+            LinearFormat::MxFp4
+            | LinearFormat::MxFp8
+            | LinearFormat::NvFp4Block
+            | LinearFormat::NvFp4,
         ) => true,
         (SourceTensorEncoding::RecipeOutput(StoredDtype::U8), LinearFormat::MxFp4) => true,
         (
@@ -55,15 +61,13 @@ pub(crate) fn supports_direct(descriptor: &WeightLoweringDescriptor) -> bool {
             | SourceTensorEncoding::RecipeOutput(StoredDtype::F8E4M3),
             LinearFormat::E4M3BlockFp8(format),
         ) => format.validate().is_ok() && format.block_rows == 128 && format.block_columns == 128,
-        (SourceTensorEncoding::Gguf { ggml_type, .. }, LinearFormat::Dense) => {
+        (SourceTensorEncoding::Gguf { ggml_type, endian }, LinearFormat::Dense) => {
             matches!(
                 ggml_type,
                 oi_kit_inference_gguf::GgmlType::F16
                     | oi_kit_inference_gguf::GgmlType::F32
                     | oi_kit_inference_gguf::GgmlType::Bf16
-            ) || gguf_affine(*ggml_type).is_some()
-                || *ggml_type == oi_kit_inference_gguf::GgmlType::MxFp4
-                || NativeQuantizationFormat::from_ggml_type(*ggml_type).is_some()
+            ) || oi_kit_inference_gguf::BlockDecoder::new(*ggml_type, *endian).is_ok()
         }
         (SourceTensorEncoding::Gguf { ggml_type, .. }, LinearFormat::Affine(format)) => {
             gguf_affine(*ggml_type).is_some_and(|native| native == format)

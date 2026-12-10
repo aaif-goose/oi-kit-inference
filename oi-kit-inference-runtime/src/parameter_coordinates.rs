@@ -133,6 +133,10 @@ fn derive_coordinates(
                 oi_kit_inference_checkpoint::LinearFormat::Affine(format) => {
                     stored.checked_mul(32) == block.checked_mul(format.bits as usize)
                 }
+                oi_kit_inference_checkpoint::LinearFormat::MxFp8
+                | oi_kit_inference_checkpoint::LinearFormat::NvFp4Block => {
+                    stored.checked_mul(32) == block.checked_mul(quantization.bits() as usize)
+                }
                 oi_kit_inference_checkpoint::LinearFormat::MxFp4 => {
                     stored.checked_mul(8) == block.checked_mul(4)
                         || stored.checked_mul(32) == block.checked_mul(4)

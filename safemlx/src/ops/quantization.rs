@@ -18,7 +18,9 @@ pub enum QuantizationMode {
     Affine,
     /// Microscaling FP4 with one E8M0 scale for every 32 values.
     MxFp4,
-    /// E2M1 values with block-16 E4M3 scales and a separately retained global scale.
+    /// Microscaling FP8 with one E8M0 scale for every 32 values.
+    MxFp8,
+    /// E2M1 values with block-16 E4M3 scales.
     NvFp4,
 }
 
@@ -27,6 +29,7 @@ impl QuantizationMode {
         match self {
             Self::Affine => c"affine",
             Self::MxFp4 => c"mxfp4",
+            Self::MxFp8 => c"mxfp8",
             Self::NvFp4 => c"nvfp4",
         }
     }
@@ -43,6 +46,11 @@ impl QuantizationMode {
                 "NVFP4 requires group_size=16 and bits=4",
             ));
         }
+        if self == Self::MxFp8 && (group_size != 32 || bits != 8) {
+            return Err(crate::error::Exception::custom(
+                "MXFP8 requires group_size=32 and bits=8",
+            ));
+        }
         if self == Self::MxFp4 && (group_size != 32 || bits != 4) {
             return Err(crate::error::Exception::custom(format!(
                 "MXFP4 requires group_size=32 and bits=4, got group_size={group_size} bits={bits}"
@@ -52,14 +60,14 @@ impl QuantizationMode {
     }
 }
 
-/// Arrays returned by quantization. MXFP4 has no quantization bias tensor.
+/// Arrays returned by quantization. Only affine encoding returns a bias tensor.
 #[derive(Debug, Clone)]
 pub struct QuantizedArrays {
     /// Packed quantized values.
     pub weight: Array,
     /// Per-group scales.
     pub scales: Array,
-    /// Per-group affine biases, absent for MXFP4.
+    /// Per-group biases returned by affine quantization.
     pub biases: Option<Array>,
 }
 

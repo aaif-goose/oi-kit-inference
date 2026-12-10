@@ -5836,7 +5836,9 @@ fn validate_architecture_parameters(
                     })?
                 }
                 oi_kit_inference_checkpoint::LinearFormat::MxFp4
-                | oi_kit_inference_checkpoint::LinearFormat::NvFp4 => 4,
+                | oi_kit_inference_checkpoint::LinearFormat::NvFp4
+                | oi_kit_inference_checkpoint::LinearFormat::NvFp4Block => 4,
+                oi_kit_inference_checkpoint::LinearFormat::MxFp8 => 8,
                 oi_kit_inference_checkpoint::LinearFormat::Dense
                 | oi_kit_inference_checkpoint::LinearFormat::E4M3BlockFp8(_) => return Ok(packed),
                 oi_kit_inference_checkpoint::LinearFormat::GgufIQuant { ggml_type, .. } => {

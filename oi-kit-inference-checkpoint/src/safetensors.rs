@@ -427,6 +427,62 @@ impl SafetensorsMetadataCatalog {
         Self::from_admitted(SafetensorsShards::discover(path)?)
     }
 
+    /// Admits specified out-of-index members alongside a strictly validated primary index.
+    /// Every member must resolve inside the checkpoint's access roots and own unique tensor keys.
+    pub fn discover_with_members(
+        root: &Path,
+        members: &[&str],
+    ) -> Result<Self, SafetensorsShardError> {
+        let primary = Self::discover(root)?;
+        if members.is_empty() {
+            return Ok(primary);
+        }
+        let catalog = &primary.shards.0;
+        let mut logical_payload_paths = catalog.logical_payload_paths.clone();
+        let mut admissions = catalog.admissions.clone();
+        let mut tensors = (*primary.tensors).clone();
+        for &member in members {
+            let path = checkpoint_member_path(root, Path::new(member))?;
+            if admissions.contains_key(&path) || logical_payload_paths.contains_key(member) {
+                return Err(malformed_shard(&path, "duplicate supplemental member"));
+            }
+            let admission = AdmittedShard::new(&path, None)
+                .map_err(|error| malformed_shard(&path, error.to_string()))?;
+            let header = admission
+                .header(&path)
+                .map_err(|error| malformed_shard(&path, error.to_string()))?;
+            for (name, tensor) in header.tensors.iter() {
+                if tensors.insert(name.clone(), tensor.clone()).is_some() {
+                    return Err(malformed_shard(
+                        &path,
+                        format!("tensor {name:?} occurs in more than one admitted shard"),
+                    ));
+                }
+            }
+            logical_payload_paths.insert(member.into(), path.clone());
+            admissions.insert(path, Arc::new(admission));
+        }
+        let tensor_locations = tensors
+            .iter()
+            .map(|(name, tensor)| {
+                (
+                    name.clone(),
+                    tensor.backing_shard.clone().expect("validated shard"),
+                )
+            })
+            .collect();
+        Ok(Self {
+            shards: SafetensorsShards(Arc::new(ShardCatalog {
+                payload_paths: admissions.keys().cloned().collect(),
+                logical_payload_paths,
+                tensor_locations: Some(Arc::new(tensor_locations)),
+                admissions,
+                recipes: Default::default(),
+            })),
+            tensors: Arc::new(tensors),
+        })
+    }
+
     /// Admits complete physical members touched by matching tensor names.
     ///
     /// An indexed directory may omit unrelated members. Every retained member's

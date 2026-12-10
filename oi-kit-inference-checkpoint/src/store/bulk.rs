@@ -32,6 +32,12 @@ pub struct EncodedReadBatch {
 }
 
 impl EncodedReadBatch {
+    pub(super) fn prefix_tensor_names(&mut self, prefix: &str) {
+        for tensor in &mut self.tensors {
+            tensor.name.insert_str(0, prefix);
+        }
+    }
+
     /// Creates a generic exact-file read plan without a payload-cache entry.
     pub(crate) fn empty(reads: Arc<PayloadReads>) -> Self {
         Self {

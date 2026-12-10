@@ -1156,6 +1156,32 @@ pub struct ReplicatedTextRequirements {
     grouped_operations: Vec<GroupedOperationRequirement>,
 }
 
+fn validate_shared_derived_sources(
+    recipes: &BTreeMap<String, oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe>,
+    shared_source_keys: &BTreeSet<String>,
+) -> Result<(), ReplicatedTextContractError> {
+    if !shared_source_keys.is_empty() {
+        let mut claims: BTreeMap<_, usize> = shared_source_keys
+            .iter()
+            .map(|key| (key.as_str(), 0))
+            .collect();
+        for recipe in recipes.values() {
+            // source_keys counts a repeated operand only once per target.
+            for source in recipe.source_keys() {
+                if let Some(count) = claims.get_mut(source) {
+                    *count += 1;
+                }
+            }
+        }
+        if let Some((source, _)) = claims.into_iter().find(|(_, count)| *count < 2) {
+            return Err(ReplicatedTextContractError::invalid(format!(
+                "declared shared source {source:?} is not claimed by multiple derived targets"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl ReplicatedTextRequirements {
     /// Retains architecture-owned iterative geometry before mechanism selection.
     pub fn with_block_refinement(
@@ -1464,10 +1490,26 @@ impl ReplicatedTextRequirements {
 
     /// Attaches exact additive auxiliary parameter requirements before backend selection.
     pub fn with_auxiliary_parameters(
+        self,
+        parameters: Vec<ReplicatedTextParameterRequirement>,
+        recipes: BTreeMap<String, oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe>,
+        outputs: BTreeMap<String, oi_kit_inference_checkpoint::recipe::RecipeMetadata>,
+    ) -> Result<Self, ReplicatedTextContractError> {
+        self.with_auxiliary_parameters_and_shared_sources(
+            parameters,
+            recipes,
+            outputs,
+            BTreeSet::new(),
+        )
+    }
+
+    /// Attaches auxiliary recipes and the physical sources they deliberately share.
+    pub fn with_auxiliary_parameters_and_shared_sources(
         mut self,
         parameters: Vec<ReplicatedTextParameterRequirement>,
         recipes: BTreeMap<String, oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe>,
         outputs: BTreeMap<String, oi_kit_inference_checkpoint::recipe::RecipeMetadata>,
+        shared_source_keys: BTreeSet<String>,
     ) -> Result<Self, ReplicatedTextContractError> {
         if parameters
             .iter()
@@ -1508,6 +1550,8 @@ impl ReplicatedTextRequirements {
                 "auxiliary derivations do not match auxiliary parameters",
             ));
         }
+        validate_shared_derived_sources(&recipes, &shared_source_keys)?;
+        self.shared_source_keys.extend(shared_source_keys);
         self.derived_recipes.extend(recipes);
         self.derived_recipe_outputs.extend(outputs);
         self.auxiliary_parameters = parameters;
@@ -1556,25 +1600,7 @@ impl ReplicatedTextRequirements {
                 "derived recipe targets and inferred outputs differ",
             ));
         }
-        if !shared_source_keys.is_empty() {
-            let mut claims: BTreeMap<_, usize> = shared_source_keys
-                .iter()
-                .map(|key| (key.as_str(), 0))
-                .collect();
-            for recipe in recipes.values() {
-                // source_keys counts a repeated operand only once per target.
-                for source in recipe.source_keys() {
-                    if let Some(count) = claims.get_mut(source) {
-                        *count += 1;
-                    }
-                }
-            }
-            if let Some((source, _)) = claims.into_iter().find(|(_, count)| *count < 2) {
-                return Err(ReplicatedTextContractError::invalid(format!(
-                    "declared shared source {source:?} is not claimed by multiple derived targets"
-                )));
-            }
-        }
+        validate_shared_derived_sources(&recipes, &shared_source_keys)?;
         let mut targets: HashMap<_, _> = recipes.keys().map(|name| (name.as_str(), None)).collect();
         if !targets.is_empty() {
             for parameter in &mut self.parameters {
@@ -2561,7 +2587,10 @@ impl ReplicatedTextMaterializationTask {
                 &[]
             }
             LinearFormat::Dense | LinearFormat::GgufIQuant { .. } => &[],
-            LinearFormat::MxFp4 | LinearFormat::E4M3BlockFp8(_) => &[Scale],
+            LinearFormat::MxFp4
+            | LinearFormat::MxFp8
+            | LinearFormat::NvFp4Block
+            | LinearFormat::E4M3BlockFp8(_) => &[Scale],
             LinearFormat::NvFp4 => &[Scale, GlobalScale],
             LinearFormat::Affine(_) => &[Scale, AffineBias],
         };

@@ -388,3 +388,128 @@ fn gather_history_rows(
     }
     NativeTensor::cat(&spans, 2)?.contiguous()
 }
+
+pub(crate) fn pooled_mask(
+    input: &oi_kit_inference_nn::PooledAttentionInput<'_, CandleTensor>,
+) -> Result<Option<CandleTensor>, Error> {
+    if input.local_mask.is_none() && input.pooled_mask.is_none() {
+        return Ok(None);
+    }
+    let use_boolean = [input.local_mask, input.pooled_mask]
+        .into_iter()
+        .flatten()
+        .all(|mask| mask.boolean);
+    let joined = (|| {
+        let (batch, heads, queries, _) = input.queries.value.dims4()?;
+        let device = input.queries.value.device();
+        let mask = |mask: Option<&CandleTensor>, source: &CandleTensor| -> candle_core::Result<_> {
+            let keys = source.value.dim(1)?;
+            let shape = (batch, heads, queries, keys);
+            let dtype = if use_boolean { DType::U8 } else { DType::F32 };
+            let Some(mask) = mask else {
+                return NativeTensor::full(u8::from(use_boolean), (), device)?
+                    .to_dtype(dtype)?
+                    .broadcast_as(shape);
+            };
+            let values = if mask.boolean && !use_boolean {
+                let allowed = NativeTensor::zeros(mask.value.shape(), dtype, device)?;
+                let blocked = NativeTensor::full(f32::NEG_INFINITY, (), device)?
+                    .broadcast_as(mask.value.shape())?;
+                mask.value.where_cond(&allowed, &blocked)?
+            } else {
+                mask.value.to_dtype(dtype)?
+            };
+            values.broadcast_as(shape)
+        };
+        NativeTensor::cat(
+            &[
+                mask(input.local_mask, input.local)?,
+                mask(input.pooled_mask, input.pooled)?,
+            ],
+            3,
+        )
+    })();
+    let mut mask = CandleTensor::wrap(joined)?;
+    mask.boolean = use_boolean;
+    Ok(Some(mask))
+}
+
+pub(crate) fn select_pooled_positions(
+    input: &oi_kit_inference_nn::PooledPositionInput<'_, CandleTensor>,
+) -> Result<CandleTensor, Error> {
+    CandleTensor::wrap((|| {
+        let (batch, heads, tokens, width) = input.queries.value.dims4()?;
+        let (key_batch, pooled, key_width) = input.pooled_keys.value.dims3()?;
+        if batch != key_batch
+            || width != key_width
+            || input.head_weights.value.dims() != [batch, tokens, heads]
+            || input.top_k <= 0
+            || pooled == 0
+            || !input.scale.is_finite()
+            || input.scale <= 0.
+            || !input.head_scale.is_finite()
+            || input.head_scale <= 0.
+        {
+            candle_core::bail!("invalid pooled-position selection geometry or scale");
+        }
+        let queries =
+            input
+                .queries
+                .value
+                .to_dtype(DType::F32)?
+                .reshape((batch, heads * tokens, width))?;
+        let keys = input
+            .pooled_keys
+            .value
+            .to_dtype(DType::F32)?
+            .transpose(1, 2)?;
+        let scores = queries
+            .matmul(&keys)?
+            .reshape((batch, heads, tokens, pooled))?
+            .maximum(0f32)?
+            .affine(input.scale.into(), 0.)?;
+        let weights = input
+            .head_weights
+            .value
+            .to_dtype(DType::F32)?
+            .affine(input.head_scale.into(), 0.)?
+            .transpose(1, 2)?
+            .unsqueeze(3)?;
+        let mut scores = scores.broadcast_mul(&weights)?.sum(1)?;
+        if let Some(mask) = input.mask {
+            let negative_infinity = NativeTensor::full(f32::NEG_INFINITY, (), scores.device())?
+                .broadcast_as(scores.shape())?;
+            scores = mask
+                .value
+                .broadcast_as(scores.shape())?
+                .where_cond(&scores, &negative_infinity)?;
+        }
+        scores.contiguous()?.arg_sort_last_dim(false)?.narrow(
+            2,
+            0,
+            pooled.min(input.top_k as usize),
+        )
+    })())
+}
+
+pub(crate) fn gather_pooled_mask(
+    mask: &CandleTensor,
+    positions: &CandleTensor,
+) -> Result<CandleTensor, Error> {
+    let mut gathered = CandleTensor::wrap((|| {
+        let (queries, pooled) = mask.value.dims2()?;
+        let (batch, position_queries, selected) = positions.value.dims3()?;
+        if queries != position_queries {
+            candle_core::bail!("pooled mask and indices have different query counts");
+        }
+        let ids = crate::tensor::checked_gather_indices(&positions.value, pooled as i64)?;
+        let ids = NativeTensor::from_vec(ids, (batch, queries, selected), mask.value.device())?;
+        mask.value
+            .broadcast_as((batch, queries, pooled))?
+            .contiguous()?
+            .gather(&ids, 2)?
+            .unsqueeze(1)
+    })())?;
+    gathered.boolean = mask.boolean;
+    Ok(gathered)
+}

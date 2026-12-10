@@ -124,7 +124,10 @@ pub(super) fn record(
                     .push("dense weight dtype and any promotion storage are unknown".into());
             }
         }
-        LinearFormat::Affine(_) | LinearFormat::MxFp4 => {
+        LinearFormat::Affine(_)
+        | LinearFormat::MxFp4
+        | LinearFormat::MxFp8
+        | LinearFormat::NvFp4Block => {
             result.missing.push("native packed matmul's internal activation conversions/workspace are opaque; packed parameters are borrowed".into());
             result.missing.push("packed matmul result promotion from scale and quantization-bias representations is not established; logical output representation remains conditional".into());
         }
@@ -289,7 +292,13 @@ pub(super) fn record(
             StorageRetention::Evaluation,
         ));
         if format == LinearFormat::Dense && weight_element.is_none()
-            || matches!(format, LinearFormat::Affine(_) | LinearFormat::MxFp4)
+            || matches!(
+                format,
+                LinearFormat::Affine(_)
+                    | LinearFormat::MxFp4
+                    | LinearFormat::MxFp8
+                    | LinearFormat::NvFp4Block
+            )
             || matches!(format, LinearFormat::GgufIQuant { .. }) && device.is_none()
         {
             let pre_bias = result.storage.last_mut().expect("pre-bias output");

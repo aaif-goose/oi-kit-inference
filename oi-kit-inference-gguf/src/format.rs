@@ -331,6 +331,7 @@ impl MetadataValue {
 /// `ggml/src/ggml-common.h`, and `ggml/src/ggml.c`). The three
 /// `IQ4_NL_*_*` entries identify diagnostic codes with zero block and type
 /// sizes. They are not accepted as GGUF tensor encodings.
+/// Q2_0 follows the code and block layout in llama.cpp b13045.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GgmlType {
     F32,
@@ -366,6 +367,10 @@ pub enum GgmlType {
     /// GGML MXFP4 block: one E8M0 scale byte and 32 packed E2M1 values.
     MxFp4,
     NvFp4,
+    /// One F16 scale followed by 64 adjacent two-bit codes.
+    Q2_0,
+    /// OCP E4M3FN values stored one byte per scalar.
+    F8E4M3,
     Unknown(u32),
 }
 
@@ -404,6 +409,8 @@ impl GgmlType {
             38 => Self::RemovedIQ4NL8_8,
             39 => Self::MxFp4,
             40 => Self::NvFp4,
+            42 => Self::Q2_0,
+            43 => Self::F8E4M3,
             other => Self::Unknown(other),
         }
     }
@@ -441,6 +448,8 @@ impl GgmlType {
             Self::RemovedIQ4NL8_8 => 38,
             Self::MxFp4 => 39,
             Self::NvFp4 => 40,
+            Self::Q2_0 => 42,
+            Self::F8E4M3 => 43,
             Self::Unknown(v) => v,
         }
     }
@@ -448,7 +457,7 @@ impl GgmlType {
         match self {
             Self::F32 => Ok((1, 4)),
             Self::F16 | Self::Bf16 | Self::I16 => Ok((1, 2)),
-            Self::I8 => Ok((1, 1)),
+            Self::I8 | Self::F8E4M3 => Ok((1, 1)),
             Self::I32 => Ok((1, 4)),
             Self::I64 | Self::F64 => Ok((1, 8)),
             Self::Q4_0 => Ok((32, 18)),
@@ -472,6 +481,7 @@ impl GgmlType {
             Self::IQ1M => Ok((256, 56)),
             Self::MxFp4 => Ok((32, 17)),
             Self::NvFp4 => Ok((64, 36)),
+            Self::Q2_0 => Ok((64, 18)),
             Self::RemovedIQ4NL4_4 | Self::RemovedIQ4NL4_8 | Self::RemovedIQ4NL8_8 => {
                 Err(Error::UnsupportedTensorType(self.code()))
             }

@@ -256,6 +256,32 @@ impl From<StoredDtype> for RecipeDtype {
     }
 }
 
+impl From<RecipeDtype> for StoredDtype {
+    fn from(value: RecipeDtype) -> Self {
+        match value {
+            RecipeDtype::Bool => Self::Bool,
+            RecipeDtype::U8 => Self::U8,
+            RecipeDtype::I8 => Self::I8,
+            RecipeDtype::I16 => Self::I16,
+            RecipeDtype::U16 => Self::U16,
+            RecipeDtype::F16 => Self::F16,
+            RecipeDtype::BF16 => Self::BF16,
+            RecipeDtype::I32 => Self::I32,
+            RecipeDtype::U32 => Self::U32,
+            RecipeDtype::F32 => Self::F32,
+            RecipeDtype::F64 => Self::F64,
+            RecipeDtype::I64 => Self::I64,
+            RecipeDtype::U64 => Self::U64,
+            RecipeDtype::C64 => Self::C64,
+            RecipeDtype::F8E4M3 => Self::F8E4M3,
+            RecipeDtype::F8E5M2 => Self::F8E5M2,
+            RecipeDtype::F4 => Self::F4,
+            RecipeDtype::F8E8M0 => Self::F8E8M0,
+            RecipeDtype::Other(dtype) => Self::Other(dtype),
+        }
+    }
+}
+
 /// Shape, representation, and byte size inferred for a recipe.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct RecipeMetadata {
@@ -786,7 +812,12 @@ pub enum DerivedWeightRecipe {
         weight: Box<Self>,
         scale: Box<Self>,
     },
-    /// Multiply a decoded F32 tensor by one positive F32 scalar.
+    /// Decode MLX affine words and their floating scales and biases to F32.
+    DecodeAffine {
+        format: crate::AffineQuantization,
+        operands: Box<[Self; 3]>,
+    },
+    /// Scale a decoded F32 tensor by a positive F32 scalar or one factor per leading slice.
     ScaleF32 {
         weight: Box<Self>,
         scale: Box<Self>,
@@ -823,6 +854,15 @@ pub enum DerivedWeightRecipe {
         input: Box<Self>,
         dtype: RecipeDtype,
         shape: Vec<usize>,
+    },
+    /// Zero-extends each packed unsigned 4-bit code to an 8-bit code.
+    /// Affine scales and offsets are preserved by the callers.
+    WidenFourBitWords {
+        input: Box<Self>,
+    },
+    /// Converts a positive, finite F32 inverse scale into a dequantization multiplier.
+    ReciprocalF32Scale {
+        input: Box<Self>,
     },
     NegLog {
         input: Box<Self>,
@@ -870,11 +910,14 @@ impl DerivedWeightRecipe {
                 ([Some(weight), Some(scale)], &[])
             }
             Self::Concatenate { inputs, .. } | Self::Stack { inputs, .. } => ([None, None], inputs),
+            Self::DecodeAffine { operands, .. } => ([None, None], operands.as_slice()),
             Self::Select { input, .. }
             | Self::Reshape { input, .. }
             | Self::Transpose { input, .. }
             | Self::Cast { input, .. }
             | Self::View { input, .. }
+            | Self::WidenFourBitWords { input }
+            | Self::ReciprocalF32Scale { input }
             | Self::NegLog { input }
             | Self::SubtractOne { input } => ([Some(input), None], &[]),
         };
@@ -999,26 +1042,11 @@ impl DerivedWeightRecipe {
         &self,
         source: &S,
     ) -> Result<(), RecipeError> {
-        match self {
-            Self::DecodeTensorFp8 { weight, scale } | Self::ScaleF32 { weight, scale } => {
-                weight.preflight_bounded(source)?;
-                scale.preflight_bounded(source)?;
-            }
-            Self::Source { key, selection } => {
-                source.verify_bounded_source(key, selection.clone())?;
-            }
-            Self::Concatenate { inputs, .. } | Self::Stack { inputs, .. } => {
-                for input in inputs {
-                    input.preflight_bounded(source)?;
-                }
-            }
-            Self::Select { input, .. }
-            | Self::Reshape { input, .. }
-            | Self::Transpose { input, .. }
-            | Self::Cast { input, .. }
-            | Self::View { input, .. }
-            | Self::NegLog { input }
-            | Self::SubtractOne { input } => input.preflight_bounded(source)?,
+        if let Self::Source { key, selection } = self {
+            source.verify_bounded_source(key, selection.clone())?;
+        }
+        for operand in self.operands() {
+            operand.preflight_bounded(source)?;
         }
         Ok(())
     }
@@ -1197,6 +1225,8 @@ impl DerivedWeightRecipe {
             | Self::Transpose { input, .. }
             | Self::Cast { input, .. }
             | Self::View { input, .. }
+            | Self::WidenFourBitWords { input }
+            | Self::ReciprocalF32Scale { input }
             | Self::NegLog { input }
             | Self::SubtractOne { input } => {
                 let input_bytes = input.infer(catalog)?.byte_len();
@@ -1204,6 +1234,18 @@ impl DerivedWeightRecipe {
                 Ok(child_peak.max(input_bytes.checked_add(output_bytes).ok_or(
                     RecipeError::ArithmeticOverflow("unary recipe peak materialization bytes"),
                 )?))
+            }
+            Self::DecodeAffine { operands, .. } => {
+                let output_and_workspace = output_bytes
+                    .checked_mul(2)
+                    .ok_or(RecipeError::ArithmeticOverflow("affine decode output"))?;
+                operands
+                    .iter()
+                    .try_fold(output_and_workspace, |bytes, operand| {
+                        bytes
+                            .checked_add(operand.peak_materialization_bytes(catalog)?)
+                            .ok_or(RecipeError::ArithmeticOverflow("affine decode workspace"))
+                    })
             }
             Self::Concatenate { inputs, .. } | Self::Stack { inputs, .. } => {
                 let mut retained = 0u64;
@@ -1245,48 +1287,20 @@ impl DerivedWeightRecipe {
     }
 
     fn collect_source_keys<'a>(&'a self, keys: &mut BTreeSet<&'a str>) {
-        match self {
-            Self::DecodeTensorFp8 { weight, scale } | Self::ScaleF32 { weight, scale } => {
-                weight.collect_source_keys(keys);
-                scale.collect_source_keys(keys);
-            }
-            Self::Source { key, .. } => {
-                keys.insert(key);
-            }
-            Self::Concatenate { inputs, .. } | Self::Stack { inputs, .. } => {
-                for input in inputs {
-                    input.collect_source_keys(keys);
-                }
-            }
-            Self::Select { input, .. }
-            | Self::Reshape { input, .. }
-            | Self::Transpose { input, .. }
-            | Self::Cast { input, .. }
-            | Self::View { input, .. }
-            | Self::NegLog { input }
-            | Self::SubtractOne { input } => input.collect_source_keys(keys),
+        if let Self::Source { key, .. } = self {
+            keys.insert(key);
+        }
+        for operand in self.operands() {
+            operand.collect_source_keys(keys);
         }
     }
 
-    fn collect_source_occurrences<'a>(&'a self, occurrences: &mut Vec<&'a str>) {
-        match self {
-            Self::DecodeTensorFp8 { weight, scale } | Self::ScaleF32 { weight, scale } => {
-                weight.collect_source_occurrences(occurrences);
-                scale.collect_source_occurrences(occurrences);
-            }
-            Self::Source { key, .. } => occurrences.push(key),
-            Self::Concatenate { inputs, .. } | Self::Stack { inputs, .. } => {
-                for input in inputs {
-                    input.collect_source_occurrences(occurrences);
-                }
-            }
-            Self::Select { input, .. }
-            | Self::Reshape { input, .. }
-            | Self::Transpose { input, .. }
-            | Self::Cast { input, .. }
-            | Self::View { input, .. }
-            | Self::NegLog { input }
-            | Self::SubtractOne { input } => input.collect_source_occurrences(occurrences),
+    fn collect_source_occurrences<'a>(&'a self, keys: &mut Vec<&'a str>) {
+        if let Self::Source { key, .. } = self {
+            keys.push(key);
+        }
+        for operand in self.operands() {
+            operand.collect_source_occurrences(keys);
         }
     }
 
@@ -1312,11 +1326,47 @@ impl DerivedWeightRecipe {
                 let scale = scale.infer_erased(catalog)?;
                 if weight.dtype != RecipeDtype::F32
                     || scale.dtype != RecipeDtype::F32
-                    || !scale.shape.is_empty()
+                    || !(scale.shape.is_empty()
+                        || (scale.shape.len() == 1 && scale.shape.first() == weight.shape.first()))
                 {
                     return Err(RecipeError::InvalidF32Scale);
                 }
                 Ok(weight)
+            }
+            Self::DecodeAffine { format, operands } => {
+                let [weight, scales, biases] = operands.as_ref();
+                let weight = weight.infer_erased(catalog)?;
+                let scales = scales.infer_erased(catalog)?;
+                let biases = biases.infer_erased(catalog)?;
+                let (groups, rows) = scales
+                    .shape
+                    .split_last()
+                    .ok_or(RecipeError::InvalidAffine)?;
+                let columns = groups
+                    .checked_mul(format.group_size as usize)
+                    .ok_or(RecipeError::InvalidAffine)?;
+                let packed = crate::WeightQuantization::Affine(*format)
+                    .packed_word_geometry(columns)
+                    .map_err(|_| RecipeError::InvalidAffine)?;
+                let (words, weight_rows) = weight
+                    .shape
+                    .split_last()
+                    .ok_or(RecipeError::InvalidAffine)?;
+                if rows.is_empty()
+                    || rows != weight_rows
+                    || *words != packed.word_columns()
+                    || scales != biases
+                    || weight.dtype != RecipeDtype::U32
+                    || !matches!(
+                        scales.dtype,
+                        RecipeDtype::F32 | RecipeDtype::F16 | RecipeDtype::BF16
+                    )
+                {
+                    return Err(RecipeError::InvalidAffine);
+                }
+                let mut shape = rows.to_vec();
+                shape.push(columns);
+                metadata_for(shape, RecipeDtype::F32)
             }
             Self::DecodeTensorFp8 { weight, scale } => {
                 let weight = weight.infer_erased(catalog)?;
@@ -1392,6 +1442,24 @@ impl DerivedWeightRecipe {
                 }
                 Ok(output)
             }
+            Self::WidenFourBitWords { input } => {
+                let mut metadata = input.infer_erased(catalog)?;
+                if metadata.dtype != RecipeDtype::U32 || metadata.shape.len() < 2 {
+                    return Err(RecipeError::InvalidFourBitWordSource);
+                }
+                let width = metadata.shape.last_mut().expect("matrix word dimension");
+                *width = width
+                    .checked_mul(2)
+                    .ok_or(RecipeError::ArithmeticOverflow("8-bit word width"))?;
+                metadata_for(metadata.shape, RecipeDtype::U32)
+            }
+            Self::ReciprocalF32Scale { input } => {
+                let input = input.infer_erased(catalog)?;
+                if input.dtype != RecipeDtype::F32 {
+                    return Err(RecipeError::InvalidF32Scale);
+                }
+                Ok(input)
+            }
             Self::NegLog { input } | Self::SubtractOne { input } => input.infer_erased(catalog),
         }
     }
@@ -1455,6 +1523,17 @@ fn selected_shape(
 
 fn expand_indexed_sources(recipe: DerivedWeightRecipe) -> DerivedWeightRecipe {
     match recipe {
+        DerivedWeightRecipe::DecodeAffine { format, operands } => {
+            let [weight, scales, biases] = *operands;
+            DerivedWeightRecipe::DecodeAffine {
+                format,
+                operands: Box::new([
+                    expand_indexed_sources(weight),
+                    expand_indexed_sources(scales),
+                    expand_indexed_sources(biases),
+                ]),
+            }
+        }
         DerivedWeightRecipe::DecodeTensorFp8 { weight, scale } => {
             DerivedWeightRecipe::DecodeTensorFp8 {
                 weight: Box::new(expand_indexed_sources(*weight)),
@@ -1528,6 +1607,16 @@ fn expand_indexed_sources(recipe: DerivedWeightRecipe) -> DerivedWeightRecipe {
             dtype,
             shape,
         },
+        DerivedWeightRecipe::WidenFourBitWords { input } => {
+            DerivedWeightRecipe::WidenFourBitWords {
+                input: Box::new(expand_indexed_sources(*input)),
+            }
+        }
+        DerivedWeightRecipe::ReciprocalF32Scale { input } => {
+            DerivedWeightRecipe::ReciprocalF32Scale {
+                input: Box::new(expand_indexed_sources(*input)),
+            }
+        }
         DerivedWeightRecipe::NegLog { input } => DerivedWeightRecipe::NegLog {
             input: Box::new(expand_indexed_sources(*input)),
         },
@@ -1542,6 +1631,17 @@ fn normalize_bounded_source_ranges(
     store: &dyn RecipeCatalog,
 ) -> Result<DerivedWeightRecipe, RecipeError> {
     Ok(match recipe {
+        DerivedWeightRecipe::DecodeAffine { format, operands } => {
+            let [weight, scales, biases] = *operands;
+            DerivedWeightRecipe::DecodeAffine {
+                format,
+                operands: Box::new([
+                    normalize_bounded_source_ranges(weight, store)?,
+                    normalize_bounded_source_ranges(scales, store)?,
+                    normalize_bounded_source_ranges(biases, store)?,
+                ]),
+            }
+        }
         DerivedWeightRecipe::DecodeTensorFp8 { weight, scale } => {
             DerivedWeightRecipe::DecodeTensorFp8 {
                 weight: Box::new(normalize_bounded_source_ranges(*weight, store)?),
@@ -1626,6 +1726,16 @@ fn normalize_bounded_source_ranges(
             dtype,
             shape,
         },
+        DerivedWeightRecipe::WidenFourBitWords { input } => {
+            DerivedWeightRecipe::WidenFourBitWords {
+                input: Box::new(normalize_bounded_source_ranges(*input, store)?),
+            }
+        }
+        DerivedWeightRecipe::ReciprocalF32Scale { input } => {
+            DerivedWeightRecipe::ReciprocalF32Scale {
+                input: Box::new(normalize_bounded_source_ranges(*input, store)?),
+            }
+        }
         DerivedWeightRecipe::NegLog { input } => DerivedWeightRecipe::NegLog {
             input: Box::new(normalize_bounded_source_ranges(*input, store)?),
         },
@@ -1644,16 +1754,51 @@ fn push_selection(
         return Ok(recipe.clone());
     }
     match recipe {
+        DerivedWeightRecipe::DecodeAffine { format, operands } => {
+            let axis = match &selection {
+                TensorSelection::Range { axis, .. } | TensorSelection::Indices { axis, .. } => {
+                    *axis
+                }
+                _ => return Err(RecipeError::InvalidAffine),
+            };
+            let rank = recipe.infer_erased(store)?.shape.len();
+            if axis >= rank.saturating_sub(1) {
+                return Err(RecipeError::InvalidAffine);
+            }
+            let [weight, scales, biases] = operands.as_ref();
+            Ok(DerivedWeightRecipe::DecodeAffine {
+                format: *format,
+                operands: Box::new([
+                    push_selection(weight, store, selection.clone())?,
+                    push_selection(scales, store, selection.clone())?,
+                    push_selection(biases, store, selection)?,
+                ]),
+            })
+        }
         DerivedWeightRecipe::DecodeTensorFp8 { weight, scale } => {
             Ok(DerivedWeightRecipe::DecodeTensorFp8 {
                 weight: Box::new(push_selection(weight, store, selection)?),
                 scale: scale.clone(),
             })
         }
-        DerivedWeightRecipe::ScaleF32 { weight, scale } => Ok(DerivedWeightRecipe::ScaleF32 {
-            weight: Box::new(push_selection(weight, store, selection)?),
-            scale: scale.clone(),
-        }),
+        DerivedWeightRecipe::ScaleF32 { weight, scale } => {
+            let scale = if scale.infer_erased(store)?.shape.is_empty() {
+                scale.clone()
+            } else {
+                match &selection {
+                    TensorSelection::Range { axis: 0, .. }
+                    | TensorSelection::Indices { axis: 0, .. } => {
+                        Box::new(push_selection(scale, store, selection.clone())?)
+                    }
+                    TensorSelection::Contiguous { .. } => return Err(RecipeError::InvalidF32Scale),
+                    _ => scale.clone(),
+                }
+            };
+            Ok(DerivedWeightRecipe::ScaleF32 {
+                weight: Box::new(push_selection(weight, store, selection)?),
+                scale,
+            })
+        }
         DerivedWeightRecipe::Source {
             key,
             selection: source_selection,
@@ -1790,6 +1935,36 @@ fn push_selection(
                 input: Box::new(push_selection(input, store, input_selection)?),
                 dtype: dtype.clone(),
                 shape: selected_shape(shape.clone(), &selection)?,
+            })
+        }
+        DerivedWeightRecipe::WidenFourBitWords { input } => {
+            let shape = input.infer_erased(store)?.shape;
+            let last = shape.len().saturating_sub(1);
+            let input_selection = match selection {
+                TensorSelection::Range { axis, start, end }
+                    if axis == last && start.is_multiple_of(2) && end.is_multiple_of(2) =>
+                {
+                    TensorSelection::Range {
+                        axis,
+                        start: start / 2,
+                        end: end / 2,
+                    }
+                }
+                other if selection_axis(&other).is_some_and(|axis| axis < last) => other,
+                other => {
+                    return Ok(DerivedWeightRecipe::Select {
+                        input: Box::new(recipe.clone()),
+                        selection: other,
+                    })
+                }
+            };
+            Ok(DerivedWeightRecipe::WidenFourBitWords {
+                input: Box::new(push_selection(input, store, input_selection)?),
+            })
+        }
+        DerivedWeightRecipe::ReciprocalF32Scale { input } => {
+            Ok(DerivedWeightRecipe::ReciprocalF32Scale {
+                input: Box::new(push_selection(input, store, selection)?),
             })
         }
         DerivedWeightRecipe::NegLog { input } => Ok(DerivedWeightRecipe::NegLog {
@@ -2389,12 +2564,19 @@ fn element_count(shape: &[usize], context: &'static str) -> Result<u64, RecipeEr
 #[derive(Debug, Clone, thiserror::Error)]
 #[allow(missing_docs)]
 pub enum RecipeError {
+    #[error("4-bit word widening requires a U32 matrix")]
+    InvalidFourBitWordSource,
     #[error("MXFP4 word lowering requires a terminal F4 source or view with a nonzero width divisible by 8")]
     InvalidMxFp4WordView,
     #[error("tensor FP8 decoding requires E4M3 values and one F32 scalar scale")]
     InvalidTensorFp8,
+    /// Invalid packed words, floating companions or unsupported decoded selection.
+    #[error("invalid affine word recipe geometry, dtype, or selection")]
+    InvalidAffine,
     /// A checkpoint multiplier or its input has incompatible geometry or precision.
-    #[error("F32 scaling requires an F32 tensor and one F32 scalar")]
+    #[error(
+        "F32 scaling requires an F32 tensor and either a scalar or one factor per leading slice"
+    )]
     InvalidF32Scale,
     #[error("derived-weight source key must not be empty")]
     EmptySourceKey,

@@ -419,6 +419,8 @@ mod linear_format {
             LinearFormat::Dense => Wire::Dense,
             format @ (LinearFormat::Affine(_)
             | LinearFormat::MxFp4
+            | LinearFormat::MxFp8
+            | LinearFormat::NvFp4Block
             | LinearFormat::NvFp4
             | LinearFormat::GgufIQuant { .. }) => Wire::Quantized {
                 quantization: format

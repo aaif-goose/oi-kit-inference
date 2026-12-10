@@ -630,6 +630,112 @@ impl Tensor for CandleTensor {
         })())
     }
 
+    fn ranked_topk(&self, count: i32, _: &Self::Context) -> Result<(Self, Self), Error> {
+        let width = self.shape.last().copied().unwrap_or(0);
+        if count <= 0
+            || count > width
+            || !matches!(
+                self.value.dtype(),
+                DType::F16 | DType::BF16 | DType::F32 | DType::F64
+            )
+        {
+            return Err(Error::backend("invalid ranked final-axis selection"));
+        }
+        let axis = self.shape.len() - 1;
+        let mut shape = self.value.dims().to_vec();
+        shape[axis] = count as usize;
+        let indices = Self::wrap((|| {
+            let scores = if self.value.dtype() == DType::F64 {
+                crate::quantized::read_tile::<f64>(&self.value)?
+            } else {
+                crate::quantized::read_tile::<f32>(&self.value.to_dtype(DType::F32)?)?
+                    .into_iter()
+                    .map(f64::from)
+                    .collect()
+            };
+            let mut ids = Vec::with_capacity(scores.len() / width as usize * count as usize);
+            let mut order = (0..width as usize).collect::<Vec<_>>();
+            for row in scores.chunks_exact(width as usize) {
+                if row.iter().any(|score| !score.is_finite()) {
+                    candle_core::bail!("nonfinite ranked selection score");
+                }
+                let compare = |&left: &usize, &right: &usize| {
+                    row[right]
+                        .partial_cmp(&row[left])
+                        .expect("finite scores")
+                        .then_with(|| left.cmp(&right))
+                };
+                if count < width {
+                    order.select_nth_unstable_by(count as usize, compare);
+                }
+                let selected = &mut order[..count as usize];
+                selected.sort_unstable_by(compare);
+                ids.extend(selected.iter().map(|&index| index as i32));
+            }
+            NativeTensor::from_vec(ids, shape, self.value.device())
+        })())?;
+        let values = Self::wrap((|| {
+            let native = if self.value.device().is_cpu() {
+                indices.value.to_dtype(DType::U32)?
+            } else {
+                widen_i32(&indices.value)?.to_dtype(DType::U32)?
+            };
+            self.value.contiguous()?.gather(&native, axis)
+        })())?;
+        Ok((values, indices))
+    }
+
+    fn scatter_last_axis(
+        &self,
+        indices: &Self,
+        values: &Self,
+        _: &Self::Context,
+    ) -> Result<Self, Error> {
+        let rank = self.shape.len();
+        if rank == 0
+            || indices.shape.len() != rank
+            || values.shape != indices.shape
+            || self.shape[..rank - 1] != indices.shape[..rank - 1]
+            || self.shape[rank - 1] <= 0
+            || !matches!(indices.value.dtype(), DType::I32 | DType::I64)
+        {
+            return Err(Error::backend("invalid strict final-axis scatter geometry"));
+        }
+        let width = i64::from(self.shape[rank - 1]);
+        let selected = indices.shape[rank - 1] as usize;
+        if selected == 0 {
+            return Ok(self.clone());
+        }
+        Self::wrap((|| {
+            let ids = crate::quantized::read_tile::<i64>(
+                &indices
+                    .value
+                    .to_device(&candle_core::Device::Cpu)?
+                    .to_dtype(DType::I64)?,
+            )?;
+            let mut seen = std::collections::HashSet::with_capacity(selected);
+            for row in ids.chunks_exact(selected) {
+                seen.clear();
+                if row
+                    .iter()
+                    .any(|&id| !(0..width).contains(&id) || !seen.insert(id))
+                {
+                    candle_core::bail!("invalid or duplicate final-axis scatter index");
+                }
+            }
+            let ids = NativeTensor::from_vec(
+                ids.into_iter().map(|id| id as u32).collect::<Vec<_>>(),
+                indices.value.dims(),
+                self.value.device(),
+            )?;
+            self.value.contiguous()?.scatter(
+                &ids,
+                &values.value.to_dtype(self.value.dtype())?.contiguous()?,
+                rank - 1,
+            )
+        })())
+    }
+
     fn concatenate(values: &[Self], dim: i32, _: &Self::Context) -> Result<Self, Error> {
         let first = values
             .first()
@@ -1299,6 +1405,40 @@ impl Tensor for CandleTensor {
         )
     }
 
+    fn rope_with_frequencies(
+        &self,
+        width: i32,
+        traditional: bool,
+        offset: i32,
+        frequencies: &Self,
+        context: &Self::Context,
+    ) -> Result<Self, Error> {
+        if width <= 0 || width % 2 != 0 || frequencies.shape() != [width / 2] {
+            return Err(Error::backend("invalid explicit-frequency rotary geometry"));
+        }
+        let frequencies = frequencies.to_f32_vec(context)?;
+        // Infinite divisors leave the corresponding channel pair unrotated.
+        if frequencies
+            .iter()
+            .any(|value| *value == 0. || value.is_nan())
+        {
+            return Err(Error::backend("invalid explicit rotary frequency divisor"));
+        }
+        let inverse = frequencies.into_iter().map(f32::recip).collect::<Vec<_>>();
+        apply_rotary(
+            self,
+            width,
+            traditional,
+            1.,
+            1.,
+            None,
+            offset,
+            Some(&inverse),
+            RotaryArithmetic::Native,
+            context,
+        )
+    }
+
     fn masked_output_projection(
         input: oi_kit_inference_nn::multimodal::MaskedOutputProjectionInput<'_, Self>,
         context: &Self::Context,
@@ -1527,7 +1667,12 @@ pub(crate) fn broadcast_rotary_table(
     let value = match value.dims() {
         [n, d] if *n == tokens && *d == dimensions => value.reshape((1, tokens, dimensions))?,
         [b, n, d] if (*b == 1 || *b == batch) && *n == tokens && *d == dimensions => value.clone(),
-        _ => candle_core::bail!("invalid explicit rotary embedding geometry"),
+        [b, 1, n, d] if (*b == 1 || *b == batch) && *n == tokens && *d == dimensions => {
+            value.squeeze(1)?
+        }
+        shape => candle_core::bail!(
+            "invalid explicit rotary embedding geometry {shape:?} for {batch} lanes, {tokens} tokens and width {dimensions}"
+        ),
     };
     value.broadcast_as((batch, tokens, dimensions))
 }
@@ -1636,26 +1781,28 @@ pub(crate) fn attention(
         if !ordinary_float(dtype) || keys.dtype() != dtype || values.dtype() != dtype {
             candle_core::bail!("attention requires matching floating tensor dtypes");
         }
-        // A generic CPU GEMM or softmax can choose a different reduction for a
-        // four-row query or a longer key axis, even when future keys are masked.
-        if query_len > 1
+        // A CPU dot product or softmax can change reduction order with the key
+        // axis. In row-wise mode, reduce exactly the visible keys in cache order.
+        let visible_ranges = if query_len > 1
             && query_len <= key_len
             && queries.value.device().is_cpu()
-            && !crate::float_cpu::applies(&queries.value)
             && dtype == DType::F32
             && crate::float_cpu::scalar_projections()
             && adjustments
                 .sinks
                 .is_none_or(|sinks| sinks.shape().len() == 1)
-            && is_causal_triangle(&adjustments.mask, query_len, key_len)?
         {
+            causal_visible_ranges(&adjustments.mask, query_len, key_len)?
+        } else {
+            None
+        };
+        if let Some(ranges) = visible_ranges {
             let mut output = Vec::with_capacity(query_len);
-            for row in 0..query_len {
-                let visible = key_len - query_len + row + 1;
+            for (row, range) in ranges.into_iter().enumerate() {
                 output.push(attend_expanded(
                     &queries.value.narrow(2, row, 1)?,
-                    &keys.narrow(2, 0, visible)?,
-                    &values.narrow(2, 0, visible)?,
+                    &keys.narrow(2, range.start, range.len())?,
+                    &values.narrow(2, range.start, range.len())?,
                     scale,
                     ScoreAdjustments {
                         mask: AttentionMask::None,
@@ -1679,27 +1826,35 @@ pub(crate) fn attention(
     })())
 }
 
-fn is_causal_triangle(
+fn causal_visible_ranges(
     mask: &AttentionMask<'_, CandleTensor>,
     rows: usize,
     keys: usize,
-) -> candle_core::Result<bool> {
+) -> candle_core::Result<Option<Vec<std::ops::Range<usize>>>> {
     match mask {
-        AttentionMask::Causal => Ok(true),
+        AttentionMask::Causal => Ok(Some(
+            (0..rows).map(|row| 0..keys - rows + row + 1).collect(),
+        )),
         AttentionMask::Tensor(mask)
             if mask.value.dtype() == DType::U8
                 && mask.value.device().is_cpu()
                 && mask.value.dims() == [rows, keys] =>
         {
             let mask = mask.value.to_vec2::<u8>()?;
-            Ok(mask.iter().enumerate().all(|(row, values)| {
-                values
-                    .iter()
-                    .enumerate()
-                    .all(|(key, &value)| (value != 0) == (key <= keys - rows + row))
-            }))
+            Ok(mask
+                .iter()
+                .enumerate()
+                .map(|(row, values)| {
+                    let end = keys - rows + row + 1;
+                    let start = values.iter().position(|&value| value != 0)?;
+                    (start < end
+                        && values[start..end].iter().all(|&value| value != 0)
+                        && values[end..].iter().all(|&value| value == 0))
+                    .then_some(start..end)
+                })
+                .collect())
         }
-        _ => Ok(false),
+        _ => Ok(None),
     }
 }
 
