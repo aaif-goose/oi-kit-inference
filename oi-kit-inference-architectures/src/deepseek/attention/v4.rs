@@ -173,6 +173,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Compresso
         let values = self.wkv.forward(input, context)?;
         let gates = self.wgate.forward(input, context)?;
         let batch = values.dim(0);
+        let value_type = values.element_type();
         let windows = match cache.as_deref_mut() {
             Some(cache) => {
                 cache.accumulate_pooling_windows(stream, values, gates, offset, context)?
@@ -181,7 +182,11 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Compresso
         };
         let complete = windows.values.dim(1);
         let mut pooled = if complete == 0 {
-            B::Tensor::full_f32(0.0, &[batch, 0, self.head_dimensions], context)?
+            let empty = B::Tensor::full_f32(0.0, &[batch, 0, self.head_dimensions], context)?;
+            match value_type {
+                Some(dtype) => empty.cast_float(dtype, context)?,
+                None => empty,
+            }
         } else {
             let count = complete / self.ratio;
             let output = self.head_dimensions * if self.overlapping { 2 } else { 1 };
@@ -211,6 +216,11 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Compresso
                 B::Tensor::sum_axis(&values.multiply(&weights, context)?, -2, false, context)?
             }
         };
+        // The F32 positional bias can widen the pooling reduction. Restore
+        // the projected KV precision before normalization and cache storage.
+        if let Some(dtype) = value_type.filter(|dtype| pooled.element_type() != Some(*dtype)) {
+            pooled = pooled.cast_float(dtype, context)?;
+        }
         pooled = self.norm.forward(&pooled, context)?;
         pooled = self.rope.apply(
             &pooled.expand_dims(1, context)?,
@@ -277,16 +287,21 @@ where
             gates: None,
         },
     };
-    let first_values = previous.values.unwrap_or(B::Tensor::full_f32(
-        0.0,
-        &[batch, ratio, head_dimensions],
-        context,
-    )?);
-    let first_gates = previous.gates.unwrap_or(B::Tensor::full_f32(
-        f32::NEG_INFINITY,
-        &[batch, ratio, head_dimensions],
-        context,
-    )?);
+    let padding = |fill, dtype| {
+        let padding = B::Tensor::full_f32(fill, &[batch, ratio, head_dimensions], context)?;
+        match dtype {
+            Some(dtype) => padding.cast_float(dtype, context),
+            None => Ok(padding),
+        }
+    };
+    let first_values = match previous.values {
+        Some(value) => value,
+        None => padding(0.0, values.element_type())?,
+    };
+    let first_gates = match previous.gates {
+        Some(value) => value,
+        None => padding(f32::NEG_INFINITY, gates.element_type())?,
+    };
     let previous_values = B::Tensor::concatenate(
         &[
             first_values.expand_dims(1, context)?,

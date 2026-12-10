@@ -318,6 +318,7 @@ pub struct MlaMoePolicy {
 #[derive(Debug, Clone)]
 pub struct MlaMoeArgs {
     policy: MlaMoePolicy,
+    pub(crate) mlx_switch_mlp: bool,
     parameters: Option<std::sync::Arc<super::mla_moe_declarations::Parameters>>,
 }
 impl std::ops::Deref for MlaMoeArgs {
@@ -409,6 +410,7 @@ impl MlaMoeSource {
         };
         let mut args = MlaMoeArgs {
             policy,
+            mlx_switch_mlp: false,
             parameters: None,
         };
         args.validate()?;
@@ -623,7 +625,7 @@ pub fn parse_mla_moe_config(value: &Value) -> Result<MlaMoeArgs, ConfigError> {
             )))
         }
     };
-    let args = source.normalize(layout, false)?;
+    let mut args = source.normalize(layout, false)?;
     if value
         .get("architectures")
         .and_then(Value::as_array)
@@ -652,6 +654,24 @@ pub fn parse_mla_moe_config(value: &Value) -> Result<MlaMoeArgs, ConfigError> {
             .is_some_and(|heads| heads != args.num_attention_heads as i64)
     {
         return Err(invalid("unsupported declared execution semantics"));
+    }
+    args.mlx_switch_mlp = layout == MlaLayout::DeepSeekV3
+        && matches!(args.linear_format, LinearFormat::Affine(_))
+        && ["quantization", "quantization_config"]
+            .iter()
+            .filter_map(|field| value.get(field).and_then(Value::as_object))
+            .flat_map(|entries| entries.iter())
+            .any(|(name, enabled)| {
+                name.ends_with(".mlp.switch_mlp.gate_proj") && enabled.as_bool() == Some(true)
+            });
+    if args.mlx_switch_mlp {
+        return args.with_formats(
+            args.linear_format,
+            ["model.embed_tokens.weight", "lm_head.weight"]
+                .into_iter()
+                .map(|name| (name.to_owned(), args.linear_format))
+                .collect(),
+        );
     }
     Ok(args)
 }
@@ -894,12 +914,14 @@ pub struct V4Policy {
     pub tie_word_embeddings: bool,
     /// Ordered intermediate target layers retained for prediction conditioning.
     pub target_capture_policy: Option<V4TargetCapturePolicy>,
+    pub(crate) split_mtp_vocabulary: bool,
     pub dspark: Option<DsparkConfig>,
 }
 
 /// Validated V4 policy and its immutable target/prediction parameter authority.
 #[derive(Debug, Clone)]
 pub struct V4Args {
+    pub(crate) mlx_layout: Option<std::sync::Arc<super::checkpoint::v4_mlx::CatalogLayout>>,
     policy: V4Policy,
     parameters: Option<std::sync::Arc<super::v4_declarations::Parameters>>,
 }
@@ -954,6 +976,18 @@ impl V4Source {
             return Err(invalid_v4("fused DSpark requires all dspark_* fields"));
         } else {
             (None, None)
+        };
+        // The fused Pro DSpark config retains the original one-layer MTP count.
+        // Its schedule explicitly describes three local prediction blocks.
+        let num_nextn_predict_layers = if dspark.is_some()
+            && self.num_nextn_predict_layers == 1
+            && usize::try_from(self.num_hidden_layers)
+                .ok()
+                .is_some_and(|target| self.compress_ratios.get(target..) == Some(&[0, 0, 0]))
+        {
+            3
+        } else {
+            self.num_nextn_predict_layers
         };
         let attention_schedule = LayerSchedule::new(
             self.compress_ratios.len(),
@@ -1018,15 +1052,17 @@ impl V4Source {
             norm_topk_prob: self.norm_topk_prob,
             routed_scaling_factor: self.routed_scaling_factor,
             swiglu_limit,
-            num_nextn_predict_layers: self.num_nextn_predict_layers,
+            num_nextn_predict_layers,
             expert_format,
             linear_format,
             linear_formats: BTreeMap::new(),
             tie_word_embeddings: self.tie_word_embeddings,
             target_capture_policy,
+            split_mtp_vocabulary: false,
             dspark,
         };
         let mut args = V4Args {
+            mlx_layout: None,
             policy,
             parameters: None,
         };
@@ -1107,6 +1143,56 @@ impl V4Args {
         Ok(local)
     }
 
+    pub(crate) fn with_split_prediction(
+        &self,
+        depth: i32,
+        dspark: Option<(DsparkConfig, V4TargetCapturePolicy)>,
+        independent_vocabulary: bool,
+    ) -> Result<Self, ConfigError> {
+        let extra = usize::try_from(depth)
+            .ok()
+            .filter(|depth| *depth > 0)
+            .ok_or_else(|| invalid_v4("split draft depth must be positive"))?;
+        let mut complete = self.clone();
+        let mut layers = self.attention_schedule.iter().copied().collect::<Vec<_>>();
+        layers.extend(std::iter::repeat_n(V4AttentionPolicy::Local, extra));
+        complete.policy.attention_schedule = LayerSchedule::new(layers.len(), layers)
+            .map_err(|error| invalid_v4(error.to_string()))?;
+        complete.policy.num_nextn_predict_layers = depth;
+        complete.policy.split_mtp_vocabulary = independent_vocabulary && dspark.is_none();
+        if let Some((config, capture)) = dspark {
+            complete.policy.dspark = Some(config);
+            complete.policy.target_capture_policy = Some(capture);
+        }
+        complete.policy.expert_format = ExpertFormat::Dense;
+        complete.policy.linear_format = LinearFormat::Dense;
+        complete.policy.linear_formats.clear();
+        for depth in 0..extra {
+            for name in ["gate_up_proj", "down_proj"] {
+                complete.policy.linear_formats.insert(
+                    format!("mtp.{depth}.ffn.switch_mlp.{name}"),
+                    LinearFormat::MxFp4,
+                );
+            }
+        }
+        complete.validate()?;
+        complete.parameters = Some(std::sync::Arc::new(
+            super::v4_declarations::Parameters::declare(&complete)
+                .map_err(|error| invalid_v4(error.to_string()))?,
+        ));
+        Ok(complete)
+    }
+
+    pub(crate) fn with_target_capture(
+        &self,
+        capture: Option<V4TargetCapturePolicy>,
+    ) -> Result<Self, ConfigError> {
+        let mut target = self.clone();
+        target.policy.target_capture_policy = capture;
+        target.validate()?;
+        Ok(target)
+    }
+
     /// Projects a complete checkpoint configuration onto its ordinary target decoder.
     ///
     /// Prediction-only local-attention entries and DSpark modules remain in the
@@ -1121,6 +1207,7 @@ impl V4Args {
         let mut target = self.clone();
         target.policy.num_nextn_predict_layers = 0;
         target.policy.dspark = None;
+        target.policy.split_mtp_vocabulary = false;
         target.policy.attention_schedule = LayerSchedule::new(
             target_layers,
             self.attention_schedule
@@ -1281,6 +1368,14 @@ impl V4Args {
 
 /// Parses and validates one DeepSeek-V4 configuration value.
 pub fn parse_v4_config(value: &Value) -> Result<V4Args, ConfigError> {
+    if super::checkpoint::v4_mlx::quantization(value).is_some() {
+        let mut value = value.clone();
+        let fields = value
+            .as_object_mut()
+            .expect("quantization metadata requires an object");
+        fields.remove("quantization_config");
+        return serde_json::from_value::<V4Source>(value)?.normalize();
+    }
     serde_json::from_value::<V4Source>(value.clone())?.normalize()
 }
 
@@ -1385,7 +1480,39 @@ pub fn parse_mla_moe_gguf(
     let layout = mla_moe_gguf_layout(metadata)?;
     let key = |suffix: &str| format!("deepseek2.{suffix}");
     let rope = gguf_i32(metadata, &key("rope.dimension_count"))?;
-    let key_width = gguf_i32(metadata, &key("attention.key_length_mla"))?;
+    let split = mla_moe_uses_split_kv(catalog);
+    let fused = catalog.contains("blk.0.attn_kv_b.weight");
+    if split == fused {
+        return Err(invalid(
+            "GGUF catalog must contain exactly one fused or split MLA KV-B layout",
+        ));
+    }
+    // Fused files predating the dedicated MLA keys publish the uncompressed
+    // head widths in the ordinary attention keys.
+    let width = |ordinary, mla| {
+        let field = if fused && !metadata.contains_key(&key(mla)) {
+            ordinary
+        } else {
+            mla
+        };
+        gguf_i32(metadata, &key(field))
+    };
+    let key_width = width("attention.key_length", "attention.key_length_mla")?;
+    let groups = match (
+        metadata.contains_key(&key("expert_group_count")),
+        metadata.contains_key(&key("expert_group_used_count")),
+    ) {
+        (true, true) => (
+            gguf_i32(metadata, &key("expert_group_count"))?,
+            gguf_i32(metadata, &key("expert_group_used_count"))?,
+        ),
+        (false, false) => (1, 1),
+        _ => {
+            return Err(invalid(
+                "GGUF expert group counts must be declared together",
+            ))
+        }
+    };
     let nope = key_width
         .checked_sub(rope)
         .ok_or_else(|| invalid("GGUF MLA key length is smaller than its rotary length"))?;
@@ -1419,7 +1546,7 @@ pub fn parse_mla_moe_gguf(
         kv_lora_rank: gguf_i32(metadata, &key("attention.kv_lora_rank"))?,
         qk_nope_head_dim: nope,
         qk_rope_head_dim: rope,
-        v_head_dim: gguf_i32(metadata, &key("attention.value_length_mla"))?,
+        v_head_dim: width("attention.value_length", "attention.value_length_mla")?,
         first_k_dense_replace: gguf_i32(metadata, &key("leading_dense_block_count"))?,
         moe_layer_freq: 1,
         n_routed_experts: gguf_i32(metadata, &key("expert_count"))?,
@@ -1429,8 +1556,8 @@ pub fn parse_mla_moe_gguf(
             .map_err(|_| invalid("GGUF shared expert count exceeds i32"))?
             .unwrap_or(1),
         num_experts_per_tok: gguf_i32(metadata, &key("expert_used_count"))?,
-        n_group: gguf_i32(metadata, &key("expert_group_count"))?,
-        topk_group: gguf_i32(metadata, &key("expert_group_used_count"))?,
+        n_group: groups.0,
+        topk_group: groups.1,
         topk_method: "noaux_tc".into(),
         scoring_func: "sigmoid".into(),
         norm_topk_prob: gguf_optional_bool(metadata, &key("expert_weights_norm"))?.unwrap_or(true),
@@ -1441,14 +1568,7 @@ pub fn parse_mla_moe_gguf(
         quantization: None,
         tie_word_embeddings: false,
     }
-    .normalize(layout, mla_moe_uses_split_kv(catalog))?;
-    let split = args.split_kv;
-    let fused = catalog.contains("blk.0.attn_kv_b.weight");
-    if split == fused {
-        return Err(invalid(
-            "GGUF catalog must contain exactly one fused or split MLA KV-B layout",
-        ));
-    }
+    .normalize(layout, split)?;
     Ok(args)
 }
 
@@ -1476,9 +1596,9 @@ pub fn parse_v4_gguf(metadata: &HashMap<String, MetadataValue>) -> Result<V4Args
         ));
     }
     let gating = gguf_i32(metadata, &key("expert_gating_func"))?;
-    if gating != 3 {
+    if gating != 4 {
         return Err(invalid_v4(format!(
-            "GGUF expert_gating_func {gating} is not sqrt-softplus (3)"
+            "GGUF expert_gating_func {gating} is not sqrt-softplus (4)"
         )));
     }
     let hidden = gguf_i32(metadata, &key("embedding_length"))?;

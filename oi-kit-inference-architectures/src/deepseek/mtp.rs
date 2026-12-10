@@ -530,6 +530,22 @@ impl<
     }
 }
 
+#[derive(Debug, Parameterized)]
+#[parameterized(tensor = "B::Tensor")]
+pub(crate) struct V4PredictionVocabulary<B: HyperNeuralBackend> {
+    pub embedding: B::Embedding,
+    pub head: B::Linear,
+}
+
+impl<B: HyperNeuralBackend> Clone for V4PredictionVocabulary<B> {
+    fn clone(&self) -> Self {
+        Self {
+            embedding: self.embedding.clone(),
+            head: self.head.clone(),
+        }
+    }
+}
+
 /// One V4 embedded prediction layer reusing the ordinary local-attention mHC
 /// decoder block.
 #[derive(Debug, Clone, Parameterized)]
@@ -538,6 +554,7 @@ pub struct V4PredictionLayer<B>
 where
     B: HyperNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend + GroupedNeuralBackend,
 {
+    pub(crate) vocabulary: Option<V4PredictionVocabulary<B>>,
     embedding_projection: B::Linear,
     hidden_projection: B::Linear,
     embedding_norm: B::Normalization,
@@ -572,6 +589,15 @@ where
         let root = format!("mtp.{depth}");
         let spec = super::v4_specs::prediction_spec(args, &root)?;
         Ok(Self {
+            vocabulary: spec
+                .vocabulary
+                .map(|(embedding, head)| -> Result<_, Error> {
+                    Ok(V4PredictionVocabulary {
+                        embedding: B::embedding(embedding, context)?,
+                        head: B::linear(head, context)?,
+                    })
+                })
+                .transpose()?,
             embedding_projection: B::linear(spec.embedding_projection, context)?,
             hidden_projection: B::linear(spec.hidden_projection, context)?,
             embedding_norm: B::normalization(spec.embedding_norm, context)?,
@@ -826,7 +852,7 @@ where
         tokens: &B::Tensor,
         cache: &mut C,
         output_head: &mut B::Linear,
-        parallel: &B::ParallelContext,
+        parallel: Option<&B::ParallelContext>,
         context: &<B::Tensor as Tensor>::Context,
         observer: &mut O,
         reduce: R,
@@ -855,14 +881,21 @@ where
                     reduce,
                 )
             },
-            |normalized, context, instrumentation| {
-                instrumentation.project_vocabulary::<B>(
+            |normalized, context, instrumentation| match parallel {
+                Some(parallel) => instrumentation.project_vocabulary::<B>(
                     "projection_input",
                     output_head,
                     normalized,
                     parallel,
                     context,
-                )
+                ),
+                None => instrumentation.project::<B>(
+                    "projection_input",
+                    output_head,
+                    normalized,
+                    None,
+                    context,
+                ),
             },
         )
     }
@@ -879,7 +912,7 @@ where
         output_head: &mut B::Linear,
         pass: ExpertPass,
         provider: &mut P,
-        parallel: &B::ParallelContext,
+        parallel: Option<&B::ParallelContext>,
         context: &<B::Tensor as Tensor>::Context,
         observer: &mut O,
         reduce: R,
@@ -912,14 +945,21 @@ where
                     reduce,
                 )
             },
-            |normalized, context, instrumentation| {
-                instrumentation.project_vocabulary::<B>(
+            |normalized, context, instrumentation| match parallel {
+                Some(parallel) => instrumentation.project_vocabulary::<B>(
                     "projection_input",
                     output_head,
                     normalized,
                     parallel,
                     context,
-                )
+                ),
+                None => instrumentation.project::<B>(
+                    "projection_input",
+                    output_head,
+                    normalized,
+                    None,
+                    context,
+                ),
             },
         )
     }

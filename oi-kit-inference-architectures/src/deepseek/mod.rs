@@ -14,6 +14,9 @@ pub mod checkpoint;
 mod component;
 /// Strict MLA/MoE and V4 configuration normalization.
 pub mod config;
+pub mod draft_gguf;
+pub(crate) mod draft_safetensors;
+
 mod encoded_expert_residency;
 /// Thin MLA/MoE architecture policy.
 pub mod mla_moe;
