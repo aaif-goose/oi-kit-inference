@@ -435,7 +435,9 @@ impl NativeQuantizedTensor {
             .contiguous(false, stream)?;
         eval([&input, self.storage.bytes()])?;
         let evaluated_input = input.evaluated()?;
-        let inputs = evaluated_input.as_slice::<f32>();
+        let inputs = evaluated_input
+            .try_as_slice::<f32>()
+            .map_err(|error| Exception::custom(error.to_string()))?;
         let evaluated_storage = self.storage.bytes.evaluated()?;
         let packed = self.packed_rows(evaluated_storage.as_slice::<u8>())?;
         let output_width = if transpose { self.rows } else { self.columns };
