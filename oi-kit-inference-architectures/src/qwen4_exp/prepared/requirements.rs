@@ -610,7 +610,13 @@ impl<'a, C: oi_kit_inference_checkpoint::recipe::RecipeCatalog + ?Sized>
             DerivedWeightRecipe::Source {
                 key,
                 selection: TensorSelection::Full,
-            } => {
+            } if role != Role::FormatCompanion
+                || !matches!(
+                    physical.as_slice(),
+                    [source] if matches!(source.source_encoding(),
+                        oi_kit_inference_checkpoint::SourceTensorEncoding::Gguf { .. })
+                ) =>
+            {
                 let metadata = self.source.tensor_metadata(key)?;
                 (
                     self.physical
@@ -623,6 +629,9 @@ impl<'a, C: oi_kit_inference_checkpoint::recipe::RecipeCatalog + ?Sized>
                 )
             }
             _ => {
+                // A GGUF conversion can extract a scale or bias from the same
+                // blocks as its primary. Query lowering for the extracted
+                // array, while retaining the original blocks as provenance.
                 self.derived.insert(name.to_owned(), recipe.clone());
                 self.outputs.insert(name.to_owned(), output.clone());
                 (
