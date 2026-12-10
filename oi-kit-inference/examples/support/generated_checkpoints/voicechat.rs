@@ -420,7 +420,7 @@ fn bind_facade_artifact(
         rnnt::RnntLimits,
         schedule::ScheduleLimits,
     };
-    
+
     use oi_kit_inference_core::{scheduler::RequestId, ResidencyPlan};
     use oi_kit_inference_runtime::{execution_plan_layer_residency, CacheResidencyPolicy};
     use std::time::{Duration, Instant};
