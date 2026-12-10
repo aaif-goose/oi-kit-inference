@@ -1010,7 +1010,9 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> De
             hidden = hidden.add(&media, context)?;
         }
         let hidden = instrumentation.apply("residual.before_scale", hidden)?;
-        let format = hidden.element_type();
+        // A wider per-layer input or weight intermediate must not change the
+        // residual stream and downstream attention storage precision.
+        let format = input.hidden.element_type();
         let hidden = hidden.multiply(scalar.unwrap_or(self.layer_scalar.as_ref()), context)?;
         let hidden = match format {
             Some(format) => hidden.cast_float(format, context)?,
