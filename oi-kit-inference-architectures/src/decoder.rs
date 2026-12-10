@@ -2189,11 +2189,30 @@ impl<B: NeuralBackend> Attention<B> {
                 .reshape(&[batch, sequence, -1], context)?;
             return self.gate_attended(attended, output_gate, context);
         }
-        if let Some(window) = self.sliding_window.filter(|_| {
-            allow_sliding_prefill
-                && sequence > 1
-                && !cache.as_ref().is_some_and(|c| c.uses_blockwise_attention())
-        }) {
+        let contiguous_window = self
+            .sliding_window
+            .filter(|_| !cache.as_ref().is_some_and(|c| c.uses_blockwise_attention()));
+        // A shared prefill mask describes absolute positions. A contiguous
+        // sliding cache presents a suffix of that history.
+        let sliced_mask = mask
+            .filter(|_| contiguous_window.is_some())
+            .filter(|mask| {
+                mask.shape().last().copied() == offset.checked_add(sequence)
+                    && mask
+                        .shape()
+                        .last()
+                        .is_some_and(|width| *width > keys.dim(2))
+            })
+            .map(|mask| {
+                let mut indexes = vec![Index::Full; mask.shape().len()];
+                let width = *mask.shape().last().expect("checked key axis");
+                *indexes.last_mut().expect("checked key axis") =
+                    Index::Range(width - keys.dim(2), width);
+                mask.index(&indexes, context)
+            })
+            .transpose()?;
+        let mask = sliced_mask.as_ref().or(mask);
+        if let Some(window) = contiguous_window.filter(|_| allow_sliding_prefill && sequence > 1) {
             let attended = B::sliding_window_attention_with_sinks(
                 AttentionRequest {
                     arithmetic: self.arithmetic,
