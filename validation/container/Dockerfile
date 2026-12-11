@@ -47,7 +47,7 @@ RUN --mount=type=bind,from=rust-toolchain,source=/usr/local/cargo/bin,target=/op
         -p safemlx \
         --no-default-features \
         --features cuda \
-        --example cuda_mxfp4_smoke; \
+        --example cuda_smoke; \
     install -m 0755 \
         /tmp/oi-kit-inference-target/release/examples/checkpoint_probe \
         /usr/local/bin/checkpoint_probe; \
@@ -55,8 +55,8 @@ RUN --mount=type=bind,from=rust-toolchain,source=/usr/local/cargo/bin,target=/op
         /tmp/oi-kit-inference-target/release/oi-kit-inference-parity \
         /usr/local/bin/oi-kit-inference-parity; \
     install -m 0755 \
-        /tmp/oi-kit-inference-target/release/examples/cuda_mxfp4_smoke \
-        /usr/local/bin/cuda_mxfp4_smoke; \
+        /tmp/oi-kit-inference-target/release/examples/cuda_smoke \
+        /usr/local/bin/cuda_smoke; \
     mlx_cute_header="$(find /tmp/oi-kit-inference-target/release/build \
         -path '*/include/cute/numeric/numeric_types.hpp' \
         -print -quit)"; \
@@ -125,7 +125,7 @@ COPY --from=checkpoint-probe-builder /usr/local/cuda-13.2/targets/x86_64-linux/i
 COPY --from=checkpoint-probe-builder /usr/local/include /usr/local/include
 COPY --from=checkpoint-probe-builder /usr/local/bin/checkpoint_probe /usr/local/bin/checkpoint_probe
 COPY --from=checkpoint-probe-builder /usr/local/bin/oi-kit-inference-parity /usr/local/bin/oi-kit-inference-parity
-COPY --from=checkpoint-probe-builder /usr/local/bin/cuda_mxfp4_smoke /usr/local/bin/cuda_mxfp4_smoke
+COPY --from=checkpoint-probe-builder /usr/local/bin/cuda_smoke /usr/local/bin/cuda_smoke
 
 COPY validation /opt/oi-kit-inference/validation
 RUN set -eux; \
