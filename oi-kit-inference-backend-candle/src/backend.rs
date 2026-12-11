@@ -458,6 +458,9 @@ impl NeuralBackend for CandleNeuralBackend {
         input: oi_kit_inference_nn::PooledAttentionInput<'_, CandleTensor>,
         context: &CandleContext,
     ) -> Result<CandleTensor, Error> {
+        if let Some(output) = crate::attention::compacted_pooled_attention(&input, context)? {
+            return Ok(output);
+        }
         let local = input.local.expand_dims(1, context)?;
         let pooled = input.pooled.expand_dims(1, context)?;
         let keys = CandleTensor::concatenate(&[local, pooled], 2, context)?;

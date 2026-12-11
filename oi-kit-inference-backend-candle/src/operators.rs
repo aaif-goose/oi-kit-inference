@@ -830,7 +830,9 @@ pub(crate) fn causal_mask(
 ) -> Result<CandleTensor, Error> {
     let geometry =
         oi_kit_inference_nn::operation_geometry::CausalMaskGeometry::new(sequence, offset, window)?;
-    CandleTensor::wrap(causal_visibility(geometry, window, &context.device))
+    let mut mask = CandleTensor::wrap(causal_visibility(geometry, window, &context.device))?;
+    mask.window_visibility = Some(Box::new(crate::tensor::WindowVisibility::Causal(geometry)));
+    Ok(mask)
 }
 
 pub(crate) fn causal_visibility(

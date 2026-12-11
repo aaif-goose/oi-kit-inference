@@ -155,11 +155,19 @@ impl PooledWindowVisibility {
         self.pooled_tokens <= (self.causal.offset() + 1) / self.ratio
     }
 
+    /// Contiguous visible key columns for a row of the pooled mask.
+    pub fn visible_columns(self, row: i32) -> Option<Range<i32>> {
+        if !(0..self.causal.sequence()).contains(&row) {
+            return None;
+        }
+        let completed = (self.causal.offset() + row + 1) / self.ratio;
+        Some(0..completed.min(self.pooled_tokens))
+    }
+
     /// Whether the query row can observe the complete pooled window represented by the column.
     pub fn allows(self, row: i32, column: i32) -> bool {
-        (0..self.causal.sequence()).contains(&row)
-            && (0..self.pooled_tokens).contains(&column)
-            && column < (self.causal.offset() + row + 1) / self.ratio
+        self.visible_columns(row)
+            .is_some_and(|visible| visible.contains(&column))
     }
 }
 

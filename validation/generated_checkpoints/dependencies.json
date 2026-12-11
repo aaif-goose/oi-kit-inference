@@ -77,6 +77,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-nn/src/operation_geometry.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-core/src/checkpoint_mechanisms/recipe_execution.rs",
       "all": true
     },

@@ -218,16 +218,22 @@ impl CausalMaskGeometry {
         self.keys
     }
 
-    /// Whether one local query row can observe an absolute key position.
-    pub fn allows(self, query: i32, key: i32) -> bool {
-        if query < 0 || query >= self.sequence || key < 0 || key >= self.keys {
-            return false;
+    /// Contiguous absolute key positions visible to one local query row.
+    pub fn visible_columns(self, query: i32) -> Option<std::ops::Range<i32>> {
+        if !(0..self.sequence).contains(&query) {
+            return None;
         }
         let position = self.offset + query;
-        key <= position
-            && self
-                .max_past
-                .is_none_or(|distance| position - key <= distance)
+        let start = self
+            .max_past
+            .map_or(0, |distance| (position - distance).max(0));
+        Some(start..position + 1)
+    }
+
+    /// Whether one local query row can observe an absolute key position.
+    pub fn allows(self, query: i32, key: i32) -> bool {
+        self.visible_columns(query)
+            .is_some_and(|visible| visible.contains(&key))
     }
 }
 
