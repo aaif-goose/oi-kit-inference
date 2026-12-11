@@ -300,7 +300,7 @@ impl NativeQuantizedTensor {
             && self.format() == NativeQuantizationFormat::GgufQ8_0
             && self.storage.endian == GgufEndian::Little
         {
-            let cpu = Stream::new_with_device(&safemlx::Device::new(DeviceType::Cpu, 0));
+            let cpu = super::super::matrix::host_compute_stream(stream)?;
             let mut view = self.clone();
             view.storage = Arc::new(NativeStorage {
                 format: self.storage.format,
