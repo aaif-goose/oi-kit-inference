@@ -452,21 +452,21 @@ impl PhysicalLinear {
         stream: &Stream,
         mut observer: Option<&mut dyn NativeProjectionInputObserver>,
     ) -> Result<Array, Exception> {
-        if observer.is_none() {
-            if let Some(output) = cuda_scalar_rows(input, stream, |row| {
-                self.project_without_bias(row, stream, None)
-            })? {
-                return Ok(output);
-            }
-        }
         let floating = self.weight.as_ref().dtype().is_float();
         let transforms_input = !floating
             && self.gguf.is_none()
             && self.scales.as_ref().is_none()
             && self.weight_scale_inv.as_ref().is_some();
         if !transforms_input {
-            if let Some(observer) = observer.as_mut() {
+            if let Some(observer) = observer.take() {
                 observer.observe(input)?;
+            }
+            if !floating {
+                if let Some(output) = cuda_scalar_rows(input, stream, |row| {
+                    self.project_without_bias(row, stream, None)
+                })? {
+                    return Ok(output);
+                }
             }
         }
         let output = if matches!(
