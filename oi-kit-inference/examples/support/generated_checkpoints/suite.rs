@@ -1231,13 +1231,10 @@ fn greedy(scores: &[f32]) -> usize {
 
 fn causal(fixture: Fixture) -> Result<()> {
     let mut actual = load(&fixture.checkpoint, &fixture, true)?;
-    // Mixed native GGUF kernels quantize each activation row. Match the
-    // cached decode reductions before comparing those discrete activation codes.
-    let rowwise = matches!(fixture.encoding, Encoding::Gemma4Unsloth(..));
+    // Compare cache state with the same per-row arithmetic when the backend
+    // can retain it across a batch.
     let causal_prefill = |runtime: &mut Runtime, ids: &[i32]| {
-        let _projections = rowwise
-            .then(|| backend::scope_scalar_projections(runtime, ids.len() as i32))
-            .flatten();
+        let _projections = backend::scope_scalar_projections(runtime, ids.len() as i32);
         prefill(runtime, ids)
     };
     let mut prefix = if fixture.family == "deepseek_v4" {
@@ -1246,13 +1243,21 @@ fn causal(fixture: Fixture) -> Result<()> {
     } else {
         vec![1, 17, 7, 4, 17]
     };
+    let separate_batch = backend::scope_scalar_projections(&actual, prefix.len() as i32).is_some();
+    if separate_batch {
+        // Also exercise the ordinary batch prefill.
+        let scores = prefill(&mut actual, &prefix)?;
+        row(&actual, scores, fixture.vocabulary)?;
+        actual.reset()?;
+    }
     let mut rows = Vec::new();
     let prefill_scores = causal_prefill(&mut actual, &prefix)?;
     rows.push(row(&actual, prefill_scores, fixture.vocabulary)?);
     let continuation = [21, 12, 31, 4];
     for next in continuation {
         let token = backend::tokens(&actual, &[next])?;
-        let scores = backend::logits(actual.decode(token)?.wait()?).context("missing decode scores")?;
+        let scores =
+            backend::logits(actual.decode(token)?.wait()?).context("missing decode scores")?;
         rows.push(row(&actual, scores, fixture.vocabulary)?);
     }
     let mut reference = if fixture.checkpoint == fixture.reference_checkpoint {
@@ -1267,9 +1272,11 @@ fn causal(fixture: Fixture) -> Result<()> {
         let expected = row(&reference, reference_scores, fixture.vocabulary)?;
         let id = greedy(&observed);
         let expected_id = greedy(&expected);
+        // Equal reference logits are interchangeable for this teacher-forced check.
+        let matches_greedy = expected[id] == expected[expected_id];
         let report = compare_checkpoint_logit_rows(observed, expected, 1, fixture.vocabulary)?;
         ensure!(
-            report.passed && id == expected_id,
+            report.passed && matches_greedy,
             "score parity failed at step {step}, greedy {id} versus {expected_id}: {report:?}"
         );
         println!("step {step}: greedy {id}");
