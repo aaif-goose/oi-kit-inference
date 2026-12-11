@@ -55,8 +55,8 @@ Use the [portable facade conformance suite](../oi-kit-inference/tests/backend_co
 ## Pinned CUDA image
 
 The `linux/amd64` image built by the validation workflow contains the CUDA-enabled
-`checkpoint_probe`, the backend-neutral `oi-kit-inference-parity` comparator, an MXFP4 JIT
-smoke binary, PyTorch, Transformers, and the validation scripts. Its build
+`checkpoint_probe`, the backend-neutral `oi-kit-inference-parity` comparator, the dense and MXFP4
+CUDA smoke binary, PyTorch, Transformers, and the validation scripts. Its build
 compiles the installed CUDA, CuTe, and CUTLASS headers with NVRTC. At runtime,
 `MLX_CUDA_JIT_INCLUDE_DIRS` gives MLX explicit header roots instead of relying
 on the executable's installed location.
@@ -95,7 +95,7 @@ MXFP4 JIT path:
 ```bash
 docker run --rm --gpus all \
   ghcr.io/aaif-goose/oi-kit-inference-validation@sha256:<published-digest> \
-  cuda_mxfp4_smoke
+  cuda_smoke
 ```
 
 This is an image/runtime qualification check, so individual checkpoint pilots

@@ -1,5 +1,6 @@
 #[cfg(feature = "cuda")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use safemlx::ops::{quantized_matmul_with_mode, QuantizationMode};
     use safemlx::{Array, Device, DeviceType, Stream};
 
     if !safemlx::cuda::is_available()? {
@@ -25,7 +26,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("CUDA result {gpu_values:?} != CPU result {cpu_values:?}").into());
     }
 
-    println!("CUDA smoke test passed: {gpu_values:?}");
+    // Eight input rows select the JIT matrix kernel on the image's CUDA targets.
+    // E2M1 nibble 2 and E8M0 scale 127 both encode 1.0.
+    let input = Array::ones::<f32>(&[8, 64], &gpu)?;
+    let weight = Array::from_slice(&[0x2222_2222u32; 64], &[8, 8]).ensure_device_storage(&gpu)?;
+    let scales = Array::from_slice(&[127u8; 16], &[8, 2]).ensure_device_storage(&gpu)?;
+    let projection = quantized_matmul_with_mode(
+        &input,
+        &weight,
+        &scales,
+        None,
+        true,
+        32,
+        4,
+        QuantizationMode::MxFp4,
+        &gpu,
+    )?
+    .into_evaluated()?;
+    let values = projection.try_as_slice::<f32>()?;
+    if values != [64.0; 64] {
+        return Err(format!("unexpected CUDA MXFP4 projection: {values:?}").into());
+    }
+
+    println!("CUDA dense and MXFP4 smoke tests passed");
     Ok(())
 }
 
