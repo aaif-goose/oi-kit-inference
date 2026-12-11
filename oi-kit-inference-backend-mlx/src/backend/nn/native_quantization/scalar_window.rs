@@ -6,12 +6,20 @@ thread_local! {
     static Q6_WINDOW: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
 }
 
-#[cfg(all(feature = "metal", not(feature = "cuda")))]
+#[cfg(any(feature = "metal", feature = "cuda"))]
 pub(crate) fn scope_scalar_projections(
     stream: &Stream,
     rows: i32,
 ) -> Option<oi_kit_inference_nn::ScalarProjectionScope> {
-    if !(2..=8).contains(&rows) || !uses_metal_device(stream.get_device().ok()?.get_type().ok()?) {
+    let device = stream.get_device().ok()?.get_type().ok()?;
+    let supported = if cfg!(feature = "cuda") {
+        // Keep invocation-local CUDA graphs bounded when each row has
+        // its own projection and attention nodes.
+        device == DeviceType::Gpu && (2..=256).contains(&rows)
+    } else {
+        uses_metal_device(device) && (2..=8).contains(&rows)
+    };
+    if !supported {
         return None;
     }
     let index = stream.get_index().ok()?;
@@ -19,6 +27,16 @@ pub(crate) fn scope_scalar_projections(
     Some(oi_kit_inference_nn::ScalarProjectionScope::new(move || {
         ACTIVE_STREAM.set(previous)
     }))
+}
+
+pub(crate) fn cuda_scalar_projections(stream: &Stream) -> Result<bool, Exception> {
+    if !cfg!(feature = "cuda") {
+        return Ok(false);
+    }
+    let Some((active, _)) = ACTIVE_STREAM.get() else {
+        return Ok(false);
+    };
+    Ok(active == stream.get_index()?)
 }
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
