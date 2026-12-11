@@ -423,11 +423,11 @@ To reproduce a Flash Next Ring run, build the example with
 --ring 2x1x1` to the Q8_0 DFlash2 case. The three numbers select tensor,
 pipeline, and expert ranks. The launcher generates one shared fixture and
 requires every local rank to complete successfully.
-Use the same MLX CPU build and `--ring 2x1x1` with the
-`voicechat-facade-f32` recipe. Each rank materializes its Nemotron-H
-backbone partition and the replicated speech graph. The shared scheduler
-agrees on complete frame publications, including PCM samples and the codec drain,
-before either rank commits them.
+Use `--ring 2x1x1` with any of the six VoiceChat facade recipes on MLX CPU or
+Metal. Each rank materializes its Nemotron-H backbone partition and the
+replicated speech graph. The cases compare restored and forked PCM within each
+rank, and the launcher compares the complete PCM including codec drain across
+ranks. CI selects these recipes through the catalog's `voicechat-rank-pcm` tag.
 The results list registered architecture families that
 have no generated case, those without an execution case, and the known
 published layout gaps from the catalog. Entries under review identify pinned

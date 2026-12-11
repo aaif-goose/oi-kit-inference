@@ -31,6 +31,10 @@
       "all": true
     },
     {
+      "path": "validation/generated_checkpoints/plan.py",
+      "all": true
+    },
+    {
       "path": ".github/workflows/generated-checkpoints.yml",
       "all": true
     },
@@ -60,7 +64,7 @@
       "path": "oi-kit-inference/examples/support/generated_checkpoints/ring.rs",
       "tags": [
         "qwen4-exp-checkpoint",
-        "voicechat-checkpoint"
+        "voicechat-rank-pcm"
       ]
     },
     {

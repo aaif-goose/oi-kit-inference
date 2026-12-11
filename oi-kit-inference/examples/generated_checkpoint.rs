@@ -145,19 +145,17 @@ fn run() -> Result<()> {
     });
     #[cfg(all(feature = "mlx", feature = "distributed"))]
     if let Some(topology) = &args.ring {
+        let recipe = args.recipe.as_deref().unwrap_or_default();
+        let voicechat = recipe.starts_with("voicechat-facade-");
         anyhow::ensure!(
             matches!(backend, Backend::Mlx)
-                && args
-                    .recipe
-                    .as_deref()
-                    .is_some_and(|id| id.starts_with("flash-next-dflash2-gguf-")
-                        || id == "voicechat-facade-f32"),
-            "Ring checkpoint execution requires an MLX Flash Next DFlash2 or VoiceChat F32 case"
+                && (recipe.starts_with("flash-next-dflash2-gguf-") || voicechat),
+            "Ring checkpoint execution requires an MLX Flash Next DFlash2 or VoiceChat facade case"
         );
-        if args.ring_workdir.is_none() {
-            return ring::launch(topology);
+        match &args.ring_workdir {
+            Some(workdir) => ring::select_rank(topology, workdir.clone())?,
+            None => return ring::launch(topology, voicechat),
         }
-        ring::select_rank(topology)?;
     }
     DEVICE
         .set(DevicePlan::new(backend.name(), &args.device)?)
