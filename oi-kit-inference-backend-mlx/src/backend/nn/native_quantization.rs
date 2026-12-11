@@ -145,8 +145,11 @@ pub(crate) use packed_metal::{
 };
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 pub(crate) use packed_metal::{routed_decode_projection, RoutedDecodeActivation};
+pub(crate) use scalar_window::cuda_scalar_projections;
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
-pub(crate) use scalar_window::{has_scalar_projection_scope, scope_scalar_projections};
+pub(crate) use scalar_window::has_scalar_projection_scope;
+#[cfg(any(feature = "metal", feature = "cuda"))]
+pub(crate) use scalar_window::scope_scalar_projections;
 pub use storage::{NativeQuantizationFormat, NativeQuantizedTensor};
 
 /// Pure device selection shared by native execution and memory descriptions.

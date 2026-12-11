@@ -7,7 +7,10 @@ use oi_kit_inference_checkpoint::{
 use oi_kit_inference_backend_mlx_macros::PhysicalParameters;
 use safemlx::{
     error::Exception,
-    ops::{matmul, quantized_matmul_with_mode, quantized_packed_dimension, QuantizationMode},
+    ops::{
+        concatenate_axis, indexing::TryIndexOp, matmul, quantized_matmul_with_mode,
+        quantized_packed_dimension, QuantizationMode,
+    },
     Array, Dtype, Stream,
 };
 
@@ -23,6 +26,11 @@ pub(crate) fn dense_projection(
     weight: &Array,
     stream: &Stream,
 ) -> Result<Array, Exception> {
+    if let Some(output) =
+        cuda_scalar_rows(input, stream, |row| dense_projection(row, weight, stream))?
+    {
+        return Ok(output);
+    }
     if let Some(output) = super::mixed_projection::project(input, weight, stream)? {
         #[cfg(feature = "projection-profiling")]
         super::projection_profile::record(
@@ -58,6 +66,33 @@ pub(crate) fn dense_projection(
         stream,
     );
     Ok(output)
+}
+
+fn cuda_scalar_rows(
+    input: &Array,
+    stream: &Stream,
+    project: impl Fn(&Array) -> Result<Array, Exception>,
+) -> Result<Option<Array>, Exception> {
+    if !super::native_quantization::cuda_scalar_projections(stream)? {
+        return Ok(None);
+    }
+    let Some(&width) = input.shape().last().filter(|&&width| width > 0) else {
+        return Ok(None);
+    };
+    let rows = i32::try_from(input.size() / width as usize)
+        .map_err(|_| Exception::custom("projection row count overflows"))?;
+    if rows <= 1 {
+        return Ok(None);
+    }
+    let input_rows = input.reshape(&[rows, width], stream)?;
+    let projected = (0..rows)
+        .map(|row| project(&input_rows.try_index_device(row..row + 1, stream)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut shape = input.shape().to_vec();
+    *shape.last_mut().expect("validated projection width") = projected[0].dim(-1);
+    Ok(Some(
+        concatenate_axis(&projected, 0, stream)?.reshape(&shape, stream)?,
+    ))
 }
 
 fn ceil_div(value: i32, divisor: i32) -> i32 {
@@ -417,6 +452,13 @@ impl PhysicalLinear {
         stream: &Stream,
         mut observer: Option<&mut dyn NativeProjectionInputObserver>,
     ) -> Result<Array, Exception> {
+        if observer.is_none() {
+            if let Some(output) = cuda_scalar_rows(input, stream, |row| {
+                self.project_without_bias(row, stream, None)
+            })? {
+                return Ok(output);
+            }
+        }
         let floating = self.weight.as_ref().dtype().is_float();
         let transforms_input = !floating
             && self.gguf.is_none()

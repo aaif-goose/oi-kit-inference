@@ -137,7 +137,7 @@ impl oi_kit_inference_nn::FixedShapeReplay<MlxTensor> for MlxFixedShapeReplay {
 impl Tensor for MlxTensor {
     type Context = Stream;
 
-    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    #[cfg(any(feature = "metal", feature = "cuda"))]
     fn scope_scalar_projections(
         context: &Self::Context,
         rows: i32,
