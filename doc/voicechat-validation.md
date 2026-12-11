@@ -19,12 +19,12 @@ complete geometry with bounded single-device residency through PCM input and cod
 drain. The realtime CLI completes the pinned released checkpoint on Metal with
 speech, text, transcription and drain, as recorded below. The independent NVIDIA
 comparison covers prompt prefill and eight live frames from the released
-checkpoints below. The generated full-geometry F32 fixture exercises the
+checkpoints below. The generated full-geometry facade fixtures exercise the
 tensor-parallel Nemotron-H backbone across two MLX Ring ranks on CPU and on
 Metal. Both ranks commit one live PCM frame and publish 1,772 samples, including
 eight from codec drain. A restored session and an isolated fork publish identical
-PCM from the same queued input. Released-weight distributed execution remains
-unverified.
+PCM from the same queued input. Released F32 and split GGUF Q4_0 weights also
+complete eight live frames and codec drain on two Metal Ring ranks.
 Resident performance measurements have the precision, workload and timing scope
 recorded below.
 
@@ -375,6 +375,27 @@ Both affine checkpoints have seven codec ID differences in their first frame.
 Both GGUF Q4_0 layouts have two in frame one and four each in frames three
 and seven. GGUF Q8_0 has
 one each in frames two and six and two in frame eight.
+
+The released F32 SafeTensors checkpoint also runs with disk-streamed parameters
+on two MLX Metal Ring ranks, with a tensor-partitioned backbone and replicated
+speech components. For the same prompted excerpt and seed 7, all committed
+outputs and all 14,120 PCM samples match single-device disk-streamed execution
+bit for bit. Using the 40 draws from the pinned NVIDIA reference, each rank
+matches all 248 reference codec IDs. The maximum absolute PCM difference
+against that reference is 1.71×10⁻⁹ overall and 7.21×10⁻¹³ over the drain.
+Across the 32 prefill and cached agent and function rows on each rank, maximum
+relative L2 is 0.004548, minimum cosine similarity is 0.999990, and all top-five
+sets and argmax IDs agree.
+
+The four pinned split GGUF Q4_0 files and official SafeTensors companion also
+complete the prompted excerpt on both Metal ranks. With the reference draws,
+all 248 codec IDs and all 14,120 PCM samples match single-device execution
+bit for bit. Compared with NVIDIA's dense FP32 decode of the same encoded
+artifact, all 32 prefill and cached agent and function rows per rank pass.
+Maximum relative L2 is 0.004197, minimum cosine similarity is 0.999991,
+and all top-five sets, argmax IDs and committed text decisions agree.
+Both placements reproduce the same 238 of 248 NVIDIA codec IDs. Maximum
+absolute PCM difference is 1.07×10⁻⁶ overall and 9.63×10⁻⁸ over the drain.
 
 The following comparison runs both the original and the decoded encoded
 artifacts through NVIDIA's FP32 implementation. It measures the change due to
