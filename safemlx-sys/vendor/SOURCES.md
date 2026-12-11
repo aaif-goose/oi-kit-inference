@@ -2,7 +2,7 @@
 
 The four archives below ship in the Cargo package. CMake verifies their SHA-256
 digests before extraction and applies the patches in `src/mlx-c/patches` to a
-build-tree copy of MLX. The archive digest and patch contents identify that copy.
+build-tree copy of each patched dependency. The archive digest and patch contents identify each copy.
 
 | Archive | Upstream revision | SHA-256 |
 | --- | --- | --- |
@@ -21,6 +21,10 @@ The C wrapper's CMakeLists.txt declares the archive URL and SHA-256 for each of
 these inputs before configuring MLX.
 
 Each archive retains its upstream license and attribution files.
+
+The fmt patch backports the missing bitwise complement for its fallback 128-bit
+integer. NVCC uses this type when compiling long-double hexadecimal formatting
+on Linux. [Upstream fmt fix](https://github.com/fmtlib/fmt/commit/588b3a0f8f6a8bcf2a959cae882d5b2703e86737)
 
 ## MLX patch inventory
 
