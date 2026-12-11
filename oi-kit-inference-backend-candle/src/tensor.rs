@@ -68,6 +68,31 @@ fn dimensions(shape: &[i32]) -> Result<Vec<usize>, Error> {
     shape.iter().copied().map(size).collect()
 }
 
+fn empty_native(
+    shape: &[usize],
+    dtype: DType,
+    device: &candle_core::Device,
+) -> candle_core::Result<NativeTensor> {
+    // Keep an empty view backed by a valid allocation on devices that reject
+    // buffers of zero bytes.
+    NativeTensor::zeros(1, dtype, device)?
+        .narrow(0, 0, 0)?
+        .reshape(shape)
+}
+
+fn import_slice<T: candle_core::WithDType>(
+    values: &[T],
+    shape: &[i32],
+    context: &CandleContext,
+) -> Result<CandleTensor, Error> {
+    let shape = dimensions(shape)?;
+    CandleTensor::wrap(if values.is_empty() && shape.contains(&0) {
+        empty_native(&shape, T::DTYPE, &context.device)
+    } else {
+        NativeTensor::from_slice(values, shape, &context.device)
+    })
+}
+
 fn axis(index: i32, rank: usize) -> Result<usize, Error> {
     let rank = i32::try_from(rank).map_err(Error::from)?;
     let normalized = if index < 0 { index + rank } else { index };
@@ -227,6 +252,9 @@ impl CandleTensor {
     }
 
     fn zeros(shape: &[i32], dtype: DType, context: &CandleContext) -> Result<Self, Error> {
+        if shape.contains(&0) {
+            return Self::wrap(empty_native(&dimensions(shape)?, dtype, &context.device));
+        }
         if dtype == DType::I32 && context.placement().is_metal() {
             return Self::full_i32(0, shape, context);
         }
@@ -293,7 +321,14 @@ impl Tensor for CandleTensor {
         if !ordinary_float(self.value.dtype()) {
             return Err(Error::backend("cast_float requires floating input"));
         }
-        Self::wrap(self.value.to_dtype(float_dtype(element)?))
+        let dtype = float_dtype(element)?;
+        Self::wrap(
+            if self.value.elem_count() == 0 && self.value.dtype() != dtype {
+                empty_native(self.value.dims(), dtype, self.value.device())
+            } else {
+                self.value.to_dtype(dtype)
+            },
+        )
     }
 
     fn unloaded_f32(shape: &[i32], context: &Self::Context) -> Result<Self, Error> {
@@ -321,11 +356,7 @@ impl Tensor for CandleTensor {
         shape: &[i32],
         context: &Self::Context,
     ) -> Result<Self, Error> {
-        Self::wrap(NativeTensor::from_slice(
-            values,
-            dimensions(shape)?,
-            &context.device,
-        ))
+        import_slice(values, shape, context)
     }
 
     fn from_i32_slice(
@@ -333,11 +364,7 @@ impl Tensor for CandleTensor {
         shape: &[i32],
         context: &Self::Context,
     ) -> Result<Self, Error> {
-        Self::wrap(NativeTensor::from_slice(
-            values,
-            dimensions(shape)?,
-            &context.device,
-        ))
+        import_slice(values, shape, context)
     }
 
     fn to_f32_vec(&self, _: &Self::Context) -> Result<Vec<f32>, Error> {
