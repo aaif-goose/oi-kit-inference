@@ -311,7 +311,7 @@ pub(crate) fn channel_major_rms(
     // A backend without the native kernel retains the same bounded activation
     // operation through ordinary device copies; no checkpoint parameter bank is
     // expanded or made resident by this fallback.
-    let cpu = Stream::new_with_device(&safemlx::Device::new(DeviceType::Cpu, 0));
+    let cpu = super::matrix::host_compute_stream(stream)?;
     let host_input = input.copy(&cpu)?;
     let host_weight = weight.map(|value| value.copy(&cpu)).transpose()?;
     channel_major_rms(

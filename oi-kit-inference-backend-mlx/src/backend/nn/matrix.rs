@@ -10,6 +10,8 @@ pub(crate) fn host_compute_stream(context: &Stream) -> Result<Stream, Exception>
     if context.get_device()?.get_type()? == safemlx::DeviceType::Cpu {
         return Ok(context.clone());
     }
+    // The native scheduler retains a worker for each evaluated CPU stream.
+    // Reuse a host stream across fallback operations within an execution thread.
     thread_local! {
         static HOST: Result<Stream, Exception> =
             Stream::try_new_with_device(&safemlx::Device::new(safemlx::DeviceType::Cpu, 0));
@@ -321,7 +323,7 @@ fn ordered_bf16_affine(
         )? {
             return Ok(Some(output));
         }
-        let cpu = Stream::new_with_device(&safemlx::Device::new(DeviceType::Cpu, 0));
+        let cpu = host_compute_stream(stream)?;
         let host_input = input.copy(&cpu)?;
         let host_weight = weight.copy(&cpu)?;
         let host_bias = bias.map(|value| value.copy(&cpu)).transpose()?;
