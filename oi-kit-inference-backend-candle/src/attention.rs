@@ -503,10 +503,18 @@ pub(crate) fn gather_pooled_mask(
         }
         let ids = crate::tensor::checked_gather_indices(&positions.value, pooled as i64)?;
         let ids = NativeTensor::from_vec(ids, (batch, queries, selected), mask.value.device())?;
+        let original = mask.value.dtype();
+        let mask_type = if original == DType::U8 && mask.value.device().is_metal() {
+            DType::U32
+        } else {
+            original
+        };
         mask.value
+            .to_dtype(mask_type)?
             .broadcast_as((batch, queries, pooled))?
             .contiguous()?
             .gather(&ids, 2)?
+            .to_dtype(original)?
             .unsqueeze(1)
     })())?;
     gathered.boolean = mask.boolean;
