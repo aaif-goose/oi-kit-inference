@@ -871,6 +871,35 @@ impl Tensor for CandleTensor {
         })())
     }
 
+    fn matmul_cast_uses_separate_executor(
+        compute: TensorElementType,
+        context: &Self::Context,
+    ) -> Result<bool, Error> {
+        Ok(compute == TensorElementType::F64 && context.placement().is_metal())
+    }
+
+    fn matmul_cast(
+        lhs: &Self,
+        rhs: &Self,
+        compute: TensorElementType,
+        output: TensorElementType,
+        context: &Self::Context,
+    ) -> Result<Self, Error> {
+        if Self::matmul_cast_uses_separate_executor(compute, context)? {
+            let host = CandleContext::cpu();
+            let to_host = |value: &Self| {
+                Self::wrap((|| value.value.force_contiguous()?.to_device(&host.device))())
+            };
+            let left = to_host(lhs)?.cast_float(compute, &host)?;
+            let right = to_host(rhs)?.cast_float(compute, &host)?;
+            let product = Self::matmul(&left, &right, &host)?.cast_float(output, &host)?;
+            return Self::wrap(product.value.to_device(&context.device));
+        }
+        let left = lhs.cast_float(compute, context)?;
+        let right = rhs.cast_float(compute, context)?;
+        Self::matmul(&left, &right, context)?.cast_float(output, context)
+    }
+
     fn sum_axis(value: &Self, dim: i32, keep_dims: bool, _: &Self::Context) -> Result<Self, Error> {
         let dim = value.axis(dim)?;
         Self::wrap(if keep_dims {
