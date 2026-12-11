@@ -4,7 +4,8 @@ use super::{
     embedded_erasure::TextExecutablePrediction,
     erased_text::{ErasedExternalPredictionExecutable, ErasedTextExecutable},
     text_invocation::{
-        prepare_composite_prompt, TextInvocationMechanisms, TextInvocationResources,
+        composite_scalar_projection_scope, prepare_composite_prompt, scalar_projection_scope,
+        TextInvocationMechanisms, TextInvocationResources,
     },
     BoundTextSession, CompositeSessionIngress,
 };
@@ -837,6 +838,7 @@ where
         use super::text_invocation::{text_tokens, TextPredictionLane};
         let context = self.native.context();
         let tokens = text_tokens::<M>(input, context)?;
+        let _projections = scalar_projection_scope(&tokens, context);
         let mut lane = cache.take_state()?;
         let result = self.session.with_prediction_target_state(
             &mut lane,
@@ -868,6 +870,14 @@ where
         use super::text_invocation::{text_tokens, TextPredictionLane};
         let context = self.native.context();
         let tokens = input.and_then(|input| text_tokens::<M>(input, context));
+        let _projections = if matches!(pass, crate::ExpertPass::Decode) {
+            tokens
+                .as_ref()
+                .ok()
+                .and_then(|tokens| scalar_projection_scope(tokens, context))
+        } else {
+            None
+        };
         let tokens = match tokens {
             Ok(ref tokens) => Ok(tokens),
             Err(error) => Err(error.into()),
@@ -949,6 +959,7 @@ where
             .map_err(BackendFailure::invalid_input)?;
         let mut lane = cache.take_state()?;
         let context = self.native.context();
+        let _projections = composite_scalar_projection_scope(&parts.0, context);
         let result = self.session.with_prediction_target_state(
             &mut lane,
             context,
@@ -987,6 +998,14 @@ where
         });
         let mut lane = cache.take_state()?;
         let context = self.native.context();
+        let _projections = if matches!(pass, crate::ExpertPass::Decode) {
+            prepared
+                .as_ref()
+                .ok()
+                .and_then(|parts| composite_scalar_projection_scope(&parts.0, context))
+        } else {
+            None
+        };
         let placements = &mut self.external_target;
         let admission = &self.ingress.admission;
         let prepared = prepared.map_err(Into::into);

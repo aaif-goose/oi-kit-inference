@@ -112,7 +112,7 @@ fn invocation_tensor<M: TextTensorMechanisms>(value: &M::InvocationTensor) -> M:
         .clone()
 }
 
-fn scalar_projection_scope<T: Tensor>(
+pub(super) fn scalar_projection_scope<T: Tensor>(
     tokens: &T,
     context: &T::Context,
 ) -> Option<oi_kit_inference_nn::ScalarProjectionScope> {
@@ -123,6 +123,19 @@ fn scalar_projection_scope<T: Tensor>(
         return None;
     }
     T::scope_scalar_projections(context, rows)
+}
+
+pub(super) fn composite_scalar_projection_scope<T: Tensor>(
+    input: &oi_kit_inference_core::PreparedModelInput<T>,
+    context: &T::Context,
+) -> Option<oi_kit_inference_nn::ScalarProjectionScope> {
+    let [part] = input.parts() else {
+        return None;
+    };
+    let oi_kit_inference_core::PreparedInputPayload::TokenIds(tokens) = part.payload() else {
+        return None;
+    };
+    scalar_projection_scope(tokens, context)
 }
 
 pub(super) fn token_part<T>(
