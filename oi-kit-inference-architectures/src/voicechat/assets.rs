@@ -308,12 +308,13 @@ impl PreparedVoiceChatAssets {
         &self,
         metadata: &BTreeMap<String, oi_kit_inference_gguf::MetadataValue>,
     ) -> Result<(), VoiceChatAssetError> {
-        validate_split_backbone_tokenizer(metadata)
+        validate_split_backbone_tokenizer(metadata, None)
     }
 }
 
-fn validate_split_backbone_tokenizer(
+pub(crate) fn validate_split_backbone_tokenizer(
     metadata: &BTreeMap<String, oi_kit_inference_gguf::MetadataValue>,
+    digests: Option<&[&str; 4]>,
 ) -> Result<(), VoiceChatAssetError> {
     let invalid = |key: &str| {
         VoiceChatAssetError::Inconsistent(format!(
@@ -324,18 +325,19 @@ fn validate_split_backbone_tokenizer(
     // pinned tokenizer, then checked against the published split GGUF header.
     // Each string sequence hashes its u64 count followed by u64 UTF-8 lengths
     // and bytes. Integer sequences hash their count followed by I64 values.
-    for (key, count, expected) in [
-        (
-            "tokenizer.ggml.tokens",
-            131072,
-            "c25f4ade7da3cc72fa02c36f4a645cb0f2f372a42e5673c6b93a6fc32541eff1",
-        ),
-        (
-            "tokenizer.ggml.merges",
-            269443,
-            "9cfdc4f21fe6479d1711e073aaff3a11985141776e5033492f79ad3a5ccb2372",
-        ),
-    ] {
+    let digests = digests.unwrap_or(&[
+        "c25f4ade7da3cc72fa02c36f4a645cb0f2f372a42e5673c6b93a6fc32541eff1",
+        "9cfdc4f21fe6479d1711e073aaff3a11985141776e5033492f79ad3a5ccb2372",
+        "5ee8a9260e5514bf9471c95b9d11c8d2099b8b1385a6507061685df5a53aead4",
+        "b7a3a520a4bc1beae6a25d615f9215580df8eea926f488256c2bef74039433c0",
+    ]);
+    for ((key, count), expected) in [
+        ("tokenizer.ggml.tokens", 131072),
+        ("tokenizer.ggml.merges", 269443),
+    ]
+    .into_iter()
+    .zip(digests)
+    {
         let values = metadata
             .get(key)
             .and_then(oi_kit_inference_gguf::MetadataValue::as_strings)
@@ -349,7 +351,7 @@ fn validate_split_backbone_tokenizer(
             hash.update((value.len() as u64).to_le_bytes());
             hash.update(value.as_bytes());
         }
-        if digest_hex(hash) != expected {
+        if digest_hex(hash) != *expected {
             return Err(invalid(key));
         }
     }
@@ -366,7 +368,7 @@ fn validate_split_backbone_tokenizer(
     for value in types {
         hash.update(value.to_le_bytes());
     }
-    if digest_hex(hash) != "5ee8a9260e5514bf9471c95b9d11c8d2099b8b1385a6507061685df5a53aead4" {
+    if digest_hex(hash) != digests[2] {
         return Err(invalid(key));
     }
     let key = "tokenizer.chat_template";
@@ -376,7 +378,7 @@ fn validate_split_backbone_tokenizer(
         .ok_or_else(|| invalid(key))?;
     let mut hash = Sha256::new();
     hash.update(template.as_bytes());
-    if digest_hex(hash) != "b7a3a520a4bc1beae6a25d615f9215580df8eea926f488256c2bef74039433c0" {
+    if digest_hex(hash) != digests[3] {
         return Err(invalid(key));
     }
     for (key, expected) in [

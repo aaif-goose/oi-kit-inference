@@ -11,7 +11,8 @@ use std::{
 use crate::lfm3::audio::{ArtifactError as AudioArtifactError, PreparedAudio};
 use crate::voicechat::{
     artifact::{
-        AdmissionError, AdmittedVoiceChatSource, RetainedVoiceChatArtifacts, VoiceChatArtifactPlan,
+        AdmissionError, AdmittedVoiceChatSource, RetainedVoiceChatArtifacts, SplitSourceDigests,
+        VoiceChatArtifactPlan,
     },
     assets::{
         PreparedVoiceChatAssets, VoiceChatAssetError, VoiceChatAssetRequest, VoiceChatAssetRole,
@@ -202,13 +203,13 @@ pub enum RealtimePreparationError {
 pub fn prepare_realtime_model(
     request: &RealtimeArtifactRequest,
 ) -> Result<PreparedRealtimeArtifact, RealtimePreparationError> {
-    prepare_realtime_model_with_pins(request, None)
+    prepare_realtime_model_with_pins(request, None, None)
 }
 
 /// Independently trusted auxiliary and control-buffer pins for a local VoiceChat snapshot.
 ///
 /// The application supplies this policy outside the checkpoint directory. It applies
-/// to the complete SafeTensors layout with the published VoiceChat architecture.
+/// to the complete SafeTensors and GGUF layouts with the published VoiceChat architecture.
 #[derive(Debug, Clone)]
 pub struct VoiceChatArtifactManifest {
     /// Exact assets in the same role order as the published asset contract.
@@ -217,7 +218,20 @@ pub struct VoiceChatArtifactManifest {
     pub control_sha256: [&'static str; 6],
 }
 
-/// Prepares a complete SafeTensors VoiceChat artifact using independently trusted local pins.
+/// Independently trusted auxiliary, tokenizer and control evidence for split VoiceChat.
+#[derive(Debug, Clone)]
+pub struct VoiceChatSplitArtifactManifest {
+    /// Auxiliary and canonical control identity shared with complete checkpoints.
+    pub complete: VoiceChatArtifactManifest,
+    /// SHA-256 of ordered token strings, merge strings, token types, and the chat template.
+    /// String sequences hash their LE u64 count followed by LE u64 lengths and UTF-8 bytes.
+    /// Type sequences hash their LE u64 count followed by LE i64 values.
+    pub tokenizer_sha256: [&'static str; 4],
+    /// SHA-256 of split character IDs and offsets as canonical little-endian i64 values.
+    pub character_sha256: [&'static str; 2],
+}
+
+/// Prepares a complete VoiceChat artifact using independently trusted local pins.
 ///
 /// Ordinary realtime preparation uses the built-in release pins. Both entry points
 /// enforce the same architecture geometry, source contracts and host asset semantics.
@@ -225,14 +239,31 @@ pub fn prepare_voicechat_model_with_manifest(
     request: &RealtimeArtifactRequest,
     manifest: &VoiceChatArtifactManifest,
 ) -> Result<PreparedRealtimeArtifact, RealtimePreparationError> {
-    prepare_realtime_model_with_pins(request, Some(manifest))
+    prepare_realtime_model_with_pins(request, Some(manifest), None)
+}
+
+/// Prepares all split VoiceChat components under independently trusted local pins.
+pub fn prepare_voicechat_split_model_with_manifest(
+    request: &RealtimeArtifactRequest,
+    manifest: &VoiceChatSplitArtifactManifest,
+) -> Result<PreparedRealtimeArtifact, RealtimePreparationError> {
+    if !matches!(&request.source, RealtimeArtifactSource::SplitGguf { .. }) {
+        return Err(RealtimePreparationError::SourceLayout(ModelKind::VoiceChat));
+    }
+    prepare_realtime_model_with_pins(request, Some(&manifest.complete), Some(manifest))
 }
 
 fn prepare_realtime_model_with_pins(
     request: &RealtimeArtifactRequest,
     manifest: Option<&VoiceChatArtifactManifest>,
+    split_manifest: Option<&VoiceChatSplitArtifactManifest>,
 ) -> Result<PreparedRealtimeArtifact, RealtimePreparationError> {
-    if manifest.is_some() && !matches!(&request.source, RealtimeArtifactSource::SafeTensors { .. })
+    if manifest.is_some()
+        && split_manifest.is_none()
+        && !matches!(
+            &request.source,
+            RealtimeArtifactSource::SafeTensors { .. } | RealtimeArtifactSource::Gguf { .. }
+        )
     {
         return Err(RealtimePreparationError::SourceLayout(ModelKind::VoiceChat));
     }
@@ -386,14 +417,18 @@ fn prepare_realtime_model_with_pins(
                     control.sha256 = digest;
                 }
             }
-            let artifacts =
-                VoiceChatArtifactPlan::new(&architecture, sources, companion, required)?
-                    .retain_with_controls(
-                        assets,
-                        2,
-                        request.prepared_checkpoint_cache.as_ref(),
-                        &controls,
-                    )?;
+            let plan = VoiceChatArtifactPlan::new(&architecture, sources, companion, required)?;
+            let reader_capacity = plan.concurrent_reader_capacity();
+            let artifacts = plan.retain_with_controls(
+                assets,
+                reader_capacity,
+                request.prepared_checkpoint_cache.as_ref(),
+                &controls,
+                split_manifest.map(|manifest| SplitSourceDigests {
+                    tokenizer: &manifest.tokenizer_sha256,
+                    character: &manifest.character_sha256,
+                }),
+            )?;
             Ok(PreparedRealtimeArtifact::VoiceChat(artifacts))
         }
         other => Err(RealtimePreparationError::NotRealtime(other)),
