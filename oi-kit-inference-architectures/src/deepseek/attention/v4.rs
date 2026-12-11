@@ -181,40 +181,43 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Compresso
             None => complete_windows(values, gates, self.ratio, offset, context)?,
         };
         let complete = windows.values.dim(1);
-        let mut pooled = if complete == 0 {
+        if complete == 0 {
             let empty = B::Tensor::full_f32(0.0, &[batch, 0, self.head_dimensions], context)?;
-            match value_type {
+            let empty = match value_type {
                 Some(dtype) => empty.cast_float(dtype, context)?,
                 None => empty,
-            }
+            };
+            return match cache {
+                Some(cache) => cache.append_pooled(stream, empty, context),
+                None => Ok(empty),
+            };
+        }
+        let count = complete / self.ratio;
+        let output = self.head_dimensions * if self.overlapping { 2 } else { 1 };
+        let values = windows
+            .values
+            .reshape(&[batch, count, self.ratio, output], context)?;
+        let gates = windows
+            .gates
+            .reshape(&[batch, count, self.ratio, output], context)?;
+        let ape = self
+            .ape
+            .as_ref()
+            .reshape(&[1, 1, self.ratio, output], context)?
+            .broadcast_to(&[batch, count, self.ratio, output], context)?;
+        let gates = gates.add(&ape, context)?;
+        let mut pooled = if self.overlapping {
+            overlap_pool::<B, C>(
+                &values,
+                &gates,
+                cache.as_deref_mut(),
+                stream,
+                self.head_dimensions,
+                context,
+            )?
         } else {
-            let count = complete / self.ratio;
-            let output = self.head_dimensions * if self.overlapping { 2 } else { 1 };
-            let values = windows
-                .values
-                .reshape(&[batch, count, self.ratio, output], context)?;
-            let gates = windows
-                .gates
-                .reshape(&[batch, count, self.ratio, output], context)?;
-            let ape = self
-                .ape
-                .as_ref()
-                .reshape(&[1, 1, self.ratio, output], context)?
-                .broadcast_to(&[batch, count, self.ratio, output], context)?;
-            let gates = gates.add(&ape, context)?;
-            if self.overlapping {
-                overlap_pool::<B, C>(
-                    &values,
-                    &gates,
-                    cache.as_deref_mut(),
-                    stream,
-                    self.head_dimensions,
-                    context,
-                )?
-            } else {
-                let weights = gates.softmax_axis(-2, true, context)?;
-                B::Tensor::sum_axis(&values.multiply(&weights, context)?, -2, false, context)?
-            }
+            let weights = gates.softmax_axis(-2, true, context)?;
+            B::Tensor::sum_axis(&values.multiply(&weights, context)?, -2, false, context)?
         };
         // The F32 positional bias can widen the pooling reduction. Restore
         // the projected KV precision before normalization and cache storage.
