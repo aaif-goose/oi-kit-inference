@@ -463,8 +463,7 @@ pub(crate) fn select_pooled_positions(
             .value
             .to_dtype(DType::F32)?
             .transpose(1, 2)?;
-        let scores = queries
-            .matmul(&keys)?
+        let scores = crate::matmul::native_matrix_product(&queries, &keys, false)?
             .reshape((batch, heads, tokens, pooled))?
             .maximum(0f32)?
             .affine(input.scale.into(), 0.)?;
