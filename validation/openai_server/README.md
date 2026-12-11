@@ -15,14 +15,14 @@ hf download ggml-org/Inkling-2-Mini-GGUF --revision e8a2cecf0e78914f07cc27b9be71
 oi-kit-inference serve --model ggml-org/Inkling-2-Mini-GGUF --revision e8a2cecf0e78914f07cc27b9be711a9b2c7561d9 --listen 127.0.0.1:8000
 ```
 
-From this directory, install the locked SDKs with Python 3.11.18,
-Node.js 26.15.0 and npm 11.21.3, then run the clients. Set `OPENAI_BASE_URL` to select another server and
+From this directory, install the locked SDKs with Python 3.15.3,
+Node.js 26.15.0 and npm 12.2.3, then run the clients. Set `OPENAI_BASE_URL` to select another server and
 `OPENAI_MODEL` to select its published model ID.
 
 ```sh
 sdk_dir=$(mktemp -d)
-test "$(python3.11 --version)" = "Python 3.11.18"
-python3.11 -m venv "$sdk_dir/venv"
+test "$(python3.15 --version)" = "Python 3.15.3"
+python3.15 -m venv "$sdk_dir/venv"
 "$sdk_dir/venv/bin/pip" install --require-hashes --only-binary=:all: -r requirements.txt
 "$sdk_dir/venv/bin/python" python_sdk.py
 cp package.json package-lock.json javascript_sdk.mjs weather.json "$sdk_dir/"
