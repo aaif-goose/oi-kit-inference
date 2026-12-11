@@ -39,15 +39,15 @@ pub(crate) fn import_matrix_bytes(
             "packed matrix bytes differ from its binding extent",
         ));
     }
-    let mut value = CandleTensor::wrap(if device.is_cuda() {
+    let native_cuda = device.is_cuda() && uses_native_cuda_storage(format);
+    let mut value = CandleTensor::wrap(if native_cuda {
         // The tensor describes the binding geometry. The QTensor owns the
         // encoded allocation and is the only input used by CUDA kernels.
         packed_slot(shape, device)
     } else {
         NativeTensor::from_slice(bytes, shape, device)
     })?;
-    let cuda = device
-        .is_cuda()
+    let cuda = native_cuda
         .then(|| bind_native_blocks(bytes, format, rows, row_bytes, device).map(Arc::new))
         .transpose()
         .map_err(Error::other_source)?;
@@ -58,10 +58,10 @@ pub(crate) fn import_matrix_bytes(
 pub(crate) fn matches_binding(slot: &CandleTensor, weight: &CandleTensor) -> bool {
     !slot.value.device().is_cuda()
         || slot.packed.as_ref().is_none_or(|expected| {
-            weight
-                .packed
-                .as_ref()
-                .is_none_or(|actual| actual.format == expected.format && actual.cuda.is_some())
+            weight.packed.as_ref().is_none_or(|actual| {
+                actual.format == expected.format
+                    && (!uses_native_cuda_storage(expected.format) || actual.cuda.is_some())
+            })
         })
 }
 
@@ -137,6 +137,12 @@ fn native_block(ggml_type: GgmlType) -> Option<(GgmlDType, usize)> {
         GgmlType::Q6K => (GgmlDType::Q6K, align_of::<BlockQ6K>()),
         _ => return None,
     })
+}
+
+fn uses_native_cuda_storage(format: GgmlType) -> bool {
+    // Q8 also serves projections with explicit block reduction order. Keep
+    // its encoded rows addressable so either projection can read bounded tiles.
+    format != GgmlType::Q8_0 && native_block(format).is_some()
 }
 
 pub(crate) fn supports_packed(ggml_type: GgmlType) -> bool {
@@ -475,7 +481,7 @@ impl PackedMatrix {
             );
         }
 
-        if input.device().is_cuda() {
+        if input.device().is_cuda() && native_block(self.ggml_type).is_some() {
             return project_row_tiles(input, self.rows, self.columns, |flat, rows| {
                 let block = weight.narrow(0, rows.start, rows.len())?;
                 let bytes = read_tile::<u8>(&block)?;
