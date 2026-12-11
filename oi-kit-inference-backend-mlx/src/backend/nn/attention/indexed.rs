@@ -104,8 +104,15 @@ pub fn indexed_sparse_attention(
         .validate()
         .map_err(|e| Exception::custom(e.to_string()))?;
     if stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu {
-        if input.queries.as_array().dim(2) == 1 {
-            return resident_decode(input, stream);
+        let rows = input.queries.as_array().dim(2);
+        if rows == 1 {
+            return resident_device_row(input, 0, stream);
+        }
+        if rows > 1 && super::super::native_quantization::cuda_scalar_projections(stream)? {
+            let outputs = (0..rows)
+                .map(|row| resident_device_row(input, row, stream))
+                .collect::<Result<Vec<_>, _>>()?;
+            return concatenate_axis(&outputs, 2, stream);
         }
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
         if let Some(output) = metal::prefill(input, stream)? {
@@ -165,8 +172,9 @@ fn gather_resident_rows(
 
 // One resident query per batch needs no host position list or reader lease.
 // Keep indices and validity on-device and retain assertions until completion.
-fn resident_decode(
+fn resident_device_row(
     input: &IndexedAttentionInput<'_, MlxTensor>,
+    query: i32,
     stream: &Stream,
 ) -> Result<Array, Exception> {
     let q = input.queries.as_array();
@@ -190,14 +198,14 @@ fn resident_decode(
         let positions = input
             .selected_positions
             .as_array()
-            .try_index_device((batch, 0, ..), stream)?
+            .try_index_device((batch, query, ..), stream)?
             .as_dtype(Dtype::Int64, stream)?;
         let mut valid = positions.ne(Array::from_int(-1), stream)?;
         if let Some(validity) = input.validity {
             valid = valid.logical_and(
                 validity
                     .as_array()
-                    .try_index_device((batch, 0, ..), stream)?,
+                    .try_index_device((batch, query, ..), stream)?,
                 stream,
             )?;
         }
@@ -239,12 +247,12 @@ fn resident_decode(
         let [keys, values] = map_key_values(source_keys, source_values, gather)?;
         let mask = r#where(
             valid.reshape(&[1, 1, 1, selected], stream)?,
-            mask_row(input.mask, input, batch, 0, selected, stream)?,
+            mask_row(input.mask, input, batch, query, selected, stream)?,
             Array::from_f32(f32::NEG_INFINITY),
             stream,
         )?;
         outputs.push(attend_selected(
-            input, batch, 0, keys, values, mask, stream,
+            input, batch, query, keys, values, mask, stream,
         )?);
     }
     concatenate_axis(&outputs, 0, stream)
