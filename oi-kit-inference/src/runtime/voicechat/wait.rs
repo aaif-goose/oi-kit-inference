@@ -124,6 +124,10 @@ pub struct VoiceChatReminderPlayback {
 }
 
 impl VoiceChatReminderPlayback {
+    pub(super) fn identity(self) -> (VoiceChatToolTicket, usize) {
+        (self.ticket, self.phrase)
+    }
+
     pub(super) fn with_request(self, request: oi_kit_inference_core::scheduler::RequestId) -> Self {
         Self {
             ticket: self.ticket.with_request(request),

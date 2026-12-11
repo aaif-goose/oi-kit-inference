@@ -11,7 +11,8 @@
     {
       "prefix": "oi-kit-inference/src/runtime/voicechat/",
       "tags": [
-        "voicechat-checkpoint"
+        "voicechat-checkpoint",
+        "voicechat-rank-pcm"
       ]
     },
     {

@@ -25,6 +25,8 @@ pub(super) enum ExecutionPhase {
     Conditioning = 8,
     Drain = 10,
     Output = 11,
+    PrepareComponents = 13,
+    OpenSubmission = 14,
 }
 
 /// One coupled invocation over retained bounded communication resources.
@@ -70,6 +72,24 @@ impl<'a, T: Tensor> ExecutionCoordination<'a, T> {
     /// Whether this authority has entered its single permitted invocation.
     pub fn is_consumed(&self) -> bool {
         self.consumed
+    }
+
+    /// Agrees local preparation before any participant can enter a learned component.
+    pub(in crate::voicechat) fn agree_preparation<V>(
+        &mut self,
+        local: Result<V, oi_kit_inference_core::BackendFailure>,
+        opening_submission: bool,
+        context: &T::Context,
+    ) -> Result<V, oi_kit_inference_core::BackendFailure> {
+        let phase = if opening_submission {
+            ExecutionPhase::OpenSubmission
+        } else {
+            ExecutionPhase::PrepareComponents
+        };
+        let agreement = self.exchange(phase, &[], !self.consumed && local.is_ok(), context);
+        let value = local?;
+        agreement.map_err(oi_kit_inference_core::BackendFailure::from_error)?;
+        Ok(value)
     }
 
     /// Consumes authority and agrees exact invocation metadata before learned work.

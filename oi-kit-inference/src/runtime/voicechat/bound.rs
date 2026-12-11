@@ -10,9 +10,10 @@ use oi_kit_inference_runtime::execution_control::{
 use super::{
     VoiceChatAdvance, VoiceChatConversation, VoiceChatExecutionError, VoiceChatInputConfig,
     VoiceChatInputSender, VoiceChatPublicationBranch, VoiceChatPublicationLimits,
-    VoiceChatPublicationReceiver, VoiceChatPublicationState, VoiceChatReminderPlayback,
-    VoiceChatSession, VoiceChatSessionConfig, VoiceChatSessionError, VoiceChatSessionProgress,
-    VoiceChatSessionStatus, VoiceChatSubmittedWork, VoiceChatToolTicket, VoiceChatWork,
+    VoiceChatPublicationReceiver, VoiceChatPublicationState, VoiceChatRankControl,
+    VoiceChatReminderPlayback, VoiceChatSession, VoiceChatSessionConfig, VoiceChatSessionError,
+    VoiceChatSessionProgress, VoiceChatSessionStatus, VoiceChatSubmittedWork, VoiceChatToolTicket,
+    VoiceChatWork,
 };
 
 /// Prepared submission mechanism for the shared VoiceChat scheduler.
@@ -36,6 +37,42 @@ pub trait VoiceChatExecutor<S: SemanticStateTransaction, D> {
         work: &VoiceChatWork<D>,
         branch: &mut VoiceChatPublicationBranch<S::Branch, D>,
     ) -> Result<VoiceChatSubmittedWork, VoiceChatExecutionError>;
+
+    /// Advances the scheduler with the execution's retained coordination.
+    fn advance_session(
+        &mut self,
+        session: &mut VoiceChatSession<S, D>,
+        advance: VoiceChatAdvance,
+    ) -> Result<VoiceChatSessionProgress, VoiceChatSessionError>
+    where
+        S::Error: Send + Sync + 'static,
+    {
+        advance_local(session, self, advance)
+    }
+
+    /// Polls exact completion with the execution's retained coordination.
+    fn poll_session(
+        &mut self,
+        session: &mut VoiceChatSession<S, D>,
+        at: Duration,
+    ) -> Result<VoiceChatSessionProgress, VoiceChatSessionError>
+    where
+        S::Error: Send + Sync + 'static,
+    {
+        session.poll(at)
+    }
+
+    /// Cancels pending work with the execution's retained coordination.
+    fn cancel_session(
+        &mut self,
+        session: &mut VoiceChatSession<S, D>,
+        at: Duration,
+    ) -> Result<VoiceChatSessionStatus, VoiceChatSessionError>
+    where
+        S::Error: Send + Sync + 'static,
+    {
+        session.cancel(at)
+    }
 }
 
 impl<S, D, F> VoiceChatExecutor<S, D> for F
@@ -90,13 +127,39 @@ where
     where
         S::Branch: oi_kit_inference_architectures::voicechat::state::InterruptionFeedback,
     {
+        Self::start_with_rank(
+            neural,
+            conversation,
+            input_config,
+            output_limits,
+            config,
+            executor,
+            None,
+        )
+    }
+
+    pub(super) fn start_with_rank(
+        neural: S,
+        conversation: VoiceChatConversation,
+        input_config: VoiceChatInputConfig,
+        output_limits: VoiceChatPublicationLimits,
+        config: VoiceChatSessionConfig,
+        executor: E,
+        control: Option<VoiceChatRankControl>,
+    ) -> Result<Self, VoiceChatSessionError>
+    where
+        S::Branch: oi_kit_inference_architectures::voicechat::state::InterruptionFeedback,
+    {
         let (state, input, output) = VoiceChatPublicationState::new_with_input(
             neural,
             conversation,
             input_config,
             output_limits,
         )?;
-        let session = VoiceChatSession::start(state, config)?;
+        let session = match control {
+            Some(control) => VoiceChatSession::start_ranked(state, config, control)?,
+            None => VoiceChatSession::start(state, config)?,
+        };
         Ok(Self::from_parts(session, executor, input, output))
     }
 
@@ -160,7 +223,7 @@ where
         &mut self,
         advance: VoiceChatAdvance,
     ) -> Result<VoiceChatSessionProgress, VoiceChatSessionError> {
-        advance_bound(&mut self.session, &mut self.executor, advance)
+        self.executor.advance_session(&mut self.session, advance)
     }
 
     /// Repeatedly advances this same session with explicit recorded ticks.
@@ -206,7 +269,7 @@ where
         &mut self,
         at: Duration,
     ) -> Result<VoiceChatSessionProgress, VoiceChatSessionError> {
-        self.session.poll(at)
+        self.executor.poll_session(&mut self.session, at)
     }
 
     /// Cancels while preserving pending completion and committed output ownership.
@@ -214,7 +277,7 @@ where
         &mut self,
         at: Duration,
     ) -> Result<VoiceChatSessionStatus, VoiceChatSessionError> {
-        self.session.cancel(at)
+        self.executor.cancel_session(&mut self.session, at)
     }
 
     /// Separates ownership without dropping pending work or undelivered events.
@@ -287,7 +350,7 @@ where
 
 // Availability is a mechanism fence around ordinary advancement. It cannot
 // prepare work, choose policy, adopt state, or publish a frame independently.
-fn advance_bound<S, D, E>(
+fn advance_local<S, D, E>(
     session: &mut VoiceChatSession<S, D>,
     executor: &mut E,
     advance: VoiceChatAdvance,
@@ -295,7 +358,7 @@ fn advance_bound<S, D, E>(
 where
     S: SemanticStateTransaction,
     S::Error: Send + Sync + 'static,
-    E: VoiceChatExecutor<S, D>,
+    E: VoiceChatExecutor<S, D> + ?Sized,
 {
     if executor.is_busy() {
         let progress = session.poll(advance.at)?;
@@ -327,6 +390,6 @@ where
         if session.status().settled() {
             return None;
         }
-        Some(advance_bound(session, executor, ticks.next()?))
+        Some(executor.advance_session(session, ticks.next()?))
     })
 }

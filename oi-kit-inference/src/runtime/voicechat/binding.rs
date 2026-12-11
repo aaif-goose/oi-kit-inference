@@ -8,11 +8,16 @@ use std::sync::Arc;
 
 use oi_kit_inference_architectures::voicechat::{
     components::{BoundVoiceChatComponents, LocalInvocationBranch},
+    execution::{ExecutionOutput, Invocation},
     observation::VoiceChatHostObserver,
     preparation::Generation,
 };
-use oi_kit_inference_core::RealtimeDecisionDiagnostics;
-use oi_kit_inference_runtime::{SharedRealtimeExecution, SpeechRealtimeMechanisms};
+use oi_kit_inference_core::{BackendFailure, RealtimeDecisionDiagnostics};
+use oi_kit_inference_nn::Tensor;
+use oi_kit_inference_runtime::{
+    BeginRealtimeSubmission, PrepublicationRealtimeFrame, RealtimeChannelObserver,
+    SharedRealtimeExecution, SpeechRealtimeMechanisms,
+};
 
 use super::{
     VoiceChatExecutionError, VoiceChatExecutionInputs, VoiceChatExecutor,
@@ -20,6 +25,9 @@ use super::{
     VoiceChatSubmittedWork, VoiceChatWork,
 };
 use crate::api::realtime::{PreparedSpeechSelection, ShareSpeechExecution, SpeechRealtimeSession};
+
+mod ranked;
+pub use ranked::bind_ranked_speech;
 
 type NativeTensor<M> =
     <<M as SpeechRealtimeNative>::Neural as oi_kit_inference_nn::NeuralBackend>::Tensor;
@@ -42,6 +50,9 @@ type SpeechBranch<M> = LocalInvocationBranch<
     oi_kit_inference_runtime::SpeechRealtimeStateBranch<M>,
     HostRandomState,
     Completion<M>,
+>;
+type Observer<M> = VoiceChatHostObserver<
+    RealtimeChannelObserver<<<M as SpeechRealtimeNative>::Queue as RealtimeQueue>::Readback>,
 >;
 
 struct SpeechExecutor<M: SpeechRealtimeMechanisms> {
@@ -70,37 +81,59 @@ impl<M: SpeechRealtimeMechanisms>
         work: &VoiceChatWork<RealtimeDecisionDiagnostics>,
         branch: &mut VoiceChatPublicationBranch<SpeechBranch<M>, RealtimeDecisionDiagnostics>,
     ) -> Result<VoiceChatSubmittedWork, VoiceChatExecutionError> {
-        let inputs = VoiceChatExecutionInputs {
+        work.submit(branch, &self.execution_inputs(), |branch, invocation| {
+            self.submit_invocation(branch, invocation, |components, branch, context, begin| {
+                components.invoke_local::<HostTensorSampling<NativeTensor<M>>, _, _>(
+                    invocation,
+                    branch,
+                    self.inputs.input_limits,
+                    self.inputs.max_character_cells,
+                    context,
+                    begin,
+                )
+            })
+        })
+    }
+}
+
+impl<M: SpeechRealtimeMechanisms> SpeechExecutor<M> {
+    fn execution_inputs(&self) -> VoiceChatExecutionInputs<'_, NativeTensor<M>> {
+        VoiceChatExecutionInputs {
             prompt: Some(&self.inputs.prompt),
             speaker_codes: self.inputs.speaker.codes(),
             speaker_layout: self.inputs.speaker.layout(),
             speaker_conditioning: None,
             silence: Some(&self.inputs.silence),
             speech: self.inputs.speech,
-        };
-        work.submit(branch, &inputs, |branch, invocation| {
-            oi_kit_inference_runtime::submit_speech_realtime_frame::<M, _, _, _, _, _, _, _, _>(
-                &self.execution,
-                branch,
-                invocation,
-                |state| &state.neural,
-                |state, visit| state.visit_component_tensors(visit),
-                VoiceChatHostObserver::new(oi_kit_inference_runtime::RealtimeChannelObserver::new(
-                    self.execution.queue().readback(),
-                )),
-                |components, branch, context, begin| {
-                    components.invoke_local::<HostTensorSampling<NativeTensor<M>>, _, _>(
-                        invocation,
-                        branch,
-                        self.inputs.input_limits,
-                        self.inputs.max_character_cells,
-                        context,
-                        begin,
-                    )
-                },
-            )
-            .map_err(|error| error.with_operation("speech invocation submission"))
-        })
+        }
+    }
+
+    fn submit_invocation(
+        &self,
+        branch: &mut SpeechBranch<M>,
+        invocation: &Invocation<'_, NativeTensor<M>>,
+        invoke: impl FnOnce(
+            &mut Components<M>,
+            &mut SpeechBranch<M>,
+            &<NativeTensor<M> as Tensor>::Context,
+            &mut BeginRealtimeSubmission<'_, SpeechBranch<M>>,
+        ) -> Result<ExecutionOutput<NativeTensor<M>>, BackendFailure>,
+    ) -> Result<
+        PrepublicationRealtimeFrame<ExecutionOutput<NativeTensor<M>>, Completion<M>, Observer<M>>,
+        BackendFailure,
+    > {
+        oi_kit_inference_runtime::submit_speech_realtime_frame::<M, _, _, _, _, _, _, _, _>(
+            &self.execution,
+            branch,
+            invocation,
+            |state| &state.neural,
+            |state, visit| state.visit_component_tensors(visit),
+            VoiceChatHostObserver::new(RealtimeChannelObserver::new(
+                self.execution.queue().readback(),
+            )),
+            invoke,
+        )
+        .map_err(|error| error.with_operation("speech invocation submission"))
     }
 }
 

@@ -139,6 +139,13 @@ impl NeuralStateGeometry {
         &self.tts
     }
 
+    pub(super) fn with_backbone_layout(&self, backbone: StateLayout) -> Self {
+        Self {
+            backbone,
+            tts: self.tts.clone(),
+        }
+    }
+
     /// Declares the two independently selected cache profiles in graph order.
     fn state_requirements(
         &self,

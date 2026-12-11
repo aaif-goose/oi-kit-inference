@@ -134,7 +134,9 @@ where
             || identities.claim(request, &budget),
         )?;
         drop(identities);
-        let session = Self::register_idle(forked.state, config, last_time, Some(budget), lineage)?;
+        let mut session =
+            Self::register_idle(forked.state, config, last_time, Some(budget), lineage)?;
+        session.ranked = self.ranked;
         Ok(VoiceChatFork {
             session,
             input: forked.input,

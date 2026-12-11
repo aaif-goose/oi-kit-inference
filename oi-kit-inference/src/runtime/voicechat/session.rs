@@ -26,10 +26,12 @@ use super::{
 };
 
 mod fork;
+mod ranked;
 mod retained_failure;
 mod snapshot;
 pub use super::publication::snapshot::VoiceChatSnapshotError;
 pub use fork::VoiceChatFork;
+pub use ranked::VoiceChatRankControl;
 use retained_failure::{capture, FailureSlot, TrackedOutput, TrackedState};
 pub use snapshot::VoiceChatSessionSnapshot;
 
@@ -134,6 +136,9 @@ pub enum VoiceChatSessionError {
     /// A queued or submitted branch owns the conversation admission.
     #[error("VoiceChat session has outstanding work")]
     Busy,
+    /// The selected session must use its recorded coordination route.
+    #[error("VoiceChat session requires {0} coordination")]
+    Coordination(&'static str),
     /// Canonical state is no longer available for host-policy mutation.
     #[error("VoiceChat session is terminal ({0:?})")]
     Terminal(RequestStatus),
@@ -164,6 +169,7 @@ where
     snapshot_budget: Option<oi_kit_inference_runtime::execution_control::SnapshotBudget>,
     failure: FailureSlot,
     lineage: Rc<RefCell<fork::ForkLineage>>,
+    ranked: Option<VoiceChatRankControl>,
 }
 
 impl<S, D> VoiceChatSession<S, D>
@@ -235,20 +241,31 @@ where
             snapshot_budget,
             failure,
             lineage,
+            ranked: None,
         })
     }
 
+    fn require_local(&self) -> Result<(), VoiceChatSessionError> {
+        if self.ranked.is_some() {
+            return Err(VoiceChatSessionError::Coordination("ranked"));
+        }
+        Ok(())
+    }
+
     fn timestamp(&mut self, at: Duration) -> Result<Instant, VoiceChatSessionError> {
+        let now = self.timestamp_candidate(at)?;
+        self.last_time = at;
+        Ok(now)
+    }
+
+    fn timestamp_candidate(&self, at: Duration) -> Result<Instant, VoiceChatSessionError> {
         if at < self.last_time {
             return Err(VoiceChatSessionError::Time);
         }
-        let now = self
-            .config
+        self.config
             .clock_origin
             .checked_add(at)
-            .ok_or(VoiceChatSessionError::ClockCapacity)?;
-        self.last_time = at;
-        Ok(now)
+            .ok_or(VoiceChatSessionError::ClockCapacity)
     }
 
     fn scheduler_error(&self, context: SchedulerError) -> VoiceChatSessionError {
@@ -321,6 +338,7 @@ where
         &mut self,
         at: Duration,
     ) -> Result<VoiceChatSessionProgress, VoiceChatSessionError> {
+        self.require_local()?;
         let now = self.timestamp(at)?;
         let progress = self.scheduler.poll_completions(now);
         self.observe(progress)
@@ -336,6 +354,7 @@ where
             &mut VoiceChatPublicationBranch<S::Branch, D>,
         ) -> Result<VoiceChatSubmittedWork, VoiceChatExecutionError>,
     ) -> Result<VoiceChatSessionProgress, VoiceChatSessionError> {
+        self.require_local()?;
         let now = self.timestamp(advance.at)?;
         let polled = self.scheduler.poll_completions(now);
         let observed = self.observe(polled)?;
@@ -461,6 +480,7 @@ where
         &mut self,
         at: Duration,
     ) -> Result<VoiceChatSessionStatus, VoiceChatSessionError> {
+        self.require_local()?;
         let now = self.timestamp(at)?;
         if self.scheduler.request_status(self.request) == Some(RequestStatus::Active) {
             self.scheduler
