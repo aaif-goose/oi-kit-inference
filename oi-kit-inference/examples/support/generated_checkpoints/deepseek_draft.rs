@@ -385,16 +385,20 @@ fn deepseek_target_capture<'a>(
             .chain(proposals.iter().copied())
             .map(i32::try_from)
             .collect::<Result<Vec<_>, _>>()?;
-        let ids =
-            NativeTensor::from_i32_slice(&tokens, &[1, i32::try_from(tokens.len())?], context)?;
-        let (logits, _) = model.forward_with_context(
-            EmbeddedInput::Target {
-                tokens: &ids,
-                mask: None,
-            },
-            &mut batch,
-            context,
-        )?;
+        let rows = i32::try_from(tokens.len())?;
+        let ids = NativeTensor::from_i32_slice(&tokens, &[1, rows], context)?;
+        let (logits, _) = {
+            // The facade uses decode-row reductions for causal target verification.
+            let _projections = NativeTensor::scope_scalar_projections(context, rows);
+            model.forward_with_context(
+                EmbeddedInput::Target {
+                    tokens: &ids,
+                    mask: None,
+                },
+                &mut batch,
+                context,
+            )?
+        };
         let mut target = super::load(&fixture.checkpoint, fixture, true)?;
         let prefill_scores = super::prefill(&mut target, &prompt)?;
         let prefill_row = super::row(&target, prefill_scores, vocabulary)?;
