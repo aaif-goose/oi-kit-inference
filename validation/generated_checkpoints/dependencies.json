@@ -1,70 +1,115 @@
 {
   "rules": [
     {
-      "path": "oi-kit-inference-backend-candle/src/tensor.rs",
+      "path": "oi-kit-inference-core/src/consensus.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/scheduler.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference/src/runtime/voicechat/",
       "tags": [
-        "candle-cpu"
+        "voicechat-checkpoint"
       ]
+    },
+    {
+      "prefix": "oi-kit-inference/src/api/realtime/",
+      "all": true
+    },
+    {
+      "path": "validation/generated_checkpoints/run.py",
+      "all": true
+    },
+    {
+      "path": ".github/workflows/generated-checkpoints.yml",
+      "all": true
+    },
+    {
+      "path": ".github/workflows/linux.yml",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-runtime/src/",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/external_assistant/",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/selected_execution.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/tests/fixtures/voicechat/",
+      "tags": [
+        "voicechat-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/ring.rs",
+      "tags": [
+        "qwen4-exp-checkpoint",
+        "voicechat-checkpoint"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/qwen4_exp/target/",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/composite_partitioned/qwen4_exp.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-backend-candle/src/",
+      "all": true
     },
     {
       "path": "oi-kit-inference-core/src/checkpoint_mechanisms/recipe_execution.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/external_assistant.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "prefix": "oi-kit-inference-architectures/src/muse/assistant/",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/preparation_selection.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-backend-candle/src/checkpoint.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/generated_checkpoint.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/suite.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/candle_backend.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/mlx_backend.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/causal.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/categorical.rs",
@@ -74,27 +119,27 @@
     },
     {
       "prefix": "safemlx/",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
+    },
+    {
+      "prefix": "safemlx-sys/",
+      "all": true
     },
     {
       "prefix": "oi-kit-inference-backend-mlx/",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "prefix": "oi-kit-inference-checkpoint/",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-nn/",
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/packed_profiles.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/text_gguf_layouts.json",
@@ -117,9 +162,7 @@
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/dense_profiles.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/lfm2_gguf.rs",
@@ -141,9 +184,7 @@
     },
     {
       "path": "oi-kit-inference-architectures/src/format_references.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/lfm3/config.rs",
@@ -405,9 +446,7 @@
     },
     {
       "path": "oi-kit-inference-architectures/src/artifact_preparation.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "prefix": "oi-kit-inference-architectures/src/k2_horizon/",
@@ -460,9 +499,7 @@
     },
     {
       "path": "oi-kit-inference-architectures/src/configuration.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "prefix": "oi-kit-inference-architectures/src/nanbeige/",
@@ -504,9 +541,7 @@
     },
     {
       "prefix": "oi-kit-inference-backend-candle/",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "prefix": "doc/",
@@ -588,6 +623,7 @@
       "path": "oi-kit-inference/examples/support/generated_checkpoints/multimodal.rs",
       "tags": [
         "image-video",
+        "image",
         "inkling-checkpoint",
         "gemma4-checkpoint",
         "lfm3-vision",
@@ -642,9 +678,7 @@
     },
     {
       "path": "oi-kit-inference-runtime/src/speculative/external_state.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/replicated_text.rs",
@@ -661,10 +695,7 @@
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/speculative.rs",
-      "tags": [
-        "embedded-prediction",
-        "gemma4-assistant"
-      ]
+      "all": true
     },
     {
       "prefix": "oi-kit-inference-architectures/src/lfm3/vision/",
@@ -713,33 +744,23 @@
     },
     {
       "path": "oi-kit-inference-architectures/src/processor_plan.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/prepared_sources.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-core/src/artifact.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/discovery.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/discovery/families.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/prediction_extension.rs",
@@ -755,27 +776,19 @@
     },
     {
       "path": "oi-kit-inference-architectures/src/replicated_text/artifact.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/lfm3/vision/artifact.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/preparation.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/qwen/mod.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/qwen_gguf_layouts.json",
@@ -846,9 +859,7 @@
     },
     {
       "path": "oi-kit-inference-checkpoint/src/word_quantization.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/flash_next.rs",
@@ -870,9 +881,7 @@
     },
     {
       "path": "oi-kit-inference-checkpoint/src/expert/projection.rs",
-      "tags": [
-        "candle-cpu"
-      ]
+      "all": true
     }
   ]
 }

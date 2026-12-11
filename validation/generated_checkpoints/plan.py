@@ -91,10 +91,14 @@ def matches(rule: dict, path: str) -> bool:
 def read_rules(data: dict) -> list:
     rules = data["rules"]
     for rule in rules:
-        selector = set(rule) - {"tags"}
-        if selector not in ({"path"}, {"prefix"}) or not isinstance(rule["tags"], list):
+        selection = set(rule) & {"tags", "all"}
+        selector = set(rule) - selection
+        if selector not in ({"path"}, {"prefix"}) or selection not in ({"tags"}, {"all"}):
             raise ValueError(f"invalid dependency rule: {rule}")
-        if not all(ID.fullmatch(tag) for tag in rule["tags"]):
+        if "all" in rule and rule["all"] is not True:
+            raise ValueError(f"invalid full-catalog dependency rule: {rule}")
+        if "tags" in rule and (not isinstance(rule["tags"], list)
+                               or not all(ID.fullmatch(tag) for tag in rule["tags"])):
             raise ValueError(f"invalid dependency tags: {rule}")
         if "prefix" in rule and not rule["prefix"].endswith("/"):
             raise ValueError(f"dependency prefix needs a trailing slash: {rule}")
@@ -157,10 +161,13 @@ def select(args: argparse.Namespace) -> dict:
     reasons = {case["id"]: [] for case in cases}
     for path in paths:
         matching = [rule for rule in rules if matches(rule, path)]
-        tags = {tag for rule in matching for tag in rule["tags"]}
         if not matching:
             full_reason = full_reason or f"unclassified path: {path}"
             continue
+        if any(rule.get("all") for rule in matching):
+            full_reason = full_reason or f"full-catalog dependency: {path}"
+            continue
+        tags = {tag for rule in matching for tag in rule["tags"]}
         if tags - known_tags:
             full_reason = full_reason or f"unresolved dependency tag for {path}"
         for case_id, case_tags in dependencies.items():
