@@ -14,12 +14,19 @@ recognizes nested NeMo and component-based VoiceChat configurations and complete
 preparation retains the sources used to construct a single-device speech
 session. MLX CPU has RNNT, perception, channel-boundary, cached TTS, character
 conditioning, MoG/RVQ, codec encoding/decoding and retained-sampling component
-evidence; complete-model residency/parallel execution has no complete VoiceChat
-validation results. The realtime CLI completes the pinned released checkpoint on
-Metal with speech, text, transcription and drain, as recorded below. Independent
-complete-model numerical parity and speech quality remain unvalidated. No
-hardware latency claim follows from storage admission alone; resident performance
-measurements have the explicit precision, workload and timing scope below.
+evidence. The [generated facade cases](../validation/VALIDATION.md) exercise
+complete geometry with bounded single-device residency through PCM input and codec
+drain. The realtime CLI completes the pinned released checkpoint on Metal with
+speech, text, transcription and drain, as recorded below. The independent NVIDIA
+comparison covers prompt prefill and eight live frames from the released
+checkpoints below. The generated full-geometry F32 fixture exercises the
+tensor-parallel Nemotron-H backbone across two MLX Ring ranks on CPU and on
+Metal. Both ranks commit one live PCM frame and publish 1,772 samples, including
+eight from codec drain. A restored session and an isolated fork publish identical
+PCM from the same queued input. Released-weight distributed execution remains
+unverified.
+Resident performance measurements have the precision, workload and timing scope
+recorded below.
 
 ## Realtime audio, WAV and recorded tool responses
 
@@ -130,7 +137,7 @@ uses actual MLX mechanism facts with device storage. `device="gpu"` requires a
 compiled, available accelerator.
 
 ```sh
-CARGO_INCREMENTAL=0 cargo run -p oi-kit-inference-cli --no-default-features --features mlx,realtime -- realtime --offline --no-playback --config voicechat.json --input conversation.wav \
+CARGO_INCREMENTAL=0 cargo run -p oi-kit-inference-cli --no-default-features --features mlx,realtime -- audio realtime --offline --no-playback --config voicechat.json --input conversation.wav \
   --output speech.wav --events events.jsonl --script responses.json \
   --chunk-samples 640 --tail-frames 200 --max-steps 100000
 ```
@@ -267,6 +274,19 @@ To run a community checkpoint through the realtime CLI, set `source.path` to
 the pinned downloaded directory and choose a `speech_weights` and
 `speech_compute` policy as described above.
 
+The pinned `NemotronLabs-VoiceChat-11B-8bit` checkpoint runs on MLX CPU and
+MLX Metal with resident weights, F16 speech weights, F32 speech computation and
+seed 7. Both process the eight-frame excerpt used for the independent F32
+comparison below. Channel and transcription decisions and all 248 codec IDs
+agree. Both produce 14,120 samples including an eight-sample drain tail, with
+maximum absolute PCM difference 1.01×10⁻⁹. Maximum absolute differences in the
+agent and function readouts are 3.43×10⁻⁵ and 3.59×10⁻⁵ respectively.
+The same input on Candle CPU yields the same committed event trace as MLX Metal
+after excluding timing fields. Its PCM differs from MLX Metal by at most
+8.01×10⁻¹⁰.
+The [source manifest](../oi-kit-inference-evaluation/fixtures/voicechat/sources.json)
+pins the weights and configuration used for this comparison.
+
 ## Local cross-backend controlled execution
 
 The community 4-bit checkpoint at revision
@@ -294,14 +314,134 @@ threshold.
 
 ## Numerical acceptance
 
-The released CLI workloads above establish execution evidence. Independent
-complete-model numerical parity remains unvalidated for official SafeTensors,
-community packed SafeTensors and GGUF. A complete reference run must use the same
-PCM, tokenizer, tools, prompt, seed and checkpoint encoding, compare backbone and
-speech decision score rows over several cached frames, and compare committed
-text/audio tokens and drained waveform output. Component equations and extracted
-NVIDIA methods do not establish that result.
+The pinned NVIDIA streaming wrapper and the MLX Metal realtime facade process
+the same official F32 SafeTensors weights, Aria voice, empty prompt, seed 7 and
+eight 80 ms frames starting at zero-based frame 23 of the pinned recording.
+NVIDIA runs its native FP32 path on an RTX PRO 6000 Blackwell Server Edition
+with PyTorch 2.10.0+cu128 and TF32 disabled. Its Nemotron backbone replays history
+while the perception and codec caches remain enabled. The facade uses its
+resident cached path. The PCM input matches exactly.
 
-Pinned NVIDIA source identities are retained in
-[`sources.json`](../oi-kit-inference-evaluation/fixtures/voicechat/sources.json). Checkpoint
-payloads, PCM, waveform outputs and score traces stay outside the tracked tree.
+| Output | Observed agreement |
+| --- | --- |
+| Agent readout, eight full-vocabulary rows | Maximum absolute difference 0.023387, maximum row RMS 0.0032132, all eight raw argmax and committed IDs agree |
+| Function readout, eight full-vocabulary rows | Maximum absolute difference 0.024454, maximum row RMS 0.0032888, all eight raw argmax and committed IDs agree |
+| Codec IDs | 239 of 248 agree, including 22 of 31 in the first frame and all 31 in each subsequent frame |
+| The 14,112 PCM samples emitted by both paths | Maximum absolute difference 9.01×10⁻⁶ and RMS difference 4.38×10⁻⁷ |
+
+All matching agent and function decisions are PAD ID 12 for this excerpt.
+The streaming wrapper emits 14,112 samples for the clip. NVIDIA's pinned
+PyTorch codec also accepts the exact emitted code IDs and supports explicit
+flush. With the released F32 decoder and codebooks, the CPU codec emits
+14,120 samples when flushed. With the facade's exact code IDs as input, maximum
+absolute differences are 9.85×10⁻¹⁰ over the full waveform and 4.40×10⁻¹²
+over the eight drain samples. NVIDIA's separately sampled code IDs produce
+the same drain comparison at this precision.
+
+The native facade uses a seeded ChaCha stream. NVIDIA draws through PyTorch's
+CUDA generator. Replaying NVIDIA's recorded mixture uniforms and latent
+Gaussian draws in the facade reproduces all 248 codec IDs, including the nine
+first-frame IDs that differ with independent RNG streams. The matched-draw
+waveforms differ by at most 1.71×10⁻⁹ across all 14,120 samples and
+7.21×10⁻¹³ across the eight drain samples.
+
+The system prompt `You are a helpful assistant.` adds eight prefill positions.
+The table gives maximum absolute differences over each head's complete
+vocabulary for those positions and the following eight live frames. Both heads
+agree on the argmax at every prefill and live position and on all committed
+token IDs. The encoded comparisons use NVIDIA's FP32 run of the exact decoded
+artifact and the facade's native execution of that encoded artifact. Codec and
+PCM comparisons reuse NVIDIA's recorded draws.
+
+All 240 vocabulary rows across the empty and prompted recordings meet the
+[shared checkpoint logit tolerances](../oi-kit-inference-evaluation/src/checkpoint.rs).
+Per-row relative L2 must be at most 0.02, cosine similarity at least 0.999,
+and at least four of the top five tokens must agree. Unambiguous argmax IDs
+must match. The worst measured relative L2 is 0.005118, the lowest measured
+cosine is 0.999987, and every row retains at least four top-five tokens.
+Codec IDs and PCM differences use their own reported measurements.
+
+| Published layout | Prefill max, agent / function | Live max, agent / function | Matching codec IDs | PCM max / drain max |
+| --- | --- | --- | --- | --- |
+| Official F32 | 0.062461 / 0.049072 | 0.044232 / 0.036706 | 248/248 | 1.71×10⁻⁹ / 7.21×10⁻¹³ |
+| Affine Q4/group64 | 0.059084 / 0.047200 | 0.029635 / 0.026782 | 241/248 | 2.63×10⁻⁶ / 2.45×10⁻¹² |
+| Affine Q8/group64 | 0.061235 / 0.046845 | 0.038641 / 0.034208 | 241/248 | 2.63×10⁻⁶ / 2.45×10⁻¹² |
+| Complete GGUF Q4_0 | 0.059932 / 0.044947 | 0.046388 / 0.044473 | 238/248 | 1.07×10⁻⁶ / 9.63×10⁻⁸ |
+| Complete GGUF Q8_0 | 0.062782 / 0.049661 | 0.040805 / 0.036302 | 244/248 | 5.99×10⁻⁹ / 2.83×10⁻⁹ |
+| Complete GGUF F16 | 0.061444 / 0.047766 | 0.043391 / 0.036257 | 248/248 | 1.40×10⁻⁹ / 1.90×10⁻¹² |
+| Split GGUF Q4_0 with official companion | 0.059883 / 0.044903 | 0.046458 / 0.044520 | 238/248 | 1.07×10⁻⁶ / 9.63×10⁻⁸ |
+
+Both affine checkpoints have seven codec ID differences in their first frame.
+Both GGUF Q4_0 layouts have two in frame one and four each in frames three
+and seven. GGUF Q8_0 has
+one each in frames two and six and two in frame eight.
+
+The following comparison runs both the original and the decoded encoded
+artifacts through NVIDIA's FP32 implementation. It measures the change due to
+checkpoint encoding with the same prompt and PCM input. The readout columns give
+maximum absolute score differences, and the codec column counts identical IDs.
+
+| Published layout | Prefill max, agent / function | Live max, agent / function | Matching codec IDs |
+| --- | --- | --- | --- |
+| Affine Q4/group64 | 4.7044 / 5.5551 | 10.4804 / 9.6045 | 241/248 |
+| Affine Q8/group64 | 0.23553 / 0.24799 | 0.18723 / 0.18699 | 241/248 |
+| Complete GGUF Q4_0 | 6.1098 / 6.3415 | 7.1538 / 8.1139 | 60/248 |
+| Complete GGUF Q8_0 | 0.35770 / 0.36908 | 0.17868 / 0.17614 | 238/248 |
+| Complete GGUF F16 | 0.0017392 / 0.0018332 | 0.0014470 / 0.0016065 | 248/248 |
+| Split GGUF Q4_0 with official companion | 6.1098 / 6.3415 | 7.1539 / 8.1139 | 60/248 |
+
+Both Q4_0 layouts change one agent prefill argmax relative to the original.
+Their function prefill argmaxes and the live argmaxes for both heads all agree.
+Both heads agree at every position for the other layouts.
+
+Use the NVIDIA Speech checkout and local checkpoint and base-asset directories
+at the revisions and SHA-256 digests in
+[`sources.json`](../oi-kit-inference-evaluation/fixtures/voicechat/sources.json).
+Use Linux x86-64, Python 3.12, FFmpeg and the CUDA 12.8 builds of PyTorch
+2.10.0, TorchAudio 2.10.0 and TorchVision 0.25.0. Install the pinned
+`Speech[tts,audio]` checkout before overriding Transformers to 4.56.0,
+tokenizers to 0.22.0 and Lhotse to 1.32.2. The reference environment uses
+TorchCodec 0.10.0, datasets 3.6.0, PyArrow 21.0.0, PEFT 0.17.1 and
+Megatron Core 0.13.0. Install the Mamba 2.3.2.post1 and causal-conv1d
+1.6.2.post1 CPython 3.12 wheels built for PyTorch 2.10, CUDA 12 and the C++11 ABI.
+Export the reference with the pinned sample, score hooks, raw refinement
+draws, and explicitly flushed codec output. The optional `--system-prompt`
+argument also exports the complete raw prefill score rows.
+
+```sh
+python oi-kit-inference-evaluation/scripts/voicechat_streaming_reference.py \
+  --speech-source /off-tree/Speech --checkpoint /off-tree/voicechat-official \
+  --base-assets /off-tree/nemotron-base --output /off-tree/voicechat-reference.npz
+```
+
+For an encoded release, the dense reference decoder verifies each shard, maps
+the complete checkpoint to canonical NeMo tensor identities and preserves the
+values represented by the encoding. Prepare an off-tree directory with the
+official config and RNNT tokenizer before writing its decoded weights.
+
+```sh
+python oi-kit-inference-evaluation/scripts/voicechat_dense_reference.py \
+  --official /off-tree/voicechat-official --source /off-tree/voicechat-encoded \
+  --layout affine8 --output /off-tree/voicechat-decoded/model.safetensors
+```
+
+Pass `--decoded-layout affine8 --decoded-checkpoint /off-tree/voicechat-decoded`
+to the streaming reference. The decoder also accepts the pinned `affine4`,
+`gguf-q4-0`, `gguf-q8-0` and `gguf-f16` complete layouts.
+`gguf-split-q4-0` reads the four published GGUF component files and fills the
+RNNT, codec encoder and two scalar padding tensors from the pinned official
+SafeTensors companion. The independent decoder verifies each published file and
+decodes all 1,632 canonical tensors. The MLX Metal facade processes the same split
+files and official companion through eight prefill positions, eight live
+frames and the eight-sample drain, producing 14,120 samples. The table above
+records comparison with the pinned NVIDIA runner's dense FP32 execution.
+
+For the facade run, extract the same mono 16 kHz PCM16 excerpt from the pinned
+WAV with `ffmpeg -i sample_general.wav -af atrim=start_sample=29440:end_sample=39680
+-c:a pcm_s16le voicechat-input.wav`. Set `system_prompt` to an empty string,
+`seed` to 7, select resident F32 execution on
+Metal, and use `--offline --no-playback --chunk-samples 1280 --tail-frames 0`.
+Raw readout comparison uses diagnostic capture at the two projections before
+selection. Compare the full score rows and committed codec IDs by frame and
+align waveform samples by output offset. Checkpoint payloads, exported PCM and
+score traces stay outside the tracked tree.
