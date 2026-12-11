@@ -93,6 +93,18 @@ pub(crate) fn rounded_operand_projection(
     if width == 0 || *last != width {
         candle_core::bail!("linear input feature count differs from weight");
     }
+    if input.device().is_cuda() && precision == DType::F16 {
+        // Binary16 products fit exactly in FP32. Keep the wide sum in GEMM
+        // and widen only the current tile of weight rows.
+        let inputs = input.to_dtype(precision)?.to_dtype(DType::F64)?;
+        return crate::quantized::project_row_tiles(&inputs, columns, width, |rows, range| {
+            let weights = weight
+                .narrow(0, range.start, range.len())?
+                .to_dtype(precision)?
+                .to_dtype(DType::F64)?;
+            native_matrix_product(rows, &weights, true)?.to_dtype(DType::F32)
+        });
+    }
     let inputs = input
         .to_dtype(precision)?
         .to_dtype(DType::F32)?
