@@ -123,6 +123,14 @@ fn constraint(name: &str, shape: Vec<usize>, encoding: u32) -> Result<GgufTensor
 }
 
 fn write_text(root: &Path, recipe: &str) -> Result<Fixture> {
+    write_text_with_overrides(root, recipe, |_| None)
+}
+
+fn write_text_with_overrides(
+    root: &Path,
+    recipe: &str,
+    override_values: impl Fn(&GgufTensorConstraint) -> Option<Vec<f32>>,
+) -> Result<Fixture> {
     let layouts = layouts()?;
     let profile = layouts
         .profiles
@@ -258,7 +266,9 @@ fn write_text(root: &Path, recipe: &str) -> Result<Fixture> {
         &plan,
         |tensor| GgmlType::from_code(encodings[&tensor.key]),
         |tensor| {
-            if tensor.key.ends_with(".ssm_a") {
+            if let Some(values) = override_values(tensor) {
+                Some(values)
+            } else if tensor.key.ends_with(".ssm_a") {
                 Some(vec![-0.5; 4])
             } else if tensor.key == "per_layer_token_embd.scale" {
                 Some(vec![0.375])
@@ -293,17 +303,28 @@ pub(super) fn projector(root: &Path, recipe: &str) -> Result<Encoding> {
 
 #[cfg(feature = "image")]
 fn with_projector(root: &Path, recipe: &str) -> Result<(Fixture, Encoding)> {
-    let layouts = layouts()?;
-    let projector = layouts
-        .projectors
-        .get(recipe)
-        .context("unknown Flash Next projector")?;
     let backbone = if recipe.contains("-ggml-org-") {
         "flash-next-gguf-ggml-org-q8-0"
     } else {
         "flash-next-gguf-unsloth-bf16"
     };
     let fixture = write_text(root, backbone)?;
+    Ok((fixture, write_projector(root, recipe)?))
+}
+
+#[cfg(feature = "image")]
+fn write_projector(root: &Path, recipe: &str) -> Result<Encoding> {
+    let layouts = layouts()?;
+    let projector = layouts
+        .projectors
+        .get(recipe)
+        .context("unknown Flash Next projector")?;
+    // Keep at least one full Q8_0 block in each rank's row-parallel input.
+    let vision_width =
+        32 * crate::selected_ring_rank().map_or(1, |rank| rank.tensor_parallel_size());
+    let vision_hidden = vision_width * 2;
+    let merged_width = vision_width * 4;
+    let vision_blocks = crate::selected_ring_rank().map_or(1, |rank| rank.pipeline_parallel_size());
     let mut metadata = BTreeMap::from([
         ("general.architecture".into(), V::String("clip".into())),
         ("general.type".into(), V::String("mmproj".into())),
@@ -324,7 +345,7 @@ fn with_projector(root: &Path, recipe: &str) -> Result<(Fixture, Encoding)> {
         ),
         (
             "clip.vision.is_deepstack_layers".into(),
-            V::Array(MetadataArray::Bool([false].into())),
+            V::Array(MetadataArray::Bool(vec![false; vision_blocks].into())),
         ),
         (
             "clip.vision.image_mean".into(),
@@ -341,28 +362,29 @@ fn with_projector(root: &Path, recipe: &str) -> Result<(Fixture, Encoding)> {
         ("image_min_pixels", 16),
         ("image_max_pixels", 256),
         ("patch_size", 2),
-        ("embedding_length", 32),
-        ("feed_forward_length", 64),
-        ("block_count", 1),
+        ("embedding_length", u32::try_from(vision_width)?),
+        ("feed_forward_length", u32::try_from(vision_hidden)?),
+        ("block_count", u32::try_from(vision_blocks)?),
         ("attention.head_count", 4),
         ("spatial_merge_size", 2),
     ] {
         metadata.insert(format!("clip.vision.{field}"), V::Uint32(value));
     }
     let mut tensors = Vec::new();
+    let mut encodings = BTreeMap::new();
     for (name, &encoding) in &projector.tensors {
         let shape = match name.as_str() {
-            "v.position_embd.weight" => vec![16, 32],
-            "v.patch_embd.weight" | "v.patch_embd.weight.1" => vec![32, 3, 2, 2],
-            "v.blk.0.attn_qkv.weight" => vec![96, 32],
-            "v.blk.0.attn_qkv.bias" => vec![96],
-            "v.blk.0.attn_out.weight" => vec![32, 32],
-            "v.blk.0.ffn_up.weight" => vec![64, 32],
-            "v.blk.0.ffn_up.bias" => vec![64],
-            "v.blk.0.ffn_down.weight" => vec![32, 64],
-            "mm.0.weight" => vec![128, 128],
-            "mm.0.bias" => vec![128],
-            "mm.2.weight" => vec![WIDTH, 128],
+            "v.position_embd.weight" => vec![16, vision_width],
+            "v.patch_embd.weight" | "v.patch_embd.weight.1" => vec![vision_width, 3, 2, 2],
+            "v.blk.0.attn_qkv.weight" => vec![3 * vision_width, vision_width],
+            "v.blk.0.attn_qkv.bias" => vec![3 * vision_width],
+            "v.blk.0.attn_out.weight" => vec![vision_width, vision_width],
+            "v.blk.0.ffn_up.weight" => vec![vision_hidden, vision_width],
+            "v.blk.0.ffn_up.bias" => vec![vision_hidden],
+            "v.blk.0.ffn_down.weight" => vec![vision_width, vision_hidden],
+            "mm.0.weight" => vec![merged_width, merged_width],
+            "mm.0.bias" => vec![merged_width],
+            "mm.2.weight" => vec![WIDTH, merged_width],
             "mm.2.bias" => vec![WIDTH],
             "v.blk.0.ln1.weight"
             | "v.blk.0.ln2.weight"
@@ -372,10 +394,19 @@ fn with_projector(root: &Path, recipe: &str) -> Result<(Fixture, Encoding)> {
             | "v.blk.0.ffn_down.bias"
             | "v.blk.0.ln1.bias"
             | "v.blk.0.ln2.bias"
-            | "v.post_ln.bias" => vec![32],
+            | "v.post_ln.bias" => vec![vision_width],
             _ => bail!("unknown Flash Next GGUF projector tensor {name}"),
         };
-        tensors.push(constraint(name, shape, encoding)?);
+        if let Some(suffix) = name.strip_prefix("v.blk.0.") {
+            for block in 0..vision_blocks {
+                let key = format!("v.blk.{block}.{suffix}");
+                tensors.push(constraint(&key, shape.clone(), encoding)?);
+                encodings.insert(key, encoding);
+            }
+        } else {
+            tensors.push(constraint(name, shape, encoding)?);
+            encodings.insert(name.clone(), encoding);
+        }
     }
     let plan = GgufCheckpointPlan::new(
         "Flash Next generated projector",
@@ -388,20 +419,105 @@ fn with_projector(root: &Path, recipe: &str) -> Result<(Fixture, Encoding)> {
         None,
         &metadata,
         &plan,
-        |tensor| GgmlType::from_code(projector.tensors[&tensor.key]),
+        |tensor| GgmlType::from_code(encodings[&tensor.key]),
     )?;
-    Ok((fixture, Encoding::PublishedTextGguf(&projector.label)))
+    Ok(Encoding::PublishedTextGguf(&projector.label))
 }
 
-#[cfg(feature = "image")]
+#[cfg(any(feature = "image", all(feature = "mlx", feature = "distributed")))]
+fn write_dflash_accepting_target(root: &Path) -> Result<Fixture> {
+    write_text_with_overrides(root, "flash-next-gguf-ggml-org-q8-0", |tensor| {
+        match tensor.key.as_str() {
+            "token_embd.weight" => Some(vec![0.125; VOCABULARY * WIDTH]),
+            "output.weight" => {
+                // The target and DFlash2 share the vocabulary projection.
+                // Give one non-stop row a wide margin to exercise commit.
+                let mut values = vec![0.0; VOCABULARY * WIDTH];
+                values[7 * WIDTH..8 * WIDTH].fill(0.125);
+                Some(values)
+            }
+            _ => None,
+        }
+    })
+}
+
 pub(super) fn dflash2(root: &Path, encoding: GgmlType) -> Result<()> {
+    let target = root.join("flash-next-00001-of-00002.gguf");
+    let assistant = root.join("dflash-flash-next.gguf");
+    #[cfg(all(feature = "mlx", feature = "distributed"))]
+    crate::ring::prepare_shared(root, || write_dflash2(root, encoding, &assistant))?;
+    #[cfg(not(all(feature = "mlx", feature = "distributed")))]
+    write_dflash2(root, encoding, &assistant)?;
+
+    super::speculative::compare_assistant_request(&target, &assistant, None)?;
+    #[cfg(all(feature = "mlx", feature = "distributed"))]
+    if encoding == GgmlType::Q8_0
+        && crate::selected_ring_rank().is_some_and(|rank| {
+            rank.tensor_parallel_size() == 2 && rank.pipeline_parallel_size() == 2
+        })
+    {
+        let accept_root = root.join("accept");
+        std::fs::create_dir_all(&accept_root)?;
+        crate::ring::prepare_shared(&accept_root, || {
+            write_dflash_accepting_target(&accept_root).map(|_| ())
+        })?;
+        let target = accept_root.join("flash-next-00001-of-00002.gguf");
+        let (accepted, _) = super::speculative::compare_assistant_request(&target, &assistant, None)?;
+        anyhow::ensure!(accepted > 0, "Ring fixture did not commit a draft token");
+    }
+    #[cfg(feature = "image")]
+    if encoding == GgmlType::Q8_0 {
+        let media_root = root.join("vision");
+        std::fs::create_dir_all(&media_root)?;
+        let generate = || -> Result<()> {
+            with_projector(&media_root, "flash-next-projector-ggml-org-q8-0")?;
+            std::fs::write(
+                media_root.join("chat_template.jinja"),
+                "{{ messages[0].content }}",
+            )?;
+            Ok(())
+        };
+        #[cfg(all(feature = "mlx", feature = "distributed"))]
+        crate::ring::prepare_shared(&media_root, generate)?;
+        #[cfg(not(all(feature = "mlx", feature = "distributed")))]
+        generate()?;
+        let target = media_root.join("flash-next-00001-of-00002.gguf");
+        let mut requests = super::multimodal::vision_inputs(8, true)?.into_iter();
+        let image = requests.next().context("missing Flash Next image fixture")?;
+        let (accepted, drafted) =
+            super::speculative::compare_assistant_request(&target, &assistant, Some(&image))?;
+        if crate::selected_ring_rank().is_none() {
+            anyhow::ensure!(accepted < drafted, "image fixture did not reject a draft token");
+            let accept_root = root.join("accept-image");
+            std::fs::create_dir_all(&accept_root)?;
+            let fixture = write_dflash_accepting_target(&accept_root)?;
+            write_projector(&accept_root, "flash-next-projector-ggml-org-q8-0")?;
+            std::fs::write(
+                accept_root.join("chat_template.jinja"),
+                "{{ messages[0].content }}",
+            )?;
+            let (accepted, _) = super::speculative::compare_assistant_request(
+                &fixture.checkpoint,
+                &assistant,
+                Some(&image),
+            )?;
+            anyhow::ensure!(accepted > 0, "image fixture did not commit a draft token");
+        }
+        for media in requests {
+            super::speculative::compare_assistant_request(&target, &assistant, Some(&media))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_dflash2(root: &Path, encoding: GgmlType, assistant: &Path) -> Result<()> {
     use oi_kit_inference_architectures::muse::assistant::{
         integration::{MuseAssistantConfig, MuseAssistantParameterDefinition},
         spark::{SparkAssistantConfig, SparkAssistantLoadConfig},
     };
     use oi_kit_inference_gguf::{Checkpoint, MetadataStrings};
 
-    let (target, _) = with_projector(root, "flash-next-projector-ggml-org-q8-0")?;
+    write_text(root, "flash-next-gguf-ggml-org-q8-0")?;
     let file_type = match encoding {
         GgmlType::Bf16 => 32,
         GgmlType::Q4_0 => 2,
@@ -472,15 +588,14 @@ pub(super) fn dflash2(root: &Path, encoding: GgmlType) -> Result<()> {
     let schema = MuseAssistantParameterDefinition::new(&config)
         .and_then(|definition| definition.gguf_plan())
         .map_err(anyhow::Error::msg)?;
-    let assistant = root.join("dflash-flash-next.gguf");
-    fixtures::write_schema_gguf(&assistant, &metadata, &schema, |tensor| {
+    fixtures::write_schema_gguf(assistant, &metadata, &schema, |tensor| {
         if tensor.shape.len() == 2 {
             encoding
         } else {
             GgmlType::F32
         }
     })?;
-    let opened = Checkpoint::open(&assistant)?;
+    let opened = Checkpoint::open(assistant)?;
     for key in [
         "fc.weight",
         "selector_predecessor.weight",
@@ -495,7 +610,7 @@ pub(super) fn dflash2(root: &Path, encoding: GgmlType) -> Result<()> {
             "expected {encoding:?} at {key}"
         );
     }
-    super::speculative::compare_assistant(&target.checkpoint, &assistant)
+    Ok(())
 }
 
 #[derive(Deserialize)]

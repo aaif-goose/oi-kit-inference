@@ -11,15 +11,19 @@ use oi_kit_inference_core::artifact::{
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path};
 
+const OFFICIAL_CONFIG: &str = include_str!(
+    "../../../../oi-kit-inference-architectures/src/voicechat/fixtures/official-inference-config.json"
+);
+
 pub(super) fn admit(root: &Path, bits: Option<u32>) -> Result<()> {
-    sparse_artifact(root, bits, false)
+    sparse_artifact(root, bits, None)
 }
 
-pub(super) fn facade_artifact(root: &Path) -> Result<()> {
-    sparse_artifact(root, Some(4), true)
+pub(super) fn facade_artifact(root: &Path, bits: Option<u32>, host_layerwise: bool) -> Result<()> {
+    sparse_artifact(root, bits, Some(host_layerwise))
 }
 
-fn sparse_artifact(root: &Path, bits: Option<u32>, facade: bool) -> Result<()> {
+fn sparse_artifact(root: &Path, bits: Option<u32>, facade: Option<bool>) -> Result<()> {
     use oi_kit_inference_architectures::voicechat::{
         artifact::{AdmittedVoiceChatSource, VoiceChatArtifactPlan},
         checkpoint::Component,
@@ -30,13 +34,7 @@ fn sparse_artifact(root: &Path, bits: Option<u32>, facade: bool) -> Result<()> {
     };
 
     // Sparse files preserve the full physical geometry without allocating payloads.
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .context("missing workspace")?;
-    let released = workspace.join(
-        "oi-kit-inference-architectures/src/voicechat/fixtures/official-inference-config.json",
-    );
-    let mut config: Value = serde_json::from_slice(&fs::read(released)?)?;
+    let mut config: Value = serde_json::from_str(OFFICIAL_CONFIG)?;
     let shards = match bits {
         None => 1,
         Some(4) => 2,
@@ -92,7 +90,7 @@ fn sparse_artifact(root: &Path, bits: Option<u32>, facade: bool) -> Result<()> {
     let mut index = BTreeMap::new();
     let mut headers = Vec::with_capacity(shards);
     let mut patches = BTreeMap::new();
-    let controls = if facade {
+    let controls = if facade.is_some() {
         generated_controls(voicechat.tts.codebook_size as i64)
     } else {
         BTreeMap::new()
@@ -161,8 +159,16 @@ fn sparse_artifact(root: &Path, bits: Option<u32>, facade: bool) -> Result<()> {
             file.write_all(bytes)?;
         }
     }
-    if facade {
-        return exercise_facade_artifact(root, &config, &config_bytes, &controls);
+    if let Some(host_layerwise) = facade {
+        return exercise_facade_artifact(
+            root,
+            oi_kit_inference::api::realtime::RealtimeArtifactRequest::safetensors(root),
+            &config,
+            &config_bytes,
+            &controls,
+            host_layerwise,
+            None,
+        );
     }
     let sources = AdmittedVoiceChatSource::safetensors(root, &voicechat)?;
     let physical = VoiceChatArtifactPlan::new(
@@ -211,6 +217,293 @@ fn sparse_artifact(root: &Path, bits: Option<u32>, facade: bool) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn facade_gguf(root: &Path, split: bool) -> Result<()> {
+    use oi_kit_inference::api::realtime::{
+        RealtimeArtifactRequest, RealtimeArtifactSource, RealtimeAssetDirectories,
+    };
+    use oi_kit_inference_architectures::voicechat::checkpoint::GgufLayout;
+
+    let config: Value = serde_json::from_str(OFFICIAL_CONFIG)?;
+    let voicechat = VoiceChatConfig::from_value(&config)?;
+    let controls = generated_controls(voicechat.tts.codebook_size as i64);
+    let complete = root.join("voicechat.gguf");
+    let metadata = config
+        .as_object()
+        .context("missing VoiceChat config")?
+        .iter()
+        .map(|(field, value)| {
+            Ok((
+                format!("voicechat.config.{field}"),
+                oi_kit_inference_gguf::MetadataValue::String(serde_json::to_string(value)?),
+            ))
+        })
+        .collect::<Result<GgufMetadata>>()?;
+    sparse_gguf(
+        &complete,
+        &voicechat,
+        GgufLayout::Complete,
+        metadata,
+        &controls,
+    )?;
+
+    let (source, split_digests) = if split {
+        let perception = root.join("perception.gguf");
+        let backbone = root.join("backbone.gguf");
+        let function_head = root.join("function.gguf");
+        let tts = root.join("tts.gguf");
+        let tokenizer = split_tokenizer_metadata();
+        let tokenizer_sha256 = tokenizer_digests(&tokenizer);
+        let tables = split_character_tables();
+        let character_sha256 = std::array::from_fn(|i| hash(&tables[i].1));
+        for (path, layout) in [
+            (&perception, GgufLayout::Perception),
+            (&backbone, GgufLayout::Backbone),
+            (&function_head, GgufLayout::FunctionHead),
+            (&tts, GgufLayout::Tts),
+        ] {
+            let metadata = if layout == GgufLayout::Backbone {
+                tokenizer.clone()
+            } else {
+                BTreeMap::new()
+            };
+            let mut values = controls.clone();
+            if layout == GgufLayout::Tts {
+                values.extend(tables.iter().cloned());
+            }
+            sparse_gguf(path, &voicechat, layout, metadata, &values)?;
+        }
+        let source = RealtimeArtifactSource::SplitGguf {
+            perception,
+            backbone,
+            function_head,
+            tts,
+            companion: complete,
+        };
+        (source, Some((tokenizer_sha256, character_sha256)))
+    } else {
+        (RealtimeArtifactSource::Gguf { path: complete }, None)
+    };
+    let request = RealtimeArtifactRequest {
+        source,
+        assets: RealtimeAssetDirectories {
+            model: Some(root.to_owned()),
+            ..Default::default()
+        },
+        prepared_checkpoint_cache: None,
+    };
+    let config_bytes = serde_json::to_vec(&config)?;
+    exercise_facade_artifact(
+        root,
+        request,
+        &config,
+        &config_bytes,
+        &controls,
+        false,
+        split_digests,
+    )
+}
+
+fn sparse_gguf(
+    path: &Path,
+    config: &VoiceChatConfig,
+    layout: oi_kit_inference_architectures::voicechat::checkpoint::GgufLayout,
+    extra: GgufMetadata,
+    controls: &BTreeMap<&'static str, Vec<u8>>,
+) -> Result<()> {
+    use oi_kit_inference_architectures::voicechat::checkpoint::{
+        gguf_plan, parameter_sources, GgufLayout,
+    };
+    use oi_kit_inference_checkpoint::schema::GgufTypeConstraint;
+    use oi_kit_inference_gguf::{
+        Checkpoint, GgmlType, MetadataArray, MetadataValue as V, TensorLayoutInput, Writer,
+    };
+    use std::io::{Seek, SeekFrom, Write};
+
+    let plan = gguf_plan(config, layout).map_err(anyhow::Error::msg)?;
+    let published = match layout {
+        GgufLayout::Complete => include_str!("../../../../oi-kit-inference-architectures/tests/fixtures/voicechat/gguf-q4-metadata.json"),
+        GgufLayout::Perception => include_str!("../../../../oi-kit-inference-architectures/tests/fixtures/voicechat/gguf-0-metadata.json"),
+        GgufLayout::FunctionHead => include_str!("../../../../oi-kit-inference-architectures/tests/fixtures/voicechat/gguf-1-metadata.json"),
+        GgufLayout::Backbone => include_str!("../../../../oi-kit-inference-architectures/tests/fixtures/voicechat/gguf-2-metadata.json"),
+        GgufLayout::Tts => include_str!("../../../../oi-kit-inference-architectures/tests/fixtures/voicechat/gguf-3-metadata.json"),
+    };
+    let mut metadata = BTreeMap::new();
+    for (key, value) in serde_json::from_str::<BTreeMap<String, Value>>(published)? {
+        let value = match value {
+            Value::String(value) => V::String(value),
+            Value::Bool(value) => V::Bool(value),
+            Value::Number(value) if value.is_i64() => V::Int64(value.as_i64().unwrap()),
+            Value::Number(value) => {
+                V::Float32(value.as_f64().context("missing real metadata")? as f32)
+            }
+            Value::Array(values) => V::Array(MetadataArray::Int32(
+                values
+                    .iter()
+                    .map(|value| {
+                        i32::try_from(value.as_i64().context("missing integer metadata")?)
+                            .map_err(anyhow::Error::from)
+                    })
+                    .collect::<Result<_>>()?,
+            )),
+            _ => anyhow::bail!("unsupported VoiceChat GGUF metadata {key}"),
+        };
+        metadata.insert(key, value);
+    }
+    metadata.extend(extra);
+    let dimensions: Vec<Vec<u64>> = plan
+        .common_tensors
+        .iter()
+        .map(|tensor| tensor.shape.iter().rev().map(|&axis| axis as u64).collect())
+        .collect();
+    let tensors = plan
+        .common_tensors
+        .iter()
+        .zip(&dimensions)
+        .map(|(tensor, dimensions)| {
+            let ggml_type = match tensor.encoding {
+                GgufTypeConstraint::Exact(encoding) => encoding,
+                _ => GgmlType::F16,
+            };
+            TensorLayoutInput {
+                name: &tensor.key,
+                dimensions,
+                ggml_type,
+            }
+        })
+        .collect::<Vec<_>>();
+    let params = parameter_sources(config, Some(layout)).map_err(anyhow::Error::msg)?;
+    let mut patches = BTreeMap::new();
+    for (canonical, declaration) in &params {
+        if let [key] = declaration.recipe.source_keys().as_slice() {
+            if let Some(bytes) = controls.get(canonical.as_str()) {
+                patches.insert((*key).to_owned(), bytes.as_slice());
+            }
+        }
+    }
+
+    let mut file = fs::File::create(path)?;
+    let len = Writer::default().write_header(&mut file, &metadata, &tensors)?;
+    file.set_len(len)?;
+    for tensor in Checkpoint::open(path)?.tensors() {
+        let descriptor = tensor.descriptor();
+        let name = descriptor.name.as_str();
+        if let Some(bytes) = patches
+            .get(name)
+            .copied()
+            .or_else(|| controls.get(name).map(Vec::as_slice))
+        {
+            file.seek(SeekFrom::Start(descriptor.data_offset))?;
+            if descriptor.ggml_type == GgmlType::I32 {
+                ensure!(descriptor.byte_len * 2 == bytes.len() as u64);
+                for value in bytes.chunks_exact(8) {
+                    file.write_all(&value[..4])?;
+                }
+            } else {
+                ensure!(descriptor.byte_len == bytes.len() as u64);
+                file.write_all(bytes)?;
+            }
+        } else if name.ends_with(".ssm_a") {
+            ensure!(descriptor.ggml_type == GgmlType::F32);
+            file.seek(SeekFrom::Start(descriptor.data_offset))?;
+            for _ in 0..descriptor.element_count()? {
+                file.write_all(&(-1.0f32).to_le_bytes())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+type GgufMetadata = BTreeMap<String, oi_kit_inference_gguf::MetadataValue>;
+type SplitDigests = ([String; 4], [String; 2]);
+
+fn split_tokenizer_metadata() -> GgufMetadata {
+    use oi_kit_inference_gguf::{MetadataArray as A, MetadataStrings, MetadataValue as V};
+    let mut types = vec![1; 131072];
+    for id in [1, 2, 12, 20, 21, 22] {
+        types[id] = 3;
+    }
+    BTreeMap::from([
+        (
+            "tokenizer.ggml.tokens".into(),
+            V::Array(A::String(
+                MetadataStrings::from_iter(generated_vocabulary()),
+            )),
+        ),
+        (
+            "tokenizer.ggml.merges".into(),
+            V::Array(A::String(MetadataStrings::from_iter(std::iter::repeat_n(
+                "g e", 269443,
+            )))),
+        ),
+        (
+            "tokenizer.ggml.token_type".into(),
+            V::Array(A::Int32(types)),
+        ),
+        (
+            "tokenizer.chat_template".into(),
+            V::String("{{ messages[0].content }}".into()),
+        ),
+        ("tokenizer.ggml.model".into(), V::String("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), V::String("tekken".into())),
+        ("tokenizer.ggml.bos_token_id".into(), V::Int32(1)),
+        ("tokenizer.ggml.eos_token_id".into(), V::Int32(2)),
+        ("tokenizer.ggml.padding_token_id".into(), V::Int32(12)),
+        ("tokenizer.ggml.add_bos_token".into(), V::Bool(false)),
+        ("tokenizer.ggml.add_eos_token".into(), V::Bool(false)),
+    ])
+}
+
+fn tokenizer_digests(metadata: &GgufMetadata) -> [String; 4] {
+    let ordered_strings = |key: &str| {
+        let values = metadata[key].as_strings().expect("generated string array");
+        let mut bytes = (values.len() as u64).to_le_bytes().to_vec();
+        for value in values.iter() {
+            bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        hash(&bytes)
+    };
+    let types = metadata["tokenizer.ggml.token_type"]
+        .to_i64_vec()
+        .expect("generated token types");
+    let mut type_bytes = (types.len() as u64).to_le_bytes().to_vec();
+    type_bytes.extend(types.into_iter().flat_map(i64::to_le_bytes));
+    [
+        ordered_strings("tokenizer.ggml.tokens"),
+        ordered_strings("tokenizer.ggml.merges"),
+        hash(&type_bytes),
+        hash(
+            metadata["tokenizer.chat_template"]
+                .as_str()
+                .expect("generated chat template")
+                .as_bytes(),
+        ),
+    ]
+}
+
+fn split_character_tables() -> [(&'static str, Vec<u8>); 2] {
+    use oi_kit_inference_architectures::voicechat::controls::VOICECHAT_SPLIT_CHARACTER_BUFFERS;
+    let [ids, offsets] = VOICECHAT_SPLIT_CHARACTER_BUFFERS;
+    let entries = offsets.values - 1;
+    let width = ids.values / entries;
+    let extra = ids.values % entries;
+    let offsets_bytes = (0..=entries)
+        .flat_map(|id| ((id * width + id.min(extra)) as i64).to_le_bytes())
+        .collect();
+    let ids_bytes = (0..ids.values)
+        .flat_map(|id| ((id % 254) as i64).to_le_bytes())
+        .collect();
+    [(ids.key, ids_bytes), (offsets.key, offsets_bytes)]
+}
+
+fn hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn generated_controls(cardinality: i64) -> BTreeMap<&'static str, Vec<u8>> {
     use oi_kit_inference_architectures::voicechat::controls::VOICECHAT_INTEGER_BUFFERS;
     let vocab = VOICECHAT_INTEGER_BUFFERS[3].values;
@@ -236,34 +529,7 @@ fn generated_controls(cardinality: i64) -> BTreeMap<&'static str, Vec<u8>> {
         .collect()
 }
 
-fn exercise_facade_artifact(
-    root: &Path,
-    config: &Value,
-    config_bytes: &[u8],
-    controls: &BTreeMap<&'static str, Vec<u8>>,
-) -> Result<()> {
-    use oi_kit_inference::api::realtime::{
-        prepare_realtime_model, prepare_voicechat_model_with_manifest, PreparedRealtimeArtifact,
-        RealtimeArtifactRequest, VoiceChatArtifactManifest,
-    };
-    use oi_kit_inference_architectures::voicechat::{
-        assets::{VoiceChatAssetRole as Role, VOICECHAT_ASSET_REQUESTS, VOICECHAT_BASE_MODEL},
-        components::PreparedVoiceChatConstruction,
-        controls::VOICECHAT_INTEGER_BUFFERS,
-    };
-    use sha2::{Digest, Sha256};
-    use std::sync::OnceLock;
-
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .context("missing workspace")?;
-    let path = workspace.join(
-        "oi-kit-inference-architectures/src/voicechat/fixtures/community-inference-config.json",
-    );
-    let mut backbone = serde_json::from_slice::<Value>(&fs::read(path)?)?["text_config"].clone();
-    backbone["eos_token_id"] = 12.into();
-    let base_root = root.join("text-backbone");
-    fs::create_dir(&base_root)?;
+fn generated_vocabulary() -> Vec<String> {
     let mut vocabulary = (0..131072)
         .map(|id| format!("<generated_{id}>"))
         .collect::<Vec<_>>();
@@ -286,6 +552,41 @@ fn exercise_facade_artifact(
     for (id, ch) in (32..).zip(characters) {
         vocabulary[id] = ch.to_string();
     }
+    vocabulary
+}
+
+fn exercise_facade_artifact(
+    root: &Path,
+    mut request: oi_kit_inference::api::realtime::RealtimeArtifactRequest,
+    config: &Value,
+    config_bytes: &[u8],
+    controls: &BTreeMap<&'static str, Vec<u8>>,
+    host_layerwise: bool,
+    split: Option<SplitDigests>,
+) -> Result<()> {
+    use oi_kit_inference::api::realtime::{
+        prepare_realtime_model, prepare_voicechat_model_with_manifest,
+        prepare_voicechat_split_model_with_manifest, PreparedRealtimeArtifact,
+        VoiceChatArtifactManifest, VoiceChatSplitArtifactManifest,
+    };
+    use oi_kit_inference_architectures::voicechat::{
+        assets::{VoiceChatAssetRole as Role, VOICECHAT_ASSET_REQUESTS, VOICECHAT_BASE_MODEL},
+        components::PreparedVoiceChatConstruction,
+        controls::VOICECHAT_INTEGER_BUFFERS,
+    };
+    use std::sync::OnceLock;
+
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .context("missing workspace")?;
+    let path = workspace.join(
+        "oi-kit-inference-architectures/src/voicechat/fixtures/community-inference-config.json",
+    );
+    let mut backbone = serde_json::from_slice::<Value>(&fs::read(path)?)?["text_config"].clone();
+    backbone["eos_token_id"] = 12.into();
+    let base_root = root.join("text-backbone");
+    fs::create_dir(&base_root)?;
+    let vocabulary = generated_vocabulary();
     super::fixtures::write_fixture_tokenizer(&base_root, vocabulary)?;
     let rnnt = config
         .pointer("/_rnnt_merge_info/joint_config/vocabulary")
@@ -310,12 +611,6 @@ fn exercise_facade_artifact(
         serde_json::to_vec(&json!({"unk_token":"<unk>"}))?,
         serde_json::to_vec(&rnnt)?,
     ];
-    let hash = |bytes: &[u8]| {
-        Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
-    };
     static ASSET_DIGESTS: OnceLock<[String; 7]> = OnceLock::new();
     static CONTROL_DIGESTS: OnceLock<[String; 6]> = OnceLock::new();
     let asset_digests = ASSET_DIGESTS.get_or_init(|| std::array::from_fn(|i| hash(&assets[i])));
@@ -344,7 +639,7 @@ fn exercise_facade_artifact(
         fs::create_dir_all(destination.parent().context("missing asset directory")?)?;
         fs::write(destination, bytes)?;
     }
-    let mut request = RealtimeArtifactRequest::safetensors(root);
+    fs::write(root.join("config.json"), config_bytes)?;
     request.assets.text_backbone = Some(base_root);
     ensure!(
         matches!(
@@ -353,11 +648,29 @@ fn exercise_facade_artifact(
         ),
         "generated assets passed the published release pins"
     );
+    let physical_stores = if split.is_some() { 5 } else { 1 };
+    let prepare = |pins: VoiceChatArtifactManifest| {
+        if let Some((tokenizer, chars)) = split.as_ref() {
+            static SPLIT_DIGESTS: OnceLock<SplitDigests> = OnceLock::new();
+            let (tokenizer, chars) =
+                SPLIT_DIGESTS.get_or_init(|| (tokenizer.clone(), chars.clone()));
+            prepare_voicechat_split_model_with_manifest(
+                &request,
+                &VoiceChatSplitArtifactManifest {
+                    complete: pins,
+                    tokenizer_sha256: std::array::from_fn(|i| tokenizer[i].as_str()),
+                    character_sha256: std::array::from_fn(|i| chars[i].as_str()),
+                },
+            )
+        } else {
+            prepare_voicechat_model_with_manifest(&request, &pins)
+        }
+    };
     let mut wrong_control = pins.clone();
     wrong_control.control_sha256[0] = VOICECHAT_INTEGER_BUFFERS[0].sha256;
     ensure!(
         matches!(
-            prepare_voicechat_model_with_manifest(&request, &wrong_control),
+            prepare(wrong_control),
             Err(
                 oi_kit_inference::api::realtime::RealtimePreparationError::VoiceChat(
                     oi_kit_inference_architectures::voicechat::artifact::AdmissionError::Integer(_)
@@ -366,12 +679,12 @@ fn exercise_facade_artifact(
         ),
         "VoiceChat accepted an incorrect integer-buffer pin"
     );
-    let prepared = prepare_voicechat_model_with_manifest(&request, &pins)?;
+    let prepared = prepare(pins)?;
     let PreparedRealtimeArtifact::VoiceChat(retained) = &prepared else {
         anyhow::bail!("VoiceChat fixture did not select the speech artifact")
     };
     let construction = PreparedVoiceChatConstruction::from_retained(retained)?;
-    ensure!(retained.physical_source_count() == 1);
+    ensure!(retained.physical_source_count() == physical_stores);
     ensure!(construction.host_conditioning().tokens.eos == 2);
     ensure!(construction.host_conditioning().feedback.codebooks() == 31);
     ensure!(
@@ -386,7 +699,7 @@ fn exercise_facade_artifact(
         "prepared complete VoiceChat artifact with {} retained control bytes",
         retained.retained_integer_bytes()
     );
-    bind_facade_artifact(&prepared, &construction)
+    bind_facade_artifact(&prepared, &construction, host_layerwise)
 }
 
 fn protobuf_bytes(output: &mut Vec<u8>, field: u8, bytes: &[u8]) {
@@ -403,10 +716,11 @@ fn protobuf_bytes(output: &mut Vec<u8>, field: u8, bytes: &[u8]) {
 fn bind_facade_artifact(
     artifact: &oi_kit_inference::api::realtime::PreparedRealtimeArtifact,
     construction: &oi_kit_inference_architectures::voicechat::components::PreparedVoiceChatConstruction<'_>,
+    host_layerwise: bool,
 ) -> Result<()> {
     use oi_kit_inference::api::realtime::{
         bind_realtime, prepare_realtime, RealtimeLoadOptions, RealtimeSession,
-        SpeechSessionOptions, VoiceChatInputConfig, VoiceChatPhrasePolicy,
+        SpeechSessionOptions, VoiceChatAdvance, VoiceChatInputConfig, VoiceChatPhrasePolicy,
         VoiceChatPublicationCapacity, VoiceChatPublicationLimits, VoiceChatSessionStatus,
         VoiceChatSpeechOptions, VoiceChatStartOptions, VoiceChatTextLimits, VoiceChatToolLimits,
         VoiceChatTurnLimits,
@@ -414,7 +728,7 @@ fn bind_facade_artifact(
     use oi_kit_inference_architectures::voicechat::{
         agent_sampling::AgentSamplingPolicy,
         channels::PromptPolicy,
-        component_residency::VoiceChatResidencyPolicy,
+        component_residency::{BackboneResources, VoiceChatResidencyPolicy},
         perception_rnnt::PerceptionRnntLimits,
         provider_residency::{SpeechProvider, SpeechResidencyPolicy},
         rnnt::RnntLimits,
@@ -426,29 +740,55 @@ fn bind_facade_artifact(
     use std::time::{Duration, Instant};
 
     let mib = 1024 * 1024;
-    let disk = |device| {
-        execution_plan_layer_residency(
-            &ResidencyPlan::DenseDiskStream {
+    let bounded = |device, host, retain_host| {
+        let residency = if retain_host {
+            ResidencyPlan::LayerwiseHost {
+                device_layer_window: 2,
+                device_budget_bytes: Some(device),
+                host_budget_bytes: Some(host),
+            }
+        } else {
+            ResidencyPlan::DenseDiskStream {
                 device_budget_bytes: device,
                 host_budget_bytes: 0,
                 host_lookahead: 0,
                 background_queue: 0,
-            },
-            2,
-            Default::default(),
-        )
-        .map(|policy| policy.layers())
+            }
+        };
+        execution_plan_layer_residency(&residency, 2, Default::default())
+            .map(|policy| policy.layers())
     };
     let resources = construction.speech_providers().resources();
     let mut providers = BTreeMap::new();
     for provider in SpeechProvider::ALL {
-        // Direct disk streaming retains a two-unit device window.
-        let window = (2 * resources[&provider].largest_unit_bytes).next_multiple_of(mib);
-        providers.insert(provider, disk(window.max(mib))?);
+        let resource = resources[&provider];
+        let window = (2 * resource.largest_unit_bytes)
+            .next_multiple_of(mib)
+            .max(mib);
+        providers.insert(
+            provider,
+            bounded(
+                window,
+                resource.parameter_bytes.next_multiple_of(mib) + 32 * mib,
+                host_layerwise
+                    && matches!(
+                        provider,
+                        SpeechProvider::Perception | SpeechProvider::TtsTransformer
+                    ),
+            )?,
+        );
     }
-    let speech = SpeechResidencyPolicy::new(providers, 6144 * mib, 4096 * mib)?;
-    let parameters =
-        VoiceChatResidencyPolicy::new(disk(1536 * mib)?, speech, 7680 * mib, 8192 * mib);
+    let backbone = BackboneResources::from_prepared(construction.backbone_parameters())?;
+    let backbone_window =
+        (backbone.static_parameter_bytes + 2 * backbone.largest_layer_bytes).next_multiple_of(mib);
+    let backbone_host = backbone.layer_parameter_bytes.next_multiple_of(mib) + 32 * mib;
+    let speech = SpeechResidencyPolicy::new(providers, 8192 * mib, 16384 * mib)?;
+    let parameters = VoiceChatResidencyPolicy::new(
+        bounded(backbone_window, backbone_host, host_layerwise)?,
+        speech,
+        12288 * mib,
+        32768 * mib,
+    );
     let capacity = VoiceChatPublicationCapacity {
         speech_samples: 8192,
         transcription_tokens: 128,
@@ -464,8 +804,8 @@ fn bind_facade_artifact(
         quantization: Default::default(),
         parameters,
         state: CacheResidencyPolicy::Device,
-        max_branch_bytes: 512 * mib,
-        max_total_copy_bytes: 1024 * mib,
+        max_branch_bytes: if host_layerwise { 2048 } else { 512 } * mib,
+        max_total_copy_bytes: if host_layerwise { 8192 } else { 1024 } * mib,
         seed: 1,
         conversation: VoiceChatStartOptions {
             speech_precision: Default::default(),
@@ -526,22 +866,35 @@ fn bind_facade_artifact(
             },
         },
     });
-    let (device, factory) = super::backend::selection()?;
-    let selected = prepare_realtime(&factory, artifact, &options)?;
-    let report = selected
-        .speech_residency_report()
-        .context("missing VoiceChat residency report")?;
-    println!(
-        "selected VoiceChat facade resources, {} device bytes",
-        report.device_parameter_bytes
-    );
-    let RealtimeSession::Speech(mut session) = bind_realtime(selected, &device)? else {
-        anyhow::bail!("VoiceChat facade did not bind a speech session");
+    let bind_local = || -> Result<_> {
+        let (device, factory) = super::backend::selection()?;
+        let selected = prepare_realtime(&factory, artifact, &options)?;
+        let report = selected
+            .speech_residency_report()
+            .context("missing VoiceChat residency report")?;
+        println!(
+            "selected VoiceChat facade resources, {} device bytes",
+            report.device_parameter_bytes
+        );
+        let RealtimeSession::Speech(session) = bind_realtime(selected, &device)? else {
+            anyhow::bail!("VoiceChat facade did not bind a speech session");
+        };
+        Ok(session)
     };
-    for _ in 0..100 {
-        if session.status() != VoiceChatSessionStatus::Pending {
-            break;
-        }
+    #[cfg(all(feature = "mlx", feature = "distributed"))]
+    let mut session = if let Some(rank) = crate::selected_ring_rank() {
+        let RealtimeLoadOptions::Speech(options) = &options else {
+            unreachable!("VoiceChat supplies PCM options");
+        };
+        crate::mlx_backend::bind_ranked_voicechat(artifact, options, rank)?
+    } else {
+        bind_local()?
+    };
+    #[cfg(not(all(feature = "mlx", feature = "distributed")))]
+    let mut session = bind_local()?;
+    session.advance(VoiceChatAdvance::default())?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while session.status() == VoiceChatSessionStatus::Pending && Instant::now() < deadline {
         session.poll(Duration::ZERO)?;
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -550,8 +903,103 @@ fn bind_facade_artifact(
         "VoiceChat prefill ended in {:?}",
         session.status()
     );
-    println!("bound VoiceChat facade session and completed startup prefill");
+    let pcm: Vec<f32> = (0..1280).map(|i| (i as f32 * 0.11).sin() * 0.15).collect();
+    session.input().submit(&pcm, 16_000)?;
+    if host_layerwise || crate::selected_ring_rank().is_some() {
+        use oi_kit_inference_core::execution_control::SnapshotLimits;
+        // Prefill carries no PCM. Release its publication before taking the snapshot.
+        while let Some(output) = session.output().try_pop_output()? {
+            ensure!(output.frame.speech.is_none());
+        }
+        session.enable_snapshots(SnapshotLimits {
+            max_snapshots: 1,
+            max_branches: 1,
+            retained_bytes: 4096 * mib,
+            cumulative_copy_bytes: 8192 * mib,
+        })?;
+        let snapshot = session
+            .snapshot()
+            .context("taking the VoiceChat PCM snapshot")?;
+        let mut fork = session
+            .fork(RequestId::new(2))
+            .context("forking the VoiceChat PCM session")?
+            .session;
+        session
+            .restore(&snapshot)
+            .context("restoring the VoiceChat PCM snapshot")?;
+        drop(snapshot);
+        let actual = drain_facade_pcm(session.as_mut())?;
+        let forked = drain_facade_pcm(fork.as_mut())?;
+        ensure!(
+            actual == forked,
+            "a restored and forked VoiceChat session produced different PCM"
+        );
+    } else {
+        drain_facade_pcm(session.as_mut())?;
+    }
     Ok(())
+}
+
+fn drain_facade_pcm(
+    session: &mut dyn oi_kit_inference::api::realtime::SpeechRealtimeSession,
+) -> Result<Vec<f32>> {
+    use oi_kit_inference::api::realtime::{
+        FinalPcmFrame, PcmFinishPolicy, VoiceChatAdvance, VoiceChatSessionStatus,
+    };
+    use oi_kit_inference_architectures::voicechat::schedule::Step;
+    use std::time::{Duration, Instant};
+
+    session.input().finish(PcmFinishPolicy {
+        final_frame: FinalPcmFrame::ZeroPad,
+        trailing_silence_frames: 0,
+    })?;
+    let mut at = Duration::ZERO;
+    let mut pcm = Vec::new();
+    let mut live_frames = 0;
+    let mut drain_samples = 0;
+    for _ in 0..32 {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while session.status() == VoiceChatSessionStatus::Pending {
+            ensure!(
+                Instant::now() < deadline,
+                "VoiceChat PCM invocation timed out"
+            );
+            session.poll(at)?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        while let Some(output) = session.output().try_pop_output()? {
+            live_frames += usize::from(output.frame.step == Step::LiveAudio);
+            if let Some(chunk) = output.frame.speech {
+                ensure!(chunk.sample_rate == 22_050 && chunk.start_sample == pcm.len() as u64);
+                ensure!(chunk.samples.iter().all(|sample| sample.is_finite()));
+                if output.frame.step == Step::Drain {
+                    drain_samples += chunk.samples.len();
+                }
+                pcm.extend_from_slice(&chunk.samples);
+            }
+        }
+        if session.status() == VoiceChatSessionStatus::Finished {
+            break;
+        }
+        at += Duration::from_millis(80);
+        session.advance(VoiceChatAdvance {
+            at,
+            ..Default::default()
+        })?;
+    }
+    let samples = pcm.len();
+    ensure!(
+        session.status() == VoiceChatSessionStatus::Finished
+            && live_frames == 1
+            && drain_samples > 0
+            && samples > drain_samples,
+        "VoiceChat facade PCM ended in {:?}, {live_frames} live frames, {drain_samples} drain samples, {samples} total samples",
+        session.status(),
+    );
+    println!(
+        "VoiceChat facade committed {live_frames} live frames and published {samples} PCM samples, including {drain_samples} from drain"
+    );
+    Ok(pcm)
 }
 
 #[cfg(feature = "audio")]
@@ -570,12 +1018,12 @@ fn bind_generated_formats(
     context: &super::backend::Context,
     affine: &BTreeMap<String, usize>,
 ) -> Result<usize> {
-    use super::fixtures::{dense_values, write_safetensors, SafeTensor};
     use super::backend::NativeTensor;
+    use super::fixtures::{dense_values, write_safetensors, SafeTensor};
     use oi_kit_inference_checkpoint::store::{
         CheckpointSource, ReadPolicy, SafetensorsWeightStore, TensorReadRequest, TensorSelection,
     };
-        use oi_kit_inference_nn::{
+    use oi_kit_inference_nn::{
         publish_parameter_replacements, ParameterMetadata, ParameterVisitor, Tensor,
     };
     use safetensors::Dtype;
@@ -640,10 +1088,7 @@ fn bind_generated_formats(
                 selection: TensorSelection::Full,
                 policy: ReadPolicy::RequireBounded,
             })?;
-            Ok((
-                tensor.name,
-                super::backend::materialize(lease, context)?,
-            ))
+            Ok((tensor.name, super::backend::materialize(lease, context)?))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     publish_parameter_replacements(model, &replacements);
@@ -706,6 +1151,7 @@ fn affine_matrix(
 
 #[cfg(feature = "audio")]
 pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<()> {
+    use super::backend::{Cache, NativeTensor, Neural};
     use oi_kit_inference_architectures::{
         nemotron_h::{self, CompleteNemotronKernel},
         voicechat::{
@@ -733,7 +1179,6 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
             tts_transformer_specs::TransformerDeclaration,
         },
     };
-    use super::backend::{Cache, Neural, NativeTensor};
     use oi_kit_inference_codec::ear::AudioDecoder;
     use oi_kit_inference_core::{
         eager_completion::EagerCompletion,
@@ -824,10 +1269,8 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
         &context,
         &affine,
     )?;
-    let mut backbone = ResidentRuntime::<_, Backend, HybridState<Cache>>::new(
-        architecture,
-        &context,
-    )?;
+    let mut backbone =
+        ResidentRuntime::<_, Backend, HybridState<Cache>>::new(architecture, &context)?;
     for (group, units) in backbone.units_mut().iter_mut().enumerate() {
         for (index, unit) in units.iter_mut().enumerate() {
             bound += bind_generated_formats(

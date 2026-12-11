@@ -44,17 +44,14 @@ mod deepseek_draft;
 mod speculative;
 
 use anyhow::{ensure, Context, Result};
-use oi_kit_inference::api::{inspect_artifact, ArtifactSource, PreparedTextModel};
 use backend::{NativeTensor, Runtime, TextDriver};
+use oi_kit_inference::api::{inspect_artifact, ArtifactSource, PreparedTextModel};
 use oi_kit_inference_core::{
-    ArtifactFormat, ExecutionPlan, InputModality, PreparedInputPart,
-    PreparedInputPayload,
+    ArtifactFormat, ExecutionPlan, InputModality, PreparedInputPart, PreparedInputPayload,
 };
 use oi_kit_inference_evaluation::compare_checkpoint_logit_rows;
 use oi_kit_inference_gguf::GgmlType;
-use oi_kit_inference_runtime::text_session_driver::{
-    PreparedTextPrompt, TextPromptView,
-};
+use oi_kit_inference_runtime::text_session_driver::{PreparedTextPrompt, TextPromptView};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
@@ -1294,9 +1291,23 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         .recipe
         .as_deref()
         .context("missing checkpoint recipe")?;
-    if recipe == "voicechat-facade-affine4" {
-        arguments.validate_case("nemotron_voicechat", "safetensors", Encoding::Affine4)?;
-        return voicechat::facade_artifact(scratch.path());
+    if recipe == "voicechat-facade-gguf-f16" {
+        arguments.validate_case("nemotron_voicechat", "gguf", Encoding::GgufF16)?;
+        return voicechat::facade_gguf(scratch.path(), false);
+    }
+    if recipe == "voicechat-facade-split-gguf-q4-0" {
+        arguments.validate_case("nemotron_voicechat", "gguf", Encoding::Q4Zero)?;
+        return voicechat::facade_gguf(scratch.path(), true);
+    }
+    if let Some((bits, encoding, host_layerwise)) = match recipe {
+        "voicechat-facade-f32" => Some((None, Encoding::F32, false)),
+        "voicechat-facade-affine4" => Some((Some(4), Encoding::Affine4, false)),
+        "voicechat-facade-affine4-host" => Some((Some(4), Encoding::Affine4, true)),
+        "voicechat-facade-affine8" => Some((Some(8), Encoding::Affine8, false)),
+        _ => None,
+    } {
+        arguments.validate_case("nemotron_voicechat", "safetensors", encoding)?;
+        return voicechat::facade_artifact(scratch.path(), bits, host_layerwise);
     }
     #[cfg(all(feature = "image", feature = "audio"))]
     if let Some((ggml, encoding)) = match recipe {
@@ -1774,7 +1785,6 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         let encoding = flash_next_gguf::projector(scratch.path(), recipe)?;
         return arguments.validate_case("qwen4_exp", "gguf", encoding);
     }
-    #[cfg(feature = "image")]
     if let Some((ggml, encoding)) = match recipe {
         "flash-next-dflash2-gguf-bf16" => Some((GgmlType::Bf16, Encoding::GgufBf16)),
         "flash-next-dflash2-gguf-q4-0" => Some((GgmlType::Q4_0, Encoding::Q4Zero)),
@@ -1782,7 +1792,11 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         _ => None,
     } {
         arguments.validate_case("qwen4_exp", "gguf", encoding)?;
-        return flash_next_gguf::dflash2(scratch.path(), ggml);
+        #[cfg(all(feature = "mlx", feature = "distributed"))]
+        let root = args.ring_workdir.as_deref().unwrap_or(scratch.path());
+        #[cfg(not(all(feature = "mlx", feature = "distributed")))]
+        let root = scratch.path();
+        return flash_next_gguf::dflash2(root, ggml);
     }
     let fixture = match args
         .recipe

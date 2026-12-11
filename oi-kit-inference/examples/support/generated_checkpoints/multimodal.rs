@@ -1,3 +1,4 @@
+use super::backend;
 use super::fixtures::{
     dense_values, mlx_fixture_bytes, write_safetensors, write_safetensors_groups, SafeTensor,
 };
@@ -8,14 +9,13 @@ use oi_kit_inference::api::{
     OutputMode, PreparedChatGenerationSettings, PreparedTextModel,
 };
 use oi_kit_inference_architectures::configuration::resolve_model_config;
-use super::backend;
 use oi_kit_inference_checkpoint::{
     schema::{StoredDtypeConstraint, TensorRequirement},
     AffineQuantization, StoredDtype, WeightQuantization,
 };
 use oi_kit_inference_core::{
-    ExecutionPlan, FinishReason, GenerationConfigOverrides, MediaCompanionSources,
-    RgbImage, Video, VideoSampling,
+    ExecutionPlan, FinishReason, GenerationConfigOverrides, MediaCompanionSources, RgbImage, Video,
+    VideoSampling,
 };
 use safetensors::Dtype;
 use serde_json::json;
@@ -1539,6 +1539,24 @@ pub(super) fn compare_media_layouts(path: &Path, reference: &Path, family: &str)
     Ok(())
 }
 
+pub(super) fn vision_inputs(side: u32, include_video: bool) -> Result<Vec<ChatPart>> {
+    let image = |salt: usize| {
+        let pixels = (0..side as usize * side as usize * 3)
+            .map(|offset| ((offset * 13 + salt * 31) % 256) as u8)
+            .collect();
+        RgbImage::new(pixels, side, side)
+    };
+    let mut media = vec![ChatPart::Image(image(0)?)];
+    if include_video {
+        media.push(ChatPart::Video(Video::new(
+            vec![image(3)?, image(4)?],
+            Some(2.0),
+            VideoSampling::FrameCount(2),
+        )?));
+    }
+    Ok(media)
+}
+
 fn media_outputs(
     path: &Path,
     family: &str,
@@ -1568,20 +1586,7 @@ fn media_outputs(
         .select_execution_plan(&factory, &plan, Default::default())?
         .load()?;
     let side: u32 = if family == "gemma4" { 84 } else { 8 };
-    let image = |salt: usize| {
-        let pixels = (0..side as usize * side as usize * 3)
-            .map(|offset| ((offset * 13 + salt * 31) % 256) as u8)
-            .collect();
-        RgbImage::new(pixels, side, side)
-    };
-    let mut media = vec![ChatPart::Image(image(0)?)];
-    if include_video {
-        media.push(ChatPart::Video(Video::new(
-            vec![image(3)?, image(4)?],
-            Some(2.0),
-            VideoSampling::FrameCount(2),
-        )?));
-    }
+    let mut media = vision_inputs(side, include_video)?;
     #[cfg(feature = "audio")]
     if include_audio {
         use oi_kit_inference_core::Audio;

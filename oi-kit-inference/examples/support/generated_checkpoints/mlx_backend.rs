@@ -26,7 +26,14 @@ pub(super) type TextDriver = PreparedTextDriver<TextBackend, MlxSessionMechanism
 pub(super) type Runtime = ModelRuntime<TextBackend, TextDriver>;
 
 pub(super) fn selection() -> Result<(DevicePlan, Factory)> {
-    Ok((super::selected_device()?.clone(), Factory::default()))
+    let factory = Factory::default();
+    #[cfg(feature = "distributed")]
+    let factory = if super::selected_ring_rank().is_some() {
+        factory.with_world_backend(safemlx::distributed::Backend::Ring)
+    } else {
+        factory
+    };
+    Ok((super::selected_device()?.clone(), factory))
 }
 
 pub(super) fn open_context() -> Result<Context> {
@@ -90,4 +97,97 @@ pub(super) fn logits(
     output: oi_kit_inference_backend_mlx::native::MlxModelOutput,
 ) -> Option<NativeTensor> {
     output.into_logits()
+}
+
+#[cfg(feature = "distributed")]
+pub(super) fn bind_ranked_voicechat(
+    artifact: &oi_kit_inference::api::realtime::PreparedRealtimeArtifact,
+    options: &oi_kit_inference::api::realtime::SpeechSessionOptions,
+    rank: oi_kit_inference_core::ParallelRankTopology,
+) -> Result<Box<dyn oi_kit_inference::api::realtime::SpeechRealtimeSession>> {
+    use oi_kit_inference::api::realtime::{
+        bind_ranked_speech, prepare_ranked_speech_selection, VoiceChatRankControl,
+    };
+    use oi_kit_inference_backend_mlx::native::{
+        MlxRealtimeConsensusTransport, MlxRealtimeExecutionContext, MlxRealtimeSupport,
+    };
+    use oi_kit_inference_core::{
+        checkpoint::TensorDtype,
+        communication::{
+            CommunicationCompletionPolicy, CommunicationGroupRequirements,
+            CommunicationOperation as Op, CommunicationOperationRequirement as Requirement,
+            CommunicationTensorLimits,
+        },
+        realtime_mechanisms::{RealtimeBindingMechanisms, RealtimeBindingTarget},
+        CompletionCancellationMode,
+    };
+    use oi_kit_inference_runtime::{
+        communication::{
+            prepare_world_communication, project_communication_manifest, TopologyCommunicationPlan,
+        },
+        replicated_execution::OpaqueReplicatedCoordinator,
+    };
+    use std::time::Duration;
+
+    let completion = CommunicationCompletionPolicy::new(
+        Duration::from_secs(30),
+        CompletionCancellationMode::QuarantineUntilComplete,
+    )?;
+    let control = VoiceChatRankControl::new(
+        rank,
+        [0x564f4943, 0x45434841, 1, 0, 0, 0, 0, 0],
+        0x564f4943_45434801,
+        completion.bounded_wait(),
+    )?;
+    let selected = prepare_ranked_speech_selection(
+        artifact,
+        options,
+        &MlxRealtimeSupport::new(true),
+        control,
+    )?;
+
+    let (device, factory) = selection()?;
+    let context = factory.open_realtime_execution(&device)?;
+    let weights = factory.open_realtime_host()?;
+    let world = safemlx::distributed::init(true, safemlx::distributed::Backend::Ring)?;
+    let mechanisms = MlxRealtimeExecutionContext::new(context.stream(), weights.stream())
+        .with_native_world(&world);
+    let binding = mechanisms.open_binding(None)?;
+
+    // The full-size F32 generated fixture has at most 66 prefill positions
+    // and gathers two readout rows over the distributed vocabulary.
+    let limits = CommunicationTensorLimits::new(1, 4, 66 * 131_072, None)?
+        .with_output_tensor_elements(66 * 131_072)?;
+    let requirements = CommunicationGroupRequirements::new([
+        Requirement::failure_agreement(true),
+        Requirement::tensors(Op::AllReduceSum, [TensorDtype::F32], limits, true)?,
+        Requirement::tensors(Op::AllGatherEven, [TensorDtype::F32], limits, true)?,
+        Requirement::tensors(Op::AllGatherUneven, [TensorDtype::F32], limits, true)?,
+        Requirement::tensors(
+            Op::Broadcast,
+            [TensorDtype::I32, TensorDtype::F32],
+            limits,
+            true,
+        )?,
+    ])?;
+    let plan = TopologyCommunicationPlan::new()
+        .with_session_group(requirements)
+        .with_completion_policy(completion);
+    let group = plan.session_group_id().expect("selected session group");
+    let manifest = project_communication_manifest(rank.topology(), rank, &plan)?;
+    let native_rank = binding.realize_rank(prepare_world_communication(
+        binding.open_communication_setup()?,
+        &manifest,
+    )?)?;
+    let coordinator = OpaqueReplicatedCoordinator::bind(native_rank, manifest, group, 0)?;
+    let parallel = coordinator.parallel_context().clone();
+    let transport = MlxRealtimeConsensusTransport::new(&world, context.stream());
+    Ok(bind_ranked_speech(
+        *selected,
+        &mechanisms,
+        control,
+        parallel,
+        coordinator,
+        transport,
+    )?)
 }
