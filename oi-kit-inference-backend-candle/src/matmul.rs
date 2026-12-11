@@ -21,8 +21,25 @@ pub(crate) fn project(input: &Tensor, weights: &Tensor) -> Result<Tensor> {
 }
 
 pub(crate) fn native_projection(input: &Tensor, weights: &Tensor) -> Result<Tensor> {
-    let transposed = weights.t()?;
-    project_native_rows(input, weights.dim(0)?, |rows| rows.matmul(&transposed))
+    project_native_rows(input, weights.dim(0)?, |rows| {
+        native_matrix_product(rows, weights, true)
+    })
+}
+
+/// Realizes strided accelerator operands as dense matrices before native GEMM.
+/// A right transpose uses the native transposed layout of the dense operand.
+pub(crate) fn native_matrix_product(
+    lhs: &Tensor,
+    rhs: &Tensor,
+    transpose_rhs: bool,
+) -> Result<Tensor> {
+    let (lhs, rhs) = if lhs.device().is_cpu() {
+        (lhs.clone(), rhs.clone())
+    } else {
+        (lhs.contiguous()?, rhs.contiguous()?)
+    };
+    let rhs = if transpose_rhs { rhs.t()? } else { rhs };
+    lhs.broadcast_matmul(&rhs)
 }
 
 /// Keep the native GEMV dispatch for each CPU decode row. Ordered kernels
@@ -116,11 +133,7 @@ pub(crate) fn attention_product(lhs: &Tensor, rhs: &Tensor, transpose_rhs: bool)
         })?;
         return bf16_product(lhs, rhs, transpose_rhs, Some(columns)).map(|(value, _)| value);
     }
-    if transpose_rhs {
-        lhs.matmul(&rhs.t()?)
-    } else {
-        lhs.matmul(rhs)
-    }
+    native_matrix_product(lhs, rhs, transpose_rhs)
 }
 
 fn needs_bf16_dot(lhs: &Tensor, rhs: &Tensor) -> bool {

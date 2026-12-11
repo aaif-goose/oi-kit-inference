@@ -840,14 +840,7 @@ impl Tensor for CandleTensor {
     fn matmul(lhs: &Self, rhs: &Self, _: &Self::Context) -> Result<Self, Error> {
         Self::wrap((|| {
             let (lhs, rhs, dtype) = product_operands(&lhs.value, &rhs.value)?;
-            if lhs.device().is_metal() {
-                // Native GEMM rejects some sliced and broadcast matrix layouts.
-                return lhs
-                    .contiguous()?
-                    .broadcast_matmul(&rhs.contiguous()?)?
-                    .to_dtype(dtype);
-            }
-            lhs.broadcast_matmul(&rhs)?.to_dtype(dtype)
+            crate::matmul::native_matrix_product(&lhs, &rhs, false)?.to_dtype(dtype)
         })())
     }
 
