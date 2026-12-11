@@ -26,7 +26,13 @@ pub(super) fn record(
     else {
         unreachable!("dispatched attention invocation")
     };
-    let arithmetic = attention::attention_arithmetic(arithmetic, sinks, device);
+    let arithmetic = attention::attention_arithmetic(
+        arithmetic,
+        sinks,
+        device,
+        matches!(element, TensorElementType::F16 | TensorElementType::Bf16),
+        [key_width, value_width],
+    );
     if arithmetic == oi_kit_inference_nn::AttentionArithmetic::Float32 && sinks {
         let mut cast = allocation(
             "attention_fp32_sinks",
