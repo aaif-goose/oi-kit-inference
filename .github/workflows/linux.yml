@@ -126,6 +126,9 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       SAFEMLX_CUDA_ARCHITECTURES: "80"
+      CUDA_HOME: /usr/local/cuda-13.2
+      CUDAToolkit_ROOT: /usr/local/cuda-13.2
+      CMAKE_CUDA_COMPILER: /usr/local/cuda-13.2/bin/nvcc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -135,35 +138,27 @@ jobs:
       - name: Select the installed MSRV
         shell: bash
         run: echo "RUSTUP_TOOLCHAIN=${{ steps.msrv-toolchain.outputs.name }}" >> "$GITHUB_ENV"
-      - name: Install NVIDIA repository
+      - name: Install CUDA 13.2.2, cuDNN and NCCL build dependencies
         run: |
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
-          echo "d93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df  cuda-keyring_1.1-1_all.deb" | sha256sum --check
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-      - name: Install MLX CUDA build dependencies
-        run: |
-          sudo apt-get install -y --no-install-recommends \
-            libblas-dev \
-            liblapack-dev \
-            liblapacke-dev \
-            libcudnn9-dev-cuda-12 \
-            libnccl-dev \
-            cuda-compiler-12-9 \
-            cuda-libraries-dev-12-9
+          sudo sh validation/container/install-ubuntu-packages.sh libblas-dev liblapack-dev liblapacke-dev
+          sudo sh validation/container/install-nvidia-packages.sh cuda-jammy-amd64.sha256 nccl-jammy-amd64.sha256
           python3 -m pip install --user --require-hashes --only-binary=:all: -r validation/container/cmake.txt
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "/usr/local/cuda-12.9/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/cuda-13.2/bin" >> "$GITHUB_PATH"
       - uses: ./.github/actions/build-cache
         id: cache
         with:
-          variant: cuda12.9-cudnn9-nccl-sm80
+          variant: cuda13.2.2-cudnn9.26.0.51-nccl2.30.4-sm80
       - name: Build the native CUDA library
         run: cargo build --locked -vv -j 1 -p safemlx-sys --no-default-features --features nccl
       - uses: ./.github/actions/save-native-cache
         with:
           key: ${{ steps.cache.outputs.native-key }}
           hit: ${{ steps.cache.outputs.native-hit }}
+      - name: Compile the Candle CUDA backend
+        env:
+          CUDA_COMPUTE_CAP: "80"
+        run: cargo check --locked -j 1 -p oi-kit-inference-backend-candle --no-default-features --features cuda
       - name: Build and link safemlx with CUDA and NCCL
         # Some generated CUDA translation units are memory-intensive. Keep the
         # native build serialized so standard hosted runners do not OOM.
@@ -193,6 +188,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the repository Rust toolchain
         run: rustup toolchain install
+      - name: Check the GPU host toolkit
+        run: nvcc --version | grep -F 'V13.2.86'
       - name: Run CUDA device smoke test
         run: cargo run --release -p safemlx --no-default-features --features cuda --example cuda_smoke
       - name: Run oi-kit-inference facade tests with CUDA enabled

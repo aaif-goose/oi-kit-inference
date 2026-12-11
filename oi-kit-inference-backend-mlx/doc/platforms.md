@@ -97,7 +97,7 @@ their `openblas` subdirectories. Explicit `BLAS_INCLUDE_DIRS`,
 ## Linux CUDA
 
 The `cuda` feature requires an x86-64 NVIDIA GPU with compute capability 7.5 or
-newer, a supported CUDA 12 or CUDA 13 toolkit, and cuDNN 9 development files.
+newer, the CUDA 13.2.2 toolkit, and cuDNN 9 development files.
 Install the toolkit and cuDNN according to NVIDIA's packages for the host, then
 build:
 
@@ -150,19 +150,19 @@ Native Windows uses the Rust MSVC target. CPU builds require Visual Studio 2022
 Build Tools with Desktop development with C++, Git, CMake 3.25 or newer, and
 Ninja.
 
-CUDA builds additionally require CUDA 12.9 or 13.0 and the matching cuDNN 9
+CUDA builds additionally require CUDA 13.2.2 and the matching cuDNN 9
 development archive. From a Visual Studio x64 developer PowerShell, point the
 build at the installations:
 
 ```powershell
-$env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"
+$env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2"
 $env:CUDAToolkit_ROOT = $env:CUDA_PATH
 $env:CMAKE_CUDA_COMPILER = "$env:CUDA_PATH\bin\nvcc.exe"
 $env:CUDNN_INCLUDE_PATH = "C:\tools\cudnn\include"
 $env:CUDNN_LIBRARY_PATH = "C:\tools\cudnn\lib\x64"
 $env:SAFEMLX_CUDA_ARCHITECTURES = "75"
 $env:CMAKE_GENERATOR = "Ninja"
-$env:PATH = "$env:CUDA_PATH\bin;C:\tools\cudnn\bin\x64;$env:PATH"
+$env:PATH = "$env:CUDA_PATH\bin;$env:CUDA_PATH\bin\x64;C:\tools\cudnn\bin\x64;$env:PATH"
 
 cargo build --release -p oi-kit-inference --no-default-features --features mlx,cuda
 ```
