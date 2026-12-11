@@ -4,6 +4,7 @@
 // https://llvm.org/LICENSE.txt
 #ifdef __CUDACC__
 #define ROUTE_INLINE __device__ inline
+using uint = unsigned int;
 #else
 #define ROUTE_INLINE inline
 #endif
