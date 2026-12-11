@@ -2,8 +2,9 @@
 
 use crate::consensus::{
     agree_deadline_candidates_bounded, agree_disposition_status_bounded,
-    agree_submission_status_bounded, resolve_output_completions_bounded, validate_schedule_bounded,
-    BoundedConsensusTransport, CompletionObservation, CompletionResolution, ScheduledWork,
+    agree_submission_status_bounded, resolve_output_completions_bounded,
+    validate_schedule_preparation_bounded, BoundedConsensusTransport, CompletionObservation,
+    CompletionResolution, ScheduledWork,
 };
 use crate::BoundedCompletionWait;
 use serde::{Deserialize, Serialize};
@@ -800,10 +801,39 @@ impl<W, S: SemanticStateTransaction, O: TransitionOutput> Scheduler<W, S, O> {
         E: std::error::Error,
         O: DistributedTransitionOutput,
     {
+        self.run_distributed_turn_with_preparation(
+            protocol,
+            transport,
+            wait,
+            now,
+            |_, _| Ok(()),
+            execute,
+        )
+    }
+
+    /// Runs a distributed turn with host admission after collective retirement.
+    /// Admission and branch preparation are agreed before any rank can submit.
+    pub fn run_distributed_turn_with_preparation<T, E>(
+        &mut self,
+        protocol: u64,
+        transport: &T,
+        wait: BoundedCompletionWait,
+        now: Instant,
+        admit: impl FnOnce(&mut Self, &SchedulerProgress<W, O>) -> Result<(), SchedulerError>,
+        execute: impl FnMut(WorkId, &W, &mut S::Branch) -> Result<O, E>,
+    ) -> Result<SchedulerProgress<W, O>, SchedulerError>
+    where
+        W: WorkDescriptor,
+        T: BoundedConsensusTransport,
+        <T::Completion as crate::Completion>::Error: std::fmt::Display,
+        E: std::error::Error,
+        O: DistributedTransitionOutput,
+    {
         self.ensure_ready()?;
         self.expire_deadlines_distributed(protocol, transport, wait, now)?;
         let mut progress = self.poll_distributed(protocol, transport, wait, now)?;
-        self.prepare_bounded(self.limits.max_new_submissions_per_turn, now)?;
+        let preparation = admit(self, &progress)
+            .and_then(|_| self.prepare_bounded(self.limits.max_new_submissions_per_turn, now));
         let plan = self
             .prepared
             .iter()
@@ -819,11 +849,19 @@ impl<W, S: SemanticStateTransaction, O: TransitionOutput> Scheduler<W, S, O> {
             })
             .collect::<Vec<_>>();
         let submission_cycle = self.drain_cycles;
+        let agreement = validate_schedule_preparation_bounded(
+            transport,
+            &plan,
+            submission_cycle,
+            protocol,
+            preparation.is_ok(),
+            wait,
+        );
         if let Err(error) =
-            validate_schedule_bounded(transport, &plan, submission_cycle, protocol, wait)
+            preparation.and(agreement.map_err(|error| SchedulerError::Consensus(error.to_string())))
         {
             self.poison(error.to_string(), now);
-            return Err(SchedulerError::Consensus(error.to_string()));
+            return Err(error);
         }
         let planned_count = plan.len();
         drop(plan);
@@ -860,6 +898,26 @@ impl<W, S: SemanticStateTransaction, O: TransitionOutput> Scheduler<W, S, O> {
             }
         }
         Ok(progress)
+    }
+
+    /// Polls already submitted ranked work without admitting or submitting a new item.
+    pub fn poll_distributed_completions<T: BoundedConsensusTransport>(
+        &mut self,
+        protocol: u64,
+        transport: &T,
+        wait: BoundedCompletionWait,
+        now: Instant,
+    ) -> Result<SchedulerProgress<W, O>, SchedulerError>
+    where
+        <T::Completion as crate::Completion>::Error: std::fmt::Display,
+        O: DistributedTransitionOutput,
+    {
+        if self.poisoned.is_some() {
+            // A poisoned group cannot authorize publication. Its abandoned
+            // native submissions can still retire on exact local completion.
+            return Ok(self.poll_completions(now));
+        }
+        self.poll_distributed(protocol, transport, wait, now)
     }
 
     /// Reaches topology-wide consensus before cancelling a request.

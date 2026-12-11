@@ -181,22 +181,50 @@ pub fn validate_schedule_bounded<T: BoundedConsensusTransport>(
 where
     <T::Completion as crate::Completion>::Error: std::fmt::Display,
 {
-    let mut words = vec![
-        u32::try_from(plan.len())
-            .map_err(|_| ConsensusError::MetadataOverflow("schedule length"))?,
+    validate_schedule_preparation_bounded(transport, plan, drain_cycle, protocol, true, wait)
+}
+
+pub(crate) fn validate_schedule_preparation_bounded<T: BoundedConsensusTransport>(
+    transport: &T,
+    plan: &[ScheduledWork<'_>],
+    drain_cycle: u64,
+    protocol: u64,
+    ready: bool,
+    wait: BoundedCompletionWait,
+) -> Result<(), ConsensusError>
+where
+    <T::Completion as crate::Completion>::Error: std::fmt::Display,
+{
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update((plan.len() as u64).to_le_bytes());
+    for work in plan {
+        digest.update(work.id.request().value().to_le_bytes());
+        digest.update(work.id.sequence().to_le_bytes());
+        digest.update((work.descriptor.len() as u64).to_le_bytes());
+        for word in work.descriptor {
+            digest.update(word.to_le_bytes());
+        }
+    }
+    // Ranks must be able to agree even if preparation failed locally or produced
+    // a different number or length of descriptors.
+    let mut words = [
         drain_cycle as u32,
         (drain_cycle >> 32) as u32,
         protocol as u32,
         (protocol >> 32) as u32,
+        u32::from(ready),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
     ];
-    for work in plan {
-        push_u64(&mut words, work.id.request().value());
-        push_u64(&mut words, work.id.sequence());
-        words.push(
-            u32::try_from(work.descriptor.len())
-                .map_err(|_| ConsensusError::MetadataOverflow("work descriptor length"))?,
-        );
-        words.extend_from_slice(work.descriptor);
+    for (word, bytes) in words[5..].iter_mut().zip(digest.finalize().chunks_exact(4)) {
+        *word = u32::from_le_bytes(bytes.try_into().expect("SHA-256 word"));
     }
     validate_equal_words_bounded(transport, &words, "distributed work descriptors", wait)
 }
