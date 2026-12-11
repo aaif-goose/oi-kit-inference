@@ -41,7 +41,10 @@ the fixtures offline and reports this coverage separately from released-payload
 acceptance. The causal workload compares prefill and cached decode scores and
 greedy IDs against full-prefix inference. It uses exact widened or decoded F32
 weights where the case admits that comparison. Precision-sensitive recurrent
-and native packed cases use full-prefix inference at source precision. In
+and native packed cases use full-prefix inference at source precision. Published
+packed text fixtures also exercise batched prefill. Their cache comparison
+requests the same single-token reduction order for the full-prefix prefill and
+cached decode when the backend supports it. In
 particular, Qwen3 Q4_K_M, Q5_K_M and Q6_K compare encoded full-prefix and cached
 execution because Candle also quantizes the activations in those packed paths.
 Qwen3 also exercises ggml-org GGUF with an independent output matrix, including
@@ -294,10 +297,20 @@ also verify MTP proposals, including the 4bit publication's dedicated shard.
 The cases compare cached text scores and image and video generation with
 generated dense artifacts containing the same values.
 The three Flash Next DFlash2 cases pair generated BF16, Q4_0 and Q8_0
-GGUF drafts with the generated Q8_0 target and vision projector. They capture
-the mean of each requested decoder layer's residual streams, exercise the
-draft convolution and candidate selector, and verify proposals through
-controlled generation against ordinary greedy output and termination.
+GGUF drafts with the generated Q8_0 target. Each draft runs without a projector.
+The Q8_0 draft also handles image and video prompts with the vision projector.
+The cases capture the mean of each requested decoder layer's residual streams
+and exercise the draft convolution and candidate selector. Controlled and
+uninterrupted drafting must agree with ordinary greedy output and termination.
+Two single-device image requests verify acceptance and rejection. The acceptance
+fixture gives one eligible token a wide readout margin while retaining the
+vision projector. The text cases replay from a restored snapshot and an isolated
+fork, and cancel in-flight verification without publishing a tentative token.
+The MLX CPU and Metal CI lanes verify all three drafts on native Ring with
+combined tensor and pipeline partitioning. The Q8_0 case includes a generated
+readout that requires a draft token to commit and checks replay and cancellation
+on the same mesh. MLX CPU also runs the Q8_0 draft with text, image, and video
+on separate two-rank tensor, pipeline, and expert placements.
 DeepSeek V4 also exercises the four ggml-org split GGUF draft layouts. It discovers the
 physical companions through the facade and uses `DraftingPlan::Embedded` to
 compare controlled MTP and DSpark generation with ordinary target decoding.
@@ -353,14 +366,22 @@ shared realtime executor, and drain the waveform codec. Changing input chunk
 boundaries must preserve perception features, transcription, channel decisions,
 codec IDs, and PCM. The cases also compare controlled speech-refinement advancement
 with uninterrupted refinement from the same frame.
-The full-geometry affine Q4 case prepares and binds the realtime speech facade
-from a sparse generated checkpoint and independently pinned generated auxiliary
-assets and integer buffers. It exercises bounded disk residency and completes
-startup prefill through the selected backend.
+The full-geometry VoiceChat facade cases bind sparse generated F32, affine Q4,
+and affine Q8 SafeTensors with independently pinned generated auxiliary assets
+and integer buffers. They accept one PCM frame and require finite, contiguous
+22.05 kHz speech through codec drain under disk residency. The affine Q4 host
+case retains the backbone, perception, and TTS transformer on the host while
+streaming the other speech pools. It also checks that a restored session and an
+isolated fork produce identical PCM from the same queued input. The local GGUF
+fixtures use the admitted
+complete and component schemas and exercise the same facade driver. The GGUF
+cases cite the official VoiceChat source geometry in the catalog. Their physical
+layouts follow the [retained conversion metadata](../oi-kit-inference-architectures/tests/fixtures/voicechat/provenance.json).
 Publisher acceptance uses the independent references above.
 
 [The dependency map](generated_checkpoints/dependencies.json) maps reviewed
-paths to the catalog's case tags. Select against the merge base of the PR head
+paths to case tags or explicitly selects the full catalog for shared changes.
+Select against the merge base of the PR head
 and target tip, or against the old tip of a fast-forward push. An unclassified
 path, unresolved tag, missing history or changed coverage policy selects all
 cases. Paths on both sides of a rename participate in the comparison. When
@@ -381,13 +402,33 @@ python3 validation/generated_checkpoints/run.py --plan "$scores/plan.json" \
 
 The runner uses one executable with bounded parallel case processes. It keeps
 both representations in a case-local scratch directory and writes a log and
-result for each case. Backend and device selection apply to the entire plan.
+result for each case. Exclusive cases allow 900 seconds by default, including
+full-geometry tensor preparation. Backend and device selection apply to the
+entire plan. The runner defaults MLX to full FP32 precision for operations
+that would otherwise use TF32.
 Use `--backend mlx --device metal:0` with an executable built with
 `--features mlx,metal,image,audio`. MLX CPU uses `--device cpu:0`. MLX CUDA
 uses the `cuda` feature in place of `metal` and `--device cuda:0`.
 For Candle accelerators, build with `candle-metal` or `candle-cuda`
 and select the corresponding device. The result records the actual backend
 and device requested for the run.
+Generated-checkpoint CI runs Candle CPU and MLX CPU on Linux. Set
+`GENERATED_CHECKPOINT_CPU_RUNNER` to a larger Linux runner when the standard
+runner cannot fit the full-geometry speech cases. The workflow enables Candle
+Metal and MLX Metal when `GENERATED_CHECKPOINT_METAL` is true, using
+`macos-26-xlarge` or the Metal-capable hosted runner in
+`GENERATED_CHECKPOINT_METAL_RUNNER`. The native release gate runs the CUDA
+catalog on both backends when its Linux GPU input is selected.
+To reproduce a Flash Next Ring run, build the example with
+`--features mlx,distributed,image,audio` and pass `--backend mlx --device cpu:0
+--ring 2x1x1` to the Q8_0 DFlash2 case. The three numbers select tensor,
+pipeline, and expert ranks. The launcher generates one shared fixture and
+requires every local rank to complete successfully.
+Use the same MLX CPU build and `--ring 2x1x1` with the
+`voicechat-facade-f32` recipe. Each rank materializes its Nemotron-H
+backbone partition and the replicated speech graph. The shared scheduler
+agrees on complete frame publications, including PCM samples and the codec drain,
+before either rank commits them.
 The results list registered architecture families that
 have no generated case, those without an execution case, and the known
 published layout gaps from the catalog. Entries under review identify pinned

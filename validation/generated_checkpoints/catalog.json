@@ -2459,14 +2459,13 @@
     {
       "id": "flash-next-dflash2-gguf-bf16",
       "family": "qwen4_exp",
-      "profile": "flash-next-gguf-dflash2",
+      "profile": "flash-next-gguf-dflash2-text-only",
       "format": "gguf",
       "quantization": "BF16",
       "recipe": "flash-next-dflash2-gguf-bf16",
       "lane": "candle-cpu",
       "tags": [
         "qwen4-exp-checkpoint",
-        "image",
         "speculative"
       ],
       "sources": [
@@ -2476,7 +2475,6 @@
           "revision": "77ee938bb7015e380205e0a49760a50fe5bbb046",
           "files": [
             "dflash-Qwen3.8-Flash-Next-BF16.gguf",
-            "mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
             "Qwen3.8-Flash-Next-Q8_0-00001-of-00002.gguf",
             "Qwen3.8-Flash-Next-Q8_0-00002-of-00002.gguf"
           ]
@@ -2486,14 +2484,13 @@
     {
       "id": "flash-next-dflash2-gguf-q4-0",
       "family": "qwen4_exp",
-      "profile": "flash-next-gguf-dflash2",
+      "profile": "flash-next-gguf-dflash2-text-only",
       "format": "gguf",
       "quantization": "Q4_0",
       "recipe": "flash-next-dflash2-gguf-q4-0",
       "lane": "candle-cpu",
       "tags": [
         "qwen4-exp-checkpoint",
-        "image",
         "speculative"
       ],
       "sources": [
@@ -2503,7 +2500,6 @@
           "revision": "77ee938bb7015e380205e0a49760a50fe5bbb046",
           "files": [
             "dflash-Qwen3.8-Flash-Next-Q4_0.gguf",
-            "mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
             "Qwen3.8-Flash-Next-Q8_0-00001-of-00002.gguf",
             "Qwen3.8-Flash-Next-Q8_0-00002-of-00002.gguf"
           ]
@@ -2513,7 +2509,7 @@
     {
       "id": "flash-next-dflash2-gguf-q8-0",
       "family": "qwen4_exp",
-      "profile": "flash-next-gguf-dflash2",
+      "profile": "flash-next-gguf-dflash2-text-image-video",
       "format": "gguf",
       "quantization": "Q8_0",
       "recipe": "flash-next-dflash2-gguf-q8-0",
@@ -18715,7 +18711,7 @@
     {
       "id": "voicechat-facade-safetensors-affine4",
       "family": "nemotron_voicechat",
-      "profile": "voicechat-released-components-facade-startup",
+      "profile": "voicechat-released-components-facade-disk-pcm",
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "voicechat-facade-affine4",
@@ -18741,6 +18737,155 @@
             "config.json",
             "rnnt_tokenizer/tokenizer.model",
             "rnnt_tokenizer/vocab.json"
+          ]
+        }
+      ],
+      "exclusive": true
+    },
+    {
+      "id": "voicechat-facade-safetensors-affine4-host",
+      "family": "nemotron_voicechat",
+      "profile": "voicechat-released-components-facade-host-pcm",
+      "format": "safetensors",
+      "quantization": "MLX-AFFINE4-G64",
+      "recipe": "voicechat-facade-affine4-host",
+      "lane": "candle-cpu",
+      "tags": [
+        "voicechat-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/NemotronLabs-VoiceChat-11B-4bit",
+          "revision": "dffd203fef7a380081da89479c55848e50b98413",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "nvidia/NVIDIA-NemotronLabs-VoiceChat-11B",
+          "revision": "443794ea956ef0065f001967ffd00e77f519cb39",
+          "files": [
+            "config.json",
+            "rnnt_tokenizer/tokenizer.model",
+            "rnnt_tokenizer/vocab.json"
+          ]
+        }
+      ],
+      "exclusive": true
+    },
+    {
+      "id": "voicechat-facade-safetensors-affine8",
+      "family": "nemotron_voicechat",
+      "profile": "voicechat-released-components-facade-disk-pcm",
+      "format": "safetensors",
+      "quantization": "MLX-AFFINE8-G64",
+      "recipe": "voicechat-facade-affine8",
+      "lane": "candle-cpu",
+      "tags": [
+        "voicechat-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/NemotronLabs-VoiceChat-11B-8bit",
+          "revision": "446fc83f6cde720e7fd9ad7e29d7acb3adbb8967",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/NemotronLabs-VoiceChat-11B-mlx-8bit",
+          "revision": "ea8e66e303e50babacd640f38c1e3a9312e1b622",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "nvidia/NVIDIA-NemotronLabs-VoiceChat-11B",
+          "revision": "443794ea956ef0065f001967ffd00e77f519cb39",
+          "files": [
+            "config.json",
+            "rnnt_tokenizer/tokenizer.model",
+            "rnnt_tokenizer/vocab.json"
+          ]
+        }
+      ],
+      "exclusive": true
+    },
+    {
+      "id": "voicechat-facade-safetensors-f32",
+      "family": "nemotron_voicechat",
+      "profile": "voicechat-released-components-facade-disk-pcm-and-mlx-cpu-tp",
+      "format": "safetensors",
+      "quantization": "F32",
+      "recipe": "voicechat-facade-f32",
+      "lane": "candle-cpu",
+      "tags": [
+        "voicechat-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "nvidia/NVIDIA-NemotronLabs-VoiceChat-11B",
+          "revision": "443794ea956ef0065f001967ffd00e77f519cb39",
+          "files": [
+            "config.json",
+            "model.safetensors"
+          ]
+        }
+      ],
+      "exclusive": true
+    },
+    {
+      "id": "voicechat-generated-complete-gguf-f16",
+      "family": "nemotron_voicechat",
+      "profile": "voicechat-generated-complete-gguf-facade-pcm",
+      "format": "gguf",
+      "quantization": "F16",
+      "recipe": "voicechat-facade-gguf-f16",
+      "lane": "candle-cpu",
+      "tags": [
+        "voicechat-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "nvidia/NVIDIA-NemotronLabs-VoiceChat-11B",
+          "revision": "443794ea956ef0065f001967ffd00e77f519cb39",
+          "files": [
+            "config.json",
+            "model.safetensors"
+          ]
+        }
+      ],
+      "exclusive": true
+    },
+    {
+      "id": "voicechat-generated-split-gguf-q4-0",
+      "family": "nemotron_voicechat",
+      "profile": "voicechat-generated-split-gguf-facade-pcm",
+      "format": "gguf",
+      "quantization": "Q4_0",
+      "recipe": "voicechat-facade-split-gguf-q4-0",
+      "lane": "candle-cpu",
+      "tags": [
+        "voicechat-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "nvidia/NVIDIA-NemotronLabs-VoiceChat-11B",
+          "revision": "443794ea956ef0065f001967ffd00e77f519cb39",
+          "files": [
+            "config.json",
+            "model.safetensors"
           ]
         }
       ],
