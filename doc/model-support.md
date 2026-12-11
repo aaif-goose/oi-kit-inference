@@ -597,7 +597,9 @@ failure or cancellation retention. Native checkpoint-backed facade snapshot/fork
 not established.
 Released F32 and split GGUF Q4_0 match single-device PCM and codec IDs through
 drain on two MLX Metal Ring ranks with a tensor-partitioned backbone and
-replicated speech components. Retained public speech loading and the
+replicated speech components. The same split GGUF also passes independent
+prefill and cached-score checks and matches PCM across ranks through drain on
+two physical RTX PRO 6000 GPUs with MLX CUDA. Retained public speech loading and the
 `oi-kit-inference audio realtime` command complete a released-weight, resident
 Metal conversation
 using NVIDIA's pinned sample: prompt prefill, 396 audio frames, agent text, RNNT

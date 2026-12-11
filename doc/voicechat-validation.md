@@ -397,6 +397,24 @@ and all top-five sets, argmax IDs and committed text decisions agree.
 Both placements reproduce the same 238 of 248 NVIDIA codec IDs. Maximum
 absolute PCM difference is 1.07×10⁻⁶ overall and 9.63×10⁻⁸ over the drain.
 
+The same split GGUF Q4_0 and official companion run through the eight-frame
+excerpt on two physical RTX PRO 6000 Blackwell Server Edition GPUs with MLX
+CUDA and TCP Ring. Each process sees a different physical GPU. Both ranks
+produce identical 14,120-sample PCM including the eight-sample drain. Against
+the pinned NVIDIA FP32 reference, all 32 prefill and cached score rows per
+rank pass, with maximum relative L2 0.004196, minimum cosine similarity
+0.999991, and matching argmax and top-five sets. Each rank matches 238 of 248
+codec IDs. Maximum absolute PCM difference is 1.07×10⁻⁶ overall and 9.62×10⁻⁸
+over the drain.
+
+The split layout's first live TTS input differs in the text-conditioned lane
+before the causal speech transformer. Its relative L2 difference against the
+NVIDIA trace is 0.02147, while the unconditional lane differs by 4.49×10⁻⁷.
+On the same PAD token and exact encoded weights, a separate eager FP32
+character-encoder replay agrees with the native character conditioning at
+1.25×10⁻⁶ relative L2. The independent wrapper's conditional input difference
+remains unaccounted for.
+
 The following comparison runs both the original and the decoded encoded
 artifacts through NVIDIA's FP32 implementation. It measures the change due to
 checkpoint encoding with the same prompt and PCM input. The readout columns give
