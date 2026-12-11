@@ -4,7 +4,7 @@ A minimal SwiftUI application that downloads MLX-format SafeTensors model
 repositories from Hugging Face, keeps them in an app-local cache, and streams
 oi-kit-inference generation to the screen.
 
-Bootstrap verifies the SHA-256 of the XcodeGen 2.49.0 release bundle and uses
+Bootstrap verifies the SHA-256 of the XcodeGen 2.49.1 release bundle and uses
 it to generate the Xcode project from `project.yml`. The app uses
 [Swift Hugging Face 1.0.2](https://github.com/huggingface/swift-huggingface/releases/tag/1.0.2)
 for resumable snapshot downloads and the Hugging Face cache layout. The project
