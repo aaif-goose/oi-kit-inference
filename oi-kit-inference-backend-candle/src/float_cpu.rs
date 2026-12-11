@@ -83,35 +83,40 @@ pub(crate) fn binary16_projection(input: &Tensor, weight: &Tensor) -> Result<Ten
         candle_core::bail!("invalid FP16 projection feature width");
     }
     let values = |tensor: &Tensor| {
-        tensor
-            .to_dtype(DType::F16)?
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()
+        crate::quantized::read_tile::<f32>(&tensor.to_dtype(DType::F16)?.to_dtype(DType::F32)?)
     };
     let x = values(input)?;
-    let y = values(weight)?;
-    let length = rows.checked_mul(outputs).ok_or_else(|| {
-        candle_core::Error::Msg("FP16 projection output geometry overflows".into())
-    })?;
-    let mut projected = vec![0.; length];
-    projected
-        .par_iter_mut()
-        .enumerate()
-        .for_each(|(index, output)| {
-            let row = index / outputs;
-            let column = index % outputs;
-            let left = &x[row * width..(row + 1) * width];
-            let right = &y[column * width..(column + 1) * width];
-            let mut lanes = [0.; 8];
-            for (left, right) in left.chunks(8).zip(right.chunks(8)) {
-                for ((sum, &x), &y) in lanes.iter_mut().zip(left).zip(right) {
-                    *sum = oi_kit_inference_nn::arithmetic::binary16_mul_add(x, y, *sum);
+    let project = |weight: &Tensor| -> Result<Tensor> {
+        let outputs = weight.dim(0)?;
+        let y = values(weight)?;
+        let length = rows.checked_mul(outputs).ok_or_else(|| {
+            candle_core::Error::Msg("FP16 projection output geometry overflows".into())
+        })?;
+        let mut projected = vec![0.; length];
+        projected
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(index, output)| {
+                let row = index / outputs;
+                let column = index % outputs;
+                let left = &x[row * width..(row + 1) * width];
+                let right = &y[column * width..(column + 1) * width];
+                let mut lanes = [0.; 8];
+                for (left, right) in left.chunks(8).zip(right.chunks(8)) {
+                    for ((sum, &x), &y) in lanes.iter_mut().zip(left).zip(right) {
+                        *sum = oi_kit_inference_nn::arithmetic::binary16_mul_add(x, y, *sum);
+                    }
                 }
-            }
-            *output = sum4(std::array::from_fn(|i| lanes[i] + lanes[i + 4]));
-        });
-    Tensor::from_vec(projected, (rows, outputs), input.device())
+                *output = sum4(std::array::from_fn(|i| lanes[i] + lanes[i + 4]));
+            });
+        Tensor::from_vec(projected, (rows, outputs), input.device())
+    };
+    if input.device().is_cpu() {
+        return project(weight);
+    }
+    crate::quantized::project_row_tiles(input, outputs, width, |_, range| {
+        project(&weight.narrow(0, range.start, range.len())?)
+    })
 }
 
 /// Reduces a short FP32 row in four lanes before consuming the scalar tail.
@@ -128,7 +133,7 @@ pub(crate) fn sum_row(row: &[f32]) -> f32 {
 
 pub(crate) fn map_rows(input: &Tensor, op: impl Fn(&mut [f32]) + Sync + Send) -> Result<Tensor> {
     let width = input.dims().last().copied().unwrap_or(1);
-    let mut data = input.flatten_all()?.to_vec1::<f32>()?;
+    let mut data = crate::quantized::read_tile::<f32>(input)?;
     if width != 0 {
         data.par_chunks_mut(width).for_each(op);
     }
@@ -158,7 +163,7 @@ pub(crate) fn rotary(
         avx2_fma().then_some(|angle: f32| (angle.sin(), angle.cos())),
     )
     .collect();
-    let mut data = input.flatten_all()?.to_vec1::<f32>()?;
+    let mut data = crate::quantized::read_tile::<f32>(input)?;
     data.par_chunks_mut(width)
         .enumerate()
         .for_each(|(row, data)| {
