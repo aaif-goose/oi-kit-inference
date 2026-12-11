@@ -34,13 +34,6 @@ format, modality, and execution matrix.
 
 The workspace requires Rust 1.95.0 or newer.
 
-The registry dependency for the initial release is:
-
-```toml
-[dependencies]
-oi-kit-inference = "0.3"
-```
-
 For CLI installation, select the [registry instructions for your platform and backend](oi-kit-inference-cli/README.md#install-from-cratesio).
 To run a supported model from this workspace:
 
