@@ -75,10 +75,7 @@ impl InputTensorTransfer for CandlePromptTransfer {
                 .ok_or_else(|| {
                     BackendFailure::invalid_input("prepared input tensor byte extent overflow")
                 })?;
-            if value.packed.is_some()
-                || !self.source.placement().supports_local_text_extensions()
-                || !context.placement().supports_local_text_extensions()
-                || self.host_staging_capacity(bytes)? > staging_capacity_bytes
+            if value.packed.is_some() || self.host_staging_capacity(bytes)? > staging_capacity_bytes
             {
                 return Err(BackendFailure::invalid_input(
                     "prepared input tensor exceeds its admitted copy mechanism",

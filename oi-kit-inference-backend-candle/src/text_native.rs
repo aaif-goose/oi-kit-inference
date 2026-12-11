@@ -316,10 +316,7 @@ impl TextSessionNative<CandleContext> for CandleContext {
         context: &'a Self,
         domain: Option<oi_kit_inference_core::capture::CaptureTokenDomain<'a>>,
     ) -> Option<Self::LocalCollector<'a>> {
-        context
-            .placement()
-            .supports_local_text_extensions()
-            .then(|| crate::capture::CandleCapture::new(context, domain))
+        Some(crate::capture::CandleCapture::new(context, domain))
     }
 
     fn local_intervention(
@@ -329,16 +326,14 @@ impl TextSessionNative<CandleContext> for CandleContext {
         std::sync::Arc<dyn oi_kit_inference_core::intervention::InterventionEstimator>,
     )> {
         use oi_kit_inference_core::capture::SpeculativeCapturePrimitives;
-        self.placement().supports_local_text_extensions().then(|| {
-            (
-                CandleTextValues::intervention_mechanisms(),
-                CandleTextValues::intervention_estimator(),
-            )
-        })
+        Some((
+            CandleTextValues::intervention_mechanisms(),
+            CandleTextValues::intervention_estimator(),
+        ))
     }
 
     fn supports_host_refinement(&self) -> bool {
-        self.placement().supports_local_text_extensions()
+        true
     }
 
     fn host_refinement_canvas(ids: &[u32], context: &Self) -> Result<CandleTensor, BackendFailure> {

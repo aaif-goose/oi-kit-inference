@@ -685,7 +685,7 @@ impl ExactParameterMaterializer<Self> for CandleNeuralBackend {
     fn quantizer(
         context: &CandleContext,
     ) -> Result<Box<dyn BoundedQuantizationBackend + '_>, BackendFailure> {
-        if !context.placement().supports_local_text_extensions() {
+        if !context.placement().supports_word_matrix(2) {
             return Err(BackendFailure::unsupported(
                 "checkpoint quantization is unavailable on this placement",
             ));

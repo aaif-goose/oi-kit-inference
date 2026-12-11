@@ -56,9 +56,27 @@ fn l2_normalize(input: &CandleTensor, epsilon: f32, floor: bool) -> Result<Candl
 }
 
 impl CandleNeuralBackend {
-    pub(crate) const ACCELERATOR_OPERATORS: NeuralOperatorCapabilities =
+    pub(crate) const TEXT_OPERATORS: NeuralOperatorCapabilities =
         NeuralOperatorCapabilities::GELU_APPROXIMATE
             .union(NeuralOperatorCapabilities::SEGMENTED_ATTENTION)
+            .union(NeuralOperatorCapabilities::ATTENTION_SOFTCAP)
+            .union(NeuralOperatorCapabilities::ATTENTION_SINKS)
+            .union(NeuralOperatorCapabilities::INDEXED_ATTENTION)
+            .union(NeuralOperatorCapabilities::POOLED_ATTENTION)
+            .union(NeuralOperatorCapabilities::POOLED_POSITION_SELECTION)
+            .union(NeuralOperatorCapabilities::POOLED_MASK_GATHER)
+            .union(NeuralOperatorCapabilities::ROPE_WITH_FREQUENCIES)
+            .union(NeuralOperatorCapabilities::WEIGHTED_EMBEDDING)
+            .union(NeuralOperatorCapabilities::SOFTPLUS)
+            .union(NeuralOperatorCapabilities::L2_NORMALIZE)
+            .union(NeuralOperatorCapabilities::GATED_DELTA_SCAN)
+            .union(NeuralOperatorCapabilities::GROUPED_LINEAR)
+            .union(NeuralOperatorCapabilities::GELU_APPROXIMATE_F16)
+            .union(NeuralOperatorCapabilities::FUSED_F16_PROJECTION)
+            .union(NeuralOperatorCapabilities::CHANNEL_MAJOR_RMS)
+            .union(NeuralOperatorCapabilities::JOINT_GROUP_SELECTION)
+            .union(NeuralOperatorCapabilities::RELATIVE_ATTENTION)
+            .union(NeuralOperatorCapabilities::BLOCKED_LAYER_NORM)
             .union(NeuralOperatorCapabilities::MULTI_AXIS_ROTARY_EMBEDDINGS)
             .union(NeuralOperatorCapabilities::ZEROS_LIKE)
             .union(NeuralOperatorCapabilities::LOGICAL_OR)
@@ -86,44 +104,24 @@ impl CandleNeuralBackend {
             .union(NeuralOperatorCapabilities::CASCADED_RMS)
             .union(NeuralOperatorCapabilities::CASCADED_LAYER_NORM)
             .union(NeuralOperatorCapabilities::CONV2D)
-            .union(NeuralOperatorCapabilities::EQUAL_I32);
-
-    pub(crate) const LOCAL_OPERATORS: NeuralOperatorCapabilities = Self::ACCELERATOR_OPERATORS
-        .union(NeuralOperatorCapabilities::CHANNEL_MAJOR_RMS)
-        .union(NeuralOperatorCapabilities::JOINT_GROUP_SELECTION)
-        .union(NeuralOperatorCapabilities::RELATIVE_ATTENTION)
-        .union(NeuralOperatorCapabilities::INDEXED_ATTENTION)
-        .union(NeuralOperatorCapabilities::ATTENTION_SOFTCAP)
-        .union(NeuralOperatorCapabilities::ATTENTION_SINKS)
-        .union(NeuralOperatorCapabilities::GELU_APPROXIMATE_F16)
-        .union(NeuralOperatorCapabilities::FUSED_F16_PROJECTION)
-        .union(NeuralOperatorCapabilities::BLOCKED_LAYER_NORM)
-        .union(NeuralOperatorCapabilities::RECURRENT_F32_ROTARY)
-        .union(NeuralOperatorCapabilities::SOFTPLUS)
-        .union(NeuralOperatorCapabilities::L2_NORMALIZE)
-        .union(NeuralOperatorCapabilities::GATED_DELTA_SCAN)
-        .union(NeuralOperatorCapabilities::WEIGHTED_EMBEDDING)
-        .union(NeuralOperatorCapabilities::RANKED_TOPK)
-        .union(NeuralOperatorCapabilities::SCATTER_LAST_AXIS);
+            .union(NeuralOperatorCapabilities::EQUAL_I32)
+            .union(NeuralOperatorCapabilities::RECURRENT_F32_ROTARY)
+            .union(NeuralOperatorCapabilities::RANKED_TOPK)
+            .union(NeuralOperatorCapabilities::SCATTER_LAST_AXIS)
+            .union(NeuralOperatorCapabilities::SELECTIVE_STATE_SPACE_SCAN)
+            .union(NeuralOperatorCapabilities::GATED_GROUP_RMS_NORM);
 
     pub(crate) const REALTIME_OPERATORS: NeuralOperatorCapabilities =
         NeuralOperatorCapabilities::SIN_COS
             .union(NeuralOperatorCapabilities::HOST_RFFT)
             .union(NeuralOperatorCapabilities::RFFT)
             .union(NeuralOperatorCapabilities::IRFFT)
-            .union(NeuralOperatorCapabilities::REQUIRE_FINITE)
-            .union(NeuralOperatorCapabilities::SELECTIVE_STATE_SPACE_SCAN)
-            .union(NeuralOperatorCapabilities::GATED_GROUP_RMS_NORM);
+            .union(NeuralOperatorCapabilities::REQUIRE_FINITE);
 }
 
 impl NeuralBackend for CandleNeuralBackend {
-    const OPERATOR_CAPABILITIES: NeuralOperatorCapabilities = Self::LOCAL_OPERATORS
-        .union(Self::REALTIME_OPERATORS)
-        .union(NeuralOperatorCapabilities::GROUPED_LINEAR)
-        .union(NeuralOperatorCapabilities::POOLED_ATTENTION)
-        .union(NeuralOperatorCapabilities::POOLED_POSITION_SELECTION)
-        .union(NeuralOperatorCapabilities::POOLED_MASK_GATHER)
-        .union(NeuralOperatorCapabilities::ROPE_WITH_FREQUENCIES);
+    const OPERATOR_CAPABILITIES: NeuralOperatorCapabilities =
+        Self::TEXT_OPERATORS.union(Self::REALTIME_OPERATORS);
 
     type Tensor = CandleTensor;
     type Linear = CandleLinear;

@@ -158,9 +158,7 @@ pub(crate) fn supports_packed_matrix(
     supports_packed(ggml_type)
         && match placement {
             crate::CandlePlacement::Cpu | crate::CandlePlacement::Metal(_) => matches!(rank, 2 | 3),
-            crate::CandlePlacement::Cuda(_) => {
-                cfg!(feature = "cuda") && matches!(rank, 2 | 3) && native_block(ggml_type).is_some()
-            }
+            crate::CandlePlacement::Cuda(_) => cfg!(feature = "cuda") && matches!(rank, 2 | 3),
         }
 }
 
@@ -304,7 +302,7 @@ pub(crate) fn matrix_slot(
             ))
         }
         encoding @ (LinearFormat::NvFp4 | LinearFormat::E4M3BlockFp8(_))
-            if context.placement().supports_local_text_extensions() =>
+            if context.placement().supports_word_matrix(2) =>
         {
             let (width, dtype) = match encoding {
                 LinearFormat::NvFp4 if columns % 16 == 0 => (columns / 8, DType::U32),
