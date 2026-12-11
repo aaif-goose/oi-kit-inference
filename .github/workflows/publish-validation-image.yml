@@ -15,6 +15,11 @@ on:
       - "safemlx-internal-macros/**"
       - "validation/**"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Push the validation image to GHCR
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -75,6 +80,7 @@ jobs:
           driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Authenticate to GHCR
+        if: github.event_name == 'push' || inputs.publish
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -104,14 +110,14 @@ jobs:
           cache-from: type=gha,scope=cuda-validation-amd64-builder
           cache-to: type=gha,mode=max,scope=cuda-validation-amd64-builder
 
-      - name: Build and publish
+      - name: Build the validation image
         id: publish
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: validation/container/Dockerfile
           platforms: linux/amd64
-          push: true
+          push: ${{ github.event_name == 'push' || inputs.publish }}
           provenance: mode=max
           sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           cache-from: type=gha,scope=cuda-validation-amd64-builder
@@ -123,6 +129,7 @@ jobs:
             IMAGE_VERSION=${{ env.VERSION_TAG }}
 
       - name: Verify the published manifest
+        if: github.event_name == 'push' || inputs.publish
         shell: bash
         env:
           DIGEST: ${{ steps.publish.outputs.digest }}
