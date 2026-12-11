@@ -595,8 +595,10 @@ copy accounting. Growth in committed state and output consumes shared retained
 credit. Neutral tests cover continuation, tool-ID capacity, growth rejection and
 failure or cancellation retention. Native checkpoint-backed facade snapshot/fork parity is
 not established.
-Released-checkpoint evidence covers single-device execution. Retained public
-speech loading and the `oi-kit-inference audio realtime` command complete a released-weight, resident
+Released F32 and split GGUF Q4_0 match single-device PCM and codec IDs through
+drain on two MLX Metal Ring ranks with a tensor-partitioned backbone and
+replicated speech components. Retained public speech loading and the
+`oi-kit-inference audio realtime` command complete a released-weight, resident
 Metal conversation
 using NVIDIA's pinned sample: prompt prefill, 396 audio frames, agent text, RNNT
 transcription, speech publication and terminal codec drain. The output contains
