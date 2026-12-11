@@ -3,20 +3,7 @@
 use candle_core::{CpuStorage, DType, Result, Storage, Tensor};
 use rayon::prelude::*;
 
-thread_local! {
-    static SCALAR_PROJECTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// A cached causal append keeps decode reductions while evaluating several rows.
-/// Select the arithmetic on the invocation thread before dispatching Rayon work.
-pub(crate) fn scope_scalar_projections() -> oi_kit_inference_nn::ScalarProjectionScope {
-    let previous = SCALAR_PROJECTIONS.replace(true);
-    oi_kit_inference_nn::ScalarProjectionScope::new(move || SCALAR_PROJECTIONS.set(previous))
-}
-
-pub(crate) fn scalar_projections() -> bool {
-    SCALAR_PROJECTIONS.get()
-}
+use crate::matmul::scalar_projections;
 
 /// Match the ARM kernels compiled into the reference CPU target.
 pub(crate) const ARM_I8MM: bool = cfg!(all(target_arch = "aarch64", target_feature = "i8mm"));

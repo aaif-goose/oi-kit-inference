@@ -263,10 +263,11 @@ impl Tensor for CandleTensor {
     type Context = CandleContext;
 
     fn scope_scalar_projections(
-        context: &CandleContext,
+        _context: &CandleContext,
         rows: i32,
     ) -> Option<oi_kit_inference_nn::ScalarProjectionScope> {
-        (context.device.is_cpu() && rows > 1).then(crate::float_cpu::scope_scalar_projections)
+        // A single token can still feed several rows to a head-bank projection.
+        (rows > 0).then(crate::matmul::scope_scalar_projections)
     }
 
     fn shape(&self) -> &[i32] {
@@ -1774,13 +1775,12 @@ pub(crate) fn attention(
         if !ordinary_float(dtype) || keys.dtype() != dtype || values.dtype() != dtype {
             candle_core::bail!("attention requires matching floating tensor dtypes");
         }
-        // A CPU dot product or softmax can change reduction order with the key
+        // A dot product or softmax can change reduction order with the key
         // axis. In row-wise mode, reduce exactly the visible keys in cache order.
         let visible_ranges = if query_len > 1
             && query_len <= key_len
-            && queries.value.device().is_cpu()
-            && dtype == DType::F32
-            && crate::float_cpu::scalar_projections()
+            && (!queries.value.device().is_cpu() || dtype == DType::F32)
+            && crate::matmul::scalar_projections()
             && adjustments
                 .sinks
                 .is_none_or(|sinks| sinks.shape().len() == 1)
@@ -1829,13 +1829,11 @@ fn causal_visible_ranges(
             (0..rows).map(|row| 0..keys - rows + row + 1).collect(),
         )),
         AttentionMask::Tensor(mask)
-            if mask.value.dtype() == DType::U8
-                && mask.value.device().is_cpu()
-                && mask.value.dims() == [rows, keys] =>
+            if mask.value.dtype() == DType::U8 && mask.value.dims() == [rows, keys] =>
         {
-            let mask = mask.value.to_vec2::<u8>()?;
+            let mask = crate::quantized::read_tile::<u8>(&mask.value)?;
             Ok(mask
-                .iter()
+                .chunks_exact(keys)
                 .enumerate()
                 .map(|(row, values)| {
                     let end = keys - rows + row + 1;

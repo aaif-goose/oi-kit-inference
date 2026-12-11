@@ -6774,8 +6774,9 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
     /// Backend execution context, such as a stream or command queue.
     type Context: ?Sized;
 
-    /// Requests single-token reduction order for the projections and attention
-    /// products of a multi-row causal append. A backend may decline. The scope
+    /// Requests single-row reduction order for the projections and attention
+    /// products of a causal invocation. A token can feed multiple projection
+    /// rows through a head or group axis. A backend may decline. The scope
     /// selects operators for this invocation and does not own session state.
     fn scope_scalar_projections(
         _context: &Self::Context,
