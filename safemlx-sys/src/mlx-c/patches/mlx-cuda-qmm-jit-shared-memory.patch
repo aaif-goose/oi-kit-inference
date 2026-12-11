@@ -1,0 +1,22 @@
+diff --git a/mlx/backend/cuda/quantized/qmm/qmm_naive.cu b/mlx/backend/cuda/quantized/qmm/qmm_naive.cu
+--- a/mlx/backend/cuda/quantized/qmm/qmm_naive.cu
++++ b/mlx/backend/cuda/quantized/qmm/qmm_naive.cu
+@@ -97,9 +97,18 @@
+   size_t smem_bytes =
+       x.itemsize() * (cute::cosize(sA_layout) + cute::cosize(sB_layout));
+ 
++  // Wide scale groups can exceed CUDA's default per-block allocation.
++  auto kernel = mod.get_kernel(kernel_name, [&](CUfunction kernel) {
++    if (smem_bytes > 48 * 1024) {
++      CHECK_CUDA_ERROR(cuFuncSetAttribute(
++          kernel,
++          CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
++          static_cast<int>(smem_bytes)));
++    }
++  });
+   encoder.add_kernel_node_ex(
+-      mod.get_kernel(kernel_name),
++      kernel,
+       num_blocks,
+       block_dims,
+       {},
