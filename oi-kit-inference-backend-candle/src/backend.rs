@@ -185,6 +185,19 @@ impl NeuralBackend for CandleNeuralBackend {
                 return crate::metal_f32::softplus(&input.value.to_dtype(DType::F32)?, beta)?
                     .to_dtype(dtype);
             }
+            if !input.value.device().is_cpu() {
+                let scaled = input.value.to_dtype(DType::F32)?.affine(beta.into(), 0.)?;
+                let small = scaled.abs()?.neg()?.exp()?;
+                let log = small.affine(1., 1.)?.log()?;
+                // In the small tail the quadratic correction is near FP32
+                // rounding precision. Preserve the tail before adding one.
+                let log = scaled.lt(-16f32)?.where_cond(&small, &log)?;
+                let output = scaled
+                    .maximum(0f32)?
+                    .add(&log)?
+                    .affine(1. / f64::from(beta), 0.)?;
+                return output.to_dtype(dtype);
+            }
             crate::float_cpu::map_rows(&input.value.to_dtype(DType::F32)?, |row| {
                 for x in row {
                     let scaled = beta * *x;
