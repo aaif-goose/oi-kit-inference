@@ -58,7 +58,7 @@ impl OrderedCpuAttention {
     pub(super) fn new(mode: OrderedCpuMode, end: usize) -> Self {
         Self {
             mode,
-            scalar_projections: crate::float_cpu::scalar_projections(),
+            scalar_projections: crate::matmul::scalar_projections(),
             end,
             ..Default::default()
         }

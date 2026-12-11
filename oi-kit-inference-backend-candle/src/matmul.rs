@@ -5,6 +5,20 @@ use half::bf16;
 use oi_kit_inference_nn::arithmetic::{bf16_row_block_ends, Bf16DotGeometry};
 use rayon::prelude::*;
 
+thread_local! {
+    static SCALAR_PROJECTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keep single-token reduction order for the current multi-row invocation.
+pub(crate) fn scope_scalar_projections() -> oi_kit_inference_nn::ScalarProjectionScope {
+    let previous = SCALAR_PROJECTIONS.replace(true);
+    oi_kit_inference_nn::ScalarProjectionScope::new(move || SCALAR_PROJECTIONS.set(previous))
+}
+
+pub(crate) fn scalar_projections() -> bool {
+    SCALAR_PROJECTIONS.get()
+}
+
 pub(crate) fn project(input: &Tensor, weights: &Tensor) -> Result<Tensor> {
     // ARM FP32 projections retain the reduction order across dense layers.
     if crate::float_cpu::applies(input) && crate::float_cpu::applies(weights) {
@@ -42,14 +56,14 @@ pub(crate) fn native_matrix_product(
     lhs.broadcast_matmul(&rhs)
 }
 
-/// Keep the native GEMV dispatch for each CPU decode row. Ordered kernels
+/// Keep the native GEMV dispatch for each decode row. Ordered kernels
 /// implement the same reduction directly across a batch.
 pub(crate) fn project_native_rows(
     input: &Tensor,
     outputs: usize,
     project: impl Fn(&Tensor) -> Result<Tensor>,
 ) -> Result<Tensor> {
-    if input.device().is_cpu() && crate::float_cpu::scalar_projections() {
+    if scalar_projections() {
         let width = input.dim(candle_core::D::Minus1)?;
         if width != 0 && input.elem_count() > width {
             let rows = input.elem_count() / width;
@@ -197,7 +211,11 @@ fn bf16_product(
         .map(|value| (value, 0));
     }
     let geometry = Bf16DotGeometry {
-        rows: *rows as u64,
+        rows: if lhs.device().is_metal() && scalar_projections() {
+            1
+        } else {
+            *rows as u64
+        },
         width: *width as u64,
         columns: batched_columns.unwrap_or(columns) as u64,
     };

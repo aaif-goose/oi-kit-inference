@@ -415,17 +415,7 @@ impl PackedMatrix {
             let input = input.value.to_dtype(DType::F32)?.contiguous()?;
             self.check_weight(weight, input.device())?;
             let output = if let Some(weights) = self.cuda_weights(weight) {
-                let rows = input.elem_count() / self.columns;
-                let mut shape = input.dims().to_vec();
-                *shape.last_mut().expect("projection has a feature axis") = self.rows;
-                if rows == 0 {
-                    NativeTensor::zeros(shape, DType::F32, input.device())?
-                } else {
-                    input
-                        .reshape((rows, self.columns))?
-                        .apply_op1_no_bwd(weights)?
-                        .reshape(shape)?
-                }
+                cuda_quantized_product(&input, weights, self.rows, self.columns)?
             } else {
                 self.project_native(&input, &weight.value, matrix_tiles)?
             }
@@ -477,7 +467,7 @@ impl PackedMatrix {
                 self.ggml_type,
                 self.columns,
                 self.rows,
-                matrix_tiles,
+                matrix_tiles && !crate::matmul::scalar_projections(),
             );
         }
 
@@ -497,7 +487,7 @@ impl PackedMatrix {
                     self.row_bytes,
                     input.device(),
                 )?;
-                let output = flat.apply_op1_no_bwd(&native);
+                let output = cuda_quantized_product(flat, &native, rows.len(), self.columns);
                 if let Err(error) = CandleContext::synchronize_device(input.device()) {
                     CandleContext::quarantine_device(
                         input.device(),
@@ -538,7 +528,7 @@ impl PackedMatrix {
             GgmlType::Q6K => arm_k || crate::float_cpu::avx2_fma(),
             _ => false,
         };
-        let scalar = crate::float_cpu::scalar_projections();
+        let scalar = crate::matmul::scalar_projections();
         if ordered_dot {
             return self.packed_matmul(input, weight, matrix_tiles && !scalar);
         }
@@ -739,4 +729,24 @@ impl PackedMatrix {
         }
         CandleTensor::wrap(NativeTensor::from_vec(output, shape, &context.device))
     }
+}
+
+fn cuda_quantized_product(
+    input: &NativeTensor,
+    weights: &QTensor,
+    outputs: usize,
+    columns: usize,
+) -> candle_core::Result<NativeTensor> {
+    crate::matmul::project_native_rows(input, outputs, |input| {
+        let rows = input.elem_count() / columns;
+        let mut shape = input.dims().to_vec();
+        *shape.last_mut().expect("projection has a feature axis") = outputs;
+        if rows == 0 {
+            return NativeTensor::zeros(shape, DType::F32, input.device());
+        }
+        input
+            .reshape((rows, columns))?
+            .apply_op1_no_bwd(weights)?
+            .reshape(shape)
+    })
 }

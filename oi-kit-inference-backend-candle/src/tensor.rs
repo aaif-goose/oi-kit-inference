@@ -263,10 +263,10 @@ impl Tensor for CandleTensor {
     type Context = CandleContext;
 
     fn scope_scalar_projections(
-        context: &CandleContext,
+        _context: &CandleContext,
         rows: i32,
     ) -> Option<oi_kit_inference_nn::ScalarProjectionScope> {
-        (context.device.is_cpu() && rows > 1).then(crate::float_cpu::scope_scalar_projections)
+        (rows > 1).then(crate::matmul::scope_scalar_projections)
     }
 
     fn shape(&self) -> &[i32] {

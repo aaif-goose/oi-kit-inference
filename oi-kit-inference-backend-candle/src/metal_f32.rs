@@ -214,7 +214,11 @@ fn product(lhs: &Tensor, rhs: &Tensor, transpose_rhs: bool, value_product: bool)
         *width,
         columns,
         usize::from(!transpose_rhs),
-        if value_product && *rows >= 4 { 4 } else { 16 },
+        if value_product && *rows >= 4 && !crate::matmul::scalar_projections() {
+            4
+        } else {
+            16
+        },
         usize::from(!transpose_rhs),
         heads,
         lb,
