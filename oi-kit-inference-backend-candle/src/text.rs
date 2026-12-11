@@ -91,8 +91,8 @@ impl CandlePreparation {
 
     pub(crate) fn media_features(&self) -> oi_kit_inference_core::MediaFeatureAvailability {
         oi_kit_inference_core::MediaFeatureAvailability {
-            image: self.0.supports_local_text_extensions() && cfg!(feature = "image"),
-            audio: self.0.supports_local_text_extensions() && cfg!(feature = "audio"),
+            image: cfg!(feature = "image"),
+            audio: cfg!(feature = "audio"),
         }
     }
 
@@ -100,10 +100,8 @@ impl CandlePreparation {
         use oi_kit_inference_nn::NeuralBackend;
         if self.0.is_cpu() {
             CandleNeuralBackend::OPERATOR_CAPABILITIES
-        } else if self.0.is_metal() {
-            CandleNeuralBackend::LOCAL_OPERATORS
         } else {
-            CandleNeuralBackend::ACCELERATOR_OPERATORS
+            CandleNeuralBackend::TEXT_OPERATORS
         }
     }
 
@@ -130,11 +128,7 @@ impl CandlePreparation {
 impl CandlePreparation {
     fn grouped_operations(&self) -> &'static [oi_kit_inference_nn::GroupedOperationRequirement] {
         use oi_kit_inference_nn::GroupedOperationRequirement::{GatedProduct, Linear, Relu2};
-        if self.0.supports_local_text_extensions() {
-            &[GatedProduct, Linear, Relu2]
-        } else {
-            &[GatedProduct]
-        }
+        &[GatedProduct, Linear, Relu2]
     }
 }
 
@@ -233,10 +227,9 @@ impl ReplicatedTextMechanismSupport for CandlePreparation {
                 SourceTensorEncoding::Safetensors(StoredDtype::F8E4M3 | StoredDtype::U8)
                 | SourceTensorEncoding::RecipeOutput(StoredDtype::F8E4M3 | StoredDtype::U8),
                 LinearFormat::E4M3BlockFp8(_),
-            ) => {
-                self.0.supports_local_text_extensions()
-                    && matches!(descriptor.logical_shape().len(), 2 | 3)
-            }
+            ) => self
+                .0
+                .supports_word_matrix(descriptor.logical_shape().len()),
             (
                 SourceTensorEncoding::Gguf {
                     ggml_type: GgmlType::MxFp4,
@@ -259,8 +252,7 @@ impl ReplicatedTextMechanismSupport for CandlePreparation {
                 matches!(
                     ggml_type,
                     GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::I32
-                ) || (self.0.supports_local_text_extensions()
-                    && oi_kit_inference_gguf::BlockDecoder::new(*ggml_type, *endian).is_ok())
+                ) || oi_kit_inference_gguf::BlockDecoder::new(*ggml_type, *endian).is_ok()
             }
             (
                 SourceTensorEncoding::Gguf { ggml_type, endian },
@@ -311,8 +303,8 @@ impl ReplicatedTextMechanismSupport for CandlePreparation {
         &self,
         descriptor: &oi_kit_inference_checkpoint::lowering::WeightLoweringDescriptor,
     ) -> bool {
-        self.0.supports_local_text_extensions()
-            && matches!(descriptor.logical_shape().len(), 2 | 3)
+        self.0
+            .supports_word_matrix(descriptor.logical_shape().len())
             && cfg!(target_endian = "little")
             && descriptor.supports_word_transform()
             && descriptor
@@ -391,10 +383,10 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
 
     fn preparation_capabilities(&self) -> oi_kit_inference_core::PreparationMechanismCapabilities {
         let media = self.media_features();
-        let word_conversion = self.0.supports_local_text_extensions();
+        let word_conversion = self.0.supports_word_matrix(2);
         let mut facts = oi_kit_inference_core::PreparationMechanismCapabilities::new(true, true)
             .with_safetensors_quantization(word_conversion, word_conversion)
-            .with_gguf_quantized_loading(self.0.is_cpu() || self.0.is_metal())
+            .with_gguf_quantized_loading(word_conversion)
             .with_input_modalities(oi_kit_inference_core::InputModalities {
                 image: media.image,
                 video: media.image,
@@ -405,13 +397,11 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
         facts.eager_layer_workspace = self.0.is_cpu();
         facts.serial_indexed_rows = self.0.supports_local_text_extensions();
         use oi_kit_inference_core::recurrent::GatedDeltaScanWorkspace;
-        facts.gated_delta_scan = if self.0.is_cpu() {
-            Some(GatedDeltaScanWorkspace::Eager)
-        } else if self.0.is_metal() {
-            Some(GatedDeltaScanWorkspace::Packed)
+        facts.gated_delta_scan = Some(if self.0.is_metal() {
+            GatedDeltaScanWorkspace::Packed
         } else {
-            None
-        };
+            GatedDeltaScanWorkspace::Eager
+        });
         facts
     }
 
@@ -436,19 +426,15 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
 
     fn observation_mechanisms(&self) -> oi_kit_inference_core::ObservationMechanisms {
         oi_kit_inference_core::ObservationMechanisms {
-            activation_tensors: self.0.supports_local_text_extensions(),
-            routing_tensors: self.0.supports_local_text_extensions(),
-            routed_unit_tensors: self.0.supports_local_text_extensions(),
-            floating_to_f32: self.0.supports_local_text_extensions(),
+            activation_tensors: true,
+            routing_tensors: true,
+            routed_unit_tensors: true,
+            floating_to_f32: true,
         }
     }
 
     fn capture_capabilities(&self) -> oi_kit_inference_core::capture::CaptureCapabilities {
-        if self.0.supports_local_text_extensions() {
-            crate::capture::capabilities()
-        } else {
-            Default::default()
-        }
+        crate::capture::capabilities()
     }
 
     fn processor_capabilities(&self) -> oi_kit_inference_core::media::MediaPrimitiveCapabilities {
@@ -483,9 +469,6 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
                 ProcessorPrimitive::AudioLogarithm,
             ]);
         }
-        if media.is_empty() {
-            return MediaPrimitiveCapabilities::new([], [], [], [], 0);
-        }
         let prepared = media
             .iter()
             .copied()
@@ -517,6 +500,8 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
         let mechanisms = [
             M::TensorOperations,
             M::NeuralOperations,
+            M::GroupedNeuralOperations,
+            M::HyperNeuralOperations,
             M::PayloadMaterialization,
             M::LogitsProcessing,
             M::Sampling,
@@ -535,18 +520,7 @@ impl oi_kit_inference_core::preparation::NativePreparation for CandlePreparation
         oi_kit_inference_core::speculative::SpeculativeMechanismCapabilities::new(
             mechanisms
                 .into_iter()
-                .filter(|_| self.0.supports_local_text_extensions())
-                .chain(
-                    self.0
-                        .is_cpu()
-                        .then_some([
-                            M::SameDeviceAttentionBorrow,
-                            M::GroupedNeuralOperations,
-                            M::HyperNeuralOperations,
-                        ])
-                        .into_iter()
-                        .flatten(),
-                ),
+                .chain(self.0.is_cpu().then_some(M::SameDeviceAttentionBorrow)),
         )
     }
 

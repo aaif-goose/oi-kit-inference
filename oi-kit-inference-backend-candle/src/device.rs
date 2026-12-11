@@ -80,7 +80,7 @@ impl CandlePlacement {
     }
 
     pub(crate) const fn supports_word_matrix(self, rank: usize) -> bool {
-        rank == 2 || (rank == 3 && self.supports_local_text_extensions())
+        matches!(rank, 2 | 3)
     }
 
     pub(crate) const fn supports_local_text_extensions(self) -> bool {

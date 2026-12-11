@@ -68,14 +68,9 @@ fn workspace(
 
 impl NativeRowLookupSupport for CandleRowLookupSupport {
     fn row_storage(&self) -> Option<AddressableStorageCapabilities> {
-        self.0
-            .supports_local_text_extensions()
-            .then_some(AddressableStorageCapabilities::new(
-                true,
-                true,
-                true,
-                usize::MAX as u64,
-            ))
+        CandlePlacement::from_plan(&self.0.device_plan())
+            .ok()
+            .map(|_| AddressableStorageCapabilities::new(true, true, true, usize::MAX as u64))
     }
 
     fn row_workspace(

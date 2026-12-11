@@ -33,21 +33,6 @@ impl CandleBackendFactory {
         self
     }
 
-    fn draft_placement(
-        &self,
-        device: &DevicePlan,
-    ) -> Result<CandlePlacement, AutomaticPlanningError> {
-        let draft = CandlePlacement::from_plan(device)?;
-        if !self.placement.supports_local_text_extensions()
-            || !draft.supports_local_text_extensions()
-        {
-            return Err(AutomaticPlanningError::Unsupported {
-                reason: "Candle external drafting requires CPU or Metal devices".into(),
-            });
-        }
-        Ok(draft)
-    }
-
     /// Opens the configured device for the shared prepared loader.
     pub fn open(self) -> Result<CandleContext, BackendFailure> {
         CandleContext::open(&self.placement.device_plan())
@@ -113,7 +98,7 @@ impl PlanMechanismFacts for CandleBackendFactory {
         &self,
         device: &DevicePlan,
     ) -> Result<CandlePreparation, AutomaticPlanningError> {
-        Ok(CandlePreparation::new(self.draft_placement(device)?))
+        Ok(CandlePreparation::new(CandlePlacement::from_plan(device)?))
     }
 
     fn residency_diagnostics(&self) -> ResidencyDiagnostics {
@@ -221,7 +206,7 @@ impl oi_kit_inference_core::automatic::ExecutionPlanNativeFactory for CandleBack
             .check_healthy()
             .map_err(|error| AutomaticPlanningError::backend("open_candle_draft", error))?;
         let device = self.placement.device_plan();
-        let draft = self.draft_placement(placement.execution_device(&device))?;
+        let draft = CandlePlacement::from_plan(placement.execution_device(&device))?;
         let context = match placement {
             DraftPlacementPlan::Target => target.clone(),
             DraftPlacementPlan::Device { .. } => CandleContext::open(&draft.device_plan())
