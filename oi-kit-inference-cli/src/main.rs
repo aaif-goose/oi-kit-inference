@@ -2446,10 +2446,10 @@ where
             Some(inspection) => inspection,
             None => oi_kit_inference_architectures::configuration::inspect_artifact(model_path)?,
         };
-        let available = inspection
-            .architecture_plan()
-            .prediction_target_projection()?
-            .is_some();
+        let available =
+            oi_kit_inference_architectures::model_inspection::artifact_embedded_prediction_capacity(
+                &inspection,
+            )? > 0;
         retained_automatic_inspection = Some(inspection);
         available
     } else {

@@ -463,19 +463,7 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
 ) -> ModelInspectionOutcome {
     let descriptor = inspection.architecture_plan().architecture_descriptor();
     let capabilities = architecture_capabilities(&inspection).and_then(|capabilities| {
-        let capacity = inspection
-            .architecture_plan()
-            .prediction_target_projection_ref()
-            .map_err(|error| PreparationSelectionError::PredictionProjection(error.into()))?
-            .map(|(_, extension)| {
-                crate::prediction_extension::embedded_prediction_capacity(extension)
-            })
-            .transpose()
-            .map_err(|error| PreparationSelectionError::PredictionProjection(error.into()))?
-            .map_or(
-                capabilities.embedded_draft_layers().unwrap_or(0),
-                |capacity| capacity.get(),
-            );
+        let capacity = prediction_capacity(&inspection, &capabilities)?;
         Ok((capabilities, capacity))
     });
     let (capabilities, embedded_capacity) = match capabilities {
@@ -753,6 +741,33 @@ fn submitted_format(path: &Path) -> ArtifactFormat {
         ArtifactFormat::Gguf
     } else {
         ArtifactFormat::SafeTensors
+    }
+}
+
+/// Reports the embedded prediction depth declared by an admitted artifact.
+pub fn artifact_embedded_prediction_capacity(
+    inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
+) -> Result<usize, PreparationSelectionError> {
+    let capabilities = architecture_capabilities(inspection)?;
+    prediction_capacity(inspection, &capabilities)
+}
+
+fn prediction_capacity(
+    inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
+    capabilities: &ArchitectureCapabilities,
+) -> Result<usize, PreparationSelectionError> {
+    let projection = inspection
+        .architecture_plan()
+        .prediction_target_projection_ref()
+        .map_err(|error| PreparationSelectionError::PredictionProjection(error.into()))?;
+    if let Some((_, extension)) = projection {
+        Ok(
+            crate::prediction_extension::embedded_prediction_capacity(extension)
+                .map_err(|error| PreparationSelectionError::PredictionProjection(error.into()))?
+                .get(),
+        )
+    } else {
+        Ok(capabilities.embedded_draft_layers().unwrap_or(0))
     }
 }
 

@@ -184,9 +184,10 @@ Run the reference command on a suitable reference host using Transformers revisi
 for comparison. Use the same pinned checkpoint revision on both hosts. The probe also accepts
 `--teacher-forced-ids` and a residency-plan JSON. Replace the sample IDs with checkpoint-valid
 prompt IDs, including a prompt crossing the QSA selection budget for released validation.
-The MTP reference is the pinned SGLang implementation below. CLI MTP setup has these limits:
-manual `--no-auto` detection uses a projection hook that excludes retained Flash-Next construction, and a GGUF target's matching
-SafeTensors prediction companion has no CLI flag; the public execution plan supports it.
+The MTP reference is the pinned SGLang implementation below. Both automatic and
+manual CLI planning use the admitted artifact's prediction capacity to enable
+embedded SafeTensors MTP. For a GGUF target with a separate SafeTensors prediction
+companion, set the prediction source in the public execution plan.
 
 ## Candle CPU GGUF embedding precision
 

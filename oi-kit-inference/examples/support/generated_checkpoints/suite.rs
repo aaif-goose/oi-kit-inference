@@ -2140,7 +2140,19 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
     if fixture.family == "diffusion_gemma" {
         return Ok(());
     }
-    if matches!(fixture.encoding, Encoding::FlashNextMlx(edition) if edition.mtp()) {
+    let flash_next_mtp =
+        matches!(fixture.encoding, Encoding::FlashNextMlx(edition) if edition.mtp())
+            || matches!(recipe, "flash-next-bf16" | "flash-next-fp8");
+    if flash_next_mtp {
+        let inspection = oi_kit_inference_architectures::configuration::inspect_artifact(
+            &fixture.checkpoint,
+        )?;
+        ensure!(
+            oi_kit_inference_architectures::model_inspection::artifact_embedded_prediction_capacity(
+                &inspection
+            )? > 0,
+            "Flash Next checkpoint did not advertise its embedded MTP"
+        );
         speculative::compare_embedded(&fixture.checkpoint, 1)?;
     }
     if matches!(
@@ -2153,8 +2165,6 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
             | "deepseek-v4-pro-unsloth"
             | "deepseek-v4-pro-base"
             | "deepseek-v4-pro-0813"
-            | "flash-next-bf16"
-            | "flash-next-fp8"
             | "inkling-small-text-bf16"
     ) {
         let max_draft_tokens =
