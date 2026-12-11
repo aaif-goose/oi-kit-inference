@@ -190,6 +190,7 @@ pub(crate) fn partition_unit_observations(
         geometry.hidden_size() as usize,
         geometry.streams() as usize,
     );
+    let draft_axes = crate::discovery::sequence_axes("hidden", geometry.hidden_size() as usize);
     let group =
         oi_kit_inference_runtime::ExecutionGroupId::new(crate::decoder::TARGET_EXECUTION_GROUP)
             .map_err(|error| error.to_string())?;
@@ -213,6 +214,23 @@ pub(crate) fn partition_unit_observations(
                 unit,
                 path,
             });
+        }
+        if matches!(specification, UnitSpec::Decoder { .. }) {
+            let path = super::draft_capture_path(specification.layer());
+            if let Some(point) = descriptor.observations.get(&path) {
+                if point.axes.as_ref() != Some(&draft_axes)
+                    || point.value_type != oi_kit_inference_core::ObservationValueType::Tensor
+                {
+                    return Err(format!(
+                        "draft capture {path} differs from retained hidden geometry"
+                    ));
+                }
+                points.push(crate::partitioned_execution::PartitionedUnitObservation {
+                    group: group.clone(),
+                    unit,
+                    path,
+                });
+            }
         }
     }
     Ok(points)

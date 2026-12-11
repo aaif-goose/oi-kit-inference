@@ -862,6 +862,7 @@ impl PreparedTextSessionFacts {
     ) -> BoundTextSession<S, I, N, P> {
         BoundTextSession {
             prediction_workers: None,
+            external_target: Default::default(),
             session,
             ingress,
             native,

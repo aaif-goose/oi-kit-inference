@@ -306,13 +306,38 @@ trait ErasureIngress<A, B: NeuralBackend, S, M: TextErasureTypes, Model> {
     }
 }
 
-impl<A, B: NeuralBackend, S, M: TextErasureTypes, Model> ErasureIngress<A, B, S, M, Model> for () {
+impl<A, B, S, M, R, D, N, P>
+    ErasureIngress<A, B, S, M, BoundTextSession<ReplicatedTextSession<A, B, R, D>, Self, N, P>>
+    for ()
+where
+    M: TextErasureTypes<Tensor = B::Tensor, Context = B::Executor>,
+    B: SubmissionBackend<
+            Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as Tensor>::Context,
+        > + 'static,
+    S: RuntimeState<B> + 'static,
+    A: crate::ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error> + 'static,
+    R: crate::ReplicatedTextSessionMechanisms<A, B, State = S> + 'static,
+    R::PolicyError: std::error::Error + Send + Sync + 'static,
+    R::Error: std::error::Error + Send + Sync + 'static,
+    D: ReplicatedTextExecutionStrategy<A, B, S, R::ResidentPolicy, R::BoundedPolicy>
+        + TextBankTelemetry<B, BankOf<N>>
+        + 'static,
+    N: TextErasureResources<Types = M> + 'static,
+    P: 'static,
+    M::PredictionState: super::text_invocation::TextPredictionLane<S, Error = M::Error>,
+{
     fn token_ids(
         &self,
         input: TextPromptView<'_, M::InputTensor>,
         context: &M::Context,
     ) -> Result<Vec<u32>, M::Error> {
         super::erased_text::text_token_ids::<M>(input, context)
+    }
+
+    fn external_prediction(
+        model: &mut BoundTextSession<ReplicatedTextSession<A, B, R, D>, Self, N, P>,
+    ) -> Option<&mut dyn ErasedExternalPredictionExecutable<M>> {
+        A::supports_external_text_assistant().then_some(model)
     }
 }
 
@@ -634,19 +659,41 @@ fn parameter_bank_report<N: TextInvocationResources>(
     }
 }
 
-impl<A, B, S, R, D, N, P, M> ErasedExternalPredictionExecutable<M>
-    for BoundTextSession<
-        ReplicatedTextSession<A, B, R, D>,
-        CompositeSessionIngress<A::AdmissionConfig>,
-        N,
-        P,
-    >
+trait ExternalPrompt<M: TextExecutableTypes> {
+    fn decode_external_target(
+        &mut self,
+        input: TextPromptView<'_, M::InputTensor>,
+        cache: &mut M::PredictionState,
+    ) -> Result<M::Tensor, M::Error>;
+
+    fn capture_external_prediction_target(
+        &mut self,
+        input: Result<TextPromptView<'_, M::InputTensor>, M::Error>,
+        pass: crate::ExpertPass,
+        request: &crate::speculative::ExternalPredictionCaptureRequest,
+        cache: &mut M::PredictionState,
+    ) -> Result<
+        (
+            M::Tensor,
+            crate::speculative::ExternalPredictionTargetCapture<M::Tensor>,
+        ),
+        M::Error,
+    >;
+
+    fn apply_external_prediction_target_operation(
+        &mut self,
+        operation: crate::speculative::ExternalPredictionTargetOperation<'_, M::Tensor>,
+    ) -> Result<M::Tensor, M::Error>;
+}
+
+impl<A, B, S, R, D, I, N, P, M> ErasedExternalPredictionExecutable<M>
+    for BoundTextSession<ReplicatedTextSession<A, B, R, D>, I, N, P>
 where
     B: SubmissionBackend<
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as Tensor>::Context,
         > + 'static,
     S: RuntimeState<B> + 'static,
-    A: CompositeArchitecture<B, S, Error = oi_kit_inference_nn::Error>,
+    A: LayeredArchitecture<B, S, Error = oi_kit_inference_nn::Error> + 'static,
     R: crate::ReplicatedTextSessionMechanisms<A, B, State = S> + 'static,
     R::PolicyError: std::error::Error + Send + Sync + 'static,
     R::Error: std::error::Error + Send + Sync + 'static,
@@ -655,7 +702,9 @@ where
         + 'static,
     M: TextErasureTypes<Tensor = B::Tensor, Context = B::Executor>,
     N: TextErasureResources<Types = M> + 'static,
+    I: 'static,
     P: 'static,
+    Self: ExternalPrompt<M>,
     M::PredictionState: super::text_invocation::TextPredictionLane<S, Error = M::Error>,
 {
     fn continuation_memory_observation(
@@ -704,7 +753,7 @@ where
     }
 
     fn target_placements(&mut self) -> &mut crate::speculative::ExternalTargetPlacements {
-        &mut self.ingress.external_target
+        &mut self.external_target
     }
 
     fn trim_parameter_conversions(
@@ -729,6 +778,160 @@ where
             .map_err(|error| BackendFailure::from(error).into())
     }
 
+    fn decode_external_target(
+        &mut self,
+        input: TextPromptView<'_, M::InputTensor>,
+        cache: &mut M::PredictionState,
+    ) -> Result<M::Tensor, M::Error> {
+        ExternalPrompt::<M>::decode_external_target(self, input, cache)
+    }
+
+    fn capture_external_prediction_target(
+        &mut self,
+        input: Result<TextPromptView<'_, M::InputTensor>, M::Error>,
+        pass: crate::ExpertPass,
+        request: &crate::speculative::ExternalPredictionCaptureRequest,
+        cache: &mut M::PredictionState,
+    ) -> Result<
+        (
+            M::Tensor,
+            crate::speculative::ExternalPredictionTargetCapture<M::Tensor>,
+        ),
+        M::Error,
+    > {
+        ExternalPrompt::<M>::capture_external_prediction_target(self, input, pass, request, cache)
+    }
+
+    fn apply_external_prediction_target_operation(
+        &mut self,
+        operation: crate::speculative::ExternalPredictionTargetOperation<'_, M::Tensor>,
+    ) -> Result<M::Tensor, M::Error> {
+        ExternalPrompt::<M>::apply_external_prediction_target_operation(self, operation)
+    }
+}
+
+impl<A, B, S, R, D, N, P, M> ExternalPrompt<M>
+    for BoundTextSession<ReplicatedTextSession<A, B, R, D>, (), N, P>
+where
+    B: SubmissionBackend<
+            Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as Tensor>::Context,
+        > + 'static,
+    S: RuntimeState<B> + 'static,
+    A: crate::ReplicatedTextArchitecture<B, S, Error = oi_kit_inference_nn::Error> + 'static,
+    R: crate::ReplicatedTextSessionMechanisms<A, B, State = S> + 'static,
+    R::PolicyError: std::error::Error + Send + Sync + 'static,
+    R::Error: std::error::Error + Send + Sync + 'static,
+    D: ReplicatedTextExecutionStrategy<A, B, S, R::ResidentPolicy, R::BoundedPolicy>
+        + TextBankTelemetry<B, BankOf<N>>
+        + 'static,
+    M: TextErasureTypes<Tensor = B::Tensor, Context = B::Executor>,
+    N: TextErasureResources<Types = M> + 'static,
+    P: 'static,
+    M::PredictionState: super::text_invocation::TextPredictionLane<S, Error = M::Error>,
+{
+    fn decode_external_target(
+        &mut self,
+        input: TextPromptView<'_, M::InputTensor>,
+        cache: &mut M::PredictionState,
+    ) -> Result<M::Tensor, M::Error> {
+        use super::text_invocation::{text_tokens, TextPredictionLane};
+        let context = self.native.context();
+        let tokens = text_tokens::<M>(input, context)?;
+        let mut lane = cache.take_state()?;
+        let result = self.session.with_prediction_target_state(
+            &mut lane,
+            context,
+            |session| {
+                session
+                    .decode_input(A::text_input(&tokens, None), context)
+                    .map_err(|error| BackendFailure::from(error).into())
+            },
+            |error| BackendFailure::from(error).into(),
+        );
+        cache.restore_state(lane);
+        result
+    }
+
+    fn capture_external_prediction_target(
+        &mut self,
+        input: Result<TextPromptView<'_, M::InputTensor>, M::Error>,
+        pass: crate::ExpertPass,
+        request: &crate::speculative::ExternalPredictionCaptureRequest,
+        cache: &mut M::PredictionState,
+    ) -> Result<
+        (
+            M::Tensor,
+            crate::speculative::ExternalPredictionTargetCapture<M::Tensor>,
+        ),
+        M::Error,
+    > {
+        use super::text_invocation::{text_tokens, TextPredictionLane};
+        let context = self.native.context();
+        let tokens = input.and_then(|input| text_tokens::<M>(input, context));
+        let tokens = match tokens {
+            Ok(ref tokens) => Ok(tokens),
+            Err(error) => Err(error.into()),
+        };
+        let mut lane = cache.take_state()?;
+        let result = self.session.with_prediction_target_state(
+            &mut lane,
+            context,
+            |session| {
+                session
+                    .capture_external_text(
+                        tokens,
+                        pass,
+                        request,
+                        &mut self.external_target,
+                        context,
+                    )
+                    .map_err(|error| BackendFailure::from(error).into())
+            },
+            |error| BackendFailure::from(error).into(),
+        );
+        cache.restore_state(lane);
+        result
+    }
+
+    fn apply_external_prediction_target_operation(
+        &mut self,
+        operation: crate::speculative::ExternalPredictionTargetOperation<'_, M::Tensor>,
+    ) -> Result<M::Tensor, M::Error> {
+        let assembly = self
+            .external_target
+            .operation(operation.kind(), operation.input().shape());
+        self.session
+            .apply_prediction_target_operation(
+                crate::speculative::ExternalTextOperation::new(operation, assembly),
+                self.native.context(),
+            )
+            .map_err(|error| BackendFailure::from(error).into())
+    }
+}
+impl<A, B, S, R, D, N, P, M> ExternalPrompt<M>
+    for BoundTextSession<
+        ReplicatedTextSession<A, B, R, D>,
+        CompositeSessionIngress<A::AdmissionConfig>,
+        N,
+        P,
+    >
+where
+    B: SubmissionBackend<
+            Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as Tensor>::Context,
+        > + 'static,
+    S: RuntimeState<B> + 'static,
+    A: CompositeArchitecture<B, S, Error = oi_kit_inference_nn::Error>,
+    R: crate::ReplicatedTextSessionMechanisms<A, B, State = S> + 'static,
+    R::PolicyError: std::error::Error + Send + Sync + 'static,
+    R::Error: std::error::Error + Send + Sync + 'static,
+    D: ReplicatedTextExecutionStrategy<A, B, S, R::ResidentPolicy, R::BoundedPolicy>
+        + TextBankTelemetry<B, BankOf<N>>
+        + 'static,
+    M: TextErasureTypes<Tensor = B::Tensor, Context = B::Executor>,
+    N: TextErasureResources<Types = M> + 'static,
+    P: 'static,
+    M::PredictionState: super::text_invocation::TextPredictionLane<S, Error = M::Error>,
+{
     fn decode_external_target(
         &mut self,
         input: TextPromptView<'_, M::InputTensor>,
@@ -784,7 +987,7 @@ where
         });
         let mut lane = cache.take_state()?;
         let context = self.native.context();
-        let placements = &mut self.ingress.external_target;
+        let placements = &mut self.external_target;
         let admission = &self.ingress.admission;
         let prepared = prepared.map_err(Into::into);
         let result = self.session.with_prediction_target_state::<_, M::Error>(
@@ -825,7 +1028,7 @@ where
         self.session
             .execute_external_target_operation(
                 operation,
-                &mut self.ingress.external_target,
+                &mut self.external_target,
                 self.native.context(),
             )
             .map_err(|error| BackendFailure::from(error).into())

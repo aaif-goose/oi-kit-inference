@@ -32,6 +32,31 @@ pub struct TargetForward<T> {
     target_hidden: Option<T>,
 }
 impl<B: GroupedNeuralBackend + DistributedNeuralBackend> TargetKernel<B> {
+    pub(super) fn observe_draft_residual_mean<O>(
+        &self,
+        index: usize,
+        output: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+        observer: &mut O,
+    ) -> Result<(), Error>
+    where
+        O: oi_kit_inference_runtime::ActivationObserver<B::Tensor, Error> + ?Sized,
+    {
+        if matches!(&self.spec.units[index], UnitSpec::Decoder { .. }) {
+            let tap = super::draft_capture_path(self.spec.units[index].layer());
+            if observer.wants_tensor(&tap) {
+                let mean = B::Tensor::mean_axis(
+                    &output.cast_float(TensorElementType::F32, context)?,
+                    2,
+                    false,
+                    context,
+                )?;
+                observer.observe(&tap, &mean)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn begin_target_input<S>(
         &mut self,
         input: TargetInput<'_, B::Tensor>,
@@ -484,18 +509,7 @@ where
             context,
             &mut ComponentInstrumentation::new(&path, &mut b),
         )?;
-        if matches!(&self.spec.units[index], UnitSpec::Decoder { .. }) {
-            let tap = super::draft_capture_path(self.spec.units[index].layer());
-            if observer.wants_tensor(&tap) {
-                let mean = B::Tensor::mean_axis(
-                    &output.cast_float(TensorElementType::F32, context)?,
-                    2,
-                    false,
-                    context,
-                )?;
-                observer.observe(&tap, &mean)?;
-            }
-        }
+        self.observe_draft_residual_mean(index, &output, context, observer)?;
         Ok(output)
     }
 }
@@ -519,5 +533,60 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> TextComponentKernel<B>
     }
     fn supports_chunked_prefill() -> bool {
         true
+    }
+
+    fn supports_external_text_assistant() -> bool {
+        true
+    }
+
+    fn external_text_capture_paths(
+        request: &oi_kit_inference_runtime::speculative::ExternalPredictionCaptureRequest,
+    ) -> Option<Vec<String>> {
+        (!request.taps.is_empty()
+            && request.sources.is_empty()
+            && request
+                .taps
+                .iter()
+                .all(|tap| tap.path == super::draft_capture_path(tap.layer)))
+        .then(|| request.taps.iter().map(|tap| tap.path.clone()).collect())
+    }
+
+    fn external_text_target_operation(
+        &mut self,
+        operation: oi_kit_inference_runtime::speculative::ExternalPredictionTargetOperation<
+            '_,
+            B::Tensor,
+        >,
+        parallel: Option<&B::ParallelContext>,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, Error> {
+        use oi_kit_inference_runtime::speculative::ExternalPredictionTargetOperation as Op;
+        match operation {
+            Op::RawTokenEmbeddings(tokens) => match parallel {
+                Some(parallel) => B::vocabulary_parallel_lookup(
+                    self.statics.embedding_mut()?,
+                    tokens,
+                    oi_kit_inference_nn::EmbeddingLookupPolicy::Strict,
+                    parallel,
+                    context,
+                )
+                .map(Some),
+                None => self
+                    .statics
+                    .embedding_mut()?
+                    .forward(tokens, context)
+                    .map(Some),
+            },
+            Op::RawVocabularyProjection(hidden) => self
+                .statics
+                .project_instrumented(
+                    hidden,
+                    parallel,
+                    context,
+                    &mut crate::decoder::ComponentInstrumentation::disabled(),
+                )
+                .map(Some),
+            _ => Ok(None),
+        }
     }
 }

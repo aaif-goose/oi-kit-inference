@@ -251,6 +251,67 @@ impl<A, B, M, D> ReplicatedTextSession<A, B, M, D>
 where
     B: SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>,
     M: ReplicatedTextSessionMechanisms<A, B>,
+    A: ReplicatedTextArchitecture<B, M::State, Error = Error>,
+    D: ReplicatedTextExecutionStrategy<A, B, M::State, M::ResidentPolicy, M::BoundedPolicy>,
+    M::PolicyError: std::fmt::Display,
+    M::Error: std::fmt::Display,
+{
+    pub(crate) fn capture_external_text(
+        &mut self,
+        tokens: Result<&B::Tensor, Error>,
+        pass: ExpertPass,
+        request: &ExternalPredictionCaptureRequest,
+        placements: &mut ExternalTargetPlacements,
+        context: &B::Executor,
+    ) -> Result<
+        (B::Tensor, ExternalPredictionTargetCapture<B::Tensor>),
+        ReplicatedTextSessionError<Error, M::PolicyError, M::Error>,
+    > {
+        let prepared = (|| {
+            let paths = A::external_text_capture_paths(request).ok_or_else(|| {
+                Error::backend("assistant capture request differs from the text target")
+            })?;
+            validate_target_capture_paths(&paths)?;
+            let tokens = tokens?;
+            let [batch, rows] = tokens.shape() else {
+                return Err(Error::backend(
+                    "assistant input requires batch and token axes",
+                ));
+            };
+            let shape = [
+                u64::try_from(*batch).map_err(Error::from)?,
+                u64::try_from(*rows).map_err(Error::from)?,
+            ];
+            let (bundle, rank) = placements.capture(&paths, shape).map_err(Error::from)?;
+            Ok((A::text_input(tokens, None), paths, bundle, rank))
+        })();
+        let (input, paths, bundle, rank) = match prepared {
+            Ok((input, paths, bundle, rank)) => (Ok(input), paths, bundle, rank),
+            Err(error) => (Err(error), Vec::new(), None, 0),
+        };
+        let values = RefCell::new(vec![None; paths.len()]);
+        let mut observer = ExactTargetObserver::new(&paths, &values);
+        self.capture_input(
+            input,
+            pass,
+            context,
+            &mut observer,
+            bundle.as_ref(),
+            |_| collect_exact_target_capture(&values, bundle.as_ref(), rank, context),
+            |_, _, target_states| {
+                Ok(ExternalPredictionTargetCapture {
+                    target_states,
+                    reads: Vec::new(),
+                })
+            },
+        )
+    }
+}
+
+impl<A, B, M, D> ReplicatedTextSession<A, B, M, D>
+where
+    B: SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>,
+    M: ReplicatedTextSessionMechanisms<A, B>,
     A: CompositeArchitecture<B, M::State, Error = Error>,
     D: ReplicatedTextExecutionStrategy<A, B, M::State, M::ResidentPolicy, M::BoundedPolicy>,
     M::PolicyError: std::fmt::Display,

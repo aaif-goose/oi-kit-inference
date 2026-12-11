@@ -238,7 +238,7 @@ where
         let index = address.index();
         let mut borrowed = oi_kit_inference_runtime::BorrowedActivationObserver(observer);
         let path = format!("model.layers.{}", self.spec.units[index].layer());
-        self.run_parallel_equation(
+        let output = self.run_parallel_equation(
             index,
             unit,
             hidden,
@@ -250,6 +250,8 @@ where
             parallel,
             context,
             &mut ComponentInstrumentation::new(&path, &mut borrowed),
-        )
+        )?;
+        self.observe_draft_residual_mean(index, &output, context, observer)?;
+        Ok(output)
     }
 }

@@ -339,6 +339,20 @@ impl CompatibleExternalAssistantPreparation {
                     description,
                 )
             }
+            (
+                DispatchedNormalizedExternalAssistant::Muse(_),
+                ExternalAssistantTargetProfile::FlashNext(config),
+            ) => (
+                muse_invocations.expect("conditioned invocations resolved above"),
+                target
+                    .qwen4_construction()
+                    .ok_or_else(|| {
+                        invalid_assistant("Flash Next omitted its retained construction")
+                    })?
+                    .external_assistant_parameters()
+                    .map_err(invalid_assistant)?,
+                TargetStaticDescription::flash_next(config),
+            ),
             _ => {
                 return Err(invalid_assistant(
                     "no coordinated invocation contract for this assistant",

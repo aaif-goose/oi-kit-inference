@@ -7,7 +7,7 @@ use crate::{
 };
 use oi_kit_inference_core::input::PreparedInputInspector;
 use oi_kit_inference_core::PreparedModelInput;
-use oi_kit_inference_nn::EmbeddingOperator;
+use oi_kit_inference_runtime::TextComponentKernel;
 
 impl<B, S> oi_kit_inference_runtime::composite_execution::CompositeComponentKernel<B, S>
     for ConditionalKernel<B>
@@ -50,18 +50,14 @@ where
         config: &Self::AdmissionConfig,
         request: &crate::composite_execution::ExternalPredictionCaptureRequest,
     ) -> Result<Option<Vec<String>>, Self::Error> {
-        if !request.sources.is_empty()
-            || request.taps.is_empty()
-            || request.taps.iter().any(|tap| {
-                tap.layer >= config.decoder_layers
-                    || tap.path != crate::qwen4_exp::target::draft_capture_path(tap.layer)
-            })
+        if request
+            .taps
+            .iter()
+            .any(|tap| tap.layer >= config.decoder_layers)
         {
             return Ok(None);
         }
-        Ok(Some(
-            request.taps.iter().map(|tap| tap.path.clone()).collect(),
-        ))
+        Ok(TargetKernel::<B>::external_text_capture_paths(request))
     }
 
     fn external_prediction_target_contribution(
@@ -70,30 +66,9 @@ where
         parallel: Option<&B::ParallelContext>,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Option<B::Tensor>, Self::Error> {
-        use crate::composite_execution::ExternalPredictionTargetOperation as Op;
-        let statics = &mut self.modules.target.statics;
-        match operation {
-            Op::RawTokenEmbeddings(tokens) => match parallel {
-                Some(parallel) => B::vocabulary_parallel_lookup(
-                    statics.embedding_mut()?,
-                    tokens,
-                    oi_kit_inference_nn::EmbeddingLookupPolicy::Strict,
-                    parallel,
-                    context,
-                )
-                .map(Some),
-                None => statics.embedding_mut()?.forward(tokens, context).map(Some),
-            },
-            Op::RawVocabularyProjection(hidden) => statics
-                .project_instrumented(
-                    hidden,
-                    parallel,
-                    context,
-                    &mut crate::decoder::ComponentInstrumentation::disabled(),
-                )
-                .map(Some),
-            _ => Ok(None),
-        }
+        self.modules
+            .target
+            .external_text_target_operation(operation, parallel, context)
     }
 
     fn finish_external_prediction_target_operation(
@@ -227,7 +202,6 @@ where
                             .ok_or("vision patch extent overflow")
                     })?;
                 Ok(Some(CompositeContinuationGeometry::Uniform(vec![
-                    1,
                     i32::try_from(patches).map_err(|_| "vision patch extent exceeds i32")?,
                     this.vision.hidden_size,
                 ])))
