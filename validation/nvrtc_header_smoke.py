@@ -23,7 +23,7 @@ def main() -> None:
     if missing:
         raise RuntimeError("missing NVRTC include directories: " + ", ".join(missing))
 
-    nvrtc = ctypes.CDLL("libnvrtc.so.12")
+    nvrtc = ctypes.CDLL("libnvrtc.so.13")
     program = ctypes.c_void_p()
     source = b"""
 #include <cuda_runtime.h>

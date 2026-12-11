@@ -3,16 +3,19 @@
 # Rust is mounted into the build step and is not retained in the final image.
 FROM docker.io/library/rust:1.100.1-bookworm@sha256:544d4010f765adba2f996d292a7c7e17ba6e980e9e55752568d861fa292bd601 AS rust-toolchain
 
-# linux/amd64 manifest for nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04.
-FROM docker.io/nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04@sha256:0447c3b139d17436d399cc9d5070062c5013bb1b1a35187c5020a644f642a1ef AS checkpoint-probe-builder
+FROM docker.io/library/ubuntu:22.04@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9 AS checkpoint-probe-builder
+
+COPY --from=rust-toolchain /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 ENV DEBIAN_FRONTEND=noninteractive \
     SAFEMLX_CUDA_ARCHITECTURES="80;89;90" \
-    CMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
-    CUDAToolkit_ROOT=/usr/local/cuda
+    PATH=/usr/local/cuda-13.2/bin:${PATH} \
+    CMAKE_CUDA_COMPILER=/usr/local/cuda-13.2/bin/nvcc \
+    CUDAToolkit_ROOT=/usr/local/cuda-13.2
 
 RUN --mount=type=bind,source=validation/container,target=/inputs \
-    sh /inputs/install-ubuntu-packages.sh build-essential git libblas-dev liblapack-dev liblapacke-dev ninja-build pkg-config python3-pip \
+    sh /inputs/install-ubuntu-packages.sh ca-certificates curl build-essential git libblas-dev liblapack-dev liblapacke-dev ninja-build pkg-config python3-pip \
+    && sh /inputs/install-nvidia-packages.sh cuda-jammy-amd64.sha256 \
     && python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /inputs/cmake.txt
 
 # Build from a read-only context mount so repository sources and Cargo output
@@ -75,12 +78,12 @@ RUN --mount=type=bind,from=rust-toolchain,source=/usr/local/cargo/bin,target=/op
     fi
 
 # The Ubuntu 24.04 runtime supplies CPython 3.12. The locked PyTorch wheels
-# supply the CUDA 12.9 math libraries, cuDNN and NVRTC.
-FROM docker.io/nvidia/cuda:12.9.1-base-ubuntu24.04@sha256:5d2e53778e2180e01676aa8bac1aada242e95230ec97e21ecfb33de4e27cd1df
+# supply the CUDA 13.2 math libraries, cuDNN and NVRTC.
+FROM docker.io/library/ubuntu:24.04@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
 
 ARG BUILD_DATE=unknown
 ARG VCS_REF=unknown
-ARG IMAGE_VERSION=cuda12.9.1-rust1.100.1-torch2.13.0-v1
+ARG IMAGE_VERSION=cuda13.2.2-rust1.100.1-torch2.15.0-v1
 
 LABEL org.opencontainers.image.title="oi-kit-inference CUDA checkpoint validation" \
       org.opencontainers.image.description="Pinned CUDA environment for oi-kit-inference checkpoint correctness and performance probes" \
@@ -90,7 +93,12 @@ LABEL org.opencontainers.image.title="oi-kit-inference CUDA checkpoint validatio
       org.opencontainers.image.version="${IMAGE_VERSION}" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
-ENV DEBIAN_FRONTEND=noninteractive \
+COPY --from=rust-toolchain /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
+    DEBIAN_FRONTEND=noninteractive \
     HF_HOME=/data/huggingface \
     PYTHONPATH=/opt/oi-kit-inference \
     OI_KIT_INFERENCE_RESULTS=/data/results \
@@ -113,7 +121,7 @@ ENV SAFEMLX_CUDA_ARCHITECTURES="80;89;90" \
 
 # MLX's CUDA backend compiles some execution plans with NVRTC on first use.
 # Keep the pinned toolkit headers available to those runtime compilations.
-COPY --from=checkpoint-probe-builder /usr/local/cuda/include /usr/local/cuda/include
+COPY --from=checkpoint-probe-builder /usr/local/cuda-13.2/targets/x86_64-linux/include /usr/local/cuda/include
 COPY --from=checkpoint-probe-builder /usr/local/include /usr/local/include
 COPY --from=checkpoint-probe-builder /usr/local/bin/checkpoint_probe /usr/local/bin/checkpoint_probe
 COPY --from=checkpoint-probe-builder /usr/local/bin/oi-kit-inference-parity /usr/local/bin/oi-kit-inference-parity
@@ -141,7 +149,7 @@ RUN set -eux; \
     rm /tmp/checkpoint-probe.ldd; \
     python -m unittest validation.test_checkpoint_validation -q; \
     python -m unittest discover -s /opt/oi-kit-inference/validation -p 'test_projection_baseline.py' -q; \
-    python -c 'import torch, transformers; assert torch.__version__ == "2.13.0+cu129"; assert torch.version.cuda == "12.9"; assert transformers.__version__ == "5.27.0"'
+    python -c 'import torch, torchvision, transformers; assert torch.__version__ == "2.15.0+cu132"; assert torchvision.__version__ == "0.29.2+cu132"; assert torch.version.cuda == "13.2"; assert transformers.__version__ == "5.27.0"'
 
 WORKDIR /workspace
 CMD ["/bin/bash"]

@@ -128,7 +128,7 @@ The **Native release gate** runs weekly and by manual dispatch or reusable-workf
 call. Its `full` input
 is enabled by default and selects workspace tests, all six Apple cross targets
 (including tvOS and visionOS device/simulator pairs), Linux CPU/MSRV/CUDA/NCCL,
-Windows CPU and CUDA 12.9.1/13.0.2, and package validation on stable and at each declared minimum.
+Windows CPU and CUDA 13.2.2, and package validation on stable and at each declared minimum.
 These compatibility jobs have no PR, main-push, or nightly triggers. The weekly
 sweep retains active-platform coverage, including iOS, but excludes tvOS and
 visionOS: manual full audits include those four device/simulator builds. The separate

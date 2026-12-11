@@ -1,0 +1,4 @@
+# Match the 13.2.2 toolkit when upstream accepts components from later CUDA minors.
+cuda-bindings==13.2.0
+nvidia-cuda-cccl==13.2.86
+nvidia-nvjitlink==13.2.86

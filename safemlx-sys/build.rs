@@ -505,7 +505,7 @@ fn build_and_link_mlx_c(out_path: &Path) {
         {
             panic!(
                 "could not find nvcc.exe for the Windows CUDA build; set CUDA_PATH, CUDA_HOME, \
-                 CUDAToolkit_ROOT, or CMAKE_CUDA_COMPILER to a CUDA 12.9 or 13.0 toolkit"
+                 CUDAToolkit_ROOT, or CMAKE_CUDA_COMPILER to the CUDA toolkit"
             );
         }
         config.define("MLX_BUILD_CUDA", "ON");

@@ -92,7 +92,6 @@ jobs:
     uses: ./.github/workflows/windows.yml
     with:
       full: ${{ needs.plan.outputs.full == 'true' }}
-      extended_cuda: ${{ needs.plan.outputs.full == 'true' }}
       run_windows_gpu: ${{ github.event_name == 'workflow_dispatch' && inputs.run_windows_gpu == true }}
 
   packages:
