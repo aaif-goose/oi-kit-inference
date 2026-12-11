@@ -1,0 +1,4 @@
+# Linux x86-64, CPython 3.12 and CUDA 12.9.
+-r ../requirements-common.in
+torch @ https://download-r2.pytorch.org/whl/cu129/torch-2.13.0%2Bcu129-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=df28741fcd89e3da7cce2d48cbe5299d6732d510ac20f5d422d0b85edf18c327
+torchvision @ https://download-r2.pytorch.org/whl/cu129/torchvision-0.28.0%2Bcu129-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=909365f448f66daece26fcb827bbeec1c6f9b4934a2de232d1e95244baa5335b

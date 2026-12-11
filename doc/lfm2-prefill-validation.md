@@ -43,8 +43,7 @@ The derived SafeTensors SHA-256 is
 `58315fed16065aaaa453bfb09313f5edf9a18fd4a761fbdc428b60ec0b7b7560`.
 
 ```sh
-python3 -m venv /private/tmp/oi-kit-inference-prefill-reference
-/private/tmp/oi-kit-inference-prefill-reference/bin/pip install torch==2.14.0 transformers==5.17.0
+UV_PROJECT_ENVIRONMENT=/private/tmp/oi-kit-inference-prefill-reference uv sync --locked --project validation/reference-environments --only-group prefill --python 3.12.16
 /private/tmp/oi-kit-inference-prefill-reference/bin/python oi-kit-inference-evaluation/scripts/download_component_fixture.py /private/tmp/oi-kit-inference-prefill-lfm2 --model lfm2
 /private/tmp/oi-kit-inference-prefill-reference/bin/python oi-kit-inference-evaluation/scripts/prefill_reference.py /private/tmp/oi-kit-inference-prefill-lfm2/provenance.json /private/tmp/oi-kit-inference-prefill-lfm2/reference.json --f32-checkpoint /private/tmp/oi-kit-inference-prefill-lfm2/f32
 OI_KIT_INFERENCE_PREFILL_REFERENCE=/private/tmp/oi-kit-inference-prefill-lfm2/reference.json CARGO_INCREMENTAL=0 cargo test -p oi-kit-inference --no-default-features --features mlx,metal --test chunked_prefill released_checkpoint --locked -- --ignored --nocapture --test-threads=1

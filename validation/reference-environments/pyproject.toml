@@ -1,0 +1,74 @@
+[project]
+name = "checkpoint-references"
+version = "0.0.0"
+requires-python = ">=3.11,<3.14"
+
+[dependency-groups]
+component = [
+    "torch==2.14.0",
+    "transformers==5.16.1",
+    "numpy==2.5.3",
+    "safetensors==0.8.0",
+    "huggingface-hub==1.30.0",
+]
+prefill = ["torch==2.14.0", "transformers==5.17.0"]
+qwen35-mlx = ["mlx-lm==0.31.3", "mlx==0.32.2", "transformers==5.17.0"]
+diffusion-gemma = [
+    "torch==2.14.1",
+    "safetensors==0.8.0",
+    "huggingface-hub==2.7.0",
+    "gguf==0.19.0",
+    "transformers @ https://github.com/huggingface/transformers/archive/55c3cc9f03cd4fbf2d27d382dcc8fcc544631f8e.zip",
+]
+inkling = [
+    "torch==2.13.0",
+    "torchvision==0.28.0",
+    "safetensors==0.8.0",
+    "transformers @ https://github.com/huggingface/transformers/archive/046bdb8cc2cee29d233964bb77fe6fd37cfe4aa3.zip",
+]
+inkling-dspark = [
+    "mlx==0.32.4",
+    "gguf==0.19.0",
+    "mlx-vlm @ https://github.com/Neywa-Labs/mlx-vlm/archive/111ac668078e017c9db1eb3936f4d7a6e0a88f89.zip",
+    "torch==2.13.0",
+    "torchvision==0.28.0",
+    "safetensors==0.8.0",
+    "transformers @ https://github.com/huggingface/transformers/archive/046bdb8cc2cee29d233964bb77fe6fd37cfe4aa3.zip",
+]
+gemma2 = ["torch==2.14.0", "transformers==4.48.3", "safetensors==0.8.0", "accelerate"]
+phi4 = [
+    "torch==2.14.1",
+    "transformers==4.48.3",
+    "safetensors==0.8.0",
+    "gguf==0.19.0",
+    "accelerate",
+]
+lfm3 = [
+    "torch==2.15.0",
+    "transformers==5.22.2",
+    "torchvision==0.29.2",
+    "pillow==13.0.0",
+    "safetensors==0.8.0",
+    "huggingface-hub==2.4.0",
+    "gguf==0.19.0",
+]
+muse-spark = ["torch==2.9.0", "numpy==2.3.4", "safetensors==0.8.0"]
+
+[tool.uv]
+required-version = "==0.13.14"
+package = false
+build-constraint-dependencies = ["setuptools==84.2.1", "wheel==0.48.0", "packaging==26.4"]
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+conflicts = [[
+    { group = "component" }, { group = "prefill" }, { group = "qwen35-mlx" },
+    { group = "diffusion-gemma" }, { group = "inkling" }, { group = "inkling-dspark" }, { group = "gemma2" },
+    { group = "lfm3" }, { group = "phi4" }, { group = "muse-spark" },
+]]
+
+[tool.uv.dependency-groups]
+component = { requires-python = ">=3.12" }
+muse-spark = { requires-python = "==3.11.*" }
+inkling-dspark = { requires-python = "==3.12.*" }

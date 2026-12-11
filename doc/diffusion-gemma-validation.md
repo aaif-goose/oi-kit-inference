@@ -149,9 +149,7 @@ Keep artifacts outside the tracked source tree. The following reference setup
 uses Python 3.12:
 
 ```sh
-python3.12 -m venv /tmp/diffusion-gemma-reference
-/tmp/diffusion-gemma-reference/bin/pip install torch==2.14.1 safetensors huggingface_hub gguf==0.19.0
-/tmp/diffusion-gemma-reference/bin/pip install 'https://github.com/huggingface/transformers/archive/55c3cc9f03cd4fbf2d27d382dcc8fcc544631f8e.zip'
+UV_PROJECT_ENVIRONMENT=/tmp/diffusion-gemma-reference uv sync --locked --project validation/reference-environments --only-group diffusion-gemma --python 3.12.16
 ```
 
 Download the official pinned release and verify each shard's LFS digest. The

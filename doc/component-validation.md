@@ -65,10 +65,7 @@ held-out target scores can change even when their winning tokens do not.
 Create the reference environment and run either fixture with:
 
 ```sh
-python3 -m venv /tmp/oi-kit-inference-component-reference-env
-/tmp/oi-kit-inference-component-reference-env/bin/pip install \
-  torch==2.14.0 transformers==5.16.1 numpy==2.5.3 \
-  safetensors==0.8.0 huggingface_hub==1.30.0
+UV_PROJECT_ENVIRONMENT=/tmp/oi-kit-inference-component-reference-env uv sync --locked --project validation/reference-environments --only-group component --python 3.12.16
 /tmp/oi-kit-inference-component-reference-env/bin/python \
   oi-kit-inference-evaluation/scripts/download_component_fixture.py \
   /tmp/oi-kit-inference-component-validation --model smollm2

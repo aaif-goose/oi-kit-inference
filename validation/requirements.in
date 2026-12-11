@@ -1,0 +1,2 @@
+-r requirements-common.in
+torch==2.15.0

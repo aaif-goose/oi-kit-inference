@@ -7,9 +7,8 @@ The fixtures compare the last prefill row and four teacher-forced cached rows ac
 Use Python 3.12 with PyTorch 2.13.0, SafeTensors 0.8.0 and Transformers at commit `046bdb8cc2cee29d233964bb77fe6fd37cfe4aa3`. The Mini exporter preserves the checkpoint's expert scale companions and selects eager attention and grouped expert matmul. [Publisher reference exporter](../validation/inkling2_mini_reference.py)
 
 ```sh
-# In an active reference environment
-python -m pip install 'torch==2.13.0' 'safetensors==0.8.0' \
-  'transformers @ git+https://github.com/huggingface/transformers.git@046bdb8cc2cee29d233964bb77fe6fd37cfe4aa3'
+UV_PROJECT_ENVIRONMENT=/tmp/inkling-reference uv sync --locked --project validation/reference-environments --only-group inkling --python 3.12.16
+. /tmp/inkling-reference/bin/activate
 export SCORES="$HOME/oi-kit-inference-validation/inkling2-mini"
 mkdir -p "$SCORES"
 MINI=$(hf download --quiet thinkingmachines/Inkling-2-Mini --revision ed40e7da625f594fc9c4990f5f66be24873c22d7)
@@ -24,7 +23,7 @@ cargo run --locked --release -p oi-kit-inference --no-default-features --feature
 
 ## Reproduce the IQ4_NL comparison
 
-Use the ggml-org conversion at revision `e8a2cecf0e78914f07cc27b9be711a9b2c7561d9`. The target SHA-256 is `cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4`. Set `LLAMA_SOURCE` to a llama.cpp `b12606` checkout and `LLAMA_LIB` to its built shared-library directory. The CPU reference uses F32 K/V with flash attention disabled. On Apple ARM use native CPU repacking with `GGML_NATIVE=ON`, `GGML_ACCELERATE=ON`, `GGML_LLAMAFILE=OFF` and `GGML_METAL=OFF`. [Same-artifact exporter](../validation/gguf_reference.cpp)
+Use the ggml-org conversion at revision `e8a2cecf0e78914f07cc27b9be711a9b2c7561d9`. The target SHA-256 is `cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4`. Set `LLAMA_SOURCE` to a llama.cpp checkout at `e412c6f468b7b9e0f16f2540244236f8ad68e9ae` (b12606) and `LLAMA_LIB` to its built shared-library directory. The CPU reference uses F32 K/V with flash attention disabled. On Apple ARM use native CPU repacking with `GGML_NATIVE=ON`, `GGML_ACCELERATE=ON`, `GGML_LLAMAFILE=OFF` and `GGML_METAL=OFF`. [Same-artifact exporter](../validation/gguf_reference.cpp)
 
 ```sh
 GGUF_DIR=$(hf download --quiet ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-IQ4_NL.gguf \
@@ -65,6 +64,7 @@ For GGUF, build `validation/gguf_image_reference.cpp` with `-DOI_KIT_INFERENCE_M
 Both targets use the publisher's `mtp.safetensors` (SHA-256 `7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2`). The independent draft implementation is Neywa-Labs/mlx-vlm at `111ac668078e017c9db1eb3936f4d7a6e0a88f89` with MLX 0.32.4. [DSpark exporter](../validation/inkling2_mini_dspark_reference.py) · [Proposal and restore fixtures](../oi-kit-inference/tests/released_reference_acceptance/inkling2_dspark.rs)
 
 ```sh
+UV_PROJECT_ENVIRONMENT=/tmp/inkling-reference uv sync --locked --project validation/reference-environments --only-group inkling-dspark --python 3.12.16
 python validation/inkling2_mini_dspark_reference.py "$MINI" "$SCORES/dspark"
 OI_KIT_INFERENCE_MINI_DSPARK_CHECKPOINT="$MINI" OI_KIT_INFERENCE_MINI_DSPARK_REFERENCE="$SCORES/dspark.safetensors" \
   RUST_MIN_STACK=33554432 cargo test --profile conformance -p oi-kit-inference --no-default-features \

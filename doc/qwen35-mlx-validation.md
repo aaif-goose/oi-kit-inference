@@ -62,9 +62,7 @@ export QWEN35_CHECKPOINT="$HOME/.cache/huggingface/hub/models--mlx-community--Qw
 shasum -a 256 "$QWEN35_CHECKPOINT/model.safetensors"
 cargo run -p oi-kit-inference --example chat_probe --features metal,tensor-capture -- \
   "$QWEN35_CHECKPOINT" /private/tmp/oi-kit-inference-qwen35 32 0 metal
-python3 -m venv /private/tmp/oi-kit-inference-qwen35-reference
-/private/tmp/oi-kit-inference-qwen35-reference/bin/pip install \
-  mlx-lm==0.31.3 mlx==0.32.2 transformers==5.17.0
+UV_PROJECT_ENVIRONMENT=/private/tmp/oi-kit-inference-qwen35-reference uv sync --locked --project validation/reference-environments --only-group qwen35-mlx --python 3.12.16
 /private/tmp/oi-kit-inference-qwen35-reference/bin/python \
   oi-kit-inference-backend-mlx/validation/qwen35_mlx_reference.py \
   /private/tmp/oi-kit-inference-qwen35-ordinary.json \
