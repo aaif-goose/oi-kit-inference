@@ -414,6 +414,15 @@ index a690000..9577620 100644
    }
  }
  
+@@ -95,7 +132,7 @@ void synchronize(Stream s) {
+ void clear_streams() {
+   auto sync = [](auto& encoders) {
+     for (auto& item : encoders) {
+-      item.second.synchronize();
++      item.second->synchronize();
+     }
+   };
+   sync(cu::get_command_encoders());
 diff --git a/mlx/backend/cuda/event.cu b/mlx/backend/cuda/event.cu
 index 02e2557..3c160f5 100644
 --- a/mlx/backend/cuda/event.cu
