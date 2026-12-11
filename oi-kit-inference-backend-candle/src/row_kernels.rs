@@ -115,7 +115,7 @@ fn cast_cuda_indices(input: &NativeTensor, stage: Stage) -> candle_core::Result<
             return cast_cuda_indices(&input.unsqueeze(0)?, stage)?.squeeze(0);
         }
         let planes = (0..input.dim(0)?)
-            .map(|i| cast_cuda_indices(&input.get(i)?, stage))
+            .map(|i| cast_cuda_indices(&input.narrow(0, i, 1)?.squeeze(0)?, stage))
             .collect::<candle_core::Result<Vec<_>>>()?;
         return NativeTensor::stack(&planes, 0);
     }
