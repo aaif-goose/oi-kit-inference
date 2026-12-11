@@ -1,0 +1,44 @@
+diff --git a/mlx/backend/cuda/quantized/qmm/qmv.cu b/mlx/backend/cuda/quantized/qmm/qmv.cu
+--- a/mlx/backend/cuda/quantized/qmm/qmv.cu
++++ b/mlx/backend/cuda/quantized/qmm/qmv.cu
+@@ -371,7 +371,10 @@
+ 
+ template <typename F>
+ inline void dispatch_groups(int group_size, const char* tag, F&& f) {
+-  if (group_size == 32) {
++  // Each thread processes eight or sixteen values within one scale group.
++  if (group_size == 16) {
++    f.template operator()<16>();
++  } else if (group_size == 32) {
+     f.template operator()<32>();
+   } else if (group_size == 64) {
+     f.template operator()<64>();
+diff --git a/mlx/backend/cuda/quantized/affine_quantize.cu b/mlx/backend/cuda/quantized/affine_quantize.cu
+--- a/mlx/backend/cuda/quantized/affine_quantize.cu
++++ b/mlx/backend/cuda/quantized/affine_quantize.cu
+@@ -226,9 +226,15 @@
+ 
+ } // namespace cu
+ 
+-template <typename F>
++template <bool dequantizing = false, typename F>
+ void dispatch_groups(int group_size, F&& f) {
+   switch (group_size) {
++    case 16:
++      if constexpr (dequantizing) {
++        // Each thread unpacks at most eight values from one scale group.
++        f(std::integral_constant<int, 16>{});
++      }
++      break;
+     case 32:
+       f(std::integral_constant<int, 32>{});
+       break;
+@@ -343,7 +349,7 @@
+   enc.set_input_array(biases);
+   enc.set_output_array(w);
+   dispatch_float_types(w.dtype(), "affine_dequantize", [&](auto type_tag) {
+-    dispatch_groups(group_size_, [&](auto group_size) {
++    dispatch_groups<true>(group_size_, [&](auto group_size) {
+       dispatch_bits(bits_, [&](auto bits) {
+         using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+         auto kernel = cu::affine_dequantize<T, group_size.value, bits.value>;
