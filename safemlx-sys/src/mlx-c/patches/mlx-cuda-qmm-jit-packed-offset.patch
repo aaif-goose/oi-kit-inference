@@ -1,0 +1,17 @@
+diff --git a/mlx/backend/cuda/device/qmm_naive.cuh b/mlx/backend/cuda/device/qmm_naive.cuh
+--- a/mlx/backend/cuda/device/qmm_naive.cuh
++++ b/mlx/backend/cuda/device/qmm_naive.cuh
+@@ -40,8 +40,11 @@
+   if constexpr (sizeof_bits_v<Quant> % 8 == 0) {
+     gB = domain_offset(make_coord(0, k_residue, 0), gB);
+   } else {
+-    // TODO: Figure out why domain_offset is not returning wrong offset.
+-    gB.data() = recast_ptr<Quant>(raw_pointer_cast(gB.data()) + gB.layout()(0, k_residue, 0) * cuda::std::min(8, sizeof_bits_v<Quant>) / 8);
++    // A sub-byte pointer offset needs to be expressed in bytes.
++    constexpr int packed_bits = sizeof_bits_v<Quant> < 8 ? sizeof_bits_v<Quant> : 8;
++    gB.data() = recast_ptr<Quant>(
++        raw_pointer_cast(gB.data()) +
++        gB.layout()(0, k_residue, 0) * packed_bits / 8);
+   }
+   gS = domain_offset(make_coord(0, k_residue, 0), gS);
+   if constexpr (quant_has_bias_v<Quant>) {
