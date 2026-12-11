@@ -140,9 +140,9 @@ fn native_block(ggml_type: GgmlType) -> Option<(GgmlDType, usize)> {
 }
 
 fn uses_native_cuda_storage(format: GgmlType) -> bool {
-    // Q8 also serves projections with explicit block reduction order. Keep
-    // its encoded rows addressable so either projection can read bounded tiles.
-    format != GgmlType::Q8_0 && native_block(format).is_some()
+    // Keep encoded rows addressable for Q8 block reductions and Q5_0
+    // projections that decode weight tiles before multiplying.
+    matches!(format, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
 }
 
 pub(crate) fn supports_packed(ggml_type: GgmlType) -> bool {
@@ -481,7 +481,12 @@ impl PackedMatrix {
             );
         }
 
-        if input.device().is_cuda() && native_block(self.ggml_type).is_some() {
+        // The fused Q5_0 kernel subtracts an offset using the original input
+        // sum after multiplying quantized inputs. Decode bounded weight tiles
+        // instead so both terms use the same unquantized inputs.
+        if input.device().is_cuda()
+            && (uses_native_cuda_storage(self.ggml_type) || self.ggml_type == GgmlType::Q8_0)
+        {
             return project_row_tiles(input, self.rows, self.columns, |flat, rows| {
                 let block = weight.narrow(0, rows.start, rows.len())?;
                 let bytes = read_tile::<u8>(&block)?;
