@@ -955,7 +955,6 @@ impl Tensor for MlxTensor {
         Self::matmul(input, weight, context)
     }
 
-    #[cfg(target_vendor = "apple")]
     fn matmul_cast_uses_separate_executor(
         compute: oi_kit_inference_nn::TensorElementType,
         context: &Self::Context,
@@ -971,9 +970,8 @@ impl Tensor for MlxTensor {
         output: oi_kit_inference_nn::TensorElementType,
         context: &Self::Context,
     ) -> Result<Self, Error> {
-        // Metal has no FP64 tensor arithmetic. Keep the operands and result at
-        // their declared precision across the host computation boundary.
-        #[cfg(target_vendor = "apple")]
+        // MLX accelerator arrays exclude FP64. Preserve the declared
+        // arithmetic on the host stream.
         let host = if Self::matmul_cast_uses_separate_executor(compute, context)? {
             Some(backend(crate::backend::nn::matrix::host_compute_stream(
                 context,
@@ -981,11 +979,16 @@ impl Tensor for MlxTensor {
         } else {
             None
         };
-        #[cfg(target_vendor = "apple")]
-        let context = host.as_ref().unwrap_or(context);
-        let lhs = lhs.cast_float(compute, context)?;
-        let rhs = rhs.cast_float(compute, context)?;
-        Self::matmul(&lhs, &rhs, context)?.cast_float(output, context)
+        let executor = host.as_ref().unwrap_or(context);
+        let operand = |value: &Self| {
+            // Bound CUDA migration to the operand view before crossing devices.
+            if cfg!(feature = "cuda") && host.is_some() {
+                value.compact(context)?.cast_float(compute, executor)
+            } else {
+                value.cast_float(compute, executor)
+            }
+        };
+        Self::matmul(&operand(lhs)?, &operand(rhs)?, executor)?.cast_float(output, executor)
     }
 
     fn ordered_f32_row_mix(
