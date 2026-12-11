@@ -1,0 +1,41 @@
+diff --git a/mlx/backend/cuda/gemms/grouped_gemm_unaligned.cu b/mlx/backend/cuda/gemms/grouped_gemm_unaligned.cu
+--- a/mlx/backend/cuda/gemms/grouped_gemm_unaligned.cu
++++ b/mlx/backend/cuda/gemms/grouped_gemm_unaligned.cu
+@@ -35,7 +35,7 @@
+     int8_t* b_start,
+     int8_t* out_start,
+-    int a_batch_stride,
+-    int b_batch_stride,
+-    int out_batch_stride,
++    int64_t a_batch_stride,
++    int64_t b_batch_stride,
++    int64_t out_batch_stride,
+     ProblemSize* problem_sizes,
+     int64_t* a_lds,
+@@ -86,9 +86,10 @@
+     b_lds[group] = ldb;
+     out_lds[group] = N;
+-    // Fill pointers.
+-    auto offset = group == 0 ? 0 : cum_histo[group - 1];
+-    a_ptrs[group] = a_start + offset * item_size * a_batch_stride;
+-    b_ptrs[group] = b_start + group * item_size * b_batch_stride;
+-    out_ptrs[group] = out_start + offset * item_size * out_batch_stride;
++    // Widen before multiplying: a single expert bank can exceed 2 GiB.
++    int64_t offset = group == 0 ? 0 : cum_histo[group - 1];
++    int64_t group_offset = static_cast<int64_t>(group) * b_batch_stride;
++    a_ptrs[group] = a_start + offset * a_batch_stride * item_size;
++    b_ptrs[group] = b_start + group_offset * item_size;
++    out_ptrs[group] = out_start + offset * out_batch_stride * item_size;
+   }
+ }
+@@ -377,7 +378,7 @@
+       gpu_ptr<int8_t>(b),
+       gpu_ptr<int8_t>(out),
+-      a.shape(-2) * a.shape(-1), // a_batch_stride
+-      b.shape(-2) * b.shape(-1), // b_batch_stride
+-      out.shape(-2) * out.shape(-1), // out_batch_stride
++      static_cast<int64_t>(a.shape(-2)) * a.shape(-1),
++      static_cast<int64_t>(b.shape(-2)) * b.shape(-1),
++      static_cast<int64_t>(out.shape(-2)) * out.shape(-1),
+       problem_sizes,
+       a_lds,
