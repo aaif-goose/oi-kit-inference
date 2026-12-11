@@ -1768,6 +1768,38 @@ impl Tensor for MlxTensor {
         mask: AttentionMask<'_, Self>,
         context: &Self::Context,
     ) -> Result<Self, Error> {
+        if queries.as_array().ndim() == 4
+            && keys.as_array().ndim() == 4
+            && queries.dim(2) > 1
+            && backend(crate::backend::nn::native_quantization::cuda_scalar_projections(context))?
+        {
+            let causal;
+            let mask = match mask {
+                AttentionMask::None => None,
+                AttentionMask::Causal => {
+                    causal = backend(crate::backend::nn::tensor::create_causal_mask(
+                        queries.dim(2),
+                        Some(keys.dim(2) - queries.dim(2)),
+                        None,
+                        None,
+                        context,
+                    ))?;
+                    Some(&causal)
+                }
+                AttentionMask::Tensor(mask) => Some(mask.as_array()),
+            };
+            return tensor(crate::backend::nn::attention::attention_with_softcap(
+                queries.as_array(),
+                keys.as_array(),
+                values.as_array(),
+                scale,
+                mask,
+                None,
+                None,
+                oi_kit_inference_nn::AttentionArithmetic::Fused,
+                context,
+            ));
+        }
         let mask = match mask {
             AttentionMask::None => None,
             AttentionMask::Causal => Some(ScaledDotProductAttentionMask::Causal),

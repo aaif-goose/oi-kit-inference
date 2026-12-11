@@ -714,13 +714,15 @@ impl NeuralBackend for MlxNeuralBackend {
                 }
             })
             .transpose()?;
-        compute_tensor(safemlx::fast::scaled_dot_product_attention(
-            queries.into_array(),
-            keys.into_array(),
-            values.into_array(),
+        compute_tensor(common::attention::attention_with_softcap(
+            queries.as_array(),
+            keys.as_array(),
+            values.as_array(),
             scale,
-            mask.as_ref().map(ScaledDotProductAttentionMask::Array),
+            mask.as_ref(),
             None,
+            None,
+            oi_kit_inference_nn::AttentionArithmetic::Fused,
             context,
         ))
     }

@@ -4,7 +4,10 @@ use oi_kit_inference_nn::AttentionArithmetic;
 use safemlx::{
     error::Exception,
     fast::ScaledDotProductAttentionMask,
-    ops::{broadcast_to, concatenate_axis, indexing::TryIndexOp},
+    ops::{
+        broadcast_to, concatenate_axis,
+        indexing::{take_axis, TryIndexOp},
+    },
     Array, DeviceType, Dtype, Stream,
 };
 
@@ -343,6 +346,7 @@ pub fn sliding_window_prefill_attention_with_softcap(
         && softcap.is_none()
         && query_position_offset == 0
         && seq_len <= window_size
+        && !super::native_quantization::cuda_scalar_projections(stream)?
     {
         return fused_attention(
             &queries,
@@ -470,6 +474,38 @@ pub(crate) fn input_score_key_tile_batch(
     }
 }
 
+fn compact_boolean_key_rows(
+    mask: &Array,
+    rows: i32,
+    keys: i32,
+) -> Result<Option<Vec<Vec<i32>>>, Exception> {
+    // Only shared visibility can use the same compact key set for every
+    // batch item and head. Keep readback bounded for long contexts.
+    if mask.dtype() != Dtype::Bool
+        || mask.shape().last() != Some(&keys)
+        || mask.size() != rows as usize * keys as usize
+        || mask.size() > 64 * 1024
+        || keys <= 0
+    {
+        return Ok(None);
+    }
+    let visible = mask
+        .evaluated()?
+        .try_to_vec::<bool>()
+        .map_err(Exception::from_source)?;
+    Ok(Some(
+        visible
+            .chunks_exact(keys as usize)
+            .map(|row| {
+                row.iter()
+                    .zip(0..keys)
+                    .filter_map(|(&visible, index)| visible.then_some(index))
+                    .collect()
+            })
+            .collect(),
+    ))
+}
+
 /// Scaled attention with an optional score transform, before masks and sink logits.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_with_softcap(
@@ -483,6 +519,77 @@ pub fn attention_with_softcap(
     arithmetic: oi_kit_inference_nn::AttentionArithmetic,
     stream: &Stream,
 ) -> Result<Array, Exception> {
+    if queries.ndim() == 4
+        && keys.ndim() == 4
+        && values.ndim() == 4
+        && queries.dim(2) > 1
+        && super::native_quantization::cuda_scalar_projections(stream)?
+    {
+        let tokens = queries.dim(2);
+        let query_mask = mask
+            .filter(|mask| (2..=4).contains(&mask.ndim()) && mask.dim(-2) == tokens)
+            .map(|mask| {
+                let mut shape = [1; 4];
+                shape[4 - mask.ndim()..].copy_from_slice(mask.shape());
+                mask.reshape(&shape, stream)
+            })
+            .transpose()?;
+        let visible = query_mask
+            .as_ref()
+            .map(|mask| compact_boolean_key_rows(mask, tokens, keys.dim(2)))
+            .transpose()?
+            .flatten();
+        let mut rows = Vec::with_capacity(tokens as usize);
+        for row in 0..tokens {
+            let query = queries.try_index_device((.., .., row..row + 1, ..), stream)?;
+            // Match the native decode reduction over visible keys. Padding a
+            // short row with masked columns can select a different kernel.
+            if let Some(indices) = visible.as_ref().map(|all| &all[row as usize]) {
+                if let (Some(&first), Some(&last)) = (indices.first(), indices.last()) {
+                    let compact = |input: &Array| {
+                        if last - first + 1 == indices.len() as i32 {
+                            input.try_index_device((.., .., first..last + 1, ..), stream)
+                        } else {
+                            take_axis(
+                                input,
+                                Array::from_slice(indices, &[indices.len() as i32]),
+                                2,
+                                stream,
+                            )
+                        }
+                    };
+                    rows.push(attention_with_softcap(
+                        &query,
+                        &compact(keys)?,
+                        &compact(values)?,
+                        scale,
+                        None,
+                        sinks,
+                        softcap,
+                        arithmetic,
+                        stream,
+                    )?);
+                    continue;
+                }
+            }
+            let row_mask = query_mask
+                .as_ref()
+                .map(|mask| mask.try_index_device((.., .., row..row + 1, ..), stream))
+                .transpose()?;
+            rows.push(attention_with_softcap(
+                &query,
+                keys,
+                values,
+                scale,
+                row_mask.as_ref().or(mask),
+                sinks,
+                softcap,
+                arithmetic,
+                stream,
+            )?);
+        }
+        return concatenate_axis(&rows, 2, stream);
+    }
     let arithmetic = stream_attention_arithmetic(arithmetic, sinks.is_some(), stream)?;
     if arithmetic == oi_kit_inference_nn::AttentionArithmetic::Float32 {
         let output_type = Dtype::from_promoting_types(
