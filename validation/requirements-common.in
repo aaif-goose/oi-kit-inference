@@ -1,0 +1,5 @@
+transformers==5.27.0
+accelerate==1.16.0
+huggingface-hub==2.7.0
+PyYAML==6.0.4
+safetensors==0.8.0

@@ -14,10 +14,25 @@ The text-checkpoint path uses three artifacts:
    argmax agreement through the same general parity engine used by other
    backends and modalities.
 
-Install the reference dependencies in a CUDA-enabled Python environment:
+Install the shared runner in a clean Python 3.11.18 environment. Its wheel lock
+selects PyTorch 2.15.0. Family validation records specify their own reference
+versions when reproducing published scores.
 
 ```bash
-python -m pip install -r validation/requirements.txt
+python -m pip install --require-hashes --only-binary=:all: -r validation/requirements.txt
+```
+
+The family references use uv 0.13.14 and a lock for Apple Silicon and Linux
+x86-64 in
+[reference-environments](reference-environments/pyproject.toml). Select the
+group for the recorded comparison. For example, the following environment
+runs the Gemma 2 fixtures with Transformers 4.48.3. Other groups cover Phi-4,
+LFM3, Muse Spark, component and prefill validation, Qwen3.5 MLX, DiffusionGemma
+and both Inkling references. Muse Spark requires Python 3.11.
+
+```sh
+UV_PROJECT_ENVIRONMENT=/tmp/gemma2-reference uv sync --locked --project validation/reference-environments --only-group gemma2 --python 3.11.18
+. /tmp/gemma2-reference/bin/activate
 ```
 
 ## Compare checkpoint scores
@@ -46,8 +61,15 @@ compiles the installed CUDA, CuTe, and CUTLASS headers with NVRTC. At runtime,
 `MLX_CUDA_JIT_INCLUDE_DIRS` gives MLX explicit header roots instead of relying
 on the executable's installed location.
 
+The image targets CUDA 12.9.1 with the PyTorch 2.13.0 and torchvision 0.28.0
+CUDA 12.9 wheels. It uses Transformers 5.27.0 and Hugging Face Hub 2.7.0.
+BuildKit resolves the Dockerfile frontend and all base images by digest.
+The publish workflow checks the Buildx binary hash and pins the BuildKit daemon
+and SBOM generator by image digest. Both Ubuntu stages install from the signed
+2026-12-09 archive snapshot. Pip checks wheel hashes before installing CMake and the Python runtime dependencies.
+
 ```text
-ghcr.io/aaif-goose/oi-kit-inference-validation:cuda12.9.1-rust1.95.0-torch2.8.0-v1
+ghcr.io/aaif-goose/oi-kit-inference-validation:cuda12.9.1-rust1.100.1-torch2.13.0-v1
 ```
 
 After publication, run it on a host with the NVIDIA Container Toolkit, mounting checkpoints and
@@ -57,20 +79,19 @@ results separately so downloaded weights do not become container layers:
 docker run --rm --gpus all \
   -v "$PWD/models:/models:ro" \
   -v "$PWD/validation/results:/data/results" \
-  ghcr.io/aaif-goose/oi-kit-inference-validation:cuda12.9.1-rust1.95.0-torch2.8.0-v1 \
+  ghcr.io/aaif-goose/oi-kit-inference-validation:cuda12.9.1-rust1.100.1-torch2.13.0-v1 \
   checkpoint_probe --help
 ```
 
-Use the `-git-<12-character commit>` tag emitted by the publish workflow, or
-the registry digest reported by it, when a run must remain tied to one source
-revision. The version tag is intentionally not named `latest`.
+For reproducible runs, use the manifest digest from the publish workflow. Both
+the version tag and the source-commit tag can be reassigned.
 
 Qualify each newly published image once on an NVIDIA host by running its real
 MXFP4 JIT path:
 
 ```bash
 docker run --rm --gpus all \
-  ghcr.io/aaif-goose/oi-kit-inference-validation:<immutable-tag-or-digest> \
+  ghcr.io/aaif-goose/oi-kit-inference-validation@sha256:<published-digest> \
   cuda_mxfp4_smoke
 ```
 

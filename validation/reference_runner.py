@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import platform
+import re
 import resource
 import sys
 import time
@@ -65,8 +66,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.warmup_runs < 0:
         parser.error("--warmup-runs must be non-negative")
-    if args.model and not pathlib.Path(args.model).exists() and not args.revision:
-        parser.error("--revision is required when --model is not a local path")
+    if args.revision is not None and not re.fullmatch(r"[0-9a-f]{40}", args.revision):
+        parser.error("--revision must be a full lowercase Hub commit SHA")
     return args
 
 
@@ -116,29 +117,6 @@ def auto_model_class(transformers, model_type: Optional[str]):
     return transformers.AutoModelForCausalLM
 
 
-def patch_nemotron_h_cache_registry(
-    model_type: Optional[str], cache_registry: dict, linear_attention_layer
-) -> List[str]:
-    """Backport the Transformers cache placeholder for cache-free MLP blocks."""
-    if model_type != "nemotron_h" or "mlp" in cache_registry:
-        return []
-    cache_registry["mlp"] = linear_attention_layer
-    return ["nemotron_h_mlp_cache_placeholder"]
-
-
-def apply_reference_compatibility_patches(model_type: Optional[str]) -> List[str]:
-    if model_type != "nemotron_h":
-        return []
-    from transformers.cache_utils import (  # pylint: disable=import-outside-toplevel
-        DYNAMIC_LAYER_TYPE_MAPPING,
-        LinearAttentionLayer,
-    )
-
-    return patch_nemotron_h_cache_registry(
-        model_type, DYNAMIC_LAYER_TYPE_MAPPING, LinearAttentionLayer
-    )
-
-
 def synchronize(torch, device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -180,19 +158,19 @@ def run_sequence(
     capture: bool,
     prefill_mode: str = "full",
 ) -> ReferenceRun:
+    import transformers
+
     tokens = torch.tensor([input_ids], dtype=torch.long, device=device)
     attention_mask = torch.ones_like(tokens)
     # A bounded hybrid cache cannot infer absolute positions from its retained
     # sliding history. Reserve the entire probe and advance positions explicitly.
     hybrid = (
         getattr(getattr(model, "generation_config", None), "cache_implementation", None)
-        == "hybrid"
+        == "hybrid" and hasattr(transformers, "HybridCache")
     )
     past_key_values = None
     if hybrid:
-        from transformers import HybridCache
-
-        past_key_values = HybridCache(
+        past_key_values = transformers.HybridCache(
             config=model.config,
             max_batch_size=1,
             # Transformers 4.48's sliding update rotates on the final allocated
@@ -339,7 +317,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise ValueError("CUDA was requested but torch.cuda.is_available() is false")
 
         model_type = probe.get("model", {}).get("effective_model_type")
-        compatibility_patches = apply_reference_compatibility_patches(model_type)
 
         load_kwargs = {
             "trust_remote_code": args.trust_remote_code,
@@ -448,7 +425,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ),
                 "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
                 "trust_remote_code": args.trust_remote_code,
-                "compatibility_patches": compatibility_patches,
             },
             "input": {
                 "token_ids": input_ids,

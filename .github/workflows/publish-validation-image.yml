@@ -26,7 +26,7 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/aaif-goose/oi-kit-inference-validation
-  VERSION_TAG: cuda12.9.1-rust1.95.0-torch2.8.0-v1
+  VERSION_TAG: cuda12.9.1-rust1.100.1-torch2.13.0-v1
 
 jobs:
   build-and-publish:
@@ -60,8 +60,19 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Install Docker Buildx
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output docker-buildx \
+            https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64
+          echo '903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4  docker-buildx' | sha256sum --check
+          install -Dm755 docker-buildx "${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins/docker-buildx"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Authenticate to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -102,7 +113,7 @@ jobs:
           platforms: linux/amd64
           push: true
           provenance: mode=max
-          sbom: true
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           cache-from: type=gha,scope=cuda-validation-amd64-builder
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}

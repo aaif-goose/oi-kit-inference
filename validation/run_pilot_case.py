@@ -7,6 +7,7 @@ import math
 import os
 import pathlib
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -56,6 +57,8 @@ def load_case(path: pathlib.Path, case_id: str) -> tuple[dict, dict]:
     case = matches[0]
     if case.get("status") != "enabled":
         raise ValueError("case {!r} is not enabled".format(case_id))
+    if not re.fullmatch(r"[0-9a-f]{40}", case["model"]["revision"]):
+        raise ValueError("pilot checkpoint revision must be a full lowercase Hub commit SHA")
     return manifest, case
 
 
@@ -197,7 +200,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if output_dir.exists() and any(output_dir.iterdir()) and not args.overwrite:
         raise ValueError("refusing to replace {}; pass --overwrite".format(output_dir))
     output_dir.mkdir(parents=True, exist_ok=True)
-    model_dir = args.model_root / args.case
+    model_dir = args.model_root / args.case / case["model"]["revision"]
     if args.refresh_model and model_dir.exists():
         shutil.rmtree(model_dir)
 

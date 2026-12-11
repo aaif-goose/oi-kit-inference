@@ -1,30 +1,19 @@
-# syntax=docker/dockerfile:1.7
-
-ARG TARGETPLATFORM=linux/amd64
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
 # Rust is mounted into the build step and is not retained in the final image.
-FROM --platform=${TARGETPLATFORM} docker.io/library/rust:1.95.0-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb AS rust-toolchain
+FROM docker.io/library/rust:1.100.1-bookworm@sha256:544d4010f765adba2f996d292a7c7e17ba6e980e9e55752568d861fa292bd601 AS rust-toolchain
 
 # linux/amd64 manifest for nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04.
-FROM --platform=${TARGETPLATFORM} docker.io/nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04@sha256:0447c3b139d17436d399cc9d5070062c5013bb1b1a35187c5020a644f642a1ef AS checkpoint-probe-builder
+FROM docker.io/nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04@sha256:0447c3b139d17436d399cc9d5070062c5013bb1b1a35187c5020a644f642a1ef AS checkpoint-probe-builder
 
 ENV DEBIAN_FRONTEND=noninteractive \
     SAFEMLX_CUDA_ARCHITECTURES="80;89;90" \
     CMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
     CUDAToolkit_ROOT=/usr/local/cuda
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential \
-        git \
-        libblas-dev \
-        liblapack-dev \
-        liblapacke-dev \
-        ninja-build \
-        pkg-config \
-        python3-pip \
-    && python3 -m pip install --no-cache-dir cmake==3.31.6 \
-    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=bind,source=validation/container,target=/inputs \
+    sh /inputs/install-ubuntu-packages.sh build-essential git libblas-dev liblapack-dev liblapacke-dev ninja-build pkg-config python3-pip \
+    && python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /inputs/cmake.txt
 
 # Build from a read-only context mount so repository sources and Cargo output
 # never become image layers. The linkage check permits only libcuda.so.1,
@@ -38,11 +27,11 @@ RUN --mount=type=bind,from=rust-toolchain,source=/usr/local/cargo/bin,target=/op
     set -eux; \
     export PATH="/opt/rust/bin:${PATH}"; \
     export RUSTUP_HOME=/opt/rustup; \
-    export RUSTUP_TOOLCHAIN=1.95.0-x86_64-unknown-linux-gnu; \
+    export RUSTUP_TOOLCHAIN=1.100.1-x86_64-unknown-linux-gnu; \
     export CARGO_HOME=/tmp/oi-kit-inference-cargo; \
     export CARGO_TARGET_DIR=/tmp/oi-kit-inference-target; \
     cd /src; \
-    rustc --version | grep -F 'rustc 1.95.0'; \
+    rustc --version | grep -F 'rustc 1.100.1'; \
     cargo build --locked --release \
         -p oi-kit-inference \
         --no-default-features \
@@ -85,12 +74,13 @@ RUN --mount=type=bind,from=rust-toolchain,source=/usr/local/cargo/bin,target=/op
         exit 1; \
     fi
 
-# linux/amd64 manifest for pytorch/pytorch:2.8.0-cuda12.9-cudnn9-runtime.
-FROM --platform=${TARGETPLATFORM} docker.io/pytorch/pytorch:2.8.0-cuda12.9-cudnn9-runtime@sha256:e05438443ae3c407e8d04447091a959dbb6757b6290b128770c3c787d4bd442b
+# The Ubuntu 24.04 runtime supplies CPython 3.12. The locked PyTorch wheels
+# supply the CUDA 12.9 math libraries, cuDNN and NVRTC.
+FROM docker.io/nvidia/cuda:12.9.1-base-ubuntu24.04@sha256:5d2e53778e2180e01676aa8bac1aada242e95230ec97e21ecfb33de4e27cd1df
 
 ARG BUILD_DATE=unknown
 ARG VCS_REF=unknown
-ARG IMAGE_VERSION=cuda12.9.1-rust1.95.0-torch2.8.0-v1
+ARG IMAGE_VERSION=cuda12.9.1-rust1.100.1-torch2.13.0-v1
 
 LABEL org.opencontainers.image.title="oi-kit-inference CUDA checkpoint validation" \
       org.opencontainers.image.description="Pinned CUDA environment for oi-kit-inference checkpoint correctness and performance probes" \
@@ -107,26 +97,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TOKENIZERS_PARALLELISM=false \
     PYTHONUNBUFFERED=1
 
-# Keep only runtime libraries in the final filesystem. The CUDA/cuDNN runtime
-# and PyTorch 2.8.0 are supplied by the digest-pinned parent image.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        libblas3 \
-        libgomp1 \
-        liblapack3 \
-        liblapacke \
-    && rm -rf /var/lib/apt/lists/*
-
-# Pin the direct Python validation dependencies. The complete resolved set is
-# recorded in /opt/oi-kit-inference/python-packages.lock.txt in the published image.
-RUN python -m pip install --no-cache-dir \
-        accelerate==1.14.0 \
-        huggingface-hub==1.24.0 \
-        PyYAML==6.0.3 \
-        safetensors==0.8.0 \
-        transformers==5.14.1 \
-    && python -m pip freeze | LC_ALL=C sort > /tmp/python-packages.lock.txt
+ENV PATH="/opt/validation/bin:${PATH}"
+RUN --mount=type=bind,source=validation/container,target=/inputs \
+    sh /inputs/install-ubuntu-packages.sh ca-certificates libblas3 libgomp1 liblapack3 liblapacke python3-venv \
+    && python3 -m venv /opt/validation \
+    && python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /inputs/requirements.txt \
+    && python -m pip check
 
 ENV SAFEMLX_CUDA_ARCHITECTURES="80;89;90" \
     CUDA_HOME=/usr/local/cuda \
@@ -145,12 +121,12 @@ COPY --from=checkpoint-probe-builder /usr/local/bin/cuda_mxfp4_smoke /usr/local/
 
 COPY validation /opt/oi-kit-inference/validation
 RUN set -eux; \
-    mv /tmp/python-packages.lock.txt /opt/oi-kit-inference/python-packages.lock.txt; \
+    python -m pip freeze | LC_ALL=C sort > /opt/oi-kit-inference/python-packages.lock.txt; \
     test -f "${CUDA_HOME}/include/cuda_runtime.h"; \
     test -f /usr/local/include/cute/numeric/numeric_types.hpp; \
     test -f /usr/local/include/cutlass/numeric_conversion.h; \
     test -d /usr/local/include/cccl/cuda; \
-    find /opt/conda/lib/python3.11/site-packages/nvidia \
+    find /opt/validation/lib/python3.12/site-packages/nvidia \
         -type d -name lib -print \
         | LC_ALL=C sort > /etc/ld.so.conf.d/pytorch-nvidia.conf; \
     test -s /etc/ld.so.conf.d/pytorch-nvidia.conf; \
@@ -165,7 +141,7 @@ RUN set -eux; \
     rm /tmp/checkpoint-probe.ldd; \
     python -m unittest validation.test_checkpoint_validation -q; \
     python -m unittest discover -s /opt/oi-kit-inference/validation -p 'test_projection_baseline.py' -q; \
-    python -c 'import torch, transformers; assert torch.__version__.startswith("2.8.0"); assert torch.version.cuda == "12.9"; assert transformers.__version__ == "5.14.1"'
+    python -c 'import torch, transformers; assert torch.__version__ == "2.13.0+cu129"; assert torch.version.cuda == "12.9"; assert transformers.__version__ == "5.27.0"'
 
 WORKDIR /workspace
 CMD ["/bin/bash"]
