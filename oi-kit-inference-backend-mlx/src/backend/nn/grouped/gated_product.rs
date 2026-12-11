@@ -937,12 +937,20 @@ impl PackedGatedProductGroups {
                 return Ok(output);
             }
         }
-        let prefill = self.prefill_window(
-            hidden_states,
-            top_k_weights,
-            mode == OutputMode::Combined && observer.is_none(),
-            stream,
-        )?;
+        // Keep each token's routing and expert projection in the same native
+        // window used by single-token decode during scoped verification.
+        let scalar_rows =
+            num_tokens > 1 && super::super::native_quantization::cuda_scalar_projections(stream)?;
+        let prefill = if scalar_rows {
+            PrefillWindow::full(1)
+        } else {
+            self.prefill_window(
+                hidden_states,
+                top_k_weights,
+                mode == OutputMode::Combined && observer.is_none(),
+                stream,
+            )?
+        };
         let chunk_tokens = prefill.tokens;
         let column_span = prefill.column_span;
         let finish_window = |output: Array| -> Result<Array, Exception> {
@@ -957,7 +965,8 @@ impl PackedGatedProductGroups {
             }
             Ok(output)
         };
-        if prefill.separate_tail == 0
+        if !scalar_rows
+            && prefill.separate_tail == 0
             && num_tokens <= GROUPED_PROJECTION_CHUNK_THRESHOLD.max(chunk_tokens)
         {
             return self
