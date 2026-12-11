@@ -227,7 +227,7 @@ pub(crate) fn project_row_tiles(
     let token_count = input.elem_count() / columns;
     let mut shape = input.dims().to_vec();
     *shape.last_mut().expect("projection has a feature axis") = rows;
-    if token_count == 0 {
+    if token_count == 0 || rows == 0 {
         return NativeTensor::zeros(shape, DType::F32, input.device());
     }
     let flat = input.reshape((token_count, columns))?;
