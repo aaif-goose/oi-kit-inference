@@ -1,10 +1,14 @@
+use super::backend;
 use anyhow::{ensure, Context, Result};
 use oi_kit_inference::api::{
-    inspect_artifact, ArtifactSource, ChatInputRequest, ChatMessage, ChatPart, GenerationRequest,
-    OutputMode, PreparedChatGenerationSettings, PreparedChatInput, PreparedTextModel,
+    inspect_artifact, ArtifactSource, ChatInputRequest, ChatMessage, ChatPart,
+    GenerationControlOptions, GenerationRequest, OutputMode, PreparedChatGenerationSettings,
+    PreparedChatInput, PreparedTextModel,
 };
-use super::backend;
-use oi_kit_inference_core::{DraftingPlan, ExecutionPlan, GenerationConfigOverrides};
+use oi_kit_inference_core::{
+    execution_control::SnapshotLimits, generation::SpeculativeRequestStatus, DraftingPlan,
+    ExecutionPlan, FinishReason, GenerationConfigOverrides,
+};
 use std::{fs, path::Path};
 
 pub(super) fn compare_embedded(path: &Path, max_draft_tokens: usize) -> Result<()> {
@@ -41,20 +45,29 @@ pub(super) fn compare_standalone_mtp(path: &Path, draft: &Path) -> Result<()> {
 }
 
 pub(super) fn compare_assistant(path: &Path, assistant: &Path) -> Result<()> {
-    compare(
-        path,
-        DraftingPlan::External {
-            model: assistant
-                .to_str()
-                .context("assistant path is not UTF-8")?
-                .to_owned(),
-            residency: Default::default(),
-            placement: oi_kit_inference_core::DraftPlacementPlan::Target,
-            max_draft_tokens: 3,
-            lookahead: false,
-            adaptive_lookahead: false,
-        },
-    )
+    compare(path, external_draft(assistant)?)
+}
+
+fn external_draft(assistant: &Path) -> Result<DraftingPlan> {
+    Ok(DraftingPlan::External {
+        model: assistant
+            .to_str()
+            .context("assistant path is not UTF-8")?
+            .to_owned(),
+        residency: Default::default(),
+        placement: oi_kit_inference_core::DraftPlacementPlan::Target,
+        max_draft_tokens: 3,
+        lookahead: false,
+        adaptive_lookahead: false,
+    })
+}
+
+pub(super) fn compare_assistant_request(
+    path: &Path,
+    assistant: &Path,
+    media: Option<&ChatPart>,
+) -> Result<(usize, usize)> {
+    compare_execution(path, external_draft(assistant)?, None, media, true)
 }
 
 fn compare(path: &Path, drafting: DraftingPlan) -> Result<()> {
@@ -82,28 +95,67 @@ fn compare_with_prediction_source(
     drafting: DraftingPlan,
     source: Option<&Path>,
 ) -> Result<()> {
-    let chat_template = path.join("chat_template.jinja");
-    if path.is_dir() && !chat_template.exists() {
+    compare_execution(path, drafting, source, None, false).map(|_| ())
+}
+
+fn compare_execution(
+    path: &Path,
+    drafting: DraftingPlan,
+    source: Option<&Path>,
+    media: Option<&ChatPart>,
+    check_uninterrupted: bool,
+) -> Result<(usize, usize)> {
+    let chat_template = if media.is_some() && path.is_file() {
+        path.parent().context("missing GGUF directory")?
+    } else {
+        path
+    }
+    .join("chat_template.jinja");
+    if (path.is_dir() || media.is_some()) && !chat_template.exists() {
         fs::write(chat_template, "{{ messages[0].content }}")?;
     }
     let (device, factory) = backend::selection()?;
-    let target = ExecutionPlan::fully_resident(device);
+    let rank = crate::selected_ring_rank();
+    let mut target = ExecutionPlan::fully_resident(device);
+    if let Some(rank) = rank {
+        target = target.with_topology(rank.topology());
+    }
     let mut drafting = target.clone().with_drafting(drafting);
     if let Some(source) = source {
         drafting = drafting.with_prediction_source(source);
     }
     let load = |plan: &ExecutionPlan| -> Result<_> {
         let artifact = inspect_artifact(&ArtifactSource::new(path))?;
+        let parallel = rank
+            .map(|rank| -> Result<_> {
+                use oi_kit_inference_core::communication::{
+                    CommunicationCompletionPolicy, PipelineActivationDtype,
+                };
+                use oi_kit_inference_runtime::{ParallelLoadRequest, PipelineWireContract};
+                Ok(ParallelLoadRequest::new(
+                    rank,
+                    PipelineWireContract::new(PipelineActivationDtype::Float32),
+                    1,
+                    32,
+                    CommunicationCompletionPolicy::new(
+                        std::time::Duration::from_secs(30),
+                        oi_kit_inference_core::CompletionCancellationMode::QuarantineUntilComplete,
+                    )?,
+                )?)
+            })
+            .transpose()?;
         Ok(
             PreparedTextModel::from_artifact(artifact, Default::default())?
-                .select_execution_plan(&factory, plan, Default::default())?
+                .select_execution_plan(&factory, plan, parallel)?
                 .load()?,
         )
     };
     let input = || ChatInputRequest {
-        messages: vec![ChatMessage::User(vec![ChatPart::Text(
-            "ABCDEFGHIJKLM".into(),
-        )])],
+        messages: vec![ChatMessage::User(
+            std::iter::once(ChatPart::Text("ABCDEFGHIJKLM".into()))
+                .chain(media.cloned())
+                .collect(),
+        )],
         ..Default::default()
     };
     let settings = PreparedChatGenerationSettings {
@@ -116,35 +168,40 @@ fn compare_with_prediction_source(
     };
     let prefix = || vec![1, 17, 7, 4, 17, 5, 6, 8, 41, 12, 31, 33, 14];
     let mut baseline = load(&target)?;
-    let (chat, _) = baseline
-        .model_mut()
-        .prepare_chat_input(input())?
-        .into_parts();
-    let expected = baseline.generate(GenerationRequest {
-        input: PreparedChatInput::token_ids(&chat, prefix()),
+    let prepared = baseline.model_mut().prepare_chat_input(input())?;
+    if media.is_some() {
+        ensure!(
+            prepared.count().media_positions > 0,
+            "missing media positions"
+        );
+    }
+    let (chat, payload) = prepared.into_parts();
+    let request = |input| GenerationRequest {
+        input,
         output_mode: OutputMode::Text,
         settings,
         caller_stop_sequences: &[],
         cancellation: Default::default(),
         control_handle: None,
         on_event: |_| {},
-    })?;
+    };
+    let expected = baseline.generate(request(if media.is_some() {
+        payload.into_input(baseline.model(), &chat)?
+    } else {
+        PreparedChatInput::token_ids(&chat, prefix())
+    }))?;
     drop(baseline);
     let mut session = load(&drafting)?;
-    let (chat, _) = session
+    let (chat, payload) = session
         .model_mut()
         .prepare_chat_input(input())?
         .into_parts();
     let actual = session.with_controlled(
-        GenerationRequest {
-            input: PreparedChatInput::token_ids(&chat, prefix()),
-            output_mode: OutputMode::Text,
-            settings,
-            caller_stop_sequences: &[],
-            cancellation: Default::default(),
-            control_handle: None,
-            on_event: |_| {},
-        },
+        request(if media.is_some() {
+            payload.into_input(session.model(), &chat)?
+        } else {
+            PreparedChatInput::token_ids(&chat, prefix())
+        }),
         Default::default(),
         |advance| {
             advance.step()?;
@@ -162,12 +219,100 @@ fn compare_with_prediction_source(
     );
     ensure!(
         actual.token_ids == expected.token_ids && actual.finish_reason == expected.finish_reason,
-        "greedy target output changed during draft verification"
-    );
-    println!(
-        "compared {} speculative rounds, {} proposals",
-        stats.rounds(),
+        "greedy target output changed during draft verification. Target {:?} ({:?}), assisted {:?} ({:?}), {} of {} proposals accepted",
+        expected.token_ids,
+        expected.finish_reason,
+        actual.token_ids,
+        actual.finish_reason,
+        stats.accepted_tokens(),
         stats.draft_tokens()
     );
-    Ok(())
+    if check_uninterrupted {
+        let (chat, payload) = session
+            .model_mut()
+            .prepare_chat_input(input())?
+            .into_parts();
+        let uninterrupted = session.generate(request(if media.is_some() {
+            payload.into_input(session.model(), &chat)?
+        } else {
+            PreparedChatInput::token_ids(&chat, prefix())
+        }))?;
+        let uninterrupted_stats = uninterrupted
+            .stats()
+            .drafting
+            .as_ref()
+            .context("uninterrupted predictor did not run")?;
+        ensure!(
+            uninterrupted.token_ids == actual.token_ids
+                && uninterrupted.finish_reason == actual.finish_reason
+                && uninterrupted_stats.rounds() == stats.rounds()
+                && uninterrupted_stats.draft_tokens() == stats.draft_tokens(),
+            "uninterrupted and controlled speculative execution differ"
+        );
+        if media.is_none() {
+            let options = GenerationControlOptions {
+                speculative_snapshots: Some(SnapshotLimits {
+                    max_snapshots: 1,
+                    max_branches: 1,
+                    retained_bytes: 64 << 20,
+                    cumulative_copy_bytes: 256 << 20,
+                }),
+                ..Default::default()
+            };
+            let replay = session.with_controlled(
+                request(PreparedChatInput::token_ids(&chat, prefix())),
+                options,
+                |advance| {
+                    let lane = advance.speculative().expect("expected bound assistant");
+                    lane.step()?;
+                    let snapshot = lane.snapshot()?;
+                    let child = lane.fork(&snapshot)?;
+                    while lane.step()?.is_some() {}
+                    assert_eq!(lane.token_ids(), actual.token_ids);
+                    lane.restore(&snapshot)?;
+                    while lane.step()?.is_some() {}
+                    assert_eq!(lane.token_ids(), actual.token_ids);
+                    lane.exchange(&child)?;
+                    while lane.step()?.is_some() {}
+                    assert_eq!(lane.token_ids(), actual.token_ids);
+                    Ok(())
+                },
+            )?;
+            ensure!(
+                replay.finish_reason == actual.finish_reason,
+                "draft replay termination differs"
+            );
+
+            let mut committed = Vec::new();
+            let stopped = session.with_controlled(
+                request(PreparedChatInput::token_ids(&chat, prefix())),
+                Default::default(),
+                |advance| {
+                    let lane = advance.speculative().expect("expected bound assistant");
+                    while lane.status() != SpeculativeRequestStatus::TargetVerificationInFlight {
+                        assert!(
+                            lane.step()?.is_some(),
+                            "generation ended before verification"
+                        );
+                    }
+                    committed.extend_from_slice(lane.token_ids());
+                    lane.cancel()?;
+                    assert_eq!(lane.token_ids(), committed);
+                    assert_eq!(lane.status(), SpeculativeRequestStatus::Cancelled);
+                    Ok(())
+                },
+            )?;
+            ensure!(
+                stopped.token_ids == committed && stopped.finish_reason == FinishReason::Cancelled,
+                "cancelled draft published beyond the committed prefix"
+            );
+        }
+    }
+    println!(
+        "compared {} speculative rounds, {} proposals, {} accepted",
+        stats.rounds(),
+        stats.draft_tokens(),
+        stats.accepted_tokens(),
+    );
+    Ok((stats.accepted_tokens(), stats.draft_tokens()))
 }

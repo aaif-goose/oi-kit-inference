@@ -16,6 +16,10 @@ mod candle_backend;
 #[path = "support/generated_checkpoints/mlx_backend.rs"]
 mod mlx_backend;
 
+#[cfg(all(feature = "mlx", feature = "distributed"))]
+#[path = "support/generated_checkpoints/ring.rs"]
+mod ring;
+
 #[cfg(feature = "candle")]
 mod candle {
     use super::candle_backend as backend;
@@ -95,6 +99,13 @@ struct Args {
     format: Option<String>,
     #[arg(long, requires = "recipe")]
     quantization: Option<String>,
+    /// Run a compatible case across MLX Ring ranks as TENSORxPIPELINExEXPERT.
+    #[cfg(all(feature = "mlx", feature = "distributed"))]
+    #[arg(long, requires = "recipe")]
+    ring: Option<String>,
+    #[cfg(all(feature = "mlx", feature = "distributed"))]
+    #[arg(long, hide = true, requires = "ring")]
+    ring_workdir: Option<std::path::PathBuf>,
 }
 
 #[cfg(any(feature = "candle", feature = "mlx"))]
@@ -132,6 +143,22 @@ fn run() -> Result<()> {
     } else {
         Backend::Mlx
     });
+    #[cfg(all(feature = "mlx", feature = "distributed"))]
+    if let Some(topology) = &args.ring {
+        anyhow::ensure!(
+            matches!(backend, Backend::Mlx)
+                && args
+                    .recipe
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("flash-next-dflash2-gguf-")
+                        || id == "voicechat-facade-f32"),
+            "Ring checkpoint execution requires an MLX Flash Next DFlash2 or VoiceChat F32 case"
+        );
+        if args.ring_workdir.is_none() {
+            return ring::launch(topology);
+        }
+        ring::select_rank(topology)?;
+    }
     DEVICE
         .set(DevicePlan::new(backend.name(), &args.device)?)
         .map_err(|_| anyhow::anyhow!("duplicate generated checkpoint device"))?;
@@ -139,6 +166,14 @@ fn run() -> Result<()> {
         return backend.check();
     }
     backend.run(&args)
+}
+
+#[cfg(any(feature = "candle", feature = "mlx"))]
+fn selected_ring_rank() -> Option<oi_kit_inference_core::ParallelRankTopology> {
+    #[cfg(all(feature = "mlx", feature = "distributed"))]
+    return ring::rank();
+    #[cfg(not(all(feature = "mlx", feature = "distributed")))]
+    None
 }
 
 #[cfg(not(any(feature = "candle", feature = "mlx")))]
