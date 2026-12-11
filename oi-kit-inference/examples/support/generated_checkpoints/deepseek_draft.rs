@@ -1,6 +1,8 @@
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
 
+const TARGET_PROMPT: [i32; 5] = [4, 5, 6, 7, 8];
+
 pub(super) fn exercise_deepseek_gguf_draft(
     root: &Path,
     dspark: bool,
@@ -69,7 +71,7 @@ pub(super) fn exercise_deepseek_gguf_draft(
     let draft = admitted.prepare(1).map_err(anyhow::Error::msg)?;
     let primary = Checkpoint::open(&base.checkpoint)?;
     let context = super::backend::open_context()?;
-    let (anchor, target_capture, mut verify) = deepseek_target_capture(&primary, &args, &context)?;
+    let (anchor, target_capture) = deepseek_target_capture(&primary, &args, &context)?;
     let mut primary = primary.materializer();
     let definition = Arc::new(v4::component_definition(&args, None)?);
     let target_layers = args.num_hidden_layers as usize;
@@ -162,7 +164,8 @@ pub(super) fn exercise_deepseek_gguf_draft(
     } else {
         proposals.push(greedy_score(&scores)?);
     }
-    let accepted = verify(&base, &proposals)?;
+    let anchor_id = u32::try_from(anchor.to_i32_vec(&context)?[0])?;
+    let accepted = verify_target(&base, anchor_id, &proposals)?;
     super::speculative::compare_embedded(&base.checkpoint, if dspark { 4 } else { 1 })?;
     println!(
         "bound {} GGUF companion tensors, evaluated {} draft scores and checked a verification batch of {} proposals ({} accepted)",
@@ -280,15 +283,11 @@ fn greedy_score(row: &[f32]) -> Result<u32> {
     Ok(u32::try_from(index)?)
 }
 
-fn deepseek_target_capture<'a>(
+fn deepseek_target_capture(
     checkpoint: &oi_kit_inference_gguf::Checkpoint,
     complete: &oi_kit_inference_architectures::deepseek::V4Args,
-    context: &'a super::backend::Context,
-) -> Result<(
-    super::backend::NativeTensor,
-    super::backend::NativeTensor,
-    impl FnMut(&super::Fixture, &[u32]) -> Result<usize> + 'a,
-)> {
+    context: &super::backend::Context,
+) -> Result<(super::backend::NativeTensor, super::backend::NativeTensor)> {
     use oi_kit_inference_architectures::deepseek::{
         mtp::EmbeddedInput, translate_v4_gguf_weight_name, v4,
     };
@@ -362,8 +361,7 @@ fn deepseek_target_capture<'a>(
         bind_draft_parameters(unit, context, &mut load)?;
     }
     let mut state = PoolingAttentionState::device(v4::state_layout(&args)?)?;
-    let prompt = [4, 5, 6, 7, 8];
-    let ids = NativeTensor::from_i32_slice(&prompt, &[1, 5], context)?;
+    let ids = NativeTensor::from_i32_slice(&TARGET_PROMPT, &[1, 5], context)?;
     let (logits, forward) = model.forward_with_context(
         EmbeddedInput::Target {
             tokens: &ids,
@@ -377,52 +375,46 @@ fn deepseek_target_capture<'a>(
         .context("V4 target did not publish its draft capture")?
         .clone();
     let anchor = greedy_last_token(&logits, args.vocab_size, context)?;
-    let anchor_id = anchor.to_i32_vec(context)?[0] as u32;
-    let vocabulary = args.vocab_size as usize;
-    let verify = move |fixture: &super::Fixture, proposals: &[u32]| {
-        let mut batch = state.fork_prediction_target_state(context)?;
-        let tokens = std::iter::once(anchor_id)
-            .chain(proposals.iter().copied())
-            .map(i32::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-        let rows = i32::try_from(tokens.len())?;
-        let ids = NativeTensor::from_i32_slice(&tokens, &[1, rows], context)?;
-        let (logits, _) = {
-            // The facade uses decode-row reductions for causal target verification.
-            let _projections = NativeTensor::scope_scalar_projections(context, rows);
-            model.forward_with_context(
-                EmbeddedInput::Target {
-                    tokens: &ids,
-                    mask: None,
-                },
-                &mut batch,
-                context,
-            )?
-        };
-        let mut target = super::load(&fixture.checkpoint, fixture, true)?;
-        let prefill_scores = super::prefill(&mut target, &prompt)?;
-        let prefill_row = super::row(&target, prefill_scores, vocabulary)?;
-        ensure!(greedy_score(&prefill_row)? == anchor_id);
-        let batched = logits.to_f32_vec(context)?;
-        ensure!(batched.len() == tokens.len() * vocabulary);
-        let mut target_choices = Vec::with_capacity(tokens.len());
-        for (&token, row) in tokens.iter().zip(batched.chunks_exact(vocabulary)) {
-            let id = super::backend::tokens(&target, &[token])?;
-            let scores = super::backend::logits(target.decode(id)?.wait()?).context("missing target decode scores")?;
-            let expected = super::row(&target, scores, vocabulary)?;
-            let choice = greedy_score(&expected)?;
-            let report =
-                super::compare_checkpoint_logit_rows(row.to_vec(), expected, 1, vocabulary)?;
-            ensure!(
-                report.passed && greedy_score(row)? == choice,
-                "verification row {} differs from facade decoding: {report:?}",
-                target_choices.len(),
-            );
-            target_choices.push(choice);
-        }
-        verify_draft(proposals, &target_choices)
+    Ok((anchor, capture))
+}
+
+fn verify_target(fixture: &super::Fixture, anchor: u32, proposals: &[u32]) -> Result<usize> {
+    let tokens = std::iter::once(anchor)
+        .chain(proposals.iter().copied())
+        .map(i32::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    let vocabulary = fixture.vocabulary;
+    let mut target = super::load(&fixture.checkpoint, fixture, true)?;
+    let prefill_scores = super::prefill(&mut target, &TARGET_PROMPT)?;
+    let prefill_row = super::row(&target, prefill_scores, vocabulary)?;
+    ensure!(greedy_score(&prefill_row)? == anchor);
+    let decode_row = |runtime: &mut super::Runtime, ids: &[i32]| {
+        let tokens = super::backend::tokens(runtime, ids)?;
+        let scores = super::backend::logits(runtime.decode(tokens)?.wait()?)
+            .context("missing target decode scores")?;
+        super::row(runtime, scores, vocabulary)
     };
-    Ok((anchor, capture, verify))
+    let sequential = tokens
+        .iter()
+        .map(|token| decode_row(&mut target, std::slice::from_ref(token)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut target_choices = Vec::with_capacity(tokens.len());
+    // Both sides use the facade's exact encoded target. Its decode API
+    // publishes the last row, so replay each proposed prefix from the prompt.
+    for (row, expected) in sequential.into_iter().enumerate() {
+        target.reset()?;
+        super::prefill(&mut target, &TARGET_PROMPT)?;
+        let observed = decode_row(&mut target, &tokens[..=row])?;
+        let choice = greedy_score(&expected)?;
+        let report =
+            super::compare_checkpoint_logit_rows(observed.clone(), expected, 1, vocabulary)?;
+        ensure!(
+            report.passed && greedy_score(&observed)? == choice,
+            "verification row {row} differs from single-token decode: {report:?}",
+        );
+        target_choices.push(choice);
+    }
+    verify_draft(proposals, &target_choices)
 }
 
 fn verify_draft(proposals: &[u32], target_choices: &[u32]) -> Result<usize> {
