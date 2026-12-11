@@ -13,7 +13,9 @@ use oi_kit_inference_architectures::voicechat::{
     state::InterruptionFeedback,
     tts_feedback::OutputPolicy,
 };
-use oi_kit_inference_core::{scheduler::SemanticStateTransaction, BackendFailure};
+use oi_kit_inference_core::{
+    scheduler::SemanticStateTransaction, BackendFailure, RealtimeDecisionDiagnostics,
+};
 use oi_kit_inference_runtime::{
     MappedRealtimeFrameHostObserver, PrepublicationRealtimeFrame, RealtimeFrameHostObserver,
 };
@@ -28,6 +30,8 @@ use super::{
     VoiceChatReminderPlayback, VoiceChatReminderStep, VoiceChatToolTicket, VoiceChatToolWaitAction,
     VoiceChatToolWaitMessages, VoiceChatToolWaitPolicy, VoiceChatTurnError, VoiceChatTurnResolver,
 };
+
+mod consensus;
 
 mod fork;
 pub(super) mod snapshot;
@@ -481,18 +485,49 @@ impl<D> VoiceChatPublicationAdmission<D> {
     where
         H: RealtimeFrameHostObserver<T, Output = OwnedHostOutput<D>>,
     {
-        let staged = self.staged;
-        gate.project_host_output(move |frame: OwnedHostOutput<D>| {
-            let output = self.transition.stage(frame)?;
-            let mut slot = staged.borrow_mut();
-            if slot.is_some() {
-                return Err(VoiceChatPublicationError::Transaction(
-                    "output already staged",
-                ));
-            }
-            *slot = Some(output);
-            Ok(())
-        })
+        gate.project_host_output(move |frame| self.stage(frame, |_| Ok(())))
+    }
+
+    fn stage<V>(
+        self,
+        frame: OwnedHostOutput<D>,
+        proof: impl FnOnce(
+            &super::VoiceChatConversationOutput<D>,
+        ) -> Result<V, VoiceChatPublicationError>,
+    ) -> Result<V, VoiceChatPublicationError> {
+        let output = self.transition.stage(frame)?;
+        let value = proof(output.publication())?;
+        let mut slot = self.staged.borrow_mut();
+        if slot.is_some() {
+            return Err(VoiceChatPublicationError::Transaction(
+                "output already staged",
+            ));
+        }
+        *slot = Some(output);
+        Ok(value)
+    }
+}
+
+impl VoiceChatPublicationAdmission<RealtimeDecisionDiagnostics> {
+    /// Retains an exact identity of the staged host publication for rank consensus.
+    pub(super) fn attach_ranked<T, C, H>(
+        self,
+        gate: PrepublicationRealtimeFrame<T, C, H>,
+    ) -> PrepublicationRealtimeFrame<
+        T,
+        C,
+        MappedRealtimeFrameHostObserver<
+            H,
+            impl FnOnce(
+                OwnedHostOutput<RealtimeDecisionDiagnostics>,
+            )
+                -> Result<consensus::PublicationFingerprint, VoiceChatPublicationError>,
+        >,
+    >
+    where
+        H: RealtimeFrameHostObserver<T, Output = OwnedHostOutput<RealtimeDecisionDiagnostics>>,
+    {
+        gate.project_host_output(move |frame| self.stage(frame, consensus::fingerprint))
     }
 }
 

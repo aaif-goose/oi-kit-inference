@@ -8,7 +8,7 @@ use oi_kit_inference_core::sampling::DenseSamplingBackend;
 
 #[path = "execution_coordination.rs"]
 mod coordination;
-use coordination::ExecutionCoordination;
+pub use coordination::ExecutionCoordination;
 use coordination::{finish_child, gate, invocation_descriptor, ExecutionPhase};
 pub use oi_kit_inference_core::realtime_mechanisms::RealtimeJointStateParts;
 

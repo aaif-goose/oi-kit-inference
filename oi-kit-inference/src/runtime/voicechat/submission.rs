@@ -9,12 +9,15 @@ use oi_kit_inference_architectures::voicechat::{
     schedule::AudioSource,
     tts_ingress::PromptLayout,
 };
-use oi_kit_inference_core::{scheduler::TransitionOutput, BackendFailure, Completion};
+use oi_kit_inference_core::{
+    scheduler::{DistributedTransitionOutput, TransitionOutput},
+    BackendFailure, Completion, RealtimeDecisionDiagnostics,
+};
 use oi_kit_inference_runtime::{PrepublicationRealtimeFrame, RealtimeFrameHostObserver};
 
 use super::{
-    PreparedVoiceChatPrompt, VoiceChatPublicationBranch, VoiceChatPublicationError, VoiceChatWork,
-    VoiceChatWorkKind,
+    PreparedVoiceChatPrompt, VoiceChatPublicationAdmission, VoiceChatPublicationBranch,
+    VoiceChatPublicationError, VoiceChatWork, VoiceChatWorkKind,
 };
 
 /// Explicit streaming output flags, independent of the TTS model's input policy.
@@ -115,6 +118,33 @@ impl<D: 'static> VoiceChatWork<D> {
         H: RealtimeFrameHostObserver<F, Output = OwnedHostOutput<D>> + 'static,
         H::Error: Send + Sync,
     {
+        self.submit_with_publication(branch, inputs, submit, |admission, gate| {
+            VoiceChatSubmittedWork {
+                inner: Box::new(Submitted {
+                    gate: admission.attach(gate),
+                    distributed_descriptor: None,
+                }),
+            }
+        })
+    }
+
+    fn submit_with_publication<T, B, F, C, H>(
+        &self,
+        branch: &mut VoiceChatPublicationBranch<B, D>,
+        inputs: &VoiceChatExecutionInputs<'_, T>,
+        submit: impl FnOnce(
+            &mut B,
+            &Invocation<'_, T>,
+        ) -> Result<PrepublicationRealtimeFrame<F, C, H>, BackendFailure>,
+        publication: impl FnOnce(
+            VoiceChatPublicationAdmission<D>,
+            PrepublicationRealtimeFrame<F, C, H>,
+        ) -> VoiceChatSubmittedWork,
+    ) -> Result<VoiceChatSubmittedWork, VoiceChatExecutionError>
+    where
+        B: PcmInputState,
+        H: RealtimeFrameHostObserver<F, Output = OwnedHostOutput<D>>,
+    {
         match self.kind() {
             VoiceChatWorkKind::Prefill { backbone_tokens } => {
                 let prepared = inputs.backbone_prompt_positions()?;
@@ -188,8 +218,40 @@ impl<D: 'static> VoiceChatWork<D> {
             VoiceChatWorkKind::Drain => submit(neural, &Invocation::Drain),
         }
         .map_err(VoiceChatExecutionError::Backend)?;
-        Ok(VoiceChatSubmittedWork {
-            inner: Box::new(Submitted(admission.attach(gate))),
+        Ok(publication(admission, gate))
+    }
+}
+
+impl VoiceChatWork<RealtimeDecisionDiagnostics> {
+    /// Submits admitted work and retains the complete staged publication identity
+    /// for the shared rank scheduler to agree before adoption.
+    pub fn submit_ranked<T, B, F, C, H>(
+        &self,
+        branch: &mut VoiceChatPublicationBranch<B, RealtimeDecisionDiagnostics>,
+        inputs: &VoiceChatExecutionInputs<'_, T>,
+        submit: impl FnOnce(
+            &mut B,
+            &Invocation<'_, T>,
+        ) -> Result<PrepublicationRealtimeFrame<F, C, H>, BackendFailure>,
+    ) -> Result<VoiceChatSubmittedWork, VoiceChatExecutionError>
+    where
+        B: PcmInputState,
+        F: 'static,
+        C: Completion + 'static,
+        C::Error: Send + Sync + 'static,
+        H: RealtimeFrameHostObserver<F, Output = OwnedHostOutput<RealtimeDecisionDiagnostics>>
+            + 'static,
+        H::Error: Send + Sync,
+    {
+        self.submit_with_publication(branch, inputs, submit, |admission, gate| {
+            VoiceChatSubmittedWork {
+                inner: Box::new(Submitted {
+                    gate: admission.attach_ranked(gate),
+                    distributed_descriptor: Some(
+                        DistributedTransitionOutput::encode_distributed_output,
+                    ),
+                }),
+            }
         })
     }
 }
@@ -198,7 +260,7 @@ impl<D: 'static> VoiceChatWork<D> {
 /// The erased inner gate retains native resources and performs host validation
 /// exactly once. It borrows neither the executor nor prepared input views.
 pub struct VoiceChatSubmittedWork {
-    inner: Box<dyn TransitionOutput<Error = BackendFailure>>,
+    inner: Box<dyn DistributedTransitionOutput<Error = BackendFailure>>,
 }
 
 impl TransitionOutput for VoiceChatSubmittedWork {
@@ -217,9 +279,18 @@ impl TransitionOutput for VoiceChatSubmittedWork {
     }
 }
 
+impl DistributedTransitionOutput for VoiceChatSubmittedWork {
+    fn encode_distributed_output(&self, output: &mut Vec<u32>) -> Result<(), String> {
+        self.inner.encode_distributed_output(output)
+    }
+}
+
 // Native completion/observer errors remain implementation details. The shared
 // gate still owns observation, exact completion and retained-resource lifetime.
-struct Submitted<O>(O);
+struct Submitted<O> {
+    gate: O,
+    distributed_descriptor: Option<fn(&O, &mut Vec<u32>) -> Result<(), String>>,
+}
 impl<O> TransitionOutput for Submitted<O>
 where
     O: TransitionOutput,
@@ -227,17 +298,30 @@ where
 {
     type Error = BackendFailure;
     fn is_complete(&self) -> Result<bool, BackendFailure> {
-        self.0.is_complete().map_err(|error| {
+        self.gate.is_complete().map_err(|error| {
             BackendFailure::from_error(error).with_operation("VoiceChat completion and publication")
         })
     }
     fn retained_resources(&self) -> usize {
-        self.0.retained_resources()
+        self.gate.retained_resources()
     }
     fn backend_name(&self) -> Option<String> {
-        self.0.backend_name()
+        self.gate.backend_name()
     }
     fn physically_preemptible(&self) -> bool {
-        self.0.physically_preemptible()
+        self.gate.physically_preemptible()
+    }
+}
+
+impl<O> DistributedTransitionOutput for Submitted<O>
+where
+    O: TransitionOutput,
+    O::Error: Send + Sync + 'static,
+{
+    fn encode_distributed_output(&self, output: &mut Vec<u32>) -> Result<(), String> {
+        let descriptor = self
+            .distributed_descriptor
+            .ok_or("VoiceChat completion has no ranked publication descriptor")?;
+        descriptor(&self.gate, output)
     }
 }

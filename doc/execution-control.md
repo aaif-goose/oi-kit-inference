@@ -2209,11 +2209,9 @@ the enclosing scheduler retains authority for issuing those epochs. Failed
 candidate state is discarded, and poisoned communication
 or a noncommitted outcome requires recovery before runtime reuse.
 
-This component path does not select independent RNG decisions, turn policy or
-tool execution on individual ranks. The full coupled VoiceChat graph and public
-bound session loader remain single-device compositions; distributed conversational
-commit, snapshots and externally delivered speech are not established by the
-component's commit agreement.
+The enclosing speech session owns RNG selection, turn policy, tool execution,
+snapshots and externally delivered speech. Component agreement publishes the
+selected TTS output to that session.
 
 The `oi-kit-inference audio realtime` command advances this bound session with wall-clock or recorded timestamps,
 retries bounded PCM submission and drains committed publications to speakers,
@@ -2850,11 +2848,16 @@ after execution has started, a fresh unpublished branch; exact native completion
 and discard remain the enclosing owner's responsibility. Agreement never commits
 speech, tool events or neural caches.
 
-This behavior applies to replicated ordinary providers. The component gates do
-not make unguarded internal TP collectives safe: providers must agree their own
-fallible preparation before entering those collectives. The native cold loader
-selects ordinary execution, so this authority does not establish a
-native distributed conversation session.
+The ranked PCM facade selects rank-local Nemotron-H parameter and hybrid cache
+layouts while retaining one speech graph and TTS cache per participant.
+`prepare_ranked_speech_selection` performs cold selection, and
+`bind_ranked_speech` adopts the selected tensor group, bounded agreement and
+owner broadcast resources. All participants drive the same recorded inputs.
+The typed public scheduler agrees work, exact publication content and native
+completion before adopting a candidate or publishing PCM. The native MLX Ring
+fixture exercises this route on CPU and Metal by comparing the live PCM output
+and codec drain of a restored session and an isolated fork.
+Released-checkpoint comparisons cover single-device execution.
 
 MLX supplies a joint hybrid/key-value transaction owner for these cache families.
 It admits one isolated candidate at a time, charges bounded copy work before

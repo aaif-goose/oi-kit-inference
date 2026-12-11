@@ -21,36 +21,37 @@ pub use oi_kit_inference_architectures::lfm3::audio::{
 pub use oi_kit_inference_architectures::voicechat::precision::{SpeechFloat, SpeechPrecision};
 
 pub use crate::runtime::voicechat::{
-    BoundVoiceChatFork, BoundVoiceChatSession, PreparedVoiceChatPhrase, PreparedVoiceChatPrompt,
-    PreparedVoiceChatSession, PreparedVoiceChatToolResponse, VoiceChatAdvance, VoiceChatAgentText,
-    VoiceChatBlocked, VoiceChatConversation, VoiceChatConversationError,
-    VoiceChatConversationOutput, VoiceChatDecodeError, VoiceChatDecodeLimits,
-    VoiceChatExecutionError, VoiceChatExecutionInputs, VoiceChatExecutor, VoiceChatFork,
-    VoiceChatInitialReminder, VoiceChatInputConfig, VoiceChatInputError, VoiceChatInputPermit,
-    VoiceChatInputSender, VoiceChatInputStatus, VoiceChatLoadSelection, VoiceChatLoadingError,
-    VoiceChatPhrasePolicy, VoiceChatPreparation, VoiceChatPublicationAdmission,
-    VoiceChatPublicationBranch, VoiceChatPublicationCapacity, VoiceChatPublicationError,
-    VoiceChatPublicationLimits, VoiceChatPublicationPermit, VoiceChatPublicationReceiver,
-    VoiceChatPublicationState, VoiceChatPublicationUsage, VoiceChatReminderPlayback,
-    VoiceChatReminderStep, VoiceChatSession, VoiceChatSessionConfig, VoiceChatSessionError,
-    VoiceChatSessionFailure, VoiceChatSessionProgress, VoiceChatSessionSnapshot,
-    VoiceChatSessionStatus, VoiceChatSnapshotError, VoiceChatSpeechOptions, VoiceChatStartError,
-    VoiceChatStartOptions, VoiceChatStartupInputs, VoiceChatSubmittedWork, VoiceChatTextError,
-    VoiceChatTextKind, VoiceChatTextLimits, VoiceChatTextPreparation, VoiceChatToolAudioPolicy,
-    VoiceChatToolBatch, VoiceChatToolChannel, VoiceChatToolError, VoiceChatToolLimits,
-    VoiceChatToolTicket, VoiceChatToolWait, VoiceChatToolWaitAction, VoiceChatToolWaitError,
-    VoiceChatToolWaitMessages, VoiceChatToolWaitPolicy, VoiceChatTranscriptionText,
-    VoiceChatTurnAdmission, VoiceChatTurnError, VoiceChatTurnEvent, VoiceChatTurnIdentity,
-    VoiceChatTurnLimits, VoiceChatTurnPolicy, VoiceChatTurnResolver, VoiceChatTurnTaking,
-    VoiceChatWork, VoiceChatWorkKind,
+    bind_ranked_speech, BoundVoiceChatFork, BoundVoiceChatSession, PreparedVoiceChatPhrase,
+    PreparedVoiceChatPrompt, PreparedVoiceChatSession, PreparedVoiceChatToolResponse,
+    VoiceChatAdvance, VoiceChatAgentText, VoiceChatBlocked, VoiceChatConversation,
+    VoiceChatConversationError, VoiceChatConversationOutput, VoiceChatDecodeError,
+    VoiceChatDecodeLimits, VoiceChatExecutionError, VoiceChatExecutionInputs, VoiceChatExecutor,
+    VoiceChatFork, VoiceChatInitialReminder, VoiceChatInputConfig, VoiceChatInputError,
+    VoiceChatInputPermit, VoiceChatInputSender, VoiceChatInputStatus, VoiceChatLoadSelection,
+    VoiceChatLoadingError, VoiceChatPhrasePolicy, VoiceChatPreparation,
+    VoiceChatPublicationAdmission, VoiceChatPublicationBranch, VoiceChatPublicationCapacity,
+    VoiceChatPublicationError, VoiceChatPublicationLimits, VoiceChatPublicationPermit,
+    VoiceChatPublicationReceiver, VoiceChatPublicationState, VoiceChatPublicationUsage,
+    VoiceChatRankControl, VoiceChatReminderPlayback, VoiceChatReminderStep, VoiceChatSession,
+    VoiceChatSessionConfig, VoiceChatSessionError, VoiceChatSessionFailure,
+    VoiceChatSessionProgress, VoiceChatSessionSnapshot, VoiceChatSessionStatus,
+    VoiceChatSnapshotError, VoiceChatSpeechOptions, VoiceChatStartError, VoiceChatStartOptions,
+    VoiceChatStartupInputs, VoiceChatSubmittedWork, VoiceChatTextError, VoiceChatTextKind,
+    VoiceChatTextLimits, VoiceChatTextPreparation, VoiceChatToolAudioPolicy, VoiceChatToolBatch,
+    VoiceChatToolChannel, VoiceChatToolError, VoiceChatToolLimits, VoiceChatToolTicket,
+    VoiceChatToolWait, VoiceChatToolWaitAction, VoiceChatToolWaitError, VoiceChatToolWaitMessages,
+    VoiceChatToolWaitPolicy, VoiceChatTranscriptionText, VoiceChatTurnAdmission,
+    VoiceChatTurnError, VoiceChatTurnEvent, VoiceChatTurnIdentity, VoiceChatTurnLimits,
+    VoiceChatTurnPolicy, VoiceChatTurnResolver, VoiceChatTurnTaking, VoiceChatWork,
+    VoiceChatWorkKind,
 };
 
 mod loading;
 mod selection;
 pub use loading::{RealtimeLoadOptions, SpeechSessionOptions};
 pub use selection::{
-    prepare_realtime_selection, PreparedRealtimeSelection, PreparedSpeechResources,
-    PreparedSpeechSelection, RealtimeLoadError,
+    prepare_ranked_speech_selection, prepare_realtime_selection, PreparedRealtimeSelection,
+    PreparedSpeechResources, PreparedSpeechSelection, RealtimeLoadError,
 };
 mod categorical;
 mod categorical_binding;
@@ -64,9 +65,10 @@ pub use speech::{
 };
 
 pub use oi_kit_inference_architectures::realtime::{
-    prepare_realtime_model, prepare_voicechat_model_with_manifest, PreparedRealtimeArtifact,
-    RealtimeArtifactRequest, RealtimeArtifactSource, RealtimeAssetDirectories,
-    RealtimePreparationError, VoiceChatArtifactManifest,
+    prepare_realtime_model, prepare_voicechat_model_with_manifest,
+    prepare_voicechat_split_model_with_manifest, PreparedRealtimeArtifact, RealtimeArtifactRequest,
+    RealtimeArtifactSource, RealtimeAssetDirectories, RealtimePreparationError,
+    VoiceChatArtifactManifest, VoiceChatSplitArtifactManifest,
 };
 
 pub use oi_kit_inference_architectures::voicechat::silence::{

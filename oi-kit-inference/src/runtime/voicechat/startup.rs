@@ -24,7 +24,7 @@ use oi_kit_inference_runtime::{
 
 use super::{
     BoundVoiceChatSession, PreparedVoiceChatPrompt, PreparedVoiceChatSession, VoiceChatExecutor,
-    VoiceChatSessionError, VoiceChatSpeechOptions,
+    VoiceChatRankControl, VoiceChatSessionError, VoiceChatSpeechOptions,
 };
 
 /// Selected cache storage and finite copy budgets for native startup.
@@ -46,6 +46,9 @@ pub enum VoiceChatStartError {
     /// Selected cache layouts disagree with the retained architecture.
     #[error(transparent)]
     Geometry(#[from] NeuralStateGeometryError),
+    /// The selected backbone cannot be constructed at this tensor rank.
+    #[error(transparent)]
+    Backbone(#[from] oi_kit_inference_architectures::voicechat::backbone::BackbonePreparationError),
     /// Exact parameter admission or component construction failed.
     #[error(transparent)]
     Construction(#[from] VoiceChatConstructionError),
@@ -120,11 +123,47 @@ impl PreparedVoiceChatSession<'_> {
         Q: RealtimeQueue<Tensor = T>,
         E: VoiceChatExecutor<SessionGeneration<T, M>, RealtimeDecisionDiagnostics>,
     {
+        self.start_selected(residency, selection, mechanisms, bind, executor, None)
+    }
+
+    pub(super) fn start_selected<T, M, C, Q, E>(
+        self,
+        residency: &VoiceChatResidencyPolicy,
+        selection: VoiceChatLoadSelection<'_>,
+        mechanisms: &M,
+        bind: impl FnOnce(
+            PreparedVoiceChatConstruction<'_>,
+            FrontendOptions,
+            &VoiceChatResidencyPolicy,
+        ) -> Result<
+            (SharedRealtimeExecution<C, Q>, InputState<T>),
+            VoiceChatConstructionError,
+        >,
+        executor: impl FnOnce(SharedRealtimeExecution<C, Q>, VoiceChatStartupInputs<T>) -> E,
+        control: Option<VoiceChatRankControl>,
+    ) -> Result<
+        BoundVoiceChatSession<SessionGeneration<T, M>, RealtimeDecisionDiagnostics, E>,
+        VoiceChatStartError,
+    >
+    where
+        T: Tensor,
+        M: SpeechRealtimeMechanisms,
+        C: VoiceChatStartupComponents<T> + 'static,
+        Q: RealtimeQueue<Tensor = T>,
+        E: VoiceChatExecutor<SessionGeneration<T, M>, RealtimeDecisionDiagnostics>,
+    {
         let parts = self.into_parts();
-        parts
-            .construction
-            .neural_state_geometry()
-            .validate_layouts(selection.backbone.layout(), selection.tts.layout())?;
+        let ranked_geometry = control
+            .map(|authority| {
+                parts
+                    .construction
+                    .tensor_rank_state_geometry(authority.rank())
+            })
+            .transpose()?;
+        let geometry = ranked_geometry
+            .as_ref()
+            .unwrap_or_else(|| parts.construction.neural_state_geometry());
+        geometry.validate_layouts(selection.backbone.layout(), selection.tts.layout())?;
         let backbone_plan = selection
             .backbone
             .allocation()
@@ -178,7 +217,7 @@ impl PreparedVoiceChatSession<'_> {
         )?;
         let random = HostRandomState::with_seed(selection.seed);
         let state = parts.generation.initialize(input, neural, random)?;
-        Ok(BoundVoiceChatSession::start(
+        Ok(BoundVoiceChatSession::start_with_rank(
             state,
             parts.conversation,
             parts.input_config,
@@ -195,6 +234,7 @@ impl PreparedVoiceChatSession<'_> {
                     speech: parts.speech,
                 },
             ),
+            control,
         )?)
     }
 }

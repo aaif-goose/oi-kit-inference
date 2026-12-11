@@ -13,13 +13,14 @@ use oi_kit_inference_architectures::{
     realtime::{PreparedRealtimeArtifact, RealtimeArtifactVisitor},
     voicechat::{
         artifact::RetainedVoiceChatArtifacts,
+        backbone::BackbonePreparationError,
         component_residency::{
             VoiceChatResidencyError, VoiceChatResidencyPolicy, VoiceChatResidencyReport,
         },
         state::VoiceChatStateSelectionError,
     },
 };
-use oi_kit_inference_core::BackendFailure;
+use oi_kit_inference_core::{BackendFailure, ParallelRankTopology};
 use oi_kit_inference_runtime::{RealtimeCopyLimits, RealtimeLoadSupport, SelectedStateRealization};
 
 /// Portable failure during cold selection or native binding.
@@ -48,6 +49,9 @@ pub enum RealtimeLoadError {
     /// Selected cache mechanisms cannot implement the declared state.
     #[error(transparent)]
     State(#[from] VoiceChatStateSelectionError),
+    /// The selected voice backbone cannot be constructed at this rank.
+    #[error(transparent)]
+    SpeechBackbone(#[from] BackbonePreparationError),
     /// Speech session binding failed.
     #[error(transparent)]
     SpeechStart(#[from] VoiceChatStartError),
@@ -76,7 +80,32 @@ pub fn prepare_realtime_selection<'a>(
     options: &RealtimeLoadOptions,
     support: &impl RealtimeLoadSupport,
 ) -> Result<PreparedRealtimeSelection<'a>, RealtimeLoadError> {
-    artifact.visit(Select { options, support })
+    artifact.visit(Select {
+        options,
+        support,
+        rank: None,
+    })
+}
+
+/// Selects rank-local VoiceChat resources before binding any native tensors.
+pub fn prepare_ranked_speech_selection<'a>(
+    artifact: &'a PreparedRealtimeArtifact,
+    options: &super::SpeechSessionOptions,
+    support: &impl RealtimeLoadSupport,
+    control: super::VoiceChatRankControl,
+) -> Result<Box<PreparedSpeechSelection<'a>>, RealtimeLoadError> {
+    let options = RealtimeLoadOptions::Speech(options.clone());
+    match artifact.visit(Select {
+        options: &options,
+        support,
+        rank: Some(control.rank()),
+    })? {
+        PreparedRealtimeSelection::Speech(selection) => Ok(selection),
+        PreparedRealtimeSelection::Categorical(_) => Err(RealtimeLoadError::Protocol {
+            required: "PCM conversation",
+            requested: "categorical",
+        }),
+    }
 }
 
 impl PreparedRealtimeSelection<'_> {
@@ -125,6 +154,7 @@ impl PreparedSpeechResources {
 struct Select<'a, S> {
     options: &'a RealtimeLoadOptions,
     support: &'a S,
+    rank: Option<ParallelRankTopology>,
 }
 impl<'a, S: RealtimeLoadSupport> RealtimeArtifactVisitor<'a> for Select<'_, S> {
     type Output = PreparedRealtimeSelection<'a>;
@@ -162,13 +192,26 @@ impl<'a, S: RealtimeLoadSupport> RealtimeArtifactVisitor<'a> for Select<'_, S> {
         let prepared = PreparedVoiceChatSession::from_retained(artifacts, &options.conversation)?
             .with_quantization(options.quantization)?;
         let construction = prepared.construction();
-        let [backbone, tts] = construction
-            .neural_state_geometry()
+        let ranked_geometry = self
+            .rank
+            .map(|rank| construction.tensor_rank_state_geometry(rank))
+            .transpose()?;
+        let geometry = ranked_geometry
+            .as_ref()
+            .unwrap_or_else(|| construction.neural_state_geometry());
+        let [backbone, tts] = geometry
             .select_state_realizations(&options.state, self.support.independent_state_support())?;
-        let report = options.parameters.validate(
-            construction.backbone_parameters(),
-            construction.speech_providers(),
-        )?;
+        let report = match self.rank {
+            Some(rank) => options.parameters.validate_tensor_rank(
+                construction.backbone_parameters(),
+                construction.speech_providers(),
+                rank,
+            )?,
+            None => options.parameters.validate(
+                construction.backbone_parameters(),
+                construction.speech_providers(),
+            )?,
+        };
         Ok(PreparedRealtimeSelection::Speech(Box::new(
             PreparedSpeechSelection {
                 prepared,

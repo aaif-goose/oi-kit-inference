@@ -39,9 +39,9 @@ pub use driver::{
     VoiceChatWork, VoiceChatWorkKind,
 };
 pub use session::{
-    VoiceChatFork, VoiceChatSession, VoiceChatSessionConfig, VoiceChatSessionError,
-    VoiceChatSessionFailure, VoiceChatSessionProgress, VoiceChatSessionSnapshot,
-    VoiceChatSessionStatus, VoiceChatSnapshotError,
+    VoiceChatFork, VoiceChatRankControl, VoiceChatSession, VoiceChatSessionConfig,
+    VoiceChatSessionError, VoiceChatSessionFailure, VoiceChatSessionProgress,
+    VoiceChatSessionSnapshot, VoiceChatSessionStatus, VoiceChatSnapshotError,
 };
 pub use submission::{
     VoiceChatExecutionError, VoiceChatExecutionInputs, VoiceChatSpeechOptions,
@@ -79,5 +79,6 @@ pub use tools::{
 };
 
 mod binding;
+pub use binding::bind_ranked_speech;
 pub(crate) use binding::bind_speech;
 pub use startup::{VoiceChatLoadSelection, VoiceChatStartError, VoiceChatStartupInputs};

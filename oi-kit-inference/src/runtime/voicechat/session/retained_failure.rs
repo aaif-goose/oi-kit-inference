@@ -3,7 +3,7 @@
 use std::{cell::RefCell, error::Error, fmt, rc::Rc, sync::Arc};
 
 use oi_kit_inference_core::{
-    scheduler::{SemanticStateTransaction, TransitionOutput},
+    scheduler::{DistributedTransitionOutput, SemanticStateTransaction, TransitionOutput},
     BackendFailure,
 };
 
@@ -107,5 +107,11 @@ impl TransitionOutput for TrackedOutput {
 
     fn physically_preemptible(&self) -> bool {
         self.inner.physically_preemptible()
+    }
+}
+
+impl DistributedTransitionOutput for TrackedOutput {
+    fn encode_distributed_output(&self, output: &mut Vec<u32>) -> Result<(), String> {
+        self.inner.encode_distributed_output(output)
     }
 }

@@ -23,7 +23,8 @@ use oi_kit_inference_nn::{
 };
 use oi_kit_inference_runtime::{
     LayerRuntimeState, LayeredInvocation, LayeredTensorCohort, LocalComponentMechanisms,
-    ParameterUnitMechanisms, RealtimeGenerationBranch, RuntimeStateComponents,
+    ParallelLayeredInvocation, ParameterUnitMechanisms, RealtimeGenerationBranch,
+    RuntimeStateComponents,
 };
 
 use crate::nemotron_h;
@@ -32,12 +33,14 @@ use super::{
     agent_sampling::{AgentSampler, AgentSamplingPolicy},
     artifact::RetainedVoiceChatArtifacts,
     assembly::LearnedSpeechComponents,
-    backbone::{BackboneConstructionError, PreparedBackboneParameters},
+    backbone::{BackboneConstructionError, BackbonePreparationError, PreparedBackboneParameters},
+    backbone_execution::ParallelBackbone,
+    channels::ChannelAgreement,
     checkpoint::Component,
     component_residency::{
         VoiceChatResidencyError, VoiceChatResidencyPolicy, VoiceChatResidencyReport,
     },
-    execution::{Components, ExecutionOutput, Invocation},
+    execution::{Components, ExecutionCoordination, ExecutionOutput, Invocation},
     frontend::FrontendOptions,
     function_head_layered::FunctionHeadExecution,
     host::{HostPreparationError, PreparedHostConditioning},
@@ -195,6 +198,17 @@ impl<'a> PreparedVoiceChatConstruction<'a> {
         &self.neural_state_geometry
     }
 
+    /// State geometry for one sharded backbone and its replicated TTS cache.
+    pub fn tensor_rank_state_geometry(
+        &self,
+        rank: oi_kit_inference_core::ParallelRankTopology,
+    ) -> Result<NeuralStateGeometry, BackbonePreparationError> {
+        let (_, local) = self.backbone.tensor_parallel_bindings(rank)?;
+        Ok(self
+            .neural_state_geometry
+            .with_backbone_layout(local.state_layout().clone()))
+    }
+
     /// Derives shared generation policy from the exact retained controls and config.
     /// This remains cold and precedes materialization or native cache allocation.
     pub fn prepare_generation(
@@ -238,6 +252,58 @@ impl<'a> PreparedVoiceChatConstruction<'a> {
             + ComponentPreparation<Context = <B::Tensor as Tensor>::Context>,
         C: LayeredTensorCohort<B>,
     {
+        self.materialize_selected(options, policy, mechanisms, None)
+    }
+
+    /// Binds one exact tensor-parallel backbone and the replicated speech pools.
+    /// The caller selects rank-local cache allocation and collective resources.
+    pub fn materialize_tensor_parallel<B, S, H, C>(
+        self,
+        options: FrontendOptions,
+        policy: &VoiceChatResidencyPolicy,
+        mechanisms: &H,
+        rank: oi_kit_inference_core::ParallelRankTopology,
+    ) -> Result<
+        (BoundVoiceChatComponents<B, S, H, C>, InputState<B::Tensor>),
+        VoiceChatConstructionError,
+    >
+    where
+        B: GroupedNeuralBackend
+            + DistributedNeuralBackend
+            + SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
+            + 'static,
+        S: LayerRuntimeState<B>,
+        S::LayerState: AttentionCache<B::Tensor> + RuntimeStateComponents<B>,
+        H: ParameterUnitMechanisms<B>
+            + LocalComponentMechanisms<B, S>
+            + ComponentPreparation<Context = <B::Tensor as Tensor>::Context>,
+        C: LayeredTensorCohort<B>,
+    {
+        self.materialize_selected(options, policy, mechanisms, Some(rank))
+    }
+
+    fn materialize_selected<B, S, H, C>(
+        self,
+        options: FrontendOptions,
+        policy: &VoiceChatResidencyPolicy,
+        mechanisms: &H,
+        rank: Option<oi_kit_inference_core::ParallelRankTopology>,
+    ) -> Result<
+        (BoundVoiceChatComponents<B, S, H, C>, InputState<B::Tensor>),
+        VoiceChatConstructionError,
+    >
+    where
+        B: GroupedNeuralBackend
+            + DistributedNeuralBackend
+            + SubmissionBackend<Executor = <<B as NeuralBackend>::Tensor as Tensor>::Context>
+            + 'static,
+        S: LayerRuntimeState<B>,
+        S::LayerState: AttentionCache<B::Tensor> + RuntimeStateComponents<B>,
+        H: ParameterUnitMechanisms<B>
+            + LocalComponentMechanisms<B, S>
+            + ComponentPreparation<Context = <B::Tensor as Tensor>::Context>,
+        C: LayeredTensorCohort<B>,
+    {
         use oi_kit_inference_core::checkpoint_mechanisms::unit_binding::ComponentPreparationScope as _;
         oi_kit_inference_runtime::automatic_support::initialize_allocator_defaults(
             mechanisms.allocator_cache_defaults(),
@@ -245,16 +311,25 @@ impl<'a> PreparedVoiceChatConstruction<'a> {
         let scope = mechanisms.begin_component_preparation()?;
         let context = mechanisms.component_context();
         let result = (|| {
-            let residency_report = policy.validate(&self.backbone, &self.speech)?;
+            let residency_report = match rank {
+                Some(rank) => policy.validate_tensor_rank(&self.backbone, &self.speech, rank)?,
+                None => policy.validate(&self.backbone, &self.speech)?,
+            };
             let input = InputState::from_retained(self.artifacts, options)?;
             let (speech, _) =
                 self.speech
                     .materialize::<B, H, C>(policy.speech(), mechanisms, context)?;
             let backbone_scope = mechanisms.begin_local_preparation()?;
-            let backbone = self
-                .backbone
-                .prepare_local::<B, S>(policy.backbone(), context)
-                .map_err(oi_kit_inference_core::BackendFailure::from_error);
+            let backbone = match rank {
+                Some(rank) => {
+                    self.backbone
+                        .prepare_tensor_parallel::<B, S>(rank, policy.backbone(), context)
+                }
+                None => self
+                    .backbone
+                    .prepare_local::<B, S>(policy.backbone(), context),
+            }
+            .map_err(oi_kit_inference_core::BackendFailure::from_error);
             let backbone = backbone_scope.finish(backbone)?.bind(mechanisms, context)?;
             Ok((
                 VoiceChatComponents {
@@ -435,6 +510,56 @@ where
         begin(branch)?;
         execution
             .execute::<Sampling, _, _, _>(invocation, branch, None, context)
+            .map_err(BackendFailure::from_error)
+    }
+
+    /// Advances the same unpublished session branch using the retained tensor group.
+    ///
+    /// The caller retains completion and commits the resulting host publication
+    /// collectively. This invocation agrees provider readiness and submission-scope
+    /// creation before entering the learned component graph.
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_tensor_parallel<'a, Sampling, N, C>(
+        &'a mut self,
+        invocation: &Invocation<'_, B::Tensor>,
+        branch: &mut LocalInvocationBranch<B::Tensor, N, Sampling::RandomState, C>,
+        input_limits: PerceptionRnntLimits,
+        max_character_cells: usize,
+        parallel: &'a B::ParallelContext,
+        ingress_agreement: &'a mut ChannelAgreement<'a, <B::Tensor as Tensor>::Context>,
+        coordination: &mut ExecutionCoordination<'_, B::Tensor>,
+        context: &<B::Tensor as Tensor>::Context,
+        begin: impl FnOnce(
+            &LocalInvocationBranch<B::Tensor, N, Sampling::RandomState, C>,
+        ) -> Result<(), BackendFailure>,
+    ) -> Result<ExecutionOutput<B::Tensor>, BackendFailure>
+    where
+        Sampling: DenseSamplingBackend<
+            Logits = B::Tensor,
+            Token = B::Tensor,
+            Context = <B::Tensor as Tensor>::Context,
+        >,
+        Sampling::RandomState: Clone,
+        Sampling::Error: std::error::Error + Send + Sync + 'static,
+        R: ParallelLayeredInvocation<B, S, Architecture = nemotron_h::LayeredModel<B>>,
+        R::Error: std::error::Error + Send + Sync + 'static,
+        N: RealtimeJointStateParts<Left = S>,
+        X: CausalTransformerExecution<B, N::Right>,
+    {
+        let prepared = self.speech.execution(
+            ParallelBackbone::new(&mut self.backbone, parallel, Some(ingress_agreement)),
+            &self.host,
+            input_limits,
+            max_character_cells,
+        );
+        let mut execution = coordination.agree_preparation(
+            prepared.map_err(BackendFailure::from_error),
+            false,
+            context,
+        )?;
+        coordination.agree_preparation(begin(branch), true, context)?;
+        execution
+            .execute::<Sampling, _, _, _>(invocation, branch, Some(coordination), context)
             .map_err(BackendFailure::from_error)
     }
 

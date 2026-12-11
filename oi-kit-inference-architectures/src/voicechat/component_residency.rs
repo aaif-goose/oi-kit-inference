@@ -40,7 +40,26 @@ impl BackboneResources {
     pub fn from_prepared(
         prepared: &PreparedBackboneParameters,
     ) -> Result<Self, VoiceChatResidencyError> {
-        let (_, _, source, units, pinned) = prepared.prepare_bindings()?.into_parts();
+        let bindings = prepared.prepare_bindings()?;
+        Self::from_bindings(prepared, bindings)
+    }
+
+    /// Sizes the actual tensors and loading scratch retained by one tensor rank.
+    pub fn from_tensor_rank(
+        prepared: &PreparedBackboneParameters,
+        rank: oi_kit_inference_core::ParallelRankTopology,
+    ) -> Result<Self, VoiceChatResidencyError> {
+        let (bindings, _) = prepared.tensor_parallel_bindings(rank)?;
+        Self::from_bindings(prepared, bindings)
+    }
+
+    fn from_bindings(
+        prepared: &PreparedBackboneParameters,
+        bindings: oi_kit_inference_runtime::PreparedComponent<
+            std::sync::Arc<oi_kit_inference_runtime::ComponentDefinition>,
+        >,
+    ) -> Result<Self, VoiceChatResidencyError> {
+        let (_, _, source, units, pinned) = bindings.into_parts();
         let mut statics = pinned.into_values().flatten().collect::<Vec<_>>();
         statics.sort_by(|left, right| left.name().cmp(right.name()));
         let statics =
@@ -177,6 +196,21 @@ impl VoiceChatResidencyPolicy {
     ) -> Result<VoiceChatResidencyReport, VoiceChatResidencyError> {
         let speech = speech.validate_residency(&self.speech)?;
         self.combine(&BackboneResources::from_prepared(backbone)?, speech)
+    }
+
+    /// Admits sharded backbone weights and one complete copy of the speech pools
+    /// retained on this tensor rank.
+    pub fn validate_tensor_rank(
+        &self,
+        backbone: &PreparedBackboneParameters,
+        speech: &PreparedSpeechProviders,
+        rank: oi_kit_inference_core::ParallelRankTopology,
+    ) -> Result<VoiceChatResidencyReport, VoiceChatResidencyError> {
+        let speech = speech.validate_residency(&self.speech)?;
+        self.combine(
+            &BackboneResources::from_tensor_rank(backbone, rank)?,
+            speech,
+        )
     }
 
     fn combine(
