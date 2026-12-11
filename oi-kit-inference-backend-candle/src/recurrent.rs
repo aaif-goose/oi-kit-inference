@@ -84,10 +84,7 @@ pub(crate) fn gated_delta_scan(
         if q.device().is_metal() {
             return crate::metal_f32::gated_delta_scan(q, k, v, decay, beta, initial);
         }
-        if !q.device().is_cpu() {
-            candle_core::bail!("gated-delta scan is unavailable on this device");
-        }
-        let read = |x: &NativeTensor| x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+        let read = |x: &NativeTensor| crate::quantized::read_tile::<f32>(&x.to_dtype(DType::F32)?);
         let query = read(q)?;
         let key = read(k)?;
         let value = read(v)?;
