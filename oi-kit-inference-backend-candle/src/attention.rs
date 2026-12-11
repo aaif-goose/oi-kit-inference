@@ -200,9 +200,27 @@ pub(crate) fn attend_indexed_row(
         if let Some(local) = &input.local {
             let width = local.keys.dim(2) as usize;
             if width != 0 {
-                keys.push(local.keys.value.narrow(0, batch, 1)?);
-                values.push(local.values.value.narrow(0, batch, 1)?);
-                masks.push(mask_row(local.mask, shape, batch, query, width, context)?);
+                let keys_for_batch = local.keys.value.narrow(0, batch, 1)?;
+                let values_for_batch = local.values.value.narrow(0, batch, 1)?;
+                // A local window and the selected history share one softmax.
+                // Use the same key span for a query in decode and batched prefill
+                // without reading the mask back to the host.
+                let visible = local
+                    .mask
+                    .and_then(|mask| mask.local_visibility.as_deref())
+                    .filter(|geometry| geometry.shape() == [shape.2 as i32, width as i32])
+                    .and_then(|geometry| geometry.visible_columns(query as i32));
+                if let Some(visible) = visible {
+                    let start = visible.start as usize;
+                    let width = (visible.end - visible.start) as usize;
+                    keys.push(keys_for_batch.narrow(2, start, width)?);
+                    values.push(values_for_batch.narrow(2, start, width)?);
+                    masks.push(mask_row(None, shape, batch, query, width, context)?);
+                } else {
+                    keys.push(keys_for_batch);
+                    values.push(values_for_batch);
+                    masks.push(mask_row(local.mask, shape, batch, query, width, context)?);
+                }
             }
         }
         if let Some([gathered_keys, gathered_values]) = &gathered {

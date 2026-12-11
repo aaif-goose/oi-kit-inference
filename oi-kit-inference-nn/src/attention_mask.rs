@@ -90,9 +90,20 @@ impl LocalWindowVisibility {
         [self.causal.sequence(), self.causal.keys() - self.first_key]
     }
 
+    /// Contiguous visible key columns for a row of the cropped mask.
+    pub fn visible_columns(self, row: i32) -> Option<Range<i32>> {
+        if !(0..self.causal.sequence()).contains(&row) {
+            return None;
+        }
+        let position = self.causal.offset() + row;
+        let first = (position - self.max_past).max(self.first_key);
+        Some(first - self.first_key..position - self.first_key + 1)
+    }
+
     /// Whether the query row observes the key column in the cropped span.
     pub fn allows(self, row: i32, column: i32) -> bool {
-        (0..self.shape()[1]).contains(&column) && self.causal.allows(row, self.first_key + column)
+        self.visible_columns(row)
+            .is_some_and(|visible| visible.contains(&column))
     }
 }
 

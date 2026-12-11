@@ -9,9 +9,11 @@ impl PoolingCacheStorage for CandleCacheStorage {
         geometry: LocalWindowVisibility,
         queue: &CandleContext,
     ) -> Result<CandleTensor, BackendFailure> {
-        visibility(geometry.shape(), queue, |row, column| {
+        let mut mask = visibility(geometry.shape(), queue, |row, column| {
             geometry.allows(row, column)
-        })
+        })?;
+        mask.local_visibility = Some(Box::new(geometry));
+        Ok(mask)
     }
 
     fn pooled_visibility(
