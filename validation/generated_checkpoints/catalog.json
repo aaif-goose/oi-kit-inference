@@ -18721,7 +18721,8 @@
       "recipe": "voicechat-facade-affine4",
       "lane": "candle-cpu",
       "tags": [
-        "voicechat-checkpoint"
+        "voicechat-checkpoint",
+        "voicechat-rank-pcm"
       ],
       "sources": [
         {
@@ -18755,7 +18756,8 @@
       "recipe": "voicechat-facade-affine4-host",
       "lane": "candle-cpu",
       "tags": [
-        "voicechat-checkpoint"
+        "voicechat-checkpoint",
+        "voicechat-rank-pcm"
       ],
       "sources": [
         {
@@ -18789,7 +18791,8 @@
       "recipe": "voicechat-facade-affine8",
       "lane": "candle-cpu",
       "tags": [
-        "voicechat-checkpoint"
+        "voicechat-checkpoint",
+        "voicechat-rank-pcm"
       ],
       "sources": [
         {
@@ -18826,13 +18829,14 @@
     {
       "id": "voicechat-facade-safetensors-f32",
       "family": "nemotron_voicechat",
-      "profile": "voicechat-released-components-facade-disk-pcm-and-mlx-cpu-tp",
+      "profile": "voicechat-released-components-facade-disk-pcm",
       "format": "safetensors",
       "quantization": "F32",
       "recipe": "voicechat-facade-f32",
       "lane": "candle-cpu",
       "tags": [
-        "voicechat-checkpoint"
+        "voicechat-checkpoint",
+        "voicechat-rank-pcm"
       ],
       "sources": [
         {
@@ -18856,7 +18860,8 @@
       "recipe": "voicechat-facade-gguf-f16",
       "lane": "candle-cpu",
       "tags": [
-        "voicechat-checkpoint"
+        "voicechat-checkpoint",
+        "voicechat-rank-pcm"
       ],
       "sources": [
         {
@@ -18880,7 +18885,8 @@
       "recipe": "voicechat-facade-split-gguf-q4-0",
       "lane": "candle-cpu",
       "tags": [
-        "voicechat-checkpoint"
+        "voicechat-checkpoint",
+        "voicechat-rank-pcm"
       ],
       "sources": [
         {

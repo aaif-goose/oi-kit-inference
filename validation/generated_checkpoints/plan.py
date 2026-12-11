@@ -178,6 +178,7 @@ def select(args: argparse.Namespace) -> dict:
         {**{field: case[field] for field in ("id", "lane", "recipe", "family", "format", "quantization")},
          "workload": case.get("workload", "execution"),
          "exclusive": case.get("exclusive", False),
+         "tags": case["tags"],
          "reasons": [full_reason] if full_reason else reasons[case["id"]]}
         for case in sorted(cases, key=lambda case: case["id"])
         if full_reason or reasons[case["id"]]

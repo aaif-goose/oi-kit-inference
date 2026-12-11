@@ -2,13 +2,18 @@ use anyhow::{ensure, Context, Result};
 use oi_kit_inference_core::{ParallelRankTopology, ParallelTopology};
 use std::{
     net::TcpListener,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command},
     sync::OnceLock,
     time::{Duration, Instant},
 };
 
-static RANK: OnceLock<ParallelRankTopology> = OnceLock::new();
+struct RingRank {
+    topology: ParallelRankTopology,
+    workdir: PathBuf,
+}
+
+static RANK: OnceLock<RingRank> = OnceLock::new();
 
 fn topology(value: &str) -> Result<ParallelTopology> {
     let axes = value
@@ -27,14 +32,29 @@ fn topology(value: &str) -> Result<ParallelTopology> {
 }
 
 pub(super) fn rank() -> Option<ParallelRankTopology> {
-    RANK.get().copied()
+    RANK.get().map(|rank| rank.topology)
 }
 
-pub(super) fn select_rank(value: &str) -> Result<()> {
+pub(super) fn select_rank(value: &str, workdir: PathBuf) -> Result<()> {
     let global_rank = std::env::var("MLX_RANK")?.parse()?;
-    let rank = ParallelRankTopology::new(topology(value)?, global_rank)?;
-    RANK.set(rank)
+    let topology = ParallelRankTopology::new(topology(value)?, global_rank)?;
+    RANK.set(RingRank { topology, workdir })
         .map_err(|_| anyhow::anyhow!("duplicate Ring rank"))
+}
+
+fn pcm_path(workdir: &Path, rank: usize) -> PathBuf {
+    workdir.join(format!("voicechat-{rank}.pcm"))
+}
+
+pub(super) fn record_voicechat_pcm(samples: &[f32]) -> Result<()> {
+    if let Some(rank) = RANK.get() {
+        let bytes: Vec<_> = samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        std::fs::write(pcm_path(&rank.workdir, rank.topology.global_rank()), bytes)?;
+    }
+    Ok(())
 }
 
 pub(super) fn prepare_shared(root: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -67,7 +87,7 @@ impl Drop for RankProcess {
     }
 }
 
-pub(super) fn launch(value: &str) -> Result<()> {
+pub(super) fn launch(value: &str, compare_voicechat_pcm: bool) -> Result<()> {
     let ranks = topology(value)?.world_size();
     ensure!(
         safemlx::distributed::is_available(safemlx::distributed::Backend::Ring),
@@ -111,6 +131,13 @@ pub(super) fn launch(value: &str) -> Result<()> {
             }
         }
         if finished == ranks {
+            if compare_voicechat_pcm {
+                let owner = std::fs::read(pcm_path(scratch.path(), 0))?;
+                for rank in 1..ranks {
+                    let pcm = std::fs::read(pcm_path(scratch.path(), rank))?;
+                    ensure!(pcm == owner, "VoiceChat PCM differs on Ring rank {rank}");
+                }
+            }
             return Ok(());
         }
         ensure!(

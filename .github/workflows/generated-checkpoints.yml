@@ -136,11 +136,11 @@ jobs:
                 tee "$logs/$case_id-ring-$topology.log" || status=1
             done
           done
-          if [ "$DEVICE" = cpu:0 ] && jq -e 'any(.cases[]; .id == "voicechat-facade-safetensors-f32")' "$plan" > /dev/null; then
-            target/conformance/examples/generated_checkpoint voicechat-facade-f32 \
+          for recipe in $(jq -r '.cases[] | select(.tags | index("voicechat-rank-pcm")) | .recipe' "$plan"); do
+            target/conformance/examples/generated_checkpoint "$recipe" \
               --backend mlx --device "$DEVICE" --ring 2x1x1 2>&1 | \
-              tee "$logs/voicechat-facade-f32-ring-2x1x1.log" || status=1
-          fi
+              tee "$logs/$recipe-ring-2x1x1.log" || status=1
+          done
           exit "$status"
       - name: Summarize generated coverage
         if: always() && steps.plan.outcome == 'success'

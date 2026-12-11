@@ -934,6 +934,8 @@ fn bind_facade_artifact(
             actual == forked,
             "a restored and forked VoiceChat session produced different PCM"
         );
+        #[cfg(all(feature = "mlx", feature = "distributed"))]
+        crate::ring::record_voicechat_pcm(&actual)?;
     } else {
         drain_facade_pcm(session.as_mut())?;
     }

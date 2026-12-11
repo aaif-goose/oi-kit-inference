@@ -154,15 +154,16 @@ pub(super) fn bind_ranked_voicechat(
         .with_native_world(&world);
     let binding = mechanisms.open_binding(None)?;
 
-    // The full-size F32 generated fixture has at most 66 prefill positions
+    // The full-size generated fixtures have at most 66 prefill positions
     // and gathers two readout rows over the distributed vocabulary.
     let limits = CommunicationTensorLimits::new(1, 4, 66 * 131_072, None)?
         .with_output_tensor_elements(66 * 131_072)?;
+    let activation_dtypes = || [TensorDtype::F32, TensorDtype::F16, TensorDtype::Bf16];
     let requirements = CommunicationGroupRequirements::new([
         Requirement::failure_agreement(true),
-        Requirement::tensors(Op::AllReduceSum, [TensorDtype::F32], limits, true)?,
-        Requirement::tensors(Op::AllGatherEven, [TensorDtype::F32], limits, true)?,
-        Requirement::tensors(Op::AllGatherUneven, [TensorDtype::F32], limits, true)?,
+        Requirement::tensors(Op::AllReduceSum, activation_dtypes(), limits, true)?,
+        Requirement::tensors(Op::AllGatherEven, activation_dtypes(), limits, true)?,
+        Requirement::tensors(Op::AllGatherUneven, activation_dtypes(), limits, true)?,
         Requirement::tensors(
             Op::Broadcast,
             [TensorDtype::I32, TensorDtype::F32],
