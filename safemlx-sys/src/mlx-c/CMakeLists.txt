@@ -77,6 +77,7 @@ else()
       mlx-timing-events.patch
       mlx-cuda-jit-include-dirs.patch
       mlx-cuda-jit-cutlass-include.patch
+      mlx-cuda-affine-group16.patch
       mlx-cuda-jit-cache.patch
       mlx-blas-header-discovery.patch
       mlx-embedded-metallib.patch
