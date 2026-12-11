@@ -1,4 +1,4 @@
-//! Bounded released NVFP4 text and multimodal comparison using the ordinary layered runtime.
+//! Bounded released text and multimodal comparison using the ordinary layered runtime.
 //!
 //! Run `validation/muse_spark_reference_run.py` first. This deliberately bypasses
 //! application family registration: numerical comparison does not establish
@@ -31,8 +31,16 @@ use oi_kit_inference_runtime::{
 use safemlx::{Array, Device, DeviceType, Dtype, Stream};
 use serde_json::{json, Value};
 
-const REPOSITORY: &str = "meta-models/Muse-Spark-Open-816B-A42B-NVFP4";
-const REVISION: &str = "4239e4db19376904f2e82c167e78f70abb5455fe";
+const OFFICIAL_RELEASES: [(&str, &str); 2] = [
+    (
+        "meta-models/Muse-Spark-Open-816B-A42B",
+        "0fb02478b02565b2ce7fc57e6051c91172774ac9",
+    ),
+    (
+        "meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
+        "4239e4db19376904f2e82c167e78f70abb5455fe",
+    ),
+];
 // The pinned catalog needs at most nine backing shards across two device
 // blocks plus one host lookahead, and three conservative static source readers.
 const SOURCE_READER_BOUND: usize = 12;
@@ -148,12 +156,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let reference = read_json(args.reference.join("reference-evidence.json"))?;
     let inventory: Value = serde_json::from_str(include_str!("support/muse-spark/inventory.json"))?;
+    let (repository, revision) = OFFICIAL_RELEASES
+        .into_iter()
+        .find(|(repo, rev)| reference["repository"] == *repo && reference["revision"] == *rev)
+        .ok_or("reference evidence must name a pinned official Muse Spark release")?;
     let proof_hash = checkpoint_reference::verify_payload(
         &args.checkpoint,
         &reference,
         &inventory,
-        REPOSITORY,
-        REVISION,
+        repository,
+        revision,
     )?;
 
     // Admit the complete selected artifact before deriving a restricted text view.
@@ -212,7 +224,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         config = DecoderConfig::new(policy)?;
         Arc::new(RestrictedCheckpointSource::excluding(
             source,
-            "official Spark NVFP4 text validation view",
+            "official Spark text validation view",
             denied,
         )?) as SharedCheckpointSource
     };
@@ -470,7 +482,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "file": filename, "sha256": sha256(&bytes)}),
         );
     }
-    let report = json!({"repository": REPOSITORY, "revision": REVISION, "payload_proof_sha256": proof_hash,
+    let report = json!({"repository": repository, "revision": revision, "payload_proof_sha256": proof_hash,
         "architecture_fingerprint": config.architecture_fingerprint(),
         "native_build": {"debug_assertions":cfg!(debug_assertions), "accelerate":cfg!(feature="accelerate"), "metal":cfg!(feature="metal")},
         "package_version": env!("CARGO_PKG_VERSION"),

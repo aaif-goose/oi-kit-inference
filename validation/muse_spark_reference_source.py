@@ -27,7 +27,7 @@ def load_reference(reference, extra_names=()):
     source = reference.read_bytes()
     if hashlib.sha256(source).hexdigest() != SOURCE_SHA256:
         raise ValueError("reference file does not match the pinned Transformers source")
-    if torch.__version__ != "2.9.0":
+    if torch.__version__.partition("+")[0] != "2.9.0":
         raise ValueError("reference execution requires torch==2.9.0")
     names = {"MuseSparkTextInputScaledRMSNorm", "MuseSparkResidualGate", "MuseSparkTopkRouter",
              "MuseSparkExperts", "MuseSparkRMSNorm", "MuseSparkTextCenteredRMSNorm",
