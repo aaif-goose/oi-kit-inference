@@ -2467,7 +2467,8 @@
       "lane": "candle-cpu",
       "tags": [
         "qwen4-exp-checkpoint",
-        "speculative"
+        "speculative",
+        "dflash2-text-commit-rollback"
       ],
       "sources": [
         {
@@ -2492,7 +2493,8 @@
       "lane": "candle-cpu",
       "tags": [
         "qwen4-exp-checkpoint",
-        "speculative"
+        "speculative",
+        "dflash2-text-commit-rollback"
       ],
       "sources": [
         {
@@ -2518,7 +2520,8 @@
       "tags": [
         "qwen4-exp-checkpoint",
         "image",
-        "speculative"
+        "speculative",
+        "dflash2-text-commit-rollback"
       ],
       "sources": [
         {

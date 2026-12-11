@@ -424,7 +424,6 @@ fn write_projector(root: &Path, recipe: &str) -> Result<Encoding> {
     Ok(Encoding::PublishedTextGguf(&projector.label))
 }
 
-#[cfg(any(feature = "image", all(feature = "mlx", feature = "distributed")))]
 fn write_dflash_accepting_target(root: &Path) -> Result<Fixture> {
     write_text_with_overrides(root, "flash-next-gguf-ggml-org-q8-0", |tensor| {
         match tensor.key.as_str() {
@@ -449,22 +448,20 @@ pub(super) fn dflash2(root: &Path, encoding: GgmlType) -> Result<()> {
     #[cfg(not(all(feature = "mlx", feature = "distributed")))]
     write_dflash2(root, encoding, &assistant)?;
 
-    super::speculative::compare_assistant_request(&target, &assistant, None)?;
+    let (accepted, drafted) =
+        super::speculative::compare_assistant_request(&target, &assistant, None)?;
+    anyhow::ensure!(accepted < drafted, "text fixture did not reject a draft token");
+
+    let accept_root = root.join("accept");
+    std::fs::create_dir_all(&accept_root)?;
+    let generate = || write_dflash_accepting_target(&accept_root).map(|_| ());
     #[cfg(all(feature = "mlx", feature = "distributed"))]
-    if encoding == GgmlType::Q8_0
-        && crate::selected_ring_rank().is_some_and(|rank| {
-            rank.tensor_parallel_size() == 2 && rank.pipeline_parallel_size() == 2
-        })
-    {
-        let accept_root = root.join("accept");
-        std::fs::create_dir_all(&accept_root)?;
-        crate::ring::prepare_shared(&accept_root, || {
-            write_dflash_accepting_target(&accept_root).map(|_| ())
-        })?;
-        let target = accept_root.join("flash-next-00001-of-00002.gguf");
-        let (accepted, _) = super::speculative::compare_assistant_request(&target, &assistant, None)?;
-        anyhow::ensure!(accepted > 0, "Ring fixture did not commit a draft token");
-    }
+    crate::ring::prepare_shared(&accept_root, generate)?;
+    #[cfg(not(all(feature = "mlx", feature = "distributed")))]
+    generate()?;
+    let target = accept_root.join("flash-next-00001-of-00002.gguf");
+    let (accepted, _) = super::speculative::compare_assistant_request(&target, &assistant, None)?;
+    anyhow::ensure!(accepted > 0, "text fixture did not commit a draft token");
     #[cfg(feature = "image")]
     if encoding == GgmlType::Q8_0 {
         let media_root = root.join("vision");
