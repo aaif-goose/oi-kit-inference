@@ -1,10 +1,11 @@
 //! Shared attention inputs, projection transforms, cache updates, and kernels.
 
+use oi_kit_inference_nn::AttentionArithmetic;
 use safemlx::{
     error::Exception,
     fast::ScaledDotProductAttentionMask,
     ops::{broadcast_to, concatenate_axis, indexing::TryIndexOp},
-    Array, Dtype, Stream,
+    Array, DeviceType, Dtype, Stream,
 };
 
 use crate::backend::nn::tensor::create_causal_mask;
@@ -28,6 +29,40 @@ pub(crate) enum AttentionMemoryPath {
     Explicit,
     QueryTiles,
     KeyTiles,
+}
+
+pub(crate) fn attention_arithmetic(
+    arithmetic: AttentionArithmetic,
+    sinks: bool,
+    device: Option<DeviceType>,
+) -> AttentionArithmetic {
+    // Explicit, tiled scores support sink logits independently of the
+    // installed cuDNN version.
+    if cfg!(feature = "cuda")
+        && sinks
+        && arithmetic == AttentionArithmetic::Fused
+        && device == Some(DeviceType::Gpu)
+    {
+        AttentionArithmetic::Float32
+    } else {
+        arithmetic
+    }
+}
+
+fn stream_attention_arithmetic(
+    arithmetic: AttentionArithmetic,
+    sinks: bool,
+    stream: &Stream,
+) -> Result<AttentionArithmetic, Exception> {
+    if cfg!(feature = "cuda") && sinks && arithmetic == AttentionArithmetic::Fused {
+        Ok(attention_arithmetic(
+            arithmetic,
+            sinks,
+            Some(stream.get_device()?.get_type()?),
+        ))
+    } else {
+        Ok(arithmetic)
+    }
 }
 
 pub(crate) fn memory_path(
@@ -303,6 +338,7 @@ pub fn sliding_window_prefill_attention_with_softcap(
         ));
     }
 
+    let arithmetic = stream_attention_arithmetic(arithmetic, sinks.is_some(), stream)?;
     if arithmetic == oi_kit_inference_nn::AttentionArithmetic::Fused
         && softcap.is_none()
         && query_position_offset == 0
@@ -447,6 +483,7 @@ pub fn attention_with_softcap(
     arithmetic: oi_kit_inference_nn::AttentionArithmetic,
     stream: &Stream,
 ) -> Result<Array, Exception> {
+    let arithmetic = stream_attention_arithmetic(arithmetic, sinks.is_some(), stream)?;
     if arithmetic == oi_kit_inference_nn::AttentionArithmetic::Float32 {
         let output_type = Dtype::from_promoting_types(
             Dtype::from_promoting_types(queries.dtype(), keys.dtype()),
