@@ -1036,13 +1036,15 @@ impl NeuralBackend for MlxNeuralBackend {
                 context,
             ))?)
         };
-        compute_tensor(safemlx::fast::scaled_dot_product_attention(
+        compute_tensor(common::attention::attention_with_softcap(
             input.queries.as_array(),
             &keys,
             &keys,
             input.scale,
-            mask.as_ref().map(ScaledDotProductAttentionMask::Array),
+            mask.as_ref(),
             input.sinks.map(MlxTensor::as_array),
+            None,
+            oi_kit_inference_nn::AttentionArithmetic::Fused,
             context,
         ))
     }
