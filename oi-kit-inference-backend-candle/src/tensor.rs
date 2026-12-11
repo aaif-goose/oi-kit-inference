@@ -1,6 +1,7 @@
 use crate::{cache::backing::CandleValue, CandleContext};
 use candle_core::{DType, Tensor as NativeTensor};
 use oi_kit_inference_nn::{
+    attention_mask::LocalWindowVisibility,
     operation_geometry::{InverseRealFftGeometry, RealFftGeometry},
     AttentionMask, Error, Index, LayerNormalizationArithmetic, PadMode, RotaryArithmetic, Tensor,
     TensorElementType,
@@ -12,6 +13,8 @@ pub struct CandleTensor {
     pub(crate) value: CandleValue,
     shape: Vec<i32>,
     pub(crate) boolean: bool,
+    /// Geometry carried by a freshly materialized local-window mask.
+    pub(crate) local_visibility: Option<Box<LocalWindowVisibility>>,
     pub(crate) packed: Option<crate::quantized::PackedParameter>,
 }
 
@@ -21,6 +24,7 @@ impl Clone for CandleTensor {
             value: self.value.as_ref().clone().into(),
             shape: self.shape.clone(),
             boolean: self.boolean,
+            local_visibility: self.local_visibility.clone(),
             packed: self.packed.clone(),
         }
     }
@@ -234,6 +238,7 @@ impl CandleTensor {
             value,
             shape,
             boolean: false,
+            local_visibility: None,
             packed: None,
         })
     }
