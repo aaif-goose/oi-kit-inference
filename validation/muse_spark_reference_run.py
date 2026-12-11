@@ -1,4 +1,4 @@
-"""Run pinned Transformers text or multimodal prefill and cached decoding over official NVFP4.
+"""Run pinned Transformers prefill and cached decoding over official Muse Spark weights.
 
 Dense text parameters stay resident. Expert banks remain packed on disk; the
 unchanged eager Transformers expert forward indexes a validation-only accessor
@@ -22,8 +22,10 @@ from muse_spark_reference_source import load_reference, REVISION as TRANSFORMERS
 from nvfp4_reference import load_reference as load_nvfp4, REVISION as MODELOPT_REVISION
 
 
-REPOSITORY = "meta-models/Muse-Spark-Open-816B-A42B-NVFP4"
-REVISION = "4239e4db19376904f2e82c167e78f70abb5455fe"
+OFFICIAL_RELEASES = {
+    "meta-models/Muse-Spark-Open-816B-A42B": "0fb02478b02565b2ce7fc57e6051c91172774ac9",
+    "meta-models/Muse-Spark-Open-816B-A42B-NVFP4": "4239e4db19376904f2e82c167e78f70abb5455fe",
+}
 DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "U8": torch.uint8,
           "F8_E4M3": torch.float8_e4m3fn, "F8_E4M3FN": torch.float8_e4m3fn}
 
@@ -32,8 +34,10 @@ class Source:
     def __init__(self, directory, decoder, preflight):
         self.directory = directory
         evidence = json.loads((directory / "evidence.json").read_text())
-        if (evidence["repository"], evidence["revision"]) != (REPOSITORY, REVISION):
-            raise ValueError("reference execution requires the pinned official NVFP4 source")
+        self.repository = evidence["repository"]
+        self.revision = evidence["revision"]
+        if OFFICIAL_RELEASES.get(self.repository) != self.revision:
+            raise ValueError("reference execution requires a pinned official Muse Spark source")
         self.headers, self.tensors = {}, {}
         for item in evidence["headers"]:
             header = json.loads((directory / (item["file"] + ".header.json")).read_text())
@@ -50,11 +54,12 @@ class Source:
         if not preflight:
             proof_path = directory / "payload-evidence.json"
             proof = json.loads(proof_path.read_text())
-            if (proof["repository"], proof["revision"]) != (REPOSITORY, REVISION) or not proof["all_weight_payload_sha256_verified"]:
+            if (proof["repository"], proof["revision"]) != (self.repository, self.revision) or not proof["all_weight_payload_sha256_verified"]:
                 raise ValueError("complete official payload verification is required")
             files = {item["file"]: item for item in proof["files"]}
             inventory = json.loads((Path(__file__).resolve().parents[1] / "oi-kit-inference/examples/support/muse-spark/inventory.json").read_text())
-            pinned = next(item for item in inventory["artifacts"] if item["repository"] == REPOSITORY and item["revision"] == REVISION)
+            pinned = next(item for item in inventory["artifacts"]
+                          if (item["repository"], item["revision"]) == (self.repository, self.revision))
             if files.keys() != self.headers.keys() or not all(item["verified"] for item in files.values()):
                 raise ValueError("payload verification does not cover the complete catalog")
             for name, header in self.headers.items():
@@ -342,20 +347,20 @@ def main():
     if args.multimodal:
         execution_model, media, media_kwargs, prompt = multimodal_reference(args, namespace, raw_config, model, source)
     cache = Cache()
-    report = {"repository": REPOSITORY, "revision": REVISION,
+    report = {"repository": source.repository, "revision": source.revision,
         "transformers_revision": TRANSFORMERS_REVISION, "modelopt_revision": MODELOPT_REVISION,
         "transformers_source_sha256": hashlib.sha256(args.transformers.read_bytes()).hexdigest(),
         "modelopt_source_sha256": hashlib.sha256(args.modelopt.read_bytes()).hexdigest(),
         "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "loader_sha256": hashlib.sha256((Path(__file__).parent / "muse_spark_reference_source.py").read_bytes()).hexdigest(),
-        "comparison_kind": "teacher-forced text prefill and cached scoring of the same decoded NVFP4 artifact",
+        "comparison_kind": "teacher-forced text prefill and cached scoring of the same official artifact",
         "strict_fp32_modules": strict,
         "payload_proof_sha256": source.payload_proof_sha256, "torch_version": torch.__version__,
         "expert_access": "selected expert only, independent ModelOpt decode",
         "oi_kit_inference_comparison_verified": False, "steps": []}
     if media is not None:
         report["media"] = media
-        report["comparison_kind"] = "teacher-forced image/audio/video prefill and cached scoring of the same decoded NVFP4 artifact"
+        report["comparison_kind"] = "teacher-forced image/audio/video prefill and cached scoring of the same official artifact"
     for step, tokens in enumerate([prompt, [20], [21], [22]]):
         trace_step[0] = step
         before = cache.get_seq_length()
