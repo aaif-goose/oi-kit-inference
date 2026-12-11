@@ -79,6 +79,7 @@ else()
       mlx-cuda-jit-cutlass-include.patch
       mlx-cuda-affine-group16.patch
       mlx-cuda-qmm-jit-packed-offset.patch
+      mlx-cuda-qmm-jit-shared-memory.patch
       mlx-cuda-jit-cache.patch
       mlx-blas-header-discovery.patch
       mlx-embedded-metallib.patch
