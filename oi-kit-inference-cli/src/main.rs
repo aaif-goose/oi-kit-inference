@@ -2450,17 +2450,15 @@ where
             Some(inspection) => inspection,
             None => oi_kit_inference_architectures::configuration::inspect_artifact(model_path)?,
         };
-        let extension = inspection
-            .architecture_plan()
-            .prediction_target_projection()?;
-        if let Some((_, extension)) = &extension {
-            if !automatic_overrides.contains("speculative_draft_tokens") {
-                let capacity = oi_kit_inference_architectures::prediction_extension::embedded_prediction_capacity(extension)?;
-                args.speculative_draft_tokens = args.speculative_draft_tokens.min(capacity.get());
-            }
+        let capacity =
+            oi_kit_inference_architectures::model_inspection::artifact_embedded_prediction_capacity(
+                &inspection,
+            )?;
+        if capacity > 0 && !automatic_overrides.contains("speculative_draft_tokens") {
+            args.speculative_draft_tokens = args.speculative_draft_tokens.min(capacity);
         }
         retained_automatic_inspection = Some(inspection);
-        extension.is_some()
+        capacity > 0
     } else {
         false
     };

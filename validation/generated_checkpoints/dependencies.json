@@ -1,6 +1,14 @@
 {
   "rules": [
     {
+      "path": "oi-kit-inference-architectures/src/model_inspection.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-cli/src/main.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-core/src/consensus.rs",
       "all": true
     },

@@ -334,13 +334,11 @@ Run the reference command on a suitable reference host using Transformers revisi
 for comparison. Use the same pinned checkpoint revision on both hosts. The probe also accepts
 `--teacher-forced-ids` and a residency-plan JSON. Replace the sample IDs with checkpoint-valid
 prompt IDs, including a prompt crossing the QSA selection budget for released validation.
-The MTP reference is the pinned SGLang implementation below. CLI MTP setup has these limits:
-manual `--no-auto` detection uses a projection hook that excludes retained Flash-Next construction, and a GGUF target's matching
-prediction companion (SafeTensors or head-only GGUF) has no CLI flag; the public execution plan supports it.
-Inspection reports the depth and draft capacity of the admitted head, from a SafeTensors
-configuration or embedded in a GGUF file (one layer: depth 1, capacity 3), so the automatic
-planner can enable embedded drafting for either; a load without a drafting request leaves it off. A head-only GGUF file is named per request and drafts only through an
-explicit `DraftingPlan::Embedded`.
+The MTP reference is the pinned SGLang implementation below. Both automatic and
+manual CLI planning use admitted prediction capacity from SafeTensors or a GGUF
+file that embeds a head. A single Qwen4 head layer has depth 1 and capacity 3.
+Select separate SafeTensors or head-only GGUF companions through the public
+execution plan with an explicit `DraftingPlan::Embedded`.
 
 ## Candle CPU GGUF embedding precision
 
