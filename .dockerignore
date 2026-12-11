@@ -3,6 +3,8 @@
 .DS_Store
 target
 **/target
+!**/src/**/target
+!**/src/**/target/**
 **/__pycache__
 **/*.pyc
 examples/oi-kit-inference-ios/Build

@@ -54,13 +54,39 @@ else()
                          URL_HASH "SHA256=${sha256}" ${ARGN})
   endfunction()
 
+  # Patch content identifies each extracted source and FetchContent stamp directory.
+  # Keep the binary directory stable for the Rust build and metallib integration.
+  function(safemlx_declare_patched name filename sha256 options)
+    set(patch_applier "${CMAKE_CURRENT_LIST_DIR}/patches/apply-idempotent.cmake")
+    file(SHA256 "${patch_applier}" patch_identity)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${patch_applier}")
+    set(patch_commands)
+    foreach(patch IN LISTS ARGN)
+      set(patch_path "${CMAKE_CURRENT_LIST_DIR}/patches/${patch}")
+      file(SHA256 "${patch_path}" patch_hash)
+      string(APPEND patch_identity "\n${patch}:${patch_hash}")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${patch_path}")
+      if(patch_commands)
+        list(APPEND patch_commands COMMAND)
+      endif()
+      list(APPEND patch_commands
+           ${CMAKE_COMMAND} "-DPATCH_FILE=${patch_path}" -P "${patch_applier}")
+    endforeach()
+    string(SHA256 identity "${sha256}\n${patch_identity}")
+    safemlx_declare_vendored(${name} ${filename} ${sha256} ${options}
+      SOURCE_DIR "${FETCHCONTENT_BASE_DIR}/${name}-${identity}-src"
+      SUBBUILD_DIR "${FETCHCONTENT_BASE_DIR}/${name}-${identity}-subbuild"
+      BINARY_DIR "${FETCHCONTENT_BASE_DIR}/${name}-build"
+      PATCH_COMMAND ${patch_commands})
+  endfunction()
+
   safemlx_declare_vendored(
     json json-v3.12.0.tar.xz
     42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa)
-  safemlx_declare_vendored(
+  safemlx_declare_patched(
     fmt fmt-12.2.1.tar.gz
     c1106d5352f722a9ed1a822ec64d8ac6513db865bd218cb5e89a6a560c35a3b6
-    EXCLUDE_FROM_ALL)
+    EXCLUDE_FROM_ALL fmt-uint128-bitwise-not.patch)
   safemlx_declare_vendored(
     metal_cpp metal-cpp-27.0.1.tar.gz
     c2f3d57088cef7264feb68c9fc552ce46e269979360db9877b16e251af368a08)
@@ -102,11 +128,9 @@ else()
       URL_HASH SHA256=7f735e3e8cf03ef3d898edf7a7329f92b5cf7bc5bb9049a0299f524d43d37919
       SOURCE_SUBDIR include EXCLUDE_FROM_ALL)
   endif()
-  # Patch contents, not only patch paths, identify the extracted native source.
-  # FetchContent otherwise reuses its successful patch stamp after an edit,
-  # silently compiling an older revision. Keep the binary path stable for the
-  # Rust packaging/metallib integration, but never patch an unknown old tree.
-  set(mlx_patch_files
+  safemlx_declare_patched(
+    mlx mlx-v0.32.5.tar.gz
+    932473c50f96f776b60cb75914840c3e472c412558c3c9cb95c8c6fe87a93c44 ""
       mlx-apple-mobile-platforms.patch
       mlx-affine-group16.patch
       mlx-completion-events.patch
@@ -137,30 +161,6 @@ else()
       mlx-metal-exact-buffer.patch
       mlx-metal-buffer-zero-status.patch
       mlx-metal-shared-program.patch)
-  set(mlx_patch_applier "${CMAKE_CURRENT_LIST_DIR}/patches/apply-idempotent.cmake")
-  file(SHA256 "${mlx_patch_applier}" mlx_patch_identity)
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mlx_patch_applier}")
-  set(mlx_patch_commands)
-  foreach(mlx_patch IN LISTS mlx_patch_files)
-    set(mlx_patch_path "${CMAKE_CURRENT_LIST_DIR}/patches/${mlx_patch}")
-    file(SHA256 "${mlx_patch_path}" mlx_patch_hash)
-    string(APPEND mlx_patch_identity "\n${mlx_patch}:${mlx_patch_hash}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mlx_patch_path}")
-    if(mlx_patch_commands)
-      list(APPEND mlx_patch_commands COMMAND)
-    endif()
-    list(APPEND mlx_patch_commands
-         ${CMAKE_COMMAND} "-DPATCH_FILE=${mlx_patch_path}" -P "${mlx_patch_applier}")
-  endforeach()
-  set(mlx_archive_sha256 932473c50f96f776b60cb75914840c3e472c412558c3c9cb95c8c6fe87a93c44)
-  string(SHA256 mlx_patch_set_hash "${mlx_archive_sha256}\n${mlx_patch_identity}")
-  safemlx_declare_vendored(
-    mlx mlx-v0.32.5.tar.gz
-    ${mlx_archive_sha256}
-    SOURCE_DIR "${FETCHCONTENT_BASE_DIR}/mlx-${mlx_patch_set_hash}-src"
-    SUBBUILD_DIR "${FETCHCONTENT_BASE_DIR}/mlx-${mlx_patch_set_hash}-subbuild"
-    BINARY_DIR "${FETCHCONTENT_BASE_DIR}/mlx-build"
-    PATCH_COMMAND ${mlx_patch_commands})
   FetchContent_MakeAvailable(mlx)
 endif()
 
