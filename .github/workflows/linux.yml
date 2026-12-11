@@ -181,7 +181,7 @@ jobs:
   cuda-gpu-smoke:
     if: inputs.run_gpu
     runs-on: [self-hosted, linux, x64, cuda]
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Install the repository Rust toolchain
@@ -190,3 +190,23 @@ jobs:
         run: cargo run --release -p safemlx --no-default-features --features cuda --example cuda_smoke
       - name: Run oi-kit-inference facade tests with CUDA enabled
         run: cargo test --release -p oi-kit-inference --no-default-features --features mlx,cuda
+      - name: Run the generated checkpoint catalog on MLX and Candle CUDA
+        run: |
+          plan="$RUNNER_TEMP/generated-checkpoint-plan.json"
+          python3 validation/generated_checkpoints/plan.py --full --output "$plan"
+          cargo build --locked --profile conformance -p oi-kit-inference --no-default-features \
+            --features mlx,cuda,candle-cuda,image,audio --example generated_checkpoint
+          status=0
+          for backend in mlx candle; do
+            python3 validation/generated_checkpoints/run.py --plan "$plan" \
+              --executable target/conformance/examples/generated_checkpoint \
+              --backend "$backend" --device cuda:0 \
+              --results "$RUNNER_TEMP/generated-checkpoints-cuda-$backend" || status=1
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: generated-checkpoints-linux-cuda
+          path: ${{ runner.temp }}/generated-checkpoints-cuda-*/
+          retention-days: 7
