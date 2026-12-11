@@ -19,13 +19,69 @@ impl PreparedTarget {
     /// Binds one tensor rank to exact canonical source recipes and integer controls.
     /// Selections apply after container-authored layout transformations; they use
     /// the admitted output representation, including packed bytes and companions.
+    /// A GGUF rank whose columns cut stored recurrent output blocks reads those
+    /// projections decoded to F32 instead, as when the rank is known before binding.
     pub fn tensor_partition(
         &self,
         rank: usize,
         ranks: usize,
     ) -> Result<PreparedTensorTarget, PreparationError> {
-        let partition = self.spec.tensor_partition(rank, ranks)?;
-        self.bind_tensor_partition(partition)
+        let projected = self.for_tensor_rank(rank, ranks)?;
+        let target = projected.as_ref().unwrap_or(self);
+        let partition = target.spec.tensor_partition(rank, ranks)?;
+        target.bind_tensor_partition(partition)
+    }
+
+    /// This target with the representations of its GGUF header for one tensor
+    /// rank, or `None` when the rank keeps the bound ones. The projections the
+    /// rank reads decoded are decoded from the bound source's packed blocks, so
+    /// the bound source stays the only payload source and no file is opened.
+    fn for_tensor_rank(&self, rank: usize, ranks: usize) -> Result<Option<Self>, PreparationError> {
+        let Some(text) = &self.gguf_source else {
+            return Ok(None);
+        };
+        // An invalid rank is reported by the partition itself.
+        let Some(topology) = oi_kit_inference_core::ParallelTopology::new(ranks, 1, 1, 1)
+            .ok()
+            .and_then(|topology| {
+                oi_kit_inference_core::ParallelRankTopology::new(topology, rank).ok()
+            })
+        else {
+            return Ok(None);
+        };
+        let Some(header) = GgufTargetPlan::tensor_rank_declaration(text, topology)? else {
+            return Ok(None);
+        };
+        let mut decoded = Vec::new();
+        for key in &header.binding_keys {
+            let bound = self.artifact.source_metadata(key)?;
+            let rank = header.normalized.catalog().tensor_metadata(key)?;
+            if (&bound.stored_dtype, &bound.logical_shape)
+                != (&rank.stored_dtype, &rank.logical_shape)
+            {
+                decoded.push(key.clone());
+            }
+        }
+        let source = oi_kit_inference_checkpoint::gguf_store::GgufDecodedView::new(
+            self.artifact.clone(),
+            decoded,
+        )?;
+        let bound = header.bind(Arc::new(source), self.spec.limits)?;
+        // An attached prediction role keeps its own formats, banks and source.
+        let mut formats = self.formats.clone();
+        formats.0.extend(bound.formats.0);
+        formats.1.extend(bound.formats.1);
+        let mut spec = bound.spec;
+        spec.config.prediction = self.spec.config.prediction.clone();
+        Ok(Some(Self {
+            parameters: bound.parameters,
+            formats,
+            spec,
+            static_parameters: bound.static_parameters,
+            units: bound.units,
+            gguf_source: bound.gguf_source,
+            ..self.clone()
+        }))
     }
 
     pub(super) fn bind_tensor_partition(

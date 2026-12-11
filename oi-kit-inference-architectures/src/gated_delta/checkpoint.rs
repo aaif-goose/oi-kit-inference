@@ -1,6 +1,18 @@
 //! Portable head-layout recipes. Parameter names and encoding choices belong to callers.
 use oi_kit_inference_checkpoint::{recipe::DerivedWeightRecipe as Recipe, store::TensorSelection};
 
+/// Whether tiled output-projection columns stay in stored order. Grouping them
+/// moves whole storage units only when one value head spans whole `block`s;
+/// otherwise the mixer contracts its channels in stored order instead
+/// (`tiled_output_heads`), so the encoded weight is used as stored.
+pub(crate) fn keeps_stored_output_columns(
+    geometry: oi_kit_inference_nn::GatedDeltaHeadGeometry,
+    block: u64,
+) -> bool {
+    geometry.key_heads() != geometry.value_heads()
+        && !(geometry.value_dimensions() as u64).is_multiple_of(block)
+}
+
 /// Inverts tiled value-head storage into grouped key/value heads. `prefix` units
 /// on `axis` are unchanged (e.g. leading Q/K rows); every remaining head must be
 /// represented by complete storage units. Callers ensure encoded blocks do not

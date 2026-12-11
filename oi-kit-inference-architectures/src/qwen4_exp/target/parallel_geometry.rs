@@ -204,7 +204,14 @@ impl Selections {
                         ranks,
                     )?;
                 }
-                self.linear(&r.output, 1, vec![0..r.output.input as usize], rank, ranks)?;
+                // Tiled columns hold one segment of all key heads per value-head repeat.
+                self.linear(
+                    &r.output,
+                    1,
+                    r.output_column_segments().collect(),
+                    rank,
+                    ranks,
+                )?;
                 for parameter in [&r.decay_bias, &r.transition] {
                     self.raw(
                         parameter.id.as_str(),

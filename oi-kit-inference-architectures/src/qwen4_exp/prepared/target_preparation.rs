@@ -139,6 +139,7 @@ impl TargetArtifactDeclaration {
                 "selected row declarations differ from target headers".into(),
             ));
         }
+        let inputs = (streams.clone(), rows.clone());
         let requirements = super::requirements::target_requirements(
             &spec,
             &self.formats,
@@ -152,10 +153,12 @@ impl TargetArtifactDeclaration {
         Ok(TargetPreparationPlan {
             artifact: self,
             limits,
+            inputs,
             requirements,
             capability: crate::capability::qwen4_exp_target(&spec)?,
             load_selection: None,
             prediction: None,
+            prediction_inputs: None,
         })
     }
     pub(crate) fn execution_plan_for_load(
@@ -292,6 +295,7 @@ impl TargetArtifactDeclaration {
                     .map_err(PreparationError::from)
                 })
                 .collect::<Result<_, _>>()?,
+            gguf_source: self.gguf_source.clone(),
         })
     }
 }
@@ -301,6 +305,8 @@ impl TargetArtifactDeclaration {
 pub struct TargetPreparationPlan {
     artifact: TargetArtifactDeclaration,
     limits: TargetLimits,
+    /// Streams and rows `requirements` were authored from.
+    inputs: (Vec<AppendStreamBinding>, SelectedRowLookupPlans),
     requirements: RoutedTextRequirements,
     capability: crate::capability::CapabilityEstimate,
     pub(super) load_selection: Option<RoutedTextSelectionRequest>,
@@ -311,6 +317,7 @@ pub struct TargetPreparationPlan {
         ParameterFormats,
         oi_kit_inference_runtime::StateRealizationRequirements,
     )>,
+    prediction_inputs: Option<(PredictionLimits, Vec<AppendStreamBinding>)>,
 }
 /// Mechanisms retained before binding target and optional prediction roles.
 #[derive(Clone)]
@@ -383,6 +390,7 @@ impl TargetPreparationPlan {
         limits: PredictionLimits,
         streams: Vec<AppendStreamBinding>,
     ) -> Result<Self, PreparationError> {
+        self.prediction_inputs = Some((limits, streams.clone()));
         let (spec, formats, banks) = companion.parts(limits)?;
         let (shared, units) = companion.recipes();
         let catalog = PredictionCatalog {
@@ -405,6 +413,33 @@ impl TargetPreparationPlan {
         self.requirements = requirements;
         self.prediction = Some((companion, separate, spec, formats, state));
         Ok(self)
+    }
+    /// The same plan authored for one tensor rank of its GGUF header. A rank
+    /// whose columns cut stored recurrent output blocks reads those projections
+    /// decoded to F32, as when the rank is known before authoring.
+    pub(super) fn for_tensor_rank(
+        self,
+        rank: oi_kit_inference_core::ParallelRankTopology,
+    ) -> Result<Self, PreparationError> {
+        let Some(artifact) = self
+            .artifact
+            .gguf_source
+            .as_ref()
+            .map(|text| super::GgufTargetPlan::tensor_rank_declaration(text, rank))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(self);
+        };
+        let (streams, rows) = self.inputs;
+        let mut plan = artifact.execution_plan(self.limits, streams, rows)?;
+        plan.load_selection = self.load_selection;
+        if let (Some((companion, separate, ..)), Some((limits, streams))) =
+            (self.prediction, self.prediction_inputs)
+        {
+            plan = plan.add_prediction(companion, separate, limits, streams)?;
+        }
+        Ok(plan)
     }
     /// Separate prediction source authority, if required by this preparation.
     pub fn prediction_header(&self) -> Option<&PredictionHeaderPlan> {
