@@ -12,7 +12,13 @@ on:
       cudnn_version:
         required: true
         type: string
+      installer_sha256:
+        required: true
+        type: string
       installer:
+        required: true
+        type: string
+      cudnn_sha256:
         required: true
         type: string
       cudnn:
@@ -66,6 +72,9 @@ jobs:
           }
           $webClient = New-Object System.Net.WebClient
           $webClient.DownloadFile("${{ inputs.installer }}", "cuda-installer.exe")
+          if ((Get-FileHash -Algorithm SHA256 "cuda-installer.exe").Hash -ne "${{ inputs.installer_sha256 }}") {
+            throw "Unexpected SHA-256 for cuda-installer.exe"
+          }
           $arguments = "-s " + ($packages["${{ inputs.cuda }}"] -join " ")
           $process = Start-Process -FilePath .\cuda-installer.exe -ArgumentList $arguments -NoNewWindow -Wait -PassThru
           if ($process.ExitCode -ne 0) {
@@ -86,6 +95,9 @@ jobs:
           $ErrorActionPreference = "Stop"
           $webClient = New-Object System.Net.WebClient
           $webClient.DownloadFile("${{ inputs.cudnn }}", "cudnn.zip")
+          if ((Get-FileHash -Algorithm SHA256 "cudnn.zip").Hash -ne "${{ inputs.cudnn_sha256 }}") {
+            throw "Unexpected SHA-256 for cudnn.zip"
+          }
           Expand-Archive -Path cudnn.zip -DestinationPath cudnn-extracted
           $cudnnPath = (Get-ChildItem -Path cudnn-extracted -Directory)[0].FullName
           "CUDNN_INCLUDE_PATH=$cudnnPath\include" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append

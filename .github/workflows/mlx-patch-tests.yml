@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/mlx-patch-tests.yml"
+      - "validation/container/cmake.txt"
       - "safemlx-sys/scripts/test-mlx-patches.sh"
       - "safemlx-sys/src/mlx-c/CMakeLists.txt"
       - "safemlx-sys/src/mlx-c/patches/**"
@@ -28,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libblas-dev liblapack-dev liblapacke-dev
-          python3 -m pip install --user "cmake>=3.25"
+          python3 -m pip install --user --require-hashes --only-binary=:all: -r validation/container/cmake.txt
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build and run the patched MLX tests
         run: |
