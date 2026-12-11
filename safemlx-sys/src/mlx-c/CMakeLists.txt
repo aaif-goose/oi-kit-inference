@@ -67,8 +67,8 @@ else()
   # Pin the optional downloads before MLX declares them.
   if(MLX_C_BUILD_PATCH_TESTS)
     FetchContent_Declare(
-      doctest URL "https://codeload.github.com/doctest/doctest/tar.gz/1da23a3e8119ec5cce4f9388e91b065e20bf06f5"
-      URL_HASH SHA256=3ffeeefdd63fa4978a9a835b6007dcbe8d28de45411665285516b3490ca253df)
+      doctest URL "https://codeload.github.com/doctest/doctest/tar.gz/2d0a9359a60c51affe2a9bebb1be1dca47868151"
+      URL_HASH SHA256=e64542c4ea68e9f381ccf6eae924cfdd652567c87c142d76fe92644fb4608149)
   endif()
   if(WIN32)
     FetchContent_Declare(
@@ -77,12 +77,12 @@ else()
       EXCLUDE_FROM_ALL)
     if(CMAKE_SYSTEM_PROCESSOR STREQUAL "ARM64")
       FetchContent_Declare(
-        openblas URL "https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.33/OpenBLAS-0.3.33-woa64-dll.zip"
-        URL_HASH SHA256=bdb1047eb24a17c38d20eda6aa3fe5a9d74fd4ad95432f452bfa2ae28a9227d0)
+        openblas URL "https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.34/OpenBLAS-0.3.34-woa64-dll.zip"
+        URL_HASH SHA256=b309f6ce5961629231d1575cee6e1a4793342d21ed233447462ed534bf3fcd80)
     else()
       FetchContent_Declare(
-        openblas URL "https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.33/OpenBLAS-0.3.33-x64.zip"
-        URL_HASH SHA256=7ad797ef0c9a5c42e28903bf726eaaaade307dafe187ff0e923d90cd4002780c)
+        openblas URL "https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.34/OpenBLAS-0.3.34-x64.zip"
+        URL_HASH SHA256=e9cb6134541f36c27346d5fc5995652f060fba227cebbbabcbda5a5a44d7c76b)
     endif()
   endif()
   if(MLX_BUILD_CUDA)
