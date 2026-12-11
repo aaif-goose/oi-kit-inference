@@ -38,13 +38,22 @@ pub(crate) fn attention_arithmetic(
     arithmetic: AttentionArithmetic,
     sinks: bool,
     device: Option<DeviceType>,
+    narrow: bool,
+    widths: [u64; 2],
 ) -> AttentionArithmetic {
-    // Explicit, tiled scores support sink logits independently of the
-    // installed cuDNN version.
+    let [key, value] = widths;
+    let cudnn_prefill = narrow
+        && widths
+            .into_iter()
+            .all(|width| width > 0 && width <= 128 && width.is_multiple_of(8));
+    let vector_decode = key == value && matches!(key, 64 | 96 | 128);
+    // Use one F32 accumulator contract when cuDNN can execute prefill but
+    // MLX would round scores and probabilities in the narrow decode fallback.
+    // Explicit tiled scores also support sink logits independently of cuDNN.
     if cfg!(feature = "cuda")
-        && sinks
         && arithmetic == AttentionArithmetic::Fused
         && device == Some(DeviceType::Gpu)
+        && (sinks || (cudnn_prefill && !vector_decode))
     {
         AttentionArithmetic::Float32
     } else {
@@ -55,13 +64,18 @@ pub(crate) fn attention_arithmetic(
 fn stream_attention_arithmetic(
     arithmetic: AttentionArithmetic,
     sinks: bool,
+    queries: &Array,
+    values: &Array,
     stream: &Stream,
 ) -> Result<AttentionArithmetic, Exception> {
-    if cfg!(feature = "cuda") && sinks && arithmetic == AttentionArithmetic::Fused {
+    if cfg!(feature = "cuda") && arithmetic == AttentionArithmetic::Fused {
+        let width = |tensor: &Array| tensor.shape().last().copied().unwrap_or_default() as u64;
         Ok(attention_arithmetic(
             arithmetic,
             sinks,
             Some(stream.get_device()?.get_type()?),
+            matches!(queries.dtype(), Dtype::Float16 | Dtype::Bfloat16),
+            [width(queries), width(values)],
         ))
     } else {
         Ok(arithmetic)
@@ -341,7 +355,8 @@ pub fn sliding_window_prefill_attention_with_softcap(
         ));
     }
 
-    let arithmetic = stream_attention_arithmetic(arithmetic, sinks.is_some(), stream)?;
+    let arithmetic =
+        stream_attention_arithmetic(arithmetic, sinks.is_some(), &queries, &values, stream)?;
     if arithmetic == oi_kit_inference_nn::AttentionArithmetic::Fused
         && softcap.is_none()
         && query_position_offset == 0
@@ -590,7 +605,8 @@ pub fn attention_with_softcap(
         }
         return concatenate_axis(&rows, 2, stream);
     }
-    let arithmetic = stream_attention_arithmetic(arithmetic, sinks.is_some(), stream)?;
+    let arithmetic =
+        stream_attention_arithmetic(arithmetic, sinks.is_some(), queries, values, stream)?;
     if arithmetic == oi_kit_inference_nn::AttentionArithmetic::Float32 {
         let output_type = Dtype::from_promoting_types(
             Dtype::from_promoting_types(queries.dtype(), keys.dtype()),
