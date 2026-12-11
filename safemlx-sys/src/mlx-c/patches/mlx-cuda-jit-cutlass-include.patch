@@ -1,0 +1,59 @@
+diff --git a/mlx/backend/cuda/jit_module.cpp b/mlx/backend/cuda/jit_module.cpp
+--- a/mlx/backend/cuda/jit_module.cpp
++++ b/mlx/backend/cuda/jit_module.cpp
+@@ -25,6 +25,7 @@
+ // Defined in dirs.cpp to avoid invalidating compile cache.
+ const char* cccl_dir();
+ const char* cuda_include_dir();
++const char* cutlass_include_dir();
+ 
+ namespace {
+ 
+@@ -175,6 +176,17 @@
+ #endif
+     if (!cccl_path.empty()) {
+       add_include_path(args, cccl_path);
++    }
++    // Static consumers can run directly from their build directory. Installed
++    // consumers can place the headers beside the executable or in its prefix.
++    auto cutlass_path = detail::find_header_directory(
++        {root_dir / "include",
++         root_dir.parent_path() / "include",
++         cutlass_include_dir() ? std::filesystem::path(cutlass_include_dir())
++                               : std::filesystem::path{}},
++        "cute/numeric/numeric_types.hpp");
++    if (!cutlass_path.empty()) {
++      add_include_path(args, cutlass_path);
+     }
+     return args;
+   }();
+diff --git a/mlx/backend/cuda/dirs.cpp b/mlx/backend/cuda/dirs.cpp
+--- a/mlx/backend/cuda/dirs.cpp
++++ b/mlx/backend/cuda/dirs.cpp
+@@ -23,6 +23,14 @@
+ const char* cuda_include_dir() {
+ #if defined(MLX_CUDA_INCLUDE_DIR)
+   return MLX_CUDA_INCLUDE_DIR;
++#else
++  return nullptr;
++#endif
++}
++
++const char* cutlass_include_dir() {
++#if defined(MLX_CUTLASS_INCLUDE_DIR)
++  return MLX_CUTLASS_INCLUDE_DIR;
+ #else
+   return nullptr;
+ #endif
+diff --git a/mlx/backend/cuda/CMakeLists.txt b/mlx/backend/cuda/CMakeLists.txt
+--- a/mlx/backend/cuda/CMakeLists.txt
++++ b/mlx/backend/cuda/CMakeLists.txt
+@@ -333,6 +333,8 @@
+   GIT_SHALLOW TRUE
+   SOURCE_SUBDIR include EXCLUDE_FROM_ALL)
+ FetchContent_MakeAvailable(cutlass)
++target_compile_definitions(
++  mlx_dirs PRIVATE MLX_CUTLASS_INCLUDE_DIR="${cutlass_SOURCE_DIR}/include")
+ target_include_directories(
+   mlx SYSTEM PRIVATE $<BUILD_INTERFACE:${cutlass_SOURCE_DIR}/include>)
+ 
