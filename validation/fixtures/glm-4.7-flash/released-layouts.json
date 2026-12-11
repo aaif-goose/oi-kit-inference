@@ -57,7 +57,7 @@
     }
   },
   "gguf_source": "gguf-sources.json",
-  "gguf_reference": "llama.cpp b13045 (330e9e899), Metal, F32 KV",
+  "gguf_reference": "llama.cpp b13045 (330e9e8999127091dbaf64e88a8831b853c6ae54), Metal, F32 KV",
   "gguf": {
     "BF16": {
       "passed": true,

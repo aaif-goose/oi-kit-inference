@@ -3,7 +3,7 @@
   "sha256": "a68a7af6b8b7620eb3367668be8c4b2dc3988aeed409d864ce2781bc4f5844c8",
   "reference": {
     "implementation": "llama.cpp",
-    "revision": "330e9e899",
+    "revision": "330e9e8999127091dbaf64e88a8831b853c6ae54",
     "build": 13045,
     "device": "Darwin arm64 CPU",
     "kv_dtype": "F32",

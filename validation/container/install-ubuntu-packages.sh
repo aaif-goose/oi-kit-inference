@@ -5,7 +5,7 @@ set -eu
 sources=$(mktemp --suffix=.list)
 trap 'rm -f "$sources"' EXIT
 for suite in "$VERSION_CODENAME" "$VERSION_CODENAME-updates" "$VERSION_CODENAME-security"; do
-    echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/ $suite main universe" >> "$sources"
+    echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20261211T000000Z/ $suite main universe" >> "$sources"
 done
 
 apt_snapshot() {

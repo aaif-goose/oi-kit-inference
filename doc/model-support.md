@@ -1076,13 +1076,15 @@ The [acceptance runner](../validation/glm4_moe_lite_reference.py) checks file
 hashes and compares the public checkpoint probe against independent scores
 at three prompt lengths. Build `checkpoint_probe` with the selected MLX
 device features and `oi-kit-inference-parity` from the evaluation crate.
-Use Python 3.11 or later. The official reference uses Transformers 5.24.1,
-PyTorch BF16 eager attention and the `embedded_prediction_probe` example
+The official reference uses PyTorch 2.8.0 and Transformers 5.24.1 with
+BF16 eager attention and the `embedded_prediction_probe` example
 with the `mlx`, `metal` and `tensor-capture` features. The GGUF reference
 links `validation/gguf_reference.cpp` against llama.cpp b13045 (commit
-`330e9e899`). Keep payloads and output directories outside the checkout.
+`330e9e8999127091dbaf64e88a8831b853c6ae54`). Keep payloads and output directories outside the checkout.
 
 ```sh
+UV_PROJECT_ENVIRONMENT=/tmp/glm4-reference uv sync --locked --project validation/reference-environments --only-group glm4-moe-lite --python 3.11.18
+. /tmp/glm4-reference/bin/activate
 python3 validation/glm4_moe_lite_reference.py "$OFFICIAL_CHECKPOINT" "$OFFICIAL_OUTPUT" \
   --probe "$CHECKPOINT_PROBE" --parity "$PARITY" \
   --prediction-probe "$EMBEDDED_PROBE" --reference-device cpu

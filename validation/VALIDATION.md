@@ -14,7 +14,7 @@ The text-checkpoint path uses three artifacts:
    argmax agreement through the same general parity engine used by other
    backends and modalities.
 
-Install the shared runner in a clean Python 3.11.18 environment. Its wheel lock
+Install the shared runner in a clean Python 3.15.3 environment. Its wheel lock
 selects PyTorch 2.15.0. Family validation records specify their own reference
 versions when reproducing published scores.
 
@@ -26,7 +26,7 @@ The family references use uv 0.13.14 and a lock for Apple Silicon and Linux
 x86-64 in
 [reference-environments](reference-environments/pyproject.toml). Select the
 group for the recorded comparison. For example, the following environment
-runs the Gemma 2 fixtures with Transformers 4.48.3. Other groups cover Phi-4,
+runs the Gemma 2 fixtures with Transformers 4.48.3. Other groups cover GLM-4.7-Flash, Phi-4,
 LFM3, Muse Spark, component and prefill validation, Qwen3.5 MLX, DiffusionGemma
 and both Inkling references. Muse Spark requires Python 3.11.
 
@@ -66,7 +66,7 @@ CUDA 12.9 wheels. It uses Transformers 5.27.0 and Hugging Face Hub 2.7.0.
 BuildKit resolves the Dockerfile frontend and all base images by digest.
 The publish workflow checks the Buildx binary hash and pins the BuildKit daemon
 and SBOM generator by image digest. Both Ubuntu stages install from the signed
-2026-12-09 archive snapshot. Pip checks wheel hashes before installing CMake and the Python runtime dependencies.
+2026-12-11 archive snapshot. Pip checks wheel hashes before installing CMake and the Python runtime dependencies.
 
 ```text
 ghcr.io/aaif-goose/oi-kit-inference-validation:cuda12.9.1-rust1.100.1-torch2.13.0-v1
