@@ -209,14 +209,25 @@ impl AdmittedVoiceChatSource {
                 Ok((t.descriptor().name.clone(), bytes))
             })
             .collect::<Result<BTreeMap<_, _>, oi_kit_inference_gguf::Error>>()?;
-        let bytes = checkpoint
+        let bytes: BTreeMap<_, _> = checkpoint
             .tensors()
             .map(|t| (t.descriptor().name.clone(), t.descriptor().byte_len))
             .collect();
-        let checkpoint = checkpoint.into_tensor_representation(
-            quantized,
-            oi_kit_inference_gguf::QuantizedTensorRepresentation::DecodedF32,
-        )?;
+        // The strict admission above bounds every physical tensor. Some
+        // published vocabulary tables exceed the generic decoder's default
+        // when expanded to F32. Retain the exact bound before opening leases.
+        let largest_allocation = bytes
+            .values()
+            .chain(conversion_workspace.values())
+            .copied()
+            .max()
+            .unwrap_or(1);
+        let checkpoint = checkpoint
+            .into_allocation_limit(largest_allocation)?
+            .into_tensor_representation(
+                quantized,
+                oi_kit_inference_gguf::QuantizedTensorRepresentation::DecodedF32,
+            )?;
         let mapping = checkpoint
             .tensors()
             .flat_map(|t| {
@@ -364,6 +375,11 @@ pub struct VoiceChatArtifactPlan {
     parameters: BTreeMap<String, ParameterAdmission>,
 }
 
+pub(crate) struct SplitSourceDigests<'a> {
+    pub tokenizer: &'a [&'static str; 4],
+    pub character: &'a [&'static str; 2],
+}
+
 impl VoiceChatArtifactPlan {
     /// Combines primary sources and fills only missing parameters from an explicit
     /// complete companion. Selecting no components is invalid.
@@ -448,6 +464,25 @@ impl VoiceChatArtifactPlan {
     pub fn sources(&self) -> &ArtifactSourceDeclarations {
         &self.declarations
     }
+
+    /// Bounds the reader cache for every admitted physical store. A live parameter
+    /// can retain a checkpoint lease while a different provider acquires another shard.
+    pub(crate) fn concurrent_reader_capacity(&self) -> usize {
+        self.declarations
+            .artifacts()
+            .values()
+            .map(|artifact| match artifact {
+                PhysicalArtifactPreparation::Safetensors { shards, .. } => {
+                    shards.payload_paths().len()
+                }
+                PhysicalArtifactPreparation::Gguf { checkpoint, .. } => checkpoint.shards().len(),
+                PhysicalArtifactPreparation::MetadataOnly { .. } => 0,
+            })
+            .max()
+            .unwrap_or(0)
+            .max(1)
+    }
+
     /// Normalized architecture policy shared by admission and construction.
     pub fn config(&self) -> &VoiceChatConfig {
         &self.config
@@ -467,6 +502,7 @@ impl VoiceChatArtifactPlan {
             max_cached_readers,
             prepared_cache,
             &super::controls::VOICECHAT_INTEGER_BUFFERS,
+            None,
         )
     }
 
@@ -478,6 +514,7 @@ impl VoiceChatArtifactPlan {
             &oi_kit_inference_checkpoint::prepared_cache::PreparedCheckpointCachePolicy,
         >,
         control_contracts: &[super::controls::IntegerBufferContract; 6],
+        split_digests: Option<SplitSourceDigests<'_>>,
     ) -> Result<RetainedVoiceChatArtifacts, AdmissionError> {
         let mut asset_config = VoiceChatConfig::from_value(assets.configuration())?;
         asset_config.linear_formats = self.config.linear_formats.clone();
@@ -493,7 +530,10 @@ impl VoiceChatArtifactPlan {
                         "nemotron_h".into(),
                     ))
                 {
-                    assets.validate_split_backbone_tokenizer(checkpoint.metadata())?;
+                    super::assets::validate_split_backbone_tokenizer(
+                        checkpoint.metadata(),
+                        split_digests.as_ref().map(|digests| digests.tokenizer),
+                    )?;
                 }
             }
         }
@@ -530,7 +570,13 @@ impl VoiceChatArtifactPlan {
                         )))
                         .is_some_and(|roles| roles.contains_key(id))
                 {
-                    super::controls::validate_split_character_tables(|key, range| {
+                    let mut contracts = super::controls::VOICECHAT_SPLIT_CHARACTER_BUFFERS;
+                    if let Some(digests) = &split_digests {
+                        for (contract, &digest) in contracts.iter_mut().zip(digests.character) {
+                            contract.sha256 = digest;
+                        }
+                    }
+                    super::controls::validate_integer_buffers(&contracts, |key, range| {
                         read_integer_range(sources.physical[id].as_ref(), key, range)
                     })?;
                 }
