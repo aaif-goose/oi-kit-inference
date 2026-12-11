@@ -306,11 +306,10 @@ Two single-device image requests verify acceptance and rejection. The acceptance
 fixture gives one eligible token a wide readout margin while retaining the
 vision projector. The text cases replay from a restored snapshot and an isolated
 fork, and cancel in-flight verification without publishing a tentative token.
-The MLX CPU and Metal CI lanes verify all three drafts on native Ring with
-combined tensor and pipeline partitioning. The Q8_0 case includes a generated
-readout that requires a draft token to commit and checks replay and cancellation
-on the same mesh. MLX CPU also runs the Q8_0 draft with text, image, and video
-on separate two-rank tensor, pipeline, and expert placements.
+Each text layout exercises both draft commitment and rollback on one device
+and on native MLX Ring with combined tensor and pipeline partitioning. MLX CPU
+also runs the Q8_0 draft with text, image, and video on separate two-rank tensor,
+pipeline, and expert placements.
 DeepSeek V4 also exercises the four ggml-org split GGUF draft layouts. It discovers the
 physical companions through the facade and uses `DraftingPlan::Embedded` to
 compare controlled MTP and DSpark generation with ordinary target decoding.

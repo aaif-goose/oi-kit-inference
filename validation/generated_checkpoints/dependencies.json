@@ -326,7 +326,8 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/flash_next_gguf.rs",
       "tags": [
-        "qwen4-exp-checkpoint"
+        "qwen4-exp-checkpoint",
+        "dflash2-text-commit-rollback"
       ]
     },
     {
