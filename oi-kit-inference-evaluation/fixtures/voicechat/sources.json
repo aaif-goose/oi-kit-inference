@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/NVIDIA-NeMo/Speech",
   "revision": "097dfe9e2f55baf653b83035868bdc89849f1b47",
-  "scope": "Source identity only; complete-model numerical parity is unvalidated.",
+  "scope": "Source identity for component references, the official streaming reference, and released Q8 execution.",
   "files_sha256": {
     "nemo/collections/asr/modules/rnnt.py": "b9d4925fe5c7c48da8330f48a57126688850fd96dd28438a3f918439ca44cb93",
     "nemo/collections/asr/modules/rnnt_abstract.py": "e4373e707acf0435c3511cd1e4457ff96c48e29e15d47047aec08ec544aea4f3",
@@ -30,5 +30,96 @@
     "source:nemo/collections/speechlm2/inference/model_wrappers/nemotron_voicechat_inference_wrapper.py": "nemo/collections/speechlm2/inference/model_wrappers/nemotron_voicechat_inference_wrapper.py",
     "nemo/collections/speechlm2/parts/fusion.py": "fc8ed0fcd0c31364df93e6bda37bda4d6fea320fc124b044c2ffd97adbe8ea37",
     "nemo/collections/speechlm2/models/duplex_stt_model.py": "415e1e01584bab96d9c059d5b0fe9162adaf19677ef43e565c3afad6e073e74b"
+  },
+  "community_affine8": {
+    "repository": "mlx-community/NemotronLabs-VoiceChat-11B-8bit",
+    "revision": "446fc83f6cde720e7fd9ad7e29d7acb3adbb8967",
+    "files_sha256": {
+      "config.json": "6969237715b44da3c4659aab7168289b1bb89fac8c0bb454119caf7db7f7475c",
+      "model.safetensors.index.json": "a1ebbb0d2fdb5208e1ffad52695d6f61aec65a55ccf5ed1bc42a135a224537c9",
+      "model-00001-of-00003.safetensors": "f339b3ae0e7bcdcc2c0a0e43b57a804863e55df83ff47f4fde4d3fa04391c922",
+      "model-00002-of-00003.safetensors": "d7363640697580760514d8adbcb5e2cab696a2ce41ae6fb763a24368ba612424",
+      "model-00003-of-00003.safetensors": "0b0c984e2e46c3ccc5e2d05656a039e40293ead3891b68bab16eaf46fe2254bb"
+    }
+  },
+  "streaming_reference": {
+    "streaming_wrapper": "nemo/collections/speechlm2/inference/model_wrappers/nemotron_voicechat_inference_wrapper.py",
+    "seed": 7,
+    "sample": {
+      "path": "examples/speechlm2/sample_audio/sample_general.wav",
+      "sha256": "481f422a961fb160ddeba9824d55cb7c190c57acb7dc1730a2d595fd078dcb04",
+      "first_frame": 23,
+      "frames": 8
+    },
+    "checkpoint": {
+      "repository": "nvidia/NVIDIA-NemotronLabs-VoiceChat-11B",
+      "revision": "443794ea956ef0065f001967ffd00e77f519cb39",
+      "files_sha256": {
+        "config.json": "2e0b67b56fefeb4815e436d66ad84f2f94be192b1d543054c810ed239a28cff5",
+        "model.safetensors": "d553750c29434a6bb524377e17634c6cafdbf621892e643a77f406e51570354b",
+        "rnnt_tokenizer/tokenizer.model": "07d4e5a63840a53ab2d4d106d2874768143fb3fbdd47938b3910d2da05bfb0a9",
+        "rnnt_tokenizer/tokenizer_config.json": "10e393422195708d9d131f66dda09430dc472d3f7d36c3e4fd0a5135bf4809b0",
+        "rnnt_tokenizer/vocab.json": "35051f795cec22352180d3a3d2a1383ffbe0d968cd14049ad6da254492f3678e"
+      }
+    },
+    "base_assets": {
+      "repository": "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
+      "revision": "6533e8de2c68e4536bf7c411d7a3ce5734111476",
+      "files_sha256": {
+        "config.json": "642dc554a725ea216be55c3018d0a6f3dc9963b24779c3cc97f5a0ea21e9dcc3",
+        "tokenizer.json": "3277c00fe5fb3963b3cb7c07b7f183722d2af4d775a4aea7cfb3684d7cccbc2f",
+        "tokenizer_config.json": "a3e4d48a0f8b4ce6fd746464199299cbdefe6ee202e34048940da2d9838a9aa6",
+        "configuration_nemotron_h.py": "18186204622431c336a7c2813a80f0d37937dde962b8aebddf24caf5bffa03f7",
+        "modeling_nemotron_h.py": "9c831864760ab5d62787040fbd05039e6dfec4b6239d1fcc96ec635efc114734"
+      }
+    }
+  },
+  "dense_reference_layouts": {
+    "affine4": {
+      "repository": "mlx-community/NemotronLabs-VoiceChat-11B-4bit",
+      "revision": "dffd203fef7a380081da89479c55848e50b98413",
+      "files_sha256": {
+        "model-00001-of-00002.safetensors": "53579db3b8eaf8e40cd36587fa2a9b39730f9c3ab74c059fbc371f10ae6108b2",
+        "model-00002-of-00002.safetensors": "30c361720fcf1da32e06c3183c110c93fcb2f1107bee83a98670299f632d9b9d"
+      }
+    },
+    "affine8": "community_affine8",
+    "gguf-split-q4-0": {
+      "repository": "hoidhxd/NVIDIA-NemotronLabs-VoiceChat-11B-GGUF",
+      "revision": "89883a05a031557729771f94abb9998e4facdd45",
+      "files_sha256": {
+        "llamacpp/mmproj-voicechat-perception-Q4_0.gguf": "4b07cc374e7690cdca3d525eca36f74998943daf495a4fcdb07e774f469d7c2a",
+        "llamacpp/nemotron_voicechat_11b-stt-llm-Q4_0-function-head.gguf": "7ecb89e4ef21975ad9c5f173abb2d3a224c0231e6fe937f099011a519251765e",
+        "llamacpp/nemotron_voicechat_11b-stt-llm-Q4_0.gguf": "dc31d53bfe853b1ec106b9becf184d3bc55569473bd5aee68ef12f0ae9d86342",
+        "llamacpp/voicechat-tts-Q4_0.gguf": "07420c7b0eccdf56334f4cfd5cd002a61a591b37ff25e2b6377b9f1e6b3396aa"
+      },
+      "roles": {
+        "perception": "llamacpp/mmproj-voicechat-perception-Q4_0.gguf",
+        "function_head": "llamacpp/nemotron_voicechat_11b-stt-llm-Q4_0-function-head.gguf",
+        "backbone": "llamacpp/nemotron_voicechat_11b-stt-llm-Q4_0.gguf",
+        "tts": "llamacpp/voicechat-tts-Q4_0.gguf"
+      }
+    },
+    "gguf-q4-0": {
+      "repository": "hoidhxd/NVIDIA-NemotronLabs-VoiceChat-11B-GGUF",
+      "revision": "89883a05a031557729771f94abb9998e4facdd45",
+      "files_sha256": {
+        "nemotron_voicechat_11b-Q4_0.gguf": "874a449a1262454736d200cb8a5c00c57961fa2b6b06d4259b3c6b27010ea833"
+      }
+    },
+    "gguf-q8-0": {
+      "repository": "hoidhxd/NVIDIA-NemotronLabs-VoiceChat-11B-GGUF",
+      "revision": "89883a05a031557729771f94abb9998e4facdd45",
+      "files_sha256": {
+        "nemotron_voicechat_11b-Q8_0.gguf": "47018a356c2d18ab4831ee2aa964a78baa35382f5d3c036697ccc248cde1479d"
+      }
+    },
+    "gguf-f16": {
+      "repository": "hoidhxd/NVIDIA-NemotronLabs-VoiceChat-11B-GGUF",
+      "revision": "89883a05a031557729771f94abb9998e4facdd45",
+      "files_sha256": {
+        "nemotron_voicechat_11b-f16.gguf": "7bd312e5b6946e5fa23a516efd49fdeae274db0fbeff6ceca3d752dd2cad8c4e"
+      }
+    }
   }
 }
