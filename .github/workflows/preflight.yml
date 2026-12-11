@@ -60,7 +60,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libclang-dev pkg-config
-          python3 -m pip install --user "meson>=0.63" ninja
+          python3 -m pip install --user --require-hashes --only-binary=:all: -r .github/requirements/meson-ninja.txt
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install Metal toolchain when required
         if: matrix.suite != 'portable'
@@ -121,7 +121,7 @@ jobs:
         if: matrix.suite == 'portable'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version: '3.15.3'
       - name: Check validation tooling
         if: matrix.suite == 'portable'
         run: |
