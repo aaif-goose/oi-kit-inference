@@ -105,7 +105,19 @@ fn selected_device() -> Result<&'static DevicePlan> {
 }
 
 #[cfg(any(feature = "candle", feature = "mlx"))]
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            eprintln!("GENERATED_CHECKPOINT_FAILED");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(any(feature = "candle", feature = "mlx"))]
+fn run() -> Result<()> {
     let args = Args::parse();
     if args.list_families {
         use oi_kit_inference_architectures::configuration::ModelKind;

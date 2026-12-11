@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
@@ -13,25 +13,45 @@ import time
 from plan import ID, ROOT, resolve
 
 
+TERMINAL_FAILURE = b"\nGENERATED_CHECKPOINT_FAILED\n"
+
+
+def await_case(process: subprocess.Popen, log: Path, deadline: float, timeout: int) -> str | None:
+    while True:
+        remaining = deadline - time.monotonic()
+        try:
+            status = process.wait(timeout=max(0, min(remaining, 1)))
+            return f"exit status {status}" if status else None
+        except subprocess.TimeoutExpired:
+            pass
+        with log.open("rb") as reader:
+            end = reader.seek(0, os.SEEK_END)
+            reader.seek(max(0, end - 1024))
+            failed = TERMINAL_FAILURE in reader.read()
+        if failed:
+            process.kill()
+            return "case reported failure and did not exit"
+        if remaining <= 0:
+            process.kill()
+            return f"exceeded {timeout}s deadline"
+
+
 def run_case(executable: Path, placement: list[str], case: dict, directory: Path, timeout: int) -> dict:
     started = time.monotonic()
     log = directory / f"{case['id']}.log"
     env = dict(os.environ)
+    env.setdefault("MLX_ENABLE_TF32", "0")
     if not case.get("exclusive", False):
         env["RAYON_NUM_THREADS"] = "1"
     error = None
     with log.open("wb") as stream:
         try:
-            completed = subprocess.run(
+            with subprocess.Popen(
                 [executable, case["recipe"], "--family", case["family"],
                  "--format", case["format"], "--quantization", case["quantization"], *placement],
-                cwd=ROOT, timeout=timeout,
-                stdout=stream, stderr=subprocess.STDOUT, env=env, check=False,
-            )
-            if completed.returncode:
-                error = f"exit status {completed.returncode}"
-        except subprocess.TimeoutExpired:
-            error = f"exceeded {timeout}s deadline"
+                cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, env=env,
+            ) as process:
+                error = await_case(process, log, started + timeout, timeout)
         except OSError as exc:
             error = str(exc)
     return {
@@ -50,7 +70,10 @@ def main() -> int:
     parser.add_argument("--device", default="cpu:0")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=120)
-    parser.add_argument("--exclusive-timeout", type=int, default=300)
+    parser.add_argument(
+        "--exclusive-timeout", type=int, default=900,
+        help="seconds allowed per exclusive case, including full-geometry checkpoint preparation",
+    )
     args = parser.parse_args()
     if min(args.jobs, args.timeout, args.exclusive_timeout) < 1:
         parser.error("--jobs and case timeouts must be positive")
@@ -100,12 +123,14 @@ def main() -> int:
                 workers.submit(run_case, executable, placement, case, args.results, args.timeout)
                 for case in cases if not case.get("exclusive", False)
             ]
-            for future in futures:
+            for future in as_completed(futures):
                 report(future.result())
         for case in cases:
             if case.get("exclusive", False):
                 report(run_case(executable, placement, case, args.results, args.exclusive_timeout))
 
+    order = {case["id"]: index for index, case in enumerate(cases)}
+    results.sort(key=lambda result: order[result["id"]])
     (args.results / "results.json").write_text(json.dumps({
         "head": plan["head"], "inventory_complete": plan["inventory_complete"],
         "execution": {"backend": args.backend, "device": args.device},
