@@ -1,11 +1,35 @@
 use crate::{cache::backing::CandleValue, CandleContext};
 use candle_core::{DType, Tensor as NativeTensor};
 use oi_kit_inference_nn::{
-    attention_mask::LocalWindowVisibility,
+    attention_mask::{LocalWindowVisibility, PooledWindowVisibility},
     operation_geometry::{InverseRealFftGeometry, RealFftGeometry},
     AttentionMask, Error, Index, LayerNormalizationArithmetic, PadMode, RotaryArithmetic, Tensor,
     TensorElementType,
 };
+
+/// Exact geometry retained by a freshly materialized window mask.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WindowVisibility {
+    Local(LocalWindowVisibility),
+    Pooled(PooledWindowVisibility),
+}
+
+impl WindowVisibility {
+    pub(crate) fn shape(self) -> [i32; 2] {
+        match self {
+            Self::Local(geometry) => geometry.shape(),
+            Self::Pooled(geometry) => geometry.shape(),
+        }
+    }
+
+    pub(crate) fn visible_columns(self, row: i32) -> Option<std::ops::Range<usize>> {
+        let range = match self {
+            Self::Local(geometry) => geometry.visible_columns(row),
+            Self::Pooled(geometry) => geometry.visible_columns(row),
+        }?;
+        Some(range.start as usize..range.end as usize)
+    }
+}
 
 /// A Candle tensor with a checked shape in oi-kit-inference's dimension representation.
 #[derive(Debug)]
@@ -13,8 +37,7 @@ pub struct CandleTensor {
     pub(crate) value: CandleValue,
     shape: Vec<i32>,
     pub(crate) boolean: bool,
-    /// Geometry carried by a freshly materialized local-window mask.
-    pub(crate) local_visibility: Option<Box<LocalWindowVisibility>>,
+    pub(crate) window_visibility: Option<Box<WindowVisibility>>,
     pub(crate) packed: Option<crate::quantized::PackedParameter>,
 }
 
@@ -24,7 +47,7 @@ impl Clone for CandleTensor {
             value: self.value.as_ref().clone().into(),
             shape: self.shape.clone(),
             boolean: self.boolean,
-            local_visibility: self.local_visibility.clone(),
+            window_visibility: self.window_visibility.clone(),
             packed: self.packed.clone(),
         }
     }
@@ -238,7 +261,7 @@ impl CandleTensor {
             value,
             shape,
             boolean: false,
-            local_visibility: None,
+            window_visibility: None,
             packed: None,
         })
     }

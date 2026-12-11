@@ -7,7 +7,7 @@ use oi_kit_inference_nn::{
     AttentionRequest, Error, IndexedAttentionInput, NeuralBackend, RelativeAttentionInput, Tensor,
 };
 
-use crate::{CandleContext, CandleNeuralBackend, CandleTensor};
+use crate::{tensor::WindowVisibility, CandleContext, CandleNeuralBackend, CandleTensor};
 
 #[derive(Clone)]
 pub(crate) struct RelativeScores {
@@ -176,6 +176,11 @@ fn mask_row(
     }
 }
 
+fn window_visibility(mask: &CandleTensor, queries: i32, width: i32) -> Option<WindowVisibility> {
+    let geometry = *mask.window_visibility.as_deref()?;
+    (geometry.shape() == [queries, width]).then_some(geometry)
+}
+
 pub(crate) fn attend_indexed_row(
     input: &IndexedAttentionInput<'_, CandleTensor>,
     batch: i32,
@@ -207,12 +212,11 @@ pub(crate) fn attend_indexed_row(
                 // without reading the mask back to the host.
                 let visible = local
                     .mask
-                    .and_then(|mask| mask.local_visibility.as_deref())
-                    .filter(|geometry| geometry.shape() == [shape.2 as i32, width as i32])
+                    .and_then(|mask| window_visibility(mask, shape.2 as i32, width as i32))
                     .and_then(|geometry| geometry.visible_columns(query as i32));
                 if let Some(visible) = visible {
-                    let start = visible.start as usize;
-                    let width = (visible.end - visible.start) as usize;
+                    let start = visible.start;
+                    let width = visible.len();
                     keys.push(keys_for_batch.narrow(2, start, width)?);
                     values.push(values_for_batch.narrow(2, start, width)?);
                     masks.push(mask_row(None, shape, batch, query, width, context)?);
@@ -405,6 +409,79 @@ fn gather_history_rows(
         }
     }
     NativeTensor::cat(&spans, 2)?.contiguous()
+}
+
+/// Matches the decode reduction geometry for batched pooled attention when
+/// the scalar projection scope requests row-wise arithmetic.
+pub(crate) fn compacted_pooled_attention(
+    input: &oi_kit_inference_nn::PooledAttentionInput<'_, CandleTensor>,
+    context: &CandleContext,
+) -> Result<Option<CandleTensor>, Error> {
+    let &[_, _, queries, _] = input.queries.shape() else {
+        return Ok(None);
+    };
+    if queries <= 1 || !crate::matmul::scalar_projections() {
+        return Ok(None);
+    }
+    let (&[_, local_width, _], &[_, pooled_width, _]) = (input.local.shape(), input.pooled.shape())
+    else {
+        return Ok(None);
+    };
+    let Some(WindowVisibility::Local(local_visibility)) = input
+        .local_mask
+        .and_then(|mask| window_visibility(mask, queries, local_width))
+    else {
+        return Ok(None);
+    };
+    let pooled_visibility = if let Some(mask) = input.pooled_mask {
+        let Some(visibility) = window_visibility(mask, queries, pooled_width) else {
+            return Ok(None);
+        };
+        Some(visibility)
+    } else {
+        None
+    };
+    let local_visibility = WindowVisibility::Local(local_visibility);
+    let local = input.local.expand_dims(1, context)?;
+    let pooled = input.pooled.expand_dims(1, context)?;
+    let pooled_width = pooled_width as usize;
+    let mut output = Vec::with_capacity(queries as usize);
+    for row in 0..queries {
+        let local_columns = local_visibility
+            .visible_columns(row)
+            .expect("validated local window shape");
+        let pooled_columns = pooled_visibility.map_or(0..pooled_width, |visibility| {
+            visibility
+                .visible_columns(row)
+                .expect("validated pooled window shape")
+        });
+        let keys = CandleTensor::wrap((|| {
+            let local_row = local
+                .value
+                .narrow(2, local_columns.start, local_columns.len())?;
+            if pooled_columns.is_empty() {
+                return Ok(local_row);
+            }
+            let pooled_row = pooled
+                .value
+                .narrow(2, pooled_columns.start, pooled_columns.len())?;
+            NativeTensor::cat(&[local_row, pooled_row], 2)
+        })())?;
+        output.push(CandleNeuralBackend::attention_with_sinks(
+            AttentionRequest {
+                queries: CandleTensor::wrap(input.queries.value.narrow(2, row as usize, 1))?,
+                values: keys.clone(),
+                keys,
+                scale: input.scale,
+                mask: None,
+                sinks: input.sinks,
+                softcap: None,
+                arithmetic: oi_kit_inference_nn::AttentionArithmetic::Fused,
+            },
+            context,
+        )?);
+    }
+    CandleTensor::concatenate(&output, 2, context).map(Some)
 }
 
 pub(crate) fn pooled_mask(

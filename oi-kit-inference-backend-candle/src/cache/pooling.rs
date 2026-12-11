@@ -1,6 +1,7 @@
 //! Eager mask materialization for admitted pooling visibility.
 
 use super::*;
+use crate::tensor::WindowVisibility;
 use oi_kit_inference_core::cache::mechanisms::PoolingCacheStorage;
 use oi_kit_inference_nn::attention_mask::{LocalWindowVisibility, PooledWindowVisibility};
 
@@ -12,7 +13,7 @@ impl PoolingCacheStorage for CandleCacheStorage {
         let mut mask = visibility(geometry.shape(), queue, |row, column| {
             geometry.allows(row, column)
         })?;
-        mask.local_visibility = Some(Box::new(geometry));
+        mask.window_visibility = Some(Box::new(WindowVisibility::Local(geometry)));
         Ok(mask)
     }
 
@@ -20,9 +21,11 @@ impl PoolingCacheStorage for CandleCacheStorage {
         geometry: PooledWindowVisibility,
         queue: &CandleContext,
     ) -> Result<CandleTensor, BackendFailure> {
-        visibility(geometry.shape(), queue, |row, column| {
+        let mut mask = visibility(geometry.shape(), queue, |row, column| {
             geometry.allows(row, column)
-        })
+        })?;
+        mask.window_visibility = Some(Box::new(WindowVisibility::Pooled(geometry)));
+        Ok(mask)
     }
 }
 
