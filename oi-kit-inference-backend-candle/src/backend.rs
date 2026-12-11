@@ -26,6 +26,19 @@ fn l2_normalize(input: &CandleTensor, epsilon: f32, floor: bool) -> Result<Candl
         if wide.device().is_metal() {
             return crate::metal_f32::l2_normalize(&wide, epsilon, floor)?.to_dtype(dtype);
         }
+        if !wide.device().is_cpu() {
+            let sum = wide
+                .sqr()?
+                .to_dtype(DType::F64)?
+                .sum_keepdim(candle_core::D::Minus1)?
+                .to_dtype(DType::F32)?;
+            let norm = if floor {
+                sum.sqrt()?.maximum(epsilon)?
+            } else {
+                sum.affine(1., epsilon.into())?.sqrt()?
+            };
+            return wide.broadcast_mul(&norm.recip()?)?.to_dtype(dtype);
+        }
         crate::float_cpu::map_rows(&wide, |row| {
             let sum = row.iter().map(|x| f64::from(x * x)).sum::<f64>() as f32;
             let scale = if floor {
