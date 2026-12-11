@@ -2317,6 +2317,14 @@ fn qwen4_exp(
             previous = id;
         }
         let block = g.block(&previous, layer, &path, residual_axes.clone());
+        g.observation(
+            &block,
+            crate::qwen4_exp::target::draft_capture_path(layer),
+            "Mean of the complete decoder residual streams for external drafting",
+            ObservationDtype::Floating,
+            Some(axes(hidden)),
+            false,
+        );
         let mut input = block.clone();
         for (suffix, parameter) in [
             ("mixer", "attn_hyper_connection"),

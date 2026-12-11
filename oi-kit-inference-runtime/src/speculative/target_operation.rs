@@ -2,7 +2,7 @@
 
 use crate::{
     composite_execution::{CompositeArchitecture, ExternalPredictionTargetOperation},
-    PredictionTargetOperation, PredictionTargetTransport, RuntimeState,
+    PredictionTargetOperation, PredictionTargetTransport, ReplicatedTextArchitecture, RuntimeState,
 };
 use crate::{
     executable_binding::discovery::{
@@ -132,37 +132,9 @@ where
         transport: &mut X,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self::Output, Error> {
-        let plan = self.assembly.and_then(|p| {
-            p.ok_or_else(|| {
-                Error::backend(
-                    "partitioned target operation has no retained static source placement",
-                )
-            })
-        });
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(error) => {
-                transport.agree(false, [0x4552_5354, 0, 0, 0, 0, 0, 0, 0])?;
-                return Err(error);
-            }
-        };
-        let local = if plan
-            .sources()
-            .iter()
-            .any(|source| source.owner() == transport.rank())
-        {
-            architecture
-                .external_prediction_target_contribution(self.operation, None, context)
-                .and_then(|value| {
-                    value.ok_or_else(|| {
-                        Error::backend("architecture has no selected static contribution")
-                    })
-                })
-                .map(Some)
-        } else {
-            Ok(None)
-        };
-        let complete = plan.assemble::<B, _>(local, transport, context)?;
+        let complete = assemble_external_static::<B, _>(self.assembly, transport, context, || {
+            architecture.external_prediction_target_contribution(self.operation, None, context)
+        })?;
         let result = architecture
             .finish_external_prediction_target_operation(self.operation, complete, context)?
             .ok_or_else(|| {
@@ -170,5 +142,93 @@ where
             })?;
         transport.complete(&result)?;
         Ok(result)
+    }
+}
+
+fn assemble_external_static<B, X>(
+    assembly: Result<Option<PredictionTensorAssemblyPlan>, Error>,
+    transport: &mut X,
+    context: &<B::Tensor as Tensor>::Context,
+    contribute: impl FnOnce() -> Result<Option<B::Tensor>, Error>,
+) -> Result<B::Tensor, Error>
+where
+    B: NeuralBackend,
+    X: PredictionTargetTransport<B>,
+{
+    let plan = assembly.and_then(|plan| {
+        plan.ok_or_else(|| {
+            Error::backend("partitioned target operation has no retained static source placement")
+        })
+    });
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(error) => {
+            transport.agree(false, [0x4552_5354, 0, 0, 0, 0, 0, 0, 0])?;
+            return Err(error);
+        }
+    };
+    let local = if plan
+        .sources()
+        .iter()
+        .any(|source| source.owner() == transport.rank())
+    {
+        contribute()
+            .and_then(|value| {
+                value.ok_or_else(|| {
+                    Error::backend("architecture has no selected static contribution")
+                })
+            })
+            .map(Some)
+    } else {
+        Ok(None)
+    };
+    plan.assemble::<B, _>(local, transport, context)
+}
+
+pub(crate) struct ExternalTextOperation<'a, T>(PreparedExternalTargetOperation<'a, T>);
+
+impl<'a, T> ExternalTextOperation<'a, T> {
+    pub(crate) fn new(
+        operation: ExternalPredictionTargetOperation<'a, T>,
+        assembly: Result<Option<PredictionTensorAssemblyPlan>, Error>,
+    ) -> Self {
+        Self(PreparedExternalTargetOperation::new(operation, assembly))
+    }
+}
+
+impl<A, B, S> PredictionTargetOperation<A, B, S> for ExternalTextOperation<'_, B::Tensor>
+where
+    B: NeuralBackend,
+    S: RuntimeState<B>,
+    A: ReplicatedTextArchitecture<B, S, Error = Error>,
+{
+    type Output = B::Tensor;
+
+    fn apply(
+        self,
+        architecture: &mut A,
+        _state: &mut S,
+        parallel: Option<&B::ParallelContext>,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<Self::Output, Error> {
+        self.0.assembly?;
+        architecture
+            .external_text_target_operation(self.0.operation, parallel, context)?
+            .ok_or_else(|| Error::backend("text target does not implement the assistant operation"))
+    }
+    fn apply_with_transport<X: PredictionTargetTransport<B>>(
+        self,
+        architecture: &mut A,
+        _state: &mut S,
+        _parallel: Option<&B::ParallelContext>,
+        transport: &mut X,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<Self::Output, Error> {
+        let complete =
+            assemble_external_static::<B, _>(self.0.assembly, transport, context, || {
+                architecture.external_text_target_operation(self.0.operation, None, context)
+            })?;
+        transport.complete(&complete)?;
+        Ok(complete)
     }
 }

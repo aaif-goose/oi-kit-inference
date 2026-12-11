@@ -363,4 +363,5 @@ pub use prepared_external::{
 };
 
 mod target_operation;
+pub(crate) use target_operation::ExternalTextOperation;
 pub use target_operation::{ExternalTargetPlacements, PreparedExternalTargetOperation};

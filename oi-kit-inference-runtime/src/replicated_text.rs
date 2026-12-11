@@ -62,6 +62,28 @@ where
         false
     }
 
+    /// Ordered captures admitted by the target's text-only ingress.
+    fn external_text_capture_paths(
+        _request: &crate::speculative::ExternalPredictionCaptureRequest,
+    ) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Whether this route can bind an assistant to its ordinary text target.
+    fn supports_external_text_assistant() -> bool {
+        false
+    }
+
+    /// Invokes one assistant's target-owned static equation.
+    fn external_text_target_operation(
+        &mut self,
+        _operation: crate::speculative::ExternalPredictionTargetOperation<'_, B::Tensor>,
+        _parallel: Option<&B::ParallelContext>,
+        _context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, Self::Error> {
+        Ok(None)
+    }
+
     /// Declares how a causal-text session projects a complete architecture output.
     fn text_output_selection(&self) -> ReplicatedTextOutputSelection {
         ReplicatedTextOutputSelection::LastSequencePosition

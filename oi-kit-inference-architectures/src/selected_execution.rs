@@ -116,6 +116,20 @@ impl SelectedQwen4Construction {
         .map_err(|error| error.to_string())
     }
 
+    pub(crate) fn external_assistant_parameters(
+        &self,
+    ) -> Result<oi_kit_inference_runtime::ArchitectureParameterDescription, String> {
+        let spec = self.selected_target_spec()?;
+        let target = spec.definition().map_err(|error| error.to_string())?;
+        let definition = if let Some(plan) = self.conditional_header_plan() {
+            crate::qwen4_exp::conditional::definition(&target, plan.vision_plan().scopes())
+                .map_err(|error| error.to_string())?
+        } else {
+            target
+        };
+        Ok(definition.parameters().clone())
+    }
+
     fn unit_observations(
         &self,
         descriptor: &oi_kit_inference_core::ArchitectureDescriptor,

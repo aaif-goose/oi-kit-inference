@@ -103,6 +103,7 @@ impl<N: TextInvocationResources> TextWeightPools<N> {
 /// The bound text executable held by the portable installation and retirement path.
 pub struct BoundTextSession<S, I, N: TextInvocationResources, P> {
     pub(super) prediction_workers: Option<crate::cache::live::CacheExecutionContext>,
+    pub(super) external_target: crate::speculative::ExternalTargetPlacements,
     /// Typed session that owns model execution and state.
     pub session: S,
     /// Selected prompt ingress, if the model has a separate input program.
@@ -143,8 +144,6 @@ pub struct CompositeSessionIngress<C> {
     pub admission: C,
     /// Exact admitted input representation.
     pub processor: SelectedProcessorExecution,
-    /// Retained placement of any external prediction lanes.
-    pub external_target: crate::speculative::ExternalTargetPlacements,
 }
 
 impl<C> CompositeSessionIngress<C> {
@@ -153,7 +152,6 @@ impl<C> CompositeSessionIngress<C> {
         Self {
             admission,
             processor,
-            external_target: Default::default(),
         }
     }
 }
@@ -214,6 +212,7 @@ where
         self.facts.capability = capability;
         Ok(BoundTextSession {
             prediction_workers: self.prediction_workers,
+            external_target: self.external_target,
             session: self.session,
             ingress: self.ingress,
             native: self.native,

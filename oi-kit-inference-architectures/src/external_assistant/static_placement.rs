@@ -21,7 +21,7 @@ use std::{collections::BTreeMap, ops::Range};
 pub(crate) struct TargetStaticDescription {
     embedding: String,
     projection: String,
-    norm: String,
+    norm: Option<String>,
     hidden: i32,
     vocabulary: i32,
 }
@@ -33,6 +33,11 @@ impl TargetStaticDescription {
             return Self::inkling2(text, plan.gguf_plan().is_some())
                 .map(Some)
                 .map_err(|error| error.to_string());
+        }
+        if let Some(crate::external_assistant::ExternalAssistantTargetProfile::FlashNext(config)) =
+            plan.external_assistant_target_profile()
+        {
+            return Ok(Some(Self::flash_next(&config)));
         }
         match crate::replicated_text::composite_config(plan).map_err(|e| e.to_string())? {
             Some(crate::replicated_text::CompositeConfig::Muse(args)) => Ok(Some(Self::muse(args))),
@@ -56,7 +61,7 @@ impl TargetStaticDescription {
         Ok(Self {
             embedding: embedding.into(),
             projection: projection.into(),
-            norm: norm.into(),
+            norm: Some(norm.into()),
             hidden: i32::try_from(text.hidden_size).map_err(Error::from)?,
             vocabulary: i32::try_from(text.vocab_size).map_err(Error::from)?,
         })
@@ -70,7 +75,7 @@ impl TargetStaticDescription {
                 "lm_head.weight"
             }
             .into(),
-            norm: "model.norm.weight".into(),
+            norm: Some("model.norm.weight".into()),
             hidden: args.hidden_size,
             vocabulary: args.vocab_size,
         }
@@ -85,9 +90,24 @@ impl TargetStaticDescription {
                 .head_spec()
                 .map_or_else(|| embedding.clone(), |head| head.weight.id.to_string()),
             embedding,
-            norm: format!("{}.norm.weight", pinned.root()),
+            norm: Some(format!("{}.norm.weight", pinned.root())),
             hidden: args.text.hidden_size,
             vocabulary: args.text.vocab_size,
+        }
+    }
+
+    pub(super) fn flash_next(config: &crate::qwen4_exp::config::Config) -> Self {
+        let embedding = "model.embed_tokens.weight".to_owned();
+        Self {
+            projection: if config.tied_embeddings {
+                embedding.clone()
+            } else {
+                "lm_head.weight".into()
+            },
+            embedding,
+            norm: None,
+            hidden: config.hidden_size,
+            vocabulary: config.vocabulary,
         }
     }
 
@@ -106,7 +126,8 @@ impl TargetStaticDescription {
                     matches(&self.embedding)
                 } else {
                     matches(&self.projection)
-                        || (kind == Kind::ProjectLogits && matches(&self.norm))
+                        || (kind == Kind::ProjectLogits
+                            && self.norm.as_deref().is_some_and(matches))
                 }
             })
             .cloned()
@@ -361,7 +382,10 @@ impl PreparedTargetStaticPlacement {
                 ));
             }
             if kind == Kind::ProjectLogits {
-                let norm = parameter_layout(&description.norm, rank, &mut reservation)?
+                let norm = description.norm.as_deref().ok_or_else(|| {
+                    Error::backend("target projection has no separate final norm")
+                })?;
+                let norm = parameter_layout(norm, rank, &mut reservation)?
                     .ok_or_else(|| Error::backend("static final norm placement is absent"))?;
                 if norm.global_shape() != [description.hidden as u64] {
                     return Err(Error::backend("static final norm geometry differs"));

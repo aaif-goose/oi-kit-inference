@@ -9,6 +9,25 @@ pub trait TextComponentKernel<B: NeuralBackend>: ComponentKernel<B> {
     fn supports_chunked_prefill() -> bool {
         false
     }
+    /// Whether the plain text route accepts assistant capture.
+    fn supports_external_text_assistant() -> bool {
+        false
+    }
+    /// Ordered capture paths for the assistant and the text route.
+    fn external_text_capture_paths(
+        _request: &crate::speculative::ExternalPredictionCaptureRequest,
+    ) -> Option<Vec<String>> {
+        None
+    }
+    /// One target-owned static equation used by an assistant.
+    fn external_text_target_operation(
+        &mut self,
+        _operation: crate::speculative::ExternalPredictionTargetOperation<'_, B::Tensor>,
+        _parallel: Option<&B::ParallelContext>,
+        _context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, Self::Error> {
+        Ok(None)
+    }
     /// Constructs the family request without allocating native resources.
     fn text_input<'a>(tokens: &'a B::Tensor, mask: Option<&'a B::Tensor>) -> Self::Input<'a>;
     /// Exact iterative geometry when the selected kernel supports block refinement.
@@ -43,6 +62,23 @@ where
 {
     fn supports_chunked_prefill() -> bool {
         K::supports_chunked_prefill()
+    }
+    fn supports_external_text_assistant() -> bool {
+        K::supports_external_text_assistant()
+    }
+    fn external_text_capture_paths(
+        request: &crate::speculative::ExternalPredictionCaptureRequest,
+    ) -> Option<Vec<String>> {
+        K::external_text_capture_paths(request)
+    }
+    fn external_text_target_operation(
+        &mut self,
+        operation: crate::speculative::ExternalPredictionTargetOperation<'_, B::Tensor>,
+        parallel: Option<&B::ParallelContext>,
+        context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, Self::Error> {
+        self.kernel_mut()
+            .external_text_target_operation(operation, parallel, context)
     }
     fn text_input<'a>(tokens: &'a B::Tensor, mask: Option<&'a B::Tensor>) -> Self::Input<'a> {
         K::text_input(tokens, mask)

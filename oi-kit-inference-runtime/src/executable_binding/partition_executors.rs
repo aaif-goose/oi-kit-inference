@@ -837,7 +837,8 @@ where
             .map_err(oi_kit_inference_nn::Error::invalid_input_source)?
         };
         if let Some((sequence, width)) = continuation {
-            if actual.primary().shape() != [1, sequence, width] {
+            let shape = actual.primary().shape();
+            if shape != [1, sequence, width] && shape != [sequence, width] {
                 return Err(oi_kit_inference_nn::Error::backend(
                     "composite route wire shape differs from packed continuation geometry",
                 ));
