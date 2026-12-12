@@ -2383,6 +2383,7 @@
       "quantization": "MLX-OPTIQ4-G64",
       "recipe": "diffusion-gemma-mlx-optiq4",
       "lane": "candle-cpu",
+      "exclusive": true,
       "tags": [
         "diffusion-gemma-checkpoint",
         "image-video"
