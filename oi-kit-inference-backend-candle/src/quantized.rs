@@ -203,7 +203,7 @@ fn optimized_metal(format: GgmlType) -> bool {
     )
 }
 
-/// Clips dense scratch to a bounded output-row tile. The packed tensor remains
+/// Decodes and projects bounded output-row tiles. The packed tensor remains
 /// the resident authority for the whole projection.
 pub(crate) fn project_decoded_tiles(
     input: &NativeTensor,
@@ -211,7 +211,19 @@ pub(crate) fn project_decoded_tiles(
     columns: usize,
     mut decode: impl FnMut(std::ops::Range<usize>) -> candle_core::Result<NativeTensor>,
 ) -> candle_core::Result<NativeTensor> {
+    // Queued Metal matmuls retain their decoded operands after Rust drops the
+    // tile. Settle a window before queued scratch scales to the full matrix.
+    const METAL_WINDOW_ELEMENTS: usize = 2 * 1024 * 1024;
+    let mut pending = 0usize;
     project_row_tiles(input, rows, columns, |flat, range| {
+        if input.device().is_metal() {
+            let elements = range.len().saturating_mul(columns);
+            if pending > 0 && pending.saturating_add(elements) > METAL_WINDOW_ELEMENTS {
+                CandleContext::synchronize_device(input.device())?;
+                pending = 0;
+            }
+            pending = pending.saturating_add(elements);
+        }
         crate::matmul::native_projection(flat, &decode(range)?)
     })
 }
@@ -263,6 +275,10 @@ pub(crate) fn decode_block_rows(
     format: GgmlType,
     endian: Endian,
 ) -> candle_core::Result<NativeTensor> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if weight.device().is_metal() && format == GgmlType::Q4_0 && endian == Endian::Little {
+        return crate::metal_quantized::decode_q4_0(weight, rows, columns);
+    }
     let decoder = oi_kit_inference_gguf::BlockDecoder::new(format, endian)
         .map_err(candle_core::Error::wrap)?;
     let bytes = read_tile::<u8>(weight)?;
@@ -474,6 +490,15 @@ impl PackedMatrix {
                 self.rows,
                 matrix_tiles && !crate::matmul::scalar_projections(),
             );
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if input.device().is_metal() && self.ggml_type == GgmlType::Q4_0 {
+            // Q4_0 uses unquantized activations. Decode only the current
+            // output-row tile and keep the projection on the execution device.
+            return project_decoded_tiles(input, self.rows, self.columns, |rows| {
+                let encoded = weight.narrow(0, rows.start, rows.len())?;
+                crate::metal_quantized::decode_q4_0(&encoded, rows.len(), self.columns)
+            });
         }
 
         // The fused Q5_0 kernel subtracts an offset using the original input

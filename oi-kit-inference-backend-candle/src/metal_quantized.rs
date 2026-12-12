@@ -6,6 +6,22 @@ use oi_kit_inference_checkpoint::GgmlType;
 
 use crate::metal::{size, Launch};
 
+pub(crate) fn decode_q4_0(weight: &Tensor, rows: usize, columns: usize) -> Result<Tensor> {
+    let row_bytes = columns / 32 * 18;
+    if !columns.is_multiple_of(32) || weight.dims2()? != (rows, row_bytes) {
+        candle_core::bail!("Q4_0 tile does not match its block layout");
+    }
+    let shape = candle_core::Shape::from((rows, columns));
+    Launch {
+        kernel: "decode_q4_0",
+        shape: &shape,
+        dtype: DType::F32,
+        grid: size(shape.elem_count()),
+        group: 64,
+    }
+    .unary(weight, [])
+}
+
 pub(crate) fn project(
     input: &Tensor,
     weight: &Tensor,
