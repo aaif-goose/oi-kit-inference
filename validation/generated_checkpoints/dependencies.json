@@ -44,6 +44,10 @@
       "all": true
     },
     {
+      "path": ".github/workflows/ci.yml",
+      "all": true
+    },
+    {
       "path": ".github/workflows/linux.yml",
       "all": true
     },
