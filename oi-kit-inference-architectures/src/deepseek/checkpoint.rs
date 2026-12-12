@@ -17,6 +17,7 @@ use oi_kit_inference_checkpoint::{LinearFormat, StoredDtype, WeightQuantization}
 use super::config::{LayerPolicy, MlaMoeArgs, V4Args};
 use oi_kit_inference_nn::{DeclareLogicalParameters, LogicalParameterRole};
 
+pub(crate) mod compressed_glm;
 mod expert_sources;
 pub(crate) mod v4_mlx;
 
@@ -600,6 +601,25 @@ pub fn mla_moe_unit_recipes<C: RecipeCatalog + ?Sized>(
         ));
     }
     let mut recipes = BTreeMap::new();
+    if args.compressed_glm {
+        let root = format!("model.layers.{layer}");
+        let block = args
+            .parameters()
+            .block(&root)
+            .map_err(|error| error.to_string())?;
+        compressed_glm::projection_recipes(&mut recipes, &block.attention)?;
+        if let Some(dense) = &block.dense {
+            compressed_glm::projection_recipes(&mut recipes, dense)?;
+        }
+        if let Some(routed) = &block.routed {
+            compressed_glm::projection_recipes(&mut recipes, &routed.shared)?;
+        }
+        if layer >= target {
+            let prediction = super::mla_moe_specs::prediction_spec(args, &root)
+                .map_err(|error| error.to_string())?;
+            compressed_glm::projection_recipes(&mut recipes, &prediction)?;
+        }
+    }
     if args.split_kv {
         let root = format!("model.layers.{layer}.self_attn");
         for (gguf, mlx, logical) in MLA_HEAD_PROJECTIONS {
@@ -654,6 +674,21 @@ const MLA_HEAD_PROJECTIONS: [(&str, &str, &str); 2] = [
     ("attn_v_b", "unembed_out", "v_b_proj"),
 ];
 
+pub(crate) fn mla_moe_static_recipes(
+    args: &MlaMoeArgs,
+) -> Result<BTreeMap<String, DerivedWeightRecipe>, String> {
+    let mut recipes = BTreeMap::new();
+    if args.compressed_glm {
+        let readout = args
+            .parameters()
+            .statics
+            .head_spec()
+            .expect("untied GLM head");
+        compressed_glm::projection_recipes(&mut recipes, readout)?;
+    }
+    Ok(recipes)
+}
+
 /// Resolves independent, split-bank, or fused MLA/MoE experts into the one packed
 /// gate/up and down representation consumed by the neutral expert operator.
 pub fn mla_moe_expert_recipes<C: RecipeCatalog + ?Sized>(
@@ -681,6 +716,15 @@ pub fn mla_moe_expert_recipes<C: RecipeCatalog + ?Sized>(
         names.separate_gate = format!("{root}.gate_proj.weight");
         names.separate_up = format!("{root}.up_proj.weight");
         names.separate_down = format!("{root}.down_proj.weight");
+    }
+    if args.compressed_glm {
+        for expert in &mut names.independent {
+            for name in [&mut expert.gate, &mut expert.up, &mut expert.down] {
+                if args.linear_format_for(name) == LinearFormat::NvFp4 {
+                    *name = format!("{}.weight_packed", compressed_glm::stem(name)?);
+                }
+            }
+        }
     }
     resolve_gated_product_expert_recipes(catalog, &names).map_err(|error| error.to_string())
 }
@@ -1016,7 +1060,7 @@ fn append_expert_residency_units<C: RecipeCatalog + ?Sized>(
             [&bank.target_gate_up, &bank.target_down]
                 .into_iter()
                 .any(|base| {
-                    ["", "_scales", "_biases"]
+                    ["", "_scales", "_biases", "_global_scale"]
                         .into_iter()
                         .any(|suffix| *target == format!("{base}{suffix}"))
                 })
@@ -1069,12 +1113,12 @@ pub fn mla_moe_safetensors_plan(
         for parameter in parameters.map_err(|e| e.to_string())? {
             let name = parameter.parameter.id.as_str();
             let operation = declared_operation(parameter.role);
-            let format = if args.mlx_switch_mlp {
+            let format = if args.mlx_switch_mlp || args.compressed_glm {
                 mla_moe_format(args, name, operation)
             } else {
                 LinearFormat::Dense
             };
-            add_mla_moe_tensor(&mut tensors, name, parameter.shape, operation, format)?;
+            add_mla_moe_tensor(args, &mut tensors, name, parameter.shape, operation, format)?;
         }
     }
     for (layer, policy) in args.layer_schedule.iter().copied().enumerate() {
@@ -1109,6 +1153,21 @@ pub fn mla_moe_safetensors_plan(
     policy.allowed_suffixes.push("rotary_emb.inv_freq".into());
     SafetensorsCheckpointPlan::new("MLA/MoE SafeTensors", tensors, groups, policy)
         .map_err(|error| error.to_string())
+}
+
+/// Projects the declared compressed GLM policy to its physical SafeTensors schema.
+pub fn glm_compressed_safetensors_plan(
+    source: &serde_json::Value,
+    retain_prediction: bool,
+) -> Result<SafetensorsCheckpointPlan, String> {
+    let args = super::parse_mla_moe_config(source).map_err(|error| error.to_string())?;
+    let args = if retain_prediction {
+        args
+    } else {
+        args.prediction_target()
+            .map_err(|error| error.to_string())?
+    };
+    mla_moe_safetensors_plan(&compressed_glm::with_policy(args, source)?, false)
 }
 
 fn add_mla_moe_layer(
@@ -1190,7 +1249,7 @@ fn add_mla_moe_declared(
         };
         if let Some((source, shape)) = mlx_head {
             let mut constraints =
-                mla_moe_matrix_constraints(&source, shape, args.linear_format_for(name))?;
+                mla_moe_matrix_constraints(args, &source, shape, args.linear_format_for(name))?;
             for constraint in &mut constraints {
                 constraint.role = oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput;
                 constraint.linear_companion = None;
@@ -1199,6 +1258,7 @@ fn add_mla_moe_declared(
             continue;
         }
         add_mla_moe_tensor(
+            args,
             tensors,
             name,
             parameter.shape,
@@ -1339,7 +1399,7 @@ fn mla_moe_expert_group(
     if args.mlx_switch_mlp {
         let prefix = root.strip_suffix(".experts").expect("V3 expert root");
         let key = format!("{prefix}.switch_mlp.{projection}.weight");
-        let mut tensors = mla_moe_matrix_constraints(&key, packed_shape, args.linear_format)?;
+        let mut tensors = mla_moe_matrix_constraints(args, &key, packed_shape, args.linear_format)?;
         for tensor in &mut tensors {
             tensor.role = oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput;
             tensor.linear_companion = None;
@@ -1357,23 +1417,26 @@ fn mla_moe_expert_group(
     let mut split = Vec::new();
     let mut split_keys = Vec::new();
     for name in independent {
-        split_keys.push(name.to_owned());
-        split.extend(mla_moe_matrix_constraints(
+        let constraints = mla_moe_matrix_constraints(
+            args,
             name,
             packed_shape[1..].to_vec(),
             args.linear_format_for(name),
-        )?);
+        )?;
+        split_keys.push(constraints[0].key.clone());
+        split.extend(constraints);
     }
     let mut variants = vec![LayoutVariant {
         id: "split".into(),
         tensors: split,
         discriminator_keys: split_keys,
     }];
-    if allow_packed {
+    if allow_packed && !args.compressed_glm {
         variants.push(LayoutVariant {
             id: "packed".into(),
             discriminator_keys: vec![packed_name.to_owned()],
             tensors: mla_moe_matrix_constraints(
+                args,
                 packed_name,
                 packed_shape,
                 args.linear_format_for(packed_name),
@@ -1390,7 +1453,8 @@ fn mla_moe_expert_group(
 fn mla_moe_format(args: &MlaMoeArgs, name: &str, operation: TensorOperation) -> LinearFormat {
     if operation != TensorOperation::Matrix
         || name.ends_with(".mlp.gate.weight")
-        || (matches!(args.linear_format_for(name), LinearFormat::E4M3BlockFp8(_))
+        || (!args.compressed_glm
+            && matches!(args.linear_format_for(name), LinearFormat::E4M3BlockFp8(_))
             && matches!(name, "model.embed_tokens.weight" | "lm_head.weight"))
     {
         LinearFormat::Dense
@@ -1400,6 +1464,7 @@ fn mla_moe_format(args: &MlaMoeArgs, name: &str, operation: TensorOperation) -> 
 }
 
 fn add_mla_moe_tensor(
+    args: &MlaMoeArgs,
     output: &mut Vec<SafetensorsTensorConstraint>,
     name: &str,
     shape: Vec<usize>,
@@ -1407,7 +1472,7 @@ fn add_mla_moe_tensor(
     format: LinearFormat,
 ) -> Result<(), String> {
     if operation == TensorOperation::Matrix {
-        output.extend(mla_moe_matrix_constraints(name, shape, format)?);
+        output.extend(mla_moe_matrix_constraints(args, name, shape, format)?);
     } else {
         output.push(SafetensorsTensorConstraint::required(
             name,
@@ -1419,10 +1484,22 @@ fn add_mla_moe_tensor(
 }
 
 fn mla_moe_matrix_constraints(
+    args: &MlaMoeArgs,
     name: &str,
     shape: Vec<usize>,
     format: LinearFormat,
 ) -> Result<Vec<SafetensorsTensorConstraint>, String> {
+    if args.compressed_glm {
+        match format {
+            LinearFormat::E4M3BlockFp8(_) => {
+                return compressed_glm::fp8_constraints(name, shape, format);
+            }
+            LinearFormat::NvFp4 => {
+                return compressed_glm::nvfp4_constraints(compressed_glm::stem(name)?, &shape);
+            }
+            _ => {}
+        }
+    }
     let scale = matches!(format, LinearFormat::E4M3BlockFp8(_)).then(|| {
         let prefix = name.strip_suffix(".weight").unwrap_or(name);
         MatrixScaleNames {

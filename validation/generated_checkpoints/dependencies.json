@@ -198,6 +198,12 @@
       ]
     },
     {
+      "path": "oi-kit-inference-architectures/src/deepseek/checkpoint/compressed_glm.rs",
+      "tags": [
+        "glm-47-flash-checkpoint"
+      ]
+    },
+    {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/dense_profiles.rs",
       "all": true
     },

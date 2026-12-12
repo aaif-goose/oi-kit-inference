@@ -45,9 +45,15 @@ pub(super) fn unit_parameters<C: RecipeCatalog + ?Sized>(
         let encoded = matches!(metadata.dtype(), RecipeDtype::F8E4M3 | RecipeDtype::U32);
         let has_scales = outputs.contains_key(&format!("{target}_scales"));
         let has_biases = outputs.contains_key(&format!("{target}_biases"));
+        let has_global = outputs.contains_key(&format!("{target}_global_scale"));
         if encoded && (!has_scales || (matches!(format, LinearFormat::Affine(_)) && !has_biases)) {
             return Err(format!(
                 "encoded expert {target} is missing required companions"
+            ));
+        }
+        if encoded && format.requires_global_scale() && !has_global {
+            return Err(format!(
+                "encoded expert {target} is missing the global scale"
             ));
         }
         // A load-time conversion may choose an encoded destination for an
@@ -60,13 +66,13 @@ pub(super) fn unit_parameters<C: RecipeCatalog + ?Sized>(
         } else {
             format
         };
-        for suffix in ["", "_scales", "_biases"] {
+        for suffix in ["", "_scales", "_biases", "_global_scale"] {
             let target = format!("{target}{suffix}");
             let Some(recipe) = member.get(&target) else {
                 continue;
             };
             let mut recipe = recipe.clone();
-            if let Some(range) = &intermediate {
+            if let Some(range) = intermediate.as_ref().filter(|_| suffix != "_global_scale") {
                 let companion = !suffix.is_empty();
                 let block = match source_format {
                     LinearFormat::E4M3BlockFp8(fp8) => fp8.block_columns as usize,

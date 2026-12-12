@@ -1364,6 +1364,127 @@ pub(super) fn glm_47_flash_mlx(root: &Path, recipe: &str) -> Result<Fixture> {
     })
 }
 
+pub(super) fn glm_47_flash_compressed(root: &Path, nvfp4: bool) -> Result<Fixture> {
+    use oi_kit_inference_architectures::deepseek::glm_compressed_safetensors_plan;
+    use serde_json::json;
+
+    let mut config = glm_47_flash_config();
+    config["num_hidden_layers"] = 3.into();
+    let float_targets = if nvfp4 {
+        json!([
+            r"re:.*self_attn\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|o_proj)$",
+            r"re:.*lm_head",
+            r"re:.*layers\.1\.mlp\.(experts\.\d+\.|shared_experts\.)(gate|up|down)_proj$",
+        ])
+    } else {
+        json!(["Linear"])
+    };
+    let mut groups = json!({
+        "group_0": {
+            "format": "float-quantized", "targets": float_targets,
+            "weights": {
+                "num_bits": 8, "type": "float", "dynamic": false,
+                "symmetric": true, "strategy": "channel"
+            },
+            "input_activations": {
+                "num_bits": 8, "type": "float", "dynamic": true,
+                "symmetric": true, "strategy": "token"
+            }
+        }
+    });
+    if nvfp4 {
+        groups["group_1"] = json!({
+            "format": "nvfp4-pack-quantized",
+            "targets": [r"re:.*mlp\.(experts\.\d+\.|shared_experts\.)?(gate|up|down)_proj$"],
+            "weights": {
+                "num_bits": 4, "type": "float", "dynamic": false, "symmetric": true,
+                "strategy": "tensor_group", "group_size": 16, "scale_dtype": "torch.float8_e4m3fn"
+            },
+            "input_activations": {
+                "num_bits": 4, "type": "float", "dynamic": "local", "symmetric": true,
+                "strategy": "tensor_group", "group_size": 16, "scale_dtype": "torch.float8_e4m3fn"
+            }
+        });
+    }
+    config["quantization_config"] = json!({
+        "quant_method": "compressed-tensors",
+        "quantization_status": "compressed",
+        "format": if nvfp4 { "mixed-precision" } else { "float-quantized" },
+        "config_groups": groups,
+        "ignore": if nvfp4 {
+            json!([r"re:^model.layers\.3\."])
+        } else {
+            json!(["lm_head", r"re:^model.layers\.1\."])
+        }
+    });
+    let schema = glm_compressed_safetensors_plan(&config, nvfp4).map_err(anyhow::Error::msg)?;
+    let tensors = schema.common_tensors.iter()
+        .chain(schema.layout_groups.iter().flat_map(|group| &group.variants[0].tensors))
+        .enumerate()
+        .map(|(index, tensor)| {
+            let count = tensor.shape.iter().product();
+            let (dtype, bytes) = if tensor.key.ends_with(".weight_packed") {
+                let values = (0..count)
+                    .map(|i| (i as u8).wrapping_mul(13).wrapping_add(index as u8))
+                    .collect();
+                (Dtype::U8, values)
+            } else if tensor.dtype.accepts(&StoredDtype::F8E4M3) {
+                let values = if tensor.key.ends_with(".weight_scale") {
+                    vec![0x28; count]
+                } else {
+                    (0..count)
+                        .map(|i: usize| {
+                            let magnitude = 0x19 + (i * 13 + i / 7 + index) % 18;
+                            (magnitude | ((i + i / 11) % 2 * 128)) as u8
+                        })
+                        .collect()
+                };
+                (Dtype::F8_E4M3, values)
+            } else if tensor.key.ends_with("_global_scale") {
+                (Dtype::F32, 4.0f32.to_le_bytes().repeat(count))
+            } else if tensor.key.ends_with(".weight_scale") {
+                (Dtype::BF16, bf16::from_f32(0.125).to_le_bytes().repeat(count))
+            } else {
+                let values = dense_values(&tensor.key, &tensor.shape, 64, index);
+                if tensor.key.ends_with(".e_score_correction_bias") {
+                    (Dtype::F32, values.into_iter().flat_map(f32::to_le_bytes).collect())
+                } else {
+                    (Dtype::BF16, values.into_iter()
+                        .flat_map(|value| bf16::from_f32(value).to_le_bytes())
+                        .collect())
+                }
+            };
+            SafeTensor {
+                name: tensor.key.clone(),
+                shape: tensor.shape.clone(),
+                dtype,
+                bytes,
+            }
+        })
+        .collect::<Vec<_>>();
+    let checkpoint = root.join("glm-47-flash-compressed");
+    let mut shards = BTreeMap::<String, Vec<&SafeTensor>>::new();
+    for tensor in &tensors {
+        let name = if tensor.name.starts_with("model.layers.3.") {
+            "model_mtp.safetensors"
+        } else {
+            "model.safetensors"
+        };
+        shards.entry(name.into()).or_default().push(tensor);
+    }
+    let shard_count = shards.len();
+    super::fixtures::write_safetensors_groups(&checkpoint, &config, nvfp4, shards)?;
+    Ok(Fixture {
+        reference_checkpoint: checkpoint.clone(),
+        checkpoint,
+        format: ArtifactFormat::SafeTensors,
+        encoding: Encoding::GlmCompressed(nvfp4),
+        family: "glm4_moe_lite",
+        vocabulary: 64,
+        shards: shard_count,
+    })
+}
+
 fn mla_mlx_fixture_weights(
     plan: &oi_kit_inference_checkpoint::schema::SafetensorsCheckpointPlan,
     format: Option<oi_kit_inference_checkpoint::WeightQuantization>,

@@ -321,6 +321,7 @@ pub struct MlaMoePolicy {
 pub struct MlaMoeArgs {
     policy: MlaMoePolicy,
     pub(crate) mlx_switch_mlp: bool,
+    pub(crate) compressed_glm: bool,
     parameters: Option<std::sync::Arc<super::mla_moe_declarations::Parameters>>,
 }
 impl std::ops::Deref for MlaMoeArgs {
@@ -413,6 +414,7 @@ impl MlaMoeSource {
         let mut args = MlaMoeArgs {
             policy,
             mlx_switch_mlp: false,
+            compressed_glm: false,
             parameters: None,
         };
         args.validate()?;
@@ -430,6 +432,18 @@ impl MlaMoeSource {
 }
 
 impl MlaMoeArgs {
+    pub(super) fn set_glm_compressed_formats(
+        &mut self,
+        formats: BTreeMap<String, LinearFormat>,
+    ) -> Result<(), String> {
+        self.policy.linear_formats = formats;
+        self.parameters = Some(std::sync::Arc::new(
+            super::mla_moe_declarations::Parameters::declare(self)
+                .map_err(|error| error.to_string())?,
+        ));
+        Ok(())
+    }
+
     /// Selects the target-only GLM layout emitted by MLX-LM SafeTensors conversion.
     pub fn glm_mlx_target(&self) -> Result<Self, ConfigError> {
         if self.layout != MlaLayout::GlmSafeTensors {
@@ -543,15 +557,34 @@ impl MlaMoeArgs {
     /// Resolves a canonical matrix, preserving the published dense embedding,
     /// readout and router unless an admitted per-parameter transform overrides it.
     pub fn linear_format_for(&self, name: &str) -> LinearFormat {
-        self.linear_formats.get(name).copied().unwrap_or_else(|| {
-            if matches!(name, "model.embed_tokens.weight" | "lm_head.weight")
-                || name.ends_with(".mlp.gate.weight")
-            {
-                LinearFormat::Dense
-            } else {
-                self.linear_format
-            }
-        })
+        self.linear_formats
+            .get(name)
+            .copied()
+            .or_else(|| {
+                if !self.compressed_glm {
+                    return None;
+                }
+                let (root, path) = name.split_once(".experts.")?;
+                let (index, projection) = path.split_once('.')?;
+                index.parse::<usize>().ok()?;
+                let bank = match projection {
+                    "gate_proj.weight" | "up_proj.weight" => "gate_up_proj",
+                    "down_proj.weight" => "down_proj",
+                    _ => return None,
+                };
+                self.linear_formats
+                    .get(&format!("{root}.experts.{bank}"))
+                    .copied()
+            })
+            .unwrap_or_else(|| {
+                if matches!(name, "model.embed_tokens.weight" | "lm_head.weight")
+                    || name.ends_with(".mlp.gate.weight")
+                {
+                    LinearFormat::Dense
+                } else {
+                    self.linear_format
+                }
+            })
     }
 
     /// Validates all derived geometry and execution policies.
@@ -632,7 +665,16 @@ impl MlaMoeArgs {
 
 /// Parses DeepSeek-V3/R1 and GLM-4.7-Flash configurations.
 pub fn parse_mla_moe_config(value: &Value) -> Result<MlaMoeArgs, ConfigError> {
-    let source: MlaMoeSource = serde_json::from_value(value.clone())?;
+    let mut fields = value.clone();
+    let compressed_glm = super::checkpoint::compressed_glm::is_declared(value);
+    if compressed_glm {
+        super::checkpoint::compressed_glm::validate(value).map_err(invalid)?;
+        fields
+            .as_object_mut()
+            .expect("compressed configuration object")
+            .remove("quantization_config");
+    }
+    let source: MlaMoeSource = serde_json::from_value(fields)?;
     let (layout, architecture) = match source.model_type.as_str() {
         "deepseek_v3" => (MlaLayout::DeepSeekV3, "DeepseekV3ForCausalLM"),
         "glm4_moe_lite" => {
@@ -652,6 +694,7 @@ pub fn parse_mla_moe_config(value: &Value) -> Result<MlaMoeArgs, ConfigError> {
         }
     };
     let mut args = source.normalize(layout, false)?;
+    args.compressed_glm = compressed_glm;
     if value
         .get("architectures")
         .and_then(Value::as_array)

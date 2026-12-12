@@ -202,6 +202,7 @@ pub fn gated_product_materialization_recipes<C: RecipeCatalog + ?Sized>(
                         format!("{key}_scales"),
                         format!("{key}_weight_scale"),
                         format!("{prefix}.weight_scale_inv"),
+                        format!("{prefix}.weight_scale"),
                         format!("{prefix}.scale"),
                         format!("{prefix}.scales"),
                     ],

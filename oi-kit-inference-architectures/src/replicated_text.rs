@@ -3182,6 +3182,7 @@ impl EligibleConfig<'_> {
                 }
             }
             Self::MlaMoe(args) => {
+                extend(crate::deepseek::checkpoint::mla_moe_static_recipes(args)?)?;
                 let parameters = self.parameter_description()?;
                 for ordinal in 0..parameters.unit_layout().len() {
                     extend(crate::deepseek::mla_moe_unit_recipes(

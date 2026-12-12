@@ -34,12 +34,13 @@ mod v4_declarations;
 pub(crate) mod v4_specs;
 
 pub use checkpoint::{
-    expert_unit_recipes, mla_moe_expert_recipes, mla_moe_expert_residency_catalog,
-    mla_moe_gguf_plan, mla_moe_load_time_quantization, mla_moe_safetensors_plan,
-    mla_moe_unit_recipes, mla_moe_with_checkpoint_formats, normalize_mla_moe_weight_formats,
-    normalize_v4_weight_formats, translate_mla_moe_gguf_weight_name, translate_v4_gguf_weight_name,
-    v4_expert_recipes, v4_expert_residency_catalog, v4_gguf_plan, v4_load_time_quantization,
-    v4_safetensors_plan, v4_with_checkpoint_formats, ExpertUnitRecipes,
+    expert_unit_recipes, glm_compressed_safetensors_plan, mla_moe_expert_recipes,
+    mla_moe_expert_residency_catalog, mla_moe_gguf_plan, mla_moe_load_time_quantization,
+    mla_moe_safetensors_plan, mla_moe_unit_recipes, mla_moe_with_checkpoint_formats,
+    normalize_mla_moe_weight_formats, normalize_v4_weight_formats,
+    translate_mla_moe_gguf_weight_name, translate_v4_gguf_weight_name, v4_expert_recipes,
+    v4_expert_residency_catalog, v4_gguf_plan, v4_load_time_quantization, v4_safetensors_plan,
+    v4_with_checkpoint_formats, ExpertUnitRecipes,
 };
 pub use config::{
     mla_moe_architecture_fingerprint, mla_moe_uses_split_kv, parse_mla_moe_config,

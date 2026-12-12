@@ -1622,12 +1622,22 @@ impl SafetensorsArchitecturePlan {
     pub(crate) fn resolve_mla_moe_catalog(
         &mut self,
         tensors: &TensorCatalog,
+        source: &Value,
     ) -> Result<(), ArtifactError> {
         use oi_kit_inference_checkpoint::LinearFormat;
 
         let SafetensorsModelConfig::MlaMoe(args) = &self.model else {
             return Ok(());
         };
+        if args.compressed_glm {
+            let config =
+                crate::deepseek::checkpoint::compressed_glm::resolve(args, source, tensors)
+                    .map_err(|error| invalid_configuration(self.kind, error))?;
+            self.checkpoint = crate::deepseek::mla_moe_safetensors_plan(&config, true)
+                .map_err(|error| invalid_configuration(self.kind, error))?;
+            self.model = SafetensorsModelConfig::MlaMoe(config);
+            return Ok(());
+        }
         if self.kind == ModelKind::Glm4MoeLite
             && tensors
                 .get("model.layers.0.self_attn.embed_q.weight")

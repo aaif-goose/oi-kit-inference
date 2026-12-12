@@ -76,7 +76,7 @@ inputs for a run.
 | Qwen3-Next / Qwen3.5 / Qwen3.6 / Qwen3.8 using `qwen3_5` | text; image/video where present | yes | `qwen3next`, `qwen35`, `qwen35moe` | shared Qwen3.5 hybrid recurrent/full-attention contract; dense and MoE, projector and embedded-MTP support; official Qwen3.6/3.8 chat and tagged-parameter tools; [Qwen3.5 MLX validation](qwen35-mlx-validation.md) |
 | Qwen3.8-Flash-Next (`qwen4_exp`) | text, image, video | `qwen4_exp`, `qwen4_exp_text` | `qwen4exp` | distinct family route; resident/host/disk, image/video MTP, chunked media capture/control and snapshot fixtures; ordinary text and media TP/PP/EP native conformance; released-payload parity pending |
 | DeepSeek-V3 / R1 | text | yes | `deepseek2` | compressed MLA, dense-to-MoE schedules, native block FP8 |
-| GLM-4.7-Flash | text | `glm4_moe_lite` | `deepseek2` with GLM identity and tokenizer | Z.ai and Unsloth BF16 SafeTensors, plus ggml-org and Unsloth GGUF. Uses compressed MLA and top-four routed experts. The official checkpoint declares one prediction layer. [Formats and numerical coverage](#glm-47-flash) |
+| GLM-4.7-Flash | text | `glm4_moe_lite` | `deepseek2` with GLM identity and tokenizer | SafeTensors from Z.ai, Unsloth and mlx-community, plus GGUF from ggml-org and Unsloth. Uses compressed MLA and top-four routed experts. The official checkpoint declares one prediction layer. [Formats and numerical coverage](#glm-47-flash) |
 | DeepSeek-V4 | text | yes | `deepseek4` | mHC compressed sparse attention, routed/shared experts, native FP8 and mixed FP4; SafeTensors embedded MTP and fused DSpark; base GGUF target only |
 | GPT-OSS | text | yes | `gpt-oss` | Harmony chat, scheduled attention, native MXFP4 experts |
 | Gemma 2 | text | yes | `gemma2` | alternating sliding/full GQA, four RMSNorms, GELU and attention/output soft caps; [validation status](gemma2-validation.md) |
@@ -1001,7 +1001,7 @@ The 47 target layers share the decoder driver, with a dense first layer and
 46 routed layers. Each routed layer selects four experts from a bank of 64,
 or 48 for REAP, and also evaluates a shared expert. The
 official checkpoint contains a separate prediction embedding and head in
-layer 47. The pinned Unsloth files contain target weights only.
+layer 47. The pinned Unsloth GGUF files contain target weights only.
 
 Run prepared chat with a local checkpoint directory or GGUF file. For sharded
 BF16 GGUF, pass the first shard with both shards in the same directory.
@@ -1040,6 +1040,11 @@ dense and routed layers, including the sharded BF16 layout. The MLX-LM
 SafeTensors cases retain absorbed query and output head banks, stacked
 experts, and the published affine and microscaling formats. These conversions
 omit the prediction weights and run as target-only checkpoints.
+Unsloth’s compressed SafeTensors cases retain channel FP8 projections and the
+mix of channel FP8 and NVFP4 used by its NVFP4 release. The latter includes a
+BF16 prediction shard and exercises speculative generation. These cases use
+generated weights, so their results establish execution coverage for the
+packaging and encodings.
 The explicit resident forecast uses five prompt positions and three generated
 tokens. Workspace estimates retain uncertainty for native scratch and allocator
 overhead.

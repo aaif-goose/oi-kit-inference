@@ -95,6 +95,7 @@ enum Encoding {
     FlashNextMlx(flash_next::MlxEdition),
     MlxAffine(i32),
     GlmMlx(&'static str),
+    GlmCompressed(bool),
     Affine4,
     Affine4G32,
     OptiQ4,
@@ -230,6 +231,8 @@ impl Encoding {
                 _ => "MLX-AFFINE8-G64",
             },
             Self::GlmMlx(label) => label,
+            Self::GlmCompressed(false) => "FP8-E4M3-CHANNEL",
+            Self::GlmCompressed(true) => "NVFP4-FP8-E4M3-CHANNEL",
             Self::Affine4 => "MLX-AFFINE4-G64",
             Self::Affine4G32 => "MLX-AFFINE4-G32",
             Self::OptiQ4 => "MLX-OPTIQ4-G64",
@@ -407,6 +410,24 @@ impl Encoding {
                     ensure!(
                         inspection.tensors().get(key).is_some_and(|tensor| tensor.dtype == expected),
                         "missing GLM MLX projection {key} with dtype {expected:?}",
+                    );
+                }
+                return Ok(());
+            }
+            Self::GlmCompressed(nvfp4) => {
+                use oi_kit_inference_core::checkpoint::TensorDtype;
+                let tensors = inspection.tensors();
+                ensure!(
+                    tensors.get("model.layers.0.self_attn.q_a_proj.weight").is_some_and(
+                        |tensor| matches!(&tensor.dtype, TensorDtype::Encoded(name) if name == "F8_E4M3")
+                    ),
+                    "missing compressed GLM channel-FP8 attention weight",
+                );
+                if nvfp4 {
+                    ensure!(
+                        tensors.get("model.layers.2.mlp.experts.0.gate_proj.weight_packed")
+                            .is_some_and(|tensor| tensor.dtype == TensorDtype::U8),
+                        "missing compressed GLM NVFP4 expert weight",
                     );
                 }
                 return Ok(());
@@ -1895,6 +1916,8 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         "deepseek-v3-unsloth-bf16" => packed_profiles::deepseek_v3(scratch.path(), true)?,
         "deepseek-v3-fp8" => packed_profiles::deepseek_v3(scratch.path(), false)?,
         "glm-47-flash-safetensors-bf16" => packed_profiles::glm_47_flash(scratch.path())?,
+        "glm-47-flash-unsloth-fp8-dynamic" => packed_profiles::glm_47_flash_compressed(scratch.path(), false)?,
+        "glm-47-flash-unsloth-nvfp4" => packed_profiles::glm_47_flash_compressed(scratch.path(), true)?,
         recipe if recipe.starts_with("glm-47-flash-mlx-") => {
             packed_profiles::glm_47_flash_mlx(scratch.path(), recipe)?
         }
@@ -2187,6 +2210,7 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         recipe,
         "deepseek-v3-unsloth-bf16"
             | "glm-47-flash-safetensors-bf16"
+            | "glm-47-flash-unsloth-nvfp4"
             | "deepseek-v4-flash"
             | "deepseek-v4-flash-base"
             | "deepseek-v4-flash-0731"
