@@ -1877,6 +1877,7 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         "qwen3-moe-gguf-q8-0" => packed_profiles::qwen3_moe_gguf(scratch.path(), Encoding::Q8)?,
         "deepseek-v3-unsloth-bf16" => packed_profiles::deepseek_v3(scratch.path(), true)?,
         "deepseek-v3-fp8" => packed_profiles::deepseek_v3(scratch.path(), false)?,
+        "glm-47-flash-safetensors-bf16" => packed_profiles::glm_47_flash(scratch.path())?,
         recipe if recipe.starts_with("muse-glimmer-gguf-") => {
             muse_glimmer_gguf::text(scratch.path(), recipe, 0)?
         }
@@ -2165,6 +2166,7 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
     if matches!(
         recipe,
         "deepseek-v3-unsloth-bf16"
+            | "glm-47-flash-safetensors-bf16"
             | "deepseek-v4-flash"
             | "deepseek-v4-flash-base"
             | "deepseek-v4-flash-0731"

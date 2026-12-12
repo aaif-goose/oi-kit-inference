@@ -1,6 +1,12 @@
 {
   "rules": [
     {
+      "prefix": "validation/fixtures/glm-4.7-flash/",
+      "tags": [
+        "glm-47-flash-checkpoint"
+      ]
+    },
+    {
       "path": "oi-kit-inference-architectures/src/model_inspection.rs",
       "all": true
     },
