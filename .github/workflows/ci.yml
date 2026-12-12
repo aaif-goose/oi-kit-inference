@@ -13,6 +13,11 @@ on:
       - 'doc/**'
       - 'LICENSE-*'
   workflow_dispatch:
+    inputs:
+      full_generated_checkpoints:
+        description: Run the full generated checkpoint release matrix
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,6 +52,7 @@ jobs:
           echo "release=$release" >> "$GITHUB_OUTPUT"
 
   tests:
+    if: github.event_name != 'workflow_dispatch' || !inputs.full_generated_checkpoints
     uses: ./.github/workflows/preflight.yml
     with:
       full: false
@@ -55,7 +61,7 @@ jobs:
     needs: format
     uses: ./.github/workflows/generated-checkpoints.yml
     with:
-      full: ${{ needs.format.outputs.release == 'true' }}
+      full: ${{ needs.format.outputs.release == 'true' || (github.event_name == 'workflow_dispatch' && inputs.full_generated_checkpoints) }}
 
   release-archives:
     needs: format
