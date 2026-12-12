@@ -96,6 +96,13 @@ def main():
             full_precision()
             return super()._initialize_model()
 
+        def _prepare_tts_initial_state(self):
+            # Transformers 4.56 SDPA ignores T5Gemma's attention logit softcap.
+            # Select the implementation that applies it before populating the cache.
+            character_encoder = self.model.tts_model.tts_model.embed_subword.backbone.encoder
+            character_encoder.set_attn_implementation("eager")
+            return super()._prepare_tts_initial_state()
+
     def seed():
         torch.manual_seed(reference["seed"])
         torch.cuda.manual_seed_all(reference["seed"])
@@ -246,6 +253,7 @@ def main():
                 "cuda": torch.version.cuda,
                 "gpu": torch.cuda.get_device_name(),
                 "tf32": False,
+                "character_encoder_attention": "eager",
                 "speech_revision": revision,
                 "checkpoint_revision": reference["checkpoint"]["revision"],
                 "decoded_layout": args.decoded_layout,
