@@ -107,11 +107,6 @@ impl MlxGroupedLinear {
         match encoding {
             LinearFormat::Dense => {}
             LinearFormat::E4M3BlockFp8(fp8) => {
-                if fp8.block_rows != 128 || fp8.block_columns != 128 {
-                    return Err(ComputeError::backend(
-                        "MLX indexed FP8 projection requires 128 by 128 scale blocks",
-                    ));
-                }
                 scale_shape[1] = (rows as u32).div_ceil(fp8.block_rows as u32) as i32;
                 scale_shape[2] = (columns as u32).div_ceil(fp8.block_columns as u32) as i32;
             }
@@ -269,11 +264,14 @@ impl GroupedLinearOperator<MlxTensor> for MlxGroupedLinear {
                 true,
                 context,
             ))?,
-            LinearFormat::E4M3BlockFp8(_) => compute(common::fp8::grouped_linear(
+            LinearFormat::E4M3BlockFp8(fp8) => compute(common::fp8::grouped_projection(
                 &rows,
                 weight,
                 scale.expect("validated FP8 scale"),
                 &plan.sorted_group_ids,
+                None,
+                oi_kit_inference_nn::LinearRowLayout::Contiguous,
+                [fp8.block_rows, fp8.block_columns],
                 context,
             ))?,
             LinearFormat::GgufIQuant { .. } => {

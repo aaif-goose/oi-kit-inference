@@ -793,11 +793,21 @@ pub fn grouped_linear_with_row_layout(
     layout: oi_kit_inference_nn::LinearRowLayout,
     stream: &Stream,
 ) -> Result<Array, Exception> {
-    grouped_projection(input, weight, scale, group_ids, None, layout, stream)
+    grouped_projection(
+        input,
+        weight,
+        scale,
+        group_ids,
+        None,
+        layout,
+        STANDARD_BLOCK,
+        stream,
+    )
 }
 
 /// For a gate/up projection the route plan supplies one source token index per
 /// group ID. Metal can read the original token's quantized values and scales.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn grouped_projection(
     input: &Array,
     weight: &Array,
@@ -805,6 +815,7 @@ pub(super) fn grouped_projection(
     group_ids: &Array,
     token_indices: Option<&Array>,
     layout: oi_kit_inference_nn::LinearRowLayout,
+    block: [i32; 2],
     stream: &Stream,
 ) -> Result<Array, Exception> {
     if input.ndim() != 2 || weight.ndim() != 3 || scale.ndim() != 3 || group_ids.ndim() != 1 {
@@ -821,7 +832,7 @@ pub(super) fn grouped_projection(
         .rows_per_partition(out_dim.max(0) as usize)
         .map_err(|error| Exception::custom(error.to_string()))? as i32;
     let scale_rows = layout
-        .scale_rows(out_dim.max(0) as usize, SCALE_BLOCK as usize)
+        .scale_rows(out_dim.max(0) as usize, block[0] as usize)
         .map_err(|error| Exception::custom(error.to_string()))? as i32;
     if token_indices.map_or(input.dim(0) != routes, |indices| {
         indices.shape() != [routes]
@@ -833,7 +844,7 @@ pub(super) fn grouped_projection(
         || weight.dim(2) != in_dim
         || scale.dim(0) != groups
         || scale.dim(1) != scale_rows
-        || scale.dim(2) != ceil_div(in_dim, SCALE_BLOCK)
+        || scale.dim(2) != ceil_div(in_dim, block[1])
     {
         return Err(Exception::custom(
             "invalid grouped block-FP8 linear weight, scale, or route dimensions",
@@ -844,7 +855,8 @@ pub(super) fn grouped_projection(
         Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16
     );
     let cpu = is_cpu_stream(stream)?;
-    let share_tokens = !cfg!(feature = "cuda") && !cpu && !floating_bank && input.dim(0) < routes;
+    let tiled = !cpu && block == STANDARD_BLOCK;
+    let share_tokens = !cfg!(feature = "cuda") && tiled && !floating_bank && input.dim(0) < routes;
     let gathered;
     let input = match token_indices {
         Some(indices) if !share_tokens => {
@@ -864,8 +876,8 @@ pub(super) fn grouped_projection(
             stream,
         );
     }
-    if cpu {
-        let output = grouped_reference(input, weight, scale, group_ids, layout, stream)?;
+    if !tiled {
+        let output = grouped_reference(input, weight, scale, group_ids, layout, block, stream)?;
         return restore_activation_dtype(output, output_dtype, stream);
     }
     let scale = decode_scale(scale, stream)?;
@@ -911,6 +923,7 @@ fn grouped_reference(
     scale: &Array,
     group_ids: &Array,
     layout: oi_kit_inference_nn::LinearRowLayout,
+    block: [i32; 2],
     stream: &Stream,
 ) -> Result<Array, Exception> {
     let routes = input.dim(0);
@@ -933,8 +946,8 @@ fn grouped_reference(
     } else {
         (weight.clone(), scale.clone(), group_ids.clone())
     };
-    let weight = dequantize_with_row_layout(&weight, &scale, layout, stream)?;
-    let input = activation_reference(input, routes, input.dim(1), SCALE_BLOCK, stream)?;
+    let weight = dequantize_with_block_geometry(&weight, &scale, layout, block, stream)?;
+    let input = activation_reference(input, routes, input.dim(1), block[1], stream)?;
     grouped_matmul(
         &input,
         &weight.swap_axes(-1, -2, stream)?,

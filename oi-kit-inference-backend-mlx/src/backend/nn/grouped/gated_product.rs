@@ -4,6 +4,7 @@ use crate::native_quantization::{
     grouped_k_encoding, packed_routed_encoding, try_packed_grouped_projection,
     ProjectionActivation, Q4K_GROUPED_DECODE_MAX_ROUTES,
 };
+use oi_kit_inference_checkpoint::BlockFp8Format;
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 mod prepared;
@@ -66,7 +67,7 @@ pub struct PackedGatedProductGroups {
     /// Optional checkpoint-native IQ encoding for the down projection.
     pub down_iquant: Option<WeightQuantization>,
     /// Whether projections use checkpoint-native block FP8.
-    pub native_fp8: bool,
+    pub native_fp8: Option<[BlockFp8Format; 2]>,
     /// Architecture-declared independent block origins of the gate/up rows.
     pub gate_up_row_layout: oi_kit_inference_nn::LinearRowLayout,
     #[param]
@@ -254,7 +255,7 @@ impl PackedGatedProductGroups {
             down_affine,
             gate_up_iquant,
             down_iquant,
-            native_fp8: false,
+            native_fp8: None,
             gate_up_row_layout: if gate_up_affine == Some(WeightQuantization::NvFp4) {
                 oi_kit_inference_nn::LinearRowLayout::equal_partitions(2)
                     .map_err(|error| Exception::custom(error.to_string()))?
@@ -318,22 +319,23 @@ impl PackedGatedProductGroups {
     /// Rebuilds projection storage for native block-FP8 group tensors.
     pub fn with_native_fp8(
         mut self,
-        format: oi_kit_inference_checkpoint::BlockFp8Format,
+        formats: [BlockFp8Format; 2],
         row_layout: oi_kit_inference_nn::LinearRowLayout,
         stream: &Stream,
     ) -> Result<Self, Exception> {
-        if format.block_rows != 128 || format.block_columns != 128 {
-            return Err(Exception::custom(
-                "MLX block-FP8 groups require [128, 128] blocks",
-            ));
+        let [gate, down] = formats;
+        for format in formats {
+            format
+                .validate()
+                .map_err(|error| Exception::custom(error.to_string()))?;
         }
-        let scale_dtype = match format.scale_encoding {
+        let scale_dtype = |format: BlockFp8Format| match format.scale_encoding {
             oi_kit_inference_checkpoint::BlockFp8ScaleEncoding::FloatingPoint => Dtype::Float32,
             oi_kit_inference_checkpoint::BlockFp8ScaleEncoding::Ue8m0 => Dtype::Uint8,
         };
-        let ceil128 = |value: i32| (value + 127) / 128;
+        let block_count = |width: i32, block: i32| (width as u32).div_ceil(block as u32) as i32;
         let scale_rows = row_layout
-            .scale_rows(2 * self.intermediate_dim as usize, 128)
+            .scale_rows(2 * self.intermediate_dim as usize, gate.block_rows as usize)
             .map_err(|error| Exception::custom(error.to_string()))?;
         let scale_rows = i32::try_from(scale_rows)
             .map_err(|_| Exception::custom("FP8 row scale count exceeds i32"))?;
@@ -344,8 +346,12 @@ impl PackedGatedProductGroups {
             stream,
         )?;
         self.gate_up_proj_scales = PhysicalParam::<Option<Array>>::unloaded_some(
-            &[self.group_count, scale_rows, ceil128(self.hidden_dim)],
-            scale_dtype,
+            &[
+                self.group_count,
+                scale_rows,
+                block_count(self.hidden_dim, gate.block_columns),
+            ],
+            scale_dtype(gate),
             stream,
         )?;
         self.down_proj = PhysicalParam::<Array>::unloaded(
@@ -356,13 +362,13 @@ impl PackedGatedProductGroups {
         self.down_proj_scales = PhysicalParam::<Option<Array>>::unloaded_some(
             &[
                 self.group_count,
-                ceil128(self.hidden_dim),
-                ceil128(self.intermediate_dim),
+                block_count(self.hidden_dim, down.block_rows),
+                block_count(self.intermediate_dim, down.block_columns),
             ],
-            scale_dtype,
+            scale_dtype(down),
             stream,
         )?;
-        self.native_fp8 = true;
+        self.native_fp8 = Some(formats);
         Ok(self)
     }
 
@@ -385,7 +391,7 @@ impl PackedGatedProductGroups {
         let mut packed_rows = GroupedProjectionRows::new(&plan.sorted_group_ids);
         packed_rows.funded_panel = window.funded_panel;
         let mut indexed_gate_up = None;
-        if let Some(encoding) = self.gate_up_iquant.filter(|_| !self.native_fp8) {
+        if let Some(encoding) = self.gate_up_iquant.filter(|_| self.native_fp8.is_none()) {
             indexed_gate_up = try_packed_grouped_projection(
                 hidden_states,
                 self.gate_up_proj.as_ref(),
@@ -400,7 +406,7 @@ impl PackedGatedProductGroups {
             .gate_up_proj_global_scale
             .as_ref()
             .as_ref()
-            .filter(|_| !self.native_fp8 && self.gate_up_iquant.is_none());
+            .filter(|_| self.native_fp8.is_none() && self.gate_up_iquant.is_none());
         let activation = self
             .gate_up_proj_bias
             .as_ref()
@@ -438,7 +444,7 @@ impl PackedGatedProductGroups {
                 None,
                 stream,
             )?
-        } else if self.native_fp8 {
+        } else if let Some([format, _]) = self.native_fp8 {
             crate::backend::nn::fp8::grouped_projection(
                 hidden_states,
                 self.gate_up_proj.as_ref(),
@@ -449,6 +455,7 @@ impl PackedGatedProductGroups {
                 &plan.sorted_group_ids,
                 Some(&plan.token_indices),
                 self.gate_up_row_layout,
+                [format.block_rows, format.block_columns],
                 stream,
             )?
         } else {
@@ -549,8 +556,8 @@ impl PackedGatedProductGroups {
                     return Ok(output);
                 }
                 output
-            } else if self.native_fp8 {
-                crate::backend::nn::fp8::grouped_linear(
+            } else if let Some([_, format]) = self.native_fp8 {
+                crate::backend::nn::fp8::grouped_projection(
                     &activated,
                     self.down_proj.as_ref(),
                     self.down_proj_scales
@@ -558,6 +565,9 @@ impl PackedGatedProductGroups {
                         .as_ref()
                         .expect("native FP8 down scales"),
                     &plan.sorted_group_ids,
+                    None,
+                    oi_kit_inference_nn::LinearRowLayout::Contiguous,
+                    [format.block_rows, format.block_columns],
                     stream,
                 )?
             } else if let Some(iquant) = self.down_iquant {
@@ -711,7 +721,7 @@ impl PackedGatedProductGroups {
 
     fn ordered_projection_softcaps(&self) -> Option<(f32, f32)> {
         let (gate, up) = self.policy.softcaps()?;
-        (!self.native_fp8
+        (self.native_fp8.is_none()
             && GatedProductPolicy::softcapped_silu_ordered_f32(gate, up).ok() == Some(self.policy))
         .then_some((gate, up))
     }

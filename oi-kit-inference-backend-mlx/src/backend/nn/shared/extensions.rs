@@ -177,15 +177,8 @@ impl GroupedNeuralBackend for MlxNeuralBackend {
             ));
         };
         let native_fp8 = match (gate_up.format().encoding(), down.format().encoding()) {
-            (LinearFormat::E4M3BlockFp8(gate), LinearFormat::E4M3BlockFp8(down))
-                if gate == down =>
-            {
-                Some(gate)
-            }
-            (LinearFormat::E4M3BlockFp8(_), LinearFormat::E4M3BlockFp8(_)) => {
-                return Err(ComputeError::backend(
-                    "MLX packed block-FP8 groups require matching formats",
-                ));
+            (LinearFormat::E4M3BlockFp8(gate), LinearFormat::E4M3BlockFp8(down)) => {
+                Some([gate, down])
             }
             (LinearFormat::E4M3BlockFp8(_), _) | (_, LinearFormat::E4M3BlockFp8(_)) => {
                 return Err(ComputeError::backend(

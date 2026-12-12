@@ -107,7 +107,7 @@ impl PackedGatedProductGroups {
             || self.reduction != oi_kit_inference_nn::GroupReduction::Sum
             || self.gate_up_proj_bias.as_ref().is_some()
             || self.down_proj_bias.as_ref().is_some()
-            || self.native_fp8
+            || self.native_fp8.is_some()
             || stream.get_device()?.get_type()? != DeviceType::Gpu
         {
             return Ok(None);
