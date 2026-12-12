@@ -58,6 +58,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--device-map",
         help="Optional Transformers device_map (for example cuda:0 or auto)",
     )
+    parser.add_argument(
+        "--max-memory",
+        type=pathlib.Path,
+        help="JSON file with per-device memory limits for the Transformers device map",
+    )
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--warmup-runs", type=int, default=1)
@@ -65,6 +70,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.warmup_runs < 0:
         parser.error("--warmup-runs must be non-negative")
+    if args.max_memory is not None and not args.device_map:
+        parser.error("--max-memory requires --device-map")
     if args.model and not pathlib.Path(args.model).exists() and not args.revision:
         parser.error("--revision is required when --model is not a local path")
     return args
@@ -353,6 +360,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             load_kwargs["attn_implementation"] = args.attn_implementation
         if args.device_map:
             load_kwargs["device_map"] = args.device_map
+        limits = None
+        if args.max_memory is not None:
+            limits = json.loads(args.max_memory.read_text())
+            if not isinstance(limits, dict) or not limits:
+                raise ValueError("--max-memory requires a nonempty JSON object")
+            load_kwargs["max_memory"] = {
+                int(device) if device.isdecimal() else device: limit
+                for device, limit in limits.items()
+            }
 
         load_started = time.perf_counter()
         model_loader = auto_model_class(transformers, model_type)
@@ -437,6 +453,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "dtype": args.dtype,
                 "attn_implementation": args.attn_implementation,
                 "prefill_mode": args.prefill_mode,
+                "device_map": args.device_map,
+                "max_memory": limits,
                 "cuda_version": torch.version.cuda,
                 "cuda_device_name": (
                     torch.cuda.get_device_name(device) if device.type == "cuda" else None
