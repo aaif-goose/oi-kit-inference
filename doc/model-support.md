@@ -811,6 +811,18 @@ to the Python reference and `--multimodal` to the native comparison. Optional
 `--trace-layers` writes detailed diagnostics to the external output directory.
 Reference execution requires Python 3.11, PyTorch 2.9.0 and NumPy 2.3.4.
 
+For a mixed-media comparison through the facade with selected-expert caching,
+add `--export-facade` to the Python reference command and install
+`safetensors` in the reference environment. The export contains the prepared
+inputs in decoder order and the full-vocabulary scores for the final prefill
+position and every cached decode position. Supply a bounded residency plan and
+an expert-cache plan sized for the validation device.
+
+```sh
+cargo run --profile conformance -p oi-kit-inference --no-default-features --features mlx,cuda --example checkpoint_probe -- --model "$spark_checkpoint" --device gpu --prepared-reference "$spark_reference_output/facade-input.json" --residency-plan "$residency_plan" --expert-cache-plan "$expert_cache_plan" --warmup-runs 0 --output "$spark_native_output"
+cargo run --profile conformance -p oi-kit-inference-evaluation --bin oi-kit-inference-parity -- --actual "$spark_native_output.json" --reference "$spark_reference_output/facade-scores.json" --output "$spark_comparison"
+```
+
 `validation/muse_spark_dspark_released_reference.py` and
 `validation/muse_spark_dflash_released_reference.py` run complete released
 assistants against their pinned serving sources and retained target captures.

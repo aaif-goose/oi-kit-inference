@@ -19,8 +19,9 @@ use oi_kit_inference_backend_mlx::native::ExecutionContext;
 use oi_kit_inference_core::{
     artifact::{inspect_artifact_source, ArtifactSource, CompanionSelection},
     backend::TextSessionNative,
-    prepare_inspected_model, BackendSession as _, Completion as _, InputModality, ObservationValue,
-    PreparedInputPart, PreparedInputPayload, TensorObservationData,
+    prepare_inspected_model, BackendSession as _, Completion as _, InputExtent, InputMetadataKey,
+    InputModality, InputPayloadKind, ObservationValue, PreparedInputPart, PreparedInputPayload,
+    TensorObservationData,
 };
 use oi_kit_inference_runtime::text_session_driver::TextDecodeInput;
 use oi_kit_inference_text::tokenizer::Tokenizer;
@@ -57,6 +58,10 @@ struct Args {
     /// Reference JSON with ordered text spans and projected image embeddings.
     #[arg(long, conflicts_with_all = ["prompt", "input_ids", "teacher_forced_ids"])]
     image_reference: Option<PathBuf>,
+
+    /// Reference manifest containing an exact ordered decoder input.
+    #[arg(long, conflicts_with_all = ["image_reference", "prompt", "input_ids", "teacher_forced_ids", "prefill_chunk_tokens"])]
+    prepared_reference: Option<PathBuf>,
 
     /// Optional JSON ResidencyPlan for host-windowed or disk-streamed validation.
     #[arg(long)]
@@ -228,6 +233,8 @@ struct InputReport {
     token_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     image_reference: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prepared_reference: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -376,17 +383,81 @@ struct ImageReferenceOutput {
     fed_token_ids: Vec<u32>,
 }
 
-struct ReplayedImagePrompt {
+struct ReplayedPrompt {
     tokens: Vec<u32>,
     forced: Vec<u32>,
     parts: Vec<PreparedInputPart<Array>>,
+}
+
+#[derive(Deserialize)]
+struct PreparedReference {
+    token_ids: Vec<u32>,
+    fed_token_ids: Vec<u32>,
+    tensor_file: PathBuf,
+    parts: Vec<PreparedReferencePart>,
+}
+
+#[derive(Deserialize)]
+struct PreparedReferencePart {
+    modality: InputModality,
+    kind: InputPayloadKind,
+    tensor: String,
+    #[serde(default)]
+    metadata: BTreeMap<InputMetadataKey, String>,
+    #[serde(default)]
+    extents: Vec<InputExtent>,
+}
+
+impl PreparedReference {
+    fn replay(manifest: &Path, weights_stream: &Stream) -> Result<ReplayedPrompt> {
+        let reference: Self = serde_json::from_slice(&fs::read(manifest)?)?;
+        let tensors = Array::load_safetensors(
+            manifest.with_file_name(reference.tensor_file),
+            weights_stream,
+        )?;
+        let tensor = |key: &str| {
+            tensors
+                .get(key)
+                .cloned()
+                .with_context(|| format!("missing {key}"))
+        };
+        let parts = reference
+            .parts
+            .into_iter()
+            .map(|part| -> Result<_> {
+                let value = tensor(&part.tensor)?;
+                let payload = match part.kind {
+                    InputPayloadKind::TokenIds => PreparedInputPayload::TokenIds(value),
+                    InputPayloadKind::Tensor => PreparedInputPayload::Tensor(value),
+                    InputPayloadKind::Embeddings => PreparedInputPayload::Embeddings(value),
+                    value => bail!("unsupported prepared payload {value:?}"),
+                };
+                let metadata = part
+                    .metadata
+                    .into_iter()
+                    .map(|(key, name)| Ok((key, tensor(&name)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(PreparedInputPart::new_with_extents(
+                    part.modality,
+                    payload,
+                    metadata,
+                    part.extents,
+                )?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ReplayedPrompt {
+            tokens: reference.token_ids,
+            forced: reference.fed_token_ids,
+            parts,
+        })
+    }
 }
 
 fn replay_image_prompt(
     path: &Path,
     stream: &Stream,
     weights_stream: &Stream,
-) -> Result<ReplayedImagePrompt> {
+) -> Result<ReplayedPrompt> {
     let reference: ImageReference = serde_json::from_slice(&fs::read(path)?)?;
     let mut segments = reference.input.text_segments.into_iter();
     let initial = segments.next().context("reference is missing text spans")?;
@@ -419,7 +490,7 @@ fn replay_image_prompt(
         )?);
         add_text(ids, &mut parts)?;
     }
-    Ok(ReplayedImagePrompt {
+    Ok(ReplayedPrompt {
         tokens: token_ids,
         forced: reference.output.fed_token_ids,
         parts,
@@ -547,11 +618,14 @@ fn main() -> Result<()> {
         .map(|report| report.device_parameter_conversion_bytes());
 
     let prompt = args.prompt.as_deref().unwrap_or(DEFAULT_PROMPT);
-    let replay = args
-        .image_reference
-        .as_deref()
-        .map(|path| replay_image_prompt(path, stream, weights_stream))
-        .transpose()?;
+    let replay = if let Some(path) = args.prepared_reference.as_deref() {
+        Some(PreparedReference::replay(path, weights_stream)?)
+    } else {
+        args.image_reference
+            .as_deref()
+            .map(|path| replay_image_prompt(path, stream, weights_stream))
+            .transpose()?
+    };
     let (prompt_text, input_ids) = match (&replay, args.input_ids) {
         (Some(replay), _) => (None, replay.tokens.clone()),
         (_, Some(ids)) => (None, ids),
@@ -655,6 +729,7 @@ fn main() -> Result<()> {
             token_count: input_ids.len(),
             token_ids: input_ids,
             image_reference: args.image_reference,
+            prepared_reference: args.prepared_reference,
         },
         output: OutputReport {
             tensor_file: tensor_path.display().to_string(),

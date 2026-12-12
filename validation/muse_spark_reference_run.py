@@ -250,6 +250,73 @@ def multimodal_reference(args, namespace, raw, text_model, source):
               config.audio_token_id, config.audio_token_id, 21, config.video_token_id, config.video_token_id]
     return parent, media, kwargs, tokens
 
+
+def export_facade_evidence(directory, report):
+    """Write inputs and matching score rows for the shared checkpoint probe."""
+    import numpy as np
+    from safetensors.numpy import save_file
+
+    def read(record):
+        data = (directory / record["file"]).read_bytes()
+        if hashlib.sha256(data).hexdigest() != record["sha256"]:
+            raise ValueError(f"{record['file']}: digest mismatch")
+        return np.frombuffer(data, dtype="<f4").reshape(record["shape"])
+
+    prefill, *decode = report["steps"]
+    prompt = prefill["input_ids"]
+    forced = [step["input_ids"][0] for step in decode]
+    score_file = "facade-scores.safetensors"
+    save_file({
+        "prefill.logits": read(prefill)[0, -1:],
+        "decode.logits": np.concatenate([read(step)[0] for step in decode]),
+    }, directory / score_file)
+    (directory / "facade-scores.json").write_text(json.dumps({
+        "input": {"token_ids": prompt},
+        "output": {"fed_token_ids": forced, "tensor_file": score_file},
+    }, indent=2) + "\n")
+
+    media = report.get("media")
+    if media is None:
+        return
+    pixels, waveform = read(media["pixels"]), read(media["waveform"])
+    patches = {}
+    offset = 0
+    for kind, grid in zip(("image", "video"), media["grid"], strict=True):
+        end = offset + int(np.prod(grid))
+        patches[kind] = (pixels[offset:end], np.asarray([grid], dtype=np.int32))
+        offset = end
+    if offset != len(pixels) or media["sample_rate_hz"] != 24000 or waveform.shape[0] != 1:
+        raise ValueError("unexpected Muse Spark prepared media geometry")
+    parts, tensors = [], {}
+    offset = 0
+    for index, entry in enumerate(media["parts"]):
+        kind, end = entry["kind"], offset + entry["tokens"]
+        key = f"input.{index}"
+        part = dict(modality=kind, kind="tensor", tensor=key)
+        if kind == "text":
+            part["kind"] = "token_ids"
+            tensors[key] = np.asarray([prompt[offset:end]], dtype=np.int32)
+        elif kind == "audio":
+            tensors[key] = waveform
+            part["extents"] = [{"audio_valid_samples": waveform.shape[1]}]
+        else:
+            grid_key = f"{key}.grid"
+            tensors[key], tensors[grid_key] = patches[kind]
+            part["metadata"] = {"patch_grid": grid_key}
+        parts.append(part)
+        offset = end
+    if offset != len(prompt):
+        raise ValueError("prepared parts do not cover the reference prompt")
+    input_file = "facade-input.safetensors"
+    save_file(tensors, directory / input_file)
+    (directory / "facade-input.json").write_text(json.dumps({
+        "token_ids": prompt,
+        "fed_token_ids": forced,
+        "parts": parts,
+        "tensor_file": input_file,
+    }, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -260,6 +327,7 @@ def main():
     parser.add_argument("--threads", type=int, default=16)
     parser.add_argument("--trace-layers", action="store_true", help="retain bounded decoder outputs for numerical diagnosis")
     parser.add_argument("--multimodal", action="store_true", help="exercise the actual parent image/audio/video scatter")
+    parser.add_argument("--export-facade", action="store_true", help="write shared probe scores and exact prepared media (requires safetensors)")
     parser.add_argument("--vision-utils", type=Path)
     parser.add_argument("--configuration", type=Path)
     args = parser.parse_args()
@@ -385,6 +453,8 @@ def main():
     if args.trace_layers:
         report["layer_traces"] = traces
     (args.output / "reference-evidence.json").write_text(json.dumps(report, indent=2) + "\n")
+    if args.export_facade:
+        export_facade_evidence(args.output, report)
 
 
 if __name__ == "__main__":
