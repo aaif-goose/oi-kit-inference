@@ -427,6 +427,11 @@ maximum relative L2 across the 32 agent and function score rows is 0.004197,
 minimum cosine is 0.999991, and all argmax and top-five sets agree. The
 conditioned prefill result on physical CUDA ranks remains unverified.
 
+With the same reference policy, the official F32 release also matches all
+248 codec IDs on one Metal device and both Ring ranks. The three placements
+produce identical PCM through drain. Maximum absolute error against the
+independent CPU output is 2.49×10⁻⁹ overall and 3.30×10⁻¹² in the drain.
+
 The following comparison runs both the original and the decoded encoded
 artifacts through NVIDIA's FP32 implementation. It measures the change due to
 checkpoint encoding with the same prompt and PCM input. The readout columns give
