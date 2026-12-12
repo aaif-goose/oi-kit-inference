@@ -413,8 +413,19 @@ split Q4_0 weights with that softcap disabled reproduces the first live
 reference character conditioning at 1.24×10⁻⁶ relative L2. With the configured
 softcap of 50 applied, eager FP32 reproduces the native character conditioning
 at 1.25×10⁻⁶ relative L2. The reference runner selects eager attention for the
-character encoder before TTS prefill. End-to-end codec counts against that
-reference remain unverified.
+character encoder before TTS prefill.
+
+The facade encodes the prepared Aria subwords and mask before filling the TTS
+cache. In the prompted split Q4_0 excerpt, the single-device MLX Metal run and
+both Metal Ring ranks reproduce all 248 codec IDs from the pinned NVIDIA
+EAR-TTS and codec CPU replay. Both sides use the same 40 sampling draws and
+the release's PAD-feedback policy, with forced PAD silence disabled.
+The three Metal placements produce identical 14,120-sample PCM. Maximum
+absolute error against the independent output is 2.39×10⁻⁹ overall and
+1.40×10⁻¹⁰ in the drain. Against the pinned NVIDIA backbone trace, the
+maximum relative L2 across the 32 agent and function score rows is 0.004197,
+minimum cosine is 0.999991, and all argmax and top-five sets agree. The
+conditioned prefill result on physical CUDA ranks remains unverified.
 
 The following comparison runs both the original and the decoded encoded
 artifacts through NVIDIA's FP32 implementation. It measures the change due to
