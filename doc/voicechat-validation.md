@@ -407,13 +407,14 @@ rank pass, with maximum relative L2 0.004196, minimum cosine similarity
 codec IDs. Maximum absolute PCM difference is 1.07×10⁻⁶ overall and 9.62×10⁻⁸
 over the drain.
 
-The split layout's first live TTS input differs in the text-conditioned lane
-before the causal speech transformer. Its relative L2 difference against the
-NVIDIA trace is 0.02147, while the unconditional lane differs by 4.49×10⁻⁷.
-On the same PAD token and exact encoded weights, a separate eager FP32
-character-encoder replay agrees with the native character conditioning at
-1.25×10⁻⁶ relative L2. The independent wrapper's conditional input difference
-remains unaccounted for.
+The codec figures above use NVIDIA's default Transformers 4.56 SDPA character
+encoder. SDPA drops the T5Gemma attention logit softcap. A replay of the exact
+split Q4_0 weights with that softcap disabled reproduces the first live
+reference character conditioning at 1.24×10⁻⁶ relative L2. With the configured
+softcap of 50 applied, eager FP32 reproduces the native character conditioning
+at 1.25×10⁻⁶ relative L2. The reference runner selects eager attention for the
+character encoder before TTS prefill. End-to-end codec counts against that
+reference remain unverified.
 
 The following comparison runs both the original and the decoded encoded
 artifacts through NVIDIA's FP32 implementation. It measures the change due to
