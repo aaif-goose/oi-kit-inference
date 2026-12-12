@@ -100,9 +100,7 @@ impl<M: SpeechRealtimeMechanisms> SpeechExecutor<M> {
     fn execution_inputs(&self) -> VoiceChatExecutionInputs<'_, NativeTensor<M>> {
         VoiceChatExecutionInputs {
             prompt: Some(&self.inputs.prompt),
-            speaker_codes: self.inputs.speaker.codes(),
-            speaker_layout: self.inputs.speaker.layout(),
-            speaker_conditioning: None,
+            speaker: &self.inputs.speaker,
             silence: Some(&self.inputs.silence),
             speech: self.inputs.speech,
         }

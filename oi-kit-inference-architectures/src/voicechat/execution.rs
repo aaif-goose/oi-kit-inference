@@ -62,6 +62,19 @@ pub enum ToolAudio<'a, T> {
     Retained,
 }
 
+/// Text input for the fixed-speaker speech prefill.
+pub enum PromptConditioning<'a, T> {
+    /// Matching precomputed conditioning, or an explicitly unconditioned prompt.
+    Encoded(Option<&'a T>),
+    /// Shifted subwords and their mask to encode during the invocation.
+    Subwords {
+        /// Row-major token IDs matching the audio prompt.
+        ids: &'a [i32],
+        /// Positions selected for character encoding.
+        mask: &'a [bool],
+    },
+}
+
 /// One architecture invocation with explicit conversational policy inputs.
 pub enum Invocation<'a, T> {
     /// Startup with an optional framed agent prompt and prepared fixed-Aria codes.
@@ -72,8 +85,8 @@ pub enum Invocation<'a, T> {
         codes: &'a T,
         /// Exact prepared audio prompt mask layout.
         layout: &'a PromptLayout,
-        /// Matching prepared text conditioning for the speaker prompt.
-        conditioning: Option<&'a T>,
+        /// Text conditioning for the speaker prompt.
+        conditioning: PromptConditioning<'a, T>,
     },
     /// Fresh audio, one backbone invocation and one speech/codec frame.
     Live {
@@ -116,7 +129,7 @@ impl<T> RetainedTensorRoots<T> for Invocation<'_, T> {
                 ..
             } => {
                 visitor(codes);
-                if let Some(conditioning) = conditioning {
+                if let PromptConditioning::Encoded(Some(conditioning)) = conditioning {
                     visitor(conditioning);
                 }
             }
@@ -514,13 +527,39 @@ impl<
                     context,
                 )?);
             }
+            let encoded_conditioning;
+            let conditioning = match conditioning {
+                PromptConditioning::Encoded(conditioning) => *conditioning,
+                PromptConditioning::Subwords { ids, mask } => {
+                    let encoded = self
+                        .characters
+                        .prepare(
+                            ids,
+                            Some(mask),
+                            layout.batch(),
+                            layout.frames(),
+                            self.max_character_cells,
+                        )
+                        .and_then(|characters| {
+                            self.speech.generator.condition_text(&characters, context)
+                        })
+                        .map_err(ExecutionError::from);
+                    encoded_conditioning = gate(
+                        &mut coordination,
+                        ExecutionPhase::Conditioning,
+                        encoded,
+                        context,
+                    )?;
+                    encoded_conditioning.as_ref()
+                }
+            };
             let speech = self
                 .speech
                 .prefill(
                     codes,
                     layout,
                     SpeakerPrompt::Aria,
-                    *conditioning,
+                    conditioning,
                     caches,
                     context,
                 )

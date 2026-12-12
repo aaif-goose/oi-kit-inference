@@ -265,7 +265,7 @@ pub(super) fn invocation_descriptor<T: Tensor>(
     vocabulary: oi_kit_inference_core::sampling::TokenDomain,
     input_limits: super::super::perception_rnnt::PerceptionRnntLimits,
 ) -> Vec<u64> {
-    use super::{Invocation, ToolAudio};
+    use super::{Invocation, PromptConditioning, ToolAudio};
     use oi_kit_inference_runtime::RealtimeScheduleDescriptor;
     let policy = plan.policy().schedule_descriptor();
     let mut words = vec![policy.len() as u64];
@@ -316,9 +316,17 @@ pub(super) fn invocation_descriptor<T: Tensor>(
                 words.push(mask.len() as u64);
                 words.extend(mask.iter().map(|value| *value as u64));
             }
-            words.push(u64::from(conditioning.is_some()));
-            if let Some(conditioning) = conditioning {
-                tensor_descriptor(&mut words, *conditioning);
+            match conditioning {
+                PromptConditioning::Encoded(None) => words.push(0),
+                PromptConditioning::Encoded(Some(conditioning)) => {
+                    words.push(1);
+                    tensor_descriptor(&mut words, *conditioning);
+                }
+                PromptConditioning::Subwords { ids, mask } => {
+                    words.extend([2, ids.len() as u64, mask.len() as u64]);
+                    words.extend(ids.iter().map(|&id| id as u64));
+                    words.extend(mask.iter().copied().map(u64::from));
+                }
             }
         }
         Invocation::Live { output, .. } => {
