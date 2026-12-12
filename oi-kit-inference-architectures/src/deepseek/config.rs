@@ -1396,7 +1396,7 @@ fn mla_gguf_model_identity(
     });
     let text = || value.as_str().ok_or_else(|| gguf_wrong_type(key));
     let name = match (key, base_field) {
-        ("general.basename", _) | (_, Some("name")) => text()?,
+        ("general.name" | "general.basename", _) | (_, Some("name")) => text()?,
         ("general.source.repo_url" | "general.repo_url", _) | (_, Some("repo_url")) => {
             let url = text()?.trim_end_matches('/');
             let Some(name) = url
@@ -1411,7 +1411,9 @@ fn mla_gguf_model_identity(
     };
     let name = name.to_ascii_lowercase().replace([' ', '_'], "-");
     Ok(match name.as_str() {
-        "glm-4.7-flash" | "glm4-moe-lite" => Some(MlaLayout::GlmGguf),
+        "glm-4.7-flash" | "glm4-moe-lite" | "glm-4.7-flash-reap-23b-a3b" => {
+            Some(MlaLayout::GlmGguf)
+        }
         "deepseek-v3" | "deepseek-r1" => Some(MlaLayout::DeepSeekV3),
         name if name.starts_with("deepseek-v3-")
             || name.starts_with("deepseek-v3.")

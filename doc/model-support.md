@@ -76,7 +76,7 @@ inputs for a run.
 | Qwen3-Next / Qwen3.5 / Qwen3.6 / Qwen3.8 using `qwen3_5` | text; image/video where present | yes | `qwen3next`, `qwen35`, `qwen35moe` | shared Qwen3.5 hybrid recurrent/full-attention contract; dense and MoE, projector and embedded-MTP support; official Qwen3.6/3.8 chat and tagged-parameter tools; [Qwen3.5 MLX validation](qwen35-mlx-validation.md) |
 | Qwen3.8-Flash-Next (`qwen4_exp`) | text, image, video | `qwen4_exp`, `qwen4_exp_text` | `qwen4exp` | distinct family route; resident/host/disk, image/video MTP, chunked media capture/control and snapshot fixtures; ordinary text and media TP/PP/EP native conformance; released-payload parity pending |
 | DeepSeek-V3 / R1 | text | yes | `deepseek2` | compressed MLA, dense-to-MoE schedules, native block FP8 |
-| GLM-4.7-Flash | text | `glm4_moe_lite` | `deepseek2` with GLM identity and tokenizer | Z.ai SafeTensors and Unsloth GGUF admission, compressed MLA and top-four routed experts. The official checkpoint declares one prediction layer. [Formats and numerical coverage](#glm-47-flash) |
+| GLM-4.7-Flash | text | `glm4_moe_lite` | `deepseek2` with GLM identity and tokenizer | Z.ai and Unsloth BF16 SafeTensors, plus ggml-org and Unsloth GGUF. Uses compressed MLA and top-four routed experts. The official checkpoint declares one prediction layer. [Formats and numerical coverage](#glm-47-flash) |
 | DeepSeek-V4 | text | yes | `deepseek4` | mHC compressed sparse attention, routed/shared experts, native FP8 and mixed FP4; SafeTensors embedded MTP and fused DSpark; base GGUF target only |
 | GPT-OSS | text | yes | `gpt-oss` | Harmony chat, scheduled attention, native MXFP4 experts |
 | Gemma 2 | text | yes | `gemma2` | alternating sliding/full GQA, four RMSNorms, GELU and attention/output soft caps; [validation status](gemma2-validation.md) |
@@ -991,15 +991,15 @@ execution are unverified.
 
 ## GLM-4.7-Flash
 
-The portable family registry resolves Z.ai’s `glm4_moe_lite` and Unsloth’s
-`deepseek2` conversion to the same GLM family. For `deepseek2`, GLM admission pairs a GLM
-model basename or base-model identity with the `gpt2` tokenizer and `glm4`
+The portable family registry resolves Z.ai’s `glm4_moe_lite` and the
+`deepseek2` conversions to the same GLM family. For `deepseek2`, GLM admission pairs a GLM
+model name, basename or base-model identity with the `gpt2` tokenizer and `glm4`
 pre-tokenizer. It rejects conflicting identities. The checkpoint schema validates
 the low-rank query and MLA tensor shapes against the declared dimensions.
 
 The 47 target layers share the decoder driver, with a dense first layer and
-46 routed layers. Each routed layer selects four of 64 experts and also
-evaluates a shared expert. The
+46 routed layers. Each routed layer selects four experts from a bank of 64,
+or 48 for REAP, and also evaluates a shared expert. The
 official checkpoint contains a separate prediction embedding and head in
 layer 47. The pinned Unsloth files contain target weights only.
 
@@ -1033,6 +1033,10 @@ pins 48 SafeTensors shards and six sidecars. The
 [Unsloth manifest](../validation/fixtures/glm-4.7-flash/gguf-sources.json)
 pins 27 quantizations and both BF16 shards with their actual GGML tensor
 types. All 29 checkpoint layouts pass header admission and executable selection.
+The [generated catalog](../validation/generated_checkpoints/catalog.json)
+also pins ggml-org Q4_K and Q8_0 and Unsloth’s REAP variants. The compact
+GGUF fixtures keep each published tensor role and encoding in representative
+dense and routed layers, including the sharded BF16 layout.
 The explicit resident forecast uses five prompt positions and three generated
 tokens. Workspace estimates retain uncertainty for native scratch and allocator
 overhead.

@@ -207,6 +207,9 @@ static DEEPSEEK_V3_GGUF_LAYOUTS: std::sync::LazyLock<Result<TextGgufLayouts, ser
         serde_json::from_str(include_str!("deepseek_v3_gguf_layouts.json"))
     });
 
+static GLM_47_FLASH_GGUF_LAYOUTS: std::sync::LazyLock<Result<TextGgufLayouts, serde_json::Error>> =
+    std::sync::LazyLock::new(|| serde_json::from_str(include_str!("glm_47_flash_gguf_layouts.json")));
+
 static NEMOTRON_GGUF_LAYOUTS: std::sync::LazyLock<Result<TextGgufLayouts, serde_json::Error>> =
     std::sync::LazyLock::new(|| serde_json::from_str(include_str!("nemotron_gguf_layouts.json")));
 
@@ -290,8 +293,8 @@ pub(super) fn qwen_vl_gguf_profile(recipe: &str) -> Result<QwenVlGgufProfile> {
 pub(super) fn published_text_gguf(root: &Path, recipe: &str) -> Result<Option<Fixture>> {
     use oi_kit_inference_architectures::{decoder::DecoderDeclaration, gpt_oss, llama, qwen};
 
-    if recipe.starts_with("deepseek-v3-gguf-") {
-        return deepseek_v3_published_gguf(root, recipe).map(Some);
+    if recipe.starts_with("deepseek-v3-gguf-") || recipe.starts_with("glm-47-flash-gguf-") {
+        return mla_moe_published_gguf(root, recipe).map(Some);
     }
     if recipe.starts_with("nemotron-h-gguf-") {
         return nemotron_published_gguf(root, recipe).map(Some);
@@ -411,48 +414,62 @@ pub(super) fn published_text_gguf(root: &Path, recipe: &str) -> Result<Option<Fi
     }))
 }
 
-fn deepseek_v3_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
+fn mla_moe_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
     use oi_kit_inference_architectures::deepseek;
 
-    let layouts = DEEPSEEK_V3_GGUF_LAYOUTS
+    let glm = recipe.starts_with("glm-47-flash-");
+    let layouts = if glm {
+        &GLM_47_FLASH_GGUF_LAYOUTS
+    } else {
+        &DEEPSEEK_V3_GGUF_LAYOUTS
+    }
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let profile = layouts
         .profiles
         .get(recipe)
-        .ok_or_else(|| anyhow::anyhow!("unknown DeepSeek V3 profile {recipe}"))?;
+        .ok_or_else(|| anyhow::anyhow!("unknown MLA MoE profile {recipe}"))?;
     let encodings = published_encodings(layouts, profile)?;
     let names = encodings
         .keys()
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
     let split_mla = names.contains("blk.0.attn_k_b.weight");
-    let mut metadata = text_gguf_metadata("deepseek2", profile.file_type, "deepseek-v3");
+    let tokenizer = if glm { "glm4" } else { "deepseek-v3" };
+    let mut metadata = text_gguf_metadata("deepseek2", profile.file_type, tokenizer);
+    let rotary_width = if glm { 64 } else { 32 };
+    let reap = recipe.contains("-reap-");
+    if glm {
+        let name = if reap { "GLM 4.7 Flash REAP 23B A3B" } else { "GLM 4.7 Flash" };
+        metadata.insert("general.name".into(), V::String(name.into()));
+        if !recipe.contains("-ggml-org-") {
+            metadata.insert("general.basename".into(), V::String(name.into()));
+        }
+    }
     for (field, value) in [
         ("embedding_length", 256),
         ("vocab_size", 64),
         ("feed_forward_length", 256),
         ("block_count", profile.layers.len() as u32),
-        ("leading_dense_block_count", profile.dense_layers as u32),
+        ("leading_dense_block_count", if glm { 1 } else { profile.dense_layers as u32 }),
         ("context_length", 640),
         ("attention.head_count", 2),
         ("attention.head_count_kv", if split_mla { 1 } else { 2 }),
         ("attention.q_lora_rank", 256),
         ("attention.kv_lora_rank", 512),
-        ("attention.key_length", if split_mla { 544 } else { 288 }),
+        ("attention.key_length", if split_mla { 512 } else { 256 } + rotary_width),
         ("attention.value_length", if split_mla { 512 } else { 256 }),
-        ("rope.dimension_count", 32),
-        ("expert_count", 4),
-        ("expert_used_count", 2),
+        ("rope.dimension_count", rotary_width),
+        ("expert_count", if !glm || reap { 4 } else { 8 }),
+        ("expert_used_count", if glm { 4 } else { 2 }),
         ("expert_shared_count", 1),
         ("expert_feed_forward_length", 256),
         ("expert_gating_func", 2),
-        ("rope.scaling.original_context_length", 16),
     ] {
         metadata.insert(format!("deepseek2.{field}"), V::Uint32(value));
     }
     if split_mla {
-        metadata.insert("deepseek2.attention.key_length_mla".into(), V::Uint32(288));
+        metadata.insert("deepseek2.attention.key_length_mla".into(), V::Uint32(256 + rotary_width));
         metadata.insert(
             "deepseek2.attention.value_length_mla".into(),
             V::Uint32(256),
@@ -460,19 +477,22 @@ fn deepseek_v3_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
     }
     metadata.insert(
         "deepseek2.attention.layer_norm_rms_epsilon".into(),
-        V::Float32(1e-6),
+        V::Float32(if glm { 1e-5 } else { 1e-6 }),
     );
-    metadata.insert("deepseek2.rope.freq_base".into(), V::Float32(10_000.0));
-    metadata.insert(
-        "deepseek2.rope.scaling.type".into(),
-        V::String("yarn".into()),
-    );
-    metadata.insert("deepseek2.rope.scaling.factor".into(), V::Float32(40.0));
-    metadata.insert(
-        "deepseek2.rope.scaling.yarn_log_multiplier".into(),
-        V::Float32(0.1),
-    );
-    metadata.insert("deepseek2.expert_weights_scale".into(), V::Float32(2.5));
+    metadata.insert("deepseek2.rope.freq_base".into(), V::Float32(if glm { 1_000_000.0 } else { 10_000.0 }));
+    if !glm {
+        metadata.insert("deepseek2.rope.scaling.original_context_length".into(), V::Uint32(16));
+        metadata.insert(
+            "deepseek2.rope.scaling.type".into(),
+            V::String("yarn".into()),
+        );
+        metadata.insert("deepseek2.rope.scaling.factor".into(), V::Float32(40.0));
+        metadata.insert(
+            "deepseek2.rope.scaling.yarn_log_multiplier".into(),
+            V::Float32(0.1),
+        );
+    }
+    metadata.insert("deepseek2.expert_weights_scale".into(), V::Float32(if glm { 1.8 } else { 2.5 }));
     metadata.insert("deepseek2.expert_weights_norm".into(), V::Bool(true));
     let args = deepseek::parse_mla_moe_gguf(&names, &metadata.clone().into_iter().collect())?;
     let mut schema = deepseek::mla_moe_gguf_plan(&args).map_err(anyhow::Error::msg)?;
@@ -481,15 +501,21 @@ fn deepseek_v3_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
             .variants
             .into_iter()
             .find(|v| v.id == if split_mla { "split" } else { "fused" })
-            .context("missing generated DeepSeek MLA layout")?;
+            .context("missing generated MLA KV layout")?;
         schema.common_tensors.extend(variant.tensors);
     }
     apply_published_encodings(recipe, &mut schema, &encodings)?;
-    let checkpoint = root.join(format!("{recipe}-00001-of-00002.gguf"));
-    let second = root.join(format!("{recipe}-00002-of-00002.gguf"));
+    let (checkpoint, second) = if !glm || profile.split {
+        (
+            root.join(format!("{recipe}-00001-of-00002.gguf")),
+            Some(root.join(format!("{recipe}-00002-of-00002.gguf"))),
+        )
+    } else {
+        (root.join(format!("{recipe}.gguf")), None)
+    };
     super::fixtures::write_schema_gguf_shards(
         &checkpoint,
-        Some(&second),
+        second.as_deref(),
         &metadata,
         &schema,
         |tensor| GgmlType::from_code(encodings[&tensor.key]),
@@ -499,9 +525,9 @@ fn deepseek_v3_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
         checkpoint,
         format: ArtifactFormat::Gguf,
         encoding: Encoding::PublishedTextGguf(&profile.label),
-        family: "deepseek_v3",
+        family: if glm { "glm4_moe_lite" } else { "deepseek_v3" },
         vocabulary: 64,
-        shards: 2,
+        shards: if second.is_some() { 2 } else { 1 },
     })
 }
 

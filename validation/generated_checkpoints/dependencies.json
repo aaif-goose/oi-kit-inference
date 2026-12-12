@@ -192,6 +192,12 @@
       ]
     },
     {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/glm_47_flash_gguf_layouts.json",
+      "tags": [
+        "glm-47-flash-checkpoint"
+      ]
+    },
+    {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/dense_profiles.rs",
       "all": true
     },

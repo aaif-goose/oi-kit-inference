@@ -26,6 +26,1327 @@
             "model-00048-of-00048.safetensors",
             "model.safetensors.index.json"
           ]
+        },
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash",
+          "revision": "070169aa5fd9cf953f8a4e9e30b8dad73ec02604",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-ggml-org-q4-k",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q4_K",
+      "recipe": "glm-47-flash-gguf-ggml-org-q4-k",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "ggml-org",
+          "repository": "ggml-org/GLM-4.7-Flash-GGUF",
+          "revision": "7559e96b7e324ab405897dc2b91492b0f376ad4a",
+          "files": [
+            "GLM-4.7-Flash-Q4_K.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-ggml-org-q8-0",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q8_0",
+      "recipe": "glm-47-flash-gguf-ggml-org-q8-0",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "ggml-org",
+          "repository": "ggml-org/GLM-4.7-Flash-GGUF",
+          "revision": "7559e96b7e324ab405897dc2b91492b0f376ad4a",
+          "files": [
+            "GLM-4.7-Flash-Q8_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-bf16",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "BF16",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-bf16",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-BF16.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-iq4-nl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "IQ4_NL",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-iq4-nl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-IQ4_NL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-iq4-xs",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "IQ4_XS",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-iq4-xs",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-IQ4_XS.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q2-k",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q2_K",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q2-k",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q2_K.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q2-k-l",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q2_K_L",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q2-k-l",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q2_K_L.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q3-k-m",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q3_K_M",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q3-k-m",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q3_K_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q3-k-s",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q3_K_S",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q3-k-s",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q3_K_S.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q4-0",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q4_0",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q4-0",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q4_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q4-1",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q4_1",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q4-1",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q4_1.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q4-k-m",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q4_K_M",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q4-k-m",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q4_K_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q4-k-s",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q4_K_S",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q4-k-s",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q4_K_S.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q5-k-m",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q5_K_M",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q5-k-m",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q5_K_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q5-k-s",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q5_K_S",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q5-k-s",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q5_K_S.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q6-k",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q6_K",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q6-k",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q6_K.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-q8-0",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q8_0",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-q8-0",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-Q8_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-iq1-m",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-IQ1_M",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-iq1-m",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-IQ1_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-iq1-s",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-IQ1_S",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-iq1-s",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-IQ1_S.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-iq2-m",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-IQ2_M",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-iq2-m",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-IQ2_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-iq2-xxs",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-IQ2_XXS",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-iq2-xxs",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-IQ2_XXS.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-iq3-xxs",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-IQ3_XXS",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-iq3-xxs",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-IQ3_XXS.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-q2-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q2_K_XL",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-q2-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-Q2_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-q3-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q3_K_XL",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-q3-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-Q3_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-q4-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q4_K_XL",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-q4-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-Q4_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-q5-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q5_K_XL",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-q5-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-Q5_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-q6-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q6_K_XL",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-q6-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-Q6_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-q8-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q8_K_XL",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-q8-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-Q8_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-reap-unsloth-ud-tq1-0",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-TQ1_0",
+      "recipe": "glm-47-flash-gguf-reap-unsloth-ud-tq1-0",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-REAP-23B-A3B-GGUF",
+          "revision": "983a65c63bc7bd37353e5246abc8005b3f72d5ec",
+          "files": [
+            "GLM-4.7-Flash-REAP-23B-A3B-UD-TQ1_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-bf16",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "BF16",
+      "recipe": "glm-47-flash-gguf-unsloth-bf16",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "BF16/GLM-4.7-Flash-BF16-00001-of-00002.gguf",
+            "BF16/GLM-4.7-Flash-BF16-00002-of-00002.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-iq4-nl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "IQ4_NL",
+      "recipe": "glm-47-flash-gguf-unsloth-iq4-nl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-IQ4_NL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-iq4-xs",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "IQ4_XS",
+      "recipe": "glm-47-flash-gguf-unsloth-iq4-xs",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-IQ4_XS.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-mxfp4-moe",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "MXFP4_MOE",
+      "recipe": "glm-47-flash-gguf-unsloth-mxfp4-moe",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-MXFP4_MOE.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q2-k",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q2_K",
+      "recipe": "glm-47-flash-gguf-unsloth-q2-k",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q2_K.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q2-k-l",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q2_K_L",
+      "recipe": "glm-47-flash-gguf-unsloth-q2-k-l",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q2_K_L.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q3-k-m",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q3_K_M",
+      "recipe": "glm-47-flash-gguf-unsloth-q3-k-m",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q3_K_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q3-k-s",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q3_K_S",
+      "recipe": "glm-47-flash-gguf-unsloth-q3-k-s",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q3_K_S.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q4-0",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q4_0",
+      "recipe": "glm-47-flash-gguf-unsloth-q4-0",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q4_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q4-1",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q4_1",
+      "recipe": "glm-47-flash-gguf-unsloth-q4-1",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q4_1.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q4-k-m",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q4_K_M",
+      "recipe": "glm-47-flash-gguf-unsloth-q4-k-m",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q4_K_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q4-k-s",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q4_K_S",
+      "recipe": "glm-47-flash-gguf-unsloth-q4-k-s",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q4_K_S.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q5-k-m",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q5_K_M",
+      "recipe": "glm-47-flash-gguf-unsloth-q5-k-m",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q5_K_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q5-k-s",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q5_K_S",
+      "recipe": "glm-47-flash-gguf-unsloth-q5-k-s",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q5_K_S.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q6-k",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q6_K",
+      "recipe": "glm-47-flash-gguf-unsloth-q6-k",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q6_K.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-q8-0",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "Q8_0",
+      "recipe": "glm-47-flash-gguf-unsloth-q8-0",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-Q8_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-iq1-m",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-IQ1_M",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-iq1-m",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-IQ1_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-iq1-s",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-IQ1_S",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-iq1-s",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-IQ1_S.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-iq2-m",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-IQ2_M",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-iq2-m",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-IQ2_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-iq2-xxs",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-IQ2_XXS",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-iq2-xxs",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-IQ2_XXS.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-iq3-xxs",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-IQ3_XXS",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-iq3-xxs",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-IQ3_XXS.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-q2-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q2_K_XL",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-q2-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-Q2_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-q3-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q3_K_XL",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-q3-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-Q3_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-q4-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q4_K_XL",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-q4-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-Q4_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-q5-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q5_K_XL",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-q5-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-Q5_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-q6-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q6_K_XL",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-q6-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-Q6_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-q8-k-xl",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-Q8_K_XL",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-q8-k-xl",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-Q8_K_XL.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-gguf-unsloth-ud-tq1-0",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-gguf",
+      "format": "gguf",
+      "quantization": "UD-TQ1_0",
+      "recipe": "glm-47-flash-gguf-unsloth-ud-tq1-0",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-GGUF",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "files": [
+            "GLM-4.7-Flash-UD-TQ1_0.gguf"
+          ]
         }
       ]
     },
@@ -26334,44 +27655,91 @@
   "retired": {},
   "gaps": [
     {
-      "id": "glm-47-flash-published-conversions",
+      "id": "glm-47-flash-converted-safetensors",
       "family": "glm4_moe_lite",
-      "reason": "The upstream GLM-4.7-Flash integration admits pinned Unsloth GGUF layouts. These layouts need generated fixtures, and other in-scope publishers need review.",
+      "reason": "The MLX conversions store absorbed query and value projections and stacked switch experts, omitting the declared MTP weights. The Unsloth FP8 Dynamic and NVFP4 publications use compressed-tensors channel FP8 and NVFP4 source layouts.",
       "sources": [
         {
-          "publisher": "unsloth",
-          "repository": "unsloth/GLM-4.7-Flash-GGUF",
-          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-4bit-mxfp4",
+          "revision": "ab7e419fd43c654847ea2eb81bac644be7928441",
           "files": [
-            "BF16/GLM-4.7-Flash-BF16-00001-of-00002.gguf",
-            "BF16/GLM-4.7-Flash-BF16-00002-of-00002.gguf",
-            "GLM-4.7-Flash-IQ4_NL.gguf",
-            "GLM-4.7-Flash-IQ4_XS.gguf",
-            "GLM-4.7-Flash-MXFP4_MOE.gguf",
-            "GLM-4.7-Flash-Q2_K.gguf",
-            "GLM-4.7-Flash-Q2_K_L.gguf",
-            "GLM-4.7-Flash-Q3_K_M.gguf",
-            "GLM-4.7-Flash-Q3_K_S.gguf",
-            "GLM-4.7-Flash-Q4_0.gguf",
-            "GLM-4.7-Flash-Q4_1.gguf",
-            "GLM-4.7-Flash-Q4_K_M.gguf",
-            "GLM-4.7-Flash-Q4_K_S.gguf",
-            "GLM-4.7-Flash-Q5_K_M.gguf",
-            "GLM-4.7-Flash-Q5_K_S.gguf",
-            "GLM-4.7-Flash-Q6_K.gguf",
-            "GLM-4.7-Flash-Q8_0.gguf",
-            "GLM-4.7-Flash-UD-IQ1_M.gguf",
-            "GLM-4.7-Flash-UD-IQ1_S.gguf",
-            "GLM-4.7-Flash-UD-IQ2_M.gguf",
-            "GLM-4.7-Flash-UD-IQ2_XXS.gguf",
-            "GLM-4.7-Flash-UD-IQ3_XXS.gguf",
-            "GLM-4.7-Flash-UD-Q2_K_XL.gguf",
-            "GLM-4.7-Flash-UD-Q3_K_XL.gguf",
-            "GLM-4.7-Flash-UD-Q4_K_XL.gguf",
-            "GLM-4.7-Flash-UD-Q5_K_XL.gguf",
-            "GLM-4.7-Flash-UD-Q6_K_XL.gguf",
-            "GLM-4.7-Flash-UD-Q8_K_XL.gguf",
-            "GLM-4.7-Flash-UD-TQ1_0.gguf"
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-4bit",
+          "revision": "1454cffb1a21737e162f508e5bc70be9def89276",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-5bit",
+          "revision": "4b35cbe614a5693f0d8978de8718efdbf06d5706",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-6bit",
+          "revision": "6a4b4e620a3a7c7759227d8905cf8293ab28bc54",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-8bit-mxfp8",
+          "revision": "f06276a8a377ca2f7e862eb4d5cb5a25da5a1077",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-8bit",
+          "revision": "b3a202c6df57f7297fb351486938952352dcd25a",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-bf16",
+          "revision": "8a41c558f63134c7d08f58f9c91b83183d214763",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-FP8-Dynamic",
+          "revision": "1174de1393d38e3d30c2882b98eb54fd8c1e9d1f",
+          "files": [
+            "config.json",
+            "model.safetensors"
+          ]
+        },
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/GLM-4.7-Flash-NVFP4",
+          "revision": "98b0362133bda9ee3b1b875636636c07861f5947",
+          "files": [
+            "config.json",
+            "model.safetensors",
+            "model.safetensors.index.json",
+            "model_mtp.safetensors"
           ]
         }
       ]
