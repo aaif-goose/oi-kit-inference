@@ -3,10 +3,11 @@ use crate::backend::submission_recovery::{Recovery, Retention, Status};
 use std::{cell::Cell, rc::Rc};
 
 struct PendingResources {
+    key: String,
     output: Option<Array>,
     source: Option<Array>,
     group: Option<Arc<CachedGgufGroup>>,
-    lease: WeightLease,
+    checkpoint_lease: Option<WeightLease>,
     _source_stream: Stream,
     _execution_stream: Stream,
 }
@@ -28,10 +29,11 @@ impl PendingWeightMaterialization {
     ) -> Result<Self, CheckpointMaterializationError> {
         let key = lease.key().to_owned();
         let retained = Recovery::begin(PendingResources {
+            key: key.clone(),
             output: None,
             source: None,
             group: None,
-            lease,
+            checkpoint_lease: Some(lease),
             _source_stream: source_stream.clone(),
             _execution_stream: execution_stream.clone(),
         })
@@ -41,6 +43,14 @@ impl PendingWeightMaterialization {
 
     pub(super) fn set_source(&mut self, source: Array) {
         self.retained.retention_mut().source = Some(source);
+    }
+
+    pub(super) fn set_copied_source(&mut self, source: Array) {
+        let resources = self.retained.retention_mut();
+        resources.source = Some(source);
+        // The array owns the copied bytes. Keeping the original read lease
+        // would occupy a checkpoint cache entry while native work is queued.
+        resources.checkpoint_lease = None;
     }
 
     pub(super) fn source(&self) -> &Array {
@@ -75,7 +85,7 @@ impl PendingWeightMaterialization {
     }
 
     fn key(&self) -> &str {
-        self.retained.retention().lease.key()
+        &self.retained.retention().key
     }
 
     /// Returns the lazy materialized output.

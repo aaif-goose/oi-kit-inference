@@ -177,8 +177,8 @@ impl WeightLease {
 
     /// Submits the selected tensor for materialization onto `execution_stream`.
     ///
-    /// The returned guard retains this checkpoint lease, independently owned
-    /// native source bytes, and exact completion ownership. Call
+    /// The returned guard retains native source bytes, any backing checkpoint
+    /// lease still needed by native work, and exact completion ownership. Call
     /// [`WeightMaterialization::wait_on`] before
     /// evaluating a dependent graph on another compatible stream, or call
     /// [`WeightMaterialization::synchronize`] to block for and take the output.
@@ -193,7 +193,7 @@ impl WeightLease {
             .submit()
     }
 
-    /// Prepares materialization while retaining its exact checkpoint dependency.
+    /// Prepares materialization while retaining its live source dependencies.
     ///
     /// The returned value must remain owned by the output's evaluation scope.
     /// Early Drop never waits; unresolved preparation is retained independently.
@@ -279,7 +279,7 @@ impl WeightLease {
                 source: conversion,
             }
         })?;
-        pending.set_source(source_value);
+        pending.set_copied_source(source_value);
         let output = pending.source().clone();
         pending.prepared(output)
     }
@@ -328,7 +328,7 @@ impl WeightLease {
                 source: conversion,
             }
         })?;
-        pending.set_source(source_value);
+        pending.set_copied_source(source_value);
         let materialized = pending
             .source()
             .ensure_device_storage(execution_stream)
