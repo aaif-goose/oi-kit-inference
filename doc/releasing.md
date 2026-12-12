@@ -116,9 +116,11 @@ runs these checks on code pull requests and main pushes:
   native CLI tests, sharing one native build and Rust cache.
 - **Candle CPU facade and CLI** on Linux checks the facade with image, audio and
   tensor capture enabled and runs the CLI decision tests.
-- **Generated checkpoints** on Linux runs cases selected from the pull
-  request's merge-base diff or the fast-forward push's old and new tips.
-  Release preparation runs all entries in the generated checkpoint catalog.
+- **Generated checkpoints** runs on Candle CPU, MLX CPU, Candle Metal, and
+  MLX Metal. Each Metal job uses one GPU. Pull requests select cases from the
+  merge-base diff, and fast-forward pushes select from the old and new tips.
+  Release preparation runs all entries in the generated checkpoint catalog
+  on each placement.
   The job reports the current inventory scope separately from released
   checkpoint acceptance. See the [validation guide](../validation/VALIDATION.md#generated-checkpoint-coverage).
 

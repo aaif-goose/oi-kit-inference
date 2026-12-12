@@ -16,9 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        placement: ${{ fromJSON(vars.GENERATED_CHECKPOINT_METAL == 'true' && '["candle-cpu","mlx-cpu","mlx-metal","candle-metal"]' || '["candle-cpu","mlx-cpu"]') }}
+        placement: [candle-cpu, mlx-cpu, candle-metal, mlx-metal]
     runs-on: ${{ endsWith(matrix.placement, '-metal') && (vars.GENERATED_CHECKPOINT_METAL_RUNNER || 'macos-26-xlarge') || (vars.GENERATED_CHECKPOINT_CPU_RUNNER || 'ubuntu-22.04') }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ endsWith(matrix.placement, '-metal') && 120 || 60 }}
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -115,7 +115,7 @@ jobs:
             --executable target/conformance/examples/generated_checkpoint \
             --backend "$BACKEND" --device "$DEVICE" \
             --results "$RUNNER_TEMP/generated-checkpoint-results"
-      - name: Verify native distributed checkpoint execution
+      - name: Verify local Ring checkpoint execution
         if: steps.plan.outputs.count != '0' && startsWith(matrix.placement, 'mlx-')
         shell: bash
         run: |

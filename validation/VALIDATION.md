@@ -411,12 +411,12 @@ uses the `cuda` feature in place of `metal` and `--device cuda:0`.
 For Candle accelerators, build with `candle-metal` or `candle-cuda`
 and select the corresponding device. The result records the actual backend
 and device requested for the run.
-Generated-checkpoint CI runs Candle CPU and MLX CPU on Linux. Set
+Generated-checkpoint CI runs Candle CPU and MLX CPU on Linux, and Candle Metal
+and MLX Metal on a single Metal device per job. Set
 `GENERATED_CHECKPOINT_CPU_RUNNER` to a larger Linux runner when the standard
-runner cannot fit the full-geometry speech cases. The workflow enables Candle
-Metal and MLX Metal when `GENERATED_CHECKPOINT_METAL` is true, using
-`macos-26-xlarge` or the Metal-capable hosted runner in
-`GENERATED_CHECKPOINT_METAL_RUNNER`. The native release gate runs the CUDA
+runner cannot fit the full-geometry speech cases. The Metal jobs use
+`macos-26-xlarge` by default. Set `GENERATED_CHECKPOINT_METAL_RUNNER` to
+use a different Metal-capable runner. The native release gate runs the CUDA
 catalog on both backends when its Linux GPU input is selected.
 To reproduce a Flash Next Ring run, build the example with
 `--features mlx,distributed,image,audio` and pass `--backend mlx --device cpu:0
@@ -427,7 +427,8 @@ Use `--ring 2x1x1` with any of the six VoiceChat facade recipes on MLX CPU or
 Metal. Each rank materializes its Nemotron-H backbone partition and the
 replicated speech graph. The cases compare restored and forked PCM within each
 rank, and the launcher compares the complete PCM including codec drain across
-ranks. CI selects these recipes through the catalog's `voicechat-rank-pcm` tag.
+ranks. CI selects these recipes through the catalog's `voicechat-rank-pcm` tag
+and runs all local ranks on the same selected device.
 The results list registered architecture families that
 have no generated case, those without an execution case, and the known
 published layout gaps from the catalog. Entries under review identify pinned
