@@ -58,6 +58,17 @@ inline float packed_half(device const uchar* p) {
     return float(as_type<half>(bits));
 }
 
+kernel void decode_q4_0(
+    device const uchar* weights [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    uint index [[thread_position_in_grid]])
+{
+    device const uchar* block = weights + size_t(index / 32) * 18;
+    const uint lane = index % 32;
+    const uint nibble = (block[2 + lane % 16] >> (4 * (lane / 16))) & 15;
+    output[index] = packed_half(block) * float(int(nibble) - 8);
+}
+
 inline int4 q5_dots(device const Q8Activation32& act, device const uchar* w) {
     const uint high = uint(w[2]) | (uint(w[3]) << 8) | (uint(w[4]) << 16) | (uint(w[5]) << 24);
     int4 dots = 0;

@@ -263,6 +263,10 @@ pub(crate) fn decode_block_rows(
     format: GgmlType,
     endian: Endian,
 ) -> candle_core::Result<NativeTensor> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if weight.device().is_metal() && format == GgmlType::Q4_0 && endian == Endian::Little {
+        return crate::metal_quantized::decode_q4_0(weight, rows, columns);
+    }
     let decoder = oi_kit_inference_gguf::BlockDecoder::new(format, endian)
         .map_err(candle_core::Error::wrap)?;
     let bytes = read_tile::<u8>(weight)?;
