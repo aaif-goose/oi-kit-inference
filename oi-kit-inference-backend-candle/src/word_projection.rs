@@ -170,6 +170,26 @@ impl WordProjection {
         if weight.dims() != [rows, words] || scale.dims() != [rows, groups] {
             candle_core::bail!("packed words and companion shapes differ from admission");
         }
+        let offset = if let WeightQuantization::Affine(_format) = self.encoding {
+            let offset =
+                offset.ok_or_else(|| candle_core::Error::Msg("missing packed offset".into()))?;
+            if offset.dims() != scale.dims() {
+                candle_core::bail!("packed offset shape differs from scale");
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if weight.device().is_metal() {
+                return crate::metal_quantized::decode_affine(
+                    weight,
+                    scale,
+                    &offset,
+                    self.columns,
+                    _format,
+                );
+            }
+            Some(offset)
+        } else {
+            None
+        };
         let weights = read_tile::<u32>(weight)?;
         if matches!(
             self.encoding,
@@ -217,11 +237,7 @@ impl WordProjection {
                 }
             }
             WeightQuantization::Affine(_) => {
-                let offset = offset
-                    .ok_or_else(|| candle_core::Error::Msg("missing packed offset".into()))?;
-                if offset.dims() != scale.dims() {
-                    candle_core::bail!("packed offset shape differs from scale");
-                }
+                let offset = offset.expect("validated affine offset");
                 let scales = read_tile::<f32>(&scale.to_dtype(DType::F32)?)?;
                 let offsets = read_tile::<f32>(&offset.to_dtype(DType::F32)?)?;
                 for ((row, scales), offsets) in weights

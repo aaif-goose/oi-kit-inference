@@ -1,8 +1,8 @@
 //! Shared shader compilation and dispatch for Candle Metal operators.
 
 use candle_core::{
-    backend::BackendStorage, CpuStorage, CustomOp1, CustomOp2, DType, Layout, MetalDevice,
-    MetalStorage, Result, Shape, Tensor,
+    backend::BackendStorage, CpuStorage, CustomOp1, CustomOp2, CustomOp3, DType, Layout,
+    MetalDevice, MetalStorage, Result, Shape, Tensor,
 };
 use candle_metal_kernels::metal::{ComputePipeline, Library};
 use objc2_metal::{MTLCompileOptions, MTLSize};
@@ -133,6 +133,20 @@ impl Launch<'_> {
         lhs.apply_op2_no_bwd(rhs, &Operator { launch: self, args })
     }
 
+    pub(crate) fn ternary<const N: usize>(
+        self,
+        first: &Tensor,
+        second: &Tensor,
+        third: &Tensor,
+        args: [u32; N],
+    ) -> Result<Tensor> {
+        first.contiguous()?.apply_op3_no_bwd(
+            &second.contiguous()?,
+            &third.contiguous()?,
+            &Operator { launch: self, args },
+        )
+    }
+
     pub(crate) fn run<const N: usize>(
         self,
         inputs: &[(&MetalStorage, &Layout)],
@@ -204,5 +218,42 @@ impl<const N: usize> CustomOp2 for Operator<'_, N> {
         right: &Layout,
     ) -> Result<(MetalStorage, Shape)> {
         self.launch.run(&[(lhs, left), (rhs, right)], self.args)
+    }
+}
+
+impl<const N: usize> CustomOp3 for Operator<'_, N> {
+    fn name(&self) -> &'static str {
+        self.launch.kernel
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("{} requires Metal storage", self.launch.kernel)
+    }
+
+    fn metal_fwd(
+        &self,
+        first: &MetalStorage,
+        first_layout: &Layout,
+        second: &MetalStorage,
+        second_layout: &Layout,
+        third: &MetalStorage,
+        third_layout: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        self.launch.run(
+            &[
+                (first, first_layout),
+                (second, second_layout),
+                (third, third_layout),
+            ],
+            self.args,
+        )
     }
 }

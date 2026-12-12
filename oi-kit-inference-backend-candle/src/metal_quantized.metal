@@ -69,6 +69,35 @@ kernel void decode_q4_0(
     output[index] = packed_half(block) * float(int(nibble) - 8);
 }
 
+struct AffineDecode {
+    uint columns;
+    uint words;
+    uint group_size;
+    uint bits;
+};
+
+kernel void decode_affine_words(
+    device const uint* weights [[buffer(0)]],
+    device const float* scales [[buffer(1)]],
+    device const float* offsets [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant AffineDecode& spec [[buffer(4)]],
+    uint index [[thread_position_in_grid]])
+{
+    #pragma clang fp contract(off)
+    const uint row = index / spec.columns;
+    const uint column = index % spec.columns;
+    weights += size_t(row) * spec.words;
+    const size_t bit = size_t(column) * spec.bits;
+    const size_t word = bit / 32;
+    const uint shift = bit % 32;
+    uint code = weights[word] >> shift;
+    if (shift + spec.bits > 32) code |= weights[word + 1] << (32 - shift);
+    code &= (1u << spec.bits) - 1;
+    const size_t companion = size_t(row) * (spec.columns / spec.group_size) + column / spec.group_size;
+    output[index] = float(code) * scales[companion] + offsets[companion];
+}
+
 inline int4 q5_dots(device const Q8Activation32& act, device const uchar* w) {
     const uint high = uint(w[2]) | (uint(w[3]) << 8) | (uint(w[4]) << 16) | (uint(w[5]) << 24);
     int4 dots = 0;
