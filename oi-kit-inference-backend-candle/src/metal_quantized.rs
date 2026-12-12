@@ -2,7 +2,7 @@
 
 use candle_core::{DType, Result, Tensor};
 use objc2_metal::MTLSize;
-use oi_kit_inference_checkpoint::GgmlType;
+use oi_kit_inference_checkpoint::{AffineQuantization, GgmlType};
 
 use crate::metal::{size, Launch};
 
@@ -20,6 +20,35 @@ pub(crate) fn decode_q4_0(weight: &Tensor, rows: usize, columns: usize) -> Resul
         group: 64,
     }
     .unary(weight, [])
+}
+
+pub(crate) fn decode_affine(
+    weight: &Tensor,
+    scale: &Tensor,
+    offset: &Tensor,
+    columns: usize,
+    format: AffineQuantization,
+) -> Result<Tensor> {
+    let (rows, words) = weight.dims2()?;
+    let shape = candle_core::Shape::from((rows, columns));
+    Launch {
+        kernel: "decode_affine_words",
+        shape: &shape,
+        dtype: DType::F32,
+        grid: size(shape.elem_count()),
+        group: 64,
+    }
+    .ternary(
+        weight,
+        &scale.to_dtype(DType::F32)?,
+        &offset.to_dtype(DType::F32)?,
+        [
+            u32::try_from(columns)?,
+            u32::try_from(words)?,
+            u32::try_from(format.group_size)?,
+            u32::try_from(format.bits)?,
+        ],
+    )
 }
 
 pub(crate) fn project(
