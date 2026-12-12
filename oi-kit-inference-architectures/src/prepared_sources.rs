@@ -1651,7 +1651,9 @@ fn retained_source_declarations(
     }
     if let Some(prediction) = selected.prediction_source() {
         let id = PhysicalArtifactId::Companion(ArtifactCompanionRole::Named("prediction".into()));
-        let artifact = prediction.artifact_declaration();
+        let artifact = prediction
+            .artifact_declaration()
+            .map_err(|error| PreparedModelSourcesError::InvalidSelection(error.to_string()))?;
         declarations.roles.insert(
             ArtifactSourceRole::Prediction,
             BTreeMap::from([(id.clone(), prediction.source_keys())]),

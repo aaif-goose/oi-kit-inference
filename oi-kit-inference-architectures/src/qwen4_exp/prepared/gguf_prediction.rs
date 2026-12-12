@@ -29,6 +29,7 @@ pub(crate) fn prepare_flash_gguf_prediction(
     checkpoint: Checkpoint,
     target: &checkpoint::gguf_text::GgufTextPlan,
 ) -> Result<PredictionHeaderPlan, PreparationError> {
+    Config::validate_gguf_equations(&checkpoint).map_err(fail)?;
     let source = checkpoint.metadata();
     let target_metadata = target.checkpoint().metadata();
     let metadata = |key: &str| source.get(&format!("qwen4exp.{key}"));
@@ -380,7 +381,11 @@ pub(crate) fn prepare_flash_gguf_prediction(
         banks: BTreeMap::from([(root, Arc::new(bank))]),
         shared_recipes,
         unit_recipes: vec![unit],
-        catalog: PredictionCatalog::Gguf { catalog, checkpoint, mapping },
+        catalog: PredictionCatalog::Gguf {
+            catalog,
+            checkpoint,
+            mapping,
+        },
         resolution,
         physical,
     })

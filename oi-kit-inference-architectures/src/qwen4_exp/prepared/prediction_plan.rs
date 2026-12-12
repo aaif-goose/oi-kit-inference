@@ -248,7 +248,7 @@ pub(super) fn prediction_requirements<
             ("prediction", format!("{prediction:?}")),
         ],
     );
-    let shared_sources = super::requirements::partitioned_sources(&declared.derived);
+    let shared_sources = partitioned_sources(&declared.derived);
     let text = target_requirements
         .text()
         .clone()

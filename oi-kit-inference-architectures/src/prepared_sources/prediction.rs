@@ -135,17 +135,26 @@ impl InspectedPredictionSource {
         let Source::Gguf { checkpoint, .. } = &self.source else {
             return Ok(self);
         };
-        let flash_layout = checkpoint.metadata().contains_key("qwen4exp.nextn_shared_target_tensors");
+        let target_identity = target.checkpoint().metadata();
+        let flash_layout = ["general.name", "general.basename"]
+            .into_iter()
+            .filter_map(|key| target_identity.get(key)?.as_str())
+            .any(|name| {
+                name.to_ascii_lowercase()
+                    .replace([' ', '_'], "-")
+                    .contains("flash-next")
+            })
+            || checkpoint
+                .metadata()
+                .contains_key("qwen4exp.nextn_shared_target_tensors");
         if !flash_layout {
             if let Ok(source) = self.clone().for_target(target.config()) {
                 return Ok(source);
             }
         }
-        let plan = crate::qwen4_exp::prepared::prepare_flash_gguf_prediction(
-            checkpoint.clone(),
-            target,
-        )
-        .map_err(|error| invalid(error.to_string()))?;
+        let plan =
+            crate::qwen4_exp::prepared::prepare_flash_gguf_prediction(checkpoint.clone(), target)
+                .map_err(|error| invalid(error.to_string()))?;
         Ok(Self {
             source: Source::Gguf {
                 checkpoint: checkpoint.clone(),
@@ -179,6 +188,7 @@ impl InspectedPredictionSource {
                         )?,
                         shards: shards.clone(),
                         resolution: self.header_plan().resolution().clone(),
+                        namespace: None,
                     },
                 )
             }

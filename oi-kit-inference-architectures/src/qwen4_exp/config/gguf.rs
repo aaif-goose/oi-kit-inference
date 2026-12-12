@@ -68,7 +68,7 @@ impl Config {
                 "this qwen4exp file holds only prediction weights; use it as the prediction source of a target",
             ));
         }
-        released_equations(&f)?;
+        Self::validate_gguf_equations(checkpoint)?;
         let (count, recurrent, ratio) = target_schedule(&f, predicted)?;
         let hidden = f.integer("embedding_length")?;
         let shape = |name: &str| -> Result<Vec<u64>, ConfigError> {
@@ -268,7 +268,7 @@ impl Config {
         if predicted == 0 {
             return Err(invalid("GGUF file declares no prediction layers"));
         }
-        released_equations(&f)?;
+        Self::validate_gguf_equations(checkpoint)?;
         let (count, recurrent, ratio) = target_schedule(&f, predicted)?;
         let target_recurrent = target
             .layers
@@ -370,28 +370,30 @@ impl Config {
         });
         Ok(config)
     }
-}
-
-/// Refuses declared equations other than the released ones.
-fn released_equations(f: &Fields<'_>) -> Result<(), ConfigError> {
-    if f.get("rope.scaling.type")
-        .is_some_and(|v| v.as_str() != Some("none"))
-    {
-        return Err(invalid(
-            "GGUF rotary scaling beyond the released unscaled contract is not implemented",
-        ));
+    /// Validates the equations declared by either a target or a prediction GGUF.
+    pub(in crate::qwen4_exp) fn validate_gguf_equations(
+        checkpoint: &Checkpoint,
+    ) -> Result<(), ConfigError> {
+        let f = Fields(checkpoint.metadata());
+        if f.get("rope.scaling.type")
+            .is_some_and(|v| v.as_str() != Some("none"))
+        {
+            return Err(invalid(
+                "GGUF rotary scaling beyond the released unscaled contract is not implemented",
+            ));
+        }
+        if f.get("attention.causal")
+            .is_some_and(|v| v.as_bool() != Some(true))
+        {
+            return Err(invalid("released qwen4exp attention is causal"));
+        }
+        if f.get("expert_gating_func")
+            .is_some_and(|v| v.as_i64() != Some(1))
+        {
+            return Err(invalid("released qwen4exp routing requires softmax gating"));
+        }
+        Ok(())
     }
-    if f.get("attention.causal")
-        .is_some_and(|v| v.as_bool() != Some(true))
-    {
-        return Err(invalid("released qwen4exp attention is causal"));
-    }
-    if f.get("expert_gating_func")
-        .is_some_and(|v| v.as_i64() != Some(1))
-    {
-        return Err(invalid("released qwen4exp routing requires softmax gating"));
-    }
-    Ok(())
 }
 
 /// Declared prediction layers: absent or zero for a file without a head.

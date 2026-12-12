@@ -474,8 +474,8 @@ fn deepseek_v3_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
     );
     metadata.insert("deepseek2.expert_weights_scale".into(), V::Float32(2.5));
     metadata.insert("deepseek2.expert_weights_norm".into(), V::Bool(true));
-    let args = deepseek::parse_v3_gguf(&names, &metadata.clone().into_iter().collect())?;
-    let mut schema = deepseek::v3_gguf_plan(&args).map_err(anyhow::Error::msg)?;
+    let args = deepseek::parse_mla_moe_gguf(&names, &metadata.clone().into_iter().collect())?;
+    let mut schema = deepseek::mla_moe_gguf_plan(&args).map_err(anyhow::Error::msg)?;
     for group in std::mem::take(&mut schema.layout_groups) {
         let variant = group
             .variants

@@ -28,25 +28,25 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-pub(super) struct Transform {
-    pub(super) offset: bool,
+pub(in crate::qwen4_exp) struct Transform {
+    pub(in crate::qwen4_exp) offset: bool,
     neg_log: bool,
     heads: Option<(usize, usize)>, // axis and unchanged prefix
     reshape: Option<Vec<usize>>,
 }
 #[derive(Clone)]
-pub(super) struct Entry {
-    pub(super) physical: String,
-    pub(super) canonical: String,
-    pub(super) shape: Vec<usize>,
-    pub(super) scope: ParameterScope,
-    pub(super) expert: bool,
-    pub(super) transform: Transform,
+pub(in crate::qwen4_exp) struct Entry {
+    pub(in crate::qwen4_exp) physical: String,
+    pub(in crate::qwen4_exp) canonical: String,
+    pub(in crate::qwen4_exp) shape: Vec<usize>,
+    pub(in crate::qwen4_exp) scope: ParameterScope,
+    pub(in crate::qwen4_exp) expert: bool,
+    pub(in crate::qwen4_exp) transform: Transform,
     /// Output-row range inside a merged physical tensor.
-    pub(super) rows: Option<(usize, usize)>,
+    pub(in crate::qwen4_exp) rows: Option<(usize, usize)>,
     /// Input-column range inside a physical tensor that concatenates its
     /// members along the input; the range consists of whole encoded blocks.
-    pub(super) columns: Option<(usize, usize)>,
+    pub(in crate::qwen4_exp) columns: Option<(usize, usize)>,
 }
 impl Entry {
     pub(super) fn new(
@@ -499,7 +499,7 @@ const MERGED_ROWS: [(&str, [&str; 2]); 4] = [
 ];
 /// Points member entries at a published merged tensor and its row range. A layer
 /// must use either the merged tensor or all of its members, never both.
-pub(super) fn use_merged_rows(
+pub(in crate::qwen4_exp) fn use_merged_rows(
     entries: &mut [Entry],
     checkpoint: &Checkpoint,
 ) -> Result<(), String> {
@@ -1136,7 +1136,13 @@ fn scaled_bank_recipes(
     .map_err(PreparationError::Contract)?;
     for recipe in recipes.values_mut() {
         if let Recipe::Concatenate { inputs, .. } = recipe {
-            *inputs = uniform_inputs(catalog, std::mem::take(inputs).into_iter().map(apply_scale).collect())?;
+            *inputs = uniform_inputs(
+                catalog,
+                std::mem::take(inputs)
+                    .into_iter()
+                    .map(apply_scale)
+                    .collect(),
+            )?;
         } else {
             *recipe = apply_scale(recipe.clone());
         }

@@ -235,7 +235,7 @@ pub(super) fn partitioned_sources(
     }
     ranges
         .into_iter()
-        .filter(|((key, axis), ranges)| {
+        .filter(|((key, _), ranges)| {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let disjoint = sorted
@@ -244,8 +244,8 @@ pub(super) fn partitioned_sources(
                 .all(|(left, right)| left.1 <= right.0);
             sorted.len() > 1
                 && disjoint
-                && axes[key.0].len() == 1
-                && row_uses.get(key.0) == uses.get(key.0)
+                && axes[key].len() == 1
+                && row_uses.get(key) == uses.get(key)
         })
         .map(|((key, _), _)| key.to_owned())
         .collect()

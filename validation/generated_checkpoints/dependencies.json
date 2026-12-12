@@ -854,6 +854,12 @@
       ]
     },
     {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/config/gguf.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
       "path": "oi-kit-inference-architectures/src/qwen4_exp/prepared/prediction_source.rs",
       "tags": [
         "qwen4-exp-checkpoint"

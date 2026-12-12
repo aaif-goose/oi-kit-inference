@@ -768,9 +768,11 @@ fn prediction_capacity(
                 .get(),
         )
     } else {
-        Ok(crate::preparation_selection::qwen4_embedded_head_layers(inspection)
-            .map(crate::prediction_extension::qwen4_draft_capacity)
-            .unwrap_or_else(|| capabilities.embedded_draft_layers().unwrap_or(0)))
+        Ok(
+            crate::preparation_selection::qwen4_embedded_head_layers(inspection)
+                .map(crate::prediction_extension::qwen4_draft_capacity)
+                .unwrap_or_else(|| capabilities.embedded_draft_layers().unwrap_or(0)),
+        )
     }
 }
 

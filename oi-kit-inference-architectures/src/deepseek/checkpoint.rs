@@ -1282,7 +1282,7 @@ fn mla_moe_expert_group(
     if args.mlx_switch_mlp {
         let prefix = root.strip_suffix(".experts").expect("V3 expert root");
         let key = format!("{prefix}.switch_mlp.{projection}.weight");
-        let mut tensors = v3_matrix_constraints(&key, packed_shape, args.linear_format)?;
+        let mut tensors = mla_moe_matrix_constraints(&key, packed_shape, args.linear_format)?;
         for tensor in &mut tensors {
             tensor.role = oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput;
             tensor.linear_companion = None;
