@@ -397,16 +397,6 @@ and all top-five sets, argmax IDs and committed text decisions agree.
 Both placements reproduce the same 238 of 248 NVIDIA codec IDs. Maximum
 absolute PCM difference is 1.07×10⁻⁶ overall and 9.63×10⁻⁸ over the drain.
 
-The same split GGUF Q4_0 and official companion run through the eight-frame
-excerpt on two physical RTX PRO 6000 Blackwell Server Edition GPUs with MLX
-CUDA and TCP Ring. Each process sees a different physical GPU. Both ranks
-produce identical 14,120-sample PCM including the eight-sample drain. Against
-the pinned NVIDIA FP32 reference, all 32 prefill and cached score rows per
-rank pass, with maximum relative L2 0.004196, minimum cosine similarity
-0.999991, and matching argmax and top-five sets. Each rank matches 238 of 248
-codec IDs. Maximum absolute PCM difference is 1.07×10⁻⁶ overall and 9.62×10⁻⁸
-over the drain.
-
 The codec figures above use NVIDIA's default Transformers 4.56 SDPA character
 encoder. SDPA drops the T5Gemma attention logit softcap. A replay of the exact
 split Q4_0 weights with that softcap disabled reproduces the first live
@@ -424,8 +414,15 @@ The three Metal placements produce identical 14,120-sample PCM. Maximum
 absolute error against the independent output is 2.39×10⁻⁹ overall and
 1.40×10⁻¹⁰ in the drain. Against the pinned NVIDIA backbone trace, the
 maximum relative L2 across the 32 agent and function score rows is 0.004197,
-minimum cosine is 0.999991, and all argmax and top-five sets agree. The
-conditioned prefill result on physical CUDA ranks remains unverified.
+minimum cosine is 0.999991, and all argmax and top-five sets agree.
+
+The same split GGUF Q4_0 and official companion reproduce all 248 codec IDs on
+two physical RTX PRO 6000 Blackwell Server Edition GPUs using MLX CUDA and TCP
+Ring. Each rank sees a different GPU. Their 14,120 PCM samples are bitwise
+identical, including the eight-sample drain. Maximum absolute error against the
+independent PCM is 8.00×10⁻¹⁰ overall and 1.89×10⁻¹¹ over the drain. Across the
+32 prefill and cached score rows per rank, maximum relative L2 is 0.004196,
+minimum cosine similarity is 0.99999188, and all argmax and top-five sets agree.
 
 With the same reference policy, the official F32 release also matches all
 248 codec IDs on one Metal device and both Ring ranks. The three placements
