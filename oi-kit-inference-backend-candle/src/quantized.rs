@@ -245,7 +245,14 @@ pub(crate) fn read_tile<T: candle_core::WithDType>(
         flat.to_vec1()
     } else {
         // Read back only this tile rather than its whole backing bank.
-        flat.force_contiguous()?.to_vec1()
+        let values = flat.force_contiguous()?.to_vec1()?;
+        // Metal's synchronous readback retires command buffers but leaves the
+        // blit destination fences registered. Retire those before reading
+        // another tile, so wide projections cannot exhaust the fence table.
+        if value.device().is_metal() {
+            CandleContext::synchronize_device(value.device())?;
+        }
+        Ok(values)
     }
 }
 
