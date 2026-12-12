@@ -299,6 +299,11 @@ Use end-user checkpoints published by the official model publisher, ggml-org,
 Unsloth or mlx-community as provenance. Generate weights and companions
 locally for CI and pin publication evidence in the catalog.
 
+Routine automated GPU verification targets every applicable generated checkpoint
+case on one physical GPU per backend. Use shared conformance and local loopback
+for rank behavior. Keep physical multi-GPU runs outside the regular matrix and
+report their evidence separately.
+
 When adding, moving or changing code that can affect generated checkpoint
 cases, update `validation/generated_checkpoints/dependencies.json` as part of
 the same change. Include shared and transitive consumers, including models
