@@ -438,7 +438,8 @@ An inventory declared complete must cover every registered family and have
 no declared gaps. Ordinary pull requests use affected mode. Release
 preparation and the native release gate run all catalog entries at the tested SHA.
 To run the same full catalog independently of release publication, dispatch
-the CI workflow with `full_generated_checkpoints` enabled.
+the CI workflow with `full_generated_checkpoints` enabled. Use
+`generated_checkpoint_placement` to run a single Metal placement on demand.
 
 ## Shared execution conformance
 

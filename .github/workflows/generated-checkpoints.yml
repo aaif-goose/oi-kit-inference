@@ -6,6 +6,9 @@ on:
       full:
         type: boolean
         default: false
+      placement:
+        type: string
+        default: all
 
 permissions:
   contents: read
@@ -16,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        placement: [candle-cpu, mlx-cpu, candle-metal, mlx-metal]
+        placement: ${{ fromJSON(inputs.placement == 'candle-metal' && '["candle-metal"]' || inputs.placement == 'mlx-metal' && '["mlx-metal"]' || '["candle-cpu","mlx-cpu","candle-metal","mlx-metal"]') }}
     runs-on: ${{ endsWith(matrix.placement, '-metal') && (vars.GENERATED_CHECKPOINT_METAL_RUNNER || 'macos-26-xlarge') || (vars.GENERATED_CHECKPOINT_CPU_RUNNER || 'ubuntu-22.04') }}
     timeout-minutes: ${{ endsWith(matrix.placement, '-metal') && 120 || 60 }}
     env:
@@ -55,6 +58,14 @@ jobs:
           echo "count=$count" >> "$GITHUB_OUTPUT"
           jq -r '"Generated checkpoint coverage: \(.mode), \(.cases | length) cases" +
             (if .inventory_complete then "" else " (partial catalog)" end)' "$plan" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install the repository Rust toolchain
+        if: steps.plan.outputs.count != '0'
+        run: |
+          for delay in 5 10; do
+            if rustup toolchain install; then exit 0; fi
+            sleep "$delay"
+          done
+          rustup toolchain install
       - name: Install MLX CPU build tools
         if: steps.plan.outputs.count != '0' && matrix.placement == 'mlx-cpu'
         run: |

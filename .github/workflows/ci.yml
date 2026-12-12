@@ -18,6 +18,11 @@ on:
         description: Run the full generated checkpoint release matrix
         type: boolean
         default: false
+      generated_checkpoint_placement:
+        description: Limit a manual full catalog run to one Metal placement
+        type: choice
+        options: [all, candle-metal, mlx-metal]
+        default: all
 
 permissions:
   contents: read
@@ -62,6 +67,7 @@ jobs:
     uses: ./.github/workflows/generated-checkpoints.yml
     with:
       full: ${{ needs.format.outputs.release == 'true' || (github.event_name == 'workflow_dispatch' && inputs.full_generated_checkpoints) }}
+      placement: ${{ github.event_name == 'workflow_dispatch' && inputs.full_generated_checkpoints && inputs.generated_checkpoint_placement || 'all' }}
 
   release-archives:
     needs: format
