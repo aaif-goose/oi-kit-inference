@@ -1,4 +1,4 @@
-//! Streaming synthesis over independently acquired LiquidCodec decoder weights.
+//! Streaming waveform synthesis over independently acquired LiquidCodec decoder weights.
 
 use super::*;
 use oi_kit_inference_core::BackendFailure;
