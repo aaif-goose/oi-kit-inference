@@ -166,6 +166,8 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         if: always()
+        # Case results remain available in the job log and summary.
+        continue-on-error: true
         with:
           name: generated-checkpoints-${{ matrix.placement }}
           path: |
