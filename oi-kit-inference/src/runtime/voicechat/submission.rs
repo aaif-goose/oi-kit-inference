@@ -3,16 +3,17 @@
 use oi_kit_inference_architectures::voicechat::{
     channel_decision::DecisionSource,
     channels::ChannelError,
-    execution::{Invocation, ToolAudio},
+    execution::{Invocation, PromptConditioning, ToolAudio},
     input::PcmInputState,
     observation::OwnedHostOutput,
     schedule::AudioSource,
-    tts_ingress::PromptLayout,
+    tts_prompt::PreparedTtsPrompt,
 };
 use oi_kit_inference_core::{
     scheduler::{DistributedTransitionOutput, TransitionOutput},
     BackendFailure, Completion, RealtimeDecisionDiagnostics,
 };
+use oi_kit_inference_nn::Tensor;
 use oi_kit_inference_runtime::{PrepublicationRealtimeFrame, RealtimeFrameHostObserver};
 
 use super::{
@@ -33,20 +34,16 @@ pub struct VoiceChatSpeechOptions {
 /// Already prepared inputs borrowed while submitting an ordinary invocation.
 ///
 /// Speaker codes/layout come from architecture-owned Aria prompt preparation;
-/// conditioning is its corresponding character-encoder output. Silence is an
+/// conditioning supplies its corresponding subwords and mask. Silence is an
 /// independently prepared projected perception embedding from architecture-owned
 /// `PreparedSilenceConditioning`, computed before live input advancement.
 /// The native executor validates tensor geometry and retains submitted inputs
 /// through exact completion. This view opens no artifacts and selects no device.
-pub struct VoiceChatExecutionInputs<'a, T> {
+pub struct VoiceChatExecutionInputs<'a, T: Tensor> {
     /// Prepared system/tool prompt; absent skips only the backbone prompt.
     pub prompt: Option<&'a PreparedVoiceChatPrompt>,
-    /// Shift-ready fixed-speaker prompt codes.
-    pub speaker_codes: &'a T,
-    /// Matching BOS/pre-BOS mask geometry.
-    pub speaker_layout: &'a PromptLayout,
-    /// Prepared character conditioning; absent uses architecture-owned preparation.
-    pub speaker_conditioning: Option<&'a T>,
+    /// Prepared fixed-speaker codes, BOS layout and matching subwords.
+    pub speaker: &'a PreparedTtsPrompt<T>,
     /// Prepared silence embedding required by silence-backed tool steps.
     pub silence: Option<&'a T>,
     /// Main/tool output gating options; reminder policy belongs to its receipt.
@@ -80,7 +77,7 @@ pub enum VoiceChatExecutionError {
     Backend(#[source] BackendFailure),
 }
 
-impl<T> VoiceChatExecutionInputs<'_, T> {
+impl<T: Tensor> VoiceChatExecutionInputs<'_, T> {
     /// Exact backbone prefill count to pass to `prepare_prefill`.
     pub fn backbone_prompt_positions(&self) -> Result<u64, VoiceChatExecutionError> {
         Ok(self
@@ -111,6 +108,7 @@ impl<D: 'static> VoiceChatWork<D> {
         ) -> Result<PrepublicationRealtimeFrame<F, C, H>, BackendFailure>,
     ) -> Result<VoiceChatSubmittedWork, VoiceChatExecutionError>
     where
+        T: Tensor,
         B: PcmInputState,
         F: 'static,
         C: Completion + 'static,
@@ -142,6 +140,7 @@ impl<D: 'static> VoiceChatWork<D> {
         ) -> VoiceChatSubmittedWork,
     ) -> Result<VoiceChatSubmittedWork, VoiceChatExecutionError>
     where
+        T: Tensor,
         B: PcmInputState,
         H: RealtimeFrameHostObserver<F, Output = OwnedHostOutput<D>>,
     {
@@ -172,9 +171,12 @@ impl<D: 'static> VoiceChatWork<D> {
                     prompt: inputs
                         .prompt
                         .and_then(PreparedVoiceChatPrompt::invocation_prompt),
-                    codes: inputs.speaker_codes,
-                    layout: inputs.speaker_layout,
-                    conditioning: inputs.speaker_conditioning,
+                    codes: inputs.speaker.codes(),
+                    layout: inputs.speaker.layout(),
+                    conditioning: PromptConditioning::Subwords {
+                        ids: inputs.speaker.subword_ids(),
+                        mask: inputs.speaker.subword_mask(),
+                    },
                 },
             ),
             VoiceChatWorkKind::Live => {
@@ -235,6 +237,7 @@ impl VoiceChatWork<RealtimeDecisionDiagnostics> {
         ) -> Result<PrepublicationRealtimeFrame<F, C, H>, BackendFailure>,
     ) -> Result<VoiceChatSubmittedWork, VoiceChatExecutionError>
     where
+        T: Tensor,
         B: PcmInputState,
         F: 'static,
         C: Completion + 'static,

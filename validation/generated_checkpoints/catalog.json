@@ -18722,7 +18722,8 @@
       "lane": "candle-cpu",
       "tags": [
         "voicechat-checkpoint",
-        "voicechat-rank-pcm"
+        "voicechat-rank-pcm",
+        "voicechat-aria-conditioning"
       ],
       "sources": [
         {
@@ -18757,7 +18758,8 @@
       "lane": "candle-cpu",
       "tags": [
         "voicechat-checkpoint",
-        "voicechat-rank-pcm"
+        "voicechat-rank-pcm",
+        "voicechat-aria-conditioning"
       ],
       "sources": [
         {
@@ -18792,7 +18794,8 @@
       "lane": "candle-cpu",
       "tags": [
         "voicechat-checkpoint",
-        "voicechat-rank-pcm"
+        "voicechat-rank-pcm",
+        "voicechat-aria-conditioning"
       ],
       "sources": [
         {
@@ -18836,7 +18839,8 @@
       "lane": "candle-cpu",
       "tags": [
         "voicechat-checkpoint",
-        "voicechat-rank-pcm"
+        "voicechat-rank-pcm",
+        "voicechat-aria-conditioning"
       ],
       "sources": [
         {
@@ -18861,7 +18865,8 @@
       "lane": "candle-cpu",
       "tags": [
         "voicechat-checkpoint",
-        "voicechat-rank-pcm"
+        "voicechat-rank-pcm",
+        "voicechat-aria-conditioning"
       ],
       "sources": [
         {
@@ -18886,7 +18891,8 @@
       "lane": "candle-cpu",
       "tags": [
         "voicechat-checkpoint",
-        "voicechat-rank-pcm"
+        "voicechat-rank-pcm",
+        "voicechat-aria-conditioning"
       ],
       "sources": [
         {

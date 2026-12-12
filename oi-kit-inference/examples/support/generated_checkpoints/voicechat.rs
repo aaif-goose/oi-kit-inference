@@ -1163,7 +1163,7 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
             channels::{ChannelFusion, FunctionHead, PromptPolicy, TEXT_VOCABULARY_SIZE},
             codec::waveform_decoder_config,
             config::released_configuration,
-            execution::{Components, Invocation},
+            execution::{Components, Invocation, PromptConditioning},
             frontend::{FrontendOptions, INPUT_FRAME_SAMPLES, INPUT_SAMPLE_RATE},
             function_head_layered::{FunctionHeadDimensions, FunctionHeadSpec},
             input::InputState,
@@ -1402,7 +1402,7 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
         )),
         codes: &prompt,
         layout: &prompt_layout,
-        conditioning: None,
+        conditioning: PromptConditioning::Encoded(None),
     };
     let output_policy = OutputPolicy {
         force_silence_on_eos: true,
