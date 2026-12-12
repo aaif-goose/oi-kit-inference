@@ -236,13 +236,15 @@ pub enum MlaLayout {
     GlmSafeTensors,
     /// GLM conversion with GGUF normalization metadata and split KV weights.
     GlmGguf,
+    /// GLM conversion with absorbed MLX-LM head banks and stacked experts.
+    GlmMlx,
 }
 
 impl MlaLayout {
     pub(crate) const fn family(self) -> crate::ModelKind {
         match self {
             Self::DeepSeekV3 => crate::ModelKind::DeepSeekV3,
-            Self::GlmSafeTensors | Self::GlmGguf => crate::ModelKind::Glm4MoeLite,
+            Self::GlmSafeTensors | Self::GlmGguf | Self::GlmMlx => crate::ModelKind::Glm4MoeLite,
         }
     }
 }
@@ -428,6 +430,30 @@ impl MlaMoeSource {
 }
 
 impl MlaMoeArgs {
+    /// Selects the target-only GLM layout emitted by MLX-LM SafeTensors conversion.
+    pub fn glm_mlx_target(&self) -> Result<Self, ConfigError> {
+        if self.layout != MlaLayout::GlmSafeTensors {
+            return Err(invalid(
+                "MLX GLM layout requires a GLM SafeTensors configuration",
+            ));
+        }
+        let mut target = self.clone();
+        target.policy.layout = MlaLayout::GlmMlx;
+        target.policy.split_kv = true;
+        target.policy.num_nextn_predict_layers = 0;
+        target.mlx_switch_mlp = true;
+        let format = target.linear_format;
+        for key in ["model.embed_tokens.weight", "lm_head.weight"] {
+            target.policy.linear_formats.insert(key.into(), format);
+        }
+        target.validate()?;
+        target.parameters = Some(std::sync::Arc::new(
+            super::mla_moe_declarations::Parameters::declare(&target)
+                .map_err(|error| invalid(error.to_string()))?,
+        ));
+        Ok(target)
+    }
+
     pub(crate) fn parameters(&self) -> &super::mla_moe_declarations::Parameters {
         self.parameters
             .as_deref()

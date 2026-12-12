@@ -1973,7 +1973,9 @@ where
     ) -> Result<B::Tensor, Self::Error> {
         if group == 0 && matches!(forward.mode, ForwardMode::Target) {
             forward.target_capture = match self.args().layout {
-                super::config::MlaLayout::GlmSafeTensors | super::config::MlaLayout::GlmGguf => {
+                super::config::MlaLayout::GlmSafeTensors
+                | super::config::MlaLayout::GlmGguf
+                | super::config::MlaLayout::GlmMlx => {
                     // The GLM predictor consumes the same normalized target features as its
                     // vocabulary head. Only the output owner has the learned gain.
                     self.static_modules

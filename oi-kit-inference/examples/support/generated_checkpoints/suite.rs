@@ -94,6 +94,7 @@ enum Encoding {
     FlashNextAffineTable(i32, bool),
     FlashNextMlx(flash_next::MlxEdition),
     MlxAffine(i32),
+    GlmMlx(&'static str),
     Affine4,
     Affine4G32,
     OptiQ4,
@@ -228,6 +229,7 @@ impl Encoding {
                 6 => "MLX-AFFINE6-G64",
                 _ => "MLX-AFFINE8-G64",
             },
+            Self::GlmMlx(label) => label,
             Self::Affine4 => "MLX-AFFINE4-G64",
             Self::Affine4G32 => "MLX-AFFINE4-G32",
             Self::OptiQ4 => "MLX-OPTIQ4-G64",
@@ -392,6 +394,21 @@ impl Encoding {
                     inspection.gguf_checkpoint().is_some(),
                     "missing published text GGUF catalog"
                 );
+                return Ok(());
+            }
+            Self::GlmMlx(label) => {
+                use oi_kit_inference_core::checkpoint::TensorDtype;
+                let expected = if label == "BF16" { TensorDtype::Bf16 } else { TensorDtype::U32 };
+                for key in [
+                    "model.layers.0.self_attn.embed_q.weight",
+                    "model.layers.0.self_attn.unembed_out.weight",
+                    "model.layers.1.mlp.switch_mlp.gate_proj.weight",
+                ] {
+                    ensure!(
+                        inspection.tensors().get(key).is_some_and(|tensor| tensor.dtype == expected),
+                        "missing GLM MLX projection {key} with dtype {expected:?}",
+                    );
+                }
                 return Ok(());
             }
             Self::Qwen3MoeQ4 => &[
@@ -1878,6 +1895,9 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         "deepseek-v3-unsloth-bf16" => packed_profiles::deepseek_v3(scratch.path(), true)?,
         "deepseek-v3-fp8" => packed_profiles::deepseek_v3(scratch.path(), false)?,
         "glm-47-flash-safetensors-bf16" => packed_profiles::glm_47_flash(scratch.path())?,
+        recipe if recipe.starts_with("glm-47-flash-mlx-") => {
+            packed_profiles::glm_47_flash_mlx(scratch.path(), recipe)?
+        }
         recipe if recipe.starts_with("muse-glimmer-gguf-") => {
             muse_glimmer_gguf::text(scratch.path(), recipe, 0)?
         }

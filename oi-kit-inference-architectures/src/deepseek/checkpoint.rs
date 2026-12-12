@@ -602,10 +602,14 @@ pub fn mla_moe_unit_recipes<C: RecipeCatalog + ?Sized>(
     let mut recipes = BTreeMap::new();
     if args.split_kv {
         let root = format!("model.layers.{layer}.self_attn");
-        for (physical, logical) in [("attn_k_b", "k_b_proj"), ("attn_v_b", "v_b_proj")] {
+        for (gguf, mlx, logical) in MLA_HEAD_PROJECTIONS {
             for suffix in ["weight", "scales", "biases"] {
                 let name = format!("{root}.{logical}.{suffix}");
-                let raw = format!("blk.{layer}.{physical}.{suffix}");
+                let raw = if args.layout == super::config::MlaLayout::GlmMlx {
+                    format!("{root}.{mlx}.{suffix}")
+                } else {
+                    format!("blk.{layer}.{gguf}.{suffix}")
+                };
                 let (source, metadata) = match catalog.tensor_metadata(&name) {
                     Ok(metadata) => (name.clone(), metadata),
                     Err(_) => match catalog.tensor_metadata(&raw) {
@@ -643,6 +647,12 @@ pub fn mla_moe_unit_recipes<C: RecipeCatalog + ?Sized>(
     }
     Ok(recipes)
 }
+
+// Physical head-bank names in GGUF and MLX-LM, followed by the shared logical name.
+const MLA_HEAD_PROJECTIONS: [(&str, &str, &str); 2] = [
+    ("attn_k_b", "embed_q", "k_b_proj"),
+    ("attn_v_b", "unembed_out", "v_b_proj"),
+];
 
 /// Resolves independent, split-bank, or fused MLA/MoE experts into the one packed
 /// gate/up and down representation consumed by the neutral expert operator.
@@ -1174,6 +1184,20 @@ fn add_mla_moe_declared(
     for parameter in spec.logical_parameters().map_err(|e| e.to_string())? {
         let operation = declared_operation(parameter.role);
         let name = parameter.parameter.id.as_str();
+        let mlx_head = match args.layout {
+            super::config::MlaLayout::GlmMlx => mlx_absorbed_head(args, name, &parameter.shape)?,
+            _ => None,
+        };
+        if let Some((source, shape)) = mlx_head {
+            let mut constraints =
+                mla_moe_matrix_constraints(&source, shape, args.linear_format_for(name))?;
+            for constraint in &mut constraints {
+                constraint.role = oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput;
+                constraint.linear_companion = None;
+            }
+            tensors.extend(constraints);
+            continue;
+        }
         add_mla_moe_tensor(
             tensors,
             name,
@@ -1183,6 +1207,39 @@ fn add_mla_moe_declared(
         )?;
     }
     Ok(())
+}
+
+fn mlx_absorbed_head(
+    args: &MlaMoeArgs,
+    name: &str,
+    shape: &[usize],
+) -> Result<Option<(String, Vec<usize>)>, String> {
+    let Some((root, local)) = name.rsplit_once('.') else {
+        return Ok(None);
+    };
+    let Some((root, projection)) = root.rsplit_once('.') else {
+        return Ok(None);
+    };
+    if local != "weight" || !root.ends_with(".self_attn") {
+        return Ok(None);
+    }
+    let Some((_, mlx, _)) = MLA_HEAD_PROJECTIONS
+        .iter()
+        .find(|(_, _, logical)| projection == *logical)
+    else {
+        return Ok(None);
+    };
+    let heads = dimension(args.num_attention_heads, "MLA heads")?;
+    let [rows, width] = shape else {
+        return Err(format!("invalid absorbed MLA projection shape for {name}"));
+    };
+    if !rows.is_multiple_of(heads) {
+        return Err(format!("invalid absorbed MLA projection rows for {name}"));
+    }
+    Ok(Some((
+        format!("{root}.{mlx}.weight"),
+        vec![heads, rows / heads, *width],
+    )))
 }
 
 /// Logical ordinary and independent-expert source matrix geometry. Storage

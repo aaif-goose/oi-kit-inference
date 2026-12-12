@@ -219,7 +219,9 @@ fn embedded_family_contract(
             EmbeddedFamilyContract {
                 family: match args.layout {
                     MlaLayout::DeepSeekV3 => "deepseek-v3-mtp",
-                    MlaLayout::GlmSafeTensors | MlaLayout::GlmGguf => "glm4-moe-lite-mtp",
+                    MlaLayout::GlmSafeTensors | MlaLayout::GlmGguf | MlaLayout::GlmMlx => {
+                        "glm4-moe-lite-mtp"
+                    }
                 },
                 class: SpeculativeStrategyClass::EmbeddedSequential,
                 architecture_capacity: depth,

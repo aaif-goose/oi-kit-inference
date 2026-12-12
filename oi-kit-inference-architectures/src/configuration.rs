@@ -1619,7 +1619,7 @@ impl SafetensorsArchitecturePlan {
         )))
     }
 
-    pub(crate) fn resolve_deepseek_v3_catalog(
+    pub(crate) fn resolve_mla_moe_catalog(
         &mut self,
         tensors: &TensorCatalog,
     ) -> Result<(), ArtifactError> {
@@ -1628,6 +1628,19 @@ impl SafetensorsArchitecturePlan {
         let SafetensorsModelConfig::MlaMoe(args) = &self.model else {
             return Ok(());
         };
+        if self.kind == ModelKind::Glm4MoeLite
+            && tensors
+                .get("model.layers.0.self_attn.embed_q.weight")
+                .is_some()
+        {
+            let config = args
+                .glm_mlx_target()
+                .map_err(|error| invalid_configuration(self.kind, error))?;
+            self.checkpoint = crate::deepseek::mla_moe_safetensors_plan(&config, true)
+                .map_err(|error| invalid_configuration(self.kind, error))?;
+            self.model = SafetensorsModelConfig::MlaMoe(config);
+            return Ok(());
+        }
         // MLX may retain upstream prediction depth in a target-only export.
         // If any prediction layer tensors are present, validate the full extension.
         if args.mlx_switch_mlp && args.num_nextn_predict_layers > 0 {

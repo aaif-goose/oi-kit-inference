@@ -1036,7 +1036,10 @@ types. All 29 checkpoint layouts pass header admission and executable selection.
 The [generated catalog](../validation/generated_checkpoints/catalog.json)
 also pins ggml-org Q4_K and Q8_0 and Unsloth’s REAP variants. The compact
 GGUF fixtures keep each published tensor role and encoding in representative
-dense and routed layers, including the sharded BF16 layout.
+dense and routed layers, including the sharded BF16 layout. The MLX-LM
+SafeTensors cases retain absorbed query and output head banks, stacked
+experts, and the published affine and microscaling formats. These conversions
+omit the prediction weights and run as target-only checkpoints.
 The explicit resident forecast uses five prompt positions and three generated
 tokens. Workspace estimates retain uncertainty for native scratch and allocator
 overhead.

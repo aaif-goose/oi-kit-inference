@@ -1105,7 +1105,7 @@ impl ArtifactArchitecturePlan {
         match &mut self.family {
             ArtifactFamilyPlan::Safetensors(plan) => {
                 plan.resolve_muse_catalog(tensors, source)?;
-                plan.resolve_deepseek_v3_catalog(tensors)?;
+                plan.resolve_mla_moe_catalog(tensors)?;
                 plan.resolve_deepseek_v4_catalog(tensors, source)?;
                 plan.resolve_gemma4_catalog(tensors)?;
                 plan.resolve_diffusion_gemma_catalog(tensors, source)?;

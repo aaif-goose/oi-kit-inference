@@ -1301,8 +1301,8 @@ pub(super) fn deepseek_v3(root: &Path, dense: bool) -> Result<Fixture> {
     mla_moe_safetensors(root, config, dense)
 }
 
-pub(super) fn glm_47_flash(root: &Path) -> Result<Fixture> {
-    let config = serde_json::json!({
+fn glm_47_flash_config() -> serde_json::Value {
+    serde_json::json!({
         "model_type": "glm4_moe_lite", "architectures": ["Glm4MoeLiteForCausalLM"],
         "hidden_size": 64, "num_hidden_layers": 2, "intermediate_size": 128,
         "moe_intermediate_size": 32, "num_attention_heads": 4, "num_key_value_heads": 4,
@@ -1313,8 +1313,87 @@ pub(super) fn glm_47_flash(root: &Path) -> Result<Fixture> {
         "norm_topk_prob": true, "routed_scaling_factor": 1.8, "rms_norm_eps": 1e-5,
         "vocab_size": 64, "max_position_embeddings": 256, "tie_word_embeddings": false,
         "rope_interleave": true, "bos_token_id": 1, "eos_token_id": 2
-    });
-    mla_moe_safetensors(root, config, true)
+    })
+}
+
+pub(super) fn glm_47_flash(root: &Path) -> Result<Fixture> {
+    mla_moe_safetensors(root, glm_47_flash_config(), true)
+}
+
+pub(super) fn glm_47_flash_mlx(root: &Path, recipe: &str) -> Result<Fixture> {
+    use oi_kit_inference_architectures::deepseek::{mla_moe_safetensors_plan, parse_mla_moe_config};
+    use oi_kit_inference_checkpoint::WeightQuantization;
+    use serde_json::json;
+
+    let (label, mode, bits, group_size) = match recipe {
+        "glm-47-flash-mlx-bf16" => ("BF16", "", 0, 0),
+        "glm-47-flash-mlx-affine4" => ("MLX-AFFINE4-G64", "affine", 4, 64),
+        "glm-47-flash-mlx-affine5" => ("MLX-AFFINE5-G64", "affine", 5, 64),
+        "glm-47-flash-mlx-affine6" => ("MLX-AFFINE6-G64", "affine", 6, 64),
+        "glm-47-flash-mlx-affine8" => ("MLX-AFFINE8-G64", "affine", 8, 64),
+        "glm-47-flash-mlx-affine8-g32" => ("MLX-AFFINE8-G32", "affine", 8, 32),
+        "glm-47-flash-mlx-mxfp4" => ("MXFP4", "mxfp4", 4, 32),
+        "glm-47-flash-mlx-mxfp8" => ("MXFP8", "mxfp8", 8, 32),
+        _ => anyhow::bail!("unknown GLM MLX recipe {recipe}"),
+    };
+    let mut config = glm_47_flash_config();
+    for key in ["q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "moe_intermediate_size"] {
+        config[key] = 64.into();
+    }
+    let storage = if bits != 0 {
+        let quantization = json!({"mode": mode, "bits": bits, "group_size": group_size});
+        config["quantization"] = quantization.clone();
+        config["quantization_config"] = quantization.clone();
+        Some(serde_json::from_value::<WeightQuantization>(quantization)?)
+    } else {
+        None
+    };
+    let target = parse_mla_moe_config(&config)?.glm_mlx_target()?;
+    let plan = mla_moe_safetensors_plan(&target, true).map_err(anyhow::Error::msg)?;
+    let tensors = mla_mlx_fixture_weights(&plan, storage);
+    let checkpoint = root.join(recipe);
+    write_safetensors(&checkpoint, &config, 2, true, &tensors)?;
+    Ok(Fixture {
+        reference_checkpoint: checkpoint.clone(),
+        checkpoint,
+        format: ArtifactFormat::SafeTensors,
+        encoding: Encoding::GlmMlx(label),
+        family: "glm4_moe_lite",
+        vocabulary: 64,
+        shards: 2,
+    })
+}
+
+fn mla_mlx_fixture_weights(
+    plan: &oi_kit_inference_checkpoint::schema::SafetensorsCheckpointPlan,
+    format: Option<oi_kit_inference_checkpoint::WeightQuantization>,
+) -> Vec<SafeTensor> {
+    plan.common_tensors
+        .iter()
+        .chain(plan.layout_groups.iter().flat_map(|group| &group.variants[0].tensors))
+        .enumerate()
+        .map(|(index, tensor)| {
+            let (dtype, bytes) = format
+                .and_then(|format| super::fixtures::mlx_fixture_bytes(tensor, format, index))
+                .unwrap_or_else(|| {
+                    let values = dense_values(&tensor.key, &tensor.shape, 64, index);
+                    if tensor.key.ends_with(".e_score_correction_bias") {
+                        (Dtype::F32, values.into_iter().flat_map(f32::to_le_bytes).collect())
+                    } else {
+                        (
+                            Dtype::BF16,
+                            values.into_iter().flat_map(|x| bf16::from_f32(x).to_le_bytes()).collect(),
+                        )
+                    }
+                });
+            SafeTensor {
+                name: tensor.key.clone(),
+                shape: tensor.shape.clone(),
+                dtype,
+                bytes,
+            }
+        })
+        .collect()
 }
 
 fn mla_moe_safetensors(root: &Path, config: serde_json::Value, dense: bool) -> Result<Fixture> {
@@ -1416,41 +1495,8 @@ pub(super) fn deepseek_v3_mlx(root: &Path) -> Result<Fixture> {
     target["num_nextn_predict_layers"] = 0.into();
     let resolved = resolve_model_config(&target)?;
     let plan = resolved.architecture.checkpoint();
-    let inputs = plan.common_tensors.iter().chain(
-        plan.layout_groups
-            .iter()
-            .flat_map(|group| &group.variants[0].tensors),
-    );
     let format = oi_kit_inference_checkpoint::AffineQuantization::new(64, 5)?.into();
-    let weights = inputs
-        .enumerate()
-        .map(|(index, tensor)| {
-            let (dtype, bytes) = super::fixtures::mlx_fixture_bytes(tensor, format, index)
-                .unwrap_or_else(|| {
-                    let values = dense_values(&tensor.key, &tensor.shape, 64, index);
-                    if tensor.key.ends_with(".e_score_correction_bias") {
-                        (
-                            Dtype::F32,
-                            values.into_iter().flat_map(f32::to_le_bytes).collect(),
-                        )
-                    } else {
-                        (
-                            Dtype::BF16,
-                            values
-                                .into_iter()
-                                .flat_map(|x| bf16::from_f32(x).to_le_bytes())
-                                .collect(),
-                        )
-                    }
-                });
-            SafeTensor {
-                name: tensor.key.clone(),
-                shape: tensor.shape.clone(),
-                dtype,
-                bytes,
-            }
-        })
-        .collect::<Vec<_>>();
+    let weights = mla_mlx_fixture_weights(plan, Some(format));
     let checkpoint = root.join("deepseek-v3-mlx");
     write_safetensors(&checkpoint, &config, 2, true, &weights)?;
     Ok(Fixture {

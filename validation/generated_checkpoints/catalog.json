@@ -39,6 +39,261 @@
       ]
     },
     {
+      "id": "glm-47-flash-mlx-mxfp4",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-mlx",
+      "format": "safetensors",
+      "quantization": "MXFP4",
+      "recipe": "glm-47-flash-mlx-mxfp4",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-4bit-mxfp4",
+          "revision": "ab7e419fd43c654847ea2eb81bac644be7928441",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-Claude-Opus-4.5-High-Reasoning-Distill-mxfp4",
+          "revision": "3d2d3c54f3f625c263693ebae309016fa998c7ca",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-mlx-affine4",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-mlx",
+      "format": "safetensors",
+      "quantization": "MLX-AFFINE4-G64",
+      "recipe": "glm-47-flash-mlx-affine4",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-4bit",
+          "revision": "1454cffb1a21737e162f508e5bc70be9def89276",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-Claude-Opus-4.5-High-Reasoning-Distill-4bit",
+          "revision": "1d15c560ffe0942c9dc9ba452da1e009ad921577",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-mlx-affine5",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-mlx",
+      "format": "safetensors",
+      "quantization": "MLX-AFFINE5-G64",
+      "recipe": "glm-47-flash-mlx-affine5",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-5bit",
+          "revision": "4b35cbe614a5693f0d8978de8718efdbf06d5706",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-mlx-affine6",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-mlx",
+      "format": "safetensors",
+      "quantization": "MLX-AFFINE6-G64",
+      "recipe": "glm-47-flash-mlx-affine6",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-6bit",
+          "revision": "6a4b4e620a3a7c7759227d8905cf8293ab28bc54",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-Claude-Opus-4.5-High-Reasoning-Distill-6bit",
+          "revision": "c5491ef6938f9768d1098642b36914bdd6cccf2d",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-mlx-mxfp8",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-mlx",
+      "format": "safetensors",
+      "quantization": "MXFP8",
+      "recipe": "glm-47-flash-mlx-mxfp8",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-8bit-mxfp8",
+          "revision": "f06276a8a377ca2f7e862eb4d5cb5a25da5a1077",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-abliterated-mxfp8",
+          "revision": "a4d8e961d8a5777850b4cb0b851c9a503115554f",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-mlx-affine8",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-mlx",
+      "format": "safetensors",
+      "quantization": "MLX-AFFINE8-G64",
+      "recipe": "glm-47-flash-mlx-affine8",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-8bit",
+          "revision": "b3a202c6df57f7297fb351486938952352dcd25a",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-Claude-Opus-4.5-High-Reasoning-Distill-8bit",
+          "revision": "cab291a453f835329aa794448c6d882776823d2a",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/glm-4.7-flash-abliterated-8bit",
+          "revision": "c1aeea784f99ec74ab3eb2859f6f16e6daf41364",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-mlx-bf16",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-mlx",
+      "format": "safetensors",
+      "quantization": "BF16",
+      "recipe": "glm-47-flash-mlx-bf16",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-Claude-Opus-4.5-High-Reasoning-Distill-bfloat16",
+          "revision": "7df29c5e264136e1bbfbddb72509f3e51aad6c95",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-bf16",
+          "revision": "8a41c558f63134c7d08f58f9c91b83183d214763",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-47-flash-mlx-affine8-g32",
+      "family": "glm4_moe_lite",
+      "profile": "glm-47-flash-mla-moe-mlx",
+      "format": "safetensors",
+      "quantization": "MLX-AFFINE8-G32",
+      "recipe": "glm-47-flash-mlx-affine8-g32",
+      "lane": "candle-cpu",
+      "tags": [
+        "glm-47-flash-checkpoint",
+        "deepseek-v3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/GLM-4.7-Flash-Derestricted-8bit-gs32",
+          "revision": "01fd16abd77ed4c28a2d0217ff6166ba04440376",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
       "id": "glm-47-flash-gguf-ggml-org-q4-k",
       "family": "glm4_moe_lite",
       "profile": "glm-47-flash-mla-moe-gguf",
@@ -27657,71 +27912,8 @@
     {
       "id": "glm-47-flash-converted-safetensors",
       "family": "glm4_moe_lite",
-      "reason": "The MLX conversions store absorbed query and value projections and stacked switch experts, omitting the declared MTP weights. The Unsloth FP8 Dynamic and NVFP4 publications use compressed-tensors channel FP8 and NVFP4 source layouts.",
+      "reason": "Unsloth FP8 Dynamic and NVFP4 use compressed-tensors channel FP8 and NVFP4 source layouts.",
       "sources": [
-        {
-          "publisher": "mlx-community",
-          "repository": "mlx-community/GLM-4.7-Flash-4bit-mxfp4",
-          "revision": "ab7e419fd43c654847ea2eb81bac644be7928441",
-          "files": [
-            "config.json",
-            "model.safetensors.index.json"
-          ]
-        },
-        {
-          "publisher": "mlx-community",
-          "repository": "mlx-community/GLM-4.7-Flash-4bit",
-          "revision": "1454cffb1a21737e162f508e5bc70be9def89276",
-          "files": [
-            "config.json",
-            "model.safetensors.index.json"
-          ]
-        },
-        {
-          "publisher": "mlx-community",
-          "repository": "mlx-community/GLM-4.7-Flash-5bit",
-          "revision": "4b35cbe614a5693f0d8978de8718efdbf06d5706",
-          "files": [
-            "config.json",
-            "model.safetensors.index.json"
-          ]
-        },
-        {
-          "publisher": "mlx-community",
-          "repository": "mlx-community/GLM-4.7-Flash-6bit",
-          "revision": "6a4b4e620a3a7c7759227d8905cf8293ab28bc54",
-          "files": [
-            "config.json",
-            "model.safetensors.index.json"
-          ]
-        },
-        {
-          "publisher": "mlx-community",
-          "repository": "mlx-community/GLM-4.7-Flash-8bit-mxfp8",
-          "revision": "f06276a8a377ca2f7e862eb4d5cb5a25da5a1077",
-          "files": [
-            "config.json",
-            "model.safetensors.index.json"
-          ]
-        },
-        {
-          "publisher": "mlx-community",
-          "repository": "mlx-community/GLM-4.7-Flash-8bit",
-          "revision": "b3a202c6df57f7297fb351486938952352dcd25a",
-          "files": [
-            "config.json",
-            "model.safetensors.index.json"
-          ]
-        },
-        {
-          "publisher": "mlx-community",
-          "repository": "mlx-community/GLM-4.7-Flash-bf16",
-          "revision": "8a41c558f63134c7d08f58f9c91b83183d214763",
-          "files": [
-            "config.json",
-            "model.safetensors.index.json"
-          ]
-        },
         {
           "publisher": "unsloth",
           "repository": "unsloth/GLM-4.7-Flash-FP8-Dynamic",
