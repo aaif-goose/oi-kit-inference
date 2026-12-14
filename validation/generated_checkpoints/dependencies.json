@@ -470,7 +470,8 @@
     {
       "path": "oi-kit-inference-architectures/src/llama/checkpoint.rs",
       "tags": [
-        "llama-checkpoint"
+        "llama-checkpoint",
+        "nemotron-labs-diffusion-checkpoint"
       ]
     },
     {
@@ -483,7 +484,8 @@
     {
       "prefix": "oi-kit-inference-architectures/src/qwen/vl/",
       "tags": [
-        "qwen-vision"
+        "qwen-vision",
+        "qwen4-exp-checkpoint"
       ]
     },
     {
@@ -607,11 +609,12 @@
       ]
     },
     {
+      "prefix": "oi-kit-inference-architectures/src/muse/",
       "tags": [
         "muse-checkpoint",
-        "gemma4-assistant"
-      ],
-      "prefix": "oi-kit-inference-architectures/src/muse/"
+        "gemma4-assistant",
+        "dflash2-text-commit-rollback"
+      ]
     },
     {
       "path": "oi-kit-inference-architectures/src/kimi_linear/checkpoint.rs",
