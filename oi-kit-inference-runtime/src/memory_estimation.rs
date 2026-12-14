@@ -895,6 +895,15 @@ fn full_chunk_frontiers(
             if keys <= facts.score_tile_elements / chunk {
                 until = facts.score_tile_elements / chunk;
             }
+            // Within a fixed tile schedule, the selected score-storage rule
+            // can still change at either inclusive kernel limit.
+            if let Some(kernel) = full.selection.and_then(|rules| rules.ordered_f32_prefill) {
+                if keys < kernel.min_keys {
+                    until = until.min(kernel.min_keys - 1);
+                } else if keys <= kernel.max_keys {
+                    until = until.min(kernel.max_keys);
+                }
+            }
             let end = restored + (until.min(last_tiled) - restored) / chunk * chunk;
             ends.insert(end);
             if last_tiled - end < chunk {

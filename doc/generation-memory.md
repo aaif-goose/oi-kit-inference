@@ -771,8 +771,12 @@ For full-key calls the forecast charges four shared K/V layouts per invocation.
 When the backend declares that preparation preserves the physical K/V heads,
 ordinary grouped-query attention sizes those layouts by the K/V head count.
 Without that fact it allows the expanded query width. The forecast also covers
-at most 32 live score tiles at 32 bytes per element (including a possible sink
-column) and two whole-query output payloads for completed tiles and concatenation. Mixed-width execution allows at least four
+at most 32 live score tiles. The generic allowance is 32 bytes per element,
+including a possible sink column. For plain-token ordered F32 prefill from
+128 through 4,096 keys, Metal computes scores and probabilities in threadgroup
+memory. The forecast covers dispatch arguments, contiguous query tiles and
+full visibility backing through the kernel call. The two whole-query output
+payloads include completed tiles and their joined result. Mixed-width execution allows at least four
 bytes per scalar for K/V and output. Selection retains these native facts for
 cold inspection and cached-selection validation. Runtime composes them with
 ordinary attention geometry instead of adding another whole-score-matrix fallback.

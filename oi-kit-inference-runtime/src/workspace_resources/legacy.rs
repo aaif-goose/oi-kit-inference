@@ -249,7 +249,7 @@ fn aggregate_envelope(
                         heads: g.query_heads,
                         expanded_width: g.query_width,
                         operand_type: None,
-                        bf16_score_compatible: true,
+                        plain_scores: true,
                         physical_kv_width: None,
                         queries: query,
                         keys: positions,

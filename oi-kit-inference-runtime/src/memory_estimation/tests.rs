@@ -1521,12 +1521,13 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
     full.max_key_positions = 256;
     full.wider_score_tile_elements = Some(256);
     full.selection = Some(oi_kit_inference_core::attention::QueryTileSelection {
+        ordered_f32_prefill: None,
         wide_bf16_max_keys: 48,
     });
     // The same state width can feed ordered F32 or compatible BF16 scores.
     // At 32 keys BF16 retains all 24 queries while the ordered batch settles.
-    let prefill_workspace = |dtype, keys| {
-        let mut candidate = chunked.clone();
+    let prefill_workspace = |request: &GenerationMemoryRequest, dtype, keys| {
+        let mut candidate = request.clone();
         let topology = candidate.domains[0].executions[0]
             .execution_topology
             .as_mut()
@@ -1548,14 +1549,43 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         .unwrap()
     };
     use oi_kit_inference_core::checkpoint::TensorDtype;
-    let bf16 = prefill_workspace(Some(TensorDtype::Bf16), 32);
-    assert!(prefill_workspace(Some(TensorDtype::F32), 32) < bf16);
-    assert_eq!(prefill_workspace(None, 32), bf16);
+    let bf16 = prefill_workspace(&chunked, Some(TensorDtype::Bf16), 32);
+    assert!(prefill_workspace(&chunked, Some(TensorDtype::F32), 32) < bf16);
+    assert_eq!(prefill_workspace(&chunked, None, 32), bf16);
     // Beyond the BF16 limit both modes at 64 keys permit eight live rows.
     assert_eq!(
-        prefill_workspace(Some(TensorDtype::Bf16), 64),
-        prefill_workspace(Some(TensorDtype::F32), 64)
+        prefill_workspace(&chunked, Some(TensorDtype::Bf16), 64),
+        prefill_workspace(&chunked, Some(TensorDtype::F32), 64)
     );
+    let mut selected = chunked.clone();
+    let rules = selected.domains[0].executions[0]
+        .input_score_attention_mechanism
+        .as_mut()
+        .unwrap()
+        .full_key_tiles
+        .as_mut()
+        .unwrap()
+        .selection
+        .as_mut()
+        .unwrap();
+    rules.ordered_f32_prefill = Some(oi_kit_inference_core::attention::PrefillScoreWorkspace {
+        min_keys: 25,
+        max_keys: 48,
+        score_bytes: 0,
+        row_bytes: 28,
+    });
+    let ordered = Some(TensorDtype::F32);
+    assert!(
+        prefill_workspace(&selected, ordered.clone(), 32)
+            < prefill_workspace(&chunked, ordered.clone(), 32)
+    );
+    for keys in [24, 49] {
+        assert_eq!(
+            prefill_workspace(&selected, ordered.clone(), keys),
+            prefill_workspace(&chunked, ordered.clone(), keys)
+        );
+    }
+    assert_eq!(prefill_workspace(&selected, None, 32), bf16);
     let observed = estimate_generation_memory(&chunked).unwrap().domains[0]
         .generation_peak
         .upper_bytes;
