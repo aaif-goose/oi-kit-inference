@@ -322,6 +322,10 @@ pub struct TextLayerTopology {
 /// Whole-canvas operations retained alongside an ordinary shared text stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IterativeWorkspaceTopology {
+    /// Each mixer reads the corresponding state layer's retained prefix plus
+    /// its current query rows, including during authoritative context updates.
+    #[serde(default)]
+    pub uses_retained_layer_windows: bool,
     /// Canvas rows evaluated together, independently of committed output count.
     pub query_rows: u64,
     /// Feedback projections applied before the residual stack.

@@ -183,7 +183,9 @@ pub struct InputScoreAttentionWorkspace {
     pub mechanism: Option<InputScoreAttentionMechanism>,
 }
 
-pub use oi_kit_inference_core::attention::{FullKeyAttentionTiles, InputScoreAttentionMechanism};
+pub use oi_kit_inference_core::attention::{
+    FullKeyAttentionTiles, InputScoreAttentionMechanism, KeyBlockAttentionTiles,
+};
 
 /// Selected attention implementation's workspace behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

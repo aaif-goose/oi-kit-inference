@@ -292,6 +292,10 @@ fn assert_parity(local: ModelInspectionOutcome, remote: ModelInspectionOutcome) 
 }
 #[test]
 fn supplied_safetensors_headers_match_local_forecasts_without_files() {
+    // With several equal-sized layers, a resident loader can stage the active
+    // group without keeping a second checkpoint-sized host allocation.
+    let mut layered = config();
+    layered["num_hidden_layers"] = serde_json::json!(8);
     for split in [false, true] {
         for layers in [
             LayerWeightResidency::FullyResident,
@@ -300,7 +304,7 @@ fn supplied_safetensors_headers_match_local_forecasts_without_files() {
                 DenseDiskStreamLoadOptions::new(1 << 20, 1 << 20, 2, 1).unwrap(),
             ),
         ] {
-            let (root, metadata) = safetensors_fixture(split);
+            let (root, metadata) = safetensors_fixture_with_config(split, layered.clone());
             let request = NormalizedLoadRequest::default()
                 .with_weight_residency(WeightResidency::with_layers(layers));
             let local = oi_kit_inference_architectures::inspect_model(
@@ -340,6 +344,16 @@ fn supplied_safetensors_headers_match_local_forecasts_without_files() {
                     .iter()
                     .find(|d| d.domain == pool)
                     .unwrap();
+                if pool == MemoryDomain::Host && layers.is_fully_resident() {
+                    let stored = remote
+                        .report()
+                        .resources
+                        .stored_tensor_bytes
+                        .value()
+                        .unwrap();
+                    let host_peak = domain.loading_peak.upper_bytes.unwrap();
+                    assert!(host_peak > 0 && host_peak < *stored);
+                }
                 assert_eq!(
                     domain.staging.upper_bytes,
                     Some(staging),

@@ -232,8 +232,8 @@ pub struct InputScoreAttentionMechanism {
     pub score_tile_elements: u64,
     /// Maximum query rows for complete-key score tiling.
     pub max_query_rows: u64,
-    /// Fallback expanded K/V and contiguous projection copies per query tile,
-    /// used when `full_key_tiles` is absent or does not cover the key length.
+    /// Expanded K/V and projection layouts per live key-block group, or per
+    /// query tile when the backend declares no layout sharing or group limit.
     pub key_value_copies: u64,
     /// Working bytes per score element, including precision conversions.
     pub score_bytes: u64,
@@ -257,9 +257,12 @@ impl InputScoreAttentionMechanism {
 }
 
 /// Native retention contract for tiles that each attend to the entire key row.
-/// Beyond this contract's key limit, the mechanism's legacy allowances apply.
+/// Beyond this limit, block facts apply when declared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FullKeyAttentionTiles {
+    /// Optional synchronous scan contract for longer input-score invocations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_blocks: Option<KeyBlockAttentionTiles>,
     /// Largest key row covered by shared preparation and bounded evaluation.
     pub max_key_positions: u64,
     /// Optional score-element bound for a wider full-key tile. The ordinary
@@ -280,4 +283,17 @@ pub struct FullKeyAttentionTiles {
     /// Absent legacy facts do not establish an upstream release boundary.
     #[serde(default)]
     pub evaluates_input_dependencies: bool,
+}
+
+/// Synchronous key-block scan above the full-key limit. A completed group releases
+/// its score and layout graphs. Finishing a query tile may still return a lazy
+/// reduction over its complete accumulator backing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyBlockAttentionTiles {
+    /// Maximum sum of query rows times key positions across one live group,
+    /// including broadcast K/V layouts and short final groups.
+    pub max_live_row_keys: u64,
+    /// Retained accumulator roots, lazy reductions, cast and joined output,
+    /// in bytes per output element across all completed query tiles.
+    pub retained_output_bytes_per_element: u64,
 }

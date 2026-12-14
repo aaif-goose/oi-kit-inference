@@ -248,7 +248,8 @@ fn aggregate_envelope(
                         arithmetic: AttentionArithmetic::InputScores,
                     },
                     scalar_bytes,
-                )?;
+                )?
+                .total;
                 extra.upper_bytes = extra
                     .upper_bytes
                     .map(|bytes| mul(bytes, live))

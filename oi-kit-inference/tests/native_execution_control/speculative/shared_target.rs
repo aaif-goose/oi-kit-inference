@@ -337,12 +337,7 @@ pub(crate) fn exercise(
     rows
 }
 
-#[test]
-#[cfg_attr(
-    feature = "metal",
-    ignore = "run explicitly with an accessible Metal device"
-)]
-fn diffusion_gemma_reads_resident_and_paged_history() {
+fn diffusion_fixture() -> Fixture {
     let root = fixture(false);
     let config = serde_json::json!({"model_type":"diffusion_gemma","canvas_length":3,
         "text_config":{"model_type":"diffusion_gemma_text", "hidden_size":32,
@@ -358,6 +353,68 @@ fn diffusion_gemma_reads_resident_and_paged_history() {
     let resolved =
         oi_kit_inference_architectures::configuration::resolve_model_config(&config).unwrap();
     write_tensor_plan(&root.0, resolved.architecture.checkpoint());
+    root
+}
+
+#[test]
+#[cfg_attr(
+    feature = "metal",
+    ignore = "run explicitly with accessible Metal initialization"
+)]
+fn refinement_plain_text_prefix_chunks_preserve_committed_tokens() {
+    let root = diffusion_fixture();
+    let plan = ExecutionPlan::fully_resident(
+        oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap(),
+    );
+    let (mut model, _) =
+        LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &root.0, &plan, None)
+            .unwrap()
+            .into_parts();
+    let chat = model
+        .prepare_chat(ChatTemplateRequest {
+            messages: vec![serde_json::json!({"role":"user","content":"hello"})],
+            add_generation_prompt: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut run = |prefill| {
+        model.reset().unwrap();
+        model
+            .session()
+            .generate(GenerationRequest {
+                input: PreparedChatInput::token_ids(&chat, vec![1, 4, 2, 7, 5, 8, 1, 6, 9]),
+                settings: PreparedChatGenerationSettings {
+                    prefill,
+                    seed: 17,
+                    overrides: GenerationConfigOverrides {
+                        max_new_tokens: Some(5),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                output_mode: OutputMode::Text,
+                control_handle: None,
+                caller_stop_sequences: &[],
+                cancellation: Default::default(),
+                on_event: |_| {},
+            })
+            .unwrap()
+    };
+    let expected = run(PrefillChunkPolicy::Unchunked);
+    let actual = run(PrefillChunkPolicy::Bounded(
+        std::num::NonZeroUsize::new(3).unwrap(),
+    ));
+    assert_eq!(actual.stats().prefill_chunk_tokens, Some(3));
+    assert_eq!(actual.token_ids(), expected.token_ids());
+}
+
+#[test]
+#[cfg_attr(
+    feature = "metal",
+    ignore = "run explicitly with an accessible Metal device"
+)]
+fn diffusion_gemma_reads_resident_and_paged_history() {
+    let root = diffusion_fixture();
     use oi_kit_inference_runtime::speculative::conformance;
     for (backend, device) in [
         ("mlx", "cpu:0"),
