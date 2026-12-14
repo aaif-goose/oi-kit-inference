@@ -276,6 +276,12 @@ pub struct WorkspaceOverlap {
     /// Upper number of equivalent one-layer linear workspaces, at least one.
     /// Absent when backend overlap is not known. The lower end is one copy.
     pub upper_live_copies: Option<u64>,
+    /// Percentage of live layer activation capacity reserved for unmodeled scratch.
+    /// When present, ordinary topology charges this with the allocation's lifetime
+    /// instead of adding extra copies of the largest layer. Aggregate envelopes
+    /// and conversion bounds continue to use `upper_live_copies`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_layer_scratch_percent: Option<NonZeroU8>,
     /// Selected mechanism fact or empirical calibration assumption.
     pub detail: String,
 }
@@ -286,6 +292,7 @@ impl WorkspaceOverlap {
     pub fn single_layer() -> Self {
         Self {
             upper_live_copies: Some(1),
+            live_layer_scratch_percent: None,
             detail: "one live layer workspace".into(),
         }
     }
@@ -294,6 +301,7 @@ impl WorkspaceOverlap {
     pub fn unknown() -> Self {
         Self {
             upper_live_copies: None,
+            live_layer_scratch_percent: None,
             detail: "backend intermediate retention is unavailable".into(),
         }
     }

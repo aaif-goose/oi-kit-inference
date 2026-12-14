@@ -222,6 +222,7 @@ impl<M: PreparationMechanismProvider>
         } else {
             WorkspaceOverlap {
                 upper_live_copies: Some(visits.max(1)),
+                live_layer_scratch_percent: None,
                 detail: "automatic planning allows all decoder visit workspaces to overlap".into(),
             }
         };

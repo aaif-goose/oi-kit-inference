@@ -151,7 +151,8 @@ impl ForecastCalibration {
                 } else {
                     self.workspace_overlap.clone().unwrap_or_else(|| WorkspaceOverlap {
                         upper_live_copies: Some(upper),
-                        detail: "forecast calibration v1: one activation set per selected invocation layer plus 25% scratch; calibrated on SmolLM-135M Metal original/4-bit and dense LFM2.5-1.2B Metal BF16, not a universal bound".into(),
+                        live_layer_scratch_percent: NonZeroU8::new(25),
+                        detail: "forecast calibration: one activation set per selected invocation layer, with 25% scratch on live layer capacity; aggregate and conversion envelopes use equivalent layer copies; planning allowance calibrated on SmolLM-135M and LFM2.5-1.2B Metal".into(),
                     })
                 };
             }

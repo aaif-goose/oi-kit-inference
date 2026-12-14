@@ -155,6 +155,7 @@ impl GenerationMemoryOptions {
             attention: AttentionWorkspace::Unknown,
             workspace_overlap: WorkspaceOverlap {
                 upper_live_copies: None,
+                live_layer_scratch_percent: None,
                 detail: "backend lazy activation overlap has not been calibrated".into(),
             },
             cache_update: CacheUpdateWorkspace::Unknown,

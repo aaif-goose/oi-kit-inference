@@ -408,6 +408,7 @@ fn selected_graph_overlap_scales_linear_intermediates_only() {
     let baseline = estimate_generation_memory(&request).unwrap();
     request.domains[0].executions[0].workspace_overlap = WorkspaceOverlap {
         upper_live_copies: Some(3),
+        live_layer_scratch_percent: None,
         detail: "three equivalent layer workspaces from a backend calibration".into(),
     };
     let estimate = estimate_generation_memory(&request).unwrap();
@@ -1577,8 +1578,8 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         routed(8192) - routed(4096)
     };
     assert!(route_growth(&lazy) > 2 * route_growth(&e));
-    // Completed outputs from all six layers survive the frontiers; the two
-    // extra calibrated layer sets also retain their output allowance.
+    // All six layers retain the extra output backing through the frontiers,
+    // with the default 25% capacity margin over those live bytes.
     let mut more_outputs = e.clone();
     more_outputs
         .input_score_attention_mechanism
@@ -1595,7 +1596,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         .unwrap();
     assert_eq!(
         retained - original,
-        8 * 32 * 16 * u64::from(r.scalar_bytes.get())
+        6 * 32 * 16 * u64::from(r.scalar_bytes.get()) * 5 / 4
     );
     // Native completion does not remove conversion or state allowances.
     let bounded = workspace(&e, &r, 32, 16, 1000).unwrap();

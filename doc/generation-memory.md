@@ -722,8 +722,10 @@ The shared runtime evaluator describes projection outputs, normalization and
 residual intermediates, attention, gated convolution, dense or packed routed
 feed-forward work, output softcapping, logits, sampling, cache replacement and
 pending parameter conversions. It composes these resources through explicit
-layer evaluation lifetimes. The default retains one set per layer plus 25%
-overlap, rounded upward; an explicit smaller overlap releases older layer sets.
+layer evaluation lifetimes. For ordinary layer topology, the default reserves
+25% extra capacity for live layer activations. It releases that capacity with
+each allocation. Explicit copy-count policies and forecasts with aggregate
+layer geometry use equivalent layer sets to bound overlap.
 The lower end is a proven individual output allocation, rather than an assertion
 that all layer temporaries coexist. The upper end remains a labeled planning
 allowance, including scratch and promotion, not a native allocator guarantee.
@@ -1519,9 +1521,9 @@ selection can still supply views, so their backing remains in the retained set.
 The estimator releases the completed attention invocation's score/layout workspace separately
 from its retained outputs. It deliberately keeps residual, normalization, mixer,
 final feed-forward and completed attention outputs, plus convolution inputs and
-padded backing potentially held by history views. The additional 25% layer-workspace
-calibration applies to storage that can survive evaluation. Global
-parameter-conversion and cache allowances overlap interior peaks. This remains a conservative planning
+padded backing potentially held by history views. After evaluation, only live
+layer activations carry the additional scratch capacity. Global parameter
+conversion and cache allowances also overlap interior peaks. This remains a conservative planning
 upper end, not an exact allocation schedule or process-memory prediction.
 
 Serialized full-key facts without an evaluation declaration default to no upstream

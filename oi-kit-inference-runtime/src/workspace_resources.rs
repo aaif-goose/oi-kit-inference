@@ -378,6 +378,10 @@ fn describe_topology_workspace(
             global.clone(),
         )?;
     }
+    let live_scratch = execution
+        .workspace_overlap
+        .live_layer_scratch_percent
+        .filter(|_| !topology.eager_layer_workspace && copies.is_some());
     let mut max_layer = 0u64;
     let mut attention_scratch = MemoryBytes::exact(0);
     let mut transient_pending = BTreeSet::new();
@@ -1055,22 +1059,28 @@ fn describe_topology_workspace(
                 ])?,
             )?;
         }
-        let mut layer_upper = 0;
-        for event in &schedule.plan.events[layer_start..] {
-            if let ResourceLifetimeEvent::Acquire(description) = event {
-                for allocation in &description.resources.allocations {
-                    if let ResourceSize::Fixed { extent } = &allocation.size {
-                        layer_upper = add(layer_upper, extent.capacity.upper_bytes.unwrap_or(0))?;
+        let events = &mut schedule.plan.events[layer_start..];
+        if let Some(percent) = live_scratch {
+            reserve_live_layer_scratch(events, &hold, &transient, percent)?;
+        } else if copies.is_some_and(|count| count > layers) {
+            let mut layer_upper = 0u64;
+            for event in events {
+                if let ResourceLifetimeEvent::Acquire(description) = event {
+                    for allocation in &description.resources.allocations {
+                        if let ResourceSize::Fixed { extent } = &allocation.size {
+                            layer_upper =
+                                add(layer_upper, extent.capacity.upper_bytes.unwrap_or(0))?;
+                        }
                     }
                 }
             }
+            // Synchronously evaluated scratch cannot occupy extra layer sets.
+            max_layer = max_layer.max(layer_upper - completed_scratch);
         }
-        // Synchronously evaluated scratch cannot be retained in additional lazy layer sets.
-        max_layer = max_layer.max(layer_upper - completed_scratch);
     }
     // Extra equivalent layer sets are explicit calibration, not invented copies
     // of parameter/state storage. Missing graph retention remains unbounded.
-    if copies.is_none() || copies.is_some_and(|copies| copies > layers) {
+    if live_scratch.is_none() && copies.is_none_or(|copies| copies > layers) {
         schedule.global_allocation(
             "additional-lazy-overlap",
             MemoryBytes {
@@ -1181,6 +1191,43 @@ fn describe_topology_workspace(
         global,
     )?;
     Ok(schedule.plan)
+}
+
+/// Attach opaque native scratch capacity to the same lifetime as the activation
+/// that requires it. Request-global reservations and completed kernel workspace
+/// already have separate allowances. Logical tensor payloads stay exact.
+fn reserve_live_layer_scratch(
+    events: &mut [ResourceLifetimeEvent],
+    retained: &ResourceLifetime,
+    pending: &ResourceLifetime,
+    percent: std::num::NonZeroU8,
+) -> Result<(), CapabilityError> {
+    for event in events {
+        let ResourceLifetimeEvent::Acquire(description) = event else {
+            continue;
+        };
+        for allocation in &mut description.resources.allocations {
+            let holds = &description.lifetimes[&allocation.identity];
+            if !(holds.contains(retained) || holds.contains(pending)) {
+                continue;
+            }
+            let ResourceSize::Fixed { extent } = &mut allocation.size else {
+                continue;
+            };
+            let capacity = &mut extent.capacity;
+            if let Some(bytes) = capacity.upper_bytes {
+                let extra = (u128::from(bytes) * u128::from(percent.get())).div_ceil(100);
+                capacity.upper_bytes =
+                    Some(u64::try_from(u128::from(bytes) + extra).map_err(|_| {
+                        CapabilityError::ArithmeticOverflow {
+                            operation: "live layer scratch capacity",
+                        }
+                    })?);
+                capacity.detail = format!("{} plus {percent}% live layer scratch", capacity.detail);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn workspace(
