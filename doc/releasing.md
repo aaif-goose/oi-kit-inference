@@ -16,15 +16,37 @@ use the next patch. Leave unchanged crates at their published version and
 start new crates at `0.1.0`. A binary-only crate can take a patch for internal
 dependency updates when its command-line interface remains compatible.
 
-In the release PR, give the published version, proposed version and compatibility
-reason for each crate. Compare the packaged sources and effective manifest,
+## Required compatibility review
+
+Use both automated checks and independent manual review before finalizing
+versions. For each changed public library, including changes to inherited
+requirements, run against its latest crates.io version. Use a hypothetical
+patch so an already bumped version cannot hide breaking changes.
+
+```bash
+# Install once if missing
+cargo install cargo-semver-checks --locked
+cargo semver-checks -p "$PACKAGE" --baseline-version "$PUBLISHED_VERSION" --release-type patch
+```
+
+Choose feature sets that cover the affected APIs. Use `--default-features`
+or `--only-explicit-features --features ...` for incompatible optional backends.
+Resolve setup and build failures and rerun the check. New crates have no
+baseline and binary-only crates have no library API to check. Review both
+manually, along with any feature or target combinations the tool cannot cover.
+
+Manually review every public crate, including those that pass automated checks.
+Compare the packaged sources and effective manifest,
 including inherited workspace dependencies, features and minimum Rust version.
 Review public signatures, trait bounds, re-exports, CLI defaults and observable
 behavior. A breaking dependency upgrade propagates to a consumer that exposes
 the changed types. A private implementation dependency can remain a compatible
-update. Cargo SemVer checks supply evidence for the feature sets they cover.
-For skipped checks, review the affected public surface directly. Record the
-change and any migration in the package changelog before merging.
+update.
+
+Reconcile automated findings with the manual review. In the release PR, give
+each crate's published and proposed versions, compatibility rationale, checked
+feature sets, results and any coverage gaps. Explain any dismissed findings.
+Record the change and any migration in the package changelog before merging.
 
 ## Git lineage notices
 
