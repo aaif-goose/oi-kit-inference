@@ -618,6 +618,8 @@ python /opt/oi-kit-inference/validation/run_prompt_matrix.py \
   --output-root /artifacts/oi-kit-inference-cuda-pilot/<matrix-id>
 ```
 
-Pass `--prompt-id <id>` repeatedly to select a subset. The matrix writes an
+Pass `--prompt-id <id>` repeatedly to select a nonempty subset of unique prompts.
+The matrix checks the case, prompt and invocation ID on each pilot summary
+and requires its exit code, final status and comparison to agree. It writes an
 incremental `prompt-matrix-summary.json` and exits `0` when every comparison
 passes, `1` for threshold failures, or `2` for execution errors.
