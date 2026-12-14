@@ -32,7 +32,7 @@ use std::{
     },
 };
 
-use oi_kit_inference_checkpoint::{recipe::EncodedRecipeRead, store::CheckpointSource, GgmlType};
+use oi_kit_inference_checkpoint::{recipe::EncodedRecipeRead, store::CheckpointSource};
 use oi_kit_inference_core::{
     checkpoint_mechanisms::{ParameterReadInput, ParameterReadScope},
     residency::{
@@ -55,8 +55,8 @@ use oi_kit_inference_nn::{ParameterStorageLayout, Tensor};
 use saferocm::{Array, DType, PinnedBuffer};
 
 use crate::{
-    checkpoint::host_import, device::lock, retirement, RocmCompletion, RocmContext,
-    RocmNeuralBackend, RocmParameterReadError, RocmTensor,
+    checkpoint::host_import, device::lock, retirement, tensor::Encoding, RocmCompletion,
+    RocmContext, RocmNeuralBackend, RocmParameterReadError, RocmTensor,
 };
 
 mod binding;
@@ -81,7 +81,7 @@ pub struct RocmHostTensor {
     bytes: Arc<PinnedBuffer>,
     dtype: DType,
     shape: Arc<[i32]>,
-    blocks: Option<GgmlType>,
+    encoding: Option<Encoding>,
 }
 
 impl std::fmt::Debug for RocmHostTensor {
@@ -90,7 +90,7 @@ impl std::fmt::Debug for RocmHostTensor {
             .field("dtype", &self.dtype)
             .field("shape", &self.shape)
             .field("bytes", &self.bytes.len())
-            .field("blocks", &self.blocks)
+            .field("encoding", &self.encoding)
             .finish()
     }
 }
@@ -125,8 +125,8 @@ impl RocmHostTensor {
             .copy_host_to_device(&self.bytes, 0, array.buffer(), 0, self.bytes.len())
             .map_err(fail)?;
         let tensor = RocmTensor::from_array(array)?;
-        Ok(match self.blocks {
-            Some(format) => tensor.with_blocks(format),
+        Ok(match self.encoding {
+            Some(encoding) => tensor.with_encoding(encoding),
             None => tensor,
         })
     }
@@ -857,9 +857,11 @@ impl ParameterReadScope for RocmWeightRead<'_> {
 impl RocmWeightRead<'_> {
     /// The payload `binding` must have: its encoded bytes, `None` for
     /// blocks that are not whole blocks of a format kept packed.
-    fn expected_payload(binding: &WeightBinding, blocks: Option<GgmlType>) -> Option<u64> {
-        match blocks {
-            Some(format) => crate::quantized::held_bytes(format, binding.expected_bytes()),
+    fn expected_payload(binding: &WeightBinding, encoding: Option<Encoding>) -> Option<u64> {
+        match encoding {
+            Some(Encoding::Gguf(format)) => {
+                crate::quantized::held_bytes(format, binding.expected_bytes())
+            }
             None => Some(binding.expected_bytes()),
         }
     }
@@ -912,7 +914,7 @@ impl RocmWeightRead<'_> {
             dtype: array.dtype(),
             // The copied array's shape: `[rows, row bytes]` for packed blocks.
             shape: dense.shape().into(),
-            blocks: tensor.blocks(),
+            encoding: tensor.encoding(),
         })
     }
 }
@@ -953,7 +955,7 @@ impl ResidencyCopyScope for RocmWeightRead<'_> {
                     bytes: Arc::new(host.bytes),
                     dtype: host.dtype,
                     shape: host.shape.into(),
-                    blocks: host.blocks,
+                    encoding: host.encoding,
                 })
             }
             // host path: recipes are evaluated on the device and read back,
@@ -1006,7 +1008,7 @@ impl ResidencyCopyScope for RocmWeightRead<'_> {
                     format!("binding {:?} is missing", binding.name()),
                 )
             })?;
-            if Some(value.bytes()) != Self::expected_payload(binding, value.blocks) {
+            if Some(value.bytes()) != Self::expected_payload(binding, value.encoding) {
                 return Err(extent(
                     request.id,
                     format!(
@@ -1060,12 +1062,12 @@ impl ResidencyCopyScope for RocmWeightRead<'_> {
                 )
             })?;
             let compact = value.compact(&self.context)?;
-            *value = match value.blocks() {
-                Some(format) => compact.with_blocks(format),
+            *value = match value.encoding() {
+                Some(encoding) => compact.with_encoding(encoding),
                 None => compact,
             };
             let payload = value.array().element_count() as u64 * value.dtype().size() as u64;
-            if Some(payload) != Self::expected_payload(binding, value.blocks()) {
+            if Some(payload) != Self::expected_payload(binding, value.encoding()) {
                 return Err(extent(
                     request.id,
                     format!(

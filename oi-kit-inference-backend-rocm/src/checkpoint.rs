@@ -46,7 +46,7 @@ use saferocm::{Array, BinaryOp, DType, Scalar};
 use crate::{
     error::{invalid, unsupported},
     quantized::{decodes, load_blocks, refuse_blocks},
-    tensor::{dims, native, wrap},
+    tensor::{dims, native, wrap, Encoding},
     RocmContext, RocmNeuralBackend, RocmTensor,
 };
 
@@ -149,7 +149,7 @@ pub(crate) struct HostParameter {
     pub(crate) bytes: saferocm::PinnedBuffer,
     pub(crate) dtype: DType,
     pub(crate) shape: Vec<i32>,
-    pub(crate) blocks: Option<GgmlType>,
+    pub(crate) encoding: Option<Encoding>,
 }
 
 /// Page-locked memory of `len` bytes on `context`'s device.
@@ -176,7 +176,7 @@ pub(crate) fn host_import(
             bytes,
             dtype,
             shape,
-            blocks: None,
+            encoding: None,
         })
     };
     let CheckpointLease::Gguf(lease) = lease else {
@@ -248,7 +248,7 @@ pub(crate) fn host_import(
                 bytes,
                 dtype: DType::U8,
                 shape,
-                blocks: Some(value.ggml_type),
+                encoding: Some(Encoding::Gguf(value.ggml_type)),
             })
         }
         _ => Err(unsupported(
@@ -840,11 +840,11 @@ impl CheckpointParameterBackend for RocmNeuralBackend {
     /// takes the packed blocks of that format and its logical shape. Any
     /// other slot takes a weight of its binding target.
     fn validate_bind(parameter: &RocmTensor, weight: &RocmTensor) -> Result<(), Error> {
-        if parameter.blocks().is_some() {
+        if parameter.encoding().is_some() {
             if parameter.shape() != weight.shape()
                 || !weight.is_packed()
                 || parameter.array().device().ordinal() != weight.array().device().ordinal()
-                || parameter.blocks() != weight.blocks()
+                || parameter.encoding() != weight.encoding()
             {
                 return Err(invalid(
                     "materialized weight differs from its binding target",
@@ -864,7 +864,7 @@ impl CheckpointParameterBackend for RocmNeuralBackend {
         if target.shape != shape
             || (target.dtype != dtype && !target.permitted_source_dtypes.contains(&dtype))
             || parameter.array().device().ordinal() != weight.array().device().ordinal()
-            || parameter.blocks() != weight.blocks()
+            || parameter.encoding() != weight.encoding()
         {
             return Err(invalid(
                 "materialized weight differs from its binding target",
