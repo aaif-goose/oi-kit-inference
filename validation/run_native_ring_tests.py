@@ -146,27 +146,40 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", default="mlx,distributed")
     parser.add_argument("--profile", default="test")
-    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--batch-size", nargs="?", const="", default=1)
     parser.add_argument("--executable", help="reuse an already built test executable")
-    parser.add_argument("--shard", type=int, default=0)
-    parser.add_argument("--shards", type=int, default=1)
+    parser.add_argument("--shard", nargs="?", const="", default=0)
+    parser.add_argument("--shards", nargs="?", const="", default=1)
     parser.add_argument("--filter", action="append", default=[])
-    parser.add_argument("--test-timeout", type=float, default=600)
-    parser.add_argument("--suite-timeout", type=float, default=1800)
+    parser.add_argument("--test-timeout", nargs="?", const="", default=600)
+    parser.add_argument("--suite-timeout", nargs="?", const="", default=1800)
     parser.add_argument("--results-dir", type=Path)
     parser.add_argument("--fail-fast", action="store_true")
     parser.add_argument("--export-executable", type=Path,
                         help="build only and copy the executable for isolated CI shards")
     args = parser.parse_args()
+    executable = args.executable
+    if executable:
+        executable = shutil.which(executable) or executable
+    try:
+        # Validate paths before cleanup, then invalidate before any fallible
+        # numeric checks, discovery or build. Export-only runs have no results.
+        if not args.export_executable:
+            invalidate_results(args.results_dir, executable)
+        args.batch_size = int(args.batch_size)
+        args.shard = int(args.shard)
+        args.shards = int(args.shards)
+        args.test_timeout = float(args.test_timeout)
+        args.suite_timeout = float(args.suite_timeout)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     if args.batch_size < 1:
         parser.error("--batch-size must be positive")
     if not 0 <= args.shard < args.shards:
         parser.error("--shard must be in [0, --shards)")
     if not all(math.isfinite(t) and t > 0 for t in (args.test_timeout, args.suite_timeout)):
         parser.error("timeouts must be positive")
-    executable = args.executable
     if not executable:
-        invalidate_results(args.results_dir, None)
         command = ["cargo", "test", "--locked", "-p", "oi-kit-inference", "--no-default-features", "--test", "native_ring",
                    "--no-run", "--timings", "--message-format=json", "--profile", args.profile]
         if args.features:

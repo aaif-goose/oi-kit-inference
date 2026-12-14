@@ -74,10 +74,10 @@ jobs:
           chmod +x ring-artifact/native-ring-tests
           python3 validation/run_native_ring_tests.py --executable "$PWD/ring-artifact/native-ring-tests" \
             --shard ${{ matrix.shard }} --shards 5 \
-            --test-timeout 600 --suite-timeout 1800 --results-dir target/ring-results
+            --test-timeout 600 --suite-timeout 1800 --results-dir "$RUNNER_TEMP/ring-results-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ring-results-${{ matrix.shard }}
-          path: target/ring-results
+          path: ${{ runner.temp }}/ring-results-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
           retention-days: 7
