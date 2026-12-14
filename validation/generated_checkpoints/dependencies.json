@@ -124,6 +124,10 @@
       "all": true
     },
     {
+      "path": "validation/generated_checkpoints/supervision.py",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-evaluation/src/checkpoint.rs",
       "all": true
     },

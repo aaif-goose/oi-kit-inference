@@ -7,61 +7,41 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import time
 
 from plan import ID, ROOT, resolve
+from supervision import Supervisor
 
 
 TERMINAL_FAILURE = b"\nGENERATED_CHECKPOINT_FAILED\n"
 RING_TOPOLOGY = "2x1x1"
 
 
-def await_case(process: subprocess.Popen, log: Path, deadline: float, timeout: int) -> str | None:
+def await_case(supervisor: Supervisor, process: subprocess.Popen, log: Path,
+               deadline: float, timeout: int, ring: bool) -> str | None:
     while True:
         remaining = deadline - time.monotonic()
         try:
-            status = process.wait(timeout=max(0, min(remaining, 1)))
+            status = supervisor.wait(process, remaining if ring else min(remaining, 1))
             return f"exit status {status}" if status else None
         except subprocess.TimeoutExpired:
-            pass
+            if time.monotonic() >= deadline:
+                return f"exceeded {timeout}s deadline"
+        # Ring failure markers belong to the launcher, which reaps its ranks.
+        if ring:
+            continue
         with log.open("rb") as reader:
             end = reader.seek(0, os.SEEK_END)
             reader.seek(max(0, end - 1024))
             failed = TERMINAL_FAILURE in reader.read()
         if failed:
-            process.kill()
             return "case reported failure and did not exit"
-        if remaining <= 0:
-            process.kill()
-            return f"exceeded {timeout}s deadline"
-
-
-def await_ring(process: subprocess.Popen, timeout: int) -> str | None:
-    # Ring runs serially on the main thread. Rank failure markers belong to
-    # the launcher, which normally reaps all of its children before exiting.
-    def terminate(signum, frame):
-        raise SystemExit(128 + signum)
-
-    previous = signal.signal(signal.SIGTERM, terminate)
-    try:
-        status = process.wait(timeout=timeout)
-        return f"exit status {status}" if status else None
-    except subprocess.TimeoutExpired:
-        return f"exceeded {timeout}s deadline"
-    finally:
-        try:
-            # A crash or interruption can bypass the launcher's destructors.
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        finally:
-            signal.signal(signal.SIGTERM, previous)
 
 
 def run_case(executable: Path, placement: list[str], case: dict, directory: Path, timeout: int,
-             *, ring: bool = False) -> dict:
+             *, supervisor: Supervisor, ring: bool = False) -> dict:
+    supervisor.check()
     started = time.monotonic()
     log = directory / (case["id"] + (".ring.log" if ring else ".log"))
     if ring:
@@ -73,17 +53,14 @@ def run_case(executable: Path, placement: list[str], case: dict, directory: Path
     error = None
     with log.open("wb") as stream:
         try:
-            with subprocess.Popen(
+            with supervisor.launch(
                 [executable, case["recipe"], "--family", case["family"],
                  "--format", case["format"], "--quantization", case["quantization"],
                  "--workload", case["workload"],
                  "--ring-eligible", str("ring-loopback" in case["tags"]).lower(), *placement],
-                cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, env=env, start_new_session=ring,
+                cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, env=env,
             ) as process:
-                if ring:
-                    error = await_ring(process, timeout)
-                else:
-                    error = await_case(process, log, started + timeout, timeout)
+                error = await_case(supervisor, process, log, started + timeout, timeout, ring)
         except OSError as exc:
             error = str(exc)
     return {
@@ -163,21 +140,31 @@ def main() -> int:
                 print(result["error"], flush=True)
                 print((args.results / result["log"]).read_text(errors="replace"), flush=True)
 
-        with ThreadPoolExecutor(max_workers=args.jobs) as workers:
-            futures = [
-                workers.submit(run_case, executable, placement, case, args.results, args.timeout)
-                for case in cases if not case.get("exclusive", False)
-            ]
-            for future in as_completed(futures):
-                report(future.result())
-        for case in cases:
-            if case.get("exclusive", False):
-                report(run_case(executable, placement, case, args.results, args.exclusive_timeout))
-        if args.ring_loopback:
+        supervisor = Supervisor()
+        with supervisor.listen():
+            workers = ThreadPoolExecutor(max_workers=args.jobs)
+            try:
+                futures = []
+                for case in cases:
+                    supervisor.check()
+                    if not case.get("exclusive", False):
+                        futures.append(workers.submit(
+                            run_case, executable, placement, case, args.results, args.timeout,
+                            supervisor=supervisor,
+                        ))
+                for future in as_completed(futures):
+                    report(future.result())
+            finally:
+                workers.shutdown(wait=True, cancel_futures=True)
             for case in cases:
-                if "ring-loopback" in case["tags"]:
+                if case.get("exclusive", False):
                     report(run_case(executable, placement, case, args.results,
-                                    args.exclusive_timeout, ring=True))
+                                    args.exclusive_timeout, supervisor=supervisor))
+            if args.ring_loopback:
+                for case in cases:
+                    if "ring-loopback" in case["tags"]:
+                        report(run_case(executable, placement, case, args.results,
+                                        args.exclusive_timeout, supervisor=supervisor, ring=True))
 
     order = {case["id"]: index for index, case in enumerate(cases)}
     results.sort(key=lambda result: order[result["id"]])

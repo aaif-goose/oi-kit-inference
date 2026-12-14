@@ -9,7 +9,6 @@ with the artifacts they require.
 import argparse
 import json
 import os
-import signal
 import shutil
 import time
 from pathlib import Path
@@ -17,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+
+from generated_checkpoints.supervision import Supervisor
 
 
 def test_names(listing: str) -> list[str]:
@@ -69,6 +70,7 @@ def run_batches(executable: str, batch_size: int, *,
         results_dir.mkdir(parents=True, exist_ok=True)
         (results_dir / "selected.json").write_text(json.dumps(names, indent=2))
         (results_dir / "results.json").write_text("[]\n")
+    supervisor = Supervisor()
     for start in range(0, len(names), batch_size):
         batch = names[start:start + batch_size]
         print(f"Ring tests {start + 1}–{start + len(batch)} / {len(names)}: "
@@ -84,32 +86,28 @@ def run_batches(executable: str, batch_size: int, *,
         command = [executable, "--test-threads=1", "--exact", "--nocapture", "--ignored", *batch]
         log_path = results_dir / f"{start:04d}.log" if results_dir else None
         output = log_path.open("w") if log_path else tempfile.TemporaryFile(mode="w+")
-        with output:
-            process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT, encoding="utf-8",
-                                       errors="replace", start_new_session=True)
-
+        with output, supervisor.listen():
             def relay():
                 for line in process.stdout:
                     output.write(line)
                     output.flush()
                     print(line, end="", flush=True)
 
-            reader = threading.Thread(target=relay)
-            reader.start()
+            reader = None
             try:
-                process.wait(timeout=min(test_timeout, remaining))
-            except subprocess.TimeoutExpired:
-                timed_out = True
+                with supervisor.launch(command, env=environment, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, encoding="utf-8",
+                                       errors="replace") as process:
+                    reader = threading.Thread(target=relay)
+                    reader.start()
+                    try:
+                        supervisor.wait(process, min(test_timeout, remaining))
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
             finally:
-                # Also reap worker descendants left by a panicking parent.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
-                reader.join()
-                process.stdout.close()
+                if reader is not None:
+                    reader.join()
+                    process.stdout.close()
         elapsed = time.monotonic() - began
         bad = timed_out or process.returncode != 0
         records.append(dict(tests=batch, seconds=round(elapsed, 3),
