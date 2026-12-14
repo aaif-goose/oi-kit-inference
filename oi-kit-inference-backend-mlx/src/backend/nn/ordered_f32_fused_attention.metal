@@ -10,19 +10,18 @@ uint first_output = (tile % tiles) * QUERY_TILE;
 uint first = min(first_output, rows - uint(QUERY_TILE));
 uint head_row = tile / tiles;
 uint head = head_row % heads, batch = head_row / heads;
-uint kv_row = batch * kv_heads + head / (heads / kv_heads);
+uint kv_head = head / (heads / kv_heads);
 size_t first_row = size_t(head_row) * rows + first;
 // Self-attention receives head and token views of the original projection.
 size_t query_base = ORDERED_SELF
     ? batch * query_strides[0] + head * query_strides[1] + first * query_strides[2]
     : first_row * width;
-size_t key_base = ORDERED_SELF
-    ? batch * keys_strides[0] + head * keys_strides[1]
-    : size_t(kv_row) * positions * width;
+// K/V may be prepared once for many tiles, or arrive as single-call views.
+size_t key_base = batch * keys_strides[0] + kv_head * keys_strides[1];
 size_t query_row_stride = ORDERED_SELF ? query_strides[2] : width;
 size_t query_col_stride = ORDERED_SELF ? query_strides[3] : 1;
-size_t key_row_stride = ORDERED_SELF ? keys_strides[2] : width;
-size_t key_col_stride = ORDERED_SELF ? keys_strides[3] : 1;
+size_t key_row_stride = keys_strides[2];
+size_t key_col_stride = keys_strides[3];
 auto read_query = [&](uint row, uint col) {
     return query[query_base + row * query_row_stride + col * query_col_stride];
 };
@@ -143,10 +142,8 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 
 uint value_lane = tid % VALUE_LANES;
 for (uint column = tid / VALUE_LANES; column < outputs; column += THREADS / VALUE_LANES) {
-    size_t value = ORDERED_SELF
-        ? batch * values_strides[0] + head * values_strides[1] + column * values_strides[2]
-        : (size_t(kv_row) * outputs + column) * positions;
-    size_t stride = ORDERED_SELF ? values_strides[3] : 1;
+    size_t value = batch * values_strides[0] + kv_head * values_strides[1] + column * values_strides[2];
+    size_t stride = values_strides[3];
     auto read_value = [&](uint i) { return values[value + uint(key_begin + int(i)) * stride]; };
     uint aligned = ORDERED_SELF ? span / VALUE_LANES * VALUE_LANES : span;
     float sums[QUERY_TILE] = {};

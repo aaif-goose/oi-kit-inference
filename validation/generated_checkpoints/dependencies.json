@@ -39,6 +39,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_f32_fused_attention.metal",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_f32.rs",
       "all": true
     },
