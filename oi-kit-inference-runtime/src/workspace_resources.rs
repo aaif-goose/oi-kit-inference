@@ -719,8 +719,18 @@ fn describe_topology_workspace(
                     if let (Some(upper), Some(retained)) =
                         (bytes.total.upper_bytes, bytes.retained_outputs)
                     {
-                        // Only the synchronous group scratch is released. Tile
-                        // outputs may still own their accumulator via lazy views.
+                        // The join is still lazy when the final tile batch settles.
+                        // Its inputs expire only at a subsequent downstream evaluation.
+                        let independent_join = input_score_type.is_some()
+                            && tile_facts.is_some_and(|facts| {
+                                query.saturating_mul(positions) > facts.score_tile_elements
+                                    && facts.full_key_tiles.is_some_and(|full| {
+                                        full.independent_output_above_rows
+                                            .is_some_and(|limit| query > u64::from(limit.get()))
+                                            && (positions <= full.max_key_positions
+                                                || full.key_blocks.is_some())
+                                    })
+                            });
                         schedule.allocation(
                             "completed-attention-outputs",
                             MemoryBytes::estimated(
@@ -728,7 +738,11 @@ fn describe_topology_workspace(
                                 retained,
                                 "completed tile backing and reductions beyond the charged output",
                             ),
-                            hold.clone(),
+                            if independent_join {
+                                transient.clone()
+                            } else {
+                                hold.clone()
+                            },
                         )?;
                         // Short full-key calls can stay lazy until the next
                         // synchronous layer consumes their output.
@@ -745,6 +759,9 @@ fn describe_topology_workspace(
                                 ResourceLifetime::Evaluation(invocation.clone()),
                             )?;
                             schedule.finish_invocation(invocation, &mut transient_pending);
+                            if independent_join {
+                                transient_pending.insert(index);
+                            }
                         } else {
                             schedule.allocation(
                                 "explicit-attention",

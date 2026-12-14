@@ -453,6 +453,13 @@ pub(crate) const INPUT_SCORE_WORKSPACE:
             preserves_key_value_heads: !cfg!(feature = "cuda"),
             shared_key_value_copies: 4,
             max_live_query_tiles: INPUT_SCORE_LIVE_TILE_BATCH as u64,
+            // Full-key tiles have at most 32 rows, batched key-block tiles at
+            // most 64. Metal concatenates two or more into a fresh buffer.
+            independent_output_above_rows: if cfg!(all(feature = "metal", not(feature = "cuda"))) {
+                std::num::NonZeroU32::new(INPUT_SCORE_BATCHED_KEY_QUERY_ROWS as u32)
+            } else {
+                None
+            },
             retained_output_copies: 2,
             evaluates_input_dependencies: true,
         }),

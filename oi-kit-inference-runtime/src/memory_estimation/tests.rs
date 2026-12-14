@@ -778,6 +778,7 @@ fn full_key_attention_bounds_shared_layouts_live_scores_and_completed_outputs() 
         preserves_key_value_heads: false,
         shared_key_value_copies: 4,
         max_live_query_tiles: 3,
+        independent_output_above_rows: None,
         retained_output_copies: 2,
         evaluates_input_dependencies: false,
     };
@@ -1176,6 +1177,7 @@ fn generic_explicit_attention_uses_native_tile_contract_without_score_matrix_fal
                 preserves_key_value_heads: false,
                 shared_key_value_copies: 4,
                 max_live_query_tiles: 2,
+                independent_output_above_rows: None,
                 retained_output_copies: 2,
                 evaluates_input_dependencies: false,
             }),
@@ -1486,6 +1488,7 @@ fn archived_aggregate_mechanism_bounds_remain_exact_after_lifetime_lowering() {
                     preserves_key_value_heads: false,
                     shared_key_value_copies: 4,
                     max_live_query_tiles: 3,
+                    independent_output_above_rows: None,
                     retained_output_copies: 2,
                     evaluates_input_dependencies: false,
                 })
@@ -1572,6 +1575,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
             preserves_key_value_heads: false,
             shared_key_value_copies: 4,
             max_live_query_tiles: 2,
+            independent_output_above_rows: None,
             retained_output_copies: 2,
             evaluates_input_dependencies: true,
         }),
@@ -1632,6 +1636,22 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
     let bf16 = prefill_workspace(&chunked, Some(TensorDtype::Bf16), 32);
     assert!(prefill_workspace(&chunked, Some(TensorDtype::F32), 32) < bf16);
     assert!(prefill_workspace(&chunked, None, 32) >= bf16);
+    // A materializing join releases its tile backings only when a later
+    // evaluation consumes it. Exactly one possible tile still permits a view.
+    let joined = |limit| {
+        let mut candidate = chunked.clone();
+        candidate.domains[0].executions[0]
+            .input_score_attention_mechanism
+            .as_mut()
+            .unwrap()
+            .full_key_tiles
+            .as_mut()
+            .unwrap()
+            .independent_output_above_rows = std::num::NonZeroU32::new(limit);
+        prefill_workspace(&candidate, Some(TensorDtype::F32), 32)
+    };
+    assert!(joined(23) < joined(24));
+    assert_eq!(joined(24), joined(0));
     // Beyond the BF16 tile limit the row schedules agree. The BF16
     // activation payload can still be smaller than the F32 payload.
     assert!(
