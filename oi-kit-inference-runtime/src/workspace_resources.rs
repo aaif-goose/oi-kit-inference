@@ -173,6 +173,26 @@ impl Schedule {
     }
 }
 
+/// Describe the decode envelope, including any trained iterative canvas.
+///
+/// Use [`describe_text_workspace_for_phase`] for a specific forecast phase.
+pub fn describe_text_workspace(
+    execution: &ExecutionMemoryPlan,
+    request: &GenerationMemoryRequest,
+    positions: u64,
+    query: u64,
+    persistent: u64,
+) -> Result<ResourceLifetimePlan, CapabilityError> {
+    describe_text_workspace_for_phase(
+        MemoryPhase::Decode,
+        execution,
+        request,
+        positions,
+        query,
+        persistent..=persistent,
+    )
+}
+
 /// Describe a selected text invocation's calibrated workspace lifetimes.
 ///
 /// Ordinary topology is authoritative. Aggregate-only reports are lowered
@@ -186,24 +206,9 @@ impl Schedule {
 /// The returned identities are local to this one execution and synthetic pool.
 /// Compose it independently; callers combining multiple returned plans must first
 /// rebind their identities and placements to authoritative execution namespaces.
-pub fn describe_text_workspace(
-    execution: &ExecutionMemoryPlan,
-    request: &GenerationMemoryRequest,
-    positions: u64,
-    query: u64,
-    persistent: u64,
-) -> Result<ResourceLifetimePlan, CapabilityError> {
-    describe_workspace_range(
-        MemoryPhase::Decode,
-        execution,
-        request,
-        positions,
-        query,
-        persistent..=persistent,
-    )
-}
-
-fn describe_workspace_range(
+/// `positions` is the phase frontier. Explicit refinement already includes
+/// its canvas. The persistent range covers state payloads through that frontier.
+pub fn describe_text_workspace_for_phase(
     phase: MemoryPhase,
     execution: &ExecutionMemoryPlan,
     request: &GenerationMemoryRequest,
@@ -211,6 +216,9 @@ fn describe_workspace_range(
     query: u64,
     persistent: std::ops::RangeInclusive<u64>,
 ) -> Result<ResourceLifetimePlan, CapabilityError> {
+    if persistent.is_empty() {
+        return Err(invalid("persistent workspace range is reversed"));
+    }
     // A settled continuation start observes installed state only. It has no
     // invocation, so it allocates neither logits nor cache-update workspace.
     if query == 0 {
@@ -1169,7 +1177,7 @@ pub(crate) fn workspace(
     persistent: std::ops::RangeInclusive<u64>,
 ) -> Result<MemoryBytes, CapabilityError> {
     let peak_at = |frontier| {
-        let plan = describe_workspace_range(
+        let plan = describe_text_workspace_for_phase(
             phase,
             execution,
             request,

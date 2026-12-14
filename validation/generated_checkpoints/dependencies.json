@@ -137,6 +137,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference/examples/projection_forecast.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/examples/generated_checkpoint.rs",
       "all": true
     },

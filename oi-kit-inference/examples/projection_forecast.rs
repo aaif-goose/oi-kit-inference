@@ -233,13 +233,15 @@ fn main() -> anyhow::Result<()> {
     let mut resources = Vec::new();
     for d in &loaded.request.domains {
         for e in &d.executions {
-            let plan = oi_kit_inference_runtime::workspace_resources::describe_text_workspace(
-                e,
-                &loaded.request,
-                positions as u64,
-                positions as u64,
-                0,
-            )?;
+            let plan =
+                oi_kit_inference_runtime::workspace_resources::describe_text_workspace_for_phase(
+                    MemoryPhase::Prefill,
+                    e,
+                    &loaded.request,
+                    positions as u64,
+                    positions as u64,
+                    0..=0,
+                )?;
             for event in plan.events {
                 if let oi_kit_inference_runtime::resource_lifetimes::ResourceLifetimeEvent::Acquire(
                     description,
