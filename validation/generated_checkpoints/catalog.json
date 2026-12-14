@@ -16906,7 +16906,6 @@
           "revision": "c4d79ba1901d99806ef757642a552acebb851a35",
           "files": [
             "config.json",
-            "model.safetensors",
             "model.safetensors.index.json",
             "model.safetensors"
           ]
@@ -16930,7 +16929,6 @@
           "revision": "fae12f2b15ea9cbc110d02a2bffa561cc6e0b70e",
           "files": [
             "config.json",
-            "model.safetensors",
             "model.safetensors.index.json",
             "model.safetensors"
           ]
@@ -16954,7 +16952,6 @@
           "revision": "0f1404e03ad62eb769874559e8066c33db6455ce",
           "files": [
             "config.json",
-            "model.safetensors",
             "model.safetensors.index.json",
             "model.safetensors"
           ]
@@ -16978,7 +16975,6 @@
           "revision": "39743a393a81bf737f3bcdbc65cb3ae26223b65a",
           "files": [
             "config.json",
-            "model.safetensors",
             "model.safetensors.index.json",
             "model.safetensors"
           ]
@@ -18254,7 +18250,6 @@
           "revision": "5d894f8cc4ef3e6c88537bf3746ed262f549da6a",
           "files": [
             "config.json",
-            "model.safetensors",
             "model.safetensors.index.json",
             "model.safetensors"
           ]
@@ -18281,7 +18276,6 @@
           "revision": "45917392c34ba9b095b192a5acfad126ab764ed9",
           "files": [
             "config.json",
-            "model.safetensors",
             "model.safetensors.index.json",
             "model.safetensors"
           ]
@@ -18308,7 +18302,6 @@
           "revision": "3b1584b230cace57814b529694741fefbd82e530",
           "files": [
             "config.json",
-            "model.safetensors",
             "model.safetensors.index.json",
             "model.safetensors",
             "optiq_vision.safetensors"

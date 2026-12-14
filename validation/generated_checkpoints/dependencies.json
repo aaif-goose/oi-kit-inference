@@ -132,6 +132,14 @@
       "all": true
     },
     {
+      "path": "validation/generated_checkpoints/catalog.json",
+      "all": true
+    },
+    {
+      "path": "validation/generated_checkpoints/dependencies.json",
+      "all": true
+    },
+    {
       "path": ".github/workflows/generated-checkpoints.yml",
       "all": true
     },
