@@ -583,6 +583,7 @@
     {
       "path": "oi-kit-inference-architectures/src/deepseek/draft_gguf.rs",
       "tags": [
+        "deepseek-v4-checkpoint",
         "deepseek-v4-gguf-draft"
       ]
     },
