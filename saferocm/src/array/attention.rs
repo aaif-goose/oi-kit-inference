@@ -1023,8 +1023,7 @@ impl Array {
         // A block of the first split launch takes one batch of its score
         // slots' keys, at most a chunk; scores have no summation across
         // keys, so this tiling is free.
-        let tile = (BATCH * THREADS as usize / tree.score_lanes).min(KEY_CHUNK);
-        let tiles = t.div_ceil(tile).max(1);
+        let (tile, tiles) = decode_tiles(&tree, t);
         let offset = |array: &Array, size: usize| {
             mul(array.layout.offset(), size, "attention operand offset")
         };
@@ -1091,35 +1090,27 @@ impl Array {
         };
         let local_scores =
             form == AttentionForm::Rows && t <= LOCAL_SCORE_BYTES / 4 && fits(&load(0)?, t * 4);
-        let rows_scratch = |values: usize| -> Result<Option<Array>> {
-            Ok(Some(Self::empty_on(
-                stream,
-                DType::F32,
-                &[query_rows, values.max(1)],
-            )?))
+        let sizes = DecodeAttentionScratch::new(
+            form,
+            local_scores,
+            [batch, heads, kv_heads],
+            [t, width, value_width],
+            size,
+        )?;
+        let rows_scratch = |values: Option<usize>| {
+            values
+                .map(|values| Self::empty_on(stream, DType::F32, &[query_rows, values.max(1)]))
+                .transpose()
         };
-        let (scores, stats, partial, counters) = match form {
-            AttentionForm::Rows => (
-                if local_scores { None } else { rows_scratch(t)? },
-                if nc > LOCAL_CHUNKS {
-                    rows_scratch(nc)?
-                } else {
-                    None
-                },
-                if nc > 1 {
-                    rows_scratch(mul(nc, value_width, "attention partials")?)?
-                } else {
-                    None
-                },
-                None,
-            ),
-            AttentionForm::Split => (
-                rows_scratch(t)?,
-                rows_scratch(tiles + nc + 2)?,
-                rows_scratch(mul(nc, value_width, "attention partials")?)?,
-                Some(Self::empty_on(stream, DType::U32, &[kv_rows])?),
-            ),
-        };
+        let (scores, stats, partial) = (
+            rows_scratch(sizes.scores)?,
+            rows_scratch(sizes.stats)?,
+            rows_scratch(sizes.partials)?,
+        );
+        let counters = sizes
+            .counters
+            .map(|rows| Self::empty_on(stream, DType::U32, &[rows]))
+            .transpose()?;
         let to_i64 = |value: usize| i64::try_from(value).map_err(|_| Error::Overflow("attention"));
         let to_i32 = |value: usize| i32::try_from(value).map_err(|_| Error::Overflow("attention"));
         let (q, k, v) = (self.strides(), keys.strides(), values.strides());
@@ -1244,6 +1235,134 @@ pub fn select_form(keys: usize, width: usize, value_width: usize, size: usize) -
 /// The most shared memory the rows form takes for a row's scores (one
 /// `float` per key); rows with more keys keep them in device memory.
 const LOCAL_SCORE_BYTES: usize = 16 * 1024;
+
+/// Keys per block of the split form's first launch and the number of such
+/// tiles over `keys` keys.
+fn decode_tiles(tree: &AttentionTree, keys: usize) -> (usize, usize) {
+    let tile = (BATCH * THREADS as usize / tree.score_lanes).min(KEY_CHUNK);
+    (tile, keys.div_ceil(tile).max(1))
+}
+
+/// The device scratch [`Array::decode_attention_in`] allocates: F32 arrays
+/// of `query_rows` rows by the given widths (each at least one wide) and
+/// U32 counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeAttentionScratch {
+    /// `batch * heads`.
+    pub query_rows: usize,
+    /// One score per key, unless the rows form keeps them in shared memory.
+    pub scores: Option<usize>,
+    /// Chunk maxima and normalizers.
+    pub stats: Option<usize>,
+    /// Each chunk's value product.
+    pub partials: Option<usize>,
+    /// Counters, one per key/value row (split form).
+    pub counters: Option<usize>,
+}
+
+impl DecodeAttentionScratch {
+    /// The scratch of `form` for `[batch, heads, kv_heads]` heads over
+    /// `[keys, width, value_width]` of an input dtype of `size` bytes;
+    /// `local_scores` is whether the rows form keeps a row's scores in
+    /// shared memory, which [`Array::decode_attention_in`] decides from the
+    /// device's limits.
+    pub fn new(
+        form: AttentionForm,
+        local_scores: bool,
+        [batch, heads, kv_heads]: [usize; 3],
+        [keys, width, value_width]: [usize; 3],
+        size: usize,
+    ) -> Result<Self> {
+        let tree = AttentionTree::new(keys, width, value_width, size);
+        let nc = tree.chunks;
+        let query_rows = mul(batch, heads, "attention query rows")?;
+        let partials = mul(nc, value_width, "attention partials")?;
+        Ok(match form {
+            AttentionForm::Rows => Self {
+                query_rows,
+                scores: (!local_scores).then_some(keys),
+                stats: (nc > LOCAL_CHUNKS).then_some(nc),
+                partials: (nc > 1).then_some(partials),
+                counters: None,
+            },
+            AttentionForm::Split => Self {
+                query_rows,
+                scores: Some(keys),
+                stats: Some(decode_tiles(&tree, keys).1 + nc + 2),
+                partials: Some(partials),
+                counters: Some(mul(batch, kv_heads, "attention counters")?),
+            },
+        })
+    }
+
+    /// Bytes of all scratch arrays.
+    pub fn bytes(&self) -> usize {
+        [self.scores, self.stats, self.partials]
+            .into_iter()
+            .flatten()
+            .map(|values| self.query_rows.saturating_mul(values.max(1)))
+            .chain(self.counters)
+            .fold(0usize, |total, elements| {
+                total.saturating_add(elements.saturating_mul(4))
+            })
+    }
+}
+
+/// How [`Array::prompt_attention`] tiles its query rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptAttentionTiling {
+    /// Shared bytes of one staged query row: widened to F32, padded by
+    /// four floats.
+    pub query_row: usize,
+    /// Query heads of one key/value head per tile.
+    pub tile_heads: usize,
+    /// Positions per tile.
+    pub tile_positions: usize,
+    /// `tile_heads * tile_positions`.
+    pub tile_rows: usize,
+    /// Tiles over a key/value head's query heads.
+    pub head_tiles: usize,
+    /// Tiles over the positions.
+    pub position_tiles: usize,
+    /// All tiles; a launch runs at most this many blocks.
+    pub items: usize,
+}
+
+impl PromptAttentionTiling {
+    /// The tiling for `[batch, heads, kv_heads, rows]` queries of key width
+    /// `width` and an input dtype of `size` bytes.
+    pub fn new([batch, heads, kv_heads, rows]: [usize; 4], width: usize, size: usize) -> Self {
+        let group = heads / kv_heads.max(1);
+        let chunk = 16 / size;
+        let query_row = (width.div_ceil(chunk) * chunk + 4) * 4;
+        let tile_heads = group.clamp(1, PROMPT_ROWS);
+        // At most PROMPT_SHARED_QUERIES of staged queries per tile.
+        let tile_positions = (PROMPT_ROWS / tile_heads)
+            .min((PROMPT_SHARED_QUERIES / (query_row * tile_heads)).max(1))
+            .min(rows)
+            .max(1);
+        let head_tiles = group.div_ceil(tile_heads);
+        let position_tiles = rows.div_ceil(tile_positions);
+        Self {
+            query_row,
+            tile_heads,
+            tile_positions,
+            tile_rows: tile_heads * tile_positions,
+            head_tiles,
+            position_tiles,
+            items: batch
+                .saturating_mul(kv_heads)
+                .saturating_mul(head_tiles)
+                .saturating_mul(position_tiles),
+        }
+    }
+
+    /// Rows of the F32 score scratch, one per query row of each of `blocks`
+    /// blocks (at most [`Self::items`]); each row holds one score per key.
+    pub fn scratch_rows(&self, blocks: usize) -> usize {
+        blocks.min(self.items).saturating_mul(self.tile_rows)
+    }
+}
 
 /// Bytes of dynamic shared memory a block of [`Array::prompt_attention`]
 /// uses at most.
@@ -1977,19 +2096,17 @@ impl Array {
         let group = heads / kv_heads;
         let size = dtype.size();
         let chunk = 16 / size;
-        // Shared memory holds queries and keys widened to F32, rows padded
-        // by four floats, and values as stored, rows padded by one chunk.
-        let query_row = (width.div_ceil(chunk) * chunk + 4) * 4;
+        let tiling = PromptAttentionTiling::new([batch, heads, kv_heads, rows], width, size);
+        let PromptAttentionTiling {
+            query_row,
+            tile_heads,
+            tile_positions,
+            tile_rows,
+            head_tiles,
+            position_tiles,
+            items,
+        } = tiling;
         let value_row = (value_width.div_ceil(chunk) + 1) * 16;
-        let tile_heads = group.min(PROMPT_ROWS);
-        // At most PROMPT_SHARED_QUERIES of staged queries per tile.
-        let tile_positions = (PROMPT_ROWS / tile_heads)
-            .min((PROMPT_SHARED_QUERIES / (query_row * tile_heads)).max(1))
-            .min(rows);
-        let tile_rows = tile_heads * tile_positions;
-        let head_tiles = group.div_ceil(tile_heads);
-        let position_tiles = rows.div_ceil(tile_positions);
-        let items = batch * kv_heads * head_tiles * position_tiles;
         let query_bytes = tile_rows * query_row;
         let budget = PROMPT_SHARED_BYTES
             .checked_sub(query_bytes)
@@ -2008,7 +2125,11 @@ impl Array {
         // The tree of the longest row; score and value lanes do not depend
         // on the key count.
         let tree = AttentionTree::new(t, width, value_width, dtype.size());
-        let scratch = Self::empty_on(stream, DType::F32, &[blocks as usize * tile_rows, t])?;
+        let scratch = Self::empty_on(
+            stream,
+            DType::F32,
+            &[tiling.scratch_rows(blocks as usize), t],
+        )?;
         let to_i64 = |value: usize| i64::try_from(value).map_err(|_| Error::Overflow("attention"));
         let (q, k, v) = (self.strides(), keys.strides(), values.strides());
         let bits = |lanes: usize| lanes.trailing_zeros() as i32;
