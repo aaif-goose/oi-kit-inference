@@ -213,6 +213,19 @@ def run_sequence(
             return {}
         return {"cache_position": torch.arange(start, start + count, device=device)}
 
+    def retained_cache(outputs, previous, consumed):
+        cache = getattr(outputs, "past_key_values", None)
+        if cache is None:
+            cache = getattr(outputs, "cache", None)
+        if cache is None and hybrid:
+            # HybridCache is allocated by this driver and updated in place.
+            cache = previous
+        if consumed < len(input_ids) + len(fed_ids) and (
+            cache is None or (isinstance(cache, (tuple, list)) and not cache)
+        ):
+            raise ValueError(f"reference lost its cache after {consumed} tokens")
+        return cache
+
     timer = Timer(torch, device)
     timer.start()
     if prefill_mode == "full":
@@ -223,6 +236,7 @@ def run_sequence(
             use_cache=True,
             **position_arguments(0, len(input_ids)),
         )
+        past_key_values = retained_cache(outputs, past_key_values, len(input_ids))
     elif prefill_mode == "tokenwise":
         attention_mask = torch.empty((1, 0), dtype=torch.long, device=device)
         for position, token_id in enumerate(input_ids):
@@ -241,7 +255,7 @@ def run_sequence(
                 use_cache=True,
                 **position_arguments(position, 1),
             )
-            past_key_values = outputs.past_key_values
+            past_key_values = retained_cache(outputs, past_key_values, position + 1)
     else:
         raise ValueError("unsupported prefill mode {!r}".format(prefill_mode))
     prefill_timing = timer.finish()
@@ -249,7 +263,6 @@ def run_sequence(
     vocabulary_size = current.shape[-1]
     greedy_ids = [int(current.argmax(dim=-1).item())] if capture else []
     prefill_logits = current.float().cpu().contiguous() if capture else None
-    past_key_values = outputs.past_key_values
     decode_rows = []
     decode_timings = []
 
@@ -275,7 +288,7 @@ def run_sequence(
         if capture:
             greedy_ids.append(int(current.argmax(dim=-1).item()))
             decode_rows.append(current.float().cpu().contiguous())
-        past_key_values = outputs.past_key_values
+        past_key_values = retained_cache(outputs, past_key_values, position + 1)
 
     if capture:
         decode_logits = (
