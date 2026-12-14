@@ -229,6 +229,10 @@ def select(args: argparse.Namespace) -> dict:
     ).returncode:
         full_reason = full_reason or "comparison history unavailable"
         start = None
+    # A baseline's live IDs omit earlier retirements and unreadable versions.
+    # Recheck those obligations whenever the candidate can edit their evidence.
+    if CATALOG in paths:
+        start = None
     history_verified = bool(start) or git("rev-parse", "--is-shallow-repository").strip() == b"false"
     revisions = git("rev-list", "--first-parent", f"{start}..{head}" if start else head,
                     "--", CATALOG)

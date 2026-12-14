@@ -432,9 +432,11 @@ Main pushes compare against the nearest ancestor among the last 100 successful
 main push runs of CI. This includes changes from cancelled or failed runs.
 Retirement checks cover every first-parent catalog revision from the PR merge
 base or verified ancestor, including intermediate commits and the previous push
-tip. Without a verified ancestor CI selects every case and checks the full
-first-parent catalog history. Shallow history without a baseline cannot certify
-a run. Historical publication metadata may repeat keys. Ambiguous case IDs fail
+tip. A catalog edit requires the entire first-parent catalog history, even with
+a verified ancestor, to preserve older retirement and recovery obligations.
+Without a verified ancestor CI selects every case and checks the full history.
+Shallow history cannot certify a run requiring full history.
+Historical publication metadata may repeat keys. Ambiguous case IDs fail
 planning. For an unreadable historical catalog only, review a corrected snapshot
 and add a `history_recoveries` entry in the candidate catalog keyed by the broken
 commit SHA, with the corrected commit SHA in `catalog` and an explanation in
