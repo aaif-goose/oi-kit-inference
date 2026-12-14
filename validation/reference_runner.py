@@ -451,7 +451,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "token_count": len(input_ids),
             },
             "output": {
-                "tensor_file": str(tensor_path),
+                "tensor_file": tensor_path.name,
                 "fed_token_ids": fed_ids,
                 "greedy_token_ids": result.greedy_token_ids,
             },

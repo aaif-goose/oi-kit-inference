@@ -36,6 +36,7 @@ oi-kit-inference-nn.workspace = true
 oi-kit-inference-runtime.workspace = true
 clap = { version = "4", features = ["derive"] }
 safetensors = "0.8"
+same-file = "1"
 sentencepiece-rs = "0.2.2"
 serde.workspace = true
 serde_json.workspace = true
