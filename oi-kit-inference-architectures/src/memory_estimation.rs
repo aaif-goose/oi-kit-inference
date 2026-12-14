@@ -474,6 +474,7 @@ pub(crate) fn apply_workspace_mechanisms(
     facts: oi_kit_inference_core::PreparationMechanismCapabilities,
 ) {
     topology.eager_layer_workspace = facts.eager_layer_workspace;
+    topology.bf16_expert_panel = facts.bf16_expert_panel;
     for layer in &mut topology.layers {
         if let TokenMixerTopology::IndexedAttention { serial_rows, .. } = &mut layer.mixer {
             *serial_rows = facts.serial_indexed_rows;

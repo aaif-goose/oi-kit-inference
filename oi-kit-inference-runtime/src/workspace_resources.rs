@@ -1302,9 +1302,22 @@ fn describe_topology_workspace(
                         let prepared_input = if final_bank && fused_gelu_windows.is_some() {
                             0
                         } else {
-                            // A gathered BF16 input and its packed panel can have
-                            // separate backing. Keep the native input/layout allowance.
-                            product(&[rows, *selected, p.input, upper_scalar])?
+                            use oi_kit_inference_checkpoint::LinearFormat;
+                            let slots = mul(rows, *selected)?;
+                            let mut row_bytes = mul(p.input, upper_scalar)?;
+                            // A route window can only have fewer selections than the
+                            // complete invocation. Unproven dtype paths may use BF16.
+                            if let Some(panel) = topology.bf16_expert_panel.filter(|panel| {
+                                bank_element != Some(TensorElementType::F32)
+                                    && (p.format == LinearFormat::Dense
+                                        || p.format.requires_global_scale())
+                                    && panel.supports_shape(*experts, slots, p.input, p.output)
+                            }) {
+                                let block = u64::from(panel.block_width.get());
+                                let packed = mul(p.input.div_ceil(block), block)?;
+                                row_bytes = row_bytes.max(mul(add(p.input, packed)?, 2)?);
+                            }
+                            mul(slots, row_bytes)?
                         };
                         schedule.allocation(
                             "expert-projection",

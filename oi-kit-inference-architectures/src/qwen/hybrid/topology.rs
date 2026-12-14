@@ -68,6 +68,7 @@ fn stack(
 ) -> Result<TextExecutionTopology, Error> {
     Ok(TextExecutionTopology {
         eager_layer_workspace: false,
+        bf16_expert_panel: None,
         iterative: None,
         hidden_size: config.hidden_size as u64,
         vocabulary_size: config.vocab_size as u64,

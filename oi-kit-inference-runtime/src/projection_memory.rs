@@ -204,6 +204,7 @@ mod tests {
         };
         TextExecutionTopology {
             eager_layer_workspace: false,
+            bf16_expert_panel: None,
             iterative: None,
             hidden_size: 128,
             vocabulary_size: 128,

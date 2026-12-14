@@ -385,6 +385,9 @@ pub struct TokenAttentionFlow {
 pub struct TextExecutionTopology {
     /// A completed layer releases its operator temporaries before the next layer.
     pub eager_layer_workspace: bool,
+    /// Selected backend layout for packed routed BF16 operands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bf16_expert_panel: Option<oi_kit_inference_core::admission::Bf16ExpertPanel>,
     /// Optional whole-canvas feedback and sampling geometry.
     #[serde(default)]
     pub iterative: Option<IterativeWorkspaceTopology>,

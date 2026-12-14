@@ -70,6 +70,7 @@ pub(crate) fn text(config: &FamilyConfig) -> Result<TextExecutionTopology, Error
     let conditioning = config.conditioning();
     Ok(TextExecutionTopology {
         eager_layer_workspace: false,
+        bf16_expert_panel: None,
         iterative: Some(IterativeWorkspaceTopology {
             uses_retained_layer_windows: true,
             context_returns_hidden_states: true,

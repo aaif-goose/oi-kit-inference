@@ -27,6 +27,7 @@ pub(super) fn topology() -> EmbeddedPredictionTopology {
     };
     let execution = TextExecutionTopology {
         eager_layer_workspace: false,
+        bf16_expert_panel: None,
         iterative: None,
         hidden_size: 32,
         vocabulary_size: 128,

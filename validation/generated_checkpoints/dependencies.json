@@ -23,6 +23,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/matrix.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-backend-mlx/src/backend/nn/matrix/",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/grouped.rs",
       "all": true
     },

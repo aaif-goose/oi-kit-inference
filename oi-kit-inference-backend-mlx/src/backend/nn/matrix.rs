@@ -726,14 +726,24 @@ pub(super) struct NvFp4Tile<'a> {
     pub partitions: i32,
 }
 
+pub(crate) const BF16_EXPERT_PANEL: oi_kit_inference_core::admission::Bf16ExpertPanel =
+    oi_kit_inference_core::admission::Bf16ExpertPanel {
+        max_experts: 1022,
+        min_selections_per_expert: 8,
+        max_input_width: 4096,
+        input_multiple: std::num::NonZeroU32::new(32).unwrap(),
+        output_multiple: std::num::NonZeroU32::new(4).unwrap(),
+        block_width: std::num::NonZeroU32::new(256).unwrap(),
+    };
+
 /// Sorted selections with enough reuse to share a matrix panel across routed rows.
 pub(super) fn uses_expert_panel(banks: i32, selections: i32, width: i32, outputs: i32) -> bool {
-    (1..=1022).contains(&banks)
-        && selections / banks >= 8
-        && (32..=4096).contains(&width)
-        && width % 32 == 0
-        && outputs > 0
-        && outputs % 4 == 0
+    BF16_EXPERT_PANEL.supports_shape(
+        banks.max(0) as u64,
+        selections.max(0) as u64,
+        width.max(0) as u64,
+        outputs.max(0) as u64,
+    )
 }
 
 /// Fused sorted-row projection for a materialized BF16 bank.

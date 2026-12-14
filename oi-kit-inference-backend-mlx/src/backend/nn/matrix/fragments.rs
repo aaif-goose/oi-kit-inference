@@ -7,6 +7,7 @@ use safemlx::{
 use std::cell::RefCell;
 
 const MIN_ROWS: i32 = 64;
+const BLOCK_WIDTH: i32 = super::BF16_EXPERT_PANEL.block_width.get() as i32;
 
 pub(super) fn eligible(rows: i32, width: i32, outputs: i32) -> bool {
     rows >= MIN_ROWS
@@ -18,7 +19,7 @@ pub(super) fn eligible(rows: i32, width: i32, outputs: i32) -> bool {
 }
 
 fn paired_row_bytes(width: i32) -> u64 {
-    (width as u64).div_ceil(256) * 512
+    (width as u64).div_ceil(BLOCK_WIDTH as u64) * BLOCK_WIDTH as u64 * 2
 }
 
 pub(crate) fn weight_payload(array: &Array) -> Option<u64> {
@@ -47,7 +48,7 @@ pub(super) fn pack(
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
-    let blocks = 1 + (width - 1) / 256;
+    let blocks = 1 + (width - 1) / BLOCK_WIDTH;
     let (columns, batches) = if weights {
         (blocks * 256, rows / 8)
     } else {
@@ -58,7 +59,7 @@ pub(super) fn pack(
         .with_template_arg_bool("WEIGHTS", weights)
         .with_grid([columns, batches, 1])
         .with_thread_group([256, 1, 1])
-        .with_output_arg([rows, blocks * 128], Dtype::Uint32);
+        .with_output_arg([rows, blocks * (BLOCK_WIDTH / 2)], Dtype::Uint32);
     KERNEL.with(|cell| {
         if cell.borrow().is_none() {
             *cell.borrow_mut() = Some(MetalKernel::new(

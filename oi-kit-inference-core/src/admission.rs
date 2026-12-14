@@ -101,6 +101,36 @@ impl IndexedExpertReduction {
     }
 }
 
+/// Physical input layout for a dense or globally scaled NVFP4 routed bank
+/// with BF16 activations. The panel can coexist with its gathered source rows.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Bf16ExpertPanel {
+    /// Largest expert bank count accepted by the route descriptors.
+    pub max_experts: u32,
+    /// Minimum number of selections per bank for sorted panel execution.
+    pub min_selections_per_expert: u32,
+    /// Maximum logical input width.
+    pub max_input_width: u32,
+    /// Required input width multiple.
+    pub input_multiple: std::num::NonZeroU32,
+    /// Required output width multiple.
+    pub output_multiple: std::num::NonZeroU32,
+    /// Physical input elements in each packed row block.
+    pub block_width: std::num::NonZeroU32,
+}
+
+impl Bf16ExpertPanel {
+    /// Whether a sorted route group of this shape can select the packed panel.
+    pub fn supports_shape(self, banks: u64, selections: u64, width: u64, outputs: u64) -> bool {
+        (1..=u64::from(self.max_experts)).contains(&banks)
+            && selections / banks >= u64::from(self.min_selections_per_expert)
+            && (1..=u64::from(self.max_input_width)).contains(&width)
+            && width.is_multiple_of(u64::from(self.input_multiple.get()))
+            && outputs > 0
+            && outputs.is_multiple_of(u64::from(self.output_multiple.get()))
+    }
+}
+
 /// Cold mechanism facts supplied by a concrete backend adapter.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PreparationMechanismCapabilities {
@@ -115,6 +145,9 @@ pub struct PreparationMechanismCapabilities {
     /// Selected combined expert prefill reduction and its ordinary window policy.
     #[serde(default)]
     pub indexed_expert_reduction: Option<IndexedExpertReduction>,
+    /// Physical operand packing available for routed BF16 inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bf16_expert_panel: Option<Bf16ExpertPanel>,
     /// Ordinary affine expert gathers with group size above 16 share each
     /// promoted scale or bias across all windows of a projection invocation.
     #[serde(default)]
@@ -142,6 +175,7 @@ impl PreparationMechanismCapabilities {
             gated_delta_scan: None,
             preserves_attention_operand_precision: false,
             indexed_expert_reduction: None,
+            bf16_expert_panel: None,
             shares_affine_gather_companions: false,
             eager_layer_workspace: false,
             serial_indexed_rows: false,

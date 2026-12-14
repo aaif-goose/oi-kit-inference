@@ -742,6 +742,9 @@ the same target evaluator. Legacy `WorkspaceGeometry` requests remain readable
 through the aggregate compatibility lowerer and common lifetime evaluator; when
 ordinary topology is present it is authoritative.
 
+When routed BF16 projections can select a sorted Metal panel, each selected row
+covers its gathered input and a packed input padded to 256 elements.
+
 The selected logits contract distinguishes final-row projection from every-row
 projection, including capture and speculative verification requirements.
 Fused attention retains the configurable float32 score
