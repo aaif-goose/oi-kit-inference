@@ -118,13 +118,11 @@ pub fn compare_checkpoint_artifacts(
 ) -> Result<CheckpointParityReport, CheckpointParityError> {
     let actual = actual.as_ref();
     let reference = reference.as_ref();
-    let (actual_observations, actual_activations, actual_file) =
-        read_checkpoint_observations(actual)?;
-    let (reference_observations, reference_activations, reference_file) =
-        read_checkpoint_observations(reference)?;
-    if same_file::is_same_file(&actual_file, &reference_file)? {
+    let observed = read_checkpoint_observations(actual)?;
+    let expected = read_checkpoint_observations(reference)?;
+    if same_file::is_same_file(&observed.tensor_path, &expected.tensor_path)? {
         return Err(CheckpointParityError::InvalidArtifact {
-            path: reference_file,
+            path: expected.tensor_path,
             message: "actual and reference reports use the same tensor file".into(),
         });
     }
@@ -138,9 +136,21 @@ pub fn compare_checkpoint_artifacts(
         }],
         require_same_paths: true,
     };
-    let parity = compare_observations(&actual_observations, &reference_observations, &policy)?;
+    let parity = crate::parity::compare_with_choices(
+        &observed.observations,
+        &expected.observations,
+        &policy,
+        &|path, row, rows| {
+            let prediction = match path {
+                "logits.prefill.logits" if row + 1 == rows => 0,
+                "logits.decode.logits" => row + 1,
+                _ => return (None, None),
+            };
+            (observed.choice(prediction), expected.choice(prediction))
+        },
+    )?;
     let first_activation_divergences =
-        compare_activations(actual_activations, reference_activations)?;
+        compare_activations(observed.activations, expected.activations)?;
     Ok(CheckpointParityReport {
         format_version: 1,
         kind: "checkpoint_parity".into(),
@@ -182,6 +192,7 @@ fn compare_activations(
             &actual[&(invocation, logical_visit)],
             &expected,
             &comparison,
+            &|_, _, _| (None, None),
         )?;
         if !result.passed {
             first.push(ActivationDivergence {
@@ -312,9 +323,22 @@ fn checked_tensors(bytes: &[u8]) -> Result<SafeTensors<'_>, CheckpointParityErro
     Ok(tensors)
 }
 
+struct CheckpointObservations {
+    observations: ObservationSet,
+    activations: VisitActivations,
+    tensor_path: PathBuf,
+    greedy: Option<Vec<i64>>,
+}
+
+impl CheckpointObservations {
+    fn choice(&self, prediction: usize) -> Option<usize> {
+        self.greedy.as_ref().map(|ids| ids[prediction] as usize)
+    }
+}
+
 fn read_checkpoint_observations(
     path: &Path,
-) -> Result<(ObservationSet, VisitActivations, PathBuf), CheckpointParityError> {
+) -> Result<CheckpointObservations, CheckpointParityError> {
     let Object(ArtifactReport {
         input: Object(prompt),
         output: Object(output),
@@ -419,7 +443,7 @@ fn read_checkpoint_observations(
             decode.shape()
         )));
     }
-    if let Some(ids) = greedy {
+    if let Some(ids) = &greedy {
         let (TensorObservationData::F32(first), TensorObservationData::F32(rest)) =
             (prefill.data(), decode.data())
         else {
@@ -429,7 +453,7 @@ fn read_checkpoint_observations(
             return Err(invalid("expected one greedy ID per prediction".into()));
         }
         let rows = std::iter::once(&first[first.len() - width..]).chain(rest.chunks_exact(width));
-        for (index, (id, row)) in ids.into_iter().zip(rows).enumerate() {
+        for (index, (id, row)) in ids.iter().copied().zip(rows).enumerate() {
             let score = usize::try_from(id).ok().and_then(|i| row.get(i));
             if !score.is_some_and(|score| row.iter().all(|value| value <= score)) {
                 return Err(invalid(format!(
@@ -460,7 +484,12 @@ fn read_checkpoint_observations(
             ObservationValue::Tensor(read_f32(name)?),
         );
     }
-    Ok((observations, activations, tensor_path))
+    Ok(CheckpointObservations {
+        observations,
+        activations,
+        tensor_path,
+        greedy,
+    })
 }
 
 fn tensor_ids(
