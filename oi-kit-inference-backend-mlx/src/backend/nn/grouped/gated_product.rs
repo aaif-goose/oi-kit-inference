@@ -50,6 +50,63 @@ impl PrefillWindow {
     }
 }
 
+/// Cast graph nodes for one projection of one immutable bank invocation. Each
+/// window borrows the same nodes; pending gathers retain them through evaluation.
+#[derive(Default)]
+struct AffineGatherCasts {
+    promoted: Option<(Array, Array)>,
+}
+
+impl AffineGatherCasts {
+    fn project(
+        &mut self,
+        input: &Array,
+        weight: &Array,
+        scales: &Array,
+        biases: Option<&Array>,
+        ids: &Array,
+        quantization: WeightQuantization,
+        stream: &Stream,
+    ) -> Result<Array, Exception> {
+        // Group-16 projections may gather the selected weights and companions
+        // before conversion. Overlaid floating weights bypass packed gathers.
+        let (scales, biases) = if let Some(biases) = biases.filter(|biases| {
+            matches!(quantization, WeightQuantization::Affine(q) if q.group_size != 16)
+                && weight.dtype() == Dtype::Uint32
+                && input.dtype().is_float()
+                && scales.dtype().is_float()
+                && biases.dtype().is_float()
+        }) {
+            let dtype = Dtype::from_promoting_types(
+                input.dtype(),
+                Dtype::from_promoting_types(scales.dtype(), biases.dtype()),
+            );
+            if scales.dtype() == dtype && biases.dtype() == dtype {
+                (scales, Some(biases))
+            } else {
+                if self
+                    .promoted
+                    .as_ref()
+                    .is_none_or(|(s, _)| s.dtype() != dtype)
+                {
+                    self.promoted = Some((
+                        scales.as_dtype(dtype, stream)?,
+                        biases.as_dtype(dtype, stream)?,
+                    ));
+                }
+                let (scales, biases) = self
+                    .promoted
+                    .as_ref()
+                    .expect("initialized affine companions");
+                (scales, Some(biases))
+            }
+        } else {
+            (scales, biases)
+        };
+        packed_grouped_linear(input, weight, scales, biases, ids, quantization, stream)
+    }
+}
+
 /// Packed gated-product bank with optional MLX affine, MXFP4, or block-FP8 projections.
 #[derive(Debug, Clone, PhysicalParameters)]
 #[module(root = crate)]
@@ -389,6 +446,7 @@ impl PackedGatedProductGroups {
         total_token_count: usize,
         plan: GroupedSelectionPlan,
         window: PrefillWindow,
+        casts: &mut [AffineGatherCasts; 2],
         mode: OutputMode,
         observer: &mut Option<&mut dyn NativeGroupedUnitObserver>,
         stream: &Stream,
@@ -481,7 +539,7 @@ impl PackedGatedProductGroups {
                     stream,
                 )?
             } else if let Some(quantization) = self.gate_up_affine {
-                packed_grouped_linear(
+                casts[0].project(
                     &hidden,
                     self.gate_up_proj.as_ref(),
                     self.gate_up_proj_scales
@@ -611,7 +669,7 @@ impl PackedGatedProductGroups {
                 }
                 output
             } else if let Some(quantization) = self.down_affine {
-                packed_grouped_linear(
+                casts[1].project(
                     &activated,
                     self.down_proj.as_ref(),
                     self.down_proj_scales
@@ -971,6 +1029,7 @@ impl PackedGatedProductGroups {
                 stream,
             )?
         };
+        let mut casts = Default::default();
         let chunk_tokens = prefill.tokens;
         let column_span = prefill.column_span;
         let finish_window = |output: Array| -> Result<Array, Exception> {
@@ -997,6 +1056,7 @@ impl PackedGatedProductGroups {
                     num_tokens as usize,
                     topk_group_plan(top_k_index, stream)?,
                     prefill,
+                    &mut casts,
                     mode,
                     &mut observer,
                     stream,
@@ -1041,6 +1101,7 @@ impl PackedGatedProductGroups {
                         num_tokens as usize,
                         plan,
                         prefill,
+                        &mut casts,
                         mode,
                         &mut observer,
                         stream,
