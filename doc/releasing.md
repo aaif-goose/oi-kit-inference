@@ -117,9 +117,10 @@ runs these checks on code pull requests and main pushes:
 - **Candle CPU facade and CLI** on Linux checks the facade with image, audio and
   tensor capture enabled and runs the CLI decision tests.
 - **Generated checkpoints** runs on Candle CPU, MLX CPU, Candle Metal, and
-  MLX Metal. Each Metal job uses one GPU. Pull requests select cases from the
-  merge-base diff. Main pushes compare against the latest verified ancestor
-  and select all cases if that baseline is unavailable.
+  MLX Metal. Each job uses one device without launching distributed ranks.
+  Pull requests select cases from the merge-base diff. Main pushes compare
+  against the latest verified ancestor and select all cases if that baseline
+  is unavailable.
   Release preparation runs all entries in the generated checkpoint catalog
   on each placement.
   The job reports the current inventory scope separately from released
