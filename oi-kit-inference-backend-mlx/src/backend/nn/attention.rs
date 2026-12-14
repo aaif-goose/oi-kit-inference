@@ -434,6 +434,7 @@ pub(crate) const INPUT_SCORE_WORKSPACE:
                 None
             } else {
                 Some(oi_kit_inference_core::attention::KeyBlockAttentionTiles {
+                    borrows_input_heads: cfg!(feature = "metal"),
                     // A 64-row FP32 tile keeps one block. Shorter tails can group
                     // blocks up to the ordinary score budget, decode up to 16 blocks.
                     max_live_row_keys: INPUT_SCORE_BATCHED_KEY_QUERY_ROWS

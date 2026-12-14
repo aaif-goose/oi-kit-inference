@@ -386,6 +386,11 @@ pub struct FullKeyAttentionTiles {
 /// reduction over its complete accumulator backing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyBlockAttentionTiles {
+    /// The scan borrows the full K/V and visibility backing at their physical
+    /// head counts. Broadcast, conversion and contiguous copies that need
+    /// expanded storage are confined to the active key-block group.
+    #[serde(default)]
+    pub borrows_input_heads: bool,
     /// Maximum sum of query rows times key positions across one live group,
     /// including broadcast K/V layouts and short final groups.
     pub max_live_row_keys: u64,
