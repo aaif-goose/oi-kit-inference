@@ -502,15 +502,16 @@ family, format, quantization, workload, Ring eligibility and cross-format
 `gguf-target` dependency against its dispatch even on ordinary runs.
 Admission-only recipes cannot certify execution.
 
-Ordinary distributed-enabled MLX loads also query the current Ring rank.
-Changes to the shared Ring helper therefore select the entire catalog.
-After the ordinary cases, MLX CPU runs each selected `ring-loopback` case
-serially on two local processes. These include three Flash Next DFlash2
-GGUF cases and six VoiceChat facade cases. The runner records their logs
-separately and reports them in `ring_cases`. A failure in either run fails
-the job. To reproduce this placement, build the example with
+Generated-checkpoint CI runs every selected case on a single device.
+The `ring-loopback` tag marks cases that also support an optional local
+two-rank run. These include three Flash Next DFlash2 GGUF cases and six
+VoiceChat facade cases. To run them, build the example with
 `--features mlx,distributed,image,audio` and pass
 `--backend mlx --device cpu:0 --ring-loopback` to `run.py`.
+After the ordinary cases, the runner executes the selected tagged cases
+serially on two local processes and reports them in `ring_cases`.
+Distributed-enabled MLX loads also query the current Ring rank during
+ordinary execution, so changes to the shared Ring helper select the entire catalog.
 For a single recipe, pass `--ring 2x1x1` directly to the MLX executable.
 The three numbers select tensor, pipeline, and expert rank counts. The
 launcher requires every local rank to complete successfully. Its deadline is
@@ -520,7 +521,7 @@ and kills remaining ranks on launcher exit, timeout or interruption.
 For VoiceChat, each rank materializes its Nemotron-H backbone partition and the
 replicated speech graph. The cases compare restored and forked PCM within each
 rank, and the launcher compares the complete PCM including codec drain across
-ranks. Other topologies and Metal Ring runs are manual.
+ranks.
 
 The results list registered architecture families that
 have no generated case, those without an execution case, and the known
