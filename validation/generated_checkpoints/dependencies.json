@@ -464,7 +464,8 @@
     {
       "prefix": "oi-kit-inference-gguf/src/",
       "tags": [
-        "gguf"
+        "gguf",
+        "gguf-target"
       ]
     },
     {
@@ -661,12 +662,6 @@
       "tags": [
         "nemotron-h-checkpoint",
         "voicechat-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-gguf/src/writer.rs",
-      "tags": [
-        "gguf"
       ]
     },
     {
@@ -871,7 +866,8 @@
     {
       "path": "oi-kit-inference-architectures/src/gguf_admission.rs",
       "tags": [
-        "gguf"
+        "gguf",
+        "gguf-target"
       ]
     },
     {
