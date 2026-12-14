@@ -113,6 +113,23 @@ for decode and prefill alike, and returns a new state array each call.
 Cold selection admits up to 1,024 keys per head on either supported wavefront
 size. Widths from 1,025 through 2,048 require a device reporting 64 lanes.
 
+SafeTensors E4M3 block-FP8 projections (128 x 128 blocks with floating-point
+inverse scales, the format of the official FP8 releases of the Qwen3.5 and
+Qwen3.8 hybrids) keep the E4M3 bytes and the stored scales on the device.
+The composite releases include a vision tower that ROCm processor selection
+rejects. Use a [text-only view](../doc/rocm-validation.md#block-fp8) and
+disable drafting at load (`DraftingLoadRequest::Disabled`) if the view
+retains the MTP layer.
+
+Explicit F32 compute, as requested by Qwen hybrid, preserves unquantized
+F32 activations. Other block-FP8 projections round activations per
+128-column block and report non-finite inputs at submission completion.
+The projection observer sees the same F32 input used in the product.
+The kernel decodes and scales each weight, accumulates in F32 and adds
+any bias before the output cast. Only the projection can read a block-FP8
+weight with its scales. Block-FP8 embedding tables, other block geometries
+and exponent (`Ue8m0`) scales return a typed error.
+
 These operators run in one launch, with the values of their composition
 from separate operators (bit for bit for finite values where the composition
 fixes the order, NaN results staying NaN; products and reductions keep the
@@ -217,6 +234,10 @@ share a launch. The limits:
   bit-equal under every prompt chunking and as a one-token step. Neither
   kernel uses matrix cores, so these prompts run several times slower
   than through hipBLASLt; decode steps are unchanged.
+- Block-FP8 projections fold every row in the F32 matrix-vector kernel's
+  order at every row count, without hipBLASLt (`saferocm`'s
+  `block_fp8_linear`). The order is independent of prompt chunking.
+  Other F32 operations in the same model can still depend on row count.
 - ROCm text sessions use the 512-token fallback for automatic prefill
   sizing. `PrefillChunkPolicy::Bounded` sets an explicit chunk limit.
   How far a prefix's scores move between chunkings is measured

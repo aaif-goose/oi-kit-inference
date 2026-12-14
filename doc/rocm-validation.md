@@ -316,6 +316,34 @@ cards with both SDKs. SmolLM2-135M BF16 and Q8_0 also produce the greedy
 tokens host-layerwise and disk-streamed with the smallest device budget
 loading admits, on both cards with both SDKs.
 
+## Block-FP8
+
+The acceptance target is a text-only view of `Qwen/Qwen3.8-27B-FP8`
+(128 x 128 E4M3 blocks with BF16 inverse scales). The release includes a
+vision tower and an MTP layer. ROCm supports text inputs and no drafting.
+The [view builder](../validation/block_fp8_reference.py) checks the source
+configuration, index, retained shards and tokenizer files against the
+[SHA-256 manifest](../validation/qwen38_27b_fp8.sha256) before creating
+the view. It promotes `text_config` to the top level, keeps the publisher's
+`quantization_config`, omits MTP by default and copies only language-model
+tensors from `outside.safetensors`. The remaining shards and auxiliary
+files are hard links. Keep the source and view on one filesystem and
+treat both as read-only.
+
+The CPU reference uses Transformers 5.25.1 (`Qwen3_5ForCausalLM`, eager
+attention) and torch 2.13.0. Each block-FP8 linear multiplies the original
+F32 activations by the E4M3 weights decoded and scaled in F32. This matches
+the [Qwen hybrid activation policy](model-support.md#safetensors-directories).
+The per-row limits are relative L2 at most 0.02, cosine at least
+0.999 and top-five overlap at least 4. Report argmax and greedy IDs as
+well. No released-checkpoint ROCm comparison is available for this policy.
+
+The two prompts are the chat-templated "What is the capital of France?" (19 tokens:
+`248045,846,198,3710,369,279,6511,314,9338,30,248046,198,248045,74455,198,248068,271,248069,271`)
+and the first 40 tokens of the chunk-boundary test's passage, without a
+template
+(`760,324,55965,51624,42942,279,14590,30129,1396,11129,1518,41564,13,1216,26824,279,2172,17796,11,49264,279,288,839,321,5947,279,8831,303,264,22962,35935,13,71033,5642,2944,680,506,9117,11,321`).
+
 ## Not validated
 
 - Speculative decoding with a draft (an external draft model, embedded
@@ -381,6 +409,28 @@ after the prompt IDs above (one token for MiniCPM5-1B), and observe
 decode step. Compare the generated IDs and every captured row with the
 limits above; for BF16 checkpoints repeat the Candle run on the widened
 checkpoint and compare both BF16 runs with it.
+
+Run the block-FP8 reference from the repository root with the versions
+above and about 60 GB of host memory. Use paths outside the checkout for
+the release, the text view and the output.
+
+```sh
+python -m validation.block_fp8_reference text-view "$RELEASE" \
+  validation/qwen38_27b_fp8.sha256 "$TEXT_VIEW"
+python -m validation.block_fp8_reference run "$RELEASE" \
+  validation/qwen38_27b_fp8.sha256 --prompt "$PROMPT_IDS" --fed "$DECODED_IDS" --out "$OUTPUT"
+```
+
+For each [prompt](#block-fp8), load the view on ROCm through the facade
+and generate five greedy tokens with a controlled `FullTensor` capture
+of `model.logits`. The last prompt row predicts the first token. Pass the
+first four generated IDs as `--fed` and the input IDs as `--prompt`, both
+comma-separated. Compare every prefill row and all four cached decode rows
+(23 or 44 rows total) with the limits above, and compare the five predicted
+IDs with `greedy` in the reference JSON. The chunk-boundary
+run takes the view as a BF16 checkpoint
+(`OI_KIT_INFERENCE_ROCM_BF16_CHECKPOINT="$TEXT_VIEW"`), since the
+view holds BF16 tensors next to its E4M3 ones.
 
 The chunk-boundary measurement is the ignored test above; each variable
 names one checkpoint of its class (a directory for SafeTensors, the file
