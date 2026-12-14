@@ -8,6 +8,7 @@ with the artifacts they require.
 
 import argparse
 import json
+import math
 import os
 import shutil
 import time
@@ -36,9 +37,10 @@ RING_TESTS = [
 ]
 
 
-def select_tests(executable: str, shard: int, shards: int, filters: list[str]) -> list[str]:
-    listing = subprocess.check_output(
-        [executable, "--list", "--format=terse", "--ignored"], text=True)
+def select_tests(executable: str, shard: int, shards: int, filters: list[str], *,
+                 timeout: float = 600) -> list[str]:
+    listing = Supervisor().run(
+        [executable, "--list", "--format=terse", "--ignored"], timeout=timeout).stdout
     missing = set(RING_TESTS) - set(test_names(listing))
     if missing:
         raise RuntimeError(f"missing ignored Ring integration tests: {sorted(missing)}")
@@ -54,20 +56,35 @@ def select_tests(executable: str, shard: int, shards: int, filters: list[str]) -
     return selected
 
 
+def invalidate_results(directory: Path | None, executable: str | None) -> None:
+    if directory:
+        directory.mkdir(parents=True, exist_ok=True)
+        for name in ("selected.json", "results.json"):
+            path = directory / name
+            if executable and path.exists() and path.samefile(executable):
+                raise ValueError(f"{path} aliases the test executable")
+            path.unlink(missing_ok=True)
+
+
 def run_batches(executable: str, batch_size: int, *,
                 shard: int = 0, shards: int = 1, filters: list[str] = (),
                 test_timeout: float = 600, suite_timeout: float = 1800,
                 results_dir: Path | None = None, fail_fast: bool = False) -> int:
-    names = select_tests(executable, shard, shards, filters)
+    deadline = time.monotonic() + suite_timeout
+    invalidate_results(results_dir, executable)
+    try:
+        names = select_tests(executable, shard, shards, filters,
+                             timeout=min(test_timeout, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        print("Ring test discovery exceeded its time budget", file=sys.stderr)
+        return 1
     environment = dict(os.environ)
     environment.setdefault("MLX_ENABLE_TF32", "0")
     # Unoptimized typed construction needs more than libtest's default stack.
     environment.setdefault("RUST_MIN_STACK", str(16 << 20))
     failed = False
     records = []
-    deadline = time.monotonic() + suite_timeout
     if results_dir:
-        results_dir.mkdir(parents=True, exist_ok=True)
         (results_dir / "selected.json").write_text(json.dumps(names, indent=2))
         (results_dir / "results.json").write_text("[]\n")
     supervisor = Supervisor()
@@ -142,16 +159,21 @@ def main() -> int:
         parser.error("--batch-size must be positive")
     if not 0 <= args.shard < args.shards:
         parser.error("--shard must be in [0, --shards)")
-    if args.test_timeout <= 0 or args.suite_timeout <= 0:
+    if not all(math.isfinite(t) and t > 0 for t in (args.test_timeout, args.suite_timeout)):
         parser.error("timeouts must be positive")
     executable = args.executable
     if not executable:
+        invalidate_results(args.results_dir, None)
         command = ["cargo", "test", "--locked", "-p", "oi-kit-inference", "--no-default-features", "--test", "native_ring",
                    "--no-run", "--timings", "--message-format=json", "--profile", args.profile]
         if args.features:
             command += ["--features", args.features]
-        result = subprocess.run(command, cwd=Path(__file__).resolve().parents[1],
-                                stdout=subprocess.PIPE, text=True)
+        try:
+            result = Supervisor().run(command, cwd=Path(__file__).resolve().parents[1],
+                                      timeout=args.suite_timeout, check=False)
+        except subprocess.TimeoutExpired:
+            print("Ring build exceeded its time budget", file=sys.stderr)
+            return 1
         for line in result.stdout.splitlines():
             record = json.loads(line)
             if record.get("reason") == "compiler-message":
