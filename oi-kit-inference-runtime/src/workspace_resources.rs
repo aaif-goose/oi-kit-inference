@@ -1739,36 +1739,45 @@ impl ExplicitAttentionWorkspace {
     }
 }
 
-/// Maximum simultaneous score rows and whether every admissible schedule
-/// evaluates its inputs. An unknown operand may require the laziest schedule.
+/// Maximum simultaneous query rows and tiles in a full-key evaluation batch.
+struct QueryBatch {
+    rows: u64,
+    tiles: u64,
+    evaluates_inputs: bool,
+}
+
+/// An unknown operand can require the laziest of the admissible schedules.
 fn full_key_batch(
     facts: InputScoreAttentionMechanism,
     full: FullKeyAttentionTiles,
     geometry: &ExplicitAttentionGeometry,
-) -> Result<(u64, bool), CapabilityError> {
+) -> Result<QueryBatch, CapabilityError> {
     use oi_kit_inference_core::attention::QueryTileMode;
     let query = geometry.queries;
     let keys = geometry.keys;
     if geometry.arithmetic == AttentionArithmetic::Fused
         || mul(query, keys)? <= facts.score_tile_elements
     {
-        return Ok((query, false));
+        return Ok(QueryBatch {
+            rows: query,
+            tiles: 1,
+            evaluates_inputs: false,
+        });
     }
     let schedule = |mode: QueryTileMode| {
         let (rows, tiles) = mode.geometry(facts, keys, full.max_live_query_tiles);
         // Cap before multiplying so an unused, very large native limit is harmless.
         let evaluates = query.div_ceil(rows) > tiles;
-        (
-            if evaluates { rows * tiles } else { query },
-            evaluates && full.evaluates_input_dependencies,
-        )
+        QueryBatch {
+            rows: if evaluates { rows * tiles } else { query },
+            tiles: tiles.min(query.div_ceil(rows)),
+            evaluates_inputs: evaluates && full.evaluates_input_dependencies,
+        }
     };
     let Some(selection) = full.selection else {
-        let (rows, evaluates) = schedule(QueryTileMode::Wide);
-        return Ok((
-            rows,
-            evaluates && geometry.arithmetic == AttentionArithmetic::InputScores,
-        ));
+        let mut batch = schedule(QueryTileMode::Wide);
+        batch.evaluates_inputs &= geometry.arithmetic == AttentionArithmetic::InputScores;
+        return Ok(batch);
     };
     let selected = match geometry.arithmetic {
         AttentionArithmetic::Float32 => Some(TensorElementType::F32),
@@ -1784,10 +1793,13 @@ fn full_key_batch(
     let ordinary = schedule(QueryTileMode::Ordinary);
     let bf16 = schedule(mode(false, true));
     let ordered = schedule(mode(true, false));
-    Ok((
-        ordinary.0.max(bf16.0).max(ordered.0),
-        ordinary.1 && bf16.1 && ordered.1,
-    ))
+    Ok(QueryBatch {
+        rows: ordinary.rows.max(bf16.rows).max(ordered.rows),
+        tiles: ordinary.tiles.max(bf16.tiles).max(ordered.tiles),
+        evaluates_inputs: ordinary.evaluates_inputs
+            && bf16.evaluates_inputs
+            && ordered.evaluates_inputs,
+    })
 }
 
 fn explicit_attention(
@@ -1900,26 +1912,25 @@ fn explicit_attention(
         (facts.query_tile_score_bound(positions) / positions.max(1)).clamp(1, facts.max_query_rows)
     };
     let tiles = query.div_ceil(tile);
-    let (copies, live_rows, output_copies, score_positions, evaluates_inputs) = match facts
+    let (copies, query_batch, output_copies, score_positions) = match facts
         .full_key_tiles
         .filter(|full| positions <= full.max_key_positions)
     {
-        Some(full) => {
-            let (live_rows, evaluates) = full_key_batch(facts, full, &geometry)?;
-            (
-                full.shared_key_value_copies,
-                live_rows,
-                full.retained_output_copies,
-                add(positions, 1)?,
-                evaluates,
-            )
-        }
+        Some(full) => (
+            full.shared_key_value_copies,
+            full_key_batch(facts, full, &geometry)?,
+            full.retained_output_copies,
+            add(positions, 1)?,
+        ),
         None => (
             mul(facts.key_value_copies, tiles)?,
-            query,
+            QueryBatch {
+                rows: query,
+                tiles,
+                evaluates_inputs: false,
+            },
             0,
             positions,
-            false,
         ),
     };
     // Score rows and joined tile outputs still span every query head. Only
@@ -1953,6 +1964,7 @@ fn explicit_attention(
                         .is_some_and(|width| width.is_multiple_of(multiple.get()))
                 })
         });
+    let live_rows = query_batch.rows;
     let scores = if let Some(kernel) = score_kernel {
         let row_count = product(&[batch, heads, live_rows])?;
         let score_rows = mul(
@@ -1964,7 +1976,8 @@ fn explicit_attention(
         // keep space for that backing and its mask construction graph.
         let query_layout = product(&[batch, live_rows, expanded_width, scalar])?;
         let mask = product(&[batch, geometry.mask_heads, query, positions, 4])?;
-        add(score_rows, add(query_layout, mask)?)?
+        let arguments = mul(query_batch.tiles, kernel.tile_bytes)?;
+        add(add(score_rows, arguments)?, add(query_layout, mask)?)?
     } else {
         product(&[batch, heads, live_rows, score_positions, facts.score_bytes])?
     };
@@ -1977,7 +1990,7 @@ fn explicit_attention(
         ),
         retained_outputs: (arithmetic != AttentionArithmetic::Fused && output_copies > 0)
             .then_some(outputs),
-        evaluates_inputs,
+        evaluates_inputs: query_batch.evaluates_inputs,
     })
 }
 
