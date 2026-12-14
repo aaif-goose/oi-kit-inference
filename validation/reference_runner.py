@@ -37,6 +37,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Checkpoint directory or Hub repository; defaults to probe model.checkpoint_path",
     )
     parser.add_argument("--revision", help="Immutable Hub commit when --model is a repository")
+    parser.add_argument("--expected-model-type", help="Declared model type pinned in the manifest")
     parser.add_argument("--output", type=pathlib.Path, required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument(
@@ -124,6 +125,15 @@ def auto_model_class(transformers, model_type: Optional[str]):
     if model_type in ("qwen3_vl", "qwen3_vl_moe"):
         return transformers.AutoModelForImageTextToText
     return transformers.AutoModelForCausalLM
+
+
+def loaded_model_type(declared: str) -> str:
+    # The causal loader extracts the text backbone from these outer configs.
+    return {
+        "qwen3_5": "qwen3_5_text",
+        "qwen3_5_moe": "qwen3_5_moe_text",
+        "qwen4_exp": "qwen4_exp_text",
+    }.get(declared, declared)
 
 
 def synchronize(torch, device) -> None:
@@ -325,7 +335,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if device.type == "cuda" and not torch.cuda.is_available():
             raise ValueError("CUDA was requested but torch.cuda.is_available() is false")
 
-        model_type = probe.get("model", {}).get("effective_model_type")
+        # A multimodal checkpoint's nested text model is not its loader type.
+        if pathlib.Path(model_source).is_dir():
+            model_type = json.loads((pathlib.Path(model_source) / "config.json").read_text())["model_type"]
+        else:
+            model_type = transformers.AutoConfig.from_pretrained(
+                model_source, revision=args.revision, local_files_only=args.local_files_only,
+                trust_remote_code=args.trust_remote_code,
+            ).model_type
+        if not isinstance(model_type, str) or not model_type:
+            raise ValueError("the reference configuration lacks a model type")
+        if args.expected_model_type and (
+            model_type != args.expected_model_type
+            or probe["model"]["declared_model_type"] != args.expected_model_type
+        ):
+            raise ValueError("probe or reference model type differs from the manifest")
 
         load_kwargs = {
             "trust_remote_code": args.trust_remote_code,
@@ -352,6 +376,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         load_started = time.perf_counter()
         model_loader = auto_model_class(transformers, model_type)
         model = model_loader.from_pretrained(model_source, **load_kwargs)
+        if model.config.model_type != loaded_model_type(model_type):
+            raise ValueError("loaded model type differs from the reference configuration")
         model.eval()
         if not args.device_map:
             model.to(device)
@@ -420,7 +446,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "model": {
                 "checkpoint_path": str(model_source),
                 "revision": args.revision,
-                "model_type": getattr(model.config, "model_type", None),
+                "declared_model_type": model_type,
+                "model_type": model.config.model_type,
                 "class": type(model).__name__,
                 "auto_model_class": model_loader.__name__,
             },
