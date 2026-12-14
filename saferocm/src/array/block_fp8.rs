@@ -58,7 +58,7 @@ pub const BLOCK_FP8_SCALE_DTYPES: [DType; 3] = [DType::F32, DType::F16, DType::B
 pub const BLOCK_FP8_MAX_BLOCK: usize = 1024;
 
 /// Device helpers of the E4M3 encoding, shared by every block-FP8 kernel.
-const E4M3_DEVICE: &str = r#"
+pub(crate) const E4M3_DEVICE: &str = r#"
 /* The nearest E4M3 code of `v`, ties to even, saturating at 448. */
 __device__ inline unsigned char saferocm_e4m3_encode(float v) {
     const unsigned char sign = (unsigned char)((__float_as_uint(v) >> 24) & 0x80u);
@@ -142,6 +142,15 @@ extern "C" __global__ void ENTRY(
 pub enum BlockFp8Kernel {
     /// Activation rounding of an input of `dtype`.
     RoundRows { dtype: DType },
+    /// The product of [`Array::block_fp8_linear`]: one input row (`rows`
+    /// false) or several, scales of `scale`, outputs of `output`, with one
+    /// load per chunk (`vector`) or element loads.
+    Product {
+        rows: bool,
+        scale: DType,
+        output: DType,
+        vector: bool,
+    },
 }
 
 impl BlockFp8Kernel {
@@ -170,6 +179,12 @@ impl BlockFp8Kernel {
                     ],
                 )
             }
+            Self::Product {
+                rows,
+                scale,
+                output,
+                vector,
+            } => crate::gemv::fp8_source(rows, scale, output, vector),
         }
     }
 
@@ -177,7 +192,22 @@ impl BlockFp8Kernel {
     pub fn catalogue() -> Vec<BlockFp8Kernel> {
         BLOCK_FP8_INPUT_DTYPES
             .map(|dtype| Self::RoundRows { dtype })
-            .to_vec()
+            .into_iter()
+            .chain(BLOCK_FP8_SCALE_DTYPES.into_iter().flat_map(|scale| {
+                crate::gemv::FP8_OUTPUT_DTYPES
+                    .into_iter()
+                    .flat_map(move |output| {
+                        [false, true].into_iter().flat_map(move |rows| {
+                            [false, true].map(|vector| Self::Product {
+                                rows,
+                                scale,
+                                output,
+                                vector,
+                            })
+                        })
+                    })
+            }))
+            .collect()
     }
 }
 
@@ -336,6 +366,105 @@ impl Array {
         // which overlaps neither (checked above). Shared memory holds one
         // float per thread.
         unsafe { function.launch(stream, config, &args)? };
+        Ok(out)
+    }
+
+    /// The block-FP8 projection `self @ Dᵀ + bias` of F32 activations
+    /// `[..., columns]` (usually [`Self::round_block_fp8_rows`]' result),
+    /// with `D` the values of `matrix` and an optional F32 bias `[rows]`, as
+    /// a new contiguous `[..., rows]` array of `output` (F32, F16 or BF16),
+    /// in one launch. Each output is the F32 product in the order of the
+    /// matrix-vector kernel for F32 operands (`crate::gemv`): a product with
+    /// one input row in that kernel, any other with every row folded as that
+    /// kernel folds it alone, so a row's result does not depend on the other
+    /// rows of the call. Each weight value is `decode(byte) * scale` (see
+    /// the module documentation); the bias is added in F32 and the sum
+    /// rounded once to `output`. So the result equals the F32 product with
+    /// the matrix of those values under `GemmPolicy::MatrixVectorOrder`,
+    /// rounded to `output`, bit for bit.
+    pub fn block_fp8_linear(
+        &self,
+        stream: &Stream,
+        matrix: &BlockFp8Matrix<'_>,
+        bias: Option<&Array>,
+        output: DType,
+    ) -> Result<Array> {
+        matrix.check(stream)?;
+        let (rows, columns) = matrix.shape()?;
+        let invalid = |reason: String| {
+            Err(Error::InvalidArgument(format!(
+                "block_fp8_linear: {reason}"
+            )))
+        };
+        if self.dtype != DType::F32 || self.shape().last() != Some(&columns) {
+            return invalid(format!(
+                "{} input {:?} for a [{rows}, {columns}] matrix",
+                self.dtype,
+                self.shape()
+            ));
+        }
+        if !crate::gemv::FP8_OUTPUT_DTYPES.contains(&output) {
+            return invalid(format!("output dtype {output}"));
+        }
+        self.check_device(stream)?;
+        let bias = match bias {
+            Some(bias) => {
+                if bias.dtype != DType::F32 || bias.shape() != [rows] {
+                    return invalid(format!("{} bias {:?}", bias.dtype, bias.shape()));
+                }
+                bias.check_device(stream)?;
+                Some(bias.contiguous(stream)?)
+            }
+            None => None,
+        };
+        let mut shape = self.shape().to_vec();
+        *shape.last_mut().expect("rank checked") = rows;
+        let m = shape[..shape.len() - 1].iter().product::<usize>();
+        let flat = match self.reshape(&[m, columns]) {
+            Ok(flat) => flat,
+            Err(_) => self.contiguous(stream)?.reshape(&[m, columns])?,
+        };
+        let out = Array::empty_on(stream, output, &shape)?;
+        if m == 0 || rows == 0 {
+            return Ok(out);
+        }
+        if columns == 0 {
+            return Err(Error::InvalidArgument(
+                "block_fp8_linear: a matrix without columns".into(),
+            ));
+        }
+        let offset =
+            |array: &Array| mul(array.layout.offset(), array.dtype.size(), "operand offset");
+        let problem = crate::gemv::Fp8Problem {
+            m,
+            n: rows,
+            k: columns,
+            x: (
+                &flat.buffer,
+                offset(&flat)?,
+                flat.strides()[0],
+                flat.strides()[1],
+            ),
+            weight: (
+                &matrix.weight.buffer,
+                offset(matrix.weight)?,
+                matrix.weight.strides()[0],
+            ),
+            scales: (
+                &matrix.scales.buffer,
+                offset(matrix.scales)?,
+                matrix.scales.strides()[0],
+                matrix.scales.dtype,
+            ),
+            rpp: matrix.rows_per_partition,
+            spp: matrix.partition_scale_rows(),
+            bias: match &bias {
+                Some(bias) => Some((&bias.buffer, offset(bias)?)),
+                None => None,
+            },
+            y: (&out.buffer, 0, output),
+        };
+        crate::gemv::launch_block_fp8(stream.device(), stream, &problem)?;
         Ok(out)
     }
 }
