@@ -283,7 +283,7 @@
       "path": "oi-kit-inference/examples/support/generated_checkpoints/text_gguf_layouts.json",
       "tags": [
         "gpt-oss-checkpoint",
-        "llama-checkpoint"
+        "phi4"
       ]
     },
     {
@@ -793,15 +793,15 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/qwen35_gguf.rs",
       "tags": [
-        "qwen-hybrid",
-        "qwen-vision"
+        "qwen35-dense-gguf-media",
+        "qwen35-moe-gguf-media"
       ]
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/qwen35_gguf_layouts.json",
       "tags": [
-        "qwen-hybrid",
-        "qwen-vision"
+        "qwen35-dense-gguf-media",
+        "qwen35-moe-gguf-media"
       ]
     },
     {
