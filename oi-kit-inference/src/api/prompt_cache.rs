@@ -111,19 +111,26 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> PromptCacheRun<'_, B,
 
 impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B, S> {
     pub(super) fn eligible(runtime: &ModelRuntime<B, S>, config: &TextGenerationConfig) -> bool {
-        (config.prefill_chunk_policy() != PrefillChunkPolicy::Unchunked
-            || runtime.session().prefill_invocation_limit().is_some())
+        Self::live_eligible(runtime, config)
+            && !runtime.session().supports_block_refinement()
             && matches!(
                 config
                     .decoding_mode()
                     .unwrap_or_else(|| runtime.session().default_decoding_mode()),
                 oi_kit_inference_core::decoding::DecodingMode::Autoregressive
             )
+    }
+
+    pub(super) fn live_eligible(
+        runtime: &ModelRuntime<B, S>,
+        config: &TextGenerationConfig,
+    ) -> bool {
+        (config.prefill_chunk_policy() != PrefillChunkPolicy::Unchunked
+            || runtime.session().prefill_invocation_limit().is_some())
             && config.sampling().max_new_tokens != Some(0)
             && config.refinement_canvas().is_none()
             && runtime.session().active_parameter_overlay().is_none()
             && runtime.session().text_prefill_chunking_support().is_ok()
-            && !runtime.session().supports_block_refinement()
     }
 
     fn descriptor(

@@ -1,4 +1,7 @@
 //! Caller-owned, in-process prompt prefixes. Only Send may enter the token driver.
+mod collective;
+mod paired;
+mod prepared;
 use super::{
     loaded::map_controlled_generation_error,
     prompt_cache::{AttachedPromptCache, PromptCacheRun},
@@ -12,6 +15,7 @@ use oi_kit_inference_core::{
     GenerationCancellationToken, ModelRuntime, PrefillChunkPolicy, SemanticEvent,
     TextExecutionSession, TextGenerationBackend, TextGenerationConfig,
 };
+use oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache;
 use std::{collections::VecDeque, num::NonZeroUsize, rc::Rc, time::Instant};
 
 /// Caller-owned prefix bound to one loaded execution. Drop to release its state.
@@ -19,14 +23,48 @@ use std::{collections::VecDeque, num::NonZeroUsize, rc::Rc, time::Instant};
 pub struct DraftPrefill<T> {
     session: String,
     current: Option<Boundary<T>>,
+    cursor: Option<SavedCursor<T>>,
     interval: Option<NonZeroUsize>,
     // All boundaries belong to one lineage, ordered by increasing length.
     history: VecDeque<Boundary<T>>,
 }
 
+// Cursor snapshots include ingress and the request-local decoder schedule.
+// Never use token-only matches to restore them.
+struct SavedCursor<T> {
+    // A whole-input score handoff has no pending chunk schedule.
+    chunk: Option<NonZeroUsize>,
+    key: String,
+    position: usize,
+    bytes: u64,
+    slot: Rc<T>,
+    pending: Rc<dyn std::any::Any>,
+}
+
+impl<T> Clone for SavedCursor<T> {
+    fn clone(&self) -> Self {
+        Self {
+            chunk: self.chunk,
+            key: self.key.clone(),
+            position: self.position,
+            bytes: self.bytes,
+            slot: self.slot.clone(),
+            pending: self.pending.clone(),
+        }
+    }
+}
+
+enum Payload<T> {
+    Native(Rc<T>),
+    Paired {
+        owner: String,
+        cache: SpeculativePromptCache,
+    },
+}
+
 struct Boundary<T> {
     prefix: Rc<[u32]>,
-    state: Rc<T>,
+    state: Payload<T>,
     bytes: u64,
 }
 
@@ -34,7 +72,13 @@ impl<T> Clone for Boundary<T> {
     fn clone(&self) -> Self {
         Self {
             prefix: self.prefix.clone(),
-            state: self.state.clone(),
+            state: match &self.state {
+                Payload::Native(slot) => Payload::Native(slot.clone()),
+                Payload::Paired { owner, cache } => Payload::Paired {
+                    owner: owner.clone(),
+                    cache: cache.clone(),
+                },
+            },
             bytes: self.bytes,
         }
     }
@@ -43,11 +87,20 @@ impl<T> Clone for Boundary<T> {
 impl<T> DraftPrefill<T> {
     /// Completed decoder positions including any ordinary store hit.
     pub fn positions(&self) -> usize {
-        self.current.as_ref().map_or(0, |b| b.prefix.len())
+        if let Some(cursor) = &self.cursor {
+            return cursor.position;
+        }
+        self.current.as_ref().map_or(0, |b| match &b.state {
+            Payload::Paired { cache, .. } => cache.exact_input().map_or(b.prefix.len(), |(_, n)| n),
+            _ => b.prefix.len(),
+        })
     }
     /// Logical state and prefix bytes across all retained boundaries.
     /// Includes shared payloads, excludes allocator overhead.
     pub fn retained_bytes(&self) -> u64 {
+        if let Some(cursor) = &self.cursor {
+            return cursor.bytes;
+        }
         self.current
             .iter()
             .chain(&self.history)
@@ -72,13 +125,60 @@ impl<T> DraftPrefill<T> {
                 bytes -= old.bytes;
             } else {
                 self.current = None;
+                self.cursor = None;
                 return 0;
             }
         }
         bytes
     }
 
+    fn next_chunk(&self, matched: usize, limit: NonZeroUsize) -> (NonZeroUsize, bool) {
+        let mut chunk_limit = limit;
+        let mut checkpoint = false;
+        if let Some(interval) = self.interval {
+            let last = self.history.back().map_or(0, |b| b.prefix.len());
+            let distance = matched - last;
+            checkpoint = distance >= interval.get();
+            let until_next = if checkpoint {
+                interval
+            } else {
+                NonZeroUsize::new(interval.get() - distance).expect("positive distance")
+            };
+            chunk_limit = chunk_limit.min(until_next);
+        }
+        (chunk_limit, checkpoint)
+    }
+
+    fn paired_owner(&self) -> Option<&str> {
+        match &self.current.as_ref()?.state {
+            Payload::Paired { owner, .. } => Some(owner),
+            _ => None,
+        }
+    }
+
+    pub(super) fn send_cache(
+        &self,
+        session: &str,
+        owner: &str,
+        store: Option<SpeculativePromptCache>,
+    ) -> Option<SpeculativePromptCache> {
+        if self.session != session || self.paired_owner() != Some(owner) {
+            return store;
+        }
+        Some(
+            store
+                .unwrap_or_else(|| SpeculativePromptCache::new(0))
+                .with_prefixes(self.current.iter().chain(&self.history).filter_map(|b| {
+                    match &b.state {
+                        Payload::Paired { cache, .. } => Some(cache),
+                        _ => None,
+                    }
+                })),
+        )
+    }
+
     fn rewind(&mut self, matched: usize) {
+        self.cursor = None;
         while self.positions() > matched {
             self.current = self.history.pop_back();
         }
@@ -148,6 +248,9 @@ fn writable_slot<
     runtime: &mut ModelRuntime<B, S>,
     slot: Rc<S::NativeTextState>,
 ) -> Result<S::NativeTextState, PreparedChatError> {
+    if runtime.session().collective_draft() {
+        return S::copy_native_text_state(runtime, &slot).map_err(backend);
+    }
     match Rc::try_unwrap(slot) {
         Ok(slot) => Ok(slot),
         Err(shared) => S::copy_native_text_state(runtime, &shared).map_err(backend),
@@ -155,6 +258,18 @@ fn writable_slot<
 }
 
 pub(super) trait Candidate<B: TextGenerationBackend, S: TextExecutionSession<B>> {
+    fn cursor_eligible(
+        &self,
+        runtime: &ModelRuntime<B, S>,
+        session: &str,
+        config: &TextGenerationConfig,
+    ) -> bool;
+    fn resume_cursor(
+        &mut self,
+        runtime: &mut ModelRuntime<B, S>,
+        session: &str,
+        prompt: &mut S::Prompt,
+    ) -> Result<usize, PreparedChatError>;
     fn matched(&mut self, session: &str, tokens: &[u32]) -> usize;
     fn consume(
         &mut self,
@@ -166,8 +281,56 @@ pub(super) trait Candidate<B: TextGenerationBackend, S: TextExecutionSession<B>>
 impl<B: TextGenerationBackend, S: TextExecutionSession<B> + NativeTextStateSession<B>>
     Candidate<B, S> for DraftPrefill<S::NativeTextState>
 {
+    fn cursor_eligible(
+        &self,
+        runtime: &ModelRuntime<B, S>,
+        session: &str,
+        config: &TextGenerationConfig,
+    ) -> bool {
+        let Some(saved) = self.cursor.as_ref().filter(|_| self.session == session) else {
+            return false;
+        };
+        let Some(chunk) = saved.chunk else {
+            return score_eligible(runtime, config);
+        };
+        AttachedPromptCache::live_eligible(runtime, config)
+            && !matches!(config.prefill_chunk_policy(),PrefillChunkPolicy::Bounded(limit) if limit<chunk)
+    }
+
+    fn resume_cursor(
+        &mut self,
+        runtime: &mut ModelRuntime<B, S>,
+        session: &str,
+        prompt: &mut S::Prompt,
+    ) -> Result<usize, PreparedChatError> {
+        let Some(saved) = self.cursor.take() else {
+            return Ok(0);
+        };
+        if session != self.session || S::draft_input_identity(prompt) != Some(&saved.key) {
+            return Ok(0);
+        }
+        let Some(pending) = saved.pending.downcast_ref::<S::Prompt>() else {
+            return Ok(0);
+        };
+        if saved.chunk.is_none() {
+            if !S::adopt_draft_scores(prompt, pending) {
+                return Ok(0);
+            }
+            let mut slot = writable_slot(runtime, saved.slot)?;
+            S::exchange_native_text_state(runtime, &mut slot).map_err(backend)?;
+            return Ok(saved.position);
+        }
+        let Some(cursor) = S::copy_draft_cursor(pending).map_err(PreparedChatError::Backend)?
+        else {
+            return Ok(0);
+        };
+        let mut slot = writable_slot(runtime, saved.slot)?;
+        S::exchange_native_text_state(runtime, &mut slot).map_err(backend)?;
+        *prompt = cursor.pending;
+        Ok(cursor.position)
+    }
     fn matched(&mut self, session: &str, tokens: &[u32]) -> usize {
-        let n = if self.session == session {
+        let n = if self.session == session && self.paired_owner().is_none() {
             self.matching_positions(tokens)
         } else {
             0
@@ -185,7 +348,10 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B> + NativeTextStateSessi
         // the exchanged slot contains the freshly reset state.
         if let Some(slot) = self.current.take() {
             if install {
-                let mut slot = writable_slot(runtime, slot.state)?;
+                let Payload::Native(slot) = slot.state else {
+                    unreachable!("matched native draft")
+                };
+                let mut slot = writable_slot(runtime, slot)?;
                 S::exchange_native_text_state(runtime, &mut slot).map_err(backend)?;
             }
         }
@@ -204,9 +370,27 @@ pub(super) fn prepare_prefix<'a, B: TextGenerationBackend, S: TextExecutionSessi
     tokens: &[u32],
     cancel: &GenerationCancellationToken,
 ) -> Result<(Option<PromptCacheRun<'a, B, S>>, usize), PreparedChatError> {
+    if runtime.session().collective_draft() {
+        let Some(draft) = draft else {
+            return Ok((None, 0));
+        };
+        let live = if !cancel.is_cancelled() && collective::eligible(runtime, config) {
+            draft.matched(session, tokens)
+        } else {
+            0
+        };
+        let digest = collective::span(tokens, live, tokens.len(), tokens.len());
+        let agreed = runtime
+            .session()
+            .agree_draft_span(digest)
+            .map_err(PreparedChatError::Backend)?;
+        let live = if agreed { live } else { 0 };
+        draft.consume(runtime, live > 0)?;
+        return Ok((None, live));
+    }
     if cancel.is_cancelled()
         || (store.is_none() && draft.is_none())
-        || !AttachedPromptCache::eligible(runtime, config)
+        || !AttachedPromptCache::live_eligible(runtime, config)
     {
         return Ok((None, 0));
     }
@@ -214,19 +398,20 @@ pub(super) fn prepare_prefix<'a, B: TextGenerationBackend, S: TextExecutionSessi
     let mut stats = PromptCacheStats::default();
     let mut draft = draft;
     let mut live = draft.as_mut().map_or(0, |d| d.matched(session, tokens));
-    let active = if let Some(cache) = store {
-        if let Some(n) = cache.lookup(runtime, tokens, live, &mut stats)? {
-            if n > 0 {
-                live = 0;
-                stats.reused_tokens = n;
+    let active =
+        if let Some(cache) = store.filter(|_| AttachedPromptCache::eligible(runtime, config)) {
+            if let Some(n) = cache.lookup(runtime, tokens, live, &mut stats)? {
+                if n > 0 {
+                    live = 0;
+                    stats.reused_tokens = n;
+                }
+                Some(cache)
+            } else {
+                None
             }
-            Some(cache)
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
     if let Some(draft) = draft {
         draft.consume(runtime, live > 0)?;
     }
@@ -256,6 +441,7 @@ impl<
         DraftPrefill {
             session: self.session_identity.clone(),
             current: None,
+            cursor: None,
             interval: None,
             history: VecDeque::new(),
         }
@@ -284,6 +470,7 @@ impl<
         Ok(Some(DraftPrefill {
             session: draft.session.clone(),
             current: draft.current.clone(),
+            cursor: draft.cursor.clone(),
             interval: draft.interval,
             history: draft.history.clone(),
         }))
@@ -300,6 +487,10 @@ impl<
         cancel: &GenerationCancellationToken,
     ) -> Result<DraftProgress, PreparedChatError> {
         use DraftStatus::*;
+
+        if self.runtime.session().collective_draft() {
+            return self.advance_collective(draft, input, settings, limits, cancel);
+        }
         let mut progress = DraftProgress {
             status: Unavailable,
             reused: 0,
@@ -310,7 +501,9 @@ impl<
             progress.status = Cancelled;
             return Ok(progress);
         }
-        if !self.runtime.session().has_prompt_cache_prefix_boundaries()
+
+        if !(self.runtime.session().has_prompt_cache_prefix_boundaries()
+            || self.runtime.session().has_draft_cursor())
             || !matches!(
                 S::native_text_state_support(&self.runtime),
                 ControlSupport::Supported
@@ -322,15 +515,26 @@ impl<
             .validate_session(&self.session_identity)
             .map_err(PreparedChatError::Backend)?;
         let input = self.tokenize_rendered_input(input)?.into_unbound();
+        let (config, _) = self.resolve_chat_input_settings(settings, &input)?;
+        if !AttachedPromptCache::live_eligible(&self.runtime, &config) {
+            return Ok(progress);
+        }
+        if self.runtime.session().has_draft_cursor() {
+            let prompt = match input {
+                PreparedChatInput::PreparedInput { prompt, .. } => prompt,
+                PreparedChatInput::TokenIds { token_ids, .. } => {
+                    S::prepare_text_prompt(self.runtime.backend(), token_ids).map_err(backend)?
+                }
+                _ => return Ok(progress),
+            };
+            return self.advance_cursor(draft, prompt, config, limits, cancel);
+        }
         let PreparedChatInput::TokenIds { ref token_ids, .. } = input else {
             return Ok(progress);
         };
-        let (config, _) = self.resolve_chat_input_settings(settings, &input)?;
-        if !AttachedPromptCache::eligible(&self.runtime, &config) {
-            return Ok(progress);
-        }
+        draft.cursor = None;
         let goal = token_ids.len().saturating_sub(limits.tail.get());
-        let matched = if draft.session == self.session_identity {
+        let matched = if draft.session == self.session_identity && draft.paired_owner().is_none() {
             draft.matching_positions(token_ids)
         } else {
             0
@@ -360,30 +564,25 @@ impl<
         }
         self.start_independent_request()
             .map_err(PreparedChatError::Backend)?;
+        let store = self
+            .prompt_cache_store
+            .as_ref()
+            .filter(|_| AttachedPromptCache::eligible(&self.runtime, &config));
         let previous = draft.positions();
-        let mut chunk_limit = limits.chunk;
-        let mut checkpoint = false;
-        if let Some(interval) = draft.interval {
-            let last = draft.history.back().map_or(0, |b| b.prefix.len());
-            let distance = matched - last;
-            checkpoint = distance >= interval.get();
-            let until_next = if checkpoint {
-                interval
-            } else {
-                NonZeroUsize::new(interval.get() - distance).expect("positive distance")
-            };
-            chunk_limit = chunk_limit.min(until_next);
-        }
+        let (chunk_limit, checkpoint) = draft.next_chunk(matched, limits.chunk);
         // A store hit can advance directly to the goal. Admit that worst
         // case before importing anything. Without a lookup only one chunk can grow.
-        let additional = if matched == 0 && self.prompt_cache_store.is_some() {
+        let additional = if matched == 0 && store.is_some() {
             goal
         } else {
             chunk_limit.get().min(goal.saturating_sub(matched))
         };
         let (source, base) = if matched > 0 {
             let current = draft.current.as_ref().expect("matched draft");
-            (current.state.clone(), current.bytes)
+            let Payload::Native(state) = &current.state else {
+                unreachable!("matched native draft")
+            };
+            (state.clone(), current.bytes)
         } else {
             let Some(estimate) =
                 S::estimate_native_text_state(&self.runtime, None).map_err(backend)?
@@ -427,7 +626,7 @@ impl<
                 progress.reused = matched;
             } else {
                 progress.discarded += previous;
-                if let Some(cache) = &self.prompt_cache_store {
+                if let Some(cache) = store {
                     progress.reused = cache
                         .lookup(
                             &mut self.runtime,
@@ -501,7 +700,7 @@ impl<
                 S::exchange_native_text_state(&mut self.runtime, &mut slot).map_err(backend)?;
                 draft.reserve_history(limits.retained_bytes - bytes);
                 draft.current = Some(Boundary {
-                    state: Rc::new(slot),
+                    state: Payload::Native(Rc::new(slot)),
                     prefix: Rc::from(&token_ids[..n]),
                     bytes,
                 });
@@ -534,4 +733,20 @@ impl<
     ) -> Result<GenerationOutput, PreparedChatError> {
         self.session().generate_with_draft(request, draft)
     }
+}
+
+pub(super) fn score_eligible<B: TextGenerationBackend, S: TextExecutionSession<B>>(
+    runtime: &ModelRuntime<B, S>,
+    config: &TextGenerationConfig,
+) -> bool {
+    config.sampling().max_new_tokens != Some(0)
+        && runtime.session().active_parameter_overlay().is_none()
+        && !runtime.session().supports_block_refinement()
+        && config.refinement_canvas().is_none()
+        && matches!(
+            config
+                .decoding_mode()
+                .unwrap_or_else(|| runtime.session().default_decoding_mode()),
+            oi_kit_inference_core::decoding::DecodingMode::Autoregressive
+        )
 }

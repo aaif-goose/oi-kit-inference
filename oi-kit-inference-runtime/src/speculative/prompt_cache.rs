@@ -7,7 +7,9 @@ use std::{
     rc::{Rc, Weak},
 };
 
+#[derive(Clone)]
 struct Entry {
+    exact: Option<(String, usize)>,
     tokens: Rc<[u32]>,
     state: Rc<dyn Any>,
     bytes: u64,
@@ -18,6 +20,7 @@ struct Entries {
     generation: Rc<()>,
     budget: u64,
     retained: u64,
+    declined: bool,
     entries: VecDeque<Entry>,
 }
 
@@ -25,29 +28,175 @@ impl Entries {
     fn clear(&mut self) {
         self.entries.clear();
         self.retained = 0;
+        self.declined = false;
         self.generation = Rc::new(());
     }
 }
 
 /// Retains settled native target and assistant state for a single generation owner.
 #[derive(Clone)]
-pub struct SpeculativePromptCache(Rc<RefCell<Entries>>);
+pub struct SpeculativePromptCache {
+    store: Rc<RefCell<Entries>>,
+    // Private snapshots are borrowed by one operation. Only the destination
+    // store receives publications, so typing cannot displace submitted history.
+    hints: Vec<Entry>,
+    stop_at_prefix: bool,
+    exact: Option<(String, usize)>,
+    selected: Rc<std::cell::Cell<usize>>,
+}
 
 impl SpeculativePromptCache {
     /// Creates an empty cache with a hard retained-byte ceiling.
     pub fn new(budget: u64) -> Self {
-        Self(Rc::new(RefCell::new(Entries {
-            session: String::new(),
-            generation: Rc::new(()),
-            budget,
-            retained: 0,
-            entries: VecDeque::new(),
-        })))
+        Self {
+            store: Rc::new(RefCell::new(Entries {
+                session: String::new(),
+                generation: Rc::new(()),
+                budget,
+                retained: 0,
+                declined: false,
+                entries: VecDeque::new(),
+            })),
+            hints: vec![],
+            exact: None,
+            stop_at_prefix: false,
+            selected: Default::default(),
+        }
+    }
+
+    /// Borrows one settled submitted checkpoint without changing publication
+    /// order. The returned private owner also charges its own token index.
+    pub fn borrow_prefix(
+        &self,
+        session: &str,
+        ids: &[u32],
+        minimum: usize,
+        budget: u64,
+    ) -> Option<(Self, usize, u64)> {
+        let store = self.store.borrow();
+        if store.session != session {
+            return None;
+        }
+        let (entry, charge) = store
+            .entries
+            .iter()
+            .filter(|e| e.tokens.len() > minimum && ids.starts_with(&e.tokens))
+            .filter_map(|e| {
+                Some((
+                    e,
+                    e.bytes
+                        .checked_add(std::mem::size_of_val(&*e.tokens) as u64)?,
+                ))
+            })
+            .filter(|(_, bytes)| *bytes <= budget)
+            .max_by_key(|(e, _)| e.tokens.len())?;
+        let private = Self::new(entry.bytes);
+        {
+            let mut retained = private.store.borrow_mut();
+            retained.session.clone_from(&store.session);
+            retained.retained = entry.bytes;
+            retained.entries.push_back(entry.clone());
+        }
+        Some((private, entry.tokens.len(), charge))
+    }
+
+    /// Whether the private destination declined publication on size grounds.
+    pub fn over_budget(&self) -> bool {
+        self.store.borrow().declined
+    }
+
+    /// One unpublished prefill destination. The caller binds the predecessor
+    /// to the same target, assistant, and parameter generation.
+    pub fn private_prefix(budget: u64, previous: Option<&Self>) -> Self {
+        let mut result = Self::new(budget);
+        result.stop_at_prefix = true;
+        if let Some(previous) = previous {
+            result
+                .hints
+                .extend(previous.store.borrow().entries.iter().cloned());
+        }
+        result
+    }
+
+    /// Admits a single whole prepared input. This store is private to the draft.
+    pub fn private_exact(budget: u64, key: String, positions: usize) -> Self {
+        let mut cache = Self::private_prefix(budget, None);
+        cache.exact = Some((key, positions));
+        cache
+    }
+
+    /// Complete inputs use a semantic digest instead of a token-only boundary.
+    pub fn exact_input(&self) -> Option<(&str, usize)> {
+        self.exact.as_ref().map(|(key, n)| (key.as_str(), *n))
+    }
+
+    /// Binds a private whole-request save or restore to this exact prepared prompt.
+    pub fn bind_exact<T>(&self, prompt: &mut crate::text_session_driver::PreparedTextPrompt<T>) {
+        let Some(identity) = prompt.cache_identity() else {
+            return;
+        };
+        let key = identity.prefix_content_fingerprint();
+        let hit = self
+            .hints
+            .iter()
+            .find(|e| e.exact.as_ref().is_some_and(|(k, _)| k == key));
+        let Some(exact) = hit
+            .and_then(|e| e.exact.as_ref())
+            .or_else(|| self.exact.as_ref().filter(|(k, _)| k == key))
+        else {
+            return;
+        };
+        if hit.is_some() {
+            self.selected.set(exact.1);
+        }
+        prompt.speculative_prefix = Some(Box::new(PrefixPrefill {
+            cache: self.clone(),
+            generation: Rc::downgrade(&self.store.borrow().generation),
+            saved: hit.map(|e| Rc::downgrade(&e.state)),
+            offset: 0,
+            tokens: Rc::from([]),
+            prefix: None,
+            suffix: None,
+            exact: Some(exact.clone()),
+        }));
+    }
+
+    /// Finalizes a private checkpoint and releases its predecessor.
+    pub fn finish_prefix(&mut self) -> Option<(usize, u64)> {
+        self.hints.clear();
+        let store = self.store.borrow();
+        let entry = store.entries.back()?;
+        Some((
+            entry.exact.as_ref().map_or(entry.tokens.len(), |(_, n)| *n),
+            store.retained,
+        ))
+    }
+
+    /// Adds read-only draft candidates to a single submitted request.
+    pub fn with_prefixes<'a>(&self, prefixes: impl Iterator<Item = &'a Self>) -> Self {
+        let mut result = Self {
+            store: self.store.clone(),
+            hints: vec![],
+            exact: None,
+            stop_at_prefix: false,
+            selected: Default::default(),
+        };
+        for prefix in prefixes {
+            result
+                .hints
+                .extend(prefix.store.borrow().entries.iter().cloned());
+        }
+        result
+    }
+
+    /// Length selected from private state, subject to executor restoration.
+    pub fn selected_prefix(&self) -> usize {
+        self.selected.get()
     }
 
     /// Discards snapshots when the caller can replace the paired source.
     pub fn clear(&self) {
-        self.0.borrow_mut().clear();
+        self.store.borrow_mut().clear();
     }
 
     /// Materializes an intact prompt and the plain token spans eligible for native prefix reuse.
@@ -72,28 +221,49 @@ impl SpeculativePromptCache {
         ids: &[u32],
         mut prepare: impl FnMut(Vec<u32>) -> Result<P, E>,
     ) -> Result<Option<PrefixPrefill<P>>, E> {
-        let Some(last) = ids.len().checked_sub(1).filter(|n| *n > 0) else {
+        let Some(last) = ids
+            .len()
+            .checked_sub(1)
+            .filter(|n| self.stop_at_prefix || *n > 0)
+        else {
             return Ok(None);
         };
         // Leave a fresh scoring row and tolerate changes to the previous chat trailer.
-        let boundary = if last >= 64 {
+        let mut boundary = if self.stop_at_prefix {
+            ids.len()
+        } else if last >= 64 {
             last / 64 * 64
         } else {
             last.div_ceil(2)
         };
-        let mut store = self.0.borrow_mut();
+        let mut store = self.store.borrow_mut();
         if store.session != session {
             store.clear();
             store.session = session.to_owned();
+        }
+        let hint = self
+            .hints
+            .iter()
+            .filter(|e| e.exact.is_none() && e.tokens.len() <= last && ids.starts_with(&e.tokens))
+            .max_by_key(|e| e.tokens.len());
+        if let Some(e) = hint {
+            boundary = boundary.max(e.tokens.len());
         }
         let hit = store
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.tokens.len() <= boundary && ids.starts_with(&e.tokens))
+            .filter(|(_, e)| {
+                e.exact.is_none() && e.tokens.len() <= last && ids.starts_with(&e.tokens)
+            })
             .max_by_key(|(_, e)| e.tokens.len())
             .map(|(i, _)| i);
-        let (offset, saved) = if let Some(i) = hit {
+        let (offset, saved) = if let Some(e) =
+            hint.filter(|e| hit.is_none_or(|i| store.entries[i].tokens.len() <= e.tokens.len()))
+        {
+            self.selected.set(e.tokens.len());
+            (e.tokens.len(), Some(Rc::downgrade(&e.state)))
+        } else if let Some(i) = hit {
             let e = store.entries.remove(i).unwrap();
             let found = (e.tokens.len(), Some(Rc::downgrade(&e.state)));
             store.entries.push_back(e);
@@ -101,9 +271,11 @@ impl SpeculativePromptCache {
         } else {
             (0, None)
         };
+        boundary = boundary.max(offset);
         let generation = Rc::downgrade(&store.generation);
         drop(store);
         Ok(Some(PrefixPrefill {
+            exact: None,
             cache: self.clone(),
             generation,
             saved,
@@ -114,7 +286,9 @@ impl SpeculativePromptCache {
             } else {
                 None
             },
-            suffix: prepare(ids[boundary..].to_vec())?,
+            suffix: (!self.stop_at_prefix)
+                .then(|| prepare(ids[boundary..].to_vec()))
+                .transpose()?,
         }))
     }
 }
@@ -122,13 +296,14 @@ impl SpeculativePromptCache {
 /// Prepared spans and a settled checkpoint for a single plain-text prefill.
 #[derive(Clone)]
 pub struct PrefixPrefill<P> {
+    pub(crate) exact: Option<(String, usize)>,
     cache: SpeculativePromptCache,
     generation: Weak<()>,
     pub(crate) saved: Option<Weak<dyn Any>>,
     pub(crate) offset: usize,
     pub(crate) tokens: Rc<[u32]>,
     pub(crate) prefix: Option<P>,
-    pub(crate) suffix: P,
+    pub(crate) suffix: Option<P>,
 }
 
 impl<P> PrefixPrefill<P> {
@@ -145,14 +320,22 @@ impl<P> PrefixPrefill<P> {
         estimate: Option<u64>,
         snapshot: impl FnOnce() -> Result<Option<S>, E>,
     ) -> Result<(), E> {
+        if self.exact.is_some() && !self.cache.stop_at_prefix {
+            return Ok(());
+        }
         let Some(bytes) = estimate
+            .and_then(|n| n.checked_add(self.exact.as_ref().map_or(0, |(key, _)| key.len() as u64)))
             .and_then(|n| n.checked_add(std::mem::size_of_val(&*self.tokens) as u64))
             .and_then(|n| n.checked_add(std::mem::size_of::<Entry>() as u64))
         else {
             return Ok(());
         };
-        let mut store = self.cache.0.borrow_mut();
-        if self.generation.strong_count() == 0 || bytes > store.budget {
+        let mut store = self.cache.store.borrow_mut();
+        if self.generation.strong_count() == 0 {
+            return Ok(());
+        }
+        if bytes > store.budget {
+            store.declined = true;
             return Ok(());
         }
         while store.retained > store.budget - bytes {
@@ -164,6 +347,7 @@ impl<P> PrefixPrefill<P> {
         };
         let state = Rc::new(snapshot);
         store.entries.push_back(Entry {
+            exact: self.exact.clone(),
             tokens: self.tokens.clone(),
             state,
             bytes,
@@ -175,7 +359,8 @@ impl<P> PrefixPrefill<P> {
 
 /// Evaluates the uncached spans of a causal prompt. The route defines the
 /// complete mutable model state at the boundary, independently of sampling.
-pub(crate) fn prefill_causal<P, C, S: 'static, O, E>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_causal<P, C, S: 'static, O: Clone + 'static, E>(
     full: P,
     fragments: Option<Box<PrefixPrefill<P>>>,
     cache: &mut C,
@@ -183,8 +368,22 @@ pub(crate) fn prefill_causal<P, C, S: 'static, O, E>(
     restore: impl FnOnce(&S, &mut C) -> Result<(), E>,
     estimate: impl FnOnce(&C) -> Option<u64>,
     save: impl FnOnce(&C) -> Result<S, E>,
+    score_bytes: impl FnOnce(&O) -> Option<oi_kit_inference_core::execution_control::SnapshotEstimate>,
 ) -> Result<(O, usize, usize), E> {
     if let Some(mut spans) = fragments {
+        if let Some((_, positions)) = &spans.exact {
+            if let Some(saved) = spans.saved.as_ref().and_then(|s| s.upgrade()) {
+                if let Some((snapshot, output)) = saved.downcast_ref::<(S, O)>() {
+                    restore(snapshot, cache)?;
+                    return Ok((output.clone(), 0, *positions));
+                }
+            }
+            let (output, count) = evaluate(&full, cache)?;
+            let bytes =
+                estimate(cache).and_then(|n| n.checked_add(score_bytes(&output)?.retained_bytes));
+            spans.publish(bytes, || save(cache).map(|state| (state, output.clone())))?;
+            return Ok((output, count, 0));
+        }
         if let Some(saved) = spans.saved.take() {
             if let Some(snapshot) = saved.upgrade().and_then(|state| state.downcast::<S>().ok()) {
                 restore(&snapshot, cache)?;
@@ -195,10 +394,14 @@ pub(crate) fn prefill_causal<P, C, S: 'static, O, E>(
         }
         let mut evaluated = 0;
         if let Some(prefix) = spans.prefix.take() {
-            evaluated = evaluate(&prefix, cache)?.1;
+            let (output, count) = evaluate(&prefix, cache)?;
+            evaluated = count;
             spans.publish(estimate(cache), || save(cache))?;
+            if spans.suffix.is_none() {
+                return Ok((output, count, spans.offset));
+            }
         }
-        let (output, count) = evaluate(&spans.suffix, cache)?;
+        let (output, count) = evaluate(spans.suffix.as_ref().expect("submitted suffix"), cache)?;
         Ok((output, evaluated + count, spans.offset))
     } else {
         let (output, count) = evaluate(&full, cache)?;

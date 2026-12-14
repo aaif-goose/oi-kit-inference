@@ -62,6 +62,7 @@ pub struct PlannedModel<
     M = LoadedModel<B, I>,
 > {
     model: M,
+    source_identity: String,
     prefix_cache: Option<SpeculativePromptCache>,
     drafting: S,
     drafting_plan: Option<DraftingPlan>,
@@ -85,6 +86,7 @@ impl<
             drafting,
             drafting_plan: Some(plan),
             options: None,
+            source_identity: super::observed::new_identity("draft-source"),
             prefix_cache: None,
             backend: PhantomData,
         }
@@ -178,6 +180,7 @@ impl<
     }
     /// Borrows target and source for resource inspection.
     pub fn parts_mut(&mut self) -> (&mut LoadedModel<B, I>, &mut S) {
+        self.source_identity = super::observed::new_identity("draft-source");
         if let Some(cache) = &self.prefix_cache {
             cache.clear();
         }
@@ -191,6 +194,7 @@ impl<
             drafting: NoDrafting,
             drafting_plan: Some(DraftingPlan::Disabled),
             options: None,
+            source_identity: super::observed::new_identity("draft-source"),
             prefix_cache: None,
             backend: PhantomData,
         }
@@ -219,11 +223,11 @@ where
         &mut self,
         request: GenerationRequest<'_, I::Prompt, F>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
-        self.generate_inner(request, None)
+        self.generate_inner(request, None, self.prefix_cache.clone())
     }
 
     /// Sends the full request, offering a previously prepared prefix to the
-    /// target-only path. Speculative sources retain their normal paired state.
+    /// selected source. Paired checkpoints belong to this planning owner.
     pub fn generate_with_draft<F: FnMut(SemanticEvent)>(
         &mut self,
         request: GenerationRequest<'_, I::Prompt, F>,
@@ -232,13 +236,19 @@ where
     where
         I: oi_kit_inference_core::execution_control::NativeTextStateSession<B>,
     {
-        self.generate_inner(request, Some(&mut draft))
+        let cache = draft.send_cache(
+            &self.model().session_identity,
+            &self.source_identity,
+            self.prefix_cache.clone(),
+        );
+        self.generate_inner(request, Some(&mut draft), cache)
     }
 
     fn generate_inner<F: FnMut(SemanticEvent)>(
         &mut self,
         mut request: GenerationRequest<'_, I::Prompt, F>,
         draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
+        cache: Option<SpeculativePromptCache>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
         let started = std::time::Instant::now();
         request.link_cancellation();
@@ -253,14 +263,15 @@ where
             }
         };
         let limits = self.drafting_options()?;
-        self.drafting.generate(
+        let output = self.drafting.generate(
             self.model.borrow_mut(),
             request,
             limits,
             started,
-            self.prefix_cache.clone(),
+            cache.clone(),
             draft,
-        )
+        )?;
+        Ok(attribute_prefix(output, cache.as_ref()))
     }
 }
 
@@ -298,6 +309,7 @@ impl<
             drafting: NoDrafting,
             drafting_plan: None,
             options: None,
+            source_identity: super::observed::new_identity("draft-source"),
             prefix_cache: None,
             backend: PhantomData,
         }
@@ -309,6 +321,7 @@ impl<
             drafting: NoDrafting,
             drafting_plan: None,
             options: None,
+            source_identity: super::observed::new_identity("draft-source"),
             prefix_cache: None,
             backend: PhantomData,
         }
@@ -335,10 +348,25 @@ impl<
             drafting,
             drafting_plan: None,
             options,
+            source_identity: super::observed::new_identity("draft-source"),
             prefix_cache: None,
             backend: PhantomData,
         }
     }
+}
+
+fn attribute_prefix(
+    output: GenerationOutput<GenerationStats>,
+    cache: Option<&SpeculativePromptCache>,
+) -> GenerationOutput<GenerationStats> {
+    output.map_stats(|mut stats| {
+        if let (Some(cache), Some(paired)) = (cache, stats.drafting.as_ref()) {
+            if cache.selected_prefix() == paired.cached_prompt_tokens() {
+                stats.draft_prefix_tokens = cache.selected_prefix();
+            }
+        }
+        stats
+    })
 }
 
 fn speculative_output(
@@ -701,9 +729,45 @@ where
     /// Dropping an unfinished scope cancels and settles its existing driver.
     pub fn with_controlled<F, D>(
         &mut self,
+        request: GenerationRequest<'_, I::Prompt, F>,
+        options: GenerationControlOptions,
+        drive: D,
+    ) -> Result<GenerationOutput<GenerationStats>, SessionControlError>
+    where
+        F: FnMut(SemanticEvent),
+        D: FnOnce(&mut GenerationControl<'_, '_, B, I>) -> Result<(), SessionControlError>,
+    {
+        self.control_inner(request, options, drive, None, self.prefix_cache.clone())
+    }
+
+    /// Drives a submitted request with a private prefix through ordinary or paired control.
+    pub fn with_controlled_with_draft<F, D>(
+        &mut self,
+        request: GenerationRequest<'_, I::Prompt, F>,
+        mut draft: super::DraftPrefill<I::NativeTextState>,
+        options: GenerationControlOptions,
+        drive: D,
+    ) -> Result<GenerationOutput<GenerationStats>, SessionControlError>
+    where
+        I: oi_kit_inference_core::execution_control::NativeTextStateSession<B>,
+        F: FnMut(SemanticEvent),
+        D: FnOnce(&mut GenerationControl<'_, '_, B, I>) -> Result<(), SessionControlError>,
+    {
+        let cache = draft.send_cache(
+            &self.model().session_identity,
+            &self.source_identity,
+            self.prefix_cache.clone(),
+        );
+        self.control_inner(request, options, drive, Some(&mut draft), cache)
+    }
+
+    fn control_inner<F, D>(
+        &mut self,
         mut request: GenerationRequest<'_, I::Prompt, F>,
         options: GenerationControlOptions,
         drive: D,
+        draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
+        cache: Option<SpeculativePromptCache>,
     ) -> Result<GenerationOutput<GenerationStats>, SessionControlError>
     where
         F: FnMut(SemanticEvent),
@@ -724,15 +788,17 @@ where
         let limits = self
             .drafting_options()
             .map_err(PreparedChatError::Generation)?;
-        self.drafting.controlled(
+        let output = self.drafting.controlled(
             self.model.borrow_mut(),
             request,
             options,
             limits,
             started,
-            self.prefix_cache.clone(),
+            cache.clone(),
+            draft,
             drive,
-        )
+        )?;
+        Ok(attribute_prefix(output, cache.as_ref()))
     }
     /// Runs explicit advancement continuously, delivering bounded records on demand.
     /// Breaking delivery cancels the same driver and closes further step delivery.
@@ -786,6 +852,7 @@ trait ControlSource<
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         prefix_cache: Option<SpeculativePromptCache>,
+        candidate: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
         drive: D,
     ) -> Result<GenerationOutput<GenerationStats>, SessionControlError>
     where
@@ -809,6 +876,7 @@ where
         _limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         _prefix_cache: Option<SpeculativePromptCache>,
+        candidate: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
         drive: D,
     ) -> Result<GenerationOutput<GenerationStats>, SessionControlError>
     where
@@ -918,12 +986,13 @@ where
         prepared.cancellation = Some(request.cancellation.clone());
         let emit = |_: super::ControlledGenerationRecord| std::ops::ControlFlow::Continue(());
         prepared.preparation_elapsed = started.elapsed();
-        let mut session = model.start_controlled(
+        let mut session = model.start_controlled_inner(
             prepared,
             request.caller_stop_sequences,
             control,
             emit,
             request.output_mode,
+            candidate,
         )?;
         drive(&mut GenerationControl::Ordinary {
             session: &mut session,
@@ -944,6 +1013,7 @@ where
             session.finish_reason().expect("settled controlled request"),
             session.timing(),
             GenerationStats {
+                draft_prefix_tokens: session.draft_prefix_tokens(),
                 prompt_cache: session.prompt_cache_stats().cloned(),
                 prefill_chunk_tokens: session.prefill_chunk_tokens(),
                 ..GenerationStats::default()
@@ -964,12 +1034,14 @@ where
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         prefix_cache: Option<SpeculativePromptCache>,
+        candidate: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
         drive: D,
     ) -> Result<GenerationOutput<GenerationStats>, SessionControlError>
     where
         F: FnMut(SemanticEvent),
         D: FnOnce(&mut GenerationControl<'_, '_, B, I>) -> Result<(), SessionControlError>,
     {
+        let _ = candidate;
         let mode = request.output_mode;
         #[cfg(feature = "tensor-capture")]
         let mut options = options;
@@ -1046,6 +1118,7 @@ where
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         prefix_cache: Option<SpeculativePromptCache>,
+        candidate: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
         drive: D,
     ) -> Result<GenerationOutput<GenerationStats>, SessionControlError>
     where
@@ -1060,6 +1133,7 @@ where
                 limits,
                 started,
                 prefix_cache,
+                candidate,
                 drive,
             ),
             None => NoDrafting.controlled(
@@ -1069,7 +1143,100 @@ where
                 limits,
                 started,
                 prefix_cache,
+                candidate,
                 drive,
+            ),
+        }
+    }
+}
+
+trait PairedSource<D> {
+    fn paired(&mut self) -> Option<SpeculativeDraft<'_, D>>;
+}
+impl<D> PairedSource<D> for NoDrafting {
+    fn paired(&mut self) -> Option<SpeculativeDraft<'_, D>> {
+        None
+    }
+}
+impl<D> PairedSource<D> for SpeculativeDraft<'_, D> {
+    fn paired(&mut self) -> Option<SpeculativeDraft<'_, D>> {
+        Some(self.reborrow())
+    }
+}
+impl<D> PairedSource<D> for RealizedDrafting<D> {
+    fn paired(&mut self) -> Option<SpeculativeDraft<'_, D>> {
+        self.as_speculative_draft()
+    }
+}
+
+#[allow(private_bounds)]
+impl<B, I, S, M> PlannedModel<B, I, S, M>
+where
+    B: SpeculativeBatchBackend<I>,
+    I: oi_kit_inference_core::TextExecutionSession<B>
+        + oi_kit_inference_core::AutomaticPromptCacheSession<B>
+        + oi_kit_inference_core::execution_control::NativeTextStateSession<B>,
+    M: BorrowMut<LoadedModel<B, I>>,
+    S: PairedSource<B::Drafter>,
+{
+    /// Evaluates a complete prepared input, including conditioning or predictor
+    /// state for a paired source. The whole invocation must fit the given bound.
+    pub fn prefill_exact_draft(
+        &mut self,
+        draft: &mut super::DraftPrefill<I::NativeTextState>,
+        input: super::PreparedChatInput<'_, I::Prompt>,
+        settings: PreparedChatGenerationSettings,
+        max_positions: std::num::NonZeroUsize,
+        retained_bytes: u64,
+        cancel: &oi_kit_inference_core::GenerationCancellationToken,
+    ) -> Result<super::DraftProgress, PreparedChatError> {
+        let settings = self.resolve_settings(settings)?;
+        let model = self.model.borrow_mut();
+        match self.drafting.paired() {
+            None => model.prefill_exact_draft(
+                draft,
+                input,
+                settings,
+                max_positions,
+                retained_bytes,
+                cancel,
+            ),
+            Some(source) => model.exact_paired(
+                &self.source_identity,
+                source,
+                draft,
+                input,
+                settings,
+                max_positions,
+                retained_bytes,
+                cancel,
+            ),
+        }
+    }
+
+    /// Advance the retained source and target together. Create or fork the
+    /// value on `model()` and keep this planning owner through Send.
+    pub fn advance_draft(
+        &mut self,
+        draft: &mut super::DraftPrefill<I::NativeTextState>,
+        input: super::PreparedChatInput<'_, I::Prompt>,
+        settings: PreparedChatGenerationSettings,
+        limits: super::DraftPrefillLimits,
+        cancel: &oi_kit_inference_core::GenerationCancellationToken,
+    ) -> Result<super::DraftProgress, PreparedChatError> {
+        let settings = self.resolve_settings(settings)?;
+        let model = self.model.borrow_mut();
+        match self.drafting.paired() {
+            None => model.advance_draft(draft, input, settings, limits, cancel),
+            Some(source) => model.advance_paired(
+                &self.source_identity,
+                self.prefix_cache.as_ref(),
+                source,
+                draft,
+                input,
+                settings,
+                limits,
+                cancel,
             ),
         }
     }

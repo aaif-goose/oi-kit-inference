@@ -142,7 +142,8 @@ where
         Box<crate::speculative::prompt_cache::PrefixPrefill<Self::Input>>,
         PreparedInputCacheIdentity,
     )> {
-        if !A::supports_chunked_text_prefill() {
+        if !A::supports_chunked_text_prefill() && input.speculative_prefix.as_ref()?.exact.is_none()
+        {
             return None;
         }
         Some((

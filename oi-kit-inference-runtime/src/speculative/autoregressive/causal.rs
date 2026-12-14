@@ -153,23 +153,41 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
     where
         Self: 'context,
     {
-        let (output, count) = M::prefill(
-            self.model,
-            &input.input,
+        let mut prompt = input.input;
+        let fragments = M::prefix_spans(&mut prompt, context);
+        let (logits, count, reused) = crate::speculative::prompt_cache::prefill_causal(
+            prompt,
+            fragments,
             cache,
-            AutoregressivePass::TargetPrefill,
-            context,
+            |span, cache| {
+                let (output, count) = M::prefill(
+                    self.model,
+                    span,
+                    cache,
+                    AutoregressivePass::TargetPrefill,
+                    context,
+                )?;
+                if count == 0 {
+                    return Err(M::invalid("causal generation requires a nonempty prompt"));
+                }
+                Ok((M::logits(&output, count - 1, context)?, count))
+            },
+            |saved, cache| {
+                *cache = M::restore(saved, context)?;
+                Ok(())
+            },
+            |cache| Some(M::estimate_state(cache)?.retained_bytes),
+            |cache| M::checkpoint(cache),
+            M::logits_snapshot_estimate,
         )?;
-        if count == 0 {
-            return Err(M::invalid("causal generation requires a nonempty prompt"));
-        }
         Ok(SpeculativePrefill::new(
-            M::logits(&output, count - 1, context)?,
+            logits,
             CausalSeed {
                 refinement: input.refinement,
             },
             count,
-        ))
+        )
+        .with_cached_tokens(reused))
     }
     fn begin_proposal<'context>(
         &mut self,

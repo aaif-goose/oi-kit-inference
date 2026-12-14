@@ -1034,7 +1034,7 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
         )
     }
 
-    fn start_controlled_inner<'a>(
+    pub(super) fn start_controlled_inner<'a>(
         &'a mut self,
         prepared: PreparedObservedGeneration<S::Prompt>,
         caller_stop_sequences: &[String],
@@ -1203,24 +1203,33 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
                 })?;
         self.start_independent_request()
             .map_err(PreparedChatError::Backend)?;
-        let cache_eligible =
-            prepared.prompt.is_none() && delivery.template.parameter_overlay_id.is_none();
+        let cache_eligible = delivery.template.parameter_overlay_id.is_none();
         #[cfg(feature = "tensor-capture")]
         let cache_eligible =
             cache_eligible && prepared.plan.is_empty() && prepared.intervention.is_none();
-        let (cache, draft_prefix_tokens) = if cache_eligible {
-            super::draft_prefill::prepare_prefix(
-                &mut self.runtime,
-                &self.session_identity,
-                self.prompt_cache_store.as_ref(),
-                draft,
-                &mut config,
-                &prepared.prompt_token_ids,
-                &delivery.cancellation,
-            )?
-        } else {
-            (None, 0)
+        let (draft_cursor, draft) = match draft {
+            Some(d)
+                if cache_eligible
+                    && d.cursor_eligible(&self.runtime, &self.session_identity, &config) =>
+            {
+                (Some(d), None)
+            }
+            other => (None, other),
         };
+        let (cache, mut draft_prefix_tokens) =
+            if cache_eligible && draft_cursor.is_none() && prepared.prompt.is_none() {
+                super::draft_prefill::prepare_prefix(
+                    &mut self.runtime,
+                    &self.session_identity,
+                    self.prompt_cache_store.as_ref(),
+                    draft,
+                    &mut config,
+                    &prepared.prompt_token_ids,
+                    &delivery.cancellation,
+                )?
+            } else {
+                (None, 0)
+            };
         let prompt_cache = cache.map(|cache| (delivery.template.run_id.clone(), cache));
         let reused = draft_prefix_tokens
             + prompt_cache
@@ -1240,11 +1249,15 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
         .map_err(|error| {
             PreparedChatError::Backend(oi_kit_inference_core::BackendFailure::from_error(error))
         });
-        let prompt = self.runtime.finish_text_preparation(
+        let mut prompt = self.runtime.finish_text_preparation(
             Stage::Prompt,
             prompt,
             PreparedChatError::Backend,
         )?;
+        if let Some(cursor) = draft_cursor {
+            draft_prefix_tokens =
+                cursor.resume_cursor(&mut self.runtime, &self.session_identity, &mut prompt)?;
+        }
         let mut driver = TextGenerationDriver::new(&mut self.runtime);
         let mut state = driver
             .start(

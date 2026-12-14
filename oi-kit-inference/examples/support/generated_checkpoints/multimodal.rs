@@ -1623,6 +1623,7 @@ fn media_outputs(
             .collect();
         media.push(ChatPart::Audio(Audio::new(samples, rate)?));
     }
+    let mut previous_media = None;
     let mut outputs = Vec::with_capacity(media.len());
     for part in media {
         let input = || ChatInputRequest {
@@ -1669,6 +1670,96 @@ fn media_outputs(
             on_event: |_| {},
         };
         let ordinary = session.generate(request)?;
+        {
+            use oi_kit_inference::api::{DraftPrefillLimits, DraftStatus};
+            let mut draft = session.model().begin_managed_draft(2.try_into()?);
+            let limits = DraftPrefillLimits {
+                retained_bytes: 64 << 20,
+                chunk: 2.try_into()?,
+                tail: 1.try_into()?,
+            };
+            for _ in 0..count.model_positions + 8 {
+                let (chat, payload) = session
+                    .model_mut()
+                    .prepare_chat_input(input())?
+                    .into_parts();
+                let input = payload.into_input(session.model(), &chat)?;
+                let progress = if matches!(
+                    family,
+                    "lfm3_vl" | "muse_spark" | "muse_glimmer" | "qwen4_exp"
+                ) {
+                    session.advance_draft(
+                        &mut draft,
+                        input,
+                        settings,
+                        limits,
+                        &Default::default(),
+                    )?
+                } else {
+                    session.model_mut().prefill_exact_draft(
+                        &mut draft,
+                        input,
+                        settings,
+                        usize::try_from(count.model_positions)?.try_into()?,
+                        limits.retained_bytes,
+                        &Default::default(),
+                    )?
+                };
+                if progress.status == DraftStatus::Ready {
+                    break;
+                }
+                ensure!(
+                    progress.status == DraftStatus::Pending,
+                    "media draft did not advance: {progress:?}"
+                );
+            }
+            let positions = draft.positions();
+            ensure!(positions > 0, "media draft did not retain any positions");
+            let sibling = session
+                .model()
+                .fork_draft(&draft, limits.retained_bytes)?
+                .context("draft fork")?;
+            let stale = previous_media.replace(
+                session
+                    .model()
+                    .fork_draft(&draft, limits.retained_bytes)?
+                    .context("media draft for replacement check")?,
+            );
+            let cases = [(draft, false, positions), (sibling, true, positions)]
+                .into_iter()
+                .chain(stale.map(|old| (old, false, 0)));
+            for (branch, controlled, expected_reuse) in cases {
+                let (chat, payload) = session
+                    .model_mut()
+                    .prepare_chat_input(input())?
+                    .into_parts();
+                let request = GenerationRequest {
+                    input: payload.into_input(session.model(), &chat)?,
+                    settings,
+                    output_mode: OutputMode::Text,
+                    control_handle: None,
+                    cancellation: Default::default(),
+                    caller_stop_sequences: &[],
+                    on_event: |_| {},
+                };
+                let output = if controlled {
+                    session.with_controlled_with_draft(
+                        request,
+                        branch,
+                        Default::default(),
+                        |advance| advance.run(),
+                    )?
+                } else {
+                    session.generate_with_draft(request, branch)?
+                };
+                ensure!(
+                    output.stats().draft_prefix_tokens == expected_reuse
+                        && output.token_ids == ordinary.token_ids
+                        && output.finish_reason == ordinary.finish_reason,
+                    "media draft handoff differs from ordinary generation"
+                );
+            }
+        }
         let prepared = session.model_mut().prepare_chat_input(input())?;
         ensure!(
             prepared.count() == count,

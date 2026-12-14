@@ -5636,6 +5636,7 @@ impl<C: Config> DecoderGeometry<C> for CompleteDecoderGeometry<C> {
     }
 }
 impl<C: Config> DecoderGeometry<C> for PartitionLocalGeometry<C> {
+    const CHUNKED_PREFILL: bool = CHUNKED_TEXT_PREFILL;
     fn owns_construction_unit(&self, owner: usize) -> bool {
         self.blocks.contains_key(&owner)
     }

@@ -316,6 +316,7 @@ where
                     .checked_add(
                         std::mem::size_of::<crate::text_session_driver::TextPromptFor<B>>() as u64,
                     )?
+                    .checked_add(prompt.scores.as_ref().map_or(0, |(_, bytes)| *bytes))?
                     .checked_add(metadata)?
             }
         };
@@ -356,7 +357,7 @@ where
             Some(PendingTextInput::Decode(B::copy_token(backend, token)?))
         }
         Some(PendingTextInput::Prefill(prompt)) => {
-            let copied = if prompt.prefill_cursor().is_some() {
+            let copied = if prompt.prefill_cursor().is_some() || prompt.scores.is_some() {
                 prompt.clone()
             } else if let Some((tokens, _)) = plain_tokens::<B>(prompt) {
                 let parts = [oi_kit_inference_core::PreparedInputPart::new(

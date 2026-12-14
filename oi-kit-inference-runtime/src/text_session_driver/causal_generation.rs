@@ -140,6 +140,22 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
     type Prompt = TextPromptFor<B>;
     type TextGenerationState = CausalRequest<B>;
 
+    fn adopt_draft_scores(prompt: &mut Self::Prompt, saved: &Self::Prompt) -> bool {
+        prompt.scores.clone_from(&saved.scores);
+        prompt.scores.is_some()
+    }
+
+    fn draft_input_identity(prompt: &Self::Prompt) -> Option<&str> {
+        Some(prompt.cache_identity()?.prefix_content_fingerprint())
+    }
+
+    fn copy_draft_cursor(
+        prompt: &Self::Prompt,
+    ) -> Result<Option<oi_kit_inference_core::backend::DraftCursor<Self::Prompt>>, BackendFailure>
+    {
+        prompt.draft_cursor()
+    }
+
     fn effective_context_positions(&self) -> Option<u64> {
         self.target_capabilities::<B>()
             .effective_max_context
@@ -154,14 +170,20 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
     fn chunkable_prefill_positions(&self, prompt: &Self::Prompt) -> Option<u64> {
         self.prefill_chunking_support::<B>().ok()?;
         if self.resources().model.as_ref().retains_prefill_cursor() {
-            self.prompt_positions::<B>(prompt)
+            prompt
+                .prefill_cursor()
+                .map(|cursor| cursor.token_count() as u64)
+                .or_else(|| self.prompt_positions::<B>(prompt))
         } else {
             Self::plain_text_prefill_tokens(prompt).map(|tokens| tokens as u64)
         }
     }
 
     fn prepared_prompt_positions(&self, prompt: &Self::Prompt) -> Option<u64> {
-        self.prompt_positions::<B>(prompt)
+        prompt
+            .prefill_cursor()
+            .map(|cursor| cursor.token_count() as u64)
+            .or_else(|| self.prompt_positions::<B>(prompt))
     }
 
     fn plain_text_prefill_tokens(prompt: &Self::Prompt) -> Option<usize> {

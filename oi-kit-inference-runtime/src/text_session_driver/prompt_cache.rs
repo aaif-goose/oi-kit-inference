@@ -121,15 +121,53 @@ where
     B: oi_kit_inference_core::TextGenerationBackend,
     B::Error: From<BackendFailure>,
     crate::text_session_driver::TextPromptFor<B>: TextPrefillInput,
-    N: TextSessionMechanisms<B, Resources = R, Model = M, Generation = G>
-        + TextTransactionMechanisms<Error = B::Error>,
+    N: TextSessionMechanisms<
+            B,
+            Resources = R,
+            Model = M,
+            Generation = G,
+            Prefill = TextPromptFor<B>,
+        > + TextTransactionMechanisms<Error = B::Error>,
     R: DerefMut<Target = TextSessionResourcesFor<B, N>> + 'static,
     M: InstalledTextState + AsRef<N::Executable>,
-    Self: oi_kit_inference_core::backend::TextOperationDriver<
-        B,
-        Prompt = crate::text_session_driver::TextPromptFor<B>,
-    >,
+    Self: oi_kit_inference_core::BackendSession<B, PrefillInput = TextPromptFor<B>>
+        + oi_kit_inference_core::backend::TextOperationDriver<
+            B,
+            Prompt = crate::text_session_driver::TextPromptFor<B>,
+        >,
 {
+    fn score_draft(
+        runtime: &mut oi_kit_inference_core::ModelRuntime<B, Self>,
+        input: TextPromptFor<B>,
+    ) -> Result<Option<(TextPromptFor<B>, u64)>, B::Error> {
+        use oi_kit_inference_core::backend::NativeTextValues;
+        let (backend, session) = runtime.parts_mut();
+        let output = session.advance_prefill(backend, Ok(input))?.wait()?;
+        Ok(N::output_scores(&output).map(|tensor| {
+            let bytes = N::TextValues::tensor_bytes(tensor);
+            (
+                PreparedTextPrompt::scores_only(Rc::new(tensor.clone()), bytes),
+                bytes,
+            )
+        }))
+    }
+
+    fn collective_draft_input(
+        backend: &B,
+        ids: Vec<u32>,
+    ) -> Result<Option<Self::PrefillInput>, BackendFailure> {
+        <Self as oi_kit_inference_core::backend::TextOperationDriver<B>>::prepare_text_prompt(
+            backend, ids,
+        )
+        .map(Some)
+        .map_err(BackendFailure::from_error)
+    }
+
+    fn has_draft_cursor(&self) -> bool {
+        N::control_transport(&self.payload.retained).is_none()
+            && self.payload.model.as_ref().retains_prefill_cursor()
+    }
+
     fn has_prompt_cache_prefix_boundaries(&self) -> bool {
         N::control_transport(&self.payload.retained).is_none()
             && !self.payload.model.as_ref().retains_prefill_cursor()

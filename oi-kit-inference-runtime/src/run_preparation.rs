@@ -12,6 +12,7 @@ use oi_kit_inference_core::{
 use std::sync::Mutex;
 
 const MAGIC: u32 = 0x4552_5052;
+const DRAFT_MAGIC: u32 = 0x44524654;
 const VERSION: u32 = 1;
 mod decoding;
 mod speculative;
@@ -160,6 +161,20 @@ impl TextPreparationCoordinator {
         T::Error: Send + Sync + 'static,
         <T::Completion as Completion>::Error: Send + Sync + 'static,
     {
+        self.agree_with_span(transport, stage, local, None)
+    }
+
+    pub(crate) fn agree_with_span<T: TextPreparationTransport>(
+        &self,
+        transport: &T,
+        stage: TextPreparationStage,
+        local: TextPreparationStatus,
+        span: Option<[u8; 32]>,
+    ) -> Result<TextPreparationOutcome, TextPreparationAgreementError>
+    where
+        T::Error: Send + Sync + 'static,
+        <T::Completion as Completion>::Error: Send + Sync + 'static,
+    {
         let mut state = match self.state.try_lock() {
             Ok(state) => state,
             Err(_) => {
@@ -171,7 +186,7 @@ impl TextPreparationCoordinator {
         if state.fenced {
             return Err(TextPreparationAgreementError::Fenced);
         }
-        let result = self.agree_inner(transport, stage, local, &mut state);
+        let result = self.agree_inner(transport, stage, local, span, &mut state);
         if result.is_err() {
             state.fenced = true;
             transport.fence_preparation();
@@ -184,6 +199,7 @@ impl TextPreparationCoordinator {
         transport: &T,
         stage: TextPreparationStage,
         local: TextPreparationStatus,
+        span: Option<[u8; 32]>,
         state: &mut State,
     ) -> Result<TextPreparationOutcome, TextPreparationAgreementError>
     where
@@ -234,10 +250,20 @@ impl TextPreparationCoordinator {
         {
             *word = u32::from_le_bytes(*bytes);
         }
+        // The confirmation always carries the retained session identity.
+        // An ordinary miss (including rank-local eviction) is a completed vote.
+        let identity = frame;
+        if let Some(span) = span {
+            frame[0] = DRAFT_MAGIC;
+            for (word, bytes) in frame[10..].iter_mut().zip(span.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*bytes);
+            }
+        }
         let prepared = self.exchange_frame(transport, &frame, participants, false);
         // No rank advances merely because its own gather/decoding succeeded.
         // Every participant confirms the same completed decision, or reports
         // local decoding/validation failure in this already prepaid round.
+        frame[10..].copy_from_slice(&identity[10..]);
         frame[1] = VERSION | (1 << 16);
         frame[7] = if prepared.is_ok() { 0 } else { 2 };
         if let Ok(outcome) = &prepared {
@@ -292,10 +318,16 @@ impl TextPreparationCoordinator {
             .iter()
             .enumerate()
         {
-            if peer[..6] != frame[..6] || peer[6] != rank as u32 || peer[10..] != frame[10..] {
+            if peer[..6] != frame[..6] || peer[6] != rank as u32 {
                 return Err(TextPreparationAgreementError::Protocol(
                     "setup, attempt, stage or rank",
                 ));
+            }
+            if peer[10..] != frame[10..] {
+                if confirmation || frame[0] != DRAFT_MAGIC {
+                    return Err(TextPreparationAgreementError::Protocol("session identity"));
+                }
+                cancelled = true;
             }
             if !confirmation && peer[8..10] != [0, 0] {
                 return Err(TextPreparationAgreementError::Protocol(

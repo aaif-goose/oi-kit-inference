@@ -89,7 +89,7 @@ pub enum PlannedModelLoadError {
     Loading(#[from] LoadedModelLoadError),
 }
 
-fn map_speculative_batch_error<
+pub(super) fn map_speculative_batch_error<
     E: oi_kit_inference_nn::ClassifiedError + std::error::Error + Send + Sync + 'static,
 >(
     error: crate::runtime::speculative::SpeculativeBatchExecutionError<E>,
@@ -376,18 +376,29 @@ impl<
         };
         self.start_independent_request()
             .map_err(PreparedChatError::Backend)?;
-        let cache_eligible = control_handle.is_none();
+        let cache_eligible = control_handle.is_none() || draft.is_some();
         #[cfg(feature = "tensor-capture")]
         let cache_eligible = cache_eligible
             && delivery
                 .as_ref()
                 .is_none_or(|delivery| delivery.plan.is_empty() && delivery.intervention.is_none());
-        let (prompt_cache, draft_prefix_tokens) = match &input {
-            PreparedChatInput::TokenIds { token_ids, .. } if cache_eligible => {
+        let (cursor, draft) = match draft {
+            Some(d)
+                if cache_eligible
+                    && d.cursor_eligible(&self.runtime, &self.session_identity, &config) =>
+            {
+                (Some(d), None)
+            }
+            other => (None, other),
+        };
+        let (prompt_cache, mut draft_prefix_tokens) = match &input {
+            PreparedChatInput::TokenIds { token_ids, .. } if cache_eligible && cursor.is_none() => {
                 super::draft_prefill::prepare_prefix(
                     &mut self.runtime,
                     &self.session_identity,
-                    self.prompt_cache_store.as_ref(),
+                    self.prompt_cache_store
+                        .as_ref()
+                        .filter(|_| control_handle.is_none()),
                     draft,
                     &mut config,
                     token_ids,
@@ -406,7 +417,7 @@ impl<
         let raw_decoder =
             RawTokenDecoder::with_structural_tokens(decoder, control.structural_tokens);
         let mut pipeline = CommittedTokenPipeline::new(raw_decoder, control.parser);
-        let used_cache = prompt_cache.is_some() || draft_prefix_tokens != 0;
+        let used_cache = prompt_cache.is_some() || draft_prefix_tokens != 0 || cursor.is_some();
         let result = (|| {
             let prompt = match input {
                 PreparedChatInput::TokenIds { mut token_ids, .. } => {
@@ -425,11 +436,15 @@ impl<
                     unreachable!("host preparation validated the session")
                 }
             };
-            let prompt = self.runtime.finish_text_preparation(
+            let mut prompt = self.runtime.finish_text_preparation(
                 Stage::Prompt,
                 prompt,
                 PreparedChatError::Backend,
             )?;
+            if let Some(cursor) = cursor {
+                draft_prefix_tokens =
+                    cursor.resume_cursor(&mut self.runtime, &self.session_identity, &mut prompt)?;
+            }
             let mut generator = oi_kit_inference_core::ControlledTextGeneration::from_prompt(
                 &mut self.runtime,
                 prompt,
@@ -596,7 +611,7 @@ impl<
             ) || matches!(drafting, oi_kit_inference_core::SpeculativeDraft::Target)
                 && self.runtime.session().decoding_capabilities().speculation,
             matches!(drafting, oi_kit_inference_core::SpeculativeDraft::Target),
-            mode,
+            Some(mode),
             prefix_cache.as_ref().filter(|_| {
                 self.runtime.session().generation_score_kind()
                     == oi_kit_inference_core::refinement::PredictionScoreKind::CausalConditional
@@ -653,7 +668,7 @@ impl<
             None,
             shared,
             matches!(drafting, oi_kit_inference_core::SpeculativeDraft::Target),
-            mode,
+            Some(mode),
             None,
         )?;
         crate::runtime::speculative::execute_speculative_batch(
@@ -665,14 +680,14 @@ impl<
         .map_err(map_speculative_batch_error)
     }
 
-    fn prepare_speculative_lanes<'a>(
+    pub(super) fn prepare_speculative_lanes<'a>(
         &mut self,
         lanes: Vec<PreparedChatSpeculativeBatchLane<'a, S::Prompt>>,
         scheduler: oi_kit_inference_core::SpeculativeSchedulerOptions,
         limits: Option<super::SpeculationOptions>,
         shared_backbone: bool,
         target_only: bool,
-        mode: OutputMode,
+        mode: Option<OutputMode>,
         prefix_cache: Option<
             &oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache,
         >,
@@ -757,7 +772,12 @@ impl<
                                 oi_kit_inference_core::BackendFailure::from_error(error),
                             )
                         })?,
-                        PreparedChatInput::PreparedInput { prompt, .. } => prompt,
+                        PreparedChatInput::PreparedInput { mut prompt, .. } => {
+                            if let Some(cache) = prefix_cache {
+                                B::bind_exact_prompt(cache, &mut prompt);
+                            }
+                            prompt
+                        }
                         PreparedChatInput::RenderedPrompt(_) => {
                             unreachable!("host preparation tokenized the prompt")
                         }
@@ -788,7 +808,7 @@ impl<
         input: PreparedChatInput<'a, S::Prompt>,
         settings: PreparedChatGenerationSettings,
         caller_stop_sequences: &[String],
-        mode: OutputMode,
+        mode: Option<OutputMode>,
     ) -> Result<
         (
             PreparedChatInput<'a, S::Prompt>,
@@ -806,8 +826,8 @@ impl<
         let (generation, max_tokens) = self.resolve_chat_input_settings(settings, &input)?;
         let input = input.into_unbound();
         let prepared_chat = input.prepared_chat();
-        let control = mode
-            .prepare_control(
+        let control = if let Some(mode) = mode {
+            mode.prepare_control(
                 prepared_chat,
                 caller_stop_sequences,
                 self.token_validity.clone(),
@@ -815,7 +835,20 @@ impl<
             .map_err(|error| match error {
                 PreparedChatSetupError::Constraint(error) => PreparedChatError::Constraint(error),
                 PreparedChatSetupError::Semantic(error) => PreparedChatError::Semantic(error),
-            })?;
+            })?
+        } else {
+            // Unsent prefill has no response format. Send constructs fresh
+            // constraints and the parser requested by the caller.
+            super::request::PreparedChatControlRuntime {
+                controller: crate::runtime::chat::constraints::ConstraintController::text(
+                    self.token_validity.clone(),
+                ),
+                parser: crate::runtime::generation::streaming::ToolRuntimeParser::text(
+                    std::iter::empty::<&str>(),
+                ),
+                structural_tokens: Default::default(),
+            }
+        };
         let constraint = PreparedChatSpeculativeConstraint::new(control.controller);
         let semantic = PreparedChatSemanticState::new(
             PreparedChatTokenDecoder {

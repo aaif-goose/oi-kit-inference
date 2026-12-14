@@ -234,6 +234,11 @@ pub trait TextPrefillInput {
         None
     }
 
+    /// Settled score tensor from the exact complete prompt, if already evaluated.
+    fn draft_scores(&self) -> Option<&dyn Any> {
+        None
+    }
+
     /// Borrows the cursor if this prompt already owns one.
     fn prefill_cursor(&self) -> Option<&ErasedPrefillCursor>;
 
@@ -1163,7 +1168,19 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
         let observed = observer.is_some();
         let mut noop = crate::NoopObserver;
         let observer = observer.unwrap_or(&mut noop);
-        let output = if let Some(cursor) = input
+        use oi_kit_inference_core::backend::NativeTextValues;
+        let scores = input.as_ref().ok().and_then(TextPrefillInput::draft_scores);
+        let output = if let Some(saved) = scores {
+            // Enter ordinary submission and retirement even for a settled tensor.
+            // No instrumentation can be synthesized from a final score row.
+            saved
+                .downcast_ref::<<N::TextValues as NativeTextValues>::Tensor>()
+                .filter(|_| !observed && capture.is_none())
+                .map(|tensor| N::TextValues::scores(tensor.clone()))
+                .ok_or_else(|| {
+                    N::preparation_error(unsupported_text_invocation("draft score binding"))
+                })
+        } else if let Some(cursor) = input
             .as_mut()
             .ok()
             .and_then(TextPrefillInput::prefill_cursor_mut)
@@ -1504,6 +1521,30 @@ where
             .map_err(|error| BackendFailure::new(BackendFailureKind::Other, error))?;
         self.ensure_no_submission_in_flight()
             .map_err(|error| self.lifecycle_failure(error))
+    }
+
+    fn collective_draft(&self) -> bool {
+        let model = self.payload.model.as_ref();
+        N::control_transport(&self.payload.retained).is_some()
+            && model.accepts_split_prefill()
+            && !model.retains_prefill_cursor()
+    }
+
+    fn agree_draft_span(&self, digest: [u8; 32]) -> Result<bool, BackendFailure> {
+        let Some(transport) = N::control_transport(&self.payload.retained) else {
+            return Ok(false);
+        };
+        let coordinator = TextPreparationCoordinator::require(self.preparation.as_deref())
+            .map_err(BackendFailure::from_error)?;
+        coordinator
+            .agree_with_span(
+                transport,
+                TextPreparationStage::Request,
+                TextPreparationStatus::Ready,
+                Some(digest),
+            )
+            .map(|outcome| matches!(outcome, TextPreparationOutcome::Ready))
+            .map_err(BackendFailure::from_error)
     }
 
     fn agree_text_preparation(

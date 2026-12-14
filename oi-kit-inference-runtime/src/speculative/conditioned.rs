@@ -246,6 +246,39 @@ where
             let Some(mut fragments) = fragments else {
                 return self.prefill_span(input, cache, None, context);
             };
+            if let Some((_, positions)) = &fragments.exact {
+                if let Some(saved) = fragments.saved.as_ref().and_then(|s| s.upgrade()) {
+                    if let Some((native, state, logits)) =
+                        saved
+                            .downcast_ref::<(M::NativeCacheCheckpoint, A::TargetState, M::Logits)>()
+                    {
+                        M::control_restore(cache.native_mut(), native, context)?;
+                        cache
+                            .advance_frontier(M::native_cache_len(cache.native())?)
+                            .map_err(M::error)?;
+                        let seed = ConditionedSeed {
+                            state: A::snapshot_state(state, context)?,
+                            publication: cache.publication().clone(),
+                        };
+                        return Ok(SpeculativePrefill::new(logits.clone(), seed, 0)
+                            .with_cached_tokens(*positions));
+                    }
+                }
+                let (logits, seed, count) =
+                    self.prefill_span(input, cache, None, context)?.into_parts();
+                let estimate = self.control_snapshot_estimate(cache, &seed).and_then(|e| {
+                    e.retained_bytes
+                        .checked_add(M::control_logits_estimate(&logits)?.retained_bytes)
+                });
+                fragments.publish(estimate, || {
+                    Ok::<_, M::Error>((
+                        M::control_checkpoint(cache.native(), context)?,
+                        A::snapshot_state(&seed.state, context)?,
+                        logits.clone(),
+                    ))
+                })?;
+                return Ok(SpeculativePrefill::new(logits, seed, count));
+            }
             let mut prior = None;
             if let Some(saved) = fragments.saved.take() {
                 let saved = saved.upgrade();
@@ -272,7 +305,7 @@ where
             }
             let mut evaluated = 0;
             if let Some(prefix) = fragments.prefix.take() {
-                let (_, seed, count) = self
+                let (logits, seed, count) = self
                     .prefill_span(prefix, cache, prior, context)?
                     .into_parts();
                 evaluated += count;
@@ -285,6 +318,10 @@ where
                         A::snapshot_state(&seed.state, context)?,
                     ))
                 })?;
+                if fragments.suffix.is_none() {
+                    return Ok(SpeculativePrefill::new(logits, seed, count)
+                        .with_cached_tokens(fragments.offset));
+                }
                 prior = Some(self.begin_proposal(
                     cache,
                     &seed,
@@ -294,7 +331,12 @@ where
                 )?);
             }
             let (logits, state, count) = self
-                .prefill_span(fragments.suffix, cache, prior, context)?
+                .prefill_span(
+                    fragments.suffix.expect("submitted suffix"),
+                    cache,
+                    prior,
+                    context,
+                )?
                 .into_parts();
             Ok(SpeculativePrefill::new(logits, state, evaluated + count)
                 .with_cached_tokens(fragments.offset))

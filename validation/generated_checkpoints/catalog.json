@@ -4013,6 +4013,7 @@
       "quantization": "Q8_0",
       "recipe": "flash-next-dflash2-gguf-q8-0",
       "tags": [
+        "draft-media",
         "qwen4-exp-checkpoint",
         "image",
         "speculative",
@@ -6347,6 +6348,7 @@
       "quantization": "BF16",
       "recipe": "gemma4-e2b-media-safetensors-bf16",
       "tags": [
+        "draft-media",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -11303,6 +11305,7 @@
       "quantization": "BF16-F32-ROUTER",
       "recipe": "inkling-small-media-safetensors-bf16",
       "tags": [
+        "draft-media",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -14056,6 +14059,7 @@
       "quantization": "BF16",
       "recipe": "lfm3-vl-bf16",
       "tags": [
+        "draft-media",
         "lfm3-checkpoint",
         "lfm3-vision",
         "image-video"
@@ -15691,6 +15695,7 @@
       "quantization": "BF16-F32-ROUTER",
       "recipe": "muse-spark-media-bf16",
       "tags": [
+        "draft-media",
         "muse-checkpoint",
         "image-video"
       ],
@@ -17377,6 +17382,7 @@
       "quantization": "BF16",
       "recipe": "qwen3-vl-bf16",
       "tags": [
+        "draft-media",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18171,6 +18177,7 @@
       "quantization": "BF16",
       "recipe": "qwen35-bf16",
       "tags": [
+        "draft-media",
         "qwen-checkpoint",
         "qwen-vision",
         "qwen-hybrid",

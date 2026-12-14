@@ -756,6 +756,7 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
             },
             |cache| Some(M::estimate_state(cache)?.retained_bytes),
             M::checkpoint,
+            M::logits_snapshot_estimate,
         )?;
         Ok(SpeculativePrefill::new(
             logits,
