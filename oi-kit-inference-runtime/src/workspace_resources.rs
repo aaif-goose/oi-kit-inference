@@ -624,6 +624,11 @@ fn describe_topology_workspace(
                             scalar_bytes
                         },
                     )?;
+                    let bytes = if arithmetic == AttentionArithmetic::InputScores {
+                        bytes.excluding_charged_output(payload)
+                    } else {
+                        bytes
+                    };
                     if let (Some(upper), Some(retained)) =
                         (bytes.total.upper_bytes, bytes.retained_outputs)
                     {
@@ -634,7 +639,7 @@ fn describe_topology_workspace(
                             MemoryBytes::estimated(
                                 0,
                                 retained,
-                                "completed attention output backing, reductions and concatenation",
+                                "completed tile backing and reductions beyond the charged output",
                             ),
                             hold.clone(),
                         )?;
@@ -753,6 +758,8 @@ fn describe_topology_workspace(
                             scalar_bytes
                         },
                     )?;
+                    let bytes =
+                        bytes.excluding_charged_output(product(&[rows, values, scalar_bytes])?);
                     schedule.allocation("explicit-attention", bytes.total, hold.clone())?;
                 } else {
                     let scratch = attention_scratch_bytes(
@@ -1470,6 +1477,22 @@ struct ExplicitAttentionWorkspace {
     retained_outputs: Option<u64>,
     /// An evaluation within this invocation also completes its input dependencies.
     evaluates_inputs: bool,
+}
+
+impl ExplicitAttentionWorkspace {
+    /// InputScores returns the joined tile output. When its logical payload has
+    /// a separate charge, exclude those bytes from both the total and its
+    /// retained portion. The synchronous scratch allowance stays intact.
+    fn excluding_charged_output(mut self, bytes: u64) -> Self {
+        if let (Some(total), Some(retained)) =
+            (&mut self.total.upper_bytes, &mut self.retained_outputs)
+        {
+            let shared = bytes.min(*retained);
+            *retained -= shared;
+            *total -= shared;
+        }
+        self
+    }
 }
 
 /// Maximum simultaneous score rows and whether every admissible schedule
