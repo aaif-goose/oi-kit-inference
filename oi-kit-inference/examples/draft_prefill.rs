@@ -49,12 +49,18 @@ fn main() -> anyhow::Result<()> {
     let original = format!("{text}Please summarize this parag");
     let appended = format!("{original}raph in five words.");
     let edited = format!("Please translate the following. {text}");
+    let revised = format!(
+        "{}Explain the delay.",
+        "The last train arrived late because of heavy snow. ".repeat(18)
+    );
     let short = "Please summarize this paragraph.";
     for (case, before, after) in [
         ("unchanged", &appended[..], &appended[..]),
         ("append", &original, &appended),
         ("rewrite", &original, &edited),
         ("delete", &original, short),
+        ("rewind", &original, &revised),
+        ("managed-rewind", &original, &revised),
         ("short", short, short),
         ("interrupt", &original, &appended),
     ] {
@@ -77,7 +83,11 @@ fn main() -> anyhow::Result<()> {
                 model.synchronize()?;
                 reset_allocator_peak()?;
                 let base = allocator_memory()?.active_bytes();
-                let mut draft = model.begin_draft();
+                let mut draft = if case == "managed-rewind" {
+                    model.begin_managed_draft(limits.chunk)
+                } else {
+                    model.begin_draft()
+                };
                 let mut computed = 0;
                 let mut max_step = 0.;
                 let start = Instant::now();
@@ -119,6 +129,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 let preparation_ms = start.elapsed().as_secs_f64() * 1000.;
                 let retained = draft.retained_bytes();
+                let restored = draft.positions().saturating_sub(computed);
                 let ready = allocator_memory()?.active_bytes();
                 anyhow::ensure!(store.retained_bytes() == initial_store);
                 // Probe ownership overhead separately from Send. Keep the
@@ -175,7 +186,7 @@ fn main() -> anyhow::Result<()> {
                         json!({
                             "case":case,"pair":pair,"wait_ms":wait.as_secs_f64()*1000.,"render_ms":(render-wait).as_secs_f64()*1000.,"draft":warm,"send_ms":ttft.as_secs_f64()*1000.,
                             "draft_ms":preparation_ms,"max_step_ms":max_step,"input":stats.prompt_cache.as_ref().map(|s|s.input_tokens),
-                            "reused":stats.cached_prompt_tokens(),"computed":computed,"discarded":if stats.draft_prefix_tokens==0 {computed}else{0},
+                            "reused":stats.cached_prompt_tokens(),"computed":computed,"discarded":computed.saturating_sub(stats.draft_prefix_tokens.saturating_sub(restored)),
                             "draft_bytes":retained,"fork_extra_active":fork_bytes,"store_before":initial_store,"store_after":store.retained_bytes(),
                             "active_before":base,"active_ready":ready,"active_after":mem.active_bytes(),"peak":mem.peak_bytes(),"allocator_cache":mem.cached_bytes()
                         })
