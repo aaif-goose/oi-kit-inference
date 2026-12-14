@@ -105,6 +105,9 @@ struct Args {
     /// Whether the catalog selects this recipe for additional loopback execution.
     #[arg(long, requires = "recipe", action = clap::ArgAction::Set)]
     ring_eligible: Option<bool>,
+    /// Whether a non-GGUF recipe also builds a GGUF target.
+    #[arg(long, requires = "recipe", action = clap::ArgAction::Set)]
+    gguf_target: Option<bool>,
     /// Run a compatible case across MLX Ring ranks as TENSORxPIPELINExEXPERT.
     #[cfg(all(feature = "mlx", feature = "distributed"))]
     #[arg(long, requires = "recipe")]

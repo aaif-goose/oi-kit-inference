@@ -481,8 +481,9 @@ use a different Metal-capable runner. The native release gate runs the CUDA
 catalog on both backends when its Linux GPU input is selected.
 
 Each catalog case names a distinct recipe. The executable checks the planned
-family, format, quantization, workload and Ring eligibility against its dispatch
-even on ordinary runs. Admission-only recipes cannot certify execution.
+family, format, quantization, workload, Ring eligibility and cross-format
+`gguf-target` dependency against its dispatch even on ordinary runs.
+Admission-only recipes cannot certify execution.
 
 After the ordinary cases, MLX CPU runs each selected `ring-loopback` case
 serially on two local processes. These include three Flash Next DFlash2
