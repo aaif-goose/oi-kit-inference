@@ -115,6 +115,21 @@ F32 activations; one that requests `Q8Blocks` reductions is refused with a
 typed error.
 The gated-delta recurrent scan of hybrid layers runs in one launch per call,
 for decode and prefill alike, and returns a new state array each call.
+SafeTensors E4M3 block-FP8 projections (128 x 128 blocks with floating-point
+inverse scales, the format of the official FP8 releases of the Qwen3.5 and
+Qwen3.8 hybrids) keep the E4M3 bytes and the stored scales on the device.
+Those releases themselves are not loaded: they are conditional-generation
+checkpoints with a vision tower, which processor selection refuses on ROCm,
+so only a text-only view of them loads (see [ROCm
+acceptance](../doc/rocm-validation.md#block-fp8)); their MTP layer needs
+drafting disabled at load (`DraftingLoadRequest::Disabled`). A projection
+rounds its input per 128-column block with the shared block-FP8 activation
+arithmetic (bit for bit; an attached observer sees the rounded input),
+multiplies it by the decoded weight in F32 and rounds once to the input's
+dtype; an input that is not finite fails its submission as invalid input at
+completion. Block-FP8 embedding tables, other block geometries and exponent
+(`Ue8m0`) scales are refused with a typed error, and so is every operation
+other than the projection on a block-FP8 weight.
 
 These operators run in one launch, with the values of their composition
 from separate operators (bit for bit for finite values where the composition
@@ -184,6 +199,13 @@ share a launch. The limits:
   bit-equal under every prompt chunking and as a one-token step. Neither
   kernel uses matrix cores, so these prompts run several times slower
   than through hipBLASLt; decode steps are unchanged.
+- Block-FP8 projections fold every row in the F32 matrix-vector kernel's
+  order at every row count, without hipBLASLt (`saferocm`'s
+  `block_fp8_linear`), so in a model whose other products are F16 or BF16
+  a position's scores are bit-equal under every prompt chunking and as a
+  one-token step as well, within the limits of the F16 and BF16 bullet
+  above. With BF16 or F16 activations no block-FP8 or other projection row
+  of such a model runs in hipBLASLt.
 - The default prefill chunk (`PrefillChunkPolicy::Automatic`) is chosen
   from the free device and host memory, so prompt results can change
   with the memory available; `PrefillChunkPolicy::Bounded` fixes the
