@@ -369,9 +369,25 @@ impl ColdParameterMemory {
                 },
             );
         }
-        // Source mappings belong to host memory. Destinations follow the selected
-        // residency range, including the bounded window on streamed plans.
-        let sources = observed_bytes(&resources.stored_tensor_bytes);
+        // A file-backed SafeTensors store owns shard handles and weak read
+        // entries. Direct reads fill the destination; ordinary encoded leases
+        // belong to the outstanding recipe group. Count the host backing
+        // separately on paths that may publish a converted or cached source.
+        let lease_only = resources.artifact_format
+            == oi_kit_inference_core::ArtifactFormat::SafeTensors
+            && text.residency().is_fully_resident()
+            && cache.is_none()
+            && !partitioned
+            && !independent_cache_unmodeled
+            && execution
+                .materialization_workspace
+                .value()
+                .is_some_and(|workspace| workspace.conversion_workspace_bytes == 0);
+        let sources = if lease_only {
+            MemoryBytes::exact(0)
+        } else {
+            observed_bytes(&resources.stored_tensor_bytes)
+        };
         let scratch = match &execution.materialization_workspace {
             Observed::Available { value, .. } => MemoryBytes::estimated(
                 0,

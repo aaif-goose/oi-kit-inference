@@ -1,6 +1,20 @@
 {
   "rules": [
     {
+      "path": "oi-kit-inference-architectures/src/cold_memory.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/diffusion_gemma/topology.rs",
+      "tags": [
+        "diffusion-gemma-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-core/src/attention.rs",
+      "all": true
+    },
+    {
       "prefix": "validation/fixtures/glm-4.7-flash/",
       "tags": [
         "glm-47-flash-checkpoint"

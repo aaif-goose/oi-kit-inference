@@ -769,6 +769,7 @@ fn full_key_attention_bounds_shared_layouts_live_scores_and_completed_outputs() 
     e.workspace_overlap.upper_live_copies = Some(3);
     let plain = e.clone();
     let full = FullKeyAttentionTiles {
+        key_blocks: None,
         max_key_positions: 32,
         wider_score_tile_elements: None,
         shared_key_value_copies: 4,
@@ -1162,6 +1163,7 @@ fn generic_explicit_attention_uses_native_tile_contract_without_score_matrix_fal
             key_value_copies: 4,
             score_bytes: 20,
             full_key_tiles: Some(FullKeyAttentionTiles {
+                key_blocks: None,
                 max_key_positions: 128,
                 wider_score_tile_elements: None,
                 shared_key_value_copies: 4,
@@ -1376,6 +1378,7 @@ fn archived_aggregate_mechanism_bounds_remain_exact_after_lifetime_lowering() {
                     .as_mut()
                     .unwrap()
                     .full_key_tiles = Some(FullKeyAttentionTiles {
+                    key_blocks: None,
                     max_key_positions: 32,
                     wider_score_tile_elements: None,
                     shared_key_value_copies: 4,
@@ -1459,6 +1462,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         key_value_copies: 4,
         score_bytes: 32,
         full_key_tiles: Some(FullKeyAttentionTiles {
+            key_blocks: None,
             max_key_positions: 64,
             wider_score_tile_elements: None,
             shared_key_value_copies: 4,
@@ -1493,6 +1497,52 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         assert!(bounded.upper_bytes < previous.upper_bytes);
         assert_eq!(bounded.lower_bytes, previous.lower_bytes);
     }
+    // A provider with a bounded key scan keeps the crossed full-key peak
+    // and the live query-output backing, without replicating the entire
+    // context for each query tile. Old reports still use the fallback.
+    let mut blockwise = e.clone();
+    let blocks = KeyBlockAttentionTiles {
+        max_live_row_keys: 32,
+        retained_output_bytes_per_element: 36,
+    };
+    blockwise
+        .input_score_attention_mechanism
+        .as_mut()
+        .unwrap()
+        .full_key_tiles
+        .as_mut()
+        .unwrap()
+        .key_blocks = Some(blocks);
+    let at = workspace(&blockwise, &r, 64, 32, 0)
+        .unwrap()
+        .upper_bytes
+        .unwrap();
+    let above = workspace(&blockwise, &r, 65, 32, 0)
+        .unwrap()
+        .upper_bytes
+        .unwrap();
+    let fallback = workspace(&e, &r, 65, 32, 0).unwrap().upper_bytes.unwrap();
+    assert!(at <= above && above < fallback);
+    let mut retained = blockwise.clone();
+    retained
+        .input_score_attention_mechanism
+        .as_mut()
+        .unwrap()
+        .full_key_tiles
+        .as_mut()
+        .unwrap()
+        .key_blocks
+        .as_mut()
+        .unwrap()
+        .retained_output_bytes_per_element *= 2;
+    assert!(
+        workspace(&retained, &r, 65, 32, 0)
+            .unwrap()
+            .upper_bytes
+            .unwrap()
+            > above
+    );
+
     // Completed outputs from all six layers survive the frontiers; the two
     // extra calibrated layer sets also retain their output allowance.
     let mut more_outputs = e.clone();
@@ -1652,6 +1702,7 @@ fn iterative_forecast_includes_whole_canvas_after_zero_cache_growth() {
     request.forecast_output_tokens = 1;
     let mut topology = generic_topology();
     topology.iterative = Some(IterativeWorkspaceTopology {
+        uses_retained_layer_windows: false,
         query_rows: 16,
         conditioning: Vec::new(),
         intermediate_size: 64,

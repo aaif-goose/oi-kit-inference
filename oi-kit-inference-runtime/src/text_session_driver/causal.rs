@@ -448,13 +448,19 @@ where
         max_tokens: std::num::NonZeroUsize,
         state: &mut super::TextRequestFor<B>,
     ) -> Result<bool, B::Error> {
-        if runtime
-            .session()
-            .resources()
+        let resources = runtime.session().resources();
+        // Refinement receives its final context span through the block driver.
+        // Earlier plain-text spans can use the admitted prefix path. Prepared
+        // media, instrumented blocks and partitioned context need their complete
+        // input and observation coordinates.
+        if resources
             .model
             .as_ref()
             .block_refinement_geometry()
             .is_some()
+            && (state.capture.is_some()
+                || prompt.plain_token_tensor().is_none()
+                || N::control_transport(&resources.retained).is_some())
         {
             return Ok(false);
         }

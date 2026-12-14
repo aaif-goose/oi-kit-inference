@@ -390,7 +390,7 @@ fn describe_topology_workspace(
             }
         }
         let layer_start = schedule.plan.events.len();
-        let mut completed_scan_scratch = 0;
+        let mut completed_scratch = 0;
         let charge = |schedule: &mut Schedule,
                       name: &str,
                       lower: u64,
@@ -467,6 +467,30 @@ fn describe_topology_workspace(
                 output_gate,
                 ..
             } => {
+                // A cropped resident cache still owns its backing. Only the
+                // kernel's key length shrinks. Keep the absolute mask backing
+                // alive separately when the kernel receives a suffix view.
+                let window = topology
+                    .iterative
+                    .as_ref()
+                    .filter(|t| t.uses_retained_layer_windows)
+                    .and_then(|_| execution.state_layout.layer_layout().get(index))
+                    .and_then(|layer| layer.attention())
+                    .and_then(|attention| attention.window());
+                let positions = if let Some(window) = window {
+                    let keys = positions.min(add(u64::from(window.get() - 1), query)?);
+                    if keys < positions {
+                        charge(
+                            &mut schedule,
+                            "absolute-mask-backing",
+                            0,
+                            product(&[request.batch_size, query, positions, upper_scalar.max(4)])?,
+                        )?;
+                    }
+                    keys
+                } else {
+                    positions
+                };
                 if *output_gate {
                     charge(
                         &mut schedule,
@@ -475,6 +499,13 @@ fn describe_topology_workspace(
                         product(&[rows, *query_heads, *value_width, upper_scalar, 2])?,
                     )?;
                 }
+                let arithmetic = if *float32_attention {
+                    AttentionArithmetic::Float32
+                } else if *input_scores {
+                    AttentionArithmetic::InputScores
+                } else {
+                    AttentionArithmetic::Fused
+                };
                 let invocation = MechanismInvocation::Attention {
                     batch: request.batch_size,
                     query_heads: *query_heads,
@@ -484,13 +515,7 @@ fn describe_topology_workspace(
                     key_width: *key_width,
                     value_width: *value_width,
                     element: scalar,
-                    arithmetic: if *float32_attention {
-                        AttentionArithmetic::Float32
-                    } else if *input_scores {
-                        AttentionArithmetic::InputScores
-                    } else {
-                        AttentionArithmetic::Fused
-                    },
+                    arithmetic,
                     softcap: *softcap,
                     sinks: *sinks,
                 };
@@ -538,11 +563,7 @@ fn describe_topology_workspace(
                             expanded_width: mul(*query_heads, (*key_width).max(*value_width))?,
                             queries: query,
                             keys: positions,
-                            arithmetic: if *input_scores || *float32_attention {
-                                AttentionArithmetic::InputScores
-                            } else {
-                                AttentionArithmetic::Fused
-                            },
+                            arithmetic,
                         },
                         if topology.selected_parameter_promotion_bytes.is_some() || !*input_scores {
                             upper_scalar
@@ -550,55 +571,45 @@ fn describe_topology_workspace(
                             scalar_bytes
                         },
                     )?;
-                    let completes = *input_scores
-                        && !*float32_attention
-                        && input_score_evaluates_dependencies(
-                            execution.input_score_attention_mechanism,
-                            query,
-                            positions,
-                        )?;
-                    if completes {
-                        // Finished tile outputs survive concatenation. Keep their
-                        // full allowance with other owner-held module outputs;
-                        // only invocation-local score/layout storage is released.
-                        let full = execution
-                            .input_score_attention_mechanism
-                            .and_then(|facts| facts.full_key_tiles)
-                            .unwrap();
-                        let retained = product(&[
-                            rows,
-                            *query_heads,
-                            (*key_width).max(*value_width),
-                            if topology.selected_parameter_promotion_bytes.is_some() {
-                                upper_scalar
-                            } else {
-                                scalar_bytes
-                            },
-                            full.retained_output_copies,
-                        ])?;
+                    if let (Some(upper), Some(retained)) =
+                        (bytes.total.upper_bytes, bytes.retained_outputs)
+                    {
+                        // Only the synchronous group scratch is released. Tile
+                        // outputs may still own their accumulator via lazy views.
                         schedule.allocation(
                             "completed-attention-outputs",
                             MemoryBytes::estimated(
                                 0,
                                 retained,
-                                "completed tile outputs and concatenation remain owner-held",
+                                "completed attention output backing, reductions and concatenation",
                             ),
                             hold.clone(),
                         )?;
-                        let invocation = id(format!("attention-evaluation-{index}"));
-                        schedule.allocation(
-                            "explicit-attention",
-                            MemoryBytes {
-                                upper_bytes: bytes.upper_bytes.map(|upper| upper - retained),
-                                ..bytes
-                            },
-                            ResourceLifetime::Evaluation(invocation.clone()),
-                        )?;
-                        // Acquire before completion includes the first batch's
-                        // overlap with all preceding unevaluated dependencies.
-                        schedule.finish_invocation(invocation, &mut transient_pending);
+                        // Short full-key calls can stay lazy until the next
+                        // synchronous layer consumes their output.
+                        let scratch = MemoryBytes {
+                            upper_bytes: Some(upper - retained),
+                            ..bytes.total
+                        };
+                        if bytes.evaluates_inputs {
+                            completed_scratch = upper - retained;
+                            let invocation = id(format!("attention-evaluation-{index}"));
+                            schedule.allocation(
+                                "explicit-attention",
+                                scratch,
+                                ResourceLifetime::Evaluation(invocation.clone()),
+                            )?;
+                            schedule.finish_invocation(invocation, &mut transient_pending);
+                        } else {
+                            schedule.allocation(
+                                "explicit-attention",
+                                scratch,
+                                transient.clone(),
+                            )?;
+                            transient_pending.insert(index);
+                        }
                     } else {
-                        schedule.allocation("explicit-attention", bytes, hold.clone())?;
+                        schedule.allocation("explicit-attention", bytes.total, hold.clone())?;
                     }
                 } else {
                     let scratch = attention_scratch_bytes(
@@ -686,7 +697,7 @@ fn describe_topology_workspace(
                             scalar_bytes
                         },
                     )?;
-                    schedule.allocation("explicit-attention", bytes, hold.clone())?;
+                    schedule.allocation("explicit-attention", bytes.total, hold.clone())?;
                 } else {
                     let scratch = attention_scratch_bytes(
                         &execution.attention,
@@ -833,7 +844,7 @@ fn describe_topology_workspace(
                     Some(GatedDeltaScanWorkspace::Chunked(_) | GatedDeltaScanWorkspace::Eager)
                 ) && query > 1
                 {
-                    completed_scan_scratch = scratch.upper_bytes.unwrap_or(0);
+                    completed_scratch = scratch.upper_bytes.unwrap_or(0);
                     let invocation = id(format!("scan-evaluation-{index}"));
                     schedule.allocation(
                         "gated-delta-scratch",
@@ -1022,8 +1033,8 @@ fn describe_topology_workspace(
                 }
             }
         }
-        // Synchronous scan scratch cannot be retained in additional lazy layer sets.
-        max_layer = max_layer.max(layer_upper - completed_scan_scratch);
+        // Synchronously evaluated scratch cannot be retained in additional lazy layer sets.
+        max_layer = max_layer.max(layer_upper - completed_scratch);
     }
     // Extra equivalent layer sets are explicit calibration, not invented copies
     // of parameter/state storage. Missing graph retention remains unbounded.
@@ -1131,8 +1142,48 @@ pub(crate) fn workspace(
     query: u64,
     persistent: std::ops::RangeInclusive<u64>,
 ) -> Result<MemoryBytes, CapabilityError> {
-    let plan = describe_workspace_range(execution, request, positions, query, persistent)?;
-    let report = compose_resource_peaks(&plan).map_err(|e| invalid(e.to_string()))?;
+    let peak_at = |frontier| {
+        let plan =
+            describe_workspace_range(execution, request, frontier, query, persistent.clone())?;
+        workspace_peak(&plan)
+    };
+    let peak = peak_at(positions)?;
+    // The request bounds every step through its horizon. A smaller full-key
+    // invocation can have more live scratch than the final blockwise scan.
+    let (facts, canvas) = match &execution.execution_topology {
+        Some(topology) => (
+            execution.input_score_attention_mechanism,
+            topology
+                .iterative
+                .as_ref()
+                .map_or(0, |iteration| iteration.query_rows),
+        ),
+        None => (
+            execution
+                .workspace
+                .as_ref()
+                .and_then(|g| g.input_score_attention.as_ref())
+                .and_then(|attention| attention.mechanism),
+            0,
+        ),
+    };
+    if let Some(full) = facts.and_then(|m| m.full_key_tiles).filter(|full| {
+        full.key_blocks.is_some() && query > 0 && query.max(canvas) <= full.max_key_positions
+    }) {
+        let boundary = full.max_key_positions - canvas;
+        if positions > boundary {
+            let at_boundary = peak_at(boundary)?;
+            return Ok(MemoryBytes {
+                upper_bytes: peak.maximum(&at_boundary).upper_bytes,
+                ..peak
+            });
+        }
+    }
+    Ok(peak)
+}
+
+fn workspace_peak(plan: &ResourceLifetimePlan) -> Result<MemoryBytes, CapabilityError> {
+    let report = compose_resource_peaks(plan).map_err(|e| invalid(e.to_string()))?;
     if report.pools.is_empty() && report.missing.is_empty() {
         return Ok(MemoryBytes::exact(0));
     }
@@ -1266,8 +1317,16 @@ struct ExplicitAttentionGeometry {
     arithmetic: AttentionArithmetic,
 }
 
-/// Selection predicate for a real synchronous upstream evaluation, not merely
-/// bounded scratch. Small invocations stay lazy; blockwise key paths lack this release contract.
+struct ExplicitAttentionWorkspace {
+    total: MemoryBytes,
+    /// Portion of the upper bound that can survive evaluation of the output.
+    /// Without this fact the scheduler keeps the entire allowance.
+    retained_outputs: Option<u64>,
+    /// An evaluation within this invocation also completes its input dependencies.
+    evaluates_inputs: bool,
+}
+
+/// Selection predicate for synchronous complete-key query tile batches.
 fn input_score_evaluates_dependencies(
     facts: Option<InputScoreAttentionMechanism>,
     queries: u64,
@@ -1291,7 +1350,7 @@ fn explicit_attention(
     facts: Option<InputScoreAttentionMechanism>,
     geometry: ExplicitAttentionGeometry,
     scalar: u64,
-) -> Result<MemoryBytes, CapabilityError> {
+) -> Result<ExplicitAttentionWorkspace, CapabilityError> {
     let ExplicitAttentionGeometry {
         batch,
         heads,
@@ -1301,9 +1360,13 @@ fn explicit_attention(
         arithmetic,
     } = geometry;
     let Some(facts) = facts else {
-        return Ok(MemoryBytes::unknown(
-            "input-score attention native tile/retention calibration unavailable",
-        ));
+        return Ok(ExplicitAttentionWorkspace {
+            total: MemoryBytes::unknown(
+                "input-score attention native tile/retention calibration unavailable",
+            ),
+            retained_outputs: None,
+            evaluates_inputs: false,
+        });
     };
     if [
         facts.score_tile_elements,
@@ -1320,15 +1383,59 @@ fn explicit_attention(
                 full.retained_output_copies,
             ]
             .contains(&0)
+                || full.key_blocks.is_some_and(|blocks| {
+                    blocks.max_live_row_keys == 0 || blocks.retained_output_bytes_per_element == 0
+                })
         })
     {
         return Err(invalid(
             "input-score native tile/retention limits must be positive",
         ));
     }
+    if let Some(blocks) = facts
+        .full_key_tiles
+        .filter(|full| {
+            positions > full.max_key_positions && arithmetic != AttentionArithmetic::Fused
+        })
+        .and_then(|full| full.key_blocks)
+    {
+        let group = blocks.max_live_row_keys.min(mul(query, positions)?);
+        let work_scalar = scalar.max(4);
+        // A block view pins its input. Count one full K/V pair per call
+        // (query-width upper bound also covers expanded heads), plus a dense
+        // additive mask. Installed cache capacity has a separate owner.
+        let inputs = product(&[batch, expanded_width, positions, work_scalar, 2])?;
+        let mask = product(&[batch, heads, query, positions, work_scalar])?;
+        let layouts = product(&[
+            batch,
+            expanded_width,
+            group,
+            work_scalar,
+            facts.key_value_copies,
+        ])?;
+        let scores = product(&[batch, heads, group, facts.score_bytes])?;
+        let retained = product(&[
+            batch,
+            expanded_width,
+            query,
+            blocks
+                .retained_output_bytes_per_element
+                .max(mul(2, scalar)?),
+        ])?;
+        let bytes = add(add(inputs, mask)?, add(layouts, add(scores, retained)?)?)?;
+        return Ok(ExplicitAttentionWorkspace {
+            total: MemoryBytes::estimated(
+                0,
+                bytes,
+                "full input backing, one key-block group and retained output accumulators",
+            ),
+            retained_outputs: Some(retained),
+            evaluates_inputs: true,
+        });
+    }
     // Native softcap with Fused arithmetic promotes scores to F32 and uses
-    // a full matrix. Only InputScores selects bounded query/key tiling.
-    let tile = if arithmetic != AttentionArithmetic::InputScores
+    // a full matrix. InputScores and its promoted FP32 path use query/key tiling.
+    let tile = if arithmetic == AttentionArithmetic::Fused
         || mul(query, positions)? <= facts.score_tile_elements
     {
         query.max(1)
@@ -1355,7 +1462,18 @@ fn explicit_attention(
     let expanded = product(&[batch, expanded_width, positions, scalar, copies])?;
     let scores = product(&[batch, heads, live_rows, score_positions, facts.score_bytes])?;
     let outputs = product(&[batch, expanded_width, query, scalar, output_copies])?;
-    Ok(MemoryBytes::estimated(0, add(add(expanded, scores)?, outputs)?, "input-score mechanism calibration: shared K/V layouts, bounded live tile graphs, completed outputs"))
+    let evaluates_inputs = arithmetic == AttentionArithmetic::InputScores
+        && input_score_evaluates_dependencies(Some(facts), query, positions)?;
+    Ok(ExplicitAttentionWorkspace {
+        total: MemoryBytes::estimated(
+            0,
+            add(add(expanded, scores)?, outputs)?,
+            "calibrated K/V layouts, live score tiles and completed outputs",
+        ),
+        retained_outputs: (arithmetic != AttentionArithmetic::Fused && output_copies > 0)
+            .then_some(outputs),
+        evaluates_inputs,
+    })
 }
 
 fn validate_topology(topology: &TextExecutionTopology) -> Result<(), CapabilityError> {

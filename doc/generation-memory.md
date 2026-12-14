@@ -697,7 +697,20 @@ and cache-copy workspace when tensors peak at different prefixes. Prefill evalua
 full chunk and the final remainder. Decode evaluates the output frontier.
 Each phase includes overlapping parameters, state, retained input, workspace,
 staging and overhead; the lifecycle peak is the maximum of phases. Loading
-includes source/destination/conversion overlap separately from generation.
+includes source, destination and conversion overlap separately from generation.
+For a fully resident, unpartitioned SafeTensors load without conversion or an
+independent parameter cache, the file store retains shard handles and weak
+read entries. The loading bound includes resident destinations and the maximum
+concurrent recipe allowance. Residency initialization acquires each pinned
+unit and settles its transfer before acquiring the next. Within a unit, MLX
+can retain the entire set of source and output array handles until the
+transfer completes. A byte-preserving direct read fills MLX storage from the
+file. Metal placement shares that storage, including through transposed
+views. Other recipes may hold encoded leases or allocate intermediate
+arrays. The recipe
+allowance includes these buffers and can also include the destination already
+charged to resident weights. The operating system's file cache is outside this
+allocation forecast.
 
 Production target workspace forecasts use `TextExecutionTopology`, retained by
 ordinary preparation and derived from the same projection, convolution, grouped
@@ -755,13 +768,25 @@ bytes per scalar for K/V and output. Selection retains these native facts for
 cold inspection and cached-selection validation. Runtime composes them with
 ordinary attention geometry instead of adding another whole-score-matrix fallback.
 
-Above 8,192 key positions, the two-pass blockwise accumulator evaluates each
-block's running state and releases temporary layouts. Its FP32 accumulation
-differs from full-key BF16 projection. Those rows retain a conservative per-tile
-whole-context K/V allowance with 32 working bytes per score element. Serialized
-facts without `full_key_tiles` use their declared per-tile copy and score
-allowances. Missing native facts leave an unknown upper end; attention-free
-convolution schedules need no attention scratch declaration.
+Above 8,192 key positions the MLX contiguous input-score path scans 256-key
+blocks. Each evaluation releases the completed group's layouts and scores before
+the next group or pass. The forecast includes one pair of full input owners, a
+mask, one live group and the outputs of all query tiles. The ordered BF16 path
+can retain each tile's four-lane FP32 backing through the lazy lane sums, cast
+and concatenation. Installed cache capacity has its own persistent owner.
+Backends can omit the bounded-scan fact to retain the conservative per-tile
+allowance. Missing attention facts leave the upper end unknown.
+
+For DiffusionGemma with causal text visibility, an ordinary unobserved, replicated
+plain-text request can complete its initial context in the selected prefill
+chunks. The final chunk enters the block refinement driver with the accumulated
+cache. DiffusionGemma shares its resident context cache across refinement passes.
+A nonempty cache supplies views of retained K/V and the transient canvas K/V
+separately. MLX processes 32 key positions at a time for all canvas queries and
+evaluates the final output. Sliding layers read the retained window plus the
+new query span. A suffix view can keep the original mask or cache allocation
+live. The cold envelope covers both refinement and authoritative context
+updates and includes the peak at the full-key threshold when a request crosses it.
 
 Ordinary replicated LFM2/LFM2.5 prefill supports caller-selected chunks. Cold
 selection and loaded request forecasts use the effective chunk size and a
@@ -1482,8 +1507,9 @@ evaluation fact. MLX's full-key InputScores path evaluates every batch, includin
 the final partial batch, when the invocation exceeds its live tile limit and the
 key row is at most 8,192 positions. The forecast uses the declared upper limit of
 32 live tiles. Merely sharing K/V layouts does not establish this
-boundary. Short invocations, decode, Fused softcap, and the uncovered blockwise-key
-path use conservative retention bounds.
+boundary. Longer key rows use the backend's synchronous key-block contract
+when available. Short full-key invocations and Fused softcap keep their lazy
+retention bounds.
 
 At those frontiers, completed feed-forward intermediate projections/products and
 unfolded convolution scratch end their lifetimes instead of overlapping subsequent
@@ -1491,8 +1517,9 @@ layers. The estimator
 releases the completed attention invocation's score/layout workspace separately
 from its retained outputs. It deliberately keeps residual, normalization, mixer,
 final feed-forward and completed attention outputs, plus convolution inputs and
-padded backing potentially held by history views. The additional 25% layer-workspace calibration and global
-parameter-conversion/cache allowances overlap all interior peaks. This remains a conservative planning
+padded backing potentially held by history views. The additional 25% layer-workspace
+calibration applies to storage that can survive evaluation. Global
+parameter-conversion and cache allowances overlap interior peaks. This remains a conservative planning
 upper end, not an exact allocation schedule or process-memory prediction.
 
 Serialized full-key facts without an evaluation declaration default to no upstream
@@ -1503,8 +1530,9 @@ and conversion/cache allowances at an early dominant peak.
 The native lifetime harness checks the same request with and without the
 upstream evaluation fact, holding placement and calibration fixed. It covers cold,
 loaded and continuation forecasts, eight predictions, reset, read-only observations
-and controlled replay. Long-key, CUDA and native distributed validation remain gaps;
-the uncovered blockwise-key path keeps conservative costs and portable boundary tests.
+and controlled replay. Portable boundary coverage also exercises bounded long-key
+groups and legacy reports without group facts. CUDA and native distributed
+long-key validation remain gaps.
 
 Reproduce with each pinned checkpoint path:
 

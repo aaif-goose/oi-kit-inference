@@ -429,6 +429,20 @@ pub(crate) const INPUT_SCORE_WORKSPACE:
         // Calibrated with masks, sink logits, softcap and BF16/FP32 conversions.
         score_bytes: 32,
         full_key_tiles: Some(oi_kit_inference_core::attention::FullKeyAttentionTiles {
+            // The CUDA scalar path can compact visibility before selecting attention.
+            key_blocks: if cfg!(feature = "cuda") {
+                None
+            } else {
+                Some(oi_kit_inference_core::attention::KeyBlockAttentionTiles {
+                    // A 64-row FP32 tile keeps one block. Shorter tails can group
+                    // blocks up to the ordinary score budget, decode up to 16 blocks.
+                    max_live_row_keys: INPUT_SCORE_BATCHED_KEY_QUERY_ROWS
+                        * INPUT_SCORE_KEY_TILE_POSITIONS as u64,
+                    // Ordered BF16 finish can keep four FP32 lanes and three
+                    // addition results alive through the cast and concatenation.
+                    retained_output_bytes_per_element: (4 + 3 + 2) * 4,
+                })
+            },
             max_key_positions: INPUT_SCORE_TILE_ELEMENTS,
             wider_score_tile_elements: if cfg!(all(feature = "metal", not(feature = "cuda"))) {
                 Some(WIDE_SCORE_TILE_ELEMENTS)
