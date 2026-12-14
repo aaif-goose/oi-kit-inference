@@ -63,6 +63,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/composition/mlx/session/model_session/memory_forecast.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/capability.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-core/src/admission.rs",
       "all": true
     },

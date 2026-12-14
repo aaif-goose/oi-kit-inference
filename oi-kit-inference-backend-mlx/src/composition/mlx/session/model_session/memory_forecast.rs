@@ -4,6 +4,8 @@ use super::*;
 use oi_kit_inference_core::capability::{NativeExecutionMemory, NativeWorkspaceEstimate};
 
 impl<Dispatch> NativeExecutionMemory<MlxBackend<'_, Dispatch>> for MlxSessionMechanisms {
+    const REFINEMENT_COVERS_ITERATIVE_SCORES: bool = true;
+
     fn refinement_workspace() -> NativeWorkspaceEstimate {
         NativeWorkspaceEstimate {
             lower: 0,

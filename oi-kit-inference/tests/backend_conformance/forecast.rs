@@ -25,6 +25,7 @@ impl GenerationForecastSession<MockBackend> for MockSession {
     > {
         Ok(runtime.session().switchable.then(|| {
             oi_kit_inference_runtime::memory_forecast::RefinementMemoryPlan {
+                shared_score_bytes_per_entry: 0,
                 canvas_positions: std::num::NonZeroU32::new(3).unwrap(),
                 vocabulary_size: std::num::NonZeroU32::new(32).unwrap(),
                 stability_history: policy.unwrap_or_default().stability_history_length(),

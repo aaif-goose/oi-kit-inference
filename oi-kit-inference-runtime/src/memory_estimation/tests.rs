@@ -1860,6 +1860,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
     let mut horizon = chunked.clone();
     horizon.input = InputTokenCount::text(8);
     let refinement = crate::memory_forecast::RefinementMemoryPlan {
+        shared_score_bytes_per_entry: 0,
         canvas_positions: std::num::NonZeroU32::new(24).unwrap(),
         vocabulary_size: std::num::NonZeroU32::new(128).unwrap(),
         bytes_per_vocabulary_entry: MemoryBytes::exact(4),
@@ -2253,6 +2254,46 @@ fn iterative_forecast_includes_whole_canvas_after_zero_cache_growth() {
     let cold = phase(pool, &request, MemoryPhase::Decode, 3, 1).unwrap();
     let explicit = phase(pool, &request, MemoryPhase::Refinement, 3 + 16, 16).unwrap();
     assert_eq!(cold.workspace, explicit.workspace);
+    // A native score estimate overlaps only the matching iterative owner.
+    // The independently retained transition storage remains through commit.
+    let refinement_phases = |request, shared, total| {
+        let plan = crate::memory_forecast::RefinementMemoryPlan {
+            canvas_positions: 16u32.try_into().unwrap(),
+            vocabulary_size: 128u32.try_into().unwrap(),
+            shared_score_bytes_per_entry: shared,
+            bytes_per_vocabulary_entry: total,
+            stability_history: 0,
+        };
+        let report = crate::memory_forecast::estimate_refinement_memory(request, &plan).unwrap();
+        let phases = &report.domains[0].phases;
+        let upper = |kind| {
+            phases
+                .iter()
+                .find(|p| p.phase == kind)
+                .unwrap()
+                .total
+                .upper_bytes
+        };
+        (
+            upper(MemoryPhase::Refinement),
+            upper(MemoryPhase::RefinementCommit),
+        )
+    };
+    for (native, shared) in [(16, 16), (64, 44)] {
+        let total = MemoryBytes::exact(native + 64);
+        let (sum, commit) = refinement_phases(&request, 0, total.clone());
+        let (merged, merged_commit) = refinement_phases(&request, native, total.clone());
+        assert_eq!(sum.unwrap() - merged.unwrap(), shared * 16 * 128);
+        assert_eq!(commit, merged_commit);
+        assert_eq!(
+            refinement_phases(&hidden, 0, total.clone()),
+            refinement_phases(&hidden, native, total)
+        );
+    }
+    assert_eq!(
+        refinement_phases(&request, 64, MemoryBytes::unknown("native scratch")).0,
+        None
+    );
     let plan = ContinuationMemoryPlan {
         current_positions: 3,
         additional_input_tokens: 0,

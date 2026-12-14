@@ -819,6 +819,11 @@ live. The cold envelope covers both refinement and authoritative context
 updates. A generation horizon includes earlier full-key tile transitions and the
 last complete-key invocation when it crosses into the key-block scan.
 
+Explicit refinement combines the native and topology score-buffer envelopes
+for the same target, canvas and vocabulary. The larger shared allowance covers
+the score, feedback and sampling arrays. Feedback projections, canvas metadata,
+independent host transitions and causal finalization retain separate allowances.
+
 During chunked prefill the estimator compares reachable full chunks at changes
 in the native query tile width, the last full chunk and the final partial chunk.
 An earlier chunk can retain more unevaluated layer work than a later one.

@@ -352,6 +352,21 @@ pub struct IterativeWorkspaceTopology {
     pub score_buffer_copies: u64,
 }
 
+impl IterativeWorkspaceTopology {
+    /// FP32 score, feedback and processing copies, including three copies for
+    /// fixed-position masks and one-hot feedback.
+    pub(crate) fn score_bytes_per_entry(
+        &self,
+    ) -> Result<u64, oi_kit_inference_core::CapabilityError> {
+        self.score_buffer_copies
+            .checked_add(3)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(oi_kit_inference_core::CapabilityError::ArithmeticOverflow {
+                operation: "iterative score storage per vocabulary entry",
+            })
+    }
+}
+
 /// Plain-token attention whose Q/K/V operators preserve the embedding type for
 /// compatible parameter representations, including across residual layers.
 /// Plain prefill uses no mask or boolean visibility. The architecture declares
