@@ -395,6 +395,18 @@ Publisher acceptance uses the independent references above.
 
 [The dependency map](generated_checkpoints/dependencies.json) maps reviewed
 paths to case tags or explicitly selects the full catalog for shared changes.
+Each changed path contributes every matching exact and prefix rule. A case
+matches if any rule tag equals one of its tags, its profile or its format.
+The planner takes the union across paths. An empty tag list contributes no
+cases and `"all": true` selects every case regardless of other matches.
+Include transitive consumers when assigning tags. For example, a SafeTensors
+assistant paired with a GGUF target carries `gguf-target` so changes to the
+GGUF reader, writer or admission code also select it.
+
+The planner rejects Candle and MLX placement names as dependency selectors.
+The workflow chooses a backend and device for the entire plan. The runner
+records both in the top-level `execution` field of `results.json`.
+
 Select against the merge base of the PR head
 and target tip, or against the old tip of a fast-forward push. An unclassified
 path, unresolved tag, missing history or changed coverage policy selects all
@@ -424,10 +436,9 @@ Use `--backend mlx --device metal:0` with an executable built with
 `--features mlx,metal,image,audio`. MLX CPU uses `--device cpu:0`. MLX CUDA
 uses the `cuda` feature in place of `metal` and `--device cuda:0`.
 For Candle accelerators, build with `candle-metal` or `candle-cuda`
-and select the corresponding device. The result records the actual backend
-and device requested for the run.
+and select the corresponding device.
 Generated-checkpoint CI runs Candle CPU and MLX CPU on Linux, and Candle Metal
-and MLX Metal on a single Metal device per job. The Linux MLX lane uses OpenBLAS
+and MLX Metal on a single Metal device per job. The Linux MLX job uses OpenBLAS
 with one BLAS worker per case. Set
 `GENERATED_CHECKPOINT_CPU_RUNNER` to a larger Linux runner when the standard
 runner cannot fit the full-geometry speech cases. The Metal jobs use
