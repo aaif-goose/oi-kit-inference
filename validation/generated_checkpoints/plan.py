@@ -15,6 +15,7 @@ DEPENDENCIES = f"{DIRECTORY}/dependencies.json"
 ID = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
 FAMILY = re.compile(r"[a-z0-9][a-z0-9_]*\Z")
 REVISION = re.compile(r"[a-f0-9]{40}\Z")
+PLACEMENT = re.compile(r"(?:candle|mlx)-(?:cpu|metal|cuda)")
 PUBLISHERS = {"official", "ggml-org", "unsloth", "mlx-community"}
 
 
@@ -50,7 +51,7 @@ def read_catalog(data: dict) -> dict:
         if not ID.fullmatch(case_id) or case_id in ids:
             raise ValueError(f"invalid or duplicate case ID: {case_id}")
         ids.add(case_id)
-        for key in ("profile", "format", "recipe", "lane"):
+        for key in ("profile", "format", "recipe"):
             if not ID.fullmatch(case[key]):
                 raise ValueError(f"{case_id} has invalid {key}")
         if not FAMILY.fullmatch(case["family"]):
@@ -120,6 +121,13 @@ def select(args: argparse.Namespace) -> dict:
     catalog = read_catalog(document(CATALOG, head))
     rules = read_rules(document(DEPENDENCIES, head))
     cases = catalog["cases"]
+    # Validate the entire candidate map, including rules outside this diff.
+    # Historical maps still participate in retirement checks.
+    for rule in rules:
+        for tag in rule.get("tags", ()):
+            if PLACEMENT.fullmatch(tag):
+                raise ValueError(f"execution placement {tag!r} cannot select cases: {rule}")
+
     base = None
     paths = []
     full_reason = "full mode requested" if args.full else None
@@ -154,7 +162,7 @@ def select(args: argparse.Namespace) -> dict:
                 full_reason = full_reason or "catalog or dependency map changed"
 
     dependencies = {
-        case["id"]: {*case["tags"], case["profile"], case["format"], case["lane"]}
+        case["id"]: {*case["tags"], case["profile"], case["format"]}
         for case in cases
     }
     known_tags = set().union(*dependencies.values())
@@ -175,7 +183,7 @@ def select(args: argparse.Namespace) -> dict:
                 reasons[case_id].append(path)
 
     selected = [
-        {**{field: case[field] for field in ("id", "lane", "recipe", "family", "format", "quantization")},
+        {**{field: case[field] for field in ("id", "recipe", "family", "format", "quantization")},
          "workload": case.get("workload", "execution"),
          "exclusive": case.get("exclusive", False),
          "tags": case["tags"],

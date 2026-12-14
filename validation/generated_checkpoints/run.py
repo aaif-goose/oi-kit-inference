@@ -55,7 +55,7 @@ def run_case(executable: Path, placement: list[str], case: dict, directory: Path
         except OSError as exc:
             error = str(exc)
     return {
-        "id": case["id"], "lane": case["lane"], "workload": case["workload"],
+        "id": case["id"], "workload": case["workload"],
         "passed": error is None,
         "error": error, "seconds": round(time.monotonic() - started, 3), "log": log.name,
     }
