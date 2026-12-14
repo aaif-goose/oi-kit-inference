@@ -845,6 +845,13 @@
       ]
     },
     {
+      "path": "oi-kit-inference-architectures/src/lfm3/vision/gguf.rs",
+      "tags": [
+        "gguf",
+        "gguf-target"
+      ]
+    },
+    {
       "path": "oi-kit-inference-architectures/src/deepseek/config.rs",
       "tags": [
         "deepseek-v3-checkpoint",
