@@ -124,6 +124,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-evaluation/src/checkpoint.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/Cargo.toml",
       "all": true
     },

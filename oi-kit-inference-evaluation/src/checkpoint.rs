@@ -119,8 +119,16 @@ pub fn compare_checkpoint_artifacts(
 ) -> Result<CheckpointParityReport, CheckpointParityError> {
     let actual = actual.as_ref();
     let reference = reference.as_ref();
-    let (actual_observations, actual_activations) = read_checkpoint_observations(actual)?;
-    let (reference_observations, reference_activations) = read_checkpoint_observations(reference)?;
+    let (actual_observations, actual_activations, actual_file) =
+        read_checkpoint_observations(actual)?;
+    let (reference_observations, reference_activations, reference_file) =
+        read_checkpoint_observations(reference)?;
+    if same_file::is_same_file(&actual_file, &reference_file)? {
+        return Err(CheckpointParityError::InvalidArtifact {
+            path: reference_file,
+            message: "actual and reference reports use the same tensor file".into(),
+        });
+    }
     let policy = ParityPolicy {
         default: ParityComparison::Exact,
         rules: vec![ParityRule {
@@ -189,7 +197,7 @@ fn compare_activations(
 
 fn read_checkpoint_observations(
     path: &Path,
-) -> Result<(ObservationSet, VisitActivations), CheckpointParityError> {
+) -> Result<(ObservationSet, VisitActivations, PathBuf), CheckpointParityError> {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
     let input = json_integer_array(&report, &["input", "token_ids"], path)?;
     let fed = json_integer_array(&report, &["output", "fed_token_ids"], path)?;
@@ -200,7 +208,7 @@ fn read_checkpoint_observations(
             path: path.into(),
             message: "missing string output.tensor_file".into(),
         })?;
-    let tensor_path = resolve_tensor_path(path, Path::new(tensor_path));
+    let tensor_path = resolve_tensor_path(path, Path::new(tensor_path))?;
     let bytes = fs::read(&tensor_path)?;
     let tensors = SafeTensors::deserialize(&bytes)?;
 
@@ -263,7 +271,7 @@ fn read_checkpoint_observations(
         }
         activations.insert((invocation, visit), read_f32(name)?);
     }
-    Ok((observations, activations))
+    Ok((observations, activations, tensor_path))
 }
 
 fn json_integer_array(
@@ -291,21 +299,26 @@ fn json_integer_array(
         .collect()
 }
 
-fn resolve_tensor_path(report: &Path, tensor: &Path) -> PathBuf {
-    if tensor.is_absolute() || tensor.exists() {
-        return tensor.into();
-    }
-    let relative = report
+fn resolve_tensor_path(report: &Path, tensor: &Path) -> Result<PathBuf, CheckpointParityError> {
+    let resolved = report
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(tensor);
-    if relative.exists() {
-        return relative;
+    // A legacy prefix may name two payloads. Never substitute the sibling
+    // for a missing declared path, even if their basenames match.
+    let sibling = report.with_extension("safetensors");
+    if tensor.is_relative()
+        && tensor.components().count() > 1
+        && tensor.file_name() == sibling.file_name()
+        && sibling.try_exists()?
+        && !same_file::is_same_file(&resolved, &sibling)?
+    {
+        return Err(CheckpointParityError::InvalidArtifact {
+            path: report.into(),
+            message: format!("ambiguous tensor path {}", tensor.display()),
+        });
     }
-    report
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(tensor.file_name().unwrap_or_default())
+    Ok(resolved)
 }
 
 /// Invalid checkpoint evidence or parity policy.

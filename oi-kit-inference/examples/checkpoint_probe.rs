@@ -732,7 +732,11 @@ fn main() -> Result<()> {
             prepared_reference: args.prepared_reference,
         },
         output: OutputReport {
-            tensor_file: tensor_path.display().to_string(),
+            tensor_file: tensor_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("invalid tensor filename")?
+                .to_owned(),
             tensors,
             fed_token_ids: run.fed_token_ids,
             greedy_token_ids: run.greedy_token_ids,
