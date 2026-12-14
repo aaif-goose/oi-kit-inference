@@ -64,10 +64,10 @@ fn output_bytes(invocation: &MechanismInvocation) -> Result<u64, CapabilityError
             )
         })
 }
-/// Counts the independently allocated token-row results of a packed bank.
+/// Counts the projection windows that each write an independent token-row result.
 /// A singleton tail takes the general slot-restoring reduction, so the whole
 /// invocation keeps its fallback envelope when any window has just one row.
-fn indexed_reduction_outputs(
+fn indexed_reduction_windows(
     topology: &TextExecutionTopology,
     operand: Option<TensorElementType>,
     projections: &[ProjectionTopology],
@@ -106,7 +106,7 @@ fn indexed_reduction_outputs(
     if rows <= window.max(u64::from(policy.unsplit_tokens)) {
         Some(1)
     } else if window > 1 && rows % window != 1 {
-        Some(2) // window results and the joined token array can coexist
+        Some(rows.div_ceil(window))
     } else {
         None
     }
@@ -1105,7 +1105,7 @@ fn describe_topology_workspace(
                     router,
                     projections,
                 } => {
-                    let reduced_outputs = indexed_reduction_outputs(
+                    let indexed_windows = indexed_reduction_windows(
                         topology,
                         token_operand,
                         projections,
@@ -1113,7 +1113,17 @@ fn describe_topology_workspace(
                         *selected,
                         *intermediate_size,
                     );
-                    let routing_lifetime = if reduced_outputs.is_some() {
+                    // The F32 fused GELU emits contiguous rows directly usable
+                    // by the affine down projection. Its two strided input
+                    // halves can both require copies (the gate/up layout charge).
+                    let fused_gelu_windows = indexed_windows.filter(|_| {
+                        token_operand == Some(TensorElementType::F32)
+                            && rows
+                                .checked_mul(*selected)
+                                .and_then(|n| n.checked_mul(*intermediate_size))
+                                .is_some_and(|n| i32::try_from(n).is_ok())
+                    });
+                    let routing_lifetime = if indexed_windows.is_some() {
                         &transient
                     } else {
                         &hold
@@ -1152,7 +1162,7 @@ fn describe_topology_workspace(
                         };
                         let output = output_bytes(&invocation)?;
                         let final_bank = ordinal + 1 == projections.len();
-                        let compact = reduced_outputs.filter(|_| final_bank);
+                        let compact = indexed_windows.filter(|_| final_bank);
                         // The ordered sum rounds to the projection dtype even with
                         // F32 coefficients. Its slot rows, window sums and joined
                         // result share that width. The GELU graph can still widen.
@@ -1163,7 +1173,7 @@ fn describe_topology_workspace(
                         };
                         let projected = product(&[rows, *selected, p.output, output_width])?;
                         let layout = match compact {
-                            Some(copies) => {
+                            Some(windows) => {
                                 // Only the independently allocated result survives evaluation.
                                 // A concatenation can overlap all of its window results.
                                 let token_rows = product(&[rows, p.output, output_width])?;
@@ -1177,7 +1187,7 @@ fn describe_topology_workspace(
                                     hold.clone(),
                                 )?;
                                 add(
-                                    mul(copies - 1, token_rows)?,
+                                    if windows > 1 { token_rows } else { 0 },
                                     product(&[rows, *selected, 32])?,
                                 )?
                             }
@@ -1190,14 +1200,16 @@ fn describe_topology_workspace(
                         } else {
                             &transient
                         };
+                        let prepared_input = if final_bank && fused_gelu_windows.is_some() {
+                            0
+                        } else {
+                            product(&[rows, *selected, p.input, upper_scalar])?
+                        };
                         schedule.allocation(
                             "expert-projection",
                             MemoryBytes::estimated(
                                 if compact.is_some() { 0 } else { output },
-                                add(
-                                    product(&[rows, *selected, p.input, upper_scalar])?,
-                                    add(projected, layout)?,
-                                )?,
+                                add(prepared_input, add(projected, layout)?)?,
                                 "selected rows, bank projection output and layout workspace",
                             ),
                             lifetime.clone(),
@@ -1207,7 +1219,19 @@ fn describe_topology_workspace(
                         "expert-gated-product",
                         MemoryBytes::estimated(
                             0,
-                            product(&[rows, *selected, *intermediate_size, upper_scalar, 2])?,
+                            match fused_gelu_windows {
+                                Some(windows) => add(
+                                    product(&[rows, *selected, *intermediate_size, 4])?,
+                                    product(&[windows, 5, 4])?, // scalar kernel arguments
+                                )?,
+                                None => product(&[
+                                    rows,
+                                    *selected,
+                                    *intermediate_size,
+                                    upper_scalar,
+                                    2,
+                                ])?,
+                            },
                             "expanded expert activations consumed by the output projection",
                         ),
                         transient.clone(),
