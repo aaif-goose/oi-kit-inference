@@ -350,6 +350,13 @@ pub struct TokenAttentionFlow {
     /// a suffix view of this same backing before the native head broadcast.
     #[serde(default)]
     pub shared_head_visibility: bool,
+    /// All routed banks receive the token operand dtype and return the combined
+    /// token rows using ordinary GELU and group-ordered reduction with F32 coefficients.
+    #[serde(default)]
+    pub ordered_token_experts: bool,
+    /// Physical reduction selected for the local immutable, resident token path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_expert_reduction: Option<oi_kit_inference_core::admission::IndexedExpertReduction>,
     /// Canonical vocabulary parameter used by token ingress.
     pub embedding: String,
     /// Uniform selected Q/K/V dtype, absent until the complete flow is proven.

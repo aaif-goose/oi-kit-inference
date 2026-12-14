@@ -64,6 +64,54 @@ fn output_bytes(invocation: &MechanismInvocation) -> Result<u64, CapabilityError
             )
         })
 }
+/// Counts the independently allocated token-row results of a packed bank.
+/// A singleton tail takes the general slot-restoring reduction, so the whole
+/// invocation keeps its fallback envelope when any window has just one row.
+fn indexed_reduction_outputs(
+    topology: &TextExecutionTopology,
+    operand: Option<TensorElementType>,
+    projections: &[ProjectionTopology],
+    rows: u64,
+    slots: u64,
+    middle: u64,
+) -> Option<u64> {
+    use oi_kit_inference_checkpoint::LinearFormat;
+    use oi_kit_inference_core::admission::IndexedExpertReduction;
+    let flow = topology.token_attention.as_ref()?;
+    let policy = flow.indexed_expert_reduction?;
+    let [gate, down] = projections else {
+        return None;
+    };
+    if !flow.ordered_token_experts
+        || rows < 2
+        || gate.bias
+        || down.bias
+        || gate.output != middle.checked_mul(2)?
+        || down.input != middle
+        || !IndexedExpertReduction::supports_shape(slots, down.output)
+    {
+        return None;
+    }
+    let window = match (operand?, gate.format, down.format) {
+        (TensorElementType::Bf16, LinearFormat::Dense, LinearFormat::Dense) => {
+            policy.dense_window(gate.input, middle, slots)
+        }
+        (TensorElementType::F32, LinearFormat::Affine(a), LinearFormat::Affine(b))
+            if a.group_size > 16 && b.group_size > 16 =>
+        {
+            u64::from(policy.minimum_window.get())
+        }
+        _ => return None,
+    };
+    if rows <= window.max(u64::from(policy.unsplit_tokens)) {
+        Some(1)
+    } else if window > 1 && rows % window != 1 {
+        Some(2) // window results and the joined token array can coexist
+    } else {
+        None
+    }
+}
+
 fn projection(p: &ProjectionTopology, rows: u64, scalar: TensorElementType) -> MechanismInvocation {
     MechanismInvocation::Projection {
         rows,
@@ -1075,6 +1123,14 @@ fn describe_topology_workspace(
                         )?,
                     )?;
                     transient_pending.insert(index);
+                    let reduced_outputs = indexed_reduction_outputs(
+                        topology,
+                        token_operand,
+                        projections,
+                        rows,
+                        *selected,
+                        *intermediate_size,
+                    );
                     for (ordinal, p) in projections.iter().enumerate() {
                         let invocation = MechanismInvocation::ExpertDispatch {
                             rows,
@@ -1094,16 +1150,24 @@ fn describe_topology_workspace(
                         } else {
                             &transient
                         };
+                        let projected = product(&[rows, *selected, p.output, upper_scalar])?;
+                        let layout =
+                            match reduced_outputs.filter(|_| ordinal + 1 == projections.len()) {
+                                Some(copies) => add(
+                                    product(&[rows, copies, p.output, upper_scalar])?,
+                                    // Inverse permutation, group order, weights and sort/scatter scratch.
+                                    product(&[rows, *selected, 32])?,
+                                )?,
+                                None => projected,
+                            };
                         schedule.allocation(
                             "expert-projection",
                             MemoryBytes::estimated(
                                 output,
-                                product(&[
-                                    rows,
-                                    *selected,
-                                    add(p.input, mul(p.output, 2)?)?,
-                                    upper_scalar,
-                                ])?,
+                                add(
+                                    product(&[rows, *selected, p.input, upper_scalar])?,
+                                    add(projected, layout)?,
+                                )?,
                                 "selected rows, bank projection output and layout workspace",
                             ),
                             lifetime.clone(),

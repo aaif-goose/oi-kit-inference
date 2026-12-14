@@ -102,6 +102,10 @@ impl oi_kit_inference_core::preparation::NativePreparation for MlxPreparationMec
         facts.serial_indexed_rows = true;
         facts.preserves_attention_operand_precision =
             self.text.metal && cfg!(all(feature = "metal", not(feature = "cuda")));
+        if self.text.metal && cfg!(all(feature = "metal", not(feature = "cuda"))) {
+            facts.indexed_expert_reduction =
+                Some(crate::backend::nn::grouped::INDEXED_EXPERT_REDUCTION);
+        }
         use oi_kit_inference_core::recurrent::GatedDeltaScanWorkspace;
         facts.gated_delta_scan = Some(if self.text.metal && !cfg!(feature = "cuda") {
             GatedDeltaScanWorkspace::Chunked(crate::backend::nn::gated_delta::CHUNKED_SCAN)

@@ -1544,7 +1544,11 @@ retention bounds.
 At those frontiers, completed feed-forward intermediate projections/products and
 unfolded convolution scratch end their lifetimes instead of overlapping subsequent
 layers. A routed block releases the gate and up projections and their product
-when a downstream evaluation consumes them. The final bank output and routing
+when a downstream evaluation consumes them. For a selected indexed reduction, multi-token windows read projected slots
+through sorted indices and write token rows. The envelope includes index and
+coefficient scratch, per-window token outputs and their concatenation. A
+singleton tail or an unresolved execution path retains the general slot layout.
+The final bank output and routing
 selection can still supply views, so their backing remains in the retained set.
 The estimator releases the completed attention invocation's score/layout workspace separately
 from its retained outputs. It deliberately keeps residual, normalization, mixer,

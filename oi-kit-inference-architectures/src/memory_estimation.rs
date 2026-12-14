@@ -61,6 +61,17 @@ pub fn selected_generation_memory_geometry(
             } else {
                 None
             };
+            flow.indexed_expert_reduction = if flow.ordered_token_experts
+                && flow.element.is_some()
+                && !execution.materializes_during_generation()
+            {
+                preparation
+                    .admission()
+                    .mechanisms()
+                    .indexed_expert_reduction
+            } else {
+                None
+            };
         }
         let nominal = text.state().floating_dtype().map(|d| d.bytes().get());
         let wider = text.materialization_tasks().iter().any(|task| {

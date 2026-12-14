@@ -1309,6 +1309,44 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
         more_routes.domains[0].phases[0].workspace.upper_bytes
             > first.domains[0].phases[0].workspace.upper_bytes
     );
+    // The slot-indexed sum writes token rows. A one-row tail, a missing
+    // selection, or decode still requires the general slot layout.
+    let prefill = |tokens, indexed: bool| {
+        let mut candidate = r.clone();
+        let mut topology = topology.clone();
+        let window = std::num::NonZeroU32::new(8).unwrap();
+        topology.token_attention = Some(TokenAttentionFlow {
+            shared_head_visibility: false,
+            ordered_token_experts: true,
+            embedding: "token-table".into(),
+            element: Some(oi_kit_inference_core::checkpoint::TensorDtype::Bf16),
+            indexed_expert_reduction: indexed.then_some(
+                oi_kit_inference_core::admission::IndexedExpertReduction {
+                    minimum_window: window,
+                    unsplit_tokens: 8,
+                    dense_work_bytes: 4096,
+                    dense_limit: window,
+                },
+            ),
+        });
+        if let FeedForwardTopology::Routed { selected, .. } = &mut topology.layers[0].feed_forward {
+            *selected = 8;
+        }
+        candidate.domains[0].executions[0].execution_topology = Some(topology);
+        phase(
+            &candidate.domains[0],
+            &candidate,
+            MemoryPhase::Prefill,
+            tokens,
+            tokens,
+        )
+        .unwrap()
+        .workspace
+        .upper_bytes
+    };
+    assert!(prefill(8, true) < prefill(8, false));
+    assert!(prefill(16, true) < prefill(16, false));
+    assert_eq!(prefill(17, true), prefill(17, false));
     if let FeedForwardTopology::Routed { selected, .. } = &mut topology.layers[0].feed_forward {
         *selected = 9;
     }
@@ -1535,6 +1573,8 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
             .unwrap();
         topology.token_attention = Some(crate::execution_topology::TokenAttentionFlow {
             shared_head_visibility: false,
+            ordered_token_experts: false,
+            indexed_expert_reduction: None,
             embedding: "token-table".into(),
             element: dtype,
         });
@@ -1613,6 +1653,8 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
             .unwrap();
         topology.token_attention = Some(crate::execution_topology::TokenAttentionFlow {
             shared_head_visibility: true,
+            ordered_token_experts: false,
+            indexed_expert_reduction: None,
             embedding: "token-table".into(),
             element: dtype.clone(),
         });

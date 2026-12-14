@@ -93,6 +93,13 @@ pub(crate) fn text(config: &FamilyConfig) -> Result<TextExecutionTopology, Error
         selected_parameter_promotion_payloads: Default::default(),
         token_attention: Some(TokenAttentionFlow {
             shared_head_visibility: true,
+            ordered_token_experts: args.approximate_gelu_policy()
+                == oi_kit_inference_nn::GatedProductPolicy::ordinary_gelu_approximate()
+                && args.expert_reduction
+                    == oi_kit_inference_nn::GroupReduction::SequentialGroupOrder
+                && args.routing_arithmetic.coefficients
+                    == oi_kit_inference_nn::RoutingPrecision::Float32,
+            indexed_expert_reduction: None,
             // Token scaling preserves lookup precision. Every block restores
             // that residual dtype before the next normalized Q/K/V projection.
             embedding: pinned.embedding().weight.id.as_str().into(),
