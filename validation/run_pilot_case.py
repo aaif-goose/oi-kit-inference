@@ -2,13 +2,13 @@
 """Run one pinned CUDA checkpoint pilot and persist phase-by-phase evidence."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import pathlib
 import platform
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -179,35 +179,100 @@ def gpu_inventory() -> list[dict]:
     ]
 
 
-def download_checkpoint(case: dict, model_dir: pathlib.Path) -> str:
+SNAPSHOT_FILES = ["*.json", "*.jinja", "*.model", "*.py", "*.safetensors", "*.tiktoken", "*.txt"]
+SNAPSHOT_EXCLUDES = ["original/**"]
+
+
+def snapshot_manifest(model: dict, token: str | None) -> dict:
+    from huggingface_hub import HfApi
+    from huggingface_hub.utils import filter_repo_objects
+
+    info = HfApi().model_info(model["repo"], revision=model["revision"],
+                              files_metadata=True, token=token)
+    if info.sha != model["revision"] or not info.siblings:
+        raise ValueError("Hub did not return the pinned checkpoint inventory")
+    files = {}
+    for entry in filter_repo_objects(info.siblings, allow_patterns=SNAPSHOT_FILES,
+                                     ignore_patterns=SNAPSHOT_EXCLUDES, key=lambda f: f.rfilename):
+        files[entry.rfilename] = {
+            "size": entry.size,
+            "digest": entry.lfs.sha256 if entry.lfs else entry.blob_id,
+        }
+    return {"repo": model["repo"], "revision": info.sha, "files": files}
+
+
+def verify_snapshot(directory: pathlib.Path, model: dict, manifest: dict) -> None:
+    if manifest["repo"] != model["repo"] or manifest["revision"] != model["revision"]:
+        raise ValueError("cached inventory belongs to a different checkpoint")
+    files = manifest["files"]
+    found = set()
+    for path in directory.rglob("*"):
+        relative = path.relative_to(directory)
+        if path.is_symlink():
+            raise ValueError(f"linked checkpoint member {relative}")
+        if path.is_dir() or relative.parts[:2] == (".cache", "huggingface"):
+            continue
+        if not path.is_file():
+            raise ValueError(f"invalid checkpoint member {relative}")
+        found.add(relative.as_posix())
+    if "config.json" not in found or found != set(files):
+        raise ValueError("checkpoint files differ from the pinned inventory")
+    weight_bytes = sum(files[name]["size"] for name in found
+                       if "/" not in name and name.startswith("model") and name.endswith(".safetensors"))
+    if not weight_bytes or weight_bytes != model["expected_weight_bytes"]:
+        raise ValueError("checkpoint weight bytes differ from the pilot manifest")
+    for name in sorted(found):
+        path = directory / name
+        size = path.stat().st_size
+        expected = files[name]["digest"]
+        if size != files[name]["size"] or not expected:
+            raise ValueError(f"missing digest or incorrect size for {name}")
+        # Large files have raw SHA-256 digests. Ordinary Git blobs include
+        # their object header in the SHA-1 object ID.
+        digest = hashlib.sha256() if len(expected) == 64 else hashlib.sha1(f"blob {size}\0".encode())
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(8 << 20), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError(f"checkpoint digest mismatch for {name}")
+
+
+def download_checkpoint(case: dict, model_dir: pathlib.Path, *, refresh: bool = False) -> str:
     from huggingface_hub import snapshot_download
 
     model = case["model"]
-    model_dir.mkdir(parents=True, exist_ok=True)
-    return snapshot_download(
-        repo_id=model["repo"],
-        revision=model["revision"],
-        local_dir=model_dir,
-        allow_patterns=[
-            "*.json",
-            "*.jinja",
-            "*.model",
-            "*.py",
-            "*.safetensors",
-            "*.tiktoken",
-            "*.txt",
-        ],
-        ignore_patterns=[
-            "*.bin",
-            "*.gguf",
-            "*.msgpack",
-            "*.onnx",
-            "*.pt",
-            "*.pth",
-            "original/**",
-        ],
-        token=os.environ.get("HF_TOKEN"),
-    )
+    token = os.environ.get("HF_TOKEN")
+    model_dir.parent.mkdir(parents=True, exist_ok=True)
+    receipt = model_dir.with_name(model_dir.name + ".inventory.json")
+    if model_dir.is_symlink() or receipt.is_symlink():
+        raise ValueError("checkpoint directory and inventory must not be links")
+    if model_dir.exists() and not model_dir.is_dir():
+        raise ValueError(f"checkpoint cache is not a directory: {model_dir}")
+    if not refresh and model_dir.is_dir() and any(model_dir.iterdir()):
+        # An existing directory alone is not evidence of a complete Hub snapshot.
+        manifest = read_report(receipt) if receipt.exists() else snapshot_manifest(model, token)
+        verify_snapshot(model_dir, model, manifest)
+        if not receipt.exists():
+            write_json(receipt, manifest)
+        return str(model_dir)
+
+    manifest = snapshot_manifest(model, token)
+    with tempfile.TemporaryDirectory(dir=model_dir.parent) as temp:
+        staging = pathlib.Path(temp) / "snapshot"
+        snapshot_download(repo_id=model["repo"], revision=model["revision"], local_dir=staging,
+                          allow_patterns=SNAPSHOT_FILES, ignore_patterns=SNAPSHOT_EXCLUDES, token=token)
+        verify_snapshot(staging, model, manifest)
+        previous = pathlib.Path(temp) / "previous"
+        if model_dir.exists():
+            model_dir.rename(previous)
+        try:
+            staging.rename(model_dir)
+        except OSError:
+            if previous.exists():
+                previous.rename(model_dir)
+            raise
+        write_json(receipt, manifest)
+    return str(model_dir)
 
 
 def reference_settings(case: dict, profile: dict) -> dict:
@@ -427,12 +492,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "unverified_cached_vs_full_recompute": profile.get("require_cached_vs_full_recompute", False),
         })
         summary["host"]["gpu"] = gpu_inventory()
-        if args.refresh_model and model_dir.exists():
-            shutil.rmtree(model_dir)
         phase = summary["phases"].setdefault("download", {})
         phase.update({"status": "running", "started_at": utc_now()})
         started = time.perf_counter()
-        checkpoint_path = download_checkpoint(case, model_dir)
+        checkpoint_path = download_checkpoint(case, model_dir, refresh=args.refresh_model)
         phase.update(
             {
                 "status": "passed",

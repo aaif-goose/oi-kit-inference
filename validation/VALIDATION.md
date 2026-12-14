@@ -624,7 +624,7 @@ prefill row and cached decode. The pilot and matrix list any other required
 prefill positions and cached-versus-full recomputation as unverified. Complete
 profile acceptance requires separate evidence for those checks.
 
-1. download the checkpoint at its immutable revision;
+1. verify the checkpoint against its immutable Hub revision;
 2. run oi-kit-inference and Transformers correctness on the same 16-token decode path;
 3. compare the logits with the manifest tolerance profile; and
 4. run a performance smoke with 128 prompt tokens and 128 decode steps by default.
@@ -633,6 +633,14 @@ The performance filename records the requested dimensions. The pilot checks
 the repeated prompt IDs, greedy continuation, CUDA placement, tensor sidecar
 and per-step wall times. Both native exports require U32 token tensors and
 finite F32 scores with the recorded greedy ID among each row's maxima. Correctness-only summaries mark performance as skipped.
+
+A new snapshot is staged and verified against the Hub file inventory at the
+pinned commit, including the total weight bytes, Git blob IDs and LFS SHA-256
+digests. The pilot stores the inventory beside the snapshot. Offline reuse
+requires this trusted local inventory and rechecks every file. An existing
+cache without an inventory requires Hub access for initial verification.
+Use `--refresh-model` to replace an incomplete or damaged snapshot. A refresh
+needs space for both copies until the new download passes verification.
 
 After publishing the oi-kit-inference validation image, pin the reported digest in the
 pilot environment using this form:
