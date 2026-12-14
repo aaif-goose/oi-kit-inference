@@ -358,6 +358,11 @@ pub struct IterativeWorkspaceTopology {
 /// the lookup owner and selection resolves its physical operand representation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenAttentionFlow {
+    /// The first attention projection produces only queries. Its backing and
+    /// the query norm/rotary results have no consumer outside this attention
+    /// call. Cached or published keys and values have separate producers.
+    #[serde(default)]
+    pub private_query_path: bool,
     /// Plain-token visibility has one physical head. Windowed attention takes
     /// a suffix view of this same backing before the native head broadcast.
     #[serde(default)]

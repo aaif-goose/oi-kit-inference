@@ -1322,6 +1322,7 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
         let mut topology = topology.clone();
         let window = std::num::NonZeroU32::new(8).unwrap();
         topology.token_attention = Some(TokenAttentionFlow {
+            private_query_path: false,
             shared_head_visibility: false,
             ordered_token_experts: true,
             embedding: "token-table".into(),
@@ -1607,13 +1608,14 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
     });
     // The same state width can feed ordered F32 or compatible BF16 scores.
     // At 32 keys BF16 retains all 24 queries while the ordered batch settles.
-    let prefill_workspace = |request: &GenerationMemoryRequest, dtype, keys| {
+    let prefill = |request: &GenerationMemoryRequest, dtype, keys, private_query_path| {
         let mut candidate = request.clone();
         let topology = candidate.domains[0].executions[0]
             .execution_topology
             .as_mut()
             .unwrap();
         topology.token_attention = Some(crate::execution_topology::TokenAttentionFlow {
+            private_query_path,
             shared_head_visibility: false,
             ordered_token_experts: false,
             indexed_expert_reduction: None,
@@ -1633,12 +1635,14 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         .unwrap()
     };
     use oi_kit_inference_core::checkpoint::TensorDtype;
+    let prefill_workspace =
+        |request: &GenerationMemoryRequest, dtype, keys| prefill(request, dtype, keys, false);
     let bf16 = prefill_workspace(&chunked, Some(TensorDtype::Bf16), 32);
     assert!(prefill_workspace(&chunked, Some(TensorDtype::F32), 32) < bf16);
     assert!(prefill_workspace(&chunked, None, 32) >= bf16);
     // A materializing join releases its tile backings only when a later
     // evaluation consumes it. Exactly one possible tile still permits a view.
-    let joined = |limit| {
+    let joined = |limit, private_query_path| {
         let mut candidate = chunked.clone();
         candidate.domains[0].executions[0]
             .input_score_attention_mechanism
@@ -1648,10 +1652,12 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
             .as_mut()
             .unwrap()
             .independent_output_above_rows = std::num::NonZeroU32::new(limit);
-        prefill_workspace(&candidate, Some(TensorDtype::F32), 32)
+        prefill(&candidate, Some(TensorDtype::F32), 32, private_query_path)
     };
-    assert!(joined(23) < joined(24));
-    assert_eq!(joined(24), joined(0));
+    assert!(joined(23, false) < joined(24, false));
+    assert_eq!(joined(24, false), joined(0, false));
+    assert!(joined(23, true) < joined(23, false));
+    assert_eq!(joined(24, true), joined(24, false));
     // Beyond the BF16 tile limit the row schedules agree. The BF16
     // activation payload can still be smaller than the F32 payload.
     assert!(
@@ -1710,6 +1716,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
             .as_mut()
             .unwrap();
         topology.token_attention = Some(crate::execution_topology::TokenAttentionFlow {
+            private_query_path: false,
             shared_head_visibility: true,
             ordered_token_experts: false,
             indexed_expert_reduction: None,

@@ -535,23 +535,29 @@ fn describe_topology_workspace(
                 ])?,
             )?;
         }
-        let projections = match &layer.mixer {
+        let charge_projection =
+            |schedule: &mut Schedule, p: &ProjectionTopology, lifetime: &ResourceLifetime| {
+                schedule.allocation(
+                    "mixer-projection",
+                    MemoryBytes::estimated(
+                        output_bytes(&projection(p, rows, scalar))?,
+                        product(&[rows, p.output, upper_scalar])?,
+                        "selected mixer projection output",
+                    ),
+                    lifetime.clone(),
+                )
+            };
+        match &layer.mixer {
             TokenMixerTopology::IndexedAttention { projections, .. }
             | TokenMixerTopology::ProjectedConvolution { projections, .. }
-            | TokenMixerTopology::Attention { projections, .. }
             | TokenMixerTopology::LatentAttention { projections, .. }
             | TokenMixerTopology::GatedDelta { projections, .. }
-            | TokenMixerTopology::GatedConvolution { projections, .. } => projections.as_slice(),
-            TokenMixerTopology::Unknown { .. } => &[],
-        };
-        for p in projections {
-            let payload = output_bytes(&projection(p, rows, scalar))?;
-            charge(
-                &mut schedule,
-                "mixer-projection",
-                payload,
-                product(&[rows, p.output, upper_scalar])?,
-            )?;
+            | TokenMixerTopology::GatedConvolution { projections, .. } => {
+                for p in projections {
+                    charge_projection(&mut schedule, p, &hold)?;
+                }
+            }
+            TokenMixerTopology::Attention { .. } | TokenMixerTopology::Unknown { .. } => {}
         }
         match &layer.mixer {
             TokenMixerTopology::Unknown { reason } => {
@@ -569,7 +575,7 @@ fn describe_topology_workspace(
                 query_key_normalization,
                 rotary,
                 output_gate,
-                ..
+                projections,
             } => {
                 // A cropped resident cache still owns its backing. Only the
                 // kernel's key length shrinks. Keep the absolute mask backing
@@ -617,6 +623,29 @@ fn describe_topology_workspace(
                 // independent workspace allowances.
                 let input_score_type =
                     token_operand.filter(|_| arithmetic == AttentionArithmetic::InputScores);
+                let independent_join = input_score_type.is_some()
+                    && tile_facts.is_some_and(|facts| {
+                        query.saturating_mul(positions) > facts.score_tile_elements
+                            && facts.full_key_tiles.is_some_and(|full| {
+                                full.independent_output_above_rows
+                                    .is_some_and(|limit| query > u64::from(limit.get()))
+                                    && (positions <= full.max_key_positions
+                                        || full.key_blocks.is_some())
+                            })
+                    });
+                let private_query = independent_join
+                    && topology
+                        .token_attention
+                        .as_ref()
+                        .is_some_and(|flow| flow.private_query_path);
+                for (ordinal, p) in projections.iter().enumerate() {
+                    let lifetime = if ordinal == 0 && private_query {
+                        &transient
+                    } else {
+                        &hold
+                    };
+                    charge_projection(&mut schedule, p, lifetime)?;
+                }
                 let invocation = MechanismInvocation::Attention {
                     batch: request.batch_size,
                     query_heads: *query_heads,
@@ -642,22 +671,36 @@ fn describe_topology_workspace(
                         input_score_type.map(element_bytes).unwrap_or(upper_scalar),
                     ])?,
                 )?;
-                let qk_width = mul(add(*query_heads, *kv_heads)?, *key_width)?;
-                if *query_key_normalization {
-                    charge(
-                        &mut schedule,
-                        "query-key-normalization",
-                        0,
-                        product(&[rows, qk_width, operand_bytes.unwrap_or(upper_scalar)])?,
-                    )?;
-                }
-                if *rotary {
-                    charge(
-                        &mut schedule,
-                        "rotary-outputs",
-                        0,
-                        product(&[rows, qk_width, operand_bytes.unwrap_or(upper_scalar)])?,
-                    )?;
+                let transform_bytes = |heads| {
+                    product(&[
+                        rows,
+                        heads,
+                        *key_width,
+                        operand_bytes.unwrap_or(upper_scalar),
+                    ])
+                };
+                for (enabled, name) in [
+                    (*query_key_normalization, "query-key-normalization"),
+                    (*rotary, "rotary-outputs"),
+                ] {
+                    if enabled {
+                        // State or published views can retain transformed keys.
+                        let retained_heads = if private_query {
+                            schedule.allocation(
+                                name,
+                                MemoryBytes::estimated(
+                                    0,
+                                    transform_bytes(*query_heads)?,
+                                    "private query transform",
+                                ),
+                                transient.clone(),
+                            )?;
+                            *kv_heads
+                        } else {
+                            add(*query_heads, *kv_heads)?
+                        };
+                        charge(&mut schedule, name, 0, transform_bytes(retained_heads)?)?;
+                    }
                 }
                 if *float32_attention && scalar_bytes < 4 {
                     let query_width = mul(*query_heads, add(*key_width, *value_width)?)?;
@@ -721,16 +764,6 @@ fn describe_topology_workspace(
                     {
                         // The join is still lazy when the final tile batch settles.
                         // Its inputs expire only at a subsequent downstream evaluation.
-                        let independent_join = input_score_type.is_some()
-                            && tile_facts.is_some_and(|facts| {
-                                query.saturating_mul(positions) > facts.score_tile_elements
-                                    && facts.full_key_tiles.is_some_and(|full| {
-                                        full.independent_output_above_rows
-                                            .is_some_and(|limit| query > u64::from(limit.get()))
-                                            && (positions <= full.max_key_positions
-                                                || full.key_blocks.is_some())
-                                    })
-                            });
                         schedule.allocation(
                             "completed-attention-outputs",
                             MemoryBytes::estimated(

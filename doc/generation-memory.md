@@ -1565,6 +1565,9 @@ A multi-tile attention join with independent output storage retains its inputs
 through the join itself. The next downstream evaluation releases those tile
 outputs and their backing. A single tile can still return a view, including
 a reduction over an accumulator. The final attention result has its own charge.
+When the declared token path projects queries independently, its projection,
+normalization and rotary results expire at the same downstream boundary.
+Key transforms and projections can still back published or cached values.
 Other final bank outputs and routing selections can still supply views, so
 their backing remains in the retained set.
 The estimator releases the completed attention invocation's score/layout workspace separately
