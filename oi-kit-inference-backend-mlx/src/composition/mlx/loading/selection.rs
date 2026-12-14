@@ -100,6 +100,7 @@ impl oi_kit_inference_core::preparation::NativePreparation for MlxPreparationMec
         // Gathered fallback rows complete individually. The fused prefill kernel
         // reads indexed history directly without materializing gathered rows.
         facts.serial_indexed_rows = true;
+        facts.shares_affine_gather_companions = true;
         facts.preserves_attention_operand_precision =
             self.text.metal && cfg!(all(feature = "metal", not(feature = "cuda")));
         if self.text.metal && cfg!(all(feature = "metal", not(feature = "cuda"))) {

@@ -76,6 +76,10 @@
       ]
     },
     {
+      "prefix": "oi-kit-inference/src/api/forecast/",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference/src/api/realtime/",
       "all": true
     },

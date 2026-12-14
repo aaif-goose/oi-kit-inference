@@ -188,6 +188,7 @@ fn generic_topology_credits_resident_conversions_without_losing_promotion() {
             1024 + retained,
         );
         let projection = |input, output| ProjectionTopology {
+            shared_affine_gather_companions: 0,
             input,
             output,
             format: oi_kit_inference_checkpoint::LinearFormat::Dense,

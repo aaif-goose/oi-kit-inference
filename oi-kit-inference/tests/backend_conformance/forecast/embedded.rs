@@ -17,6 +17,7 @@ pub(super) struct EmbeddedFixture;
 
 pub(super) fn topology() -> EmbeddedPredictionTopology {
     let projection = |name: &str, input, output| ProjectionTopology {
+        shared_affine_gather_companions: 0,
         input,
         output,
         format: oi_kit_inference_checkpoint::LinearFormat::Dense,

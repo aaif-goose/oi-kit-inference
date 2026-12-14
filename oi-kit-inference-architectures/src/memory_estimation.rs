@@ -40,10 +40,31 @@ pub fn selected_generation_memory_geometry(
             .iter()
             .map(|p| (p.name(), p.executable()))
             .collect::<std::collections::BTreeMap<_, _>>();
+        let mut gather_companions = std::collections::BTreeMap::new();
+        if preparation
+            .admission()
+            .mechanisms()
+            .shares_affine_gather_companions
+            && execution.parallel_topology().is_none()
+            && !execution.materializes_during_generation()
+        {
+            use oi_kit_inference_checkpoint::LinearFormat;
+            for task in text.materialization_tasks() {
+                if task.logical_shape().len() == 3
+                    && matches!(task.executable(), LinearFormat::Affine(q) if q.group_size > 16)
+                {
+                    gather_companions.insert(task.name(), promotable_affine_companions(task));
+                }
+            }
+        }
         let update = |projection: &mut ProjectionTopology| {
             if let Some(format) = formats.get(projection.parameter.as_str()) {
                 projection.format = *format;
             }
+            projection.shared_affine_gather_companions = gather_companions
+                .get(projection.parameter.as_str())
+                .copied()
+                .unwrap_or(0);
         };
         topology.visit_projections_mut(update);
         apply_workspace_mechanisms(topology, preparation.admission().mechanisms());
@@ -132,6 +153,33 @@ pub fn selected_generation_memory_geometry(
             assumptions: selected_memory_assumptions(plan, preparation),
         },
     )
+}
+
+/// A stored F32 companion already has the widest supported arithmetic type.
+/// Generated companions or incomplete dtype provenance retain the F32 allowance.
+fn promotable_affine_companions(
+    task: &oi_kit_inference_runtime::ReplicatedTextMaterializationTask,
+) -> u8 {
+    use oi_kit_inference_checkpoint::recipe::RecipeDtype;
+    use oi_kit_inference_nn::LinearCompanionRole::{AffineBias, Scale};
+    [Scale, AffineBias]
+        .into_iter()
+        .filter(|role| {
+            let dtype = task
+                .output_companions()
+                .iter()
+                .find(|c| c.role() == *role)
+                .and_then(|c| {
+                    c.derived_output().map(|o| o.dtype().clone()).or_else(|| {
+                        c.catalog_source()?
+                            .source_encoding()
+                            .scalar_dtype()
+                            .map(Into::into)
+                    })
+                });
+            dtype != Some(RecipeDtype::F32)
+        })
+        .count() as u8
 }
 
 fn materialization_dtype(

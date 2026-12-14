@@ -111,6 +111,10 @@ pub struct PreparationMechanismCapabilities {
     /// Selected combined expert prefill reduction and its ordinary window policy.
     #[serde(default)]
     pub indexed_expert_reduction: Option<IndexedExpertReduction>,
+    /// Ordinary affine expert gathers with group size above 16 share each
+    /// promoted scale or bias across all windows of a projection invocation.
+    #[serde(default)]
+    pub shares_affine_gather_companions: bool,
     /// Operator temporaries from a completed layer can be reused by the next layer.
     pub eager_layer_workspace: bool,
     /// Indexed attention gathers and evaluates at most one query's history per lane at a time.
@@ -134,6 +138,7 @@ impl PreparationMechanismCapabilities {
             gated_delta_scan: None,
             preserves_attention_operand_precision: false,
             indexed_expert_reduction: None,
+            shares_affine_gather_companions: false,
             eager_layer_workspace: false,
             serial_indexed_rows: false,
             safetensors,

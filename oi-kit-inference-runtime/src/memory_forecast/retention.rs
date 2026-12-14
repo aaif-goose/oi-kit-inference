@@ -315,6 +315,7 @@ mod tests {
             vocabulary_size: 4,
             layers: vec![],
             output: ProjectionTopology {
+                shared_affine_gather_companions: 0,
                 arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
                 input: 4,
                 output: 4,

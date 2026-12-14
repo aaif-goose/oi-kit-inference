@@ -18,6 +18,11 @@ pub struct ProjectionTopology {
     /// Physical matrix encoding.
     #[serde(with = "linear_format")]
     pub format: LinearFormat,
+    /// Maximum number of full scale/bias arrays that may need promotion to
+    /// F32 once per selected grouped projection invocation. An older or
+    /// unselected report carries no separate allowance.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub shared_affine_gather_companions: u8,
     /// Retained affine reduction and rounding equation.
     #[serde(default, with = "linear_arithmetic")]
     pub arithmetic: oi_kit_inference_nn::LinearArithmetic,
@@ -25,6 +30,10 @@ pub struct ProjectionTopology {
     pub bias: bool,
     /// Canonical parameter identity, preserving explicit aliases.
     pub parameter: String,
+}
+
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
 }
 
 impl ProjectionTopology {
@@ -36,6 +45,7 @@ impl ProjectionTopology {
             ));
         }
         Ok(Self {
+            shared_affine_gather_companions: 0,
             input: spec.input as u64,
             output: spec.output as u64,
             format: spec.format.encoding(),
@@ -254,6 +264,7 @@ impl FeedForwardTopology {
         let projection = |spec: &oi_kit_inference_nn::GroupedProjectionSpec,
                           input: i32,
                           output: i32| ProjectionTopology {
+            shared_affine_gather_companions: 0,
             arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
             input: input as u64,
             output: output as u64,
@@ -276,6 +287,7 @@ impl FeedForwardTopology {
             selected: selector.selection().top_k() as u64,
             intermediate_size: bank.intermediate_dimensions() as u64,
             router: ProjectionTopology {
+                shared_affine_gather_companions: 0,
                 arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
                 input: selector.input_dimensions() as u64,
                 output: selector.selection().group_count() as u64,

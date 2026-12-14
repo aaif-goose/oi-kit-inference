@@ -1151,6 +1151,38 @@ fn describe_topology_workspace(
                     )?;
                     transient_pending.insert(index);
                     for (ordinal, p) in projections.iter().enumerate() {
+                        if p.shared_affine_gather_companions > 0 {
+                            let oi_kit_inference_checkpoint::LinearFormat::Affine(q) = p.format
+                            else {
+                                return Err(invalid(
+                                    "shared affine gather requires an affine projection",
+                                ));
+                            };
+                            let group = u64::try_from(q.group_size)
+                                .map_err(|_| invalid("invalid affine group size"))?;
+                            if group <= 16
+                                || !p.input.is_multiple_of(group)
+                                || p.shared_affine_gather_companions > 2
+                            {
+                                return Err(invalid("invalid shared affine gather geometry"));
+                            }
+                            let cast_bytes = product(&[
+                                *experts,
+                                p.output,
+                                p.input / group,
+                                4,
+                                u64::from(p.shared_affine_gather_companions),
+                            ])?;
+                            schedule.allocation(
+                                "expert-companion-casts",
+                                MemoryBytes::estimated(
+                                    0,
+                                    cast_bytes,
+                                    "one FP32 destination per promotable companion across all projection windows",
+                                ),
+                                transient.clone(),
+                            )?;
+                        }
                         let invocation = MechanismInvocation::ExpertDispatch {
                             rows,
                             experts: *experts,

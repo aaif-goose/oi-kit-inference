@@ -1554,11 +1554,13 @@ After downstream evaluation the indexed sum retains its independent token-row
 result. Routing metadata, projected slots and partial window sums expire.
 With an affine F32 bank, the fused GELU reads two potentially copied halves
 of the paired projection and writes one contiguous down operand. The down
-projection consumes a reshape of that allocation. The activation envelope
-excludes full-bank scale and bias promotions inside native affine gathers.
-Ordinary packed affine gathers share their promoted scale and bias graph nodes
-across the windows of one projection invocation. Pending gathers keep that
-backing alive until evaluation.
+projection consumes a reshape of that allocation. Ordinary packed affine gathers
+with group sizes above 16 share promoted scales and biases across all windows
+of a projection invocation. For resident local banks, each potentially narrower
+companion costs up to one F32 array at its full bank shape. Known F32
+companions need no destination. Pending windows
+retain these allocations through evaluation, so casts from different banks
+can overlap until a downstream evaluation consumes them.
 Other final bank outputs and routing selections can still supply views, so
 their backing remains in the retained set.
 The estimator releases the completed attention invocation's score/layout workspace separately
