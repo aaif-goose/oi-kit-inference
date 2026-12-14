@@ -31,6 +31,7 @@
 
 mod attention;
 mod backend;
+mod block_fp8;
 mod cache;
 mod capture;
 mod checkpoint;

@@ -837,9 +837,25 @@ impl CheckpointParameterBackend for RocmNeuralBackend {
     }
 
     /// A slot of GGUF blocks, which exists only for a format kept packed,
-    /// takes the packed blocks of that format and its logical shape. Any
-    /// other slot takes a weight of its binding target.
+    /// takes the packed blocks of that format and its logical shape. A
+    /// block-FP8 slot takes the E4M3 bytes of its shape, loaded as U8, and
+    /// binding records its encoding on them. Any other slot takes a weight
+    /// of its binding target.
     fn validate_bind(parameter: &RocmTensor, weight: &RocmTensor) -> Result<(), Error> {
+        if let Some(Encoding::BlockFp8 { .. }) = parameter.encoding() {
+            if parameter.shape() != weight.shape()
+                || weight.dtype() != DType::U8
+                || weight
+                    .encoding()
+                    .is_some_and(|other| Some(other) != parameter.encoding())
+                || parameter.array().device().ordinal() != weight.array().device().ordinal()
+            {
+                return Err(invalid(
+                    "materialized weight differs from its binding target",
+                ));
+            }
+            return Ok(());
+        }
         if parameter.encoding().is_some() {
             if parameter.shape() != weight.shape()
                 || !weight.is_packed()
@@ -874,7 +890,10 @@ impl CheckpointParameterBackend for RocmNeuralBackend {
     }
 
     fn bind(parameter: &mut RocmTensor, weight: RocmTensor) {
-        *parameter = weight;
+        *parameter = match parameter.encoding() {
+            Some(encoding @ Encoding::BlockFp8 { .. }) => weight.with_encoding(encoding),
+            _ => weight,
+        };
     }
 }
 
@@ -882,6 +901,17 @@ impl ExactParameterMaterializer<Self> for RocmNeuralBackend {
     /// A slot of GGUF blocks is bound to its encoded source rows (`[rows,
     /// row bytes]` of U8), which loading keeps packed.
     fn parameter_target(parameter: &RocmTensor) -> Option<ParameterBindingTarget> {
+        if let Some(Encoding::BlockFp8 { .. }) = parameter.encoding() {
+            return Some(ParameterBindingTarget {
+                shape: parameter
+                    .shape()
+                    .iter()
+                    .map(|&dim| usize::try_from(dim).ok())
+                    .collect::<Option<_>>()?,
+                dtype: RecipeDtype::U8,
+                permitted_source_dtypes: vec![RecipeDtype::F8E4M3],
+            });
+        }
         if let Some(format) = parameter.blocks() {
             let &[rows, columns] = parameter.shape() else {
                 return None;
@@ -939,7 +969,10 @@ impl RocmNeuralBackend {
     /// format, which keep them packed, and recipe outputs of packed rows
     /// into projections of such a format (materialization admits only
     /// recipes that move whole blocks). Blocks of the other formats are not
-    /// supported directly (see `quantized`).
+    /// supported directly (see `quantized`). SafeTensors E4M3 matrices go
+    /// into block-FP8 projections of 128 x 128 blocks with floating-point
+    /// scales, kept as their bytes (see `block_fp8`); other block-FP8
+    /// geometries and exponent scales are not supported.
     pub fn supports_direct_lowering(descriptor: &WeightLoweringDescriptor) -> bool {
         let supported = match (descriptor.source(), descriptor.executable()) {
             (
@@ -974,6 +1007,14 @@ impl RocmNeuralBackend {
                     && *ggml_type == executable
                     && *endian == executable_endian
                     && *endian == Endian::Little
+                    && descriptor.logical_shape().len() == 2
+                    && descriptor.physical_shape() == descriptor.logical_shape()
+            }
+            (
+                SourceTensorEncoding::Safetensors(StoredDtype::F8E4M3),
+                LinearFormat::E4M3BlockFp8(format),
+            ) => {
+                crate::block_fp8::supported_format(format)
                     && descriptor.logical_shape().len() == 2
                     && descriptor.physical_shape() == descriptor.logical_shape()
             }

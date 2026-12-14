@@ -63,6 +63,10 @@ pub struct RocmTensor {
 pub(crate) enum Encoding {
     /// Packed GGUF blocks of a format kept packed (see `quantized`).
     Gguf(GgmlType),
+    /// E4M3 bytes `[rows, columns]` with one scale per 128 x 128 block in
+    /// a separate parameter; rows form partitions of `rows_per_partition`
+    /// (see `block_fp8`).
+    BlockFp8 { rows_per_partition: usize },
 }
 
 impl std::fmt::Debug for RocmTensor {
@@ -123,8 +127,9 @@ impl RocmTensor {
     /// array of GGUF blocks is the packed blocks, whose logical shape is
     /// their rows by the values the row bytes hold.
     pub(crate) fn with_encoding(mut self, encoding: Encoding) -> Self {
-        let Encoding::Gguf(format) = encoding;
-        if let (DType::U8, &[rows, row_bytes]) = (self.array.dtype(), self.array.shape()) {
+        if let (Encoding::Gguf(format), DType::U8, &[rows, row_bytes]) =
+            (encoding, self.array.dtype(), self.array.shape())
+        {
             if let Some(columns) = crate::quantized::packed_columns(format, row_bytes) {
                 if let (Ok(rows), Ok(columns)) = (i32::try_from(rows), i32::try_from(columns)) {
                     self.shape = Box::new([rows, columns]);
@@ -158,7 +163,15 @@ impl RocmTensor {
 
     /// The GGUF block format of this parameter or slot.
     pub(crate) fn blocks(&self) -> Option<GgmlType> {
-        self.encoding.map(|Encoding::Gguf(format)| format)
+        match self.encoding {
+            Some(Encoding::Gguf(format)) => Some(format),
+            _ => None,
+        }
+    }
+
+    /// Whether this parameter holds packed GGUF blocks.
+    pub(crate) fn is_packed_blocks(&self) -> bool {
+        self.blocks().is_some() && self.is_packed()
     }
 
     /// The native array.
@@ -209,12 +222,17 @@ impl RocmTensor {
     /// This tensor's logical values: a packed GGUF parameter decoded to a
     /// new dense F32 tensor (counted in [`RocmContext::packed_decodes`]),
     /// any other tensor as it is. Operations without a packed kernel go
-    /// through this, so none of them reads the encoded bytes as values.
+    /// through this, so none of them reads the encoded bytes as values. A
+    /// block-FP8 parameter has no values without its scales, which only
+    /// its projection holds, so it is refused.
     pub(crate) fn logical(&self, context: &RocmContext) -> Result<Cow<'_, Self>, Error> {
         match self.encoding {
             Some(Encoding::Gguf(_)) if self.is_packed() => {
                 crate::quantized::dequantized(self, context).map(Cow::Owned)
             }
+            Some(Encoding::BlockFp8 { .. }) if self.is_packed() => Err(unsupported(
+                "the ROCm backend reads block-FP8 weights only in their projection",
+            )),
             _ => Ok(Cow::Borrowed(self)),
         }
     }
@@ -565,7 +583,7 @@ impl Tensor for RocmTensor {
     fn to_i32_vec(&self, context: &RocmContext) -> Result<Vec<i32>, Error> {
         if self.is_packed() {
             return Err(invalid(
-                "to_i32_vec requires I32 values, got a packed GGUF parameter of F32 values",
+                "to_i32_vec requires I32 values, got an encoded parameter of F32 values",
             ));
         }
         if self.dtype() != DType::I32 {
@@ -889,7 +907,7 @@ impl Tensor for RocmTensor {
         logical!(context; indexes);
         let axis = self.axis(axis)?;
         if self.is_packed() {
-            return if axis == 0 {
+            return if axis == 0 && self.is_packed_blocks() {
                 crate::quantized::packed_rows(self, indexes, context)
             } else {
                 self.logical(context)?
@@ -1363,7 +1381,10 @@ impl Tensor for RocmTensor {
         context: &RocmContext,
     ) -> Result<Self, Error> {
         let operation = "linear";
-        if weight.is_packed() && input.dtype() == DType::F32 && !bias.is_some_and(Self::is_packed) {
+        if weight.is_packed_blocks()
+            && input.dtype() == DType::F32
+            && !bias.is_some_and(Self::is_packed)
+        {
             return crate::quantized::packed_projection(input, weight, bias, context);
         }
         logical!(context; input, weight);
@@ -1596,7 +1617,7 @@ impl Tensor for RocmTensor {
             .any(Self::is_packed)
         {
             return Err(invalid(
-                "masked output projection takes a packed GGUF parameter only as its output weight",
+                "masked output projection takes an encoded parameter only as its output weight",
             ));
         }
         let [batch, sequence, hidden] = [0, 1, 2].map(|d| input.hidden.shape[d]);
@@ -1617,7 +1638,7 @@ impl Tensor for RocmTensor {
             .reshape(&[centroids, per_centroid], context)?
             .take_axis(&top, 0, context)?
             .reshape(&[-1], context)?;
-        let weights = if input.output_weight.is_packed() {
+        let weights = if input.output_weight.is_packed_blocks() {
             crate::quantized::packed_rows(input.output_weight, &ids, context)?
         } else {
             input.output_weight.take_axis(&ids, 0, context)?

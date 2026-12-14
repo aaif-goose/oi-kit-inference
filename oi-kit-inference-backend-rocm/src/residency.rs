@@ -862,7 +862,7 @@ impl RocmWeightRead<'_> {
             Some(Encoding::Gguf(format)) => {
                 crate::quantized::held_bytes(format, binding.expected_bytes())
             }
-            None => Some(binding.expected_bytes()),
+            Some(Encoding::BlockFp8 { .. }) | None => Some(binding.expected_bytes()),
         }
     }
 
