@@ -1200,6 +1200,11 @@ fn describe_topology_workspace(
                         routing_lifetime.clone(),
                     )?;
                     transient_pending.insert(index);
+                    // Selected indexed banks preserve the gathered token dtype in
+                    // the gate/up projection and round the down projection to it.
+                    // GELU arithmetic and native layouts have independent allowances.
+                    let bank_element = token_operand.filter(|_| indexed_windows.is_some());
+                    let output_width = bank_element.map(element_bytes).unwrap_or(upper_scalar);
                     for (ordinal, p) in projections.iter().enumerate() {
                         if p.shared_affine_gather_companions > 0 {
                             let oi_kit_inference_checkpoint::LinearFormat::Affine(q) = p.format
@@ -1240,19 +1245,11 @@ fn describe_topology_workspace(
                             input: p.input,
                             output: p.output,
                             format: p.format,
-                            element: scalar,
+                            element: bank_element.unwrap_or(scalar),
                         };
                         let output = output_bytes(&invocation)?;
                         let final_bank = ordinal + 1 == projections.len();
                         let compact = indexed_windows.filter(|_| final_bank);
-                        // The ordered sum rounds to the projection dtype even with
-                        // F32 coefficients. Its slot rows, window sums and joined
-                        // result share that width. The GELU graph can still widen.
-                        let output_width = if compact.is_some() {
-                            operand_bytes.unwrap_or(upper_scalar)
-                        } else {
-                            upper_scalar
-                        };
                         let projected = product(&[rows, *selected, p.output, output_width])?;
                         let layout = match compact {
                             Some(windows) => {
@@ -1273,7 +1270,7 @@ fn describe_topology_workspace(
                                     product(&[rows, *selected, 32])?,
                                 )?
                             }
-                            None => projected,
+                            None => product(&[rows, *selected, p.output, upper_scalar])?,
                         };
                         // Without an independent token-row result the published slots or
                         // their views can keep the final bank backing alive.
@@ -1285,6 +1282,8 @@ fn describe_topology_workspace(
                         let prepared_input = if final_bank && fused_gelu_windows.is_some() {
                             0
                         } else {
+                            // A gathered BF16 input and its packed panel can have
+                            // separate backing. Keep the native input/layout allowance.
                             product(&[rows, *selected, p.input, upper_scalar])?
                         };
                         schedule.allocation(
