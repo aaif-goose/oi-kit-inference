@@ -118,7 +118,9 @@ pub(super) fn launch(value: &str, compare_voicechat_pcm: bool) -> Result<()> {
             Ok(RankProcess(child))
         })
         .collect::<Result<Vec<_>>>()?;
-    let deadline = Instant::now() + Duration::from_secs(180);
+    // VoiceChat has individual session waits of up to 300 seconds.
+    let deadline =
+        Instant::now() + Duration::from_secs(if compare_voicechat_pcm { 900 } else { 180 });
     loop {
         let mut finished = 0;
         for (rank, child) in processes.iter_mut().enumerate() {
