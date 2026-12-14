@@ -725,6 +725,23 @@ rows forming equal partitions with their own scale rows; the value of a
 byte is `decode(byte) * scale`, one rounded multiplication (exact for BF16
 and F16 scales), and codes `0x7F` and `0xFF` are NaN.
 
+`block_fp8_linear(matrix, bias, output)` multiplies F32 activations (the
+rounded ones above) by such a matrix without decoding it into memory. Its
+order is that of the F32 problem on the decoded matrix under
+`GemmPolicy::MatrixVectorOrder`: the matrix-vector kernel for one input
+row and the row-tiled kernel for more, both instantiated with a weight
+loader that reads a chunk's four codes as one 4-byte word and forms each
+value as `decode(byte) * scale` before its fused multiply-add. The chunks,
+lanes, fold, merge and epilogue are those of the F32 kernels, the F32 bias
+is added in F32, and the sum is rounded once to `output` (F32, F16 or
+BF16). The result therefore equals the F32 `MatrixVectorOrder` product
+with the matrix of values `decode(byte) * scale`, followed by a cast, bit
+for bit, and a row's bits do not depend on the other rows of the call.
+With 32 lanes per output, the lanes of a row read one 128-column scale
+block per step. `BlockFp8Kernel::Product` has one
+instantiation per form (one row or several), scale dtype, output dtype and
+load width: 36.
+
 ### Matrix products and convolutions
 
 `Gemm::array_matmul` and `Gemm::array_matmul_into` (and `Array::matmul`,

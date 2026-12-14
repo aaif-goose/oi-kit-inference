@@ -19,6 +19,14 @@
 //! when there is a bias, each operation rounded in the accumulator type, and
 //! `v` is rounded once to the output dtype.
 //!
+//! Operands: `x`, `y`, the weight and the bias share one dtype, except in
+//! the block-FP8 instantiations (`fp8_source`): F32 `x` and bias, a weight
+//! of E4M3 bytes with one scale per 128 x 128 block, and an output of F32,
+//! F16 or BF16. Their weight part of a chunk is its four codes in one
+//! 4-byte word, each value `decode(code) * scale` (one rounded
+//! multiplication) folded where the F32 weight would be, so chunks, lanes,
+//! order and epilogue are those of the F32 problem on the decoded matrix.
+//!
 //! Decomposition: the lanes of an output are a function of the dtype, `k`
 //! and the outputs `r` of one logical row (`r = n` for a product with `m ==
 //! 1`, `r = 1` for one with `n == 1`), never of the device or of how many
@@ -131,30 +139,33 @@ __device__ inline saferocm_raw saferocm_scalar_load(const T* p, long long stride
 #else
 #define SAFEROCM_CHUNK(p, stride) saferocm_scalar_load(p, stride, CHUNK)
 #endif
+WEIGHT_LOADER
 /* The documented fold of one output's products for lane `lane`: its
    chunks in ascending order. Groups of up to UNROLL complete chunks are
    loaded before they are folded in; a final partial chunk (the last chunk
    of the row, when `k` is not a multiple of CHUNK) comes last. */
 __device__ inline ACC saferocm_dot(
-    const T* wr, const T* xr, const saferocm_gemv& g, int lane, long long chunks)
+    const W* wr, const S* sr, const T* xr, const saferocm_gemv& g, int lane, long long chunks)
 {
     ACC acc = -(ACC)0;
     const long long complete = g.k / CHUNK;
     const long long step = g.lanes;
     for (long long c = lane; c < complete; c += UNROLL * step) {
-        saferocm_raw wv[UNROLL];
+        saferocm_wraw wv[UNROLL];
+        float sv[UNROLL];
         saferocm_raw xv[UNROLL];
         _Pragma("unroll") for (int u = 0; u < UNROLL; ++u) {
             const long long p = (c + u * step) * CHUNK;
             if (c + u * step < complete) {
-                wv[u] = SAFEROCM_CHUNK(wr + p * g.w_col, g.w_col);
+                wv[u] = SAFEROCM_WCHUNK(wr + p * g.w_col, g.w_col);
+                sv[u] = WSCALE(sr, p);
                 xv[u] = SAFEROCM_CHUNK(xr + p * g.x_stride, g.x_stride);
             }
         }
         _Pragma("unroll") for (int u = 0; u < UNROLL; ++u) {
             if (c + u * step < complete) {
                 _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
-                    acc = FMA(LOAD(xv[u].t[i]), LOAD(wv[u].t[i]), acc);
+                    acc = FMA(LOAD(xv[u].t[i]), WVALUE(wv[u], i, sv[u]), acc);
                 }
             }
         }
@@ -162,11 +173,12 @@ __device__ inline ACC saferocm_dot(
     if (complete < chunks && lane == complete % step) {
         const long long p = complete * CHUNK;
         const int count = (int)(g.k - p);
-        const saferocm_raw wv = saferocm_scalar_load(wr + p * g.w_col, g.w_col, count);
+        const saferocm_wraw wv = saferocm_scalar_wload(wr + p * g.w_col, g.w_col, count);
+        const float s = WSCALE(sr, p);
         const saferocm_raw xv = saferocm_scalar_load(xr + p * g.x_stride, g.x_stride, count);
         _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
             if (i < count) {
-                acc = FMA(LOAD(xv.t[i]), LOAD(wv.t[i]), acc);
+                acc = FMA(LOAD(xv.t[i]), WVALUE(wv, i, s), acc);
             }
         }
     }
@@ -227,22 +239,22 @@ __device__ inline void saferocm_dot2(
     *up_out = up;
 }
 __device__ inline void saferocm_store(
-    T* y, const T* bias, const saferocm_gemv& g, long long z, long long j, ACC acc)
+    Y* y, const T* bias, const saferocm_gemv& g, long long z, long long j, ACC acc)
 {
-    T* out = y + z * g.y_batch + j * g.y_stride;
+    Y* out = y + z * g.y_batch + j * g.y_stride;
     ACC v = (ACC)g.alpha * acc;
     if (g.beta != 0.0f) {
-        v = v + (ACC)g.beta * LOAD(*out);
+        v = v + (ACC)g.beta * YLOAD(*out);
     }
     if (bias != nullptr) {
         v = v + LOAD(bias[j * g.bias_stride]);
     }
-    *out = STORE(v);
+    *out = YSTORE(v);
 }
 "#;
 
 const GEMV_ENTRY: &str = r#"extern "C" __global__ void ENTRY(
-    T* y, const T* x, const T* w, const T* bias, saferocm_gemv g)
+    Y* y, const T* x, const W* w, const T* bias, saferocm_gemv g WEIGHT_ARGS)
 {
     const int tid = threadIdx.x;
     const int lanes = g.lanes;
@@ -256,7 +268,8 @@ const GEMV_ENTRY: &str = r#"extern "C" __global__ void ENTRY(
              o += slots) {
             const long long z = g.outputs == g.n ? 0 : o / g.n;
             const long long j = o - z * g.n;
-            ACC acc = saferocm_dot(w + z * g.w_batch + j * g.w_row, x + z * g.x_batch, g, lane, chunks);
+            ACC acc = saferocm_dot(w + z * g.w_batch + j * g.w_row, SCALE_ROW(j), x + z * g.x_batch, g,
+                                   lane, chunks);
             for (int off = lanes >> 1; off > 0; off >>= 1) {
                 acc = acc + __shfl_down(acc, off, lanes);
             }
@@ -280,7 +293,8 @@ const GEMV_ENTRY: &str = r#"extern "C" __global__ void ENTRY(
         if (active) {
             z = g.outputs == g.n ? 0 : o / g.n;
             j = o - z * g.n;
-            acc = saferocm_dot(w + z * g.w_batch + j * g.w_row, x + z * g.x_batch, g, lane, chunks);
+            acc = saferocm_dot(w + z * g.w_batch + j * g.w_row, SCALE_ROW(j), x + z * g.x_batch, g,
+                               lane, chunks);
         }
         ACC* state = saferocm_lanes + lane * per_block + local;
         *state = acc;
@@ -381,26 +395,27 @@ __device__ inline saferocm_raw saferocm_scalar_load(const T* p, long long stride
 #else
 #define SAFEROCM_CHUNK(p, stride) saferocm_scalar_load(p, stride, CHUNK)
 #endif
+WEIGHT_LOADER
 __device__ inline int saferocm_reversed(int idx, int bits) {
     return bits == 0 ? 0 : (int)(__builtin_bitreverse32((unsigned)idx) >> (32 - bits));
 }
 /* The matrix-vector kernel's epilogue for output `j` of row `row`. */
 __device__ inline void saferocm_rows_store(
-    T* y, const T* bias, const saferocm_gemv_rows& g, long long z, long long row, long long j,
+    Y* y, const T* bias, const saferocm_gemv_rows& g, long long z, long long row, long long j,
     ACC acc)
 {
-    T* out = y + z * g.y_batch + row * g.y_row + j * g.y_col;
+    Y* out = y + z * g.y_batch + row * g.y_row + j * g.y_col;
     ACC v = (ACC)g.alpha * acc;
     if (g.beta != 0.0f) {
-        v = v + (ACC)g.beta * LOAD(*out);
+        v = v + (ACC)g.beta * YLOAD(*out);
     }
     if (bias != nullptr) {
         v = v + LOAD(bias[j]);
     }
-    *out = STORE(v);
+    *out = YSTORE(v);
 }
 extern "C" __global__ void ENTRY(
-    T* y, const T* x, const T* w, const T* bias, saferocm_gemv_rows g)
+    Y* y, const T* x, const W* w, const T* bias, saferocm_gemv_rows g WEIGHT_ARGS)
 {
     extern __shared__ ACC saferocm_lanes[];
     const int tid = threadIdx.x;
@@ -420,7 +435,8 @@ extern "C" __global__ void ENTRY(
         /* Rows and outputs past the end read the tile's first row or
            output and are not stored. */
         const T* xr[ROWS];
-        const T* wr[OUTS];
+        const W* wr[OUTS];
+        const S* sr[OUTS];
         _Pragma("unroll") for (int r = 0; r < ROWS; ++r) {
             const long long row = r0 + r < g.rows ? r0 + r : r0;
             xr[r] = x + z * g.x_batch + row * g.x_row;
@@ -428,6 +444,7 @@ extern "C" __global__ void ENTRY(
         _Pragma("unroll") for (int o = 0; o < OUTS; ++o) {
             const long long j = j0 + o < g.n ? j0 + o : (j0 < g.n ? j0 : 0);
             wr[o] = w + z * g.w_batch + j * g.w_row;
+            sr[o] = SCALE_ROW(j);
         }
         ACC acc[ROWS][OUTS];
         _Pragma("unroll") for (int r = 0; r < ROWS; ++r) {
@@ -437,19 +454,25 @@ extern "C" __global__ void ENTRY(
         }
         for (long long c = lane; c < complete; c += lanes) {
             const long long p = c * CHUNK;
-            saferocm_raw wv[OUTS];
+            saferocm_wraw wv[OUTS];
+            float sv[OUTS];
             saferocm_raw xv[ROWS];
             _Pragma("unroll") for (int o = 0; o < OUTS; ++o) {
-                wv[o] = SAFEROCM_CHUNK(wr[o] + p * g.w_col, g.w_col);
+                wv[o] = SAFEROCM_WCHUNK(wr[o] + p * g.w_col, g.w_col);
+                sv[o] = WSCALE(sr[o], p);
             }
             _Pragma("unroll") for (int r = 0; r < ROWS; ++r) {
                 xv[r] = SAFEROCM_CHUNK(xr[r] + p * g.x_stride, g.x_stride);
             }
             _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
+                ACC wi[OUTS];
+                _Pragma("unroll") for (int o = 0; o < OUTS; ++o) {
+                    wi[o] = WROWVALUE(wv[o], i, sv[o]);
+                }
                 _Pragma("unroll") for (int r = 0; r < ROWS; ++r) {
                     const ACC xi = WIDEN(xv[r].t[i]);
                     _Pragma("unroll") for (int o = 0; o < OUTS; ++o) {
-                        acc[r][o] = FMA(xi, WIDEN(wv[o].t[i]), acc[r][o]);
+                        acc[r][o] = FMA(xi, WROWUSE(wi[o], wv[o], i), acc[r][o]);
                     }
                 }
             }
@@ -457,20 +480,26 @@ extern "C" __global__ void ENTRY(
         if (complete < chunks && lane == complete % lanes) {
             const long long p = complete * CHUNK;
             const int count = (int)(g.k - p);
-            saferocm_raw wv[OUTS];
+            saferocm_wraw wv[OUTS];
+            float sv[OUTS];
             saferocm_raw xv[ROWS];
             _Pragma("unroll") for (int o = 0; o < OUTS; ++o) {
-                wv[o] = saferocm_scalar_load(wr[o] + p * g.w_col, g.w_col, count);
+                wv[o] = saferocm_scalar_wload(wr[o] + p * g.w_col, g.w_col, count);
+                sv[o] = WSCALE(sr[o], p);
             }
             _Pragma("unroll") for (int r = 0; r < ROWS; ++r) {
                 xv[r] = saferocm_scalar_load(xr[r] + p * g.x_stride, g.x_stride, count);
             }
             _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
                 if (i < count) {
+                    ACC wi[OUTS];
+                    _Pragma("unroll") for (int o = 0; o < OUTS; ++o) {
+                        wi[o] = WROWVALUE(wv[o], i, sv[o]);
+                    }
                     _Pragma("unroll") for (int r = 0; r < ROWS; ++r) {
                         const ACC xi = WIDEN(xv[r].t[i]);
                         _Pragma("unroll") for (int o = 0; o < OUTS; ++o) {
-                            acc[r][o] = FMA(xi, WIDEN(wv[o].t[i]), acc[r][o]);
+                            acc[r][o] = FMA(xi, WROWUSE(wi[o], wv[o], i), acc[r][o]);
                         }
                     }
                 }
@@ -625,7 +654,8 @@ extern "C" __global__ void ENTRY(
                 saferocm_dot2(w + z * g.w_batch + j * g.w_row, w1 + z * g.w_batch + j * g.w_row,
                               x + z * g.x_batch, g, lane, chunks, &acc, &up);
             } else {
-                acc = saferocm_dot(w + z * g.w_batch + j * g.w_row, x + z * g.x_batch, g, lane, chunks);
+                acc = saferocm_dot(w + z * g.w_batch + j * g.w_row, nullptr, x + z * g.x_batch, g, lane,
+                                   chunks);
             }
             for (int off = lanes >> 1; off > 0; off >>= 1) {
                 acc = acc + __shfl_down(acc, off, lanes);
@@ -658,7 +688,8 @@ extern "C" __global__ void ENTRY(
                 saferocm_dot2(w + z * g.w_batch + j * g.w_row, w1 + z * g.w_batch + j * g.w_row,
                               x + z * g.x_batch, g, lane, chunks, &acc, &up);
             } else {
-                acc = saferocm_dot(w + z * g.w_batch + j * g.w_row, x + z * g.x_batch, g, lane, chunks);
+                acc = saferocm_dot(w + z * g.w_batch + j * g.w_row, nullptr, x + z * g.x_batch, g, lane,
+                                   chunks);
             }
         }
         ACC* state = saferocm_lanes + lane * per_block + local;
@@ -685,6 +716,78 @@ extern "C" __global__ void ENTRY(
 }
 "#;
 
+/// The weight loader of kernels whose weight, output and bias have the
+/// operands' dtype (the template's `WEIGHT_LOADER`).
+const DENSE_WEIGHT: &str = r#"
+typedef T W;
+typedef float S;
+typedef T Y;
+#define YLOAD(x) LOAD(x)
+#define YSTORE(v) STORE(v)
+#define saferocm_wraw saferocm_raw
+#define saferocm_scalar_wload saferocm_scalar_load
+#define SAFEROCM_WCHUNK(p, stride) SAFEROCM_CHUNK(p, stride)
+#define WSCALE(sr, p) 0.0f
+#define WVALUE(raw, i, s) LOAD((raw).t[i])
+#define WROWVALUE(raw, i, s) 0.0f
+#define WROWUSE(wi, raw, i) WIDEN((raw).t[i])
+#define SCALE_ROW(j) ((const S*)nullptr)
+"#;
+
+/// The weight loader of block-FP8 kernels: F32 inputs (`T`), E4M3 weight
+/// bytes with one scale of dtype `S` per 128 x 128 block, an output of
+/// dtype `Y`. A chunk's weight part is its four codes in one 4-byte word;
+/// each value is `decode(code) * scale`, one rounded multiplication, folded
+/// exactly as the F32 weight with those values would be.
+const FP8_WEIGHT: &str = r#"
+typedef unsigned char W;
+#define YLOAD(x) Y_TO_F32(x)
+#define YSTORE(v) Y_FROM_F32(saferocm_float(v))
+struct saferocm_wraw {
+    unsigned char t[CHUNK];
+};
+__device__ inline saferocm_wraw saferocm_scalar_wload(const W* p, long long stride, int count)
+{
+    saferocm_wraw r;
+    _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
+        r.t[i] = i < count ? p[i * stride] : (W)0;
+    }
+    return r;
+}
+#if VEC
+#define SAFEROCM_WCHUNK(p, stride) __builtin_bit_cast(saferocm_wraw, *(const unsigned int*)(p))
+#else
+#define SAFEROCM_WCHUNK(p, stride) saferocm_scalar_wload(p, stride, CHUNK)
+#endif
+#define WSCALE(sr, p) S_TO_F32((sr)[(p) / EDGE])
+#define WVALUE(raw, i, s) (saferocm_e4m3_decode((raw).t[i]) * (s))
+#define WROWVALUE(raw, i, s) (saferocm_e4m3_decode((raw).t[i]) * (s))
+#define WROWUSE(wi, raw, i) (wi)
+struct saferocm_fp8w {
+    long long s_row;
+    long long rpp;
+    long long spp;
+};
+#define SCALE_ROW(j) (scales + ((j) / f.rpp * f.spp + ((j) % f.rpp) / EDGE) * f.s_row)
+"#;
+
+/// `template` with the weight loader of dense or block-FP8 kernels.
+fn with_weight(template: &str, fp8: bool) -> String {
+    let (loader, args) = if fp8 {
+        (FP8_WEIGHT, ", const S* scales, saferocm_fp8w f")
+    } else {
+        (DENSE_WEIGHT, "")
+    };
+    let text = template
+        .replace("WEIGHT_LOADER", loader)
+        .replace("WEIGHT_ARGS", args);
+    if fp8 {
+        format!("{}{text}", crate::array::E4M3_DEVICE)
+    } else {
+        text
+    }
+}
+
 /// Rows of one tile of the row-tiled kernel.
 pub(crate) const TILE_ROWS: usize = 8;
 
@@ -705,7 +808,10 @@ pub(crate) fn gemv_rows_source(dtype: DType, vector: bool) -> Result<&'static Ke
     static TABLE: OnceLock<SourceTable> = OnceLock::new();
     static TEXT: OnceLock<String> = OnceLock::new();
     let text = TEXT.get_or_init(|| {
-        ROWS_TEMPLATE.replace("/*MERGE_STEPS*/", &merge_steps("g.lanes", "1", "ACC"))
+        with_weight(
+            &ROWS_TEMPLATE.replace("/*MERGE_STEPS*/", &merge_steps("g.lanes", "1", "ACC")),
+            false,
+        )
     });
     instantiated(
         &TABLE,
@@ -736,7 +842,7 @@ pub(crate) fn gemv_source(dtype: DType, vector: bool) -> Result<&'static KernelS
     static TABLE: OnceLock<SourceTable> = OnceLock::new();
     instantiated(
         &TABLE,
-        TEXT.get_or_init(|| format!("{GEMV_HEAD}{GEMV_ENTRY}")),
+        TEXT.get_or_init(|| with_weight(&format!("{GEMV_HEAD}{GEMV_ENTRY}"), false)),
         "saferocm_gemv",
         &[
             ("T", TemplateArg::Type(dtype)),
@@ -1118,9 +1224,12 @@ pub(crate) fn grouped_source(dtype: DType, vector: bool) -> Result<&'static Kern
     instantiated(
         &TABLE,
         TEXT.get_or_init(|| {
-            format!(
-                "{GEMV_HEAD}{}",
-                GROUPED_ENTRY.replace("GATED_VALUE_TEXT", GATED_VALUE)
+            with_weight(
+                &format!(
+                    "{GEMV_HEAD}{}",
+                    GROUPED_ENTRY.replace("GATED_VALUE_TEXT", GATED_VALUE)
+                ),
+                false,
             )
         }),
         "saferocm_gemv_grouped",
@@ -1280,4 +1389,220 @@ pub(crate) fn launch_grouped(
     // per thread.
     let completion = unsafe { function.launch(stream, config, &args)? };
     Ok(completion)
+}
+
+/// The output dtypes of block-FP8 products.
+pub(crate) const FP8_OUTPUT_DTYPES: [DType; 3] = [DType::F32, DType::F16, DType::BF16];
+
+/// The block-FP8 matrix-vector kernel (`rows` false) or row-tiled kernel
+/// (`rows` true): F32 inputs and biases, E4M3 weights with scales of
+/// `scale`, outputs of `output`, with one load per chunk when `vector`.
+pub(crate) fn fp8_source(
+    rows: bool,
+    scale: DType,
+    output: DType,
+    vector: bool,
+) -> Result<&'static KernelSource> {
+    if !crate::array::BLOCK_FP8_SCALE_DTYPES.contains(&scale)
+        || !FP8_OUTPUT_DTYPES.contains(&output)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "block-FP8 products take F32, F16 or BF16 scales and outputs, not {scale} and {output}"
+        )));
+    }
+    static TEXTS: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
+    static TABLES: [OnceLock<SourceTable>; 2] = [OnceLock::new(), OnceLock::new()];
+    let int = |value: i64| TemplateArg::Int(value);
+    let mut params = vec![
+        ("T", TemplateArg::Type(DType::F32)),
+        ("S", TemplateArg::Type(scale)),
+        ("Y", TemplateArg::Type(output)),
+        ("F64", int(0)),
+        ("VEC", int(i64::from(vector))),
+        ("EDGE", int(crate::array::BLOCK_FP8_EDGE as i64)),
+    ];
+    if rows {
+        params.extend([
+            ("ROWS", int(TILE_ROWS as i64)),
+            ("OUTS", int(TILE_OUTPUTS as i64)),
+            ("F16", int(0)),
+        ]);
+        let text = TEXTS[1].get_or_init(|| {
+            with_weight(
+                &ROWS_TEMPLATE.replace("/*MERGE_STEPS*/", &merge_steps("g.lanes", "1", "ACC")),
+                true,
+            )
+        });
+        instantiated(&TABLES[1], text, "saferocm_gemv_rows_fp8", &params)
+    } else {
+        let text = TEXTS[0].get_or_init(|| with_weight(&format!("{GEMV_HEAD}{GEMV_ENTRY}"), true));
+        instantiated(&TABLES[0], text, "saferocm_gemv_fp8", &params)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct Fp8Geometry {
+    s_row: i64,
+    rpp: i64,
+    spp: i64,
+}
+
+impl KernelValue for Fp8Geometry {}
+
+/// A block-FP8 product: buffers with byte offsets and element strides.
+/// `x` is F32 `[m, k]` (row and column strides), the weight E4M3 bytes
+/// `[n, k]` (row stride, unit column stride), the scales `[scale rows,
+/// ceil(k / 128)]` of `scale` (row stride, unit column stride) for
+/// partitions of `rpp` rows with `spp` scale rows each, the bias F32 `[n]`
+/// (contiguous) and `y` `[m, n]` of `output` (contiguous).
+pub(crate) struct Fp8Problem<'a> {
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub x: (&'a DeviceBuffer, usize, i64, i64),
+    pub weight: (&'a DeviceBuffer, usize, i64),
+    pub scales: (&'a DeviceBuffer, usize, i64, DType),
+    pub rpp: usize,
+    pub spp: usize,
+    pub bias: Option<(&'a DeviceBuffer, usize)>,
+    pub y: (&'a DeviceBuffer, usize, DType),
+}
+
+/// Runs `problem` in the order of the F32 problem `x @ Dᵀ + bias` with `D`
+/// the decoded matrix: one row in the matrix-vector kernel ([`launch`]'s
+/// lanes, chunks, fold and epilogue), several in the row-tiled kernel
+/// ([`launch_rows`]'s), each output rounded once to `y`'s dtype. Returns
+/// the completion and the lanes per output.
+pub(crate) fn launch_block_fp8(
+    device: &Device,
+    stream: &Stream,
+    problem: &Fp8Problem<'_>,
+) -> Result<(Completion, u32)> {
+    let &Fp8Problem {
+        m,
+        n,
+        k,
+        x: (x_buffer, x_offset, x_row, x_col),
+        weight: (w_buffer, w_offset, w_row),
+        scales: (s_buffer, s_offset, s_row, scale),
+        rpp,
+        spp,
+        bias,
+        y: (y_buffer, y_offset, output),
+    } = problem;
+    let to_i64 = |value: usize| i64::try_from(value).map_err(|_| Error::Overflow("block-FP8"));
+    let lanes = lanes(DType::F32, n as u64, k as u64);
+    let block = block_threads(device);
+    let warp = device.info().warp_size.clamp(1, 64).next_power_of_two();
+    let w_vector = (w_buffer.device_ptr() + w_offset).is_multiple_of(4)
+        && (n <= 1 || w_row.unsigned_abs().is_multiple_of(4));
+    let x_vector = x_col == 1
+        && (x_buffer.device_ptr() + x_offset).is_multiple_of(CHUNK_BYTES)
+        && (m <= 1 || (x_row.unsigned_abs() as usize * 4).is_multiple_of(CHUNK_BYTES));
+    let vector = w_vector && x_vector;
+    let mut args = KernelArgs::new();
+    args.buffer_at(y_buffer, y_offset)?
+        .input_at(x_buffer, x_offset)?
+        .input_at(w_buffer, w_offset)?;
+    match bias {
+        Some((buffer, offset)) => args.input_at(buffer, offset)?,
+        None => args.value(0u64),
+    };
+    let config = if m == 1 {
+        let wave_merge = lanes <= warp;
+        args.value(Geometry {
+            outputs: to_i64(n)?,
+            n: to_i64(n)?,
+            k: to_i64(k)?,
+            x_stride: x_col,
+            x_batch: 0,
+            w_row,
+            w_col: 1,
+            w_batch: 0,
+            y_stride: 1,
+            y_batch: 0,
+            bias_stride: 1,
+            alpha: 1.0,
+            beta: 0.0,
+            lanes: lanes as i32,
+            columns: 0,
+            wave_merge: i32::from(wave_merge),
+        });
+        let per_block = u64::from(block / lanes);
+        let blocks = (n as u64)
+            .div_ceil(per_block)
+            .clamp(1, u64::from(device.info().multiprocessor_count.max(1)) * 32);
+        LaunchConfig {
+            grid: [blocks as u32, 1, 1],
+            block: [block, 1, 1],
+            shared_memory_bytes: if wave_merge { 0 } else { block * 4 },
+        }
+    } else {
+        let groups = (block / lanes) as usize;
+        let wave_merge = lanes <= warp;
+        let pitch = if lanes == 32 { 33 } else { lanes as usize };
+        let merge_bytes = groups * (TILE_ROWS * TILE_OUTPUTS).min(32) * pitch * 4;
+        let tree_merge = lanes <= MERGE_LANES && merge_bytes <= TREE_MERGE_BYTES;
+        let row_tiles = m.div_ceil(TILE_ROWS);
+        let out_tiles = n.div_ceil(groups * TILE_OUTPUTS);
+        let tiles = mul(row_tiles, out_tiles, "block-FP8 tiles")?;
+        args.value(RowsGeometry {
+            rows: to_i64(m)?,
+            n: to_i64(n)?,
+            k: to_i64(k)?,
+            x_stride: x_col,
+            x_row,
+            x_batch: 0,
+            w_row,
+            w_col: 1,
+            w_batch: 0,
+            y_row: to_i64(n)?,
+            y_col: 1,
+            y_batch: 0,
+            row_tiles: to_i64(row_tiles)?,
+            out_tiles: to_i64(out_tiles)?,
+            tiles: to_i64(tiles)?,
+            alpha: 1.0,
+            beta: 0.0,
+            lanes: lanes as i32,
+            wave_merge: i32::from(wave_merge),
+            tree_merge: i32::from(tree_merge),
+            lane_bits: lanes.trailing_zeros() as i32,
+            pitch: pitch as i32,
+        });
+        let blocks =
+            (tiles as u64).clamp(1, u64::from(device.info().multiprocessor_count.max(1)) * 32);
+        LaunchConfig {
+            grid: [blocks as u32, 1, 1],
+            block: [block, 1, 1],
+            shared_memory_bytes: if tree_merge {
+                merge_bytes as u32
+            } else if wave_merge {
+                0
+            } else {
+                block * 4
+            },
+        }
+    };
+    args.input_at(s_buffer, s_offset)?;
+    args.value(Fp8Geometry {
+        s_row,
+        rpp: to_i64(rpp)?,
+        spp: to_i64(spp)?,
+    });
+    let source = fp8_source(m != 1, scale, output, vector)?;
+    let (function, _) = device.load_kernel(source, &KernelCompiler::global())?;
+    // SAFETY: the kernel takes (y, x, w, bias, geometry, scales, fp8
+    // geometry). For `i < m`, `j < n` and `p < k` it reads `x` at `i * x_row
+    // + p * x_col`, the weight at `j * w_row + p`, the scale of row `j` at
+    // its scale row times `s_row` plus `p / 128` and the bias at `j`, and
+    // writes `y` at `i * n + j`; the caller checked every operand against
+    // these extents, and `y` is a fresh contiguous array that overlaps no
+    // input. Rows and outputs past `m` and `n` read the tile's first row or
+    // output and are never stored. Word loads are used only where every
+    // chunk's pointer is aligned for them. Shared memory as in `launch` and
+    // `launch_rows`, with F32 accumulators.
+    let completion = unsafe { function.launch(stream, config, &args)? };
+    Ok((completion, lanes))
 }
