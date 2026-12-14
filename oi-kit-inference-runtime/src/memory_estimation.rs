@@ -824,6 +824,77 @@ pub(crate) fn fit(
     })
 }
 
+/// Last reachable full chunk for each complete-key query tile width. Within
+/// such an interval score/layout sizes grow with the frontier. At the next
+/// width, fewer rows may remain live or a synchronous batch may retire graphs.
+/// A sliding layer that has reached its window stays on a constant key length.
+fn full_chunk_frontiers(
+    plan: &DomainMemoryPlan,
+    restored: u64,
+    chunk: u64,
+    last: u64,
+) -> Result<std::collections::BTreeSet<u64>, CapabilityError> {
+    let mut ends = std::collections::BTreeSet::from([last]);
+    for execution in &plan.executions {
+        let facts = if let Some(topology) = &execution.execution_topology {
+            use crate::execution_topology::TokenMixerTopology;
+            if !topology.layers.iter().any(|layer| {
+                matches!(
+                    layer.mixer,
+                    TokenMixerTopology::Attention {
+                        input_scores: true,
+                        ..
+                    } | TokenMixerTopology::Attention {
+                        float32_attention: true,
+                        ..
+                    } | TokenMixerTopology::LatentAttention {
+                        input_scores: true,
+                        ..
+                    }
+                )
+            }) {
+                continue;
+            }
+            execution.input_score_attention_mechanism
+        } else {
+            execution
+                .workspace
+                .as_ref()
+                .and_then(|g| g.input_score_attention.as_ref())
+                .and_then(|a| a.mechanism)
+        };
+        let Some((facts, full)) = facts.and_then(|f| Some((f, f.full_key_tiles?))) else {
+            continue;
+        };
+        if facts.max_query_rows == 0 {
+            return Err(invalid(
+                "input_score_attention",
+                "maximum query rows must be positive",
+            ));
+        }
+        let last_tiled = last.min(full.max_key_positions);
+        let mut keys = add(restored, chunk)?;
+        while keys <= last_tiled {
+            let budget = facts.query_tile_score_bound(keys);
+            let tile = (budget / keys).clamp(1, facts.max_query_rows).min(chunk);
+            let until = if keys <= facts.score_tile_elements / chunk {
+                facts.score_tile_elements / chunk
+            } else if tile == 1 {
+                last_tiled
+            } else {
+                budget / tile
+            };
+            let end = restored + (until.min(last_tiled) - restored) / chunk * chunk;
+            ends.insert(end);
+            if last_tiled - end < chunk {
+                break;
+            }
+            keys = end + chunk;
+        }
+    }
+    Ok(ends)
+}
+
 fn prefill_phases(
     plan: &DomainMemoryPlan,
     request: &GenerationMemoryRequest,
@@ -836,17 +907,32 @@ fn prefill_phases(
     let remainder = suffix % chunk;
     let final_query = if remainder == 0 { chunk } else { remainder };
     // The last full chunk can exceed the final partial chunk's workspace.
-    let preceding = (suffix > final_query)
-        .then(|| {
-            phase_over_prefixes(
-                plan,
-                request,
-                MemoryPhase::Prefill,
-                restored_positions..=frontier - final_query,
-                chunk,
-            )
-        })
-        .transpose()?;
+    let mut preceding = Vec::new();
+    if suffix > final_query {
+        let last = frontier - final_query;
+        let last_full = phase_over_prefixes(
+            plan,
+            request,
+            MemoryPhase::Prefill,
+            restored_positions..=last,
+            chunk,
+        )?;
+        let mut start = restored_positions;
+        for &end in full_chunk_frontiers(plan, start, chunk, last)?.range(..last) {
+            let interior =
+                phase_over_prefixes(plan, request, MemoryPhase::Prefill, start..=end, chunk)?;
+            if interior.total.lower_bytes > last_full.total.lower_bytes
+                || last_full
+                    .total
+                    .upper_bytes
+                    .is_some_and(|last| interior.total.upper_bytes.is_none_or(|upper| upper > last))
+            {
+                preceding.push(interior);
+            }
+            start = end;
+        }
+        preceding.push(last_full);
+    }
     let final_phase = phase_over_prefixes(
         plan,
         request,
@@ -858,8 +944,8 @@ fn prefill_phases(
 }
 
 /// Estimates overlapping request phase costs and compares every physical pool
-/// independently. Work is bounded by the number of supplied ranks and state layers,
-/// not by the prompt length or number of prefill chunks.
+/// independently. Prefill samples native tile-width transitions, independently
+/// of the number of prompt chunks beyond the complete-key kernel limit.
 pub fn estimate_generation_memory(
     request: &GenerationMemoryRequest,
 ) -> Result<GenerationMemoryEstimate, CapabilityError> {

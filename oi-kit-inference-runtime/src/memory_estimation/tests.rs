@@ -1477,6 +1477,45 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         .apply(&mut r)
         .unwrap();
     let e = r.domains[0].executions[0].clone();
+    // A long prompt must cover every actually submitted full chunk, even when
+    // an interior tile width has more outstanding graphs than the last chunk.
+    let mut chunked = r.clone();
+    chunked.input = InputTokenCount::text(97);
+    chunked.prefill_chunk_tokens = 16;
+    chunked.max_output_tokens = Some(0);
+    let full = chunked.domains[0].executions[0]
+        .input_score_attention_mechanism
+        .as_mut()
+        .unwrap()
+        .full_key_tiles
+        .as_mut()
+        .unwrap();
+    full.max_live_query_tiles = 8;
+    full.max_key_positions = 256;
+    let observed = estimate_generation_memory(&chunked).unwrap().domains[0]
+        .generation_peak
+        .upper_bytes;
+    let peak = (16..=96)
+        .step_by(16)
+        .map(|end| (end, 16))
+        .chain([(97, 1)])
+        .map(|(end, rows)| {
+            phase(
+                &chunked.domains[0],
+                &chunked,
+                MemoryPhase::Prefill,
+                end,
+                rows,
+            )
+            .unwrap()
+            .total
+            .upper_bytes
+            .unwrap()
+        })
+        .max();
+    let last_full = phase(&chunked.domains[0], &chunked, MemoryPhase::Prefill, 96, 16).unwrap();
+    assert!(peak > last_full.total.upper_bytes);
+    assert_eq!(observed, peak);
     let mut lazy = e.clone();
     lazy.input_score_attention_mechanism
         .as_mut()
