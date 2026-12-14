@@ -1544,6 +1544,39 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
             > above
     );
 
+    // Enlarging expert gate/up activations affects every pending bank in a
+    // lazy stack, but only pending consumers up to the next evaluated mixer.
+    let route_growth = |execution: &ExecutionMemoryPlan| {
+        let routed = |middle: u64| {
+            let mut execution = execution.clone();
+            for layer in &mut execution.execution_topology.as_mut().unwrap().layers {
+                let crate::execution_topology::FeedForwardTopology::Gated { projections, .. } =
+                    &layer.feed_forward
+                else {
+                    unreachable!()
+                };
+                let mut gate = projections[0].clone();
+                gate.output = 2 * middle;
+                let mut down = projections.last().unwrap().clone();
+                down.input = middle;
+                let mut router = gate.clone();
+                router.output = 8;
+                layer.feed_forward = crate::execution_topology::FeedForwardTopology::Routed {
+                    experts: 8,
+                    selected: 4,
+                    intermediate_size: middle,
+                    router,
+                    projections: vec![gate, down],
+                };
+            }
+            workspace(&execution, &r, 32, 16, 0)
+                .unwrap()
+                .upper_bytes
+                .unwrap()
+        };
+        routed(8192) - routed(4096)
+    };
+    assert!(route_growth(&lazy) > 2 * route_growth(&e));
     // Completed outputs from all six layers survive the frontiers; the two
     // extra calibrated layer sets also retain their output allowance.
     let mut more_outputs = e.clone();

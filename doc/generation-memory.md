@@ -1513,8 +1513,10 @@ retention bounds.
 
 At those frontiers, completed feed-forward intermediate projections/products and
 unfolded convolution scratch end their lifetimes instead of overlapping subsequent
-layers. The estimator
-releases the completed attention invocation's score/layout workspace separately
+layers. A routed block releases the gate and up projections and their product
+when a downstream evaluation consumes them. The final bank output and routing
+selection can still supply views, so their backing remains in the retained set.
+The estimator releases the completed attention invocation's score/layout workspace separately
 from its retained outputs. It deliberately keeps residual, normalization, mixer,
 final feed-forward and completed attention outputs, plus convolution inputs and
 padded backing potentially held by history views. The additional 25% layer-workspace
