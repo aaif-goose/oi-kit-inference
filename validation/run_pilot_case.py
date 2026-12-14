@@ -264,6 +264,44 @@ def artifact_metrics(report: dict) -> dict:
     }
 
 
+TOKEN_FIELDS = (("input", "token_ids"), ("output", "fed_token_ids"), ("output", "greedy_token_ids"))
+
+
+def check_probe_tensors(sidecar: pathlib.Path, report: dict) -> None:
+    import numpy as np
+    from safetensors import safe_open
+
+    # Decode the already size-checked header strictly. A map reader alone
+    # can discard duplicate tensor names before the ID and logit checks.
+    with safe_open(sidecar, framework="np") as tensors:
+        with sidecar.open("rb") as stream:
+            length = int.from_bytes(stream.read(8), "little")
+            header = json.loads(stream.read(length), object_pairs_hook=unique_fields)
+        for name, declared in report["output"].get("tensors", {}).items():
+            if (declared["dtype"] != header[name]["dtype"]
+                    or not all(type(n) is int for n in declared["shape"])
+                    or declared["shape"] != header[name]["shape"]):
+                raise ValueError(f"inconsistent tensor declaration for {name}")
+        for section, field in TOKEN_FIELDS:
+            values = tensors.get_tensor(f"{section}.{field}")
+            if values.dtype != np.uint32 or values.tolist() != report[section][field]:
+                raise ValueError(f"inconsistent probe {field}")
+
+        greedy = report["output"]["greedy_token_ids"]
+        width = None
+        for name, choices in (("prefill.logits", greedy[:1]), ("decode.logits", greedy[1:])):
+            scores = tensors.get_slice(name)
+            shape = scores.get_shape()
+            if (scores.get_dtype() != "F32" or len(shape) != 2 or shape[1] < 1
+                    or shape[0] != len(choices) or (width is not None and shape[1] != width)):
+                raise ValueError(f"invalid probe {name} dtype or dimensions")
+            width = shape[1]
+            for i, choice in enumerate(choices):
+                row = scores[i:i + 1][0]
+                if not np.isfinite(row).all() or choice >= width or row[choice] != row.max():
+                    raise ValueError(f"invalid scores or greedy choice in {name} row {i}")
+
+
 def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict | None, steps: int,
                       *, expected: str, probe: pathlib.Path | None = None) -> dict:
     report = read_report(path)
@@ -275,7 +313,12 @@ def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict 
         if artifact.is_symlink() or not artifact.is_file() or artifact.stat().st_nlink != 1:
             raise ValueError(f"missing or aliased pilot artifact {artifact}")
     check_model(report, model_dir, expected)
-    if not inputs["token_ids"] or inputs["token_count"] != len(inputs["token_ids"]):
+    for section, field in TOKEN_FIELDS:
+        ids = report[section][field]
+        if not isinstance(ids, list) or not all(type(i) is int and 0 <= i <= 0xFFFFFFFF for i in ids):
+            raise ValueError(f"invalid {section}.{field}")
+    if (not inputs["token_ids"] or type(inputs["token_count"]) is not int
+            or inputs["token_count"] != len(inputs["token_ids"])):
         raise ValueError(f"{path} has inconsistent prompt tokens")
     if len(output["fed_token_ids"]) != steps or len(output["greedy_token_ids"]) != steps + 1:
         raise ValueError(f"{path} does not cover the requested {steps} decode steps")
@@ -283,10 +326,11 @@ def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict 
         if inputs["prompt"] != (prompt["text"] if prompt else None) or inputs["add_special_tokens"] is not False:
             raise ValueError("the exported prompt differs from the requested text")
         if (runtime["cuda_feature"] is not True or runtime["device_type"] != "gpu"
-                or runtime["device_index"] != 0):
+                or type(runtime["device_index"]) is not int or runtime["device_index"] != 0):
             raise ValueError("the primary probe must run on CUDA device 0")
         if output["fed_token_ids"] != output["greedy_token_ids"][:-1]:
             raise ValueError("the probe did not follow its greedy continuation")
+        check_probe_tensors(sidecar, report)
     elif (runtime["device"] != "cuda:0" or report["kind"] != "transformers_checkpoint_reference"
           or pathlib.Path(report["source_probe"]).resolve() != probe.resolve()):
         raise ValueError("the reference did not replay this probe on CUDA device 0")
@@ -300,7 +344,8 @@ def check_performance(path: pathlib.Path, model_dir: pathlib.Path, ids: list[int
         raise ValueError("the performance prompt differs from the requested token sequence")
     timings = report["timings"]
     decode = timings["decode_wall_seconds"]
-    if (timings["warmup_runs"] != 1 or timings["prefill_invocations"] != 1
+    if (any(type(timings[k]) is not int or timings[k] != 1
+            for k in ("warmup_runs", "prefill_invocations"))
             or not isinstance(decode, list) or len(decode) != steps):
         raise ValueError("incorrect performance invocation or timing count")
     for value in [timings["load_wall_seconds"], timings["warmup_wall_seconds"],
@@ -310,18 +355,6 @@ def check_performance(path: pathlib.Path, model_dir: pathlib.Path, ids: list[int
     if not math.isclose(sum(decode), timings["decode_total_wall_seconds"]):
         raise ValueError("inconsistent performance decode timings")
 
-    from safetensors import safe_open
-
-    sidecar = path.with_suffix(".safetensors")
-    with safe_open(sidecar, framework="np") as tensors:
-        for section, field in (("input", "token_ids"), ("output", "fed_token_ids"),
-                               ("output", "greedy_token_ids")):
-            if tensors.get_tensor(f"{section}.{field}").tolist() != report[section][field]:
-                raise ValueError(f"inconsistent performance {field}")
-        prefill = tensors.get_slice("prefill.logits").get_shape()
-        if (len(prefill) != 2 or prefill[0] != 1 or prefill[1] < 1
-                or tensors.get_slice("decode.logits").get_shape() != [steps, prefill[1]]):
-            raise ValueError("incorrect performance logit dimensions")
     return report
 
 

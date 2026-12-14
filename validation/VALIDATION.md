@@ -631,7 +631,8 @@ profile acceptance requires separate evidence for those checks.
 
 The performance filename records the requested dimensions. The pilot checks
 the repeated prompt IDs, greedy continuation, CUDA placement, tensor sidecar
-and per-step wall times. Correctness-only summaries mark performance as skipped.
+and per-step wall times. Both native exports require U32 token tensors and
+finite F32 scores with the recorded greedy ID among each row's maxima. Correctness-only summaries mark performance as skipped.
 
 After publishing the oi-kit-inference validation image, pin the reported digest in the
 pilot environment using this form:
