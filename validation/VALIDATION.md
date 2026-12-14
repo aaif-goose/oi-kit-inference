@@ -402,6 +402,7 @@ cases and `"all": true` selects every case regardless of other matches.
 Include transitive consumers when assigning tags. For example, a SafeTensors
 assistant paired with a GGUF target carries `gguf-target` so changes to the
 GGUF reader, writer or admission code also select it.
+Every JSON object in the catalog and dependency map must have distinct keys.
 Case and rule tags are lists of distinct identifiers. Publication evidence
 uses pinned owner/repository revisions and distinct relative file paths.
 Full runs and changes to either policy file validate every selector against
@@ -414,15 +415,22 @@ records both in the top-level `execution` field of `results.json`.
 Pull requests compare the head with its merge base with the target branch.
 Main pushes compare against the nearest ancestor among the last 100 successful
 main push runs of CI. This includes changes from cancelled or failed runs.
-If no verified ancestor is available, CI selects every case. The previous push
-tip also participates in retirement checks when it differs from the verified
-ancestor. An unclassified path, missing history or changed coverage policy
+Retirement checks cover every first-parent catalog revision from the PR merge
+base or verified ancestor, including intermediate commits and the previous push
+tip. Without a verified ancestor CI selects every case and checks the full
+first-parent catalog history. Shallow history without a baseline cannot certify
+a run. Historical publication metadata may repeat keys. Ambiguous case IDs fail
+planning. For an unreadable historical catalog only, review a corrected snapshot
+and add a `history_recoveries` entry in the candidate catalog keyed by the broken
+commit SHA, with the corrected commit SHA in `catalog` and an explanation in
+`reason`. Both SHAs must be full length. The recovered IDs still require retirements.
+An unclassified path, missing history or changed coverage policy
 selects all cases. With unchanged policy, a source change matching an
 unresolved tag also selects all cases. Paths on both sides of a rename
 participate in the comparison. When removing a case, record its ID and
 reason in the catalog's `retired` table.
 Full runs also check retirements against the supplied comparison revision.
-Without one, `--full` compares with the first parent when available.
+Without one, `--full` checks the entire available first-parent catalog history.
 
 Run from the root of the candidate checkout after committing catalog and dependency
 map changes. The planner reads both files from the candidate commit. Select a PR scope with

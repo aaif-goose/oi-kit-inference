@@ -61,7 +61,7 @@ jobs:
               args+=(--retirement-base "$PREVIOUS")
             fi
           elif [[ -n "$PREVIOUS" ]]; then
-            args+=(--previous "$PREVIOUS")
+            args+=(--retirement-base "$PREVIOUS")
           fi
           plan="$RUNNER_TEMP/generated-checkpoint-plan.json"
           python3 validation/generated_checkpoints/plan.py "${args[@]}" --output "$plan"
@@ -143,6 +143,8 @@ jobs:
             --executable target/conformance/examples/generated_checkpoint \
             --backend "$BACKEND" --device "$DEVICE" "${args[@]}" \
             --results "$RUNNER_TEMP/generated-checkpoint-results"
+      - name: Require complete retirement history
+        run: jq -e '.history_verified == true' "$RUNNER_TEMP/generated-checkpoint-plan.json"
       - name: Summarize generated coverage
         if: always() && steps.plan.outcome == 'success'
         run: |

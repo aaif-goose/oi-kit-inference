@@ -23,8 +23,17 @@ def git(*args: str) -> bytes:
     return subprocess.check_output(["git", *args], cwd=ROOT, stderr=subprocess.PIPE)
 
 
-def document(path: str, revision: str) -> dict:
-    return json.loads(git("show", f"{revision}:{path}"))
+def document(path: str, revision: str, *, historical_catalog: bool = False) -> dict:
+    def unique_object(pairs: list[tuple[str, object]]) -> dict:
+        result = {}
+        for key, value in pairs:
+            # Old publication metadata cannot obscure otherwise unambiguous IDs.
+            if key in result and (not historical_catalog or key in {"schema", "cases", "id"}):
+                raise ValueError(f"{path}: duplicate JSON key {key!r} at {revision}")
+            result[key] = value
+        return result
+
+    return json.loads(git("show", f"{revision}:{path}"), object_pairs_hook=unique_object)
 
 
 def valid_path(value: str) -> bool:
@@ -101,6 +110,15 @@ def read_catalog(data: dict) -> dict:
         if (case_id in ids or not ID.fullmatch(case_id)
                 or not isinstance(reason, str) or not reason.strip()):
             raise ValueError(f"invalid retirement for {case_id}")
+    recoveries = data.get("history_recoveries", {})
+    if not isinstance(recoveries, dict):
+        raise ValueError("history_recoveries must be a mapping")
+    for revision, repair in recoveries.items():
+        if (not REVISION.fullmatch(revision) or not isinstance(repair, dict)
+                or not isinstance(repair.get("catalog"), str)
+                or not REVISION.fullmatch(repair["catalog"]) or repair["catalog"] == revision
+                or not isinstance(repair.get("reason"), str) or not repair["reason"].strip()):
+            raise ValueError(f"invalid historical catalog recovery for {revision}")
     gaps = data.get("gaps", [])
     gap_ids = set()
     for gap in gaps:
@@ -192,31 +210,55 @@ def select(args: argparse.Namespace) -> dict:
     elif not full_reason:
         full_reason = "no comparison revision supplied"
 
-    # A cancelled push may have introduced cases absent at the verified tip.
+    # PRs become first-parent history on fast-forward. Check the same range
+    # before merge. Without a trusted baseline, visit every catalog version.
+    start = base if args.base or args.previous else None
+    if start and subprocess.run(
+        ["git", "merge-base", "--is-ancestor", start, head], cwd=ROOT,
+    ).returncode:
+        full_reason = full_reason or "comparison history unavailable"
+        start = None
+    history_verified = bool(start) or git("rev-parse", "--is-shallow-repository").strip() == b"false"
+    revisions = git("rev-list", "--first-parent", f"{start}..{head}" if start else head,
+                    "--", CATALOG)
+    history = set(revisions.decode().splitlines())
+    if base:
+        history.add(base)
     if args.retirement_base:
         try:
-            pushed_ids = catalog_ids(document(CATALOG, resolve(args.retirement_base)))
-        except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+            history.add(resolve(args.retirement_base))
+        except subprocess.CalledProcessError:
             full_reason = full_reason or "previous push catalog unavailable"
-        else:
-            check_retirements(catalog, pushed_ids)
+
+    previous_catalog = catalog if base == head else None
+    for revision in sorted(history - {head}):
+        if not git("ls-tree", revision, "--", CATALOG):
+            # A deletion has no IDs of its own. Its predecessor still participates.
+            continue
+        try:
+            historical = document(CATALOG, revision, historical_catalog=True)
+            historical_ids = catalog_ids(historical)
+        except ValueError as error:
+            repair = catalog.get("history_recoveries", {}).get(revision)
+            if not repair:
+                raise ValueError(f"unreadable historical catalog at {revision}: {error}") from error
+            historical = document(CATALOG, resolve(repair["catalog"]))
+            historical_ids = catalog_ids(historical)
+            full_reason = full_reason or "reviewed historical catalog recovery"
+        check_retirements(catalog, historical_ids)
+        if revision == base:
+            previous_catalog = historical
 
     if base:
-        try:
-            previous_catalog = document(CATALOG, base)
-            previous_ids = catalog_ids(previous_catalog)
-        except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+        if previous_catalog is None:
             full_reason = full_reason or "comparison catalog unavailable"
+        try:
+            previous_rules = read_rules(document(DEPENDENCIES, base))
+        except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+            full_reason = full_reason or "comparison dependency map unavailable"
         else:
-            check_retirements(catalog, previous_ids)
-            # Missing historical rules cannot suppress the retirement check.
-            try:
-                previous_rules = read_rules(document(DEPENDENCIES, base))
-            except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
-                full_reason = full_reason or "comparison dependency map unavailable"
-            else:
-                if previous_rules != rules or previous_catalog != catalog:
-                    full_reason = full_reason or "catalog or dependency map changed"
+            if previous_rules != rules or previous_catalog != catalog:
+                full_reason = full_reason or "catalog or dependency map changed"
 
     dependencies = {
         case["id"]: {*case["tags"], case["profile"], case["format"]}
@@ -254,6 +296,7 @@ def select(args: argparse.Namespace) -> dict:
         if full_reason or reasons[case["id"]]
     ]
     return {"head": head, "base": base, "mode": "all" if full_reason else "affected",
+            "history_verified": history_verified,
             "full_reason": full_reason, "changed_paths": paths,
             "inventory_complete": catalog["inventory_complete"],
             "catalog_families": sorted({case["family"] for case in cases}),
