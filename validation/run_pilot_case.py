@@ -63,6 +63,28 @@ def load_case(path: pathlib.Path, case_id: str) -> tuple[dict, dict]:
     return manifest, case
 
 
+def text_profile(manifest: dict, case: dict, performance: bool) -> dict:
+    if (case["reference"]["implementation"] != "transformers"
+            or "text_correctness" not in case["inputs"]
+            or (performance and "text_performance" not in case["inputs"])):
+        raise ValueError(f"{case['id']} needs a dedicated reference or modality driver")
+    if case.get("depends_on"):
+        raise ValueError(f"{case['id']} needs its target and an assistant validation driver")
+    profile = manifest["correctness_profiles"][case["correctness_profile"]]
+    steps = profile.get("teacher_forced_decode_steps")
+    if type(steps) is not int or steps <= 0:
+        raise ValueError("the text pilot requires a positive decode step count")
+    if profile["reference_dtype"] not in ("bf16", "checkpoint_native"):
+        raise ValueError("unsupported text pilot reference dtype")
+    if case["reference"].get("prefill_mode", "full") not in ("full", "tokenwise"):
+        raise ValueError("unsupported reference prefill mode")
+    for key in ("relative_l2_max", "cosine_similarity_min", "top_k", "top_k_overlap_min",
+                "require_unambiguous_argmax_match"):
+        if key not in profile:
+            raise ValueError(f"missing text comparison setting {key}")
+    return profile
+
+
 def repeat_token_ids(token_ids: Sequence[int], count: int) -> list[int]:
     if not token_ids:
         raise ValueError("cannot construct a performance prompt from zero token IDs")
@@ -202,8 +224,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise ValueError("refusing to replace {}; pass --overwrite".format(output_dir))
     output_dir.mkdir(parents=True, exist_ok=True)
     model_dir = args.model_root / args.case / case["model"]["revision"]
-    if args.refresh_model and model_dir.exists():
-        shutil.rmtree(model_dir)
 
     summary = {
         "schema_version": 1,
@@ -221,10 +241,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "host": {
             "platform": platform.platform(),
             "python": platform.python_version(),
-            "gpu": gpu_inventory(),
         },
         "pilot_scope": {
             "correctness_inputs": ["text_correctness." + prompt["id"]],
+            "workload": "primary_text_decoder",
+            "excluded_inputs": [item for item in case["inputs"]
+                                if item not in ("text_correctness", "text_performance")],
+            "excluded_companions": [item["role"] for item in case.get("companions", [])],
             "performance_prompt_tokens": args.performance_prompt_tokens,
             "performance_decode_steps": args.performance_decode_steps,
             "measured_runs": 1,
@@ -236,6 +259,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     write_json(summary_path, summary)
 
     try:
+        profile = text_profile(manifest, case, not args.skip_performance)
+        summary["host"]["gpu"] = gpu_inventory()
+        if args.refresh_model and model_dir.exists():
+            shutil.rmtree(model_dir)
         phase = summary["phases"].setdefault("download", {})
         phase.update({"status": "running", "started_at": utc_now()})
         started = time.perf_counter()
@@ -262,11 +289,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "--prompt",
                 prompt["text"],
                 "--decode-steps",
-                str(
-                    manifest["correctness_profiles"][case["correctness_profile"]][
-                        "teacher_forced_decode_steps"
-                    ]
-                ),
+                str(profile["teacher_forced_decode_steps"]),
                 "--warmup-runs",
                 "1",
                 "--output",
@@ -281,7 +304,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         reference_prefix = output_dir / "correctness-transformers"
         reference_json = reference_prefix.with_suffix(".json")
-        profile = manifest["correctness_profiles"][case["correctness_profile"]]
         reference_command = [
             "python",
             str(SCRIPT_DIR / "reference_runner.py"),
@@ -314,7 +336,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         write_json(summary_path, summary)
 
         comparison_json = output_dir / "correctness-comparison.json"
-        parity_profile = manifest["correctness_profiles"][case["correctness_profile"]]
         comparison_status = run_command(
             [
                 "oi-kit-inference-parity",
@@ -325,17 +346,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "--output",
                 str(comparison_json),
                 "--relative-l2-max",
-                str(parity_profile["relative_l2_max"]),
+                str(profile["relative_l2_max"]),
                 "--cosine-similarity-min",
-                str(parity_profile["cosine_similarity_min"]),
+                str(profile["cosine_similarity_min"]),
                 "--top-k",
-                str(parity_profile["top_k"]),
+                str(profile["top_k"]),
                 "--top-k-overlap-min",
-                str(parity_profile["top_k_overlap_min"]),
+                str(profile["top_k_overlap_min"]),
                 "--require-unambiguous-argmax-match",
-                str(parity_profile["require_unambiguous_argmax_match"]).lower(),
-                "--argmax-margin-min",
-                str(parity_profile["argmax_margin_min"]),
+                str(profile["require_unambiguous_argmax_match"]).lower(),
+                *(["--argmax-margin-min", str(profile["argmax_margin_min"])]
+                  if "argmax_margin_min" in profile else []),
                 "--overwrite",
             ],
             summary["phases"].setdefault("comparison", {}),
