@@ -39,7 +39,7 @@ def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
-def public_surface(source: str) -> list[list[str]]:
+def public_surface(source: str, *, private: bool = False) -> list[list[str]]:
     """Compare public declarations, including multiline signatures and fields.
 
     Deliberately over-selects: a public struct's private field edit also requires
@@ -49,7 +49,11 @@ def public_surface(source: str) -> list[list[str]]:
               if not m.group().startswith(("//", "/*"))]
     declarations = []
     for start, token in enumerate(tokens):
-        if token != "impl" and (token != "pub" or tokens[start + 1:start + 2] == ["("]):
+        # A local binding can change the identity behind an unchanged public
+        # signature. Trait implementations can escape a private module too.
+        if token not in ("impl", "use", "type") and (
+            private or token != "pub" or tokens[start + 1:start + 2] == ["("]
+        ):
             continue
         # Attributes can hide or change a public item even when its signature
         # stays identical (for example adding #[test] or #[cfg(test)]).
@@ -98,13 +102,18 @@ def public_surface(source: str) -> list[list[str]]:
 
 
 def opaque_surface(source: str) -> list[list[str]]:
-    """Macro definitions and extern blocks cannot use the ordinary API guard."""
+    """Include opaque macro definitions, invocations and extern blocks."""
     tokens = [m.group() for m in TOKEN.finditer(source)
               if not m.group().startswith(("//", "/*"))]
     blocks = []
     for start, token in enumerate(tokens):
-        if token not in ("macro_rules", "extern"):
+        invocation = (token.isidentifier() and tokens[start + 1:start + 2] == ["!"]
+                      and tokens[start + 2:start + 3] in (["("], ["{"], ["["]))
+        if token not in ("macro_rules", "extern") and not invocation:
             continue
+        if invocation:
+            while start >= 3 and tokens[start - 2:start] == [":", ":"] and tokens[start - 3].isidentifier():
+                start -= 3
         block = []
         stack = []
         for item in tokens[start:]:
@@ -178,9 +187,9 @@ def scoped_change(path: str, before: str | None, after: str | None, members: set
             return [a for a in attributes(text) if a != "#[test]"]
         if production_attrs(before) != production_attrs(after):
             return False
-    if path == PRIVATE or "/tests/" in path or path.endswith("_tests.rs"):
+    if "/tests/" in path or path.endswith("_tests.rs"):
         return True
-    return public_surface(before) == public_surface(after)
+    return public_surface(before, private=path == PRIVATE) == public_surface(after, private=path == PRIVATE)
 
 
 def full_baseline(head: str) -> str:
