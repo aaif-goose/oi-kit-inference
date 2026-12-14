@@ -209,6 +209,7 @@ struct ProbeReport {
 struct ModelReport {
     checkpoint_path: String,
     model_family: String,
+    declared_model_type: String,
     effective_model_type: String,
 }
 
@@ -597,14 +598,16 @@ fn main() -> Result<()> {
         &source,
         &oi_kit_inference_architectures::configuration::MODEL_CONFIGURATIONS,
     )?;
+    let configuration = inspection.configuration();
+    let model_family = configuration.family().to_owned();
+    let declared_model_type = configuration.declared_model_type().to_owned();
+    let effective_model_type = configuration.effective_model_type().to_owned();
     let model = prepare_inspected_model::<_, _, oi_kit_inference_runtime::ModelLoadFacts<_>>(
         &backend,
         inspection,
         oi_kit_inference_core::ModelLoadOptions::new(normalized),
     )
     .with_context(|| format!("failed to load checkpoint {}", args.model.display()))?;
-    let model_family = "selected-by-architecture-plan".to_owned();
-    let effective_model_type = "selected-by-architecture-plan".to_owned();
     let mut runtime =
         oi_kit_inference_core::ModelRuntime::install::<LoadedSession>(backend, model)?;
     runtime.backend().synchronize()?;
@@ -710,6 +713,7 @@ fn main() -> Result<()> {
         model: ModelReport {
             checkpoint_path: args.model.display().to_string(),
             model_family,
+            declared_model_type,
             effective_model_type,
         },
         runtime: RuntimeReport {

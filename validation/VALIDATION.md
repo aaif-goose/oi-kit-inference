@@ -591,7 +591,9 @@ python validation/reference_runner.py --probe "$SCORES/native.json" \
   --output "$SCORES/reference" --device cuda:0 --dtype bfloat16
 ```
 
-[Compare the score exports](#compare-checkpoint-scores) using the case's tolerance profile in the manifest. The reference runner selects
+[Compare the score exports](#compare-checkpoint-scores) using the case's tolerance profile in the manifest.
+The pilot checks the inspected outer model type and reference configuration
+against the manifest. The reference runner uses the outer configuration to select
 `AutoModelForImageTextToText` for Qwen3-VL and `AutoModelForCausalLM` for
 text-only families. A Qwen3-VL run through this interface validates only the
 text decoder; image and video inputs still need a modality-specific probe and

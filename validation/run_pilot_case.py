@@ -348,6 +348,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         reference_command = [
             "python",
             str(SCRIPT_DIR / "reference_runner.py"),
+            "--expected-model-type",
+            case["model"]["model_type"],
             "--probe",
             str(actual_json),
             "--model",
