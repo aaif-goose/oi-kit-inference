@@ -460,6 +460,14 @@ python3 validation/generated_checkpoints/run.py --plan "$scores/plan.json" \
   --executable target/conformance/examples/generated_checkpoint --results "$scores/results"
 ```
 
+The runner repeats selection at HEAD and checks the entire plan, including
+inventory, selected IDs and case metadata. Regenerate the plan if a comparison
+ref moves. For focused local verification, append one or more `--case ID`
+arguments to the runner. Results then record `subset` coverage. The runner
+invalidates earlier results before preflight and publishes the completed report
+atomically. CI checks the invocation ID, plan digest and placement before
+summarizing it.
+
 The runner uses one executable with bounded parallel case processes. It keeps
 both representations in a case-local scratch directory and writes a log and
 result for each case. Exclusive cases allow 900 seconds by default, including

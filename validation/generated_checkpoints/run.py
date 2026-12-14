@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import time
+import uuid
 
-from plan import ID, ROOT, resolve
+from plan import ROOT, parse_document, select
 from supervision import Supervisor
 
 
@@ -72,40 +74,110 @@ def run_case(executable: Path, placement: list[str], case: dict, directory: Path
     }
 
 
+def verify_plan(raw: bytes) -> dict:
+    plan = parse_document(raw, "checkpoint plan")
+    selection = plan.get("selection") if isinstance(plan, dict) else None
+    if (not isinstance(selection, dict)
+            or selection.keys() != {"base", "previous", "retirement_base", "full"}
+            or type(selection["full"]) is not bool
+            or (selection["base"] and selection["previous"])
+            or any(selection[key] is not None and not isinstance(selection[key], str)
+                   for key in ("base", "previous", "retirement_base"))):
+        raise ValueError("invalid selection inputs, regenerate the checkpoint plan")
+    expected = select(argparse.Namespace(head="HEAD", **selection))
+    # Compare JSON types too. Python equality equates true and 1.
+    if json.dumps(plan, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError("checkpoint plan differs from selection at HEAD, regenerate it")
+    return expected
+
+
+def check_outputs(inputs: list[Path], outputs: list[Path]) -> None:
+    paths = {path.resolve() for path in inputs}
+    identities = set()
+
+    def identity(path):
+        status = path.stat()
+        return status.st_dev, status.st_ino
+
+    for path in inputs:
+        if path.exists():
+            identities.add(identity(path))
+    for path in outputs:
+        resolved = path.resolve()
+        if path.is_symlink() or resolved in paths:
+            raise ValueError(f"unsafe or aliased output path: {path}")
+        paths.add(resolved)
+        if path.exists():
+            key = identity(path)
+            if key in identities or not path.is_file():
+                raise ValueError(f"unsafe or aliased output file: {path}")
+            identities.add(key)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
+    parser.add_argument("--case", action="append", default=[],
+                        help="run only this planned ID (repeat for an explicit subset)")
     parser.add_argument("--executable", type=Path)
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--backend", default="candle")
     parser.add_argument("--device", default="cpu:0")
     parser.add_argument("--ring-loopback", action="store_true",
                         help="also run selected Ring fixtures on two local MLX CPU ranks")
-    parser.add_argument("--jobs", type=int, default=2)
-    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--jobs", default=2)
+    parser.add_argument("--timeout", default=120)
     parser.add_argument(
-        "--exclusive-timeout", type=int, default=900,
+        "--exclusive-timeout", default=900,
         help="seconds allowed per exclusive case, including full-geometry checkpoint preparation",
     )
     args = parser.parse_args()
+    args.results.mkdir(parents=True, exist_ok=True)
+    output = args.results / "results.json"
+    inputs = [args.plan] + ([args.executable] if args.executable else [])
+    try:
+        check_outputs(inputs, [output])
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    try:
+        raw = args.plan.read_bytes()
+        plan = verify_plan(raw)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        output.unlink(missing_ok=True)
+        parser.error(str(error))
+    cases = plan["cases"]
+    if args.case:
+        wanted = set(args.case)
+        cases = [case for case in cases if case["id"] in wanted]
+        if len(cases) != len(args.case):
+            output.unlink(missing_ok=True)
+            parser.error("--case requires distinct IDs present in the plan")
+    logs = [args.results / (case["id"] + ".log") for case in cases]
+    if args.ring_loopback:
+        logs.extend(args.results / (case["id"] + ".ring.log") for case in cases
+                    if "ring-loopback" in case["tags"])
+    try:
+        check_outputs(inputs, [output, *logs])
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+    # Invalidate the previous invocation even for invalid numeric options.
+    output.unlink(missing_ok=True)
+    try:
+        args.jobs = int(args.jobs)
+        args.timeout = int(args.timeout)
+        args.exclusive_timeout = int(args.exclusive_timeout)
+    except ValueError as exc:
+        parser.error(str(exc))
+    run_id = uuid.uuid4().hex
     if min(args.jobs, args.timeout, args.exclusive_timeout) < 1:
         parser.error("--jobs and case timeouts must be positive")
     if args.ring_loopback and (args.backend, args.device) != ("mlx", "cpu:0"):
         parser.error("--ring-loopback requires --backend mlx --device cpu:0")
 
-    plan = json.loads(args.plan.read_text())
-    if plan["head"] != resolve("HEAD"):
-        parser.error("plan targets a different commit than the current checkout")
-    cases = plan["cases"]
-    ids = {case["id"] for case in cases}
-    if len(ids) != len(cases) or any(not ID.fullmatch(case_id) for case_id in ids):
-        parser.error("plan contains invalid or duplicate case IDs")
-    if len({case["recipe"] for case in cases}) != len(cases):
-        parser.error("plan contains duplicate recipes")
     if cases and (not args.executable or not args.executable.is_file()):
         parser.error("nonempty plan requires a built runner executable")
 
-    args.results.mkdir(parents=True, exist_ok=True)
     results = []
     ring_cases = []
     missing_families = None
@@ -169,13 +241,21 @@ def main() -> int:
 
     order = {case["id"]: index for index, case in enumerate(cases)}
     results.sort(key=lambda result: order[result["id"]])
-    (args.results / "results.json").write_text(json.dumps({
+    temporary = output.with_suffix(f".{run_id}.tmp")
+    temporary.write_text(json.dumps({
+        "run_id": run_id, "plan_sha256": hashlib.sha256(raw).hexdigest(),
+        "mode": "subset" if args.case else plan["mode"],
+        "history_verified": plan["history_verified"],
         "head": plan["head"], "inventory_complete": plan["inventory_complete"],
         "execution": {"backend": args.backend, "device": args.device},
         "missing_registry_families": missing_families,
         "missing_execution_families": missing_execution_families,
         "coverage_gaps": plan["coverage_gaps"], "cases": results, "ring_cases": ring_cases,
     }, indent=2) + "\n")
+    temporary.replace(output)
+    if github_output := os.environ.get("GITHUB_OUTPUT"):
+        with open(github_output, "a") as stream:
+            print(f"run_id={run_id}", file=stream)
     print(f"{len(results)} generated checkpoint cases executed", flush=True)
     if ring_cases:
         print(f"{len(ring_cases)} additional Ring loopback cases executed", flush=True)

@@ -67,6 +67,7 @@ jobs:
           python3 validation/generated_checkpoints/plan.py "${args[@]}" --output "$plan"
           count=$(jq '.cases | length' "$plan")
           echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(shasum -a 256 "$plan" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           jq -r '"Generated checkpoint coverage: \(.mode), \(.cases | length) cases" +
             (if .inventory_complete then "" else " (partial catalog)" end)' "$plan" >> "$GITHUB_STEP_SUMMARY"
       - name: Install the repository Rust toolchain
@@ -133,7 +134,10 @@ jobs:
           key: ${{ steps.cache.outputs.native-key }}
           hit: ${{ steps.cache.outputs.native-hit }}
       - name: Run planned cases
+        id: run_cases
         run: |
+          directory=$(mktemp -d "$RUNNER_TEMP/generated-checkpoint-results.XXXXXXXX")
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
           args=()
           if [[ "$BACKEND" == mlx && "$DEVICE" == cpu:0 ]]; then
             args+=(--ring-loopback)
@@ -142,14 +146,21 @@ jobs:
             --plan "$RUNNER_TEMP/generated-checkpoint-plan.json" \
             --executable target/conformance/examples/generated_checkpoint \
             --backend "$BACKEND" --device "$DEVICE" "${args[@]}" \
-            --results "$RUNNER_TEMP/generated-checkpoint-results"
+            --results "$directory"
       - name: Require complete retirement history
         run: jq -e '.history_verified == true' "$RUNNER_TEMP/generated-checkpoint-plan.json"
       - name: Summarize generated coverage
         if: always() && steps.plan.outcome == 'success'
+        env:
+          RESULT_DIR: ${{ steps.run_cases.outputs.directory }}
+          RUN_ID: ${{ steps.run_cases.outputs.run_id }}
+          PLAN_SHA256: ${{ steps.plan.outputs.sha256 }}
         run: |
-          results="$RUNNER_TEMP/generated-checkpoint-results/results.json"
-          if [[ -f "$results" ]]; then
+          results="$RESULT_DIR/results.json"
+          if [[ -n "$RUN_ID" && -f "$results" ]]; then
+            jq -e '.run_id == env.RUN_ID and .plan_sha256 == env.PLAN_SHA256 and
+                   .execution == {backend: env.BACKEND, device: env.DEVICE} and
+                   .mode != "subset"' "$results" > /dev/null
             jq -r '"Generated cases passed: \([.cases[] | select(.passed)] | length)/\(.cases | length)" +
               (if (.ring_cases | length) == 0 then "" else
                 "\nRing loopback passed: \([.ring_cases[] | select(.passed)] | length)/\(.ring_cases | length)"
@@ -158,6 +169,8 @@ jobs:
                 "\nRegistered families without generated cases: \(.missing_registry_families | length)" +
                 "\nRegistered families without generated execution: \(.missing_execution_families | length)"
                end) + "\nKnown generated coverage gaps: \(.coverage_gaps | length)"' "$results" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Generated checkpoint results unavailable for this run.' >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v4
         if: always()
@@ -167,7 +180,7 @@ jobs:
           name: generated-checkpoints-${{ matrix.placement }}
           path: |
             ${{ runner.temp }}/generated-checkpoint-plan.json
-            ${{ runner.temp }}/generated-checkpoint-results/
+            ${{ steps.run_cases.outputs.directory }}
           retention-days: 7
       - uses: ./.github/actions/save-rust-cache
         if: steps.plan.outputs.count != '0' && startsWith(matrix.placement, 'mlx-')
