@@ -65,7 +65,9 @@ impl oi_kit_inference_core::preparation::NativePreparation for MlxPreparationMec
     fn input_score_attention_workspace(
         &self,
     ) -> Option<oi_kit_inference_core::attention::InputScoreAttentionMechanism> {
-        Some(crate::backend::nn::attention::INPUT_SCORE_WORKSPACE)
+        Some(crate::backend::nn::attention::input_score_workspace(
+            self.text.metal,
+        ))
     }
 
     fn recipe_materialization_workspace<

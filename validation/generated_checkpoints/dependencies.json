@@ -15,6 +15,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/composition/mlx/loading/selection.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-core/src/attention.rs",
       "all": true
     },
