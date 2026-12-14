@@ -3,15 +3,17 @@ uint row = threadgroup_position_in_grid.y;
 uint lane = thread_position_in_threadgroup.x;
 uint width = uint(dimensions[3]);
 size_t base = size_t(row) * width;
+uint query = row % uint(dimensions[2]);
+uint head_row = row / uint(dimensions[2]);
+uint head = head_row % uint(dimensions[1]);
+uint batch = head_row / uint(dimensions[1]);
+int64_t score_base = batch * scores_strides[0] + head * scores_strides[1]
+                   + query * scores_strides[2];
 threadgroup float values[CAPACITY];
 
 int64_t mask_base = 0;
 int64_t mask_step = 0;
 if (MASK_MODE != 0) {
-    uint query = row % uint(dimensions[2]);
-    uint head_row = row / uint(dimensions[2]);
-    uint head = head_row % uint(dimensions[1]);
-    uint batch = head_row / uint(dimensions[1]);
     mask_base = (mask_shape[0] == 1 ? 0 : batch * mask_strides[0])
               + (mask_shape[1] == 1 ? 0 : head * mask_strides[1])
               + (mask_shape[2] == 1 ? 0 : query * mask_strides[2]);
@@ -21,7 +23,7 @@ if (MASK_MODE != 0) {
 float maximum = -INFINITY;
 bool has_nan = false;
 for (uint i = lane; i < width; i += 32) {
-    float value = float(bfloat16_t(float(scores[base + i]) * scale[0]));
+    float value = float(bfloat16_t(float(scores[score_base + i * scores_strides[3]]) * scale[0]));
     if (MASK_MODE == 1) {
         if (!bool(mask[mask_base + i * mask_step])) value = -INFINITY;
     } else if (MASK_MODE == 2) {

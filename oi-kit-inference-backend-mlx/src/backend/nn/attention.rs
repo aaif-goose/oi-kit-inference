@@ -506,10 +506,9 @@ const METAL_QUERY_TILES: oi_kit_inference_core::attention::QueryTileSelection =
             max_keys: score_softmax::MAX_KEYS as u64,
             // Aligned key widths always admit a prepared score product.
             key_width_multiple: std::num::NonZeroU64::new(32),
-            // Row-major BF16 scores and probabilities. Explicit contiguous()
-            // on scores can compact oversized allocator backing. The value
-            // product consumes the row-major probabilities directly.
-            score_bytes: 3 * 2,
+            // Masked softmax reads the score strides and writes a row-major
+            // probability matrix directly usable by the value product.
+            score_bytes: 2 * 2,
             // Each product may bind a group index per output row. Its optional
             // bias placeholder and the softmax dimensions and scale are per tile.
             row_bytes: 2 * 4,
