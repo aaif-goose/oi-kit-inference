@@ -42,12 +42,26 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<bool, Box<dyn std::error::Error>> {
-    if args.output.exists() && !args.overwrite {
-        return Err(format!(
-            "refusing to replace {}; pass --overwrite",
-            args.output.display()
-        )
-        .into());
+    if args.output.try_exists()? {
+        if !args.overwrite {
+            return Err(format!(
+                "refusing to replace {}; pass --overwrite",
+                args.output.display()
+            )
+            .into());
+        }
+        for path in [&args.actual, &args.reference] {
+            let report: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+            let tensor = report
+                .pointer("/output/tensor_file")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("missing output.tensor_file")?;
+            if same_file::is_same_file(&args.output, path)?
+                || same_file::is_same_file(&args.output, path.with_file_name(tensor))?
+            {
+                return Err("comparison output would overwrite checkpoint evidence".into());
+            }
+        }
     }
     let report = compare_checkpoint_artifacts(
         &args.actual,
