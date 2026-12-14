@@ -15,8 +15,8 @@
 //! blocks and run the packed kernels on them, as F32 weights (see
 //! `quantized`); block formats without device kernels are refused while
 //! loading. Projections declared over E4M3 block-FP8 weights hold the
-//! E4M3 bytes and their scale companion (see `block_fp8`); block-FP8
-//! embedding tables are refused.
+//! E4M3 bytes and their scale companion and run the block-FP8 projection
+//! (see `block_fp8`); block-FP8 embedding tables are refused.
 
 use oi_kit_inference_checkpoint::LinearFormat;
 use oi_kit_inference_nn::{
@@ -177,7 +177,11 @@ impl RocmLinear {
 }
 
 impl LinearOperator<RocmTensor> for RocmLinear {
+    /// F32 for block-FP8 weights, whose values are F32.
     fn parameter_element_type(&self) -> Option<TensorElementType> {
+        if self.scales.is_some() {
+            return Some(TensorElementType::F32);
+        }
         self.weight.as_ref().element_type()
     }
 
@@ -205,11 +209,26 @@ impl LinearOperator<RocmTensor> for RocmLinear {
             .map(|element| input.cast_float(element, context))
             .transpose()?;
         let source = compute.as_ref().unwrap_or(input);
+        let weight = self.weight.as_ref();
+        let bias = self.bias.as_ref().map(Parameter::as_ref);
+        if let Some(scales) = &self.scales {
+            let output = crate::block_fp8::project(
+                source,
+                weight,
+                scales.as_ref(),
+                bias,
+                observer,
+                context,
+            )?;
+            return if compute_element.is_some() {
+                output.cast_dtype(input.dtype(), context)
+            } else {
+                Ok(output)
+            };
+        }
         if let Some(observer) = observer {
             observer.observe(source)?;
         }
-        let weight = self.weight.as_ref();
-        let bias = self.bias.as_ref().map(Parameter::as_ref);
         let output = match compute_element {
             Some(_) if weight.is_packed_blocks() => {
                 if source.dtype() != DType::F32 {
