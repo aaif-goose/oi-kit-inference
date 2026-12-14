@@ -233,6 +233,16 @@ fn describe_workspace_range(
     }
 }
 
+// A specialized refinement phase already reports the tentative keys in its
+// frontier. Ordinary decode reports only the causal prefix.
+fn additional_canvas_keys(phase: MemoryPhase, canvas: u64) -> u64 {
+    if phase == MemoryPhase::Refinement {
+        0
+    } else {
+        canvas
+    }
+}
+
 fn describe_topology_workspace(
     phase: MemoryPhase,
     topology: &TextExecutionTopology,
@@ -250,7 +260,7 @@ fn describe_topology_workspace(
         .filter(|_| !phase.encodes_context());
     let canvas = iteration.map_or(0, |iteration| iteration.query_rows);
     let query = query.max(canvas);
-    let positions = add(positions, canvas)?;
+    let positions = add(positions, additional_canvas_keys(phase, canvas))?;
     if topology.hidden_size == 0
         || topology.vocabulary_size == 0
         || topology.output_invocations == 0
@@ -1193,7 +1203,7 @@ pub(crate) fn workspace(
     if let Some(full) = facts.and_then(|m| m.full_key_tiles).filter(|full| {
         full.key_blocks.is_some() && query > 0 && query.max(canvas) <= full.max_key_positions
     }) {
-        let boundary = full.max_key_positions - canvas;
+        let boundary = full.max_key_positions - additional_canvas_keys(phase, canvas);
         if positions > boundary {
             let at_boundary = peak_at(boundary)?;
             return Ok(MemoryBytes {
