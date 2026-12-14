@@ -1534,6 +1534,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
             .as_mut()
             .unwrap();
         topology.token_attention = Some(crate::execution_topology::TokenAttentionFlow {
+            shared_head_visibility: false,
             embedding: "token-table".into(),
             element: dtype,
         });
@@ -1601,30 +1602,48 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         prefill_workspace(&selected, None, 32),
         prefill_workspace(&chunked, None, 32)
     );
-    let observed = estimate_generation_memory(&chunked).unwrap().domains[0]
-        .generation_peak
-        .upper_bytes;
-    let peak = (16..=96)
-        .step_by(16)
-        .map(|end| (end, 16))
-        .chain([(97, 1)])
-        .map(|(end, rows)| {
-            phase(
-                &chunked.domains[0],
-                &chunked,
-                MemoryPhase::Prefill,
-                end,
-                rows,
-            )
-            .unwrap()
-            .total
-            .upper_bytes
-            .unwrap()
-        })
-        .max();
-    let last_full = phase(&chunked.domains[0], &chunked, MemoryPhase::Prefill, 96, 16).unwrap();
-    assert!(peak > last_full.total.upper_bytes);
-    assert_eq!(observed, peak);
+    for (mut chunked, dtype) in [
+        (chunked, None),
+        (selected.clone(), Some(TensorDtype::F32)),
+        (selected, Some(TensorDtype::Bf16)),
+    ] {
+        let topology = chunked.domains[0].executions[0]
+            .execution_topology
+            .as_mut()
+            .unwrap();
+        topology.token_attention = Some(crate::execution_topology::TokenAttentionFlow {
+            shared_head_visibility: true,
+            embedding: "token-table".into(),
+            element: dtype.clone(),
+        });
+        let observed = estimate_generation_memory(&chunked).unwrap().domains[0]
+            .generation_peak
+            .upper_bytes;
+        let peak = (16..=96)
+            .step_by(16)
+            .map(|end| (end, 16))
+            .chain([(97, 1)])
+            .map(|(end, rows)| {
+                phase(
+                    &chunked.domains[0],
+                    &chunked,
+                    MemoryPhase::Prefill,
+                    end,
+                    rows,
+                )
+                .unwrap()
+                .total
+                .upper_bytes
+                .unwrap()
+            })
+            .max();
+        if dtype.is_none() {
+            let last_full =
+                phase(&chunked.domains[0], &chunked, MemoryPhase::Prefill, 96, 16).unwrap();
+            assert!(peak > last_full.total.upper_bytes);
+        }
+        assert_eq!(observed, peak);
+    }
     let mut lazy = e.clone();
     lazy.input_score_attention_mechanism
         .as_mut()

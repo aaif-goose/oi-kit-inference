@@ -346,6 +346,10 @@ pub struct IterativeWorkspaceTopology {
 /// the lookup owner and selection resolves its physical operand representation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenAttentionFlow {
+    /// Plain-token visibility has one physical head. Windowed attention takes
+    /// a suffix view of this same backing before the native head broadcast.
+    #[serde(default)]
+    pub shared_head_visibility: bool,
     /// Canonical vocabulary parameter used by token ingress.
     pub embedding: String,
     /// Uniform selected Q/K/V dtype, absent until the complete flow is proven.

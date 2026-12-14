@@ -92,6 +92,7 @@ pub(crate) fn text(config: &FamilyConfig) -> Result<TextExecutionTopology, Error
         selected_parameter_promotion_bytes: None,
         selected_parameter_promotion_payloads: Default::default(),
         token_attention: Some(TokenAttentionFlow {
+            shared_head_visibility: true,
             // Token scaling preserves lookup precision. Every block restores
             // that residual dtype before the next normalized Q/K/V projection.
             embedding: pinned.embedding().weight.id.as_str().into(),
