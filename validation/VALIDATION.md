@@ -493,6 +493,8 @@ family, format, quantization, workload, Ring eligibility and cross-format
 `gguf-target` dependency against its dispatch even on ordinary runs.
 Admission-only recipes cannot certify execution.
 
+Ordinary distributed-enabled MLX loads also query the current Ring rank.
+Changes to the shared Ring helper therefore select the entire catalog.
 After the ordinary cases, MLX CPU runs each selected `ring-loopback` case
 serially on two local processes. These include three Flash Next DFlash2
 GGUF cases and six VoiceChat facade cases. The runner records their logs
