@@ -1704,6 +1704,7 @@ fn iterative_forecast_includes_whole_canvas_after_zero_cache_growth() {
     let mut topology = generic_topology();
     topology.iterative = Some(IterativeWorkspaceTopology {
         uses_retained_layer_windows: false,
+        context_returns_hidden_states: false,
         query_rows: 16,
         conditioning: Vec::new(),
         intermediate_size: 64,
@@ -1729,6 +1730,47 @@ fn iterative_forecast_includes_whole_canvas_after_zero_cache_growth() {
             MemoryPhase::Prefill => assert_eq!(phase.workspace, wider.workspace),
             MemoryPhase::Decode => {
                 assert!(wider.workspace.upper_bytes > phase.workspace.upper_bytes)
+            }
+            _ => {}
+        }
+    }
+    // Context-only hidden output is independent of the model vocabulary,
+    // while generation still reads and processes every canvas score row.
+    let mut hidden = request.clone();
+    let topology = hidden.domains[0].executions[0]
+        .execution_topology
+        .as_mut()
+        .unwrap();
+    topology
+        .iterative
+        .as_mut()
+        .unwrap()
+        .context_returns_hidden_states = true;
+    let hidden_phases = estimate_generation_memory(&hidden)
+        .unwrap()
+        .domains
+        .remove(0)
+        .phases;
+    let topology = hidden.domains[0].executions[0]
+        .execution_topology
+        .as_mut()
+        .unwrap();
+    topology.vocabulary_size *= 2;
+    topology.output.output = topology.vocabulary_size;
+    let larger = estimate_generation_memory(&hidden)
+        .unwrap()
+        .domains
+        .remove(0)
+        .phases;
+    for ((original, hidden), larger) in phases.iter().zip(hidden_phases).zip(larger) {
+        match original.phase {
+            MemoryPhase::Prefill => {
+                assert!(hidden.workspace.upper_bytes < original.workspace.upper_bytes);
+                assert_eq!(larger.workspace, hidden.workspace);
+            }
+            MemoryPhase::Decode => {
+                assert_eq!(hidden.workspace, original.workspace);
+                assert!(larger.workspace.upper_bytes > hidden.workspace.upper_bytes);
             }
             _ => {}
         }

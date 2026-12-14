@@ -1052,45 +1052,61 @@ fn describe_topology_workspace(
         )?;
     }
     schedule.global_allocation("attention-scratch", attention_scratch, global.clone())?;
-    let logits_rows = mul(
-        mul(request.batch_size, topology.output_invocations)?,
-        if topology.iterative.is_some() || execution.logits == LogitsWorkspace::EveryPosition {
-            query
-        } else {
-            1
-        },
-    )?;
+    let hidden_state_output = phase.encodes_context()
+        && topology
+            .iterative
+            .as_ref()
+            .is_some_and(|t| t.context_returns_hidden_states);
+    let logits_rows = if hidden_state_output {
+        0
+    } else {
+        mul(
+            mul(request.batch_size, topology.output_invocations)?,
+            if topology.iterative.is_some() || execution.logits == LogitsWorkspace::EveryPosition {
+                query
+            } else {
+                1
+            },
+        )?
+    };
+    let normalized_rows = if hidden_state_output {
+        rows
+    } else {
+        logits_rows
+    };
     schedule.allocation(
         "final-normalization",
         MemoryBytes::estimated(
-            product(&[logits_rows, topology.hidden_size, scalar_bytes])?,
-            product(&[logits_rows, topology.hidden_size, upper_scalar])?,
-            "final normalization follows the selected final-row or every-row output contract",
+            product(&[normalized_rows, topology.hidden_size, scalar_bytes])?,
+            product(&[normalized_rows, topology.hidden_size, upper_scalar])?,
+            "normalization of the returned hidden states or selected readout rows",
         ),
         global.clone(),
     )?;
-    let logits = output_bytes(&projection(&topology.output, logits_rows, scalar))?;
-    schedule.allocation(
-        "logits-projection",
-        MemoryBytes::estimated(
-            logits,
-            product(&[logits_rows, topology.output.output, upper_scalar])?,
-            "selected vocabulary projection rows and possible arithmetic promotion",
-        ),
-        global.clone(),
-    )?;
-    if topology.output_softcap {
+    if logits_rows > 0 {
+        let logits = output_bytes(&projection(&topology.output, logits_rows, scalar))?;
         schedule.allocation(
-            "output-softcap",
+            "logits-projection",
             MemoryBytes::estimated(
-                0,
-                product(&[logits_rows, topology.vocabulary_size, upper_scalar, 3])?,
-                "output softcap divide, tanh and multiply invocation envelope",
+                logits,
+                product(&[logits_rows, topology.output.output, upper_scalar])?,
+                "selected vocabulary projection rows and possible arithmetic promotion",
             ),
             global.clone(),
         )?;
+        if topology.output_softcap {
+            schedule.allocation(
+                "output-softcap",
+                MemoryBytes::estimated(
+                    0,
+                    product(&[logits_rows, topology.vocabulary_size, upper_scalar, 3])?,
+                    "output softcap divide, tanh and multiply invocation envelope",
+                ),
+                global.clone(),
+            )?;
+        }
+        schedule.allocation("sampling", MemoryBytes::estimated(0, product(&[logits_rows, topology.vocabulary_size, 4])?, "legacy portable float32 probability allowance; native sampling scratch is covered by backend overhead calibration"), global.clone())?;
     }
-    schedule.allocation("sampling", MemoryBytes::estimated(0, product(&[logits_rows, topology.vocabulary_size, 4])?, "legacy portable float32 probability allowance; native sampling scratch is covered by backend overhead calibration"), global.clone())?;
     let (credit, projection_scratch, projection_details) =
         crate::projection_memory::refine(topology, phase, rows, logits_rows)?;
     if !projection_details.is_empty() {

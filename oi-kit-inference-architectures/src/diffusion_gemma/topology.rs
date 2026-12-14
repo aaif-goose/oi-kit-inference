@@ -72,6 +72,7 @@ pub(crate) fn text(config: &FamilyConfig) -> Result<TextExecutionTopology, Error
         eager_layer_workspace: false,
         iterative: Some(IterativeWorkspaceTopology {
             uses_retained_layer_windows: true,
+            context_returns_hidden_states: true,
             query_rows: u64::from(config.canvas_length.get()),
             intermediate_size: conditioning.product.gate.output as u64,
             conditioning: conditioning
