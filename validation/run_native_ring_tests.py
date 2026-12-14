@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 
+from generated_checkpoints.outputs import check_outputs
 from generated_checkpoints.supervision import Supervisor
 
 
@@ -59,10 +60,12 @@ def select_tests(executable: str, shard: int, shards: int, filters: list[str], *
 def invalidate_results(directory: Path | None, executable: str | None) -> None:
     if directory:
         directory.mkdir(parents=True, exist_ok=True)
-        for name in ("selected.json", "results.json"):
-            path = directory / name
-            if executable and path.exists() and path.samefile(executable):
-                raise ValueError(f"{path} aliases the test executable")
+        reports = [directory / name for name in ("selected.json", "results.json")]
+        # Discovery can only narrow RING_TESTS. Validate every possible batch
+        # destination together before removing even the first old report.
+        logs = [directory / f"{start:04d}.log" for start in range(len(RING_TESTS))]
+        check_outputs([Path(executable)] if executable else [], [*reports, *logs])
+        for path in reports:
             path.unlink(missing_ok=True)
 
 
