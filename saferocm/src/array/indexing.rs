@@ -606,6 +606,9 @@ impl IndexStatus {
     /// A masked scatter's mask had a different number of true positions
     /// than the source has rows.
     pub const MASK_COUNT: u32 = 4;
+    /// A block-FP8 activation block held a value that is not finite (see
+    /// [`Array::round_block_fp8_rows`]).
+    pub const NON_FINITE: u32 = 8;
 
     /// A cleared status on `stream`'s device.
     pub fn new(stream: &Stream) -> Result<Self> {
@@ -869,7 +872,7 @@ fn push_input(args: &mut KernelArgs, array: &Array) -> Result<()> {
     Ok(())
 }
 
-fn push_status(args: &mut KernelArgs, status: Option<&IndexStatus>) -> Result<()> {
+pub(super) fn push_status(args: &mut KernelArgs, status: Option<&IndexStatus>) -> Result<()> {
     match status {
         Some(status) => push_operand(args, &status.word),
         None => {
@@ -882,7 +885,7 @@ fn push_status(args: &mut KernelArgs, status: Option<&IndexStatus>) -> Result<()
 /// Checks the status word's device and that no operand of the kernel that
 /// sets its flags shares bytes with it: the kernel updates the word
 /// atomically while reading or writing the operands.
-fn check_status(
+pub(super) fn check_status(
     op: &'static str,
     stream: &Stream,
     status: Option<&IndexStatus>,

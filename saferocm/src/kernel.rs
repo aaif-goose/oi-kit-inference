@@ -292,6 +292,8 @@ fn decode_cached(file: Vec<u8>) -> Option<Vec<u8>> {
 impl KernelCompiler {
     /// A compiler with an on-disk cache in `dir`, or memory-only for `None`.
     pub fn new(dir: Option<PathBuf>) -> Self {
+        // No option flushes F32 subnormals: the E4M3 decode of block-FP8
+        // kernels forms subnormal floats for exponent-0 codes.
         let options: Vec<String> = vec!["-O3".into(), "-std=c++17".into()];
         let mut hasher = Sha256::new();
         for option in &options {
