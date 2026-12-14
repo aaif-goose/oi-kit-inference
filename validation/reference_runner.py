@@ -131,7 +131,7 @@ def dtype_from_name(torch, name: str):
 
 
 def loader_name(model_type: str) -> str:
-    if model_type in ("qwen3_vl", "qwen3_vl_moe"):
+    if model_type in ("qwen3_vl", "qwen3_vl_moe", "muse_glimmer"):
         return "AutoModelForImageTextToText"
     return "AutoModelForCausalLM"
 

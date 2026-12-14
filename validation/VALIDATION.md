@@ -605,10 +605,11 @@ python validation/reference_runner.py --probe "$SCORES/native.json" \
 [Compare the score exports](#compare-checkpoint-scores) using the case's tolerance profile in the manifest.
 The pilot checks the inspected outer model type and reference configuration
 against the manifest. The reference runner uses the outer configuration to select
-`AutoModelForImageTextToText` for Qwen3-VL and `AutoModelForCausalLM` for
-text-only families. A Qwen3-VL run through this interface validates only the
-text decoder; image and video inputs still need a modality-specific probe and
-reference path. Other multimodal and realtime families likewise need their
+`AutoModelForImageTextToText` for Qwen3-VL and Muse Glimmer. The causal
+loader extracts the corresponding dense or MoE text configuration for Qwen3.5.
+The report records the declared and loaded types separately. These runs
+validate only the text decoder. Image and video inputs still need a
+modality-specific probe and reference path. Other multimodal and realtime families likewise need their
 modality-specific reference runners.
 
 ## Hugging Face CUDA pilot
