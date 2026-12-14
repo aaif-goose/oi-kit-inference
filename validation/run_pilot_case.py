@@ -22,6 +22,7 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", required=True)
+    parser.add_argument("--run-id", help="identifier echoed in the summary for the calling matrix")
     parser.add_argument("--prompt-id", default="short_ascii")
     parser.add_argument(
         "--manifest", type=pathlib.Path, default=SCRIPT_DIR / "models.yaml"
@@ -207,6 +208,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     summary = {
         "schema_version": 1,
         "kind": "cuda_checkpoint_pilot",
+        "run_id": args.run_id,
         "status": "running",
         "started_at": utc_now(),
         "case": args.case,

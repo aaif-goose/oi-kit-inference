@@ -9,6 +9,7 @@ import pathlib
 import subprocess
 import sys
 import traceback
+import uuid
 from datetime import datetime, timezone
 from typing import Optional, Sequence
 
@@ -37,8 +38,14 @@ def prompt_ids(manifest: dict, selected: list[str] | None) -> list[str]:
         prompt["id"]
         for prompt in manifest["input_sets"]["text_correctness"]["prompts"]
     ]
+    if not available or any(not isinstance(item, str) or not item.strip() for item in available):
+        raise ValueError("the matrix needs nonempty prompt IDs")
+    if len(available) != len(set(available)):
+        raise ValueError("manifest prompt IDs must be unique")
     if selected is None:
         return available
+    if not selected:
+        raise ValueError("at least one prompt must be selected")
     unknown = sorted(set(selected) - set(available))
     if unknown:
         raise ValueError("unknown prompt ids: " + ", ".join(unknown))
@@ -59,10 +66,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = parse_args(argv)
     manifest = yaml.safe_load(args.manifest.read_text())
-    selected = prompt_ids(manifest, args.prompt_ids)
+    try:
+        selected = prompt_ids(manifest, args.prompt_ids)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
     summary_path = args.output_root / "prompt-matrix-summary.json"
     if summary_path.exists() and not args.overwrite:
-        raise ValueError("refusing to replace {}; pass --overwrite".format(summary_path))
+        print(f"refusing to replace {summary_path} without --overwrite", file=sys.stderr)
+        return 2
     summary = {
         "schema_version": 1,
         "kind": "cuda_checkpoint_prompt_matrix",
@@ -77,11 +89,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     any_failure = False
     for prompt_id in selected:
         prompt_root = args.output_root / "prompts" / prompt_id
+        run_id = uuid.uuid4().hex
         command = [
             sys.executable,
             str(SCRIPT_DIR / "run_pilot_case.py"),
             "--case",
             args.case,
+            "--run-id",
+            run_id,
             "--prompt-id",
             prompt_id,
             "--manifest",
@@ -95,12 +110,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.overwrite:
             command.append("--overwrite")
         pilot_path = prompt_root / args.case / "pilot-summary.json"
+        return_code = None
         try:
-            completed = subprocess.run(command, check=False)
+            return_code = subprocess.run(command, check=False).returncode
             pilot = json.loads(pilot_path.read_text())
+            if (pilot.get("run_id") != run_id or pilot.get("case") != args.case
+                    or pilot.get("pilot_scope", {}).get("correctness_inputs")
+                    != ["text_correctness." + prompt_id]):
+                raise ValueError("pilot summary does not belong to this invocation")
             comparison = pilot.get("evidence", {}).get("comparison")
+            if (return_code, pilot.get("status")) not in (
+                (0, "passed"), (1, "correctness_failed"), (2, "error")
+            ):
+                raise ValueError("pilot exit code and final status are inconsistent")
+            if return_code != 2 and (
+                not isinstance(comparison, dict)
+                or comparison.get("kind") != "checkpoint_parity"
+                or comparison.get("passed") is not (return_code == 0)
+            ):
+                raise ValueError("pilot comparison is missing or inconsistent")
             prompt_summary = {
-                "return_code": completed.returncode,
+                "return_code": return_code,
                 "status": pilot["status"],
                 "token_count": pilot.get("evidence", {})
                 .get("oi_kit_inference_correctness", {})
@@ -113,6 +143,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             any_failure |= pilot["status"] == "correctness_failed"
         except Exception as error:
             prompt_summary = {
+                "return_code": return_code,
                 "status": "error",
                 "error": {
                     "type": type(error).__name__,
