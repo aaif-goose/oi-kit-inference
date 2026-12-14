@@ -1410,6 +1410,9 @@ pub struct NativeWorkspaceEstimate {
 
 /// Observations needed for forecasts without submitting or synchronizing work.
 pub trait NativeExecutionMemory<B: crate::BackendProvider> {
+    /// The native refinement calibration includes the iterative topology's
+    /// score, feedback and sampling work for the same canvas and vocabulary.
+    const REFINEMENT_COVERS_ITERATIVE_SCORES: bool = false;
     /// Native storage envelope for a vocabulary entry in one refinement invocation.
     fn refinement_workspace() -> NativeWorkspaceEstimate;
     /// Native storage envelope for a vocabulary entry in one speculative sampling invocation.

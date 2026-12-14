@@ -10,6 +10,11 @@ pub struct RefinementMemoryPlan {
     pub vocabulary_size: std::num::NonZeroU32,
     /// Native live score, feedback, noise and processing storage per position/entry.
     pub bytes_per_vocabulary_entry: MemoryBytes,
+    /// Portion of the per-entry upper bound covering the same score, feedback
+    /// and sampling storage as the iterative topology. Unattributed or
+    /// independent working storage (including host transitions) stays additive.
+    #[serde(default)]
+    pub shared_score_bytes_per_entry: u64,
     /// Retained preceding token canvases used by entropy stability checks.
     pub stability_history: u32,
 }
@@ -38,6 +43,16 @@ fn estimate_refinement_inner(
     continuation: Option<&ContinuationMemoryPlan>,
 ) -> Result<GenerationMemoryEstimate, CapabilityError> {
     plan.bytes_per_vocabulary_entry.validate()?;
+    if plan
+        .bytes_per_vocabulary_entry
+        .upper_bytes
+        .is_some_and(|upper| plan.shared_score_bytes_per_entry > upper)
+    {
+        return Err(CapabilityError::InvalidConfiguration {
+            field: "shared_score_bytes_per_entry",
+            detail: "shared score storage exceeds the full per-entry allowance".into(),
+        });
+    }
     let mut estimate = match continuation {
         Some(native) => estimate_continuation_memory(request, native)?,
         None => estimate_generation_memory(request)?,
@@ -67,12 +82,19 @@ fn estimate_refinement_inner(
         checked_mul(canvas, u64::from(plan.vocabulary_size.get()))?,
         request.batch_size,
     )?;
-    let numerical = MemoryBytes {
-        lower_bytes: 0,
-        upper_bytes: plan.bytes_per_vocabulary_entry.upper_bytes.map(|n| checked_mul(n, numerical_entries)).transpose()?,
-        kind: oi_kit_inference_core::ObservationKind::Estimated,
-        detail: "complete refinement position scores, feedback, noise and processing envelope; independent of shortened output allowance".into(),
+    let numerical_storage = |covered: u64| -> Result<MemoryBytes, CapabilityError> {
+        let detail =
+            "full-canvas refinement numerical storage beyond the shared iterative score allowance";
+        match plan.bytes_per_vocabulary_entry.upper_bytes {
+            Some(per_entry) => Ok(MemoryBytes::estimated(
+                0,
+                checked_mul(per_entry - covered, numerical_entries)?,
+                detail,
+            )),
+            None => Ok(MemoryBytes::unknown(detail)),
+        }
     };
+    let numerical = numerical_storage(0)?;
     // Canvas tokens, selected-token retention, validity and confidence coordinates.
     let canvas_storage = MemoryBytes::estimated(
         0,
@@ -114,10 +136,25 @@ fn estimate_refinement_inner(
         refinement.persistent_state = continuation
             .filter(|_| !pool.executions.is_empty())
             .map_or(canonical, |n| n.peak_state.clone());
+        // The iterative score allocation spans the entire target evaluation.
+        // Match one unambiguous owner and its whole canvas before crediting it.
+        let covered = match selected.executions.as_slice() {
+            [target] => target
+                .execution_topology
+                .as_ref()
+                .filter(|t| t.vocabulary_size == u64::from(plan.vocabulary_size.get()))
+                .and_then(|t| t.iterative.as_ref())
+                .filter(|iteration| iteration.query_rows == canvas)
+                .map(|iteration| iteration.score_bytes_per_entry())
+                .transpose()?
+                .unwrap_or(0)
+                .min(plan.shared_score_bytes_per_entry),
+            _ => 0,
+        };
         refinement.workspace = refinement
             .workspace
             .add(&transient)?
-            .add(&numerical)?
+            .add(&numerical_storage(covered)?)?
             .add(&canvas_storage)?;
         refinement.total = phase_total(&refinement)?;
         let mut commit = phase(

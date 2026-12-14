@@ -91,6 +91,11 @@ where
         }
         let model = session.resources().model.as_ref();
         let mut workspace = N::refinement_workspace();
+        let shared_score_bytes_per_entry = if N::REFINEMENT_COVERS_ITERATIVE_SCORES {
+            workspace.upper
+        } else {
+            0
+        };
         if session.native().supports_host_refinement() {
             // Full host readback, retained rows, confidence, draws and the next score
             // matrix are simultaneously live during the portable refinement transition.
@@ -104,6 +109,7 @@ where
                 vocabulary_size: geometry.vocabulary_size,
                 stability_history: policy.unwrap_or_default().stability_history_length(),
                 bytes_per_vocabulary_entry: workspace_bytes(workspace),
+                shared_score_bytes_per_entry,
             }
         }))
     }

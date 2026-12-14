@@ -298,6 +298,7 @@ fn shortened_refinement_keeps_full_canvas_and_causal_prefix_separate() {
     let mut request = request(MemoryDomain::Unified);
     request.max_output_tokens = Some(1);
     let plan = RefinementMemoryPlan {
+        shared_score_bytes_per_entry: 0,
         canvas_positions: std::num::NonZeroU32::new(32).unwrap(),
         vocabulary_size: std::num::NonZeroU32::new(128).unwrap(),
         stability_history: 0,
@@ -370,6 +371,7 @@ fn shortened_refinement_keeps_full_canvas_and_causal_prefix_separate() {
 fn queued_mode_forecasts_cover_all_handoffs_without_replaying_prefill_or_residency() {
     use oi_kit_inference_core::decoding::{DecodingMode, DecodingState, SpeculationOptionsRequest};
     let refinement = RefinementMemoryPlan {
+        shared_score_bytes_per_entry: 0,
         canvas_positions: std::num::NonZeroU32::new(32).unwrap(),
         vocabulary_size: std::num::NonZeroU32::new(128).unwrap(),
         bytes_per_vocabulary_entry: MemoryBytes::estimated(0, 64, "numerical fixture"),
@@ -1674,6 +1676,7 @@ fn queued_block_append_forecast_keeps_checkpoint_copies_with_zero_output() {
         settlement_input_tokens: 32,
         speculative: vec![],
         refinement: vec![RefinementMemoryPlan {
+            shared_score_bytes_per_entry: 0,
             canvas_positions: std::num::NonZeroU32::new(32).unwrap(),
             vocabulary_size: std::num::NonZeroU32::new(128).unwrap(),
             stability_history: 0,
