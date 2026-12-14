@@ -116,6 +116,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference/src/api/metadata.rs",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference/src/api/realtime/",
       "all": true
     },

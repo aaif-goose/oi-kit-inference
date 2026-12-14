@@ -1862,7 +1862,12 @@ impl Gemma4ProcessorPlan {
         image: Option<&[u8]>,
         video: Option<&[u8]>,
     ) -> Result<Option<Self>, ProcessorPlanError> {
-        let model: Gemma4ModelSource = serde_json::from_slice(model)?;
+        let mut model: Gemma4ModelSource = serde_json::from_slice(model)?;
+        crate::gemma4::family::complete_unified_geometry(
+            model.vision_config.as_mut(),
+            model.audio_config.as_mut(),
+        )
+        .map_err(invalid)?;
         let vision_source = model
             .vision_config
             .as_ref()

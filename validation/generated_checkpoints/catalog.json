@@ -9579,6 +9579,7 @@
       "quantization": "BF16",
       "recipe": "gemma4-unified-media-mlx-bf16",
       "tags": [
+        "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -9845,6 +9846,7 @@
       "quantization": "BF16",
       "recipe": "gemma4-unified-media-mlx-base-bf16",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -9869,6 +9871,7 @@
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-unified-media-mlx-base-affine4",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -9893,6 +9896,7 @@
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-unified-media-mlx-base-affine5",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -9917,6 +9921,7 @@
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-unified-media-mlx-base-affine6",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -9941,6 +9946,7 @@
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-unified-media-mlx-base-affine8",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10241,6 +10247,7 @@
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-26b-a4b-media-mlx-base-affine4",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10265,6 +10272,7 @@
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-26b-a4b-media-mlx-base-affine5",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10289,6 +10297,7 @@
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-26b-a4b-media-mlx-base-affine6",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10313,6 +10322,7 @@
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-26b-a4b-media-mlx-base-affine8",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -11098,6 +11108,7 @@
       "quantization": "MXFP4",
       "recipe": "gemma4-unified-media-mlx-base-mxfp4",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -11146,6 +11157,7 @@
       "quantization": "MXFP4",
       "recipe": "gemma4-26b-a4b-media-mlx-base-mxfp4",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -20020,6 +20032,7 @@
       "quantization": "MXFP8",
       "recipe": "gemma4-26b-a4b-media-mlx-base-mxfp8",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -20044,6 +20057,7 @@
       "quantization": "NVFP4",
       "recipe": "gemma4-26b-a4b-media-mlx-base-nvfp4",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -20140,6 +20154,7 @@
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-26b-a4b-media-mlx-qat-affine4",
       "tags": [
+        "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -20187,6 +20202,7 @@
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-26b-a4b-media-mlx-qat-affine5",
       "tags": [
+        "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -20211,6 +20227,7 @@
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-26b-a4b-media-mlx-qat-affine6",
       "tags": [
+        "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -20235,6 +20252,7 @@
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-26b-a4b-media-mlx-qat-affine8",
       "tags": [
+        "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -20259,6 +20277,7 @@
       "quantization": "MXFP4",
       "recipe": "gemma4-26b-a4b-media-mlx-qat-mxfp4",
       "tags": [
+        "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -20283,6 +20302,7 @@
       "quantization": "MXFP8",
       "recipe": "gemma4-26b-a4b-media-mlx-qat-mxfp8",
       "tags": [
+        "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -20307,6 +20327,7 @@
       "quantization": "NVFP4",
       "recipe": "gemma4-26b-a4b-media-mlx-qat-nvfp4",
       "tags": [
+        "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21153,6 +21174,7 @@
       "quantization": "MXFP8",
       "recipe": "gemma4-unified-media-mlx-base-mxfp8",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21177,6 +21199,7 @@
       "quantization": "NVFP4",
       "recipe": "gemma4-unified-media-mlx-base-nvfp4",
       "tags": [
+        "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21273,6 +21296,8 @@
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-unified-media-mlx-qat-affine4",
       "tags": [
+        "gemma4-multiple-eos",
+        "gemma4-unified-derived-geometry",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -22041,6 +22066,8 @@
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-unified-media-mlx-qat-affine5",
       "tags": [
+        "gemma4-multiple-eos",
+        "gemma4-unified-derived-geometry",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -22065,6 +22092,8 @@
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-unified-media-mlx-qat-affine6",
       "tags": [
+        "gemma4-multiple-eos",
+        "gemma4-unified-derived-geometry",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -22089,6 +22118,8 @@
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-unified-media-mlx-qat-affine8",
       "tags": [
+        "gemma4-multiple-eos",
+        "gemma4-unified-derived-geometry",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -22113,6 +22144,8 @@
       "quantization": "MXFP4",
       "recipe": "gemma4-unified-media-mlx-qat-mxfp4",
       "tags": [
+        "gemma4-multiple-eos",
+        "gemma4-unified-derived-geometry",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -22137,6 +22170,8 @@
       "quantization": "MXFP8",
       "recipe": "gemma4-unified-media-mlx-qat-mxfp8",
       "tags": [
+        "gemma4-multiple-eos",
+        "gemma4-unified-derived-geometry",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -22161,6 +22196,8 @@
       "quantization": "NVFP4",
       "recipe": "gemma4-unified-media-mlx-qat-nvfp4",
       "tags": [
+        "gemma4-multiple-eos",
+        "gemma4-unified-derived-geometry",
         "gemma4-checkpoint",
         "image-video"
       ],

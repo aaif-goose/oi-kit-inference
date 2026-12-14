@@ -1016,6 +1016,30 @@ pub(super) fn gemma4_safetensors(
         Gemma4MediaProfile::DenseMlx { storage } => (storage, false),
         _ => (None, false),
     };
+    let g32 = storage.is_some_and(|format| format.has_biases() && format.group_size() == 32);
+    // The pinned base checkpoints have one EOS token. Instruction and QAT
+    // checkpoints also stop on two additional tokens in the compact vocabulary.
+    if mlx && (unified || moe) && (base || (qat && !g32) || (unified && storage.is_none())) {
+        config["eos_token_id"] = if base { json!(2) } else { json!([2, 55, 50]) };
+    }
+    if unified && mlx && (base || qat || storage.is_none()) {
+        config["text_config"]["vocab_size_per_layer_input"] = if qat { 0 } else { 64 }.into();
+        if qat {
+            config["text_config"]["max_position_embeddings"] = 256.into();
+            config["vision_config"]
+                .as_object_mut()
+                .unwrap()
+                .remove("model_patch_size");
+            if let Some(audio) = config
+                .get_mut("audio_config")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                for key in ["audio_samples_per_token", "hidden_size", "output_proj_dims"] {
+                    audio.remove(key);
+                }
+            }
+        }
+    }
     // Keep each published attention and MLP precision pair. The small variants
     // also include a shared K/V consumer for each attention mode.
     let ud_layers = ud.map(|bits| {
@@ -1062,7 +1086,6 @@ pub(super) fn gemma4_safetensors(
             })
             .collect::<Vec<_>>());
     }
-    let g32 = storage.is_some_and(|format| format.has_biases() && format.group_size() == 32);
     let affine_mlp = (qat && !g32)
         || (base
             && (!small_mlx
