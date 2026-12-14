@@ -48,6 +48,26 @@ use crate::{
     RocmContext, RocmTensor,
 };
 
+/// Live-buffer bounds of [`attention_with_window`] for memory forecasts, in
+/// the portable input-score model; queries are never tiled. Per score
+/// element: the composed path holds at most six score-sized F32 arrays at
+/// once (the softcap chain) and four bytes of Bool visibility. Per call, in
+/// units of queries or keys widened to F32 across all query heads: the
+/// composed path's F32 keys, values and queries, the grouped query copy and
+/// the F32 value product. The fused kernels, which use none of these
+/// copies, keep their F32 scratch within the same total. Attention over
+/// paged caches (the gathered decode context and blockwise scans) is a
+/// separate mechanism these bounds do not describe.
+pub(crate) const INPUT_SCORE_WORKSPACE:
+    oi_kit_inference_core::attention::InputScoreAttentionMechanism =
+    oi_kit_inference_core::attention::InputScoreAttentionMechanism {
+        score_tile_elements: u64::MAX,
+        max_query_rows: u64::MAX,
+        key_value_copies: 5,
+        score_bytes: 28,
+        full_key_tiles: None,
+    };
+
 /// Score modifications applied in order: softcap, mask, extra visibility,
 /// sinks.
 pub(crate) struct ScoreAdjustments<'a> {

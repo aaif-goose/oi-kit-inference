@@ -220,6 +220,12 @@ impl oi_kit_inference_core::preparation::NativePreparation for RocmPreparation {
         )
     }
 
+    fn input_score_attention_workspace(
+        &self,
+    ) -> Option<oi_kit_inference_core::attention::InputScoreAttentionMechanism> {
+        Some(crate::attention::INPUT_SCORE_WORKSPACE)
+    }
+
     /// Operations run eagerly on the session's stream, and a dropped
     /// temporary is reused by later allocations on that stream, so one
     /// layer's temporaries are released before the next layer's.
