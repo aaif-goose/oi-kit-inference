@@ -302,8 +302,12 @@ pub(super) fn published_text_gguf(root: &Path, recipe: &str) -> Result<Option<Fi
     let qwen = recipe.starts_with("qwen3-unsloth-");
     let layouts = if qwen {
         &QWEN_GGUF_LAYOUTS
-    } else {
+    } else if recipe.starts_with("gpt-oss-unsloth-gguf-")
+        || recipe.starts_with("phi4-unsloth-gguf-")
+    {
         &TEXT_GGUF_LAYOUTS
+    } else {
+        return Ok(None);
     }
     .as_ref()
     .map_err(|error| anyhow::anyhow!("{error}"))?;

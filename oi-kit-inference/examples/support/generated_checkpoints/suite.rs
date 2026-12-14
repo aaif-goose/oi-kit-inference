@@ -1757,7 +1757,9 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         return multimodal::qwen3_vl_gguf(scratch.path(), moe, None, GgmlType::Q8_0);
     }
     #[cfg(feature = "image")]
-    if let Some(encoding) = qwen35_gguf::encoding(recipe) {
+    if recipe.starts_with("qwen35-ggml-org-") || recipe.starts_with("qwen35-unsloth-") {
+        let encoding = qwen35_gguf::encoding(recipe)
+            .ok_or_else(|| anyhow::anyhow!("unknown Qwen3.5 GGUF layout {recipe}"))?;
         arguments.validate_case("qwen3_5", "gguf", encoding)?;
         return qwen35_gguf::exercise(scratch.path(), recipe);
     }
