@@ -417,10 +417,13 @@ pull request description suggesting review one commit at a time.
 
 ## Crates.io releases
 
-Use the maintainer release procedure in `doc/releasing.md`. Review each public
-crate against its own published baseline and explain each version bump in the
-release PR. Ordinary CI and the selected package archive build cover routine
-publication. Select extra compatibility checks for the specific change.
+Use the maintainer release procedure in `doc/releasing.md`. Every release
+requires both `cargo semver-checks` for each changed public library with a
+published baseline and an independent manual review of every public crate.
+Compare each crate with its own latest crates.io release. Document both
+reviews, coverage gaps and each version decision in the release PR.
+Run ordinary CI and the selected package archive build for routine publication.
+Select extra compatibility checks for the specific change.
 
 ## Documentation
 
