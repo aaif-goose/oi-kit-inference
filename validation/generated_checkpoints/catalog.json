@@ -6423,7 +6423,8 @@
       "lane": "candle-cpu",
       "tags": [
         "gemma4-checkpoint",
-        "gemma4-assistant"
+        "gemma4-assistant",
+        "gguf-target"
       ],
       "sources": [
         {
@@ -13243,7 +13244,8 @@
       "lane": "candle-cpu",
       "tags": [
         "inkling2-checkpoint",
-        "embedded-prediction"
+        "embedded-prediction",
+        "gguf-target"
       ],
       "sources": [
         {
@@ -13269,7 +13271,8 @@
       "lane": "candle-cpu",
       "tags": [
         "inkling2-checkpoint",
-        "embedded-prediction"
+        "embedded-prediction",
+        "gguf-target"
       ],
       "sources": [
         {
