@@ -1552,6 +1552,11 @@ including when its route coefficients are F32. A
 singleton tail or an unresolved execution path retains the general slot layout.
 After downstream evaluation the indexed sum retains its independent token-row
 result. Routing metadata, projected slots and partial window sums expire.
+With an affine F32 bank, the fused GELU reads two potentially copied halves
+of the paired projection and writes one contiguous down operand. The down
+projection consumes a reshape of that allocation. The activation envelope
+excludes full-bank scale and bias promotions inside native affine gathers.
+Those conversions can recur in every window and overlap during lazy evaluation.
 Other final bank outputs and routing selections can still supply views, so
 their backing remains in the retained set.
 The estimator releases the completed attention invocation's score/layout workspace separately

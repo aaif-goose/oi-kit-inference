@@ -1311,7 +1311,9 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
     );
     // The slot-indexed sum writes token rows. A one-row tail, a missing
     // selection, or decode still requires the general slot layout.
-    let prefill = |tokens, indexed: bool| {
+    let prefill = |tokens, indexed: bool, affine_middle: Option<u64>| {
+        use oi_kit_inference_checkpoint::{AffineQuantization, LinearFormat};
+        use oi_kit_inference_core::checkpoint::TensorDtype;
         let mut candidate = r.clone();
         let mut topology = topology.clone();
         let window = std::num::NonZeroU32::new(8).unwrap();
@@ -1319,7 +1321,11 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
             shared_head_visibility: false,
             ordered_token_experts: true,
             embedding: "token-table".into(),
-            element: Some(oi_kit_inference_core::checkpoint::TensorDtype::Bf16),
+            element: Some(if affine_middle.is_some() {
+                TensorDtype::F32
+            } else {
+                TensorDtype::Bf16
+            }),
             indexed_expert_reduction: indexed.then_some(
                 oi_kit_inference_core::admission::IndexedExpertReduction {
                     minimum_window: window,
@@ -1329,8 +1335,24 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
                 },
             ),
         });
-        if let FeedForwardTopology::Routed { selected, .. } = &mut topology.layers[0].feed_forward {
+        if let FeedForwardTopology::Routed {
+            selected,
+            projections,
+            intermediate_size,
+            ..
+        } = &mut topology.layers[0].feed_forward
+        {
             *selected = 8;
+            if let Some(middle) = affine_middle {
+                candidate.scalar_bytes = NonZeroU8::new(4).unwrap();
+                *intermediate_size = middle;
+                projections[0].output = middle * 2;
+                projections[1].input = middle;
+                for projection in projections {
+                    projection.format =
+                        LinearFormat::Affine(AffineQuantization::new(32, 4).unwrap());
+                }
+            }
         }
         candidate.domains[0].executions[0].execution_topology = Some(topology);
         phase(
@@ -1343,10 +1365,15 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
         .unwrap()
         .workspace
         .upper_bytes
+        .unwrap()
     };
-    assert!(prefill(8, true) < prefill(8, false));
-    assert!(prefill(16, true) < prefill(16, false));
-    assert_eq!(prefill(17, true), prefill(17, false));
+    assert!(prefill(8, true, None) < prefill(8, false, None));
+    assert!(prefill(16, true, None) < prefill(16, false, None));
+    assert_eq!(prefill(17, true, None), prefill(17, false, None));
+    // Widening a fused affine expert grows its activation once and reuses
+    // it for the down projection, even when two windows are pending.
+    let growth = |indexed| prefill(16, indexed, Some(128)) - prefill(16, indexed, Some(64));
+    assert!(growth(true) < growth(false));
     if let FeedForwardTopology::Routed { selected, .. } = &mut topology.layers[0].feed_forward {
         *selected = 9;
     }
