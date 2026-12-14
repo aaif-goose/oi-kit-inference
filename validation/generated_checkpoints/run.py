@@ -185,14 +185,17 @@ def main() -> int:
     if cases:
         executable = args.executable.resolve()
         placement = ["--backend", args.backend, "--device", args.device]
+        supervisor = Supervisor()
         try:
-            subprocess.run([executable, "--check-device", *placement], timeout=args.timeout, check=True)
+            supervisor.run([executable, "--check-device", *placement], timeout=args.timeout)
         except (subprocess.SubprocessError, OSError) as exc:
             parser.error(f"failed to open {args.backend} device {args.device}: {exc}")
         catalog_families = set(plan["catalog_families"])
-        registered_families = set(json.loads(subprocess.check_output(
-            [executable, "--list-families"], timeout=args.timeout,
-        )))
+        try:
+            listing = supervisor.run([executable, "--list-families"], timeout=args.timeout)
+            registered_families = set(json.loads(listing.stdout))
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            parser.error(f"failed to list registered families: {exc}")
         if unknown := sorted(catalog_families - registered_families):
             parser.error(f"catalog references unregistered families: {', '.join(unknown)}")
         missing_families = sorted(registered_families - catalog_families)
@@ -213,7 +216,6 @@ def main() -> int:
                 print(result["error"], flush=True)
                 print((args.results / result["log"]).read_text(errors="replace"), flush=True)
 
-        supervisor = Supervisor()
         with supervisor.listen():
             workers = ThreadPoolExecutor(max_workers=args.jobs)
             try:

@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import os
 import signal
 import subprocess
+import tempfile
 import time
 
 
@@ -42,6 +43,18 @@ class Supervisor:
             except ProcessLookupError:
                 pass
             process.wait()
+
+    def run(self, command, *, timeout, cwd=None, check=True):
+        # A file keeps stdout distinct from diagnostics without a full pipe
+        # blocking the launcher while we poll for cancellation.
+        with self.listen(), tempfile.TemporaryFile() as output:
+            with self.launch(command, cwd=cwd, stdout=output) as process:
+                status = self.wait(process, timeout)
+            output.seek(0)
+            result = subprocess.CompletedProcess(command, status, output.read().decode())
+        if check:
+            result.check_returncode()
+        return result
 
     def wait(self, process, timeout):
         deadline = time.monotonic() + timeout
