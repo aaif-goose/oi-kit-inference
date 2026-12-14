@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oi_kit_inference_core::{resources::*, CapabilityError, ObservationKind, Observed};
 use oi_kit_inference_nn::{
-    mechanism_memory::{LogicalValueKind, MechanismInvocation},
+    mechanism_memory::{element_bytes, LogicalValueKind, MechanismInvocation},
     AttentionArithmetic, TensorElementType,
 };
 
@@ -350,8 +350,17 @@ fn describe_topology_workspace(
     let rows = mul(request.batch_size, query)?;
     let mut schedule = Schedule::new(topology.missing.clone());
     let global = ResourceLifetime::Evaluation(id("request-evaluation"));
-    let embedding = product(&[rows, topology.hidden_size, scalar_bytes])?;
-    let embedding_upper = product(&[rows, topology.hidden_size, upper_scalar])?;
+    let operand_bytes = token_operand.map(element_bytes);
+    let embedding = product(&[
+        rows,
+        topology.hidden_size,
+        operand_bytes.unwrap_or(scalar_bytes),
+    ])?;
+    let embedding_upper = product(&[
+        rows,
+        topology.hidden_size,
+        operand_bytes.unwrap_or(upper_scalar),
+    ])?;
     schedule.allocation(
         "embedding-output",
         MemoryBytes::estimated(
@@ -553,6 +562,12 @@ fn describe_topology_workspace(
                 } else {
                     AttentionArithmetic::Fused
                 };
+                // The selected plain-token flow establishes Q/K/V representation.
+                // InputScores returns its value product in that type. Internal
+                // score arithmetic and unrelated feed-forward operators have
+                // independent workspace allowances.
+                let input_score_type =
+                    token_operand.filter(|_| arithmetic == AttentionArithmetic::InputScores);
                 let invocation = MechanismInvocation::Attention {
                     batch: request.batch_size,
                     query_heads: *query_heads,
@@ -561,7 +576,7 @@ fn describe_topology_workspace(
                     keys: positions,
                     key_width: *key_width,
                     value_width: *value_width,
-                    element: scalar,
+                    element: input_score_type.unwrap_or(scalar),
                     arithmetic,
                     softcap: *softcap,
                     sinks: *sinks,
@@ -571,7 +586,12 @@ fn describe_topology_workspace(
                     &mut schedule,
                     "attention-output",
                     payload,
-                    product(&[rows, *query_heads, *value_width, upper_scalar])?,
+                    product(&[
+                        rows,
+                        *query_heads,
+                        *value_width,
+                        input_score_type.map(element_bytes).unwrap_or(upper_scalar),
+                    ])?,
                 )?;
                 let qk_width = mul(add(*query_heads, *kv_heads)?, *key_width)?;
                 if *query_key_normalization {
@@ -579,7 +599,7 @@ fn describe_topology_workspace(
                         &mut schedule,
                         "query-key-normalization",
                         0,
-                        product(&[rows, qk_width, upper_scalar])?,
+                        product(&[rows, qk_width, operand_bytes.unwrap_or(upper_scalar)])?,
                     )?;
                 }
                 if *rotary {
@@ -587,7 +607,7 @@ fn describe_topology_workspace(
                         &mut schedule,
                         "rotary-outputs",
                         0,
-                        product(&[rows, qk_width, upper_scalar])?,
+                        product(&[rows, qk_width, operand_bytes.unwrap_or(upper_scalar)])?,
                     )?;
                 }
                 if *float32_attention && scalar_bytes < 4 {
@@ -619,7 +639,11 @@ fn describe_topology_workspace(
                             keys: positions,
                             arithmetic,
                         },
-                        if topology.selected_parameter_promotion_bytes.is_some() || !*input_scores {
+                        if let Some(dtype) = input_score_type {
+                            element_bytes(dtype)
+                        } else if topology.selected_parameter_promotion_bytes.is_some()
+                            || !*input_scores
+                        {
                             upper_scalar
                         } else {
                             scalar_bytes
