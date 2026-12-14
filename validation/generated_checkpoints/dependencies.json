@@ -23,7 +23,7 @@
       "all": true
     },
     {
-      "path": "oi-kit-inference-backend-mlx/src/backend/nn/attention/score_softmax.rs",
+      "prefix": "oi-kit-inference-backend-mlx/src/backend/nn/attention/",
       "all": true
     },
     {

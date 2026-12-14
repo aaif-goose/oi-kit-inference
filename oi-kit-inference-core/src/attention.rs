@@ -365,6 +365,11 @@ pub struct FullKeyAttentionTiles {
     pub shared_key_value_copies: u64,
     /// Largest number of unevaluated query tiles retained simultaneously.
     pub max_live_query_tiles: u64,
+    /// For tiled InputScores calls with more query rows than this bound, the
+    /// evaluated result has independent storage. This includes the key-block
+    /// path when declared. Single-tile views may retain their input backing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_output_above_rows: Option<NonZeroU32>,
     /// Whole-query output payloads retained, including final concatenation.
     pub retained_output_copies: u64,
     /// When the query tile count exceeds `max_live_query_tiles`, each batch,

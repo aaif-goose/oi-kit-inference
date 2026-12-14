@@ -1561,6 +1561,10 @@ companion costs up to one F32 array at its full bank shape. Known F32
 companions need no destination. Pending windows
 retain these allocations through evaluation, so casts from different banks
 can overlap until a downstream evaluation consumes them.
+A multi-tile attention join with independent output storage retains its inputs
+through the join itself. The next downstream evaluation releases those tile
+outputs and their backing. A single tile can still return a view, including
+a reduction over an accumulator. The final attention result has its own charge.
 Other final bank outputs and routing selections can still supply views, so
 their backing remains in the retained set.
 The estimator releases the completed attention invocation's score/layout workspace separately
