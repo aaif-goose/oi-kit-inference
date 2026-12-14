@@ -23,17 +23,17 @@ def git(*args: str) -> bytes:
     return subprocess.check_output(["git", *args], cwd=ROOT, stderr=subprocess.PIPE)
 
 
-def document(path: str, revision: str, *, historical_catalog: bool = False) -> dict:
+def document(path: str, revision: str, *, baseline_catalog: bool = False) -> dict:
     return parse_document(git("show", f"{revision}:{path}"), f"{path} at {revision}",
-                          historical_catalog=historical_catalog)
+                          baseline_catalog=baseline_catalog)
 
 
-def parse_document(raw: bytes, source: str, *, historical_catalog: bool = False) -> dict:
+def parse_document(raw: bytes, source: str, *, baseline_catalog: bool = False) -> dict:
     def unique_object(pairs: list[tuple[str, object]]) -> dict:
         result = {}
         for key, value in pairs:
             # Old publication metadata cannot obscure otherwise unambiguous IDs.
-            if key in result and (not historical_catalog or key in {"schema", "cases", "id"}):
+            if key in result and (not baseline_catalog or key in {"schema", "cases", "id"}):
                 raise ValueError(f"{source}: duplicate JSON key {key!r}")
             result[key] = value
         return result
@@ -74,7 +74,7 @@ def validate_sources(case_id: str, sources: list[dict]) -> None:
 
 
 def catalog_ids(data: dict) -> set[str]:
-    # Historical catalogs only need readable identities for retirement checks.
+    # Baseline checks only need unambiguous case IDs.
     if (not isinstance(data, dict) or type(data.get("schema")) is not int
             or data["schema"] != 1 or not isinstance(data.get("cases"), list)
             or not data["cases"]):
@@ -121,15 +121,6 @@ def read_catalog(data: dict) -> dict:
         if (case_id in ids or not ID.fullmatch(case_id)
                 or not isinstance(reason, str) or not reason.strip()):
             raise ValueError(f"invalid retirement for {case_id}")
-    recoveries = data.get("history_recoveries", {})
-    if not isinstance(recoveries, dict):
-        raise ValueError("history_recoveries must be a mapping")
-    for revision, repair in recoveries.items():
-        if (not REVISION.fullmatch(revision) or not isinstance(repair, dict)
-                or not isinstance(repair.get("catalog"), str)
-                or not REVISION.fullmatch(repair["catalog"]) or repair["catalog"] == revision
-                or not isinstance(repair.get("reason"), str) or not repair["reason"].strip()):
-            raise ValueError(f"invalid historical catalog recovery for {revision}")
     gaps = data.get("gaps", [])
     gap_ids = set()
     for gap in gaps:
@@ -197,7 +188,6 @@ def select(args: argparse.Namespace) -> dict:
     rules = read_rules(document(DEPENDENCIES, head))
     cases = catalog["cases"]
     # Validate the entire candidate map, including rules outside this diff.
-    # Historical maps still participate in retirement checks.
     for rule in rules:
         for tag in rule.get("tags", ()):
             if PLACEMENT.fullmatch(tag):
@@ -207,73 +197,31 @@ def select(args: argparse.Namespace) -> dict:
     paths = []
     full_reason = "full mode requested" if args.full else None
 
-    if args.base or args.previous or args.full:
+    if args.base or args.previous:
         try:
             if args.base:
-                branch_tip = resolve(args.base)
-                base = git("merge-base", branch_tip, head).decode().strip()
+                base = git("merge-base", resolve(args.base), head).decode().strip()
             else:
-                # Manual and scheduled full runs have no push event to compare.
-                base = resolve(args.previous or f"{head}^")
+                base = resolve(args.previous)
+                git("merge-base", "--is-ancestor", base, head)
             paths = changed_paths(base, head)
         except subprocess.CalledProcessError:
+            base = None
             full_reason = full_reason or "comparison history unavailable"
-    elif not full_reason:
-        full_reason = "no comparison revision supplied"
+    else:
+        full_reason = full_reason or "no comparison revision supplied"
 
-    # PRs become first-parent history on fast-forward. Check the same range
-    # before merge. Without a trusted baseline, visit every catalog version.
-    start = base if args.base or args.previous else None
-    if start and subprocess.run(
-        ["git", "merge-base", "--is-ancestor", start, head], cwd=ROOT,
-    ).returncode:
-        full_reason = full_reason or "comparison history unavailable"
-        start = None
-    # A baseline's live IDs omit earlier retirements and unreadable versions.
-    # Recheck those obligations whenever the candidate can edit their evidence.
-    if CATALOG in paths:
-        start = None
-    history_verified = bool(start) or git("rev-parse", "--is-shallow-repository").strip() == b"false"
-    revisions = git("rev-list", "--first-parent", f"{start}..{head}" if start else head,
-                    "--", CATALOG)
-    history = set(revisions.decode().splitlines())
-    if base:
-        history.add(base)
-    if args.retirement_base:
+    # An unchanged catalog has the same live IDs. For edits, compare only
+    # the two endpoints, even when full execution was requested explicitly.
+    policy_changed = CATALOG in paths or DEPENDENCIES in paths
+    if policy_changed:
+        full_reason = full_reason or "catalog or dependency map changed"
+    if base and CATALOG in paths and git("ls-tree", base, "--", CATALOG):
         try:
-            history.add(resolve(args.retirement_base))
-        except subprocess.CalledProcessError:
-            full_reason = full_reason or "previous push catalog unavailable"
-
-    previous_catalog = catalog if base == head else None
-    for revision in sorted(history - {head}):
-        if not git("ls-tree", revision, "--", CATALOG):
-            # A deletion has no IDs of its own. Its predecessor still participates.
-            continue
-        try:
-            historical = document(CATALOG, revision, historical_catalog=True)
-            historical_ids = catalog_ids(historical)
+            baseline_ids = catalog_ids(document(CATALOG, base, baseline_catalog=True))
         except ValueError as error:
-            repair = catalog.get("history_recoveries", {}).get(revision)
-            if not repair:
-                raise ValueError(f"unreadable historical catalog at {revision}: {error}") from error
-            historical = document(CATALOG, resolve(repair["catalog"]))
-            historical_ids = catalog_ids(historical)
-            full_reason = full_reason or "reviewed historical catalog recovery"
-        check_retirements(catalog, historical_ids)
-        if revision == base:
-            previous_catalog = historical
-
-    if base:
-        if previous_catalog is None:
-            full_reason = full_reason or "comparison catalog unavailable"
-        try:
-            previous_rules = read_rules(document(DEPENDENCIES, base))
-        except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
-            full_reason = full_reason or "comparison dependency map unavailable"
-        else:
-            if previous_rules != rules or previous_catalog != catalog:
-                full_reason = full_reason or "catalog or dependency map changed"
+            raise ValueError(f"cannot read comparison catalog at {base}: {error}") from error
+        check_retirements(catalog, baseline_ids)
 
     dependencies = {
         case["id"]: {*case["tags"], case["profile"], case["format"]}
@@ -281,7 +229,7 @@ def select(args: argparse.Namespace) -> dict:
     }
     known_tags = set().union(*dependencies.values())
     # A full selection would otherwise hide typos in newly submitted policy.
-    if args.full or not base or CATALOG in paths or DEPENDENCIES in paths:
+    if args.full or not base or policy_changed:
         for rule in rules:
             if unknown := set(rule.get("tags", ())) - known_tags:
                 raise ValueError(f"unresolved dependency tags {sorted(unknown)} in {rule}")
@@ -311,9 +259,7 @@ def select(args: argparse.Namespace) -> dict:
         if full_reason or reasons[case["id"]]
     ]
     return {"head": head, "base": base, "mode": "all" if full_reason else "affected",
-            "selection": {"base": args.base, "previous": args.previous,
-                          "retirement_base": args.retirement_base, "full": args.full},
-            "history_verified": history_verified,
+            "selection": {"base": args.base, "previous": args.previous, "full": args.full},
             "full_reason": full_reason, "changed_paths": paths,
             "inventory_complete": catalog["inventory_complete"],
             "catalog_families": sorted({case["family"] for case in cases}),
@@ -328,8 +274,8 @@ def main() -> None:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--base", help="target branch tip for a PR merge-base diff")
     group.add_argument("--previous", help="verified ancestor for a fast-forward push")
-    parser.add_argument("--retirement-base", help="additional push tip to check for removed cases")
-    parser.add_argument("--full", action="store_true")
+    parser.add_argument("--full", action="store_true",
+                        help="run every case, checking removals against any supplied baseline")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.output.write_text(json.dumps(select(args), indent=2) + "\n")

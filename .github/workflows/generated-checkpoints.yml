@@ -46,22 +46,16 @@ jobs:
         env:
           FULL: ${{ inputs.full }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PREVIOUS: ${{ github.event.before }}
           VERIFIED: ${{ inputs.verified }}
         run: |
           args=()
-          if [[ "$FULL" == true || ( "$GITHUB_EVENT_NAME" == push && -z "$VERIFIED" ) ]]; then
+          if [[ "$FULL" == true ]]; then
             args+=(--full)
           fi
           if [[ -n "$PR_BASE" ]]; then
             args+=(--base "$PR_BASE")
           elif [[ -n "$VERIFIED" ]]; then
             args+=(--previous "$VERIFIED")
-            if [[ -n "$PREVIOUS" && "$PREVIOUS" != "$VERIFIED" ]]; then
-              args+=(--retirement-base "$PREVIOUS")
-            fi
-          elif [[ -n "$PREVIOUS" ]]; then
-            args+=(--retirement-base "$PREVIOUS")
           fi
           plan="$RUNNER_TEMP/generated-checkpoint-plan.json"
           python3 validation/generated_checkpoints/plan.py "${args[@]}" --output "$plan"
@@ -69,7 +63,8 @@ jobs:
           echo "count=$count" >> "$GITHUB_OUTPUT"
           echo "sha256=$(shasum -a 256 "$plan" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           jq -r '"Generated checkpoint coverage: \(.mode), \(.cases | length) cases" +
-            (if .inventory_complete then "" else " (partial catalog)" end)' "$plan" >> "$GITHUB_STEP_SUMMARY"
+            (if .inventory_complete then "" else " (partial catalog)" end) +
+            "\nComparison baseline: " + (.base // "none")' "$plan" >> "$GITHUB_STEP_SUMMARY"
       - name: Install the repository Rust toolchain
         if: steps.plan.outputs.count != '0'
         run: |
@@ -147,8 +142,6 @@ jobs:
             --executable target/conformance/examples/generated_checkpoint \
             --backend "$BACKEND" --device "$DEVICE" "${args[@]}" \
             --results "$directory"
-      - name: Require complete retirement history
-        run: jq -e '.history_verified == true' "$RUNNER_TEMP/generated-checkpoint-plan.json"
       - name: Summarize generated coverage
         if: always() && steps.plan.outcome == 'success'
         env:

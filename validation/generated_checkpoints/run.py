@@ -79,11 +79,11 @@ def verify_plan(raw: bytes) -> dict:
     plan = parse_document(raw, "checkpoint plan")
     selection = plan.get("selection") if isinstance(plan, dict) else None
     if (not isinstance(selection, dict)
-            or selection.keys() != {"base", "previous", "retirement_base", "full"}
+            or selection.keys() != {"base", "previous", "full"}
             or type(selection["full"]) is not bool
             or (selection["base"] and selection["previous"])
             or any(selection[key] is not None and not isinstance(selection[key], str)
-                   for key in ("base", "previous", "retirement_base"))):
+                   for key in ("base", "previous"))):
         raise ValueError("invalid selection inputs, regenerate the checkpoint plan")
     expected = select(argparse.Namespace(head="HEAD", **selection))
     # Compare JSON types too. Python equality equates true and 1.
@@ -226,7 +226,7 @@ def main() -> int:
     temporary.write_text(json.dumps({
         "run_id": run_id, "plan_sha256": hashlib.sha256(raw).hexdigest(),
         "mode": "subset" if args.case else plan["mode"],
-        "history_verified": plan["history_verified"],
+        "base": plan["base"],
         "head": plan["head"], "inventory_complete": plan["inventory_complete"],
         "execution": {"backend": args.backend, "device": args.device},
         "missing_registry_families": missing_families,
