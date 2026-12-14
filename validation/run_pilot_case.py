@@ -211,7 +211,31 @@ def artifact_metrics(path: pathlib.Path) -> dict:
         "memory": report.get("memory"),
         "runtime": report.get("runtime"),
         "input": report.get("input"),
+        "decode_steps": len(report["output"]["fed_token_ids"]),
     }
+
+
+def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict, steps: int,
+                      *, probe: pathlib.Path | None = None) -> None:
+    report = json.loads(path.read_text())
+    inputs, output, runtime = report["input"], report["output"], report["runtime"]
+    if pathlib.Path(report["model"]["checkpoint_path"]).resolve() != model_dir.resolve():
+        raise ValueError(f"{path} used a different checkpoint")
+    if not inputs["token_ids"] or inputs["token_count"] != len(inputs["token_ids"]):
+        raise ValueError(f"{path} has inconsistent prompt tokens")
+    if len(output["fed_token_ids"]) != steps or len(output["greedy_token_ids"]) != steps + 1:
+        raise ValueError(f"{path} does not cover the requested {steps} decode steps")
+    if probe is None:
+        if inputs["prompt"] != prompt["text"] or inputs["add_special_tokens"] is not False:
+            raise ValueError("the exported prompt differs from the requested text")
+        if (runtime["cuda_feature"] is not True or runtime["device_type"] != "gpu"
+                or runtime["device_index"] != 0):
+            raise ValueError("the primary probe must run on CUDA device 0")
+        if output["fed_token_ids"] != output["greedy_token_ids"][:-1]:
+            raise ValueError("the probe did not follow its greedy continuation")
+    elif (runtime["device"] != "cuda:0" or report["kind"] != "transformers_checkpoint_reference"
+          or pathlib.Path(report["source_probe"]).resolve() != probe.resolve()):
+        raise ValueError("the reference did not replay this probe on CUDA device 0")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -260,6 +284,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         profile = text_profile(manifest, case, not args.skip_performance)
+        steps = profile["teacher_forced_decode_steps"]
+        # A pilot compares the last prefill row and cached continuation only.
+        summary["pilot_scope"].update({
+            "decode_steps": steps,
+            "prefill_positions": [-1],
+            "unverified_prefill_positions": [
+                i for i in profile.get("sampled_prefill_positions", []) if i != -1
+            ],
+            "unverified_cached_vs_full_recompute": profile.get("require_cached_vs_full_recompute", False),
+        })
         summary["host"]["gpu"] = gpu_inventory()
         if args.refresh_model and model_dir.exists():
             shutil.rmtree(model_dir)
@@ -279,6 +313,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         actual_prefix = output_dir / "correctness-oi-kit-inference"
         actual_json = actual_prefix.with_suffix(".json")
+        reference_prefix = output_dir / "correctness-transformers"
+        reference_json = reference_prefix.with_suffix(".json")
+        comparison_json = output_dir / "correctness-comparison.json"
+        if args.overwrite:
+            for output in (actual_json, reference_json, comparison_json,
+                           actual_prefix.with_suffix(".safetensors"),
+                           reference_prefix.with_suffix(".safetensors")):
+                output.unlink(missing_ok=True)
         run_command(
             [
                 "checkpoint_probe",
@@ -289,7 +331,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "--prompt",
                 prompt["text"],
                 "--decode-steps",
-                str(profile["teacher_forced_decode_steps"]),
+                str(steps),
                 "--warmup-runs",
                 "1",
                 "--output",
@@ -299,11 +341,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             summary["phases"].setdefault("oi_kit_inference_correctness", {}),
             output_dir / "oi-kit-inference-correctness.log",
         )
+        check_text_export(actual_json, model_dir, prompt, steps)
         summary["artifacts"]["oi_kit_inference_correctness"] = str(actual_json)
         write_json(summary_path, summary)
 
-        reference_prefix = output_dir / "correctness-transformers"
-        reference_json = reference_prefix.with_suffix(".json")
         reference_command = [
             "python",
             str(SCRIPT_DIR / "reference_runner.py"),
@@ -332,10 +373,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             summary["phases"].setdefault("transformers_correctness", {}),
             output_dir / "transformers-correctness.log",
         )
+        check_text_export(reference_json, model_dir, prompt, steps, probe=actual_json)
         summary["artifacts"]["transformers_correctness"] = str(reference_json)
         write_json(summary_path, summary)
 
-        comparison_json = output_dir / "correctness-comparison.json"
         comparison_status = run_command(
             [
                 "oi-kit-inference-parity",
@@ -363,6 +404,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output_dir / "comparison.log",
             allowed=(0, 1),
         )
+        comparison = json.loads(comparison_json.read_text())
+        if (comparison["kind"] != "checkpoint_parity"
+                or comparison["passed"] is not (comparison_status == 0)
+                or pathlib.Path(comparison["actual"]) != actual_json
+                or pathlib.Path(comparison["reference"]) != reference_json):
+            raise ValueError("comparison does not match the current pilot exports or exit status")
         summary["artifacts"]["comparison"] = str(comparison_json)
         write_json(summary_path, summary)
 
@@ -396,7 +443,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             summary["artifacts"]["oi_kit_inference_performance"] = str(performance_json)
         summary["evidence"] = {
-            "comparison": json.loads(comparison_json.read_text()),
+            "comparison": comparison,
             "oi_kit_inference_correctness": artifact_metrics(actual_json),
             "transformers_correctness": artifact_metrics(reference_json),
         }

@@ -591,6 +591,11 @@ modality-specific reference runners.
 case. It rejects realtime and assistant-only cases before GPU discovery or
 download. The summary identifies excluded media inputs and companions. The
 comparison uses the CLI's zero argmax margin unless the profile specifies one.
+The pilot verifies the checkpoint path, expanded prompt, CUDA placement and
+requested continuation length against both exports. A pass covers the final
+prefill row and cached decode. The pilot and matrix list any other required
+prefill positions and cached-versus-full recomputation as unverified. Complete
+profile acceptance requires separate evidence for those checks.
 
 1. download the checkpoint at its immutable revision;
 2. run oi-kit-inference and Transformers correctness on the same 16-token decode path;
