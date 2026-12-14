@@ -16,8 +16,8 @@
 //! blocks and run the packed kernels on them, as F32 weights (see
 //! `quantized`); block formats without device kernels are refused while
 //! loading. Projections declared over E4M3 block-FP8 weights hold the
-//! E4M3 bytes and their scale companion (see `block_fp8`); block-FP8
-//! embedding tables are refused.
+//! E4M3 bytes and their scale companion and run the block-FP8 projection
+//! (see `block_fp8`); block-FP8 embedding tables are refused.
 
 use oi_kit_inference_checkpoint::LinearFormat;
 use oi_kit_inference_core::performance::implementation;
@@ -219,8 +219,9 @@ impl RocmLinear {
 }
 
 impl LinearOperator<RocmTensor> for RocmLinear {
+    /// F32 for block-FP8 weights, whose values are F32.
     fn parameter_element_type(&self) -> Option<TensorElementType> {
-        if self.arithmetic == LinearArithmetic::StaticE4M3 {
+        if self.scales.is_some() || self.arithmetic == LinearArithmetic::StaticE4M3 {
             return Some(TensorElementType::F32);
         }
         self.weight.as_ref().element_type()
@@ -330,6 +331,23 @@ impl LinearOperator<RocmTensor> for RocmLinear {
             .map(|element| input.cast_float(element, context))
             .transpose()?;
         let source = compute.as_ref().unwrap_or(input);
+        if let Some(scales) = &self.scales {
+            implementation("rocm.block_fp8");
+            let output = crate::block_fp8::project(
+                source,
+                self.arithmetic,
+                weight,
+                scales.as_ref(),
+                bias,
+                observer,
+                context,
+            )?;
+            return if compute_element.is_some() {
+                output.cast_dtype(input.dtype(), context)
+            } else {
+                Ok(output)
+            };
+        }
         if let Some(observer) = observer {
             observer.observe(source)?;
         }
@@ -394,10 +412,12 @@ pub(crate) fn projected_rows(
         }
     }
     for projection in projections {
-        if !matches!(
-            projection.arithmetic,
-            LinearArithmetic::Native | LinearArithmetic::GgmlBlockDot
-        ) || !matches!(projection.weight.as_ref().shape(), [rows, cols] if *rows > 0 && Some(cols) == input.shape().last())
+        if projection.scales.is_some()
+            || !matches!(
+                projection.arithmetic,
+                LinearArithmetic::Native | LinearArithmetic::GgmlBlockDot
+            )
+            || !matches!(projection.weight.as_ref().shape(), [rows, cols] if *rows > 0 && Some(cols) == input.shape().last())
         {
             return Ok(None);
         }

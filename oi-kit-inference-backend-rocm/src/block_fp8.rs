@@ -6,17 +6,31 @@
 //! block, as stored. Only 128 x 128 blocks with floating-point scales are
 //! supported.
 //!
-//! Loading binds the E4M3 bytes as U8 and records the encoding on them;
-//! operations other than the projection refuse such a weight (see
-//! `RocmTensor::logical`).
+//! Explicit F32 compute preserves the widened input. Other policies apply
+//! the shared `oi_kit_inference_nn::block_fp8::round_activation_rows`
+//! arithmetic per 128 columns. The observer sees the same F32 operand as
+//! the product. The decoded weight (`decode(byte) * scale`) is multiplied
+//! and accumulated in F32, with bias added before the output cast.
+//! The summation order is the matrix-vector kernel's for F32 operands for
+//! every row count (`saferocm`'s `block_fp8_linear`), so a row's result does
+//! not depend on how many rows share the projection: prompt rows equal the
+//! same rows in one-token steps, under any prompt chunking. Dynamic
+//! rounding flags non-finite blocks in the context's status word. The
+//! owning submission reports invalid input at completion.
 
 use oi_kit_inference_checkpoint::{BlockFp8Format, BlockFp8ScaleEncoding, LinearFormat};
-use oi_kit_inference_nn::{Error, LinearFormatSpec, Parameter};
-use saferocm::array::BLOCK_FP8_EDGE;
+use oi_kit_inference_nn::{
+    Error, LinearArithmetic, LinearFormatSpec, Parameter, ProjectionInputObserver, Tensor,
+    TensorElementType,
+};
+use saferocm::{
+    array::{BlockFp8Matrix, BLOCK_FP8_EDGE},
+    DType,
+};
 
 use crate::{
     error::{invalid, unsupported},
-    tensor::Encoding,
+    tensor::{wrap, Encoding},
     RocmContext, RocmTensor,
 };
 
@@ -72,4 +86,65 @@ pub(crate) fn scale_slot(
         parameter.clone(),
         RocmTensor::placeholder(&shape, context)?,
     ))
+}
+
+/// `input @ Wᵀ + bias` for a block-FP8 `weight` with `scales` (see the
+/// module documentation). The caller applies the requested input cast.
+pub(crate) fn project(
+    input: &RocmTensor,
+    arithmetic: LinearArithmetic,
+    weight: &RocmTensor,
+    scales: &RocmTensor,
+    bias: Option<&RocmTensor>,
+    observer: Option<&mut dyn ProjectionInputObserver<RocmTensor>>,
+    context: &RocmContext,
+) -> Result<RocmTensor, Error> {
+    let Some(Encoding::BlockFp8 { rows_per_partition }) =
+        weight.encoding().filter(|_| weight.is_packed())
+    else {
+        return Err(invalid("block-FP8 projection weight is not loaded"));
+    };
+    let dtype = input.dtype();
+    if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+        return Err(unsupported(format!(
+            "block-FP8 projections take F32, F16 or BF16 inputs, not {dtype}"
+        )));
+    }
+    let stream = context.stream();
+    let rounded;
+    let activation = if arithmetic.compute_element() == Some(TensorElementType::F32) {
+        input
+    } else {
+        let result = {
+            let mut validation = context.validation();
+            input.array().round_block_fp8_rows(
+                stream,
+                BLOCK_FP8_EDGE,
+                validation.status_for_update(),
+            )
+        };
+        rounded = wrap(result, context, "round block-FP8 activations")?;
+        &rounded
+    };
+    if let Some(observer) = observer {
+        observer.observe(activation)?;
+    }
+    let bias = bias
+        .map(|bias| bias.cast_float(TensorElementType::F32, context))
+        .transpose()?;
+    let matrix = BlockFp8Matrix {
+        weight: weight.array(),
+        scales: scales.array(),
+        rows_per_partition,
+    };
+    wrap(
+        activation.array().block_fp8_linear(
+            stream,
+            &matrix,
+            bias.as_ref().map(RocmTensor::array),
+            dtype,
+        ),
+        context,
+        "block-FP8 projection",
+    )
 }
