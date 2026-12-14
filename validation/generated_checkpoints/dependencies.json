@@ -179,10 +179,7 @@
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/ring.rs",
-      "tags": [
-        "qwen4-exp-checkpoint",
-        "ring-loopback"
-      ]
+      "all": true
     },
     {
       "prefix": "oi-kit-inference-architectures/src/qwen4_exp/target/",
