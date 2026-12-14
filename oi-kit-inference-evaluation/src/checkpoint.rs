@@ -242,8 +242,8 @@ struct ArtifactOutput {
     fed_token_ids: Vec<u32>,
     #[serde(default, deserialize_with = "present")]
     greedy_token_ids: Option<Vec<u32>>,
-    #[serde(default, deserialize_with = "tensor_declarations")]
-    tensors: BTreeMap<String, TensorDeclaration>,
+    #[serde(default, deserialize_with = "unique_map")]
+    tensors: BTreeMap<String, Object<TensorDeclaration>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -264,15 +264,15 @@ struct TensorDeclaration {
     shape: Vec<usize>,
 }
 
-fn tensor_declarations<'de, D: serde::Deserializer<'de>>(
+fn unique_map<'de, D: serde::Deserializer<'de>, V: Deserialize<'de>>(
     d: D,
-) -> Result<BTreeMap<String, TensorDeclaration>, D::Error> {
-    struct Declarations;
-    impl<'de> serde::de::Visitor<'de> for Declarations {
-        type Value = BTreeMap<String, TensorDeclaration>;
+) -> Result<BTreeMap<String, V>, D::Error> {
+    struct Declarations<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Declarations<V> {
+        type Value = BTreeMap<String, V>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("distinct tensor declarations")
+            f.write_str("distinct tensor names and metadata keys")
         }
 
         fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -280,15 +280,36 @@ fn tensor_declarations<'de, D: serde::Deserializer<'de>>(
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
             let mut entries = BTreeMap::new();
-            while let Some((name, Object(declaration))) = map.next_entry()? {
-                if entries.insert(name, declaration).is_some() {
-                    return Err(serde::de::Error::custom("duplicate tensor declaration"));
+            while let Some(name) = map.next_key::<String>()? {
+                if entries.contains_key(&name) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate tensor or metadata key {name:?}"
+                    )));
                 }
+                entries.insert(name, map.next_value()?);
             }
             Ok(entries)
         }
     }
-    d.deserialize_map(Declarations)
+    d.deserialize_map(Declarations(std::marker::PhantomData))
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct HeaderFields {
+    #[serde(deserialize_with = "unique_map")]
+    _fields: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+fn checked_tensors(bytes: &[u8]) -> Result<SafeTensors<'_>, CheckpointParityError> {
+    // Let SafeTensors bound the header and validate the offsets and payload.
+    // Its decoded map cannot expose repeated names in the original JSON.
+    let tensors = SafeTensors::deserialize(bytes)?;
+    let size = u64::from_le_bytes(bytes[..8].try_into().expect("validated header length"));
+    let mut header = serde_json::Deserializer::from_slice(&bytes[8..8 + size as usize]);
+    unique_map::<_, Option<HeaderFields>>(&mut header)?;
+    header.end()?;
+    Ok(tensors)
 }
 
 fn read_checkpoint_observations(
@@ -304,7 +325,7 @@ fn read_checkpoint_observations(
     let fed = ids(output.fed_token_ids);
     let tensor_path = resolve_tensor_path(path, &output.tensor_file)?;
     let bytes = fs::read(&tensor_path)?;
-    let tensors = SafeTensors::deserialize(&bytes)?;
+    let tensors = checked_tensors(&bytes)?;
     let invalid = |message: String| CheckpointParityError::InvalidArtifact {
         path: tensor_path.clone(),
         message,
@@ -314,7 +335,7 @@ fn read_checkpoint_observations(
             "input.token_count differs from the prompt length".into(),
         ));
     }
-    for (name, declared) in output.tensors {
+    for (name, Object(declared)) in output.tensors {
         let tensor = tensors.tensor(&name)?;
         if declared.shape != tensor.shape() || declared.dtype != tensor.dtype() {
             return Err(invalid(format!(
