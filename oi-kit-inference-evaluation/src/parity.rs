@@ -196,9 +196,9 @@ pub struct LogitRowMetrics {
     pub numeric: NumericMetrics,
     /// Number of shared entries in the configured top-k sets.
     pub top_k_overlap: usize,
-    /// Actual top-1 vocabulary index.
+    /// Actual top-1 vocabulary index, honoring a recorded choice among ties.
     pub actual_argmax: Option<usize>,
-    /// Reference top-1 vocabulary index.
+    /// Reference top-1 vocabulary index, honoring a recorded choice among ties.
     pub reference_argmax: Option<usize>,
     /// Reference top-1 minus top-2 logit margin.
     pub reference_argmax_margin: Option<f32>,
@@ -262,6 +262,18 @@ pub fn compare_observations(
     reference: &ObservationSet,
     policy: &ParityPolicy,
 ) -> Result<ParityReport, ParityError> {
+    compare_with_choices(actual, reference, policy, &|_, _, _| (None, None))
+}
+
+type Choices = (Option<usize>, Option<usize>);
+type RecordedChoices<'a> = dyn Fn(&str, usize, usize) -> Choices + 'a;
+
+pub(crate) fn compare_with_choices(
+    actual: &ObservationSet,
+    reference: &ObservationSet,
+    policy: &ParityPolicy,
+    choices: &RecordedChoices<'_>,
+) -> Result<ParityReport, ParityError> {
     policy.validate()?;
     let actual_paths = actual.iter().map(|(path, _)| path).collect::<BTreeSet<_>>();
     let reference_paths = reference
@@ -283,7 +295,7 @@ pub fn compare_observations(
         let actual_value = actual.get(path).expect("path came from actual set");
         let reference_value = reference.get(path).expect("path came from reference set");
         let comparison = policy.comparison_for(path)?;
-        let parity = compare_value(path, actual_value, reference_value, comparison)?;
+        let parity = compare_value(path, actual_value, reference_value, comparison, choices)?;
         if !parity.passed {
             failures.push(format!("observation {path:?} failed parity"));
         }
@@ -302,6 +314,7 @@ pub(crate) fn compare_value(
     actual: &ObservationValue,
     reference: &ObservationValue,
     comparison: &ParityComparison,
+    choices: &RecordedChoices<'_>,
 ) -> Result<ObservationParity, ParityError> {
     match comparison {
         ParityComparison::Exact => Ok(ObservationParity {
@@ -321,7 +334,7 @@ pub(crate) fn compare_value(
             Err(error) => Err(error),
         },
         ParityComparison::Logits { tolerance } => match tensor_pair(actual, reference) {
-            Ok((actual, reference)) => compare_logits(path, actual, reference, *tolerance),
+            Ok((actual, reference)) => compare_logits(path, actual, reference, *tolerance, choices),
             Err(ParityError::Incomparable(failure)) => Ok(ObservationParity {
                 path: path.into(),
                 passed: false,
@@ -470,6 +483,7 @@ fn compare_logits(
     actual: &TensorObservation,
     reference: &TensorObservation,
     tolerance: LogitTolerance,
+    choices: &RecordedChoices<'_>,
 ) -> Result<ObservationParity, ParityError> {
     if actual.shape() != reference.shape() {
         return Ok(ObservationParity {
@@ -499,13 +513,20 @@ fn compare_logits(
             ))
         }
     };
-    let mut rows = Vec::with_capacity(actual.len() / vocabulary_size);
+    let row_count = actual.len() / vocabulary_size;
+    let mut rows = Vec::with_capacity(row_count);
     for (index, (actual, reference)) in actual
         .chunks_exact(vocabulary_size)
         .zip(reference.chunks_exact(vocabulary_size))
         .enumerate()
     {
-        rows.push(compare_logit_row(index, actual, reference, tolerance));
+        rows.push(compare_logit_row(
+            index,
+            actual,
+            reference,
+            tolerance,
+            choices(path, index, row_count),
+        ));
     }
     let passed = rows.iter().all(|row| row.passed);
     Ok(ObservationParity {
@@ -524,6 +545,7 @@ fn compare_logit_row(
     actual: &[f32],
     reference: &[f32],
     tolerance: LogitTolerance,
+    choices: Choices,
 ) -> LogitRowMetrics {
     let actual_f64 = actual
         .iter()
@@ -555,8 +577,8 @@ fn compare_logit_row(
         .iter()
         .filter(|index| reference_top.contains(index))
         .count();
-    let actual_argmax = actual_top.first().copied();
-    let reference_argmax = reference_top.first().copied();
+    let actual_argmax = choices.0.or_else(|| actual_top.first().copied());
+    let reference_argmax = choices.1.or_else(|| reference_top.first().copied());
     let reference_argmax_margin = reference_argmax.map(|argmax| {
         let runner_up = reference_order.get(1).copied().unwrap_or(argmax);
         reference[argmax] - reference[runner_up]
