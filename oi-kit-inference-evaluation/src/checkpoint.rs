@@ -194,26 +194,134 @@ fn compare_activations(
     Ok(Some(first))
 }
 
+// Parse the identity fields directly. Deserializing into a JSON value first
+// would silently keep the last occurrence of a repeated field.
+#[derive(Default)]
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Derived struct deserializers also accept positional sequences.
+        struct Named<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Named<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with named fields")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Named(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct ArtifactReport {
+    input: Object<ArtifactInput>,
+    output: Object<ArtifactOutput>,
+    #[serde(default)]
+    reference: Object<ReferenceMetadata>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactInput {
+    token_ids: Vec<u32>,
+    #[serde(default, deserialize_with = "present")]
+    token_count: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactOutput {
+    tensor_file: PathBuf,
+    fed_token_ids: Vec<u32>,
+    #[serde(default, deserialize_with = "present")]
+    greedy_token_ids: Option<Vec<u32>>,
+    #[serde(default, deserialize_with = "tensor_declarations")]
+    tensors: BTreeMap<String, TensorDeclaration>,
+}
+
+#[derive(Default, Deserialize)]
+struct ReferenceMetadata {
+    #[serde(default, deserialize_with = "present")]
+    greedy_token_ids: Option<Vec<u32>>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct TensorDeclaration {
+    dtype: Dtype,
+    shape: Vec<usize>,
+}
+
+fn tensor_declarations<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, TensorDeclaration>, D::Error> {
+    struct Declarations;
+    impl<'de> serde::de::Visitor<'de> for Declarations {
+        type Value = BTreeMap<String, TensorDeclaration>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("distinct tensor declarations")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some((name, Object(declaration))) = map.next_entry()? {
+                if entries.insert(name, declaration).is_some() {
+                    return Err(serde::de::Error::custom("duplicate tensor declaration"));
+                }
+            }
+            Ok(entries)
+        }
+    }
+    d.deserialize_map(Declarations)
+}
+
 fn read_checkpoint_observations(
     path: &Path,
 ) -> Result<(ObservationSet, VisitActivations, PathBuf), CheckpointParityError> {
-    let report: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
-    let input = json_integer_array(&report, &["input", "token_ids"], path)?;
-    let fed = json_integer_array(&report, &["output", "fed_token_ids"], path)?;
-    let tensor_path = report
-        .pointer("/output/tensor_file")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| CheckpointParityError::InvalidArtifact {
-            path: path.into(),
-            message: "missing string output.tensor_file".into(),
-        })?;
-    let tensor_path = resolve_tensor_path(path, Path::new(tensor_path))?;
+    let Object(ArtifactReport {
+        input: Object(prompt),
+        output: Object(output),
+        reference: Object(reference),
+    }) = serde_json::from_slice(&fs::read(path)?)?;
+    let ids = |values: Vec<u32>| values.into_iter().map(i64::from).collect::<Vec<_>>();
+    let input = ids(prompt.token_ids);
+    let fed = ids(output.fed_token_ids);
+    let tensor_path = resolve_tensor_path(path, &output.tensor_file)?;
     let bytes = fs::read(&tensor_path)?;
     let tensors = SafeTensors::deserialize(&bytes)?;
     let invalid = |message: String| CheckpointParityError::InvalidArtifact {
         path: tensor_path.clone(),
         message,
     };
+    if prompt.token_count.is_some_and(|count| count != input.len()) {
+        return Err(invalid(
+            "input.token_count differs from the prompt length".into(),
+        ));
+    }
+    for (name, declared) in output.tensors {
+        let tensor = tensors.tensor(&name)?;
+        if declared.shape != tensor.shape() || declared.dtype != tensor.dtype() {
+            return Err(invalid(format!(
+                "invalid shape or dtype declaration for {name}"
+            )));
+        }
+    }
     let names = tensors.names();
     for (name, reported) in [("input.token_ids", &input), ("output.fed_token_ids", &fed)] {
         if names.contains(&name) && tensor_ids(&tensors, name, &tensor_path)? != *reported {
@@ -224,14 +332,15 @@ fn read_checkpoint_observations(
         .contains(&"output.greedy_token_ids")
         .then(|| tensor_ids(&tensors, "output.greedy_token_ids", &tensor_path))
         .transpose()?;
-    for section in ["output", "reference"] {
-        if report[section].get("greedy_token_ids").is_some() {
-            let reported = json_integer_array(&report, &[section, "greedy_token_ids"], path)?;
-            if greedy.as_ref().is_some_and(|ids| *ids != reported) {
-                return Err(invalid("conflicting greedy token IDs".into()));
-            }
-            greedy = Some(reported);
+    for reported in [output.greedy_token_ids, reference.greedy_token_ids]
+        .into_iter()
+        .flatten()
+        .map(ids)
+    {
+        if greedy.as_ref().is_some_and(|ids| *ids != reported) {
+            return Err(invalid("conflicting greedy token IDs".into()));
         }
+        greedy = Some(reported);
     }
 
     let prompt_len = input.len();
@@ -368,31 +477,6 @@ fn tensor_ids(
             .collect(),
         _ => return Err(invalid()),
     })
-}
-
-fn json_integer_array(
-    report: &serde_json::Value,
-    path: &[&str],
-    source: &Path,
-) -> Result<Vec<i64>, CheckpointParityError> {
-    let pointer = format!("/{}", path.join("/"));
-    report
-        .pointer(&pointer)
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| CheckpointParityError::InvalidArtifact {
-            path: source.into(),
-            message: format!("missing integer array {}", path.join(".")),
-        })?
-        .iter()
-        .map(|value| {
-            value
-                .as_i64()
-                .ok_or_else(|| CheckpointParityError::InvalidArtifact {
-                    path: source.into(),
-                    message: format!("{} contains a non-integer value", path.join(".")),
-                })
-        })
-        .collect()
 }
 
 fn resolve_tensor_path(report: &Path, tensor: &Path) -> Result<PathBuf, CheckpointParityError> {
