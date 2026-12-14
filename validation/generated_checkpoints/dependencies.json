@@ -658,6 +658,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-architectures/src/configuration/companion_roles.rs",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference-architectures/src/nanbeige/",
       "tags": [
         "llama-checkpoint"
