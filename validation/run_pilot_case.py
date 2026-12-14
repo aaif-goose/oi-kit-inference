@@ -18,9 +18,9 @@ from datetime import datetime, timezone
 from typing import Optional, Sequence
 
 if __package__:
-    from .reference_runner import loaded_model_type, loader_name
+    from .reference_runner import loaded_model_type, loader_name, unique_fields
 else:
-    from reference_runner import loaded_model_type, loader_name
+    from reference_runner import loaded_model_type, loader_name, unique_fields
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 
@@ -222,10 +222,25 @@ def reference_settings(case: dict, profile: dict) -> dict:
     }
 
 
+def read_report(path: pathlib.Path) -> dict:
+    report = json.loads(path.read_text(), object_pairs_hook=unique_fields)
+    if not isinstance(report, dict):
+        raise ValueError(f"{path} must contain a report object")
+    return report
+
+
+def check_model(report: dict, model_dir: pathlib.Path, expected: str) -> None:
+    model = report["model"]
+    if (pathlib.Path(model["checkpoint_path"]).resolve() != model_dir.resolve()
+            or model["declared_model_type"] != expected):
+        raise ValueError("the exported checkpoint path or declared type differs from the pilot request")
+
+
 def check_reference(case: dict, profile: dict, report: dict) -> None:
     model, runtime = report["model"], report["runtime"]
     expected = case["model"]["model_type"]
-    if (model["declared_model_type"] != expected
+    # The loader reads an already pinned local snapshot, without a Hub override.
+    if (model["revision"] is not None or model["declared_model_type"] != expected
             or model["model_type"] != loaded_model_type(expected)
             or model["auto_model_class"] != loader_name(expected)):
         raise ValueError("the reference model type or loader differs from the pilot request")
@@ -238,8 +253,7 @@ def check_reference(case: dict, profile: dict, report: dict) -> None:
         raise ValueError("missing or inconsistent loaded reference dtype")
 
 
-def artifact_metrics(path: pathlib.Path) -> dict:
-    report = json.loads(path.read_text())
+def artifact_metrics(report: dict) -> dict:
     return {
         "model": report["model"],
         "timings": report.get("timings"),
@@ -251,8 +265,8 @@ def artifact_metrics(path: pathlib.Path) -> dict:
 
 
 def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict | None, steps: int,
-                      *, probe: pathlib.Path | None = None) -> None:
-    report = json.loads(path.read_text())
+                      *, expected: str, probe: pathlib.Path | None = None) -> dict:
+    report = read_report(path)
     inputs, output, runtime = report["input"], report["output"], report["runtime"]
     sidecar = path.with_suffix(".safetensors")
     if output["tensor_file"] != sidecar.name:
@@ -260,8 +274,7 @@ def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict 
     for artifact in (path, sidecar):
         if artifact.is_symlink() or not artifact.is_file() or artifact.stat().st_nlink != 1:
             raise ValueError(f"missing or aliased pilot artifact {artifact}")
-    if pathlib.Path(report["model"]["checkpoint_path"]).resolve() != model_dir.resolve():
-        raise ValueError(f"{path} used a different checkpoint")
+    check_model(report, model_dir, expected)
     if not inputs["token_ids"] or inputs["token_count"] != len(inputs["token_ids"]):
         raise ValueError(f"{path} has inconsistent prompt tokens")
     if len(output["fed_token_ids"]) != steps or len(output["greedy_token_ids"]) != steps + 1:
@@ -277,11 +290,12 @@ def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict 
     elif (runtime["device"] != "cuda:0" or report["kind"] != "transformers_checkpoint_reference"
           or pathlib.Path(report["source_probe"]).resolve() != probe.resolve()):
         raise ValueError("the reference did not replay this probe on CUDA device 0")
+    return report
 
 
-def check_performance(path: pathlib.Path, model_dir: pathlib.Path, ids: list[int], steps: int) -> None:
-    check_text_export(path, model_dir, None, steps)
-    report = json.loads(path.read_text())
+def check_performance(path: pathlib.Path, model_dir: pathlib.Path, ids: list[int], steps: int,
+                      *, expected: str) -> dict:
+    report = check_text_export(path, model_dir, None, steps, expected=expected)
     if report["input"]["token_ids"] != ids:
         raise ValueError("the performance prompt differs from the requested token sequence")
     timings = report["timings"]
@@ -308,6 +322,7 @@ def check_performance(path: pathlib.Path, model_dir: pathlib.Path, ids: list[int
         if (len(prefill) != 2 or prefill[0] != 1 or prefill[1] < 1
                 or tensors.get_slice("decode.logits").get_shape() != [steps, prefill[1]]):
             raise ValueError("incorrect performance logit dimensions")
+    return report
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -414,7 +429,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             summary["phases"].setdefault("oi_kit_inference_correctness", {}),
             output_dir / "oi-kit-inference-correctness.log",
         )
-        check_text_export(actual_json, model_dir, prompt, steps)
+        expected = case["model"]["model_type"]
+        actual = check_text_export(actual_json, model_dir, prompt, steps, expected=expected)
         summary["artifacts"]["oi_kit_inference_correctness"] = str(actual_json)
         write_json(summary_path, summary)
 
@@ -444,8 +460,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             summary["phases"].setdefault("transformers_correctness", {}),
             output_dir / "transformers-correctness.log",
         )
-        check_text_export(reference_json, model_dir, prompt, steps, probe=actual_json)
-        check_reference(case, profile, artifact_metrics(reference_json))
+        reference = check_text_export(reference_json, model_dir, prompt, steps,
+                                      expected=expected, probe=actual_json)
+        check_reference(case, profile, reference)
         summary["artifacts"]["transformers_correctness"] = str(reference_json)
         write_json(summary_path, summary)
 
@@ -475,7 +492,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output_dir / "comparison.log",
             allowed=(0, 1),
         )
-        comparison = json.loads(comparison_json.read_text())
+        comparison = read_report(comparison_json)
         if (comparison["kind"] != "checkpoint_parity"
                 or comparison["passed"] is not (comparison_status == 0)
                 or pathlib.Path(comparison["actual"]) != actual_json
@@ -484,11 +501,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         summary["artifacts"]["comparison"] = str(comparison_json)
         write_json(summary_path, summary)
 
-        performance_json = None
+        performance = None
         if not args.skip_performance:
-            correctness_report = json.loads(actual_json.read_text())
             performance_ids = repeat_token_ids(
-                correctness_report["input"]["token_ids"], args.performance_prompt_tokens
+                actual["input"]["token_ids"], args.performance_prompt_tokens
             )
             performance_json = performance_prefix.with_suffix(".json")
             run_command(
@@ -511,18 +527,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 output_dir / "oi-kit-inference-performance.log",
             )
             try:
-                check_performance(performance_json, model_dir, performance_ids, args.performance_decode_steps)
+                performance = check_performance(performance_json, model_dir, performance_ids,
+                                                args.performance_decode_steps, expected=expected)
             except Exception:
                 summary["phases"]["oi_kit_inference_performance"]["status"] = "failed"
                 raise
             summary["artifacts"]["oi_kit_inference_performance"] = str(performance_json)
         summary["evidence"] = {
             "comparison": comparison,
-            "oi_kit_inference_correctness": artifact_metrics(actual_json),
-            "transformers_correctness": artifact_metrics(reference_json),
+            "oi_kit_inference_correctness": artifact_metrics(actual),
+            "transformers_correctness": artifact_metrics(reference),
         }
-        if performance_json is not None:
-            summary["evidence"]["oi_kit_inference_performance"] = artifact_metrics(performance_json)
+        if performance is not None:
+            summary["evidence"]["oi_kit_inference_performance"] = artifact_metrics(performance)
         summary["status"] = "passed" if comparison_status == 0 else "correctness_failed"
         return_code = 0 if comparison_status == 0 else 1
     except Exception as error:
