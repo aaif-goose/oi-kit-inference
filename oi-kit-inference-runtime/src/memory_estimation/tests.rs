@@ -1648,6 +1648,26 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
     let prefill_workspace =
         |request: &GenerationMemoryRequest, dtype, keys| prefill(request, dtype, keys, false);
     let bf16 = prefill_workspace(&chunked, Some(TensorDtype::Bf16), 32);
+    // The native Q/K/V projections have the selected operand width. A
+    // projection with a separate compute policy keeps its wider allowance.
+    let mut widened = chunked.clone();
+    for layer in &mut widened.domains[0].executions[0]
+        .execution_topology
+        .as_mut()
+        .unwrap()
+        .layers
+    {
+        if let TokenMixerTopology::Attention { projections, .. } = &mut layer.mixer {
+            projections[0].arithmetic = oi_kit_inference_nn::LinearArithmetic::Compute(
+                oi_kit_inference_nn::TensorElementType::F32,
+            );
+        }
+    }
+    assert!(prefill_workspace(&widened, Some(TensorDtype::Bf16), 32) > bf16);
+    assert_eq!(
+        prefill_workspace(&widened, None, 32),
+        prefill_workspace(&chunked, None, 32)
+    );
     assert!(prefill_workspace(&chunked, Some(TensorDtype::F32), 32) < bf16);
     assert!(prefill_workspace(&chunked, None, 32) >= bf16);
     // A materializing join releases its tile backings only when a later
