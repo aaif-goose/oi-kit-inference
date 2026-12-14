@@ -103,7 +103,7 @@ def read_probe(path: pathlib.Path) -> dict:
         raise ValueError("invalid checkpoint probe {}: {}".format(path, error)) from error
     for label, values in (("input.token_ids", input_ids), ("output.fed_token_ids", fed_ids)):
         if not isinstance(values, list) or not all(
-            isinstance(value, int) and 0 <= value <= 0xFFFFFFFF for value in values
+            type(value) is int and 0 <= value <= 0xFFFFFFFF for value in values
         ):
             raise ValueError("probe {} must be a list of u32 values".format(label))
     if not input_ids:

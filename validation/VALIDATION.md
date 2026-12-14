@@ -55,7 +55,9 @@ the payload and set `output.tensor_file` to its basename before comparison.
 
 Prefill contains the final score row or one row per prompt token. Decode has
 one row per fed token and the same vocabulary width as prefill. Token arrays
-in the sidecar must agree with the JSON report. Each recorded greedy ID must
+in the sidecar must agree with the JSON report. Token IDs fit in u32. Identity
+fields and tensor names must be unique. Declared token counts, tensor shapes
+and data types must match the export. Each recorded greedy ID must
 select a maximum in its own score row, including tied maxima. Check the family
 record for additional media or speculative acceptance criteria. The comparator
 exits 0 on success, 1 for a comparison failure, and 2 for an invalid invocation
