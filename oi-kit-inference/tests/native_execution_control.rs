@@ -1148,6 +1148,74 @@ where
         chunk: 4.try_into().unwrap(),
         tail: 1.try_into().unwrap(),
     };
+    // Progress across successive renders, including a partial interval.
+    // Send may race ahead of the next advance after an edit.
+    let mut managed = model.begin_managed_draft(4.try_into().unwrap());
+    for (length, expected) in [(4, 3), (6, 4), (9, 8)] {
+        model
+            .advance_draft(
+                &mut managed,
+                request(left[..length].to_vec()).input,
+                settings,
+                limits,
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(managed.positions(), expected);
+        assert!(managed.retained_bytes() <= limits.retained_bytes);
+    }
+    let immediate = model
+        .fork_draft(&managed, limits.retained_bytes)
+        .unwrap()
+        .unwrap();
+    let expected = model.session().generate(request(right.clone())).unwrap();
+    let actual = model
+        .generate_with_draft(request(right.clone()), immediate)
+        .unwrap();
+    assert_eq!(actual.stats().draft_prefix_tokens, 4);
+    assert_eq!(actual.token_ids(), expected.token_ids());
+
+    let deleted = model
+        .advance_draft(
+            &mut managed,
+            request(left[..6].to_vec()).input,
+            settings,
+            limits,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        (deleted.reused, deleted.computed, deleted.discarded),
+        (4, 1, 4)
+    );
+    let revised = model
+        .advance_draft(
+            &mut managed,
+            request(right.clone()).input,
+            settings,
+            limits,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        (revised.reused, revised.computed, revised.discarded),
+        (4, 4, 1)
+    );
+    let mut trimmed = model
+        .fork_draft(&managed, limits.retained_bytes)
+        .unwrap()
+        .unwrap();
+    let budget = trimmed.retained_bytes() - 1;
+    assert!(trimmed.trim_to(budget) <= budget);
+    assert_eq!(trimmed.matching_positions(&left), 0);
+    assert_eq!(trimmed.matching_positions(&right), 8);
+    assert_eq!(trimmed.trim_to(0), 0);
+    let actual = model
+        .generate_with_draft(request(right.clone()), managed)
+        .unwrap();
+    assert_eq!(actual.stats().draft_prefix_tokens, 8);
+    assert_eq!(actual.token_ids(), expected.token_ids());
+
     let mut a = model.begin_draft();
     let step = model
         .advance_draft(

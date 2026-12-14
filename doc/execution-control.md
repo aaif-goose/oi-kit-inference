@@ -63,15 +63,37 @@ A `DraftPrefill` holds a settled model prefix and its exact IDs. It has no
 borrow of the model between calls. Applications choose how many to retain,
 when to expire them and which conversation owns each value. Keep them on
 the model worker. Only one operation uses the loaded execution at a time.
-An edit can extend a value or start from an explicitly retained shorter
-fork. Dropping a value releases its ownership. There is no global draft list.
+Dropping a value releases its ownership. There is no global draft list.
+
+Choose the checkpoint policy when creating the value. Both policies use
+the same advance, fork and Send methods.
+
+- `model.begin_draft()` retains one boundary. Use `fork_draft` to keep
+  specific boundaries or branch explicitly.
+- `model.begin_managed_draft(32.try_into()?)` retains earlier boundaries at
+  32-position intervals when the budget permits. An advance can stop early
+  at an interval. An ordinary store import can skip intervals. Each advance
+  and Send chooses the longest retained exact prefix of the new render,
+  even when Send precedes the first advance after an edit. Advancing after
+  a rewind drops the incompatible suffix. Fork before editing to keep both
+  versions and their histories.
+
+For example, with completed boundaries at 32, 64 and 96 positions, an edit
+that preserves the first 75 token IDs resumes at 64. The next call recomputes
+from there. The interval trades extra state and smaller advances for less
+recomputation. Managed checkpoints and the current prefix share one
+`DraftPrefillLimits::retained_bytes` allowance. Older checkpoints are evicted
+first to make room for growth. Call `draft.trim_to(bytes)` to shrink the
+allowance immediately, including while idle. Pass the reduced limit on later
+advances. Zero releases every boundary.
 
 The first chat preparation caches tokenizer-wide constraint analysis for the
 loaded model. Individual request grammars and parser state remain independent.
 
 1. Prepare the complete current chat with the ordinary template, history,
-   tools and generation marker. On a typing pause call `model.begin_draft()`
-   once and supply the value to `model.advance_draft`. Pass the current
+   tools and generation marker. Call `model.advance_draft` during continuous
+   typing or on pauses. Coalesce pending edits so each free worker step
+   sees the newest revision. Pass the current
    complete rendered input, session-bound text or exact token IDs, anticipated
    settings, `DraftPrefillLimits` and a fresh cancellation token. Reuse the
    encoded IDs across chunks of one revision. Re-render and re-encode after edits.
@@ -147,6 +169,8 @@ For incremental savings compare against an ordinary Send with the same
 initial store. The [paired MLX example](../oi-kit-inference/examples/draft_prefill.rs)
 checks IDs, events and finish reasons and reports timing and memory for
 unchanged text, appends, rewrites, deletions, short prompts and interrupted work.
+The rewind cases submit the same edit with a single boundary and with
+automatic checkpoints.
 
 ## Candle local execution
 
