@@ -121,10 +121,10 @@ def dtype_from_name(torch, name: str):
     }[name]
 
 
-def auto_model_class(transformers, model_type: Optional[str]):
+def loader_name(model_type: str) -> str:
     if model_type in ("qwen3_vl", "qwen3_vl_moe"):
-        return transformers.AutoModelForImageTextToText
-    return transformers.AutoModelForCausalLM
+        return "AutoModelForImageTextToText"
+    return "AutoModelForCausalLM"
 
 
 def loaded_model_type(declared: str) -> str:
@@ -374,7 +374,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             }
 
         load_started = time.perf_counter()
-        model_loader = auto_model_class(transformers, model_type)
+        model_loader = getattr(transformers, loader_name(model_type))
         model = model_loader.from_pretrained(model_source, **load_kwargs)
         if model.config.model_type != loaded_model_type(model_type):
             raise ValueError("loaded model type differs from the reference configuration")
@@ -457,6 +457,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "transformers_version": transformers.__version__,
                 "device": str(device),
                 "dtype": args.dtype,
+                "loaded_dtype": str(model.dtype).removeprefix("torch."),
                 "attn_implementation": args.attn_implementation,
                 "prefill_mode": args.prefill_mode,
                 "device_map": args.device_map,

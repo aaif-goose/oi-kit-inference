@@ -14,9 +14,9 @@ from datetime import datetime, timezone
 from typing import Optional, Sequence
 
 if __package__:
-    from .run_pilot_case import select_prompt
+    from .run_pilot_case import check_reference, select_prompt
 else:
-    from run_pilot_case import select_prompt
+    from run_pilot_case import check_reference, select_prompt
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 
@@ -136,9 +136,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise ValueError("pilot comparison is missing or inconsistent")
             if return_code != 2:
                 case, = (c for c in manifest["cases"] if c["id"] == args.case)
-                steps = manifest["correctness_profiles"][case["correctness_profile"]]["teacher_forced_decode_steps"]
+                profile = manifest["correctness_profiles"][case["correctness_profile"]]
+                steps = profile["teacher_forced_decode_steps"]
                 actual = pilot["evidence"]["oi_kit_inference_correctness"]
                 reference = pilot["evidence"]["transformers_correctness"]
+                check_reference(case, profile, reference)
                 if (pilot["model"] != case["model"]
                         or actual["input"]["prompt"] != select_prompt(manifest, prompt_id)["text"]
                         or actual["decode_steps"] != steps or reference["decode_steps"] != steps

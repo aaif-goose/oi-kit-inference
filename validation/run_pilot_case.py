@@ -16,6 +16,11 @@ import traceback
 from datetime import datetime, timezone
 from typing import Optional, Sequence
 
+if __package__:
+    from .reference_runner import loaded_model_type, loader_name
+else:
+    from reference_runner import loaded_model_type, loader_name
+
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 
 
@@ -204,9 +209,38 @@ def download_checkpoint(case: dict, model_dir: pathlib.Path) -> str:
     )
 
 
+def reference_settings(case: dict, profile: dict) -> dict:
+    return {
+        "device": "cuda:0",
+        "dtype": "auto" if profile["reference_dtype"] == "checkpoint_native" else "bfloat16",
+        "attn_implementation": "auto" if case["family"] in ("gpt_oss", "nemotron_h", "qwen3_vl") else "eager",
+        "prefill_mode": case["reference"].get("prefill_mode", "full"),
+        "trust_remote_code": case["reference"].get("trust_remote_code", False),
+        "device_map": None,
+        "max_memory": None,
+    }
+
+
+def check_reference(case: dict, profile: dict, report: dict) -> None:
+    model, runtime = report["model"], report["runtime"]
+    expected = case["model"]["model_type"]
+    if (model["declared_model_type"] != expected
+            or model["model_type"] != loaded_model_type(expected)
+            or model["auto_model_class"] != loader_name(expected)):
+        raise ValueError("the reference model type or loader differs from the pilot request")
+    for key, value in reference_settings(case, profile).items():
+        if type(runtime[key]) is not type(value) or runtime[key] != value:
+            raise ValueError(f"the reference {key} differs from the pilot request")
+    loaded = runtime["loaded_dtype"]
+    if (not isinstance(loaded, str) or loaded in ("", "None", "auto")
+            or (runtime["dtype"] != "auto" and runtime["dtype"] != loaded)):
+        raise ValueError("missing or inconsistent loaded reference dtype")
+
+
 def artifact_metrics(path: pathlib.Path) -> dict:
     report = json.loads(path.read_text())
     return {
+        "model": report["model"],
         "timings": report.get("timings"),
         "memory": report.get("memory"),
         "runtime": report.get("runtime"),
@@ -345,6 +379,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         summary["artifacts"]["oi_kit_inference_correctness"] = str(actual_json)
         write_json(summary_path, summary)
 
+        settings = reference_settings(case, profile)
         reference_command = [
             "python",
             str(SCRIPT_DIR / "reference_runner.py"),
@@ -356,19 +391,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             str(model_dir),
             "--output",
             str(reference_prefix),
-            "--device",
-            "cuda:0",
-            "--dtype",
-            "auto" if profile["reference_dtype"] == "checkpoint_native" else "bfloat16",
-            "--attn-implementation",
-            "auto" if case["family"] in ("gpt_oss", "nemotron_h", "qwen3_vl") else "eager",
-            "--prefill-mode",
-            case["reference"].get("prefill_mode", "full"),
+            "--device", settings["device"],
+            "--dtype", settings["dtype"],
+            "--attn-implementation", settings["attn_implementation"],
+            "--prefill-mode", settings["prefill_mode"],
             "--warmup-runs",
             "1",
             "--overwrite",
         ]
-        if case["reference"].get("trust_remote_code"):
+        if settings["trust_remote_code"]:
             reference_command.append("--trust-remote-code")
         run_command(
             reference_command,
@@ -376,6 +407,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output_dir / "transformers-correctness.log",
         )
         check_text_export(reference_json, model_dir, prompt, steps, probe=actual_json)
+        check_reference(case, profile, artifact_metrics(reference_json))
         summary["artifacts"]["transformers_correctness"] = str(reference_json)
         write_json(summary_path, summary)
 
