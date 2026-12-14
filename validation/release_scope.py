@@ -49,7 +49,7 @@ def public_surface(source: str) -> list[list[str]]:
               if not m.group().startswith(("//", "/*"))]
     declarations = []
     for start, token in enumerate(tokens):
-        if token != "pub" or tokens[start + 1:start + 2] == ["("]:
+        if token != "impl" and (token != "pub" or tokens[start + 1:start + 2] == ["("]):
             continue
         # Attributes can hide or change a public item even when its signature
         # stays identical (for example adding #[test] or #[cfg(test)]).
@@ -68,16 +68,18 @@ def public_surface(source: str) -> list[list[str]]:
         brackets = 0
         parentheses = 0
         angles = 0
-        aggregate = False
+        # Trait implementations expose associated items without a pub token.
+        # Keep whole impl blocks when visibility cannot be established here.
+        aggregate = token == "impl"
         for item in tokens[start:]:
             declaration.append(item)
-            aggregate |= item in ("struct", "enum", "trait", "union")
+            aggregate |= item in ("struct", "enum", "trait", "union", "use")
             brackets += (item == "[") - (item == "]")
             parentheses += (item == "(") - (item == ")")
             if depth == 0:
                 angles = max(0, angles + (item == "<") - (item == ">"))
             if item == "{":
-                if not aggregate:
+                if not aggregate or (token == "impl" and not depth and (angles or parentheses or brackets)):
                     if brackets or parentheses or angles:
                         # Const expressions in signatures need a real Rust
                         # parser. Conservatively include the remainder so any

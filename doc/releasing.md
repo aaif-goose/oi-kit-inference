@@ -159,7 +159,9 @@ plan as the `release-plan` artifact. Only its narrow reviewed implementation
 scope is eligible: public surface, native/build/toolchain, external dependency,
 and unrecognized changes require the complete matrix. More than 20 files or
 1,000 changed lines also requires full coverage. A move counts as a deletion
-and an addition for both ownership and size limits. This classifier never expands routine PR CI.
+and an addition for both ownership and size limits. The public surface check
+includes grouped re-exports and conservatively compares entire Rust implementation
+blocks, including associated items. This classifier never expands routine PR CI.
 Weekly checks omit the release-only tvOS and visionOS targets. Only successful
 main push or manual runs with a matching receipt that records both `full` and
 `release_targets` as true qualify as new baselines. If none qualifies, the
