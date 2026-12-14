@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from datetime import datetime, timezone
@@ -253,6 +254,12 @@ def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict 
                       *, probe: pathlib.Path | None = None) -> None:
     report = json.loads(path.read_text())
     inputs, output, runtime = report["input"], report["output"], report["runtime"]
+    sidecar = path.with_suffix(".safetensors")
+    if output["tensor_file"] != sidecar.name:
+        raise ValueError(f"{path} does not name this invocation's tensor file")
+    for artifact in (path, sidecar):
+        if artifact.is_symlink() or not artifact.is_file() or artifact.stat().st_nlink != 1:
+            raise ValueError(f"missing or aliased pilot artifact {artifact}")
     if pathlib.Path(report["model"]["checkpoint_path"]).resolve() != model_dir.resolve():
         raise ValueError(f"{path} used a different checkpoint")
     if not inputs["token_ids"] or inputs["token_count"] != len(inputs["token_ids"]):
@@ -292,8 +299,6 @@ def check_performance(path: pathlib.Path, model_dir: pathlib.Path, ids: list[int
     from safetensors import safe_open
 
     sidecar = path.with_suffix(".safetensors")
-    if report["output"]["tensor_file"] != sidecar.name:
-        raise ValueError("unexpected performance sidecar")
     with safe_open(sidecar, framework="np") as tensors:
         for section, field in (("input", "token_ids"), ("output", "fed_token_ids"),
                                ("output", "greedy_token_ids")):
@@ -316,10 +321,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     model_dir = args.model_root / args.case / case["model"]["revision"]
 
+    # A summary can be replaced, but each invocation owns fresh evidence.
+    output_dir = pathlib.Path(tempfile.mkdtemp(prefix="run-", dir=output_dir))
     summary = {
         "schema_version": 1,
         "kind": "cuda_checkpoint_pilot",
-        "run_id": args.run_id,
+        "run_id": args.run_id or output_dir.name,
         "status": "running",
         "started_at": utc_now(),
         "case": args.case,
@@ -358,14 +365,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         performance_prefix = output_dir / (
             f"performance-oi-kit-inference-{args.performance_prompt_tokens}x{args.performance_decode_steps}"
         )
-        if args.overwrite:
-            outputs = [actual_json, reference_json, comparison_json,
-                       actual_prefix.with_suffix(".safetensors"),
-                       reference_prefix.with_suffix(".safetensors")]
-            if not args.skip_performance:
-                outputs.extend(performance_prefix.with_suffix(ext) for ext in (".json", ".safetensors"))
-            for output in outputs:
-                output.unlink(missing_ok=True)
         if args.skip_performance:
             summary["phases"]["oi_kit_inference_performance"] = {"status": "skipped"}
         profile = text_profile(manifest, case, not args.skip_performance)
@@ -411,7 +410,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "1",
                 "--output",
                 str(actual_prefix),
-                "--overwrite",
             ],
             summary["phases"].setdefault("oi_kit_inference_correctness", {}),
             output_dir / "oi-kit-inference-correctness.log",
@@ -438,7 +436,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "--prefill-mode", settings["prefill_mode"],
             "--warmup-runs",
             "1",
-            "--overwrite",
         ]
         if settings["trust_remote_code"]:
             reference_command.append("--trust-remote-code")
@@ -473,7 +470,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 str(profile["require_unambiguous_argmax_match"]).lower(),
                 *(["--argmax-margin-min", str(profile["argmax_margin_min"])]
                   if "argmax_margin_min" in profile else []),
-                "--overwrite",
             ],
             summary["phases"].setdefault("comparison", {}),
             output_dir / "comparison.log",
@@ -510,7 +506,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "1",
                     "--output",
                     str(performance_prefix),
-                    "--overwrite",
                 ],
                 summary["phases"].setdefault("oi_kit_inference_performance", {}),
                 output_dir / "oi-kit-inference-performance.log",

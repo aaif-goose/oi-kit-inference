@@ -655,7 +655,10 @@ phase evidence if a download, load, correctness, or performance phase fails.
 Use `--prompt-id <id>` to select any deterministic correctness prompt from the
 manifest, `--skip-performance` for correctness-only diagnostics, and
 `--refresh-model` only when the pinned checkpoint cache must be downloaded
-again. `--overwrite` replaces result artifacts without discarding that cache.
+again. `--overwrite` replaces the case summary without discarding the cache.
+The summary points to a fresh run directory containing the logs and exports.
+Both exporters must name their own unlinked sibling tensor file. Previous run
+directories remain available for comparison.
 
 For numerical localization, `run_prompt_matrix.py` runs one case across every
 manifest prompt in a single GPU allocation while reusing the checkpoint:
