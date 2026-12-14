@@ -124,15 +124,7 @@
       "all": true
     },
     {
-      "path": "validation/generated_checkpoints/run.py",
-      "all": true
-    },
-    {
-      "path": "validation/generated_checkpoints/outputs.py",
-      "all": true
-    },
-    {
-      "path": "validation/generated_checkpoints/supervision.py",
+      "prefix": "validation/generated_checkpoints/",
       "all": true
     },
     {
@@ -141,18 +133,6 @@
     },
     {
       "path": "oi-kit-inference/Cargo.toml",
-      "all": true
-    },
-    {
-      "path": "validation/generated_checkpoints/plan.py",
-      "all": true
-    },
-    {
-      "path": "validation/generated_checkpoints/catalog.json",
-      "all": true
-    },
-    {
-      "path": "validation/generated_checkpoints/dependencies.json",
       "all": true
     },
     {

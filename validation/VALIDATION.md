@@ -441,24 +441,20 @@ records both in the top-level `execution` field of `results.json`.
 Pull requests compare the head with its merge base with the target branch.
 Main pushes compare against the nearest ancestor among the last 100 successful
 main push runs of CI. This includes changes from cancelled or failed runs.
-Retirement checks cover every first-parent catalog revision from the PR merge
-base or verified ancestor, including intermediate commits and the previous push
-tip. A catalog edit requires the entire first-parent catalog history, even with
-a verified ancestor, to preserve older retirement and recovery obligations.
-Without a verified ancestor CI selects every case and checks the full history.
-Shallow history cannot certify a run requiring full history.
-Historical publication metadata may repeat keys. Ambiguous case IDs fail
-planning. For an unreadable historical catalog only, review a corrected snapshot
-and add a `history_recoveries` entry in the candidate catalog keyed by the broken
-commit SHA, with the corrected commit SHA in `catalog` and an explanation in
-`reason`. Both SHAs must be full length. The recovered IDs still require retirements.
-An unclassified path, missing history or changed coverage policy
-selects all cases. With unchanged policy, a source change matching an
-unresolved tag also selects all cases. Paths on both sides of a rename
-participate in the comparison. When removing a case, record its ID and
-reason in the catalog's `retired` table.
-Full runs also check retirements against the supplied comparison revision.
-Without one, `--full` checks the entire available first-parent catalog history.
+
+The planner compares live case IDs at that baseline and the candidate. Give
+each removed ID a reason in the candidate catalog's `retired` table. Once the
+baseline no longer contains that ID, Git retains the explanation and the
+entry may be removed. Cases added and removed between the two revisions
+create no retirement obligation. Planning fails if the comparison catalog
+has ambiguous IDs, even when `--full` is set.
+
+An unclassified path, missing baseline or changed coverage policy selects
+all cases. With unchanged policy, a source change matching an unresolved
+tag also selects all cases. Both sides of a rename participate in the diff.
+Use `--full` with `--base` or `--previous` to check removals while running every
+case. Without a baseline the planner validates the current catalog and
+dependency map and skips the removal check.
 
 Run from the root of the candidate checkout after committing catalog and dependency
 map changes. The planner reads both files from the candidate commit. Select a PR scope with
