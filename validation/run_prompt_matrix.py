@@ -14,9 +14,9 @@ from datetime import datetime, timezone
 from typing import Optional, Sequence
 
 if __package__:
-    from .run_pilot_case import check_reference, select_prompt
+    from .run_pilot_case import check_model, check_reference, read_report, select_prompt
 else:
-    from run_pilot_case import check_reference, select_prompt
+    from run_pilot_case import check_model, check_reference, read_report, select_prompt
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 
@@ -118,7 +118,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return_code = None
         try:
             return_code = subprocess.run(command, check=False).returncode
-            pilot = json.loads(pilot_path.read_text())
+            pilot = read_report(pilot_path)
             if (pilot.get("run_id") != run_id or pilot.get("case") != args.case
                     or pilot.get("pilot_scope", {}).get("correctness_inputs")
                     != ["text_correctness." + prompt_id]):
@@ -140,6 +140,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 steps = profile["teacher_forced_decode_steps"]
                 actual = pilot["evidence"]["oi_kit_inference_correctness"]
                 reference = pilot["evidence"]["transformers_correctness"]
+                model_dir = args.model_root / args.case / case["model"]["revision"]
+                for report in (actual, reference):
+                    check_model(report, model_dir, case["model"]["model_type"])
                 check_reference(case, profile, reference)
                 if (pilot["model"] != case["model"]
                         or actual["input"]["prompt"] != select_prompt(manifest, prompt_id)["text"]
