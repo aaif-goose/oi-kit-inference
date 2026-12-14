@@ -358,16 +358,11 @@ fn inline_attention(
         .with_grid([FUSED_ATTENTION_THREADS, tiles, 1])
         .with_thread_group([FUSED_ATTENTION_THREADS, 1, 1])
         .with_output_arg([batch, heads, rows, output_width], Dtype::Float32);
-    let layout = |a: &Array| {
-        if tile.ordered_self {
-            Ok(a.clone())
-        } else {
-            a.contiguous(false, stream)
-        }
+    let query = if tile.ordered_self {
+        query.clone()
+    } else {
+        query.contiguous(false, stream)?
     };
-    let query = layout(query)?;
-    let keys = layout(keys)?;
-    let values = layout(transposed_values)?;
     FUSED_ATTENTION.with(|cell| {
         if cell.borrow().is_none() {
             *cell.borrow_mut() = Some(MetalKernel::new(
@@ -384,7 +379,15 @@ fn inline_attention(
             .as_ref()
             .expect("ordered fused attention kernel initialized")
             .apply_one_device(
-                [&query, &keys, &values, mask, sinks, dimensions, scale],
+                [
+                    &query,
+                    keys,
+                    transposed_values,
+                    mask,
+                    sinks,
+                    dimensions,
+                    scale,
+                ],
                 &config,
                 stream,
             )
