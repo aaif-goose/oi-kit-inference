@@ -469,6 +469,10 @@
       ]
     },
     {
+      "path": "oi-kit-inference-gguf/src/packed_words.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-architectures/src/llama/checkpoint.rs",
       "tags": [
         "llama-checkpoint",
