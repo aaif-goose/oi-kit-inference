@@ -1546,7 +1546,9 @@ unfolded convolution scratch end their lifetimes instead of overlapping subseque
 layers. A routed block releases the gate and up projections and their product
 when a downstream evaluation consumes them. For a selected indexed reduction, multi-token windows read projected slots
 through sorted indices and write token rows. The envelope includes index and
-coefficient scratch, per-window token outputs and their concatenation. A
+coefficient scratch, per-window token outputs and their concatenation.
+Sequential group-order reduction rounds each sum to the projected slot dtype,
+including when its route coefficients are F32. A
 singleton tail or an unresolved execution path retains the general slot layout.
 After downstream evaluation the indexed sum retains its independent token-row
 result. Routing metadata, projected slots and partial window sums expire.

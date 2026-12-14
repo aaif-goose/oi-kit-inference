@@ -1152,13 +1152,21 @@ fn describe_topology_workspace(
                         };
                         let output = output_bytes(&invocation)?;
                         let final_bank = ordinal + 1 == projections.len();
-                        let projected = product(&[rows, *selected, p.output, upper_scalar])?;
                         let compact = reduced_outputs.filter(|_| final_bank);
+                        // The ordered sum rounds to the projection dtype even with
+                        // F32 coefficients. Its slot rows, window sums and joined
+                        // result share that width. The GELU graph can still widen.
+                        let output_width = if compact.is_some() {
+                            operand_bytes.unwrap_or(upper_scalar)
+                        } else {
+                            upper_scalar
+                        };
+                        let projected = product(&[rows, *selected, p.output, output_width])?;
                         let layout = match compact {
                             Some(copies) => {
                                 // Only the independently allocated result survives evaluation.
                                 // A concatenation can overlap all of its window results.
-                                let token_rows = product(&[rows, p.output, upper_scalar])?;
+                                let token_rows = product(&[rows, p.output, output_width])?;
                                 schedule.allocation(
                                     "expert-token-output",
                                     MemoryBytes::estimated(
