@@ -48,7 +48,8 @@ jobs:
           args=()
           if [[ "$FULL" == true ]]; then
             args+=(--full)
-          elif [[ -n "$PR_BASE" ]]; then
+          fi
+          if [[ -n "$PR_BASE" ]]; then
             args+=(--base "$PR_BASE")
           elif [[ -n "$PREVIOUS" ]]; then
             args+=(--previous "$PREVIOUS")

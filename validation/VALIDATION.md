@@ -412,6 +412,8 @@ and target tip, or against the old tip of a fast-forward push. An unclassified
 path, unresolved tag, missing history or changed coverage policy selects all
 cases. Paths on both sides of a rename participate in the comparison. When
 removing a case, record its ID and reason in the catalog's `retired` table.
+Full runs also check retirements against the supplied comparison revision.
+Without one, `--full` compares with the first parent when available.
 
 Run from the root of the candidate checkout after committing catalog and dependency
 map changes. The planner reads both files from the candidate commit. Select a PR scope with

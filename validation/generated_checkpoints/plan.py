@@ -132,13 +132,14 @@ def select(args: argparse.Namespace) -> dict:
     paths = []
     full_reason = "full mode requested" if args.full else None
 
-    if args.base or args.previous:
+    if args.base or args.previous or args.full:
         try:
-            if args.previous:
-                base = resolve(args.previous)
-            else:
+            if args.base:
                 branch_tip = resolve(args.base)
                 base = git("merge-base", branch_tip, head).decode().strip()
+            else:
+                # Manual and scheduled full runs have no push event to compare.
+                base = resolve(args.previous or f"{head}^")
             paths = changed_paths(base, head)
         except subprocess.CalledProcessError:
             full_reason = full_reason or "comparison history unavailable"
@@ -148,18 +149,22 @@ def select(args: argparse.Namespace) -> dict:
     if base:
         try:
             previous_catalog = read_catalog(document(CATALOG, base))
-            previous_rules = read_rules(document(DEPENDENCIES, base))
         except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
-            full_reason = full_reason or "comparison catalog or dependency map unavailable"
+            full_reason = full_reason or "comparison catalog unavailable"
         else:
             removed = {case["id"] for case in previous_catalog["cases"]} - {
                 case["id"] for case in cases
             }
             if unrecorded := sorted(removed - catalog["retired"].keys()):
                 raise ValueError(f"removed cases need retirement reasons: {', '.join(unrecorded)}")
-            # A change in the classification or coverage policy runs every live case.
-            if previous_rules != rules or previous_catalog != catalog:
-                full_reason = full_reason or "catalog or dependency map changed"
+            # Missing historical rules cannot suppress the retirement check.
+            try:
+                previous_rules = read_rules(document(DEPENDENCIES, base))
+            except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+                full_reason = full_reason or "comparison dependency map unavailable"
+            else:
+                if previous_rules != rules or previous_catalog != catalog:
+                    full_reason = full_reason or "catalog or dependency map changed"
 
     dependencies = {
         case["id"]: {*case["tags"], case["profile"], case["format"]}
