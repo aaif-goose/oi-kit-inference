@@ -4507,7 +4507,9 @@
       "recipe": "flash-next-mlx-lexical-table-4bit",
       "lane": "candle-cpu",
       "tags": [
-        "qwen4-exp-checkpoint"
+        "qwen4-exp-checkpoint",
+        "image",
+        "video"
       ],
       "sources": [
         {
@@ -4569,7 +4571,9 @@
       "recipe": "flash-next-mlx-lexical-table-optiq",
       "lane": "candle-cpu",
       "tags": [
-        "qwen4-exp-checkpoint"
+        "qwen4-exp-checkpoint",
+        "image",
+        "video"
       ],
       "sources": [
         {
@@ -4601,7 +4605,9 @@
       "recipe": "flash-next-mlx-lexical-table-6bit",
       "lane": "candle-cpu",
       "tags": [
-        "qwen4-exp-checkpoint"
+        "qwen4-exp-checkpoint",
+        "image",
+        "video"
       ],
       "sources": [
         {
@@ -4633,7 +4639,9 @@
       "recipe": "flash-next-mlx-lexical-table-8bit",
       "lane": "candle-cpu",
       "tags": [
-        "qwen4-exp-checkpoint"
+        "qwen4-exp-checkpoint",
+        "image",
+        "video"
       ],
       "sources": [
         {
@@ -13409,7 +13417,8 @@
       "lane": "candle-cpu",
       "tags": [
         "inkling2-checkpoint",
-        "embedded-prediction"
+        "embedded-prediction",
+        "image"
       ],
       "sources": [
         {
@@ -13437,7 +13446,8 @@
       "lane": "candle-cpu",
       "tags": [
         "inkling2-checkpoint",
-        "embedded-prediction"
+        "embedded-prediction",
+        "image"
       ],
       "sources": [
         {
@@ -13465,7 +13475,8 @@
       "lane": "candle-cpu",
       "tags": [
         "inkling2-checkpoint",
-        "embedded-prediction"
+        "embedded-prediction",
+        "image"
       ],
       "sources": [
         {
@@ -13493,7 +13504,8 @@
       "lane": "candle-cpu",
       "tags": [
         "inkling2-checkpoint",
-        "embedded-prediction"
+        "embedded-prediction",
+        "image"
       ],
       "sources": [
         {
@@ -13521,7 +13533,8 @@
       "lane": "candle-cpu",
       "tags": [
         "inkling2-checkpoint",
-        "embedded-prediction"
+        "embedded-prediction",
+        "image"
       ],
       "sources": [
         {
