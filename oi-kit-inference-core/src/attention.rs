@@ -256,6 +256,62 @@ impl InputScoreAttentionMechanism {
     }
 }
 
+/// Selection of a complete-key query tile and its evaluation batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryTileMode {
+    /// Ordinary score-element budget and batch size.
+    Ordinary,
+    /// Wider score tiles with the ordinary number of outstanding tiles.
+    Wide,
+    /// Wider tiles sharing the ordinary batch's live score-row budget.
+    WideRowLimited,
+}
+
+impl QueryTileMode {
+    /// Computes query rows per tile and tiles per evaluation. Inputs are
+    /// positive kernel limits. The ratio uses whole tiles, with at least one.
+    pub fn geometry(
+        self,
+        facts: InputScoreAttentionMechanism,
+        keys: u64,
+        batch: u64,
+    ) -> (u64, u64) {
+        let rows = |budget: u64| (budget / keys.max(1)).clamp(1, facts.max_query_rows.max(1));
+        let ordinary = rows(facts.score_tile_elements);
+        if self == Self::Ordinary {
+            return (ordinary, batch);
+        }
+        let wide = rows(facts.query_tile_score_bound(keys));
+        let live = if self == Self::WideRowLimited {
+            ((u128::from(batch) * u128::from(ordinary) / u128::from(wide)) as u64).max(1)
+        } else {
+            batch
+        };
+        (wide, live)
+    }
+}
+
+/// Full-key selection for ordered F32 products and compatible BF16 scores.
+/// Other operand combinations use ordinary tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryTileSelection {
+    /// Longest BF16 key row supported by the wider score kernel.
+    pub wide_bf16_max_keys: u64,
+}
+
+impl QueryTileSelection {
+    /// Selects the mode from native product and score-kernel eligibility.
+    pub fn mode(self, keys: u64, ordered_f32: bool, compatible_bf16: bool) -> QueryTileMode {
+        if ordered_f32 {
+            QueryTileMode::WideRowLimited
+        } else if compatible_bf16 && keys <= self.wide_bf16_max_keys {
+            QueryTileMode::Wide
+        } else {
+            QueryTileMode::Ordinary
+        }
+    }
+}
+
 /// Native retention contract for tiles that each attend to the entire key row.
 /// Beyond this limit, block facts apply when declared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,6 +325,10 @@ pub struct FullKeyAttentionTiles {
     /// tiling threshold and the fallback key-tile limit stay independent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wider_score_tile_elements: Option<u64>,
+    /// Device-selected operand dispatch. Absence retains the wider tile and
+    /// maximum batch envelope for callers without kernel selection evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<QueryTileSelection>,
     /// Full-key preparation and products preserve the physical K/V head axis.
     /// Without this fact the planner allows replication across query heads.
     #[serde(default)]

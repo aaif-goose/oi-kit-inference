@@ -449,6 +449,7 @@ pub(crate) const INPUT_SCORE_WORKSPACE:
             } else {
                 None
             },
+            selection: None,
             preserves_key_value_heads: !cfg!(feature = "cuda"),
             shared_key_value_copies: 4,
             max_live_query_tiles: INPUT_SCORE_LIVE_TILE_BATCH as u64,
@@ -460,6 +461,31 @@ pub(crate) const INPUT_SCORE_WORKSPACE:
 // Keep only this many full-key tile graphs live at once. Completed outputs and
 // invocation-local K/V layouts survive each synchronous evaluation; score,
 // softmax and projection temporaries do not. Small invocations stay lazy.
+/// Attach operand-dependent rules only for a positively identified Metal GPU.
+pub(crate) fn input_score_workspace(
+    metal: bool,
+) -> oi_kit_inference_core::attention::InputScoreAttentionMechanism {
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    if metal {
+        let mut facts = INPUT_SCORE_WORKSPACE;
+        facts
+            .full_key_tiles
+            .as_mut()
+            .expect("full-key geometry")
+            .selection = Some(METAL_QUERY_TILES);
+        return facts;
+    }
+    #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+    let _ = metal;
+    INPUT_SCORE_WORKSPACE
+}
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+const METAL_QUERY_TILES: oi_kit_inference_core::attention::QueryTileSelection =
+    oi_kit_inference_core::attention::QueryTileSelection {
+        wide_bf16_max_keys: score_softmax::MAX_KEYS as u64,
+    };
+
 const INPUT_SCORE_LIVE_TILE_BATCH: usize = 32;
 const INPUT_SCORE_KEY_TILE_POSITIONS: usize = 256;
 const INPUT_SCORE_BATCHED_KEY_QUERY_ROWS: u64 = 64;
@@ -1131,10 +1157,11 @@ fn input_score_attention_with_tile_batches(
         stream,
     )?;
     let mut outputs = Vec::new();
+    use oi_kit_inference_core::attention::QueryTileMode;
+    let positions = keys.dim(2) as u64;
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
-    let wide_tile = (prepared.ordered.is_some()
-        || (keys.dim(2) <= score_softmax::MAX_KEYS
-            && sinks.is_none()
+    let mode = if stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu {
+        let compatible_bf16 = sinks.is_none()
             && softcap.is_none()
             && mask.as_ref().is_none_or(|value| {
                 matches!(
@@ -1144,26 +1171,17 @@ fn input_score_attention_with_tile_batches(
             })
             && [queries, keys, values]
                 .iter()
-                .all(|value| value.dtype() == Dtype::Bfloat16)))
-        && stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu;
+                .all(|value| value.dtype() == Dtype::Bfloat16);
+        METAL_QUERY_TILES.mode(positions, prepared.ordered.is_some(), compatible_bf16)
+    } else {
+        QueryTileMode::Ordinary
+    };
     #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
-    let wide_tile = false;
-    let score_tile_elements = if wide_tile {
-        INPUT_SCORE_WORKSPACE.query_tile_score_bound(keys.dim(2) as u64)
-    } else {
-        INPUT_SCORE_WORKSPACE.score_tile_elements
-    };
-    let query_step = (score_tile_elements as i32 / keys.dim(2))
-        .clamp(1, INPUT_SCORE_WORKSPACE.max_query_rows as i32);
-    // Wider ordered tiles share K/V layout work. Preserve the narrow path's
-    // live score-row bound and its evaluation boundary across layers.
-    let live_tile_batch = if wide_tile && prepared.ordered.is_some() {
-        let narrow_step = (INPUT_SCORE_WORKSPACE.score_tile_elements as i32 / keys.dim(2))
-            .clamp(1, INPUT_SCORE_WORKSPACE.max_query_rows as i32);
-        (live_tile_batch.saturating_mul(narrow_step as usize) / query_step as usize).max(1)
-    } else {
-        live_tile_batch
-    };
+    let mode = QueryTileMode::Ordinary;
+    let (query_step, live_tile_batch) =
+        mode.geometry(INPUT_SCORE_WORKSPACE, positions, live_tile_batch as u64);
+    let query_step = query_step as i32;
+    let live_tile_batch = live_tile_batch as usize;
     let tile_count = (queries.dim(2) as usize).div_ceil(query_step as usize);
     let evaluate_batches = tile_count > live_tile_batch;
     let mut completed_tiles = 0;
