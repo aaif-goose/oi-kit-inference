@@ -24,16 +24,21 @@ def git(*args: str) -> bytes:
 
 
 def document(path: str, revision: str, *, historical_catalog: bool = False) -> dict:
+    return parse_document(git("show", f"{revision}:{path}"), f"{path} at {revision}",
+                          historical_catalog=historical_catalog)
+
+
+def parse_document(raw: bytes, source: str, *, historical_catalog: bool = False) -> dict:
     def unique_object(pairs: list[tuple[str, object]]) -> dict:
         result = {}
         for key, value in pairs:
             # Old publication metadata cannot obscure otherwise unambiguous IDs.
             if key in result and (not historical_catalog or key in {"schema", "cases", "id"}):
-                raise ValueError(f"{path}: duplicate JSON key {key!r} at {revision}")
+                raise ValueError(f"{source}: duplicate JSON key {key!r}")
             result[key] = value
         return result
 
-    return json.loads(git("show", f"{revision}:{path}"), object_pairs_hook=unique_object)
+    return json.loads(raw, object_pairs_hook=unique_object)
 
 
 def valid_path(value: str) -> bool:
@@ -302,6 +307,8 @@ def select(args: argparse.Namespace) -> dict:
         if full_reason or reasons[case["id"]]
     ]
     return {"head": head, "base": base, "mode": "all" if full_reason else "affected",
+            "selection": {"base": args.base, "previous": args.previous,
+                          "retirement_base": args.retirement_base, "full": args.full},
             "history_verified": history_verified,
             "full_reason": full_reason, "changed_paths": paths,
             "inventory_complete": catalog["inventory_complete"],
