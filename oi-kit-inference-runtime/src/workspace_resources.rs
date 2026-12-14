@@ -1105,24 +1105,6 @@ fn describe_topology_workspace(
                     router,
                     projections,
                 } => {
-                    charge(
-                        &mut schedule,
-                        "router-projection",
-                        output_bytes(&projection(router, rows, scalar))?,
-                        product(&[rows, *experts, upper_scalar])?,
-                    )?;
-                    // Router scores/probabilities, selection indices, sorted routes
-                    // and weighted reduction are a mechanism-wide planning envelope.
-                    charge(
-                        &mut schedule,
-                        "expert-routing",
-                        0,
-                        add(
-                            product(&[rows, *experts, 8])?,
-                            product(&[rows, *selected, 16])?,
-                        )?,
-                    )?;
-                    transient_pending.insert(index);
                     let reduced_outputs = indexed_reduction_outputs(
                         topology,
                         token_operand,
@@ -1131,6 +1113,33 @@ fn describe_topology_workspace(
                         *selected,
                         *intermediate_size,
                     );
+                    let routing_lifetime = if reduced_outputs.is_some() {
+                        &transient
+                    } else {
+                        &hold
+                    };
+                    schedule.allocation(
+                        "router-projection",
+                        MemoryBytes::estimated(
+                            output_bytes(&projection(router, rows, scalar))?,
+                            product(&[rows, *experts, upper_scalar])?,
+                            "router projection before scoring and selection",
+                        ),
+                        routing_lifetime.clone(),
+                    )?;
+                    schedule.allocation(
+                        "expert-routing",
+                        MemoryBytes::estimated(
+                            0,
+                            add(
+                                product(&[rows, *experts, 8])?,
+                                product(&[rows, *selected, 16])?,
+                            )?,
+                            "router scores, probabilities and sorted routes",
+                        ),
+                        routing_lifetime.clone(),
+                    )?;
+                    transient_pending.insert(index);
                     for (ordinal, p) in projections.iter().enumerate() {
                         let invocation = MechanismInvocation::ExpertDispatch {
                             rows,
@@ -1142,28 +1151,41 @@ fn describe_topology_workspace(
                             element: scalar,
                         };
                         let output = output_bytes(&invocation)?;
-                        // The final bank may publish per-slot rows or their views.
-                        // Earlier projections feed the gated product and have no
-                        // independent owner after the downstream input is evaluated.
-                        let lifetime = if ordinal + 1 == projections.len() {
+                        let final_bank = ordinal + 1 == projections.len();
+                        let projected = product(&[rows, *selected, p.output, upper_scalar])?;
+                        let compact = reduced_outputs.filter(|_| final_bank);
+                        let layout = match compact {
+                            Some(copies) => {
+                                // Only the independently allocated result survives evaluation.
+                                // A concatenation can overlap all of its window results.
+                                let token_rows = product(&[rows, p.output, upper_scalar])?;
+                                schedule.allocation(
+                                    "expert-token-output",
+                                    MemoryBytes::estimated(
+                                        output,
+                                        token_rows,
+                                        "combined token-row result",
+                                    ),
+                                    hold.clone(),
+                                )?;
+                                add(
+                                    mul(copies - 1, token_rows)?,
+                                    product(&[rows, *selected, 32])?,
+                                )?
+                            }
+                            None => projected,
+                        };
+                        // Without an independent token-row result the published slots or
+                        // their views can keep the final bank backing alive.
+                        let lifetime = if final_bank && compact.is_none() {
                             &hold
                         } else {
                             &transient
                         };
-                        let projected = product(&[rows, *selected, p.output, upper_scalar])?;
-                        let layout =
-                            match reduced_outputs.filter(|_| ordinal + 1 == projections.len()) {
-                                Some(copies) => add(
-                                    product(&[rows, copies, p.output, upper_scalar])?,
-                                    // Inverse permutation, group order, weights and sort/scatter scratch.
-                                    product(&[rows, *selected, 32])?,
-                                )?,
-                                None => projected,
-                            };
                         schedule.allocation(
                             "expert-projection",
                             MemoryBytes::estimated(
-                                output,
+                                if compact.is_some() { 0 } else { output },
                                 add(
                                     product(&[rows, *selected, p.input, upper_scalar])?,
                                     add(projected, layout)?,
