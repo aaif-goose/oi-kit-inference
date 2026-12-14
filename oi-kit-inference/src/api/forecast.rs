@@ -476,7 +476,12 @@ impl<
     ) -> Result<GenerationForecast, GenerationForecastError> {
         let (_, output) =
             self.resolve_text_generation_settings(settings, || Ok(input.model_positions))?;
-        let profile = S::loaded_memory_profile(&self.runtime)?;
+        let mut profile = S::loaded_memory_profile(&self.runtime)?;
+        if instrumented || prompt.is_some_and(|p| S::plain_text_prefill_tokens(p).is_none()) {
+            if let Some(topology) = &mut profile.geometry.execution_topology {
+                topology.token_attention = None;
+            }
+        }
         let contract = S::forecast_execution_contract(&self.runtime, prompt, instrumented);
         let prefill = match settings.prefill.automatic_reserve_bytes() {
             Some(_)

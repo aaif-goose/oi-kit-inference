@@ -789,7 +789,14 @@ allowance. Missing attention facts leave the upper end unknown.
 For DiffusionGemma with causal text visibility, an ordinary unobserved, replicated
 plain-text request can complete its initial context in the selected prefill
 chunks. The final chunk enters the block refinement driver with the accumulated
-cache. DiffusionGemma shares its resident context cache across refinement passes.
+cache. For ordinary token prefill the embedding sets the residual precision,
+and each block restores that precision at its output. With
+compatible selected projection and normalization parameters, this establishes
+the attention operand type. The packed MLX lookup supplies F32 and the dense
+BF16 lookup supplies BF16. Prepared media, uncertain bindings and edited
+weights retain the envelope over possible operand types.
+
+DiffusionGemma shares its resident context cache across refinement passes.
 A nonempty cache supplies views of retained K/V and the transient canvas K/V
 separately. MLX processes 32 key positions at a time for all canvas queries and
 evaluates the final output. Sliding layers read the retained window plus the
@@ -1518,10 +1525,10 @@ cargo clippy -p oi-kit-inference-core -p oi-kit-inference-runtime -p oi-kit-infe
 The generic estimator consumes the selected backend's explicit upstream
 evaluation fact. MLX's full-key InputScores path evaluates every batch, including
 the final partial batch, when the invocation exceeds its live tile limit and the
-key row is at most 8,192 positions. The forecast uses the declared upper limit of
-32 live tiles. Merely sharing K/V layouts does not establish this
-boundary. Longer key rows use the backend's synchronous key-block contract
-when available. Short full-key invocations and Fused softcap keep their lazy
+key row is at most 8,192 positions. The forecast uses the selected batch size
+when known and allows up to 32 live tiles otherwise. The evaluation declaration
+establishes this boundary. Longer key rows use the backend's synchronous
+key-block contract when available. Short full-key invocations and Fused softcap keep their lazy
 retention bounds.
 
 At those frontiers, completed feed-forward intermediate projections/products and

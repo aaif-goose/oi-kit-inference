@@ -19,6 +19,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-core/src/admission.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-core/src/attention.rs",
       "all": true
     },
@@ -27,6 +31,10 @@
       "tags": [
         "glm-47-flash-checkpoint"
       ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/memory_estimation.rs",
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/model_inspection.rs",

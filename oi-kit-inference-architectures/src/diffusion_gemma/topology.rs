@@ -91,6 +91,12 @@ pub(crate) fn text(config: &FamilyConfig) -> Result<TextExecutionTopology, Error
         output_softcap: args.final_logit_softcapping.is_some(),
         selected_parameter_promotion_bytes: None,
         selected_parameter_promotion_payloads: Default::default(),
+        token_attention: Some(TokenAttentionFlow {
+            // Token scaling preserves lookup precision. Every block restores
+            // that residual dtype before the next normalized Q/K/V projection.
+            embedding: pinned.embedding().weight.id.as_str().into(),
+            element: None,
+        }),
         projection_input_normalizations: Default::default(),
         f32_rms_normalization_gains: Default::default(),
         projection_storage: Default::default(),

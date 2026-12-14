@@ -67,6 +67,7 @@ pub(super) fn topology() -> EmbeddedPredictionTopology {
         output_softcap: false,
         selected_parameter_promotion_bytes: None,
         selected_parameter_promotion_payloads: Default::default(),
+        token_attention: None,
         projection_input_normalizations: Default::default(),
         f32_rms_normalization_gains: Default::default(),
         projection_storage: Default::default(),

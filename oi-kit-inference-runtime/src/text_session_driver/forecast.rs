@@ -233,6 +233,11 @@ where
         .as_ref()
         .forecast_state_offset()
         .map_err(BackendFailure::from_error)?;
+    if continuation && offset != Some(0) {
+        if let Some(topology) = &mut geometry.execution_topology {
+            topology.token_attention = None;
+        }
+    }
     if !continuation && offset != Some(0) {
         geometry.workspace = None;
         geometry.execution_topology = None;

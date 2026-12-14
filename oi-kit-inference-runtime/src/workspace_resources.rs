@@ -330,6 +330,23 @@ fn describe_topology_workspace(
     } else {
         scalar_bytes
     };
+    let token_operand = if phase == MemoryPhase::Prefill
+        && request.input.model_positions == request.input.text_tokens
+        && request.input.media_positions == 0
+    {
+        use oi_kit_inference_core::checkpoint::TensorDtype;
+        match topology
+            .token_attention
+            .as_ref()
+            .and_then(|flow| flow.element.as_ref())
+        {
+            Some(TensorDtype::F32) => Some(TensorElementType::F32),
+            Some(TensorDtype::Bf16) => Some(TensorElementType::Bf16),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let rows = mul(request.batch_size, query)?;
     let mut schedule = Schedule::new(topology.missing.clone());
     let global = ResourceLifetime::Evaluation(id("request-evaluation"));
@@ -591,7 +608,7 @@ fn describe_topology_workspace(
                             batch: request.batch_size,
                             heads: *query_heads,
                             expanded_width: mul(*query_heads, (*key_width).max(*value_width))?,
-                            operand_type: None,
+                            operand_type: token_operand,
                             bf16_score_compatible: !*softcap && !*sinks,
                             physical_kv_width: Some(mul(
                                 *kv_heads,

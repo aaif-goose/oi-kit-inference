@@ -1031,6 +1031,7 @@ fn generic_topology() -> crate::execution_topology::TextExecutionTopology {
         selected_parameter_promotion_bytes: None,
         selected_parameter_promotion_payloads: Default::default(),
         projection_storage: Default::default(),
+        token_attention: None,
         projection_input_normalizations: Default::default(),
         f32_rms_normalization_gains: Default::default(),
         output_invocations: 1,
@@ -1522,6 +1523,39 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
     full.selection = Some(oi_kit_inference_core::attention::QueryTileSelection {
         wide_bf16_max_keys: 48,
     });
+    // The same state width can feed ordered F32 or compatible BF16 scores.
+    // At 32 keys BF16 retains all 24 queries while the ordered batch settles.
+    let prefill_workspace = |dtype, keys| {
+        let mut candidate = chunked.clone();
+        let topology = candidate.domains[0].executions[0]
+            .execution_topology
+            .as_mut()
+            .unwrap();
+        topology.token_attention = Some(crate::execution_topology::TokenAttentionFlow {
+            embedding: "token-table".into(),
+            element: dtype,
+        });
+        phase(
+            &candidate.domains[0],
+            &candidate,
+            MemoryPhase::Prefill,
+            keys,
+            24,
+        )
+        .unwrap()
+        .workspace
+        .upper_bytes
+        .unwrap()
+    };
+    use oi_kit_inference_core::checkpoint::TensorDtype;
+    let bf16 = prefill_workspace(Some(TensorDtype::Bf16), 32);
+    assert!(prefill_workspace(Some(TensorDtype::F32), 32) < bf16);
+    assert_eq!(prefill_workspace(None, 32), bf16);
+    // Beyond the BF16 limit both modes at 64 keys permit eight live rows.
+    assert_eq!(
+        prefill_workspace(Some(TensorDtype::Bf16), 64),
+        prefill_workspace(Some(TensorDtype::F32), 64)
+    );
     let observed = estimate_generation_memory(&chunked).unwrap().domains[0]
         .generation_peak
         .upper_bytes;
