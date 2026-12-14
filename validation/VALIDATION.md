@@ -587,7 +587,10 @@ modality-specific reference runners.
 
 ## Hugging Face CUDA pilot
 
-`run_pilot_case.py` executes one enabled manifest case end to end:
+`run_pilot_case.py` checks the primary text decoder of an enabled Transformers
+case. It rejects realtime and assistant-only cases before GPU discovery or
+download. The summary identifies excluded media inputs and companions. The
+comparison uses the CLI's zero argmax margin unless the profile specifies one.
 
 1. download the checkpoint at its immutable revision;
 2. run oi-kit-inference and Transformers correctness on the same 16-token decode path;
