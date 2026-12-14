@@ -60,8 +60,6 @@ pub(super) fn apply(
         .with_output_arg(scores.shape(), Dtype::Bfloat16);
     let shape = Array::from_slice(scores.shape(), &[4]);
     let scale = Array::from_slice(&[scale], &[1]);
-    // Keep broadcast masks strided. Only the score matrix needs contiguous rows.
-    let scores = scores.contiguous(false, stream)?;
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
@@ -80,7 +78,7 @@ pub(super) fn apply(
         cell.borrow()
             .as_ref()
             .expect("attention softmax kernel initialized")
-            .apply_one_device([&scores, &mask, &shape, &scale], &config, stream)
+            .apply_one_device([scores, &mask, &shape, &scale], &config, stream)
             .map(Some)
     })
 }
