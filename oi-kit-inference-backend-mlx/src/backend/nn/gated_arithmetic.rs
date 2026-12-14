@@ -537,7 +537,17 @@ pub(crate) fn gelu_product(
                     ["output"],
                     r#"
                     uint i=thread_position_in_grid.x;
-                    float x=gate[i];
+                    uint row = i;
+                    int64_t gate_index = 0, up_index = 0;
+                    for (int axis = RANK - 1; axis > 0; --axis) {
+                        uint coord = row % uint(gate_shape[axis]);
+                        row /= uint(gate_shape[axis]);
+                        gate_index += coord * gate_strides[axis];
+                        up_index += coord * up_strides[axis];
+                    }
+                    gate_index += row * gate_strides[0];
+                    up_index += row * up_strides[0];
+                    float x=gate[gate_index];
                     float square=x*x;
                     float cube=square*x;
                     float correction=cube*scalars[0];
@@ -548,10 +558,10 @@ pub(crate) fn gelu_product(
                     float curved=hyperbolic+scalars[2];
                     float half_product=scalars[1]*x;
                     float activated=half_product*curved;
-                    output[i]=activated*up[i];
+                    output[i]=activated*up[up_index];
                     "#,
                     "#pragma clang fp contract(off)\n#pragma clang fp reassociate(off)\n",
-                    true,
+                    false,
                     false,
                 )?);
             }
@@ -561,6 +571,7 @@ pub(crate) fn gelu_product(
                 .apply_one_device(
                     [gate, up, &scalars],
                     &CustomKernelConfig::new()
+                        .with_template_arg_int("RANK", gate.ndim() as i32)
                         .with_grid([size, 1, 1])
                         .with_thread_group([256, 1, 1])
                         .with_output_arg(gate.shape(), Dtype::Float32),

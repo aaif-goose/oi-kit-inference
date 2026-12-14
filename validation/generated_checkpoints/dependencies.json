@@ -19,6 +19,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/gated_arithmetic.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/grouped.rs",
       "all": true
     },

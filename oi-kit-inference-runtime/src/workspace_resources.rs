@@ -1164,8 +1164,7 @@ fn describe_topology_workspace(
                         *intermediate_size,
                     );
                     // The F32 fused GELU emits contiguous rows directly usable
-                    // by the affine down projection. Its two strided input
-                    // halves can both require copies (the gate/up layout charge).
+                    // by the affine down projection.
                     let fused_gelu_windows = indexed_windows.filter(|_| {
                         token_operand == Some(TensorElementType::F32)
                             && rows
@@ -1173,6 +1172,12 @@ fn describe_topology_workspace(
                                 .and_then(|n| n.checked_mul(*intermediate_size))
                                 .is_some_and(|n| i32::try_from(n).is_ok())
                     });
+                    let borrows_gate_up = fused_gelu_windows.is_some()
+                        && topology
+                            .token_attention
+                            .as_ref()
+                            .and_then(|flow| flow.indexed_expert_reduction)
+                            .is_some_and(|policy| policy.strided_affine_gelu);
                     let routing_lifetime = if indexed_windows.is_some() {
                         &transient
                     } else {
@@ -1270,6 +1275,7 @@ fn describe_topology_workspace(
                                     product(&[rows, *selected, 32])?,
                                 )?
                             }
+                            None if ordinal == 0 && borrows_gate_up => 0,
                             None => product(&[rows, *selected, p.output, upper_scalar])?,
                         };
                         // Without an independent token-row result the published slots or

@@ -1315,7 +1315,7 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
     );
     // The slot-indexed sum writes token rows. A one-row tail, a missing
     // selection, or decode still requires the general slot layout.
-    let prefill = |tokens, indexed: bool, affine: Option<(u64, u8)>| {
+    let prefill_layout = |tokens, indexed: bool, affine: Option<(u64, u8)>, strided_affine_gelu| {
         use oi_kit_inference_checkpoint::{AffineQuantization, LinearFormat};
         use oi_kit_inference_core::checkpoint::TensorDtype;
         let mut candidate = r.clone();
@@ -1333,6 +1333,7 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
             }),
             indexed_expert_reduction: indexed.then_some(
                 oi_kit_inference_core::admission::IndexedExpertReduction {
+                    strided_affine_gelu,
                     minimum_window: window,
                     unsplit_tokens: 8,
                     dense_work_bytes: 4096,
@@ -1373,6 +1374,15 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
         .upper_bytes
         .unwrap()
     };
+    let prefill = |tokens, indexed, affine| prefill_layout(tokens, indexed, affine, true);
+    // Both halves of a strided affine gate reuse the projected bank output.
+    // A window with a singleton tail retains the general layout allowance.
+    let affine = Some((64, 0));
+    assert!(prefill(16, true, affine) < prefill_layout(16, true, affine, false));
+    assert_eq!(
+        prefill(17, true, affine),
+        prefill_layout(17, true, affine, false)
+    );
     assert!(prefill(8, true, None) < prefill(8, false, None));
     assert!(prefill(16, true, None) < prefill(16, false, None));
     assert_eq!(prefill(17, true, None), prefill(17, false, None));
