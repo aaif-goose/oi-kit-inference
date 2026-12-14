@@ -11,6 +11,10 @@
       ]
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/attention.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-core/src/attention.rs",
       "all": true
     },

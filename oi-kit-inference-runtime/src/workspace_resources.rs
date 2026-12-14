@@ -582,6 +582,10 @@ fn describe_topology_workspace(
                             batch: request.batch_size,
                             heads: *query_heads,
                             expanded_width: mul(*query_heads, (*key_width).max(*value_width))?,
+                            physical_kv_width: Some(mul(
+                                *kv_heads,
+                                (*key_width).max(*value_width),
+                            )?),
                             queries: query,
                             keys: positions,
                             arithmetic,
@@ -704,6 +708,7 @@ fn describe_topology_workspace(
                         ExplicitAttentionGeometry {
                             batch: request.batch_size,
                             heads: *heads,
+                            physical_kv_width: None,
                             expanded_width: mul(
                                 *heads,
                                 add(key_channels, *rotary)?.max(attended_channels),
@@ -1420,6 +1425,7 @@ struct ExplicitAttentionGeometry {
     batch: u64,
     heads: u64,
     expanded_width: u64,
+    physical_kv_width: Option<u64>,
     queries: u64,
     keys: u64,
     arithmetic: AttentionArithmetic,
@@ -1463,6 +1469,7 @@ fn explicit_attention(
         batch,
         heads,
         expanded_width,
+        physical_kv_width,
         queries: query,
         keys: positions,
         arithmetic,
@@ -1567,7 +1574,17 @@ fn explicit_attention(
         ),
         None => (mul(facts.key_value_copies, tiles)?, query, 0, positions),
     };
-    let expanded = product(&[batch, expanded_width, positions, scalar, copies])?;
+    // Score rows and joined tile outputs still span every query head. Only
+    // the shared RHS preparations can use the physical grouped-query width.
+    let layout_width = if arithmetic != AttentionArithmetic::Fused
+        && facts.full_key_tiles.is_some_and(|full| {
+            full.preserves_key_value_heads && positions <= full.max_key_positions
+        }) {
+        physical_kv_width.unwrap_or(expanded_width)
+    } else {
+        expanded_width
+    };
+    let layouts = product(&[batch, layout_width, positions, scalar, copies])?;
     let scores = product(&[batch, heads, live_rows, score_positions, facts.score_bytes])?;
     let outputs = product(&[batch, expanded_width, query, scalar, output_copies])?;
     let evaluates_inputs = arithmetic == AttentionArithmetic::InputScores
@@ -1575,7 +1592,7 @@ fn explicit_attention(
     Ok(ExplicitAttentionWorkspace {
         total: MemoryBytes::estimated(
             0,
-            add(add(expanded, scores)?, outputs)?,
+            add(add(layouts, scores)?, outputs)?,
             "calibrated K/V layouts, live score tiles and completed outputs",
         ),
         retained_outputs: (arithmetic != AttentionArithmetic::Fused && output_copies > 0)

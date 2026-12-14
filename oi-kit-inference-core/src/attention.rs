@@ -269,7 +269,12 @@ pub struct FullKeyAttentionTiles {
     /// tiling threshold and the fallback key-tile limit stay independent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wider_score_tile_elements: Option<u64>,
-    /// Expanded K/V and native contiguous layouts, in query-width payloads.
+    /// Full-key preparation and products preserve the physical K/V head axis.
+    /// Without this fact the planner allows replication across query heads.
+    #[serde(default)]
+    pub preserves_key_value_heads: bool,
+    /// Shared K/V and native contiguous layouts, in physical-head payloads
+    /// when declared above, otherwise in expanded query-head payloads.
     /// This is charged once per invocation rather than once per query tile.
     pub shared_key_value_copies: u64,
     /// Largest number of unevaluated query tiles retained simultaneously.
