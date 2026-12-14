@@ -1680,15 +1680,41 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         min_keys: 25,
         max_keys: 48,
         score_bytes: 0,
-        row_bytes: 28,
+        row_bytes: 0,
+        tile_bytes: 28,
     });
     rules.bf16_prefill = Some(oi_kit_inference_core::attention::PrefillScoreWorkspace {
         min_keys: 4,
         max_keys: 48,
         key_width_multiple: std::num::NonZeroU64::new(8),
         score_bytes: 8,
-        row_bytes: 36,
+        row_bytes: 8,
+        tile_bytes: 28,
     });
+    // A tile dispatch spans the batch. More sequences grow the matrices
+    // while leaving the number of fixed argument sets unchanged.
+    let argument_cost = |batch| {
+        let mut candidate = selected.clone();
+        candidate.batch_size = batch;
+        let with = prefill_workspace(&candidate, Some(TensorDtype::Bf16), 32);
+        candidate.domains[0].executions[0]
+            .input_score_attention_mechanism
+            .as_mut()
+            .unwrap()
+            .full_key_tiles
+            .as_mut()
+            .unwrap()
+            .selection
+            .as_mut()
+            .unwrap()
+            .bf16_prefill
+            .as_mut()
+            .unwrap()
+            .tile_bytes = 0;
+        with - prefill_workspace(&candidate, Some(TensorDtype::Bf16), 32)
+    };
+    assert!(argument_cost(1) > 0);
+    assert_eq!(argument_cost(1), argument_cost(2));
     let matched = prefill_workspace(&selected, Some(TensorDtype::Bf16), 32);
     assert!(matched < bf16);
     let ordered = Some(TensorDtype::F32);

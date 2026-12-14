@@ -498,7 +498,8 @@ const METAL_QUERY_TILES: oi_kit_inference_core::attention::QueryTileSelection =
             // Inline scores and probabilities live in threadgroup memory. Each
             // dispatch binds six I32 dimensions and one F32 scale.
             score_bytes: 0,
-            row_bytes: 7 * 4,
+            row_bytes: 0,
+            tile_bytes: 7 * 4,
         }),
         bf16_prefill: Some(oi_kit_inference_core::attention::PrefillScoreWorkspace {
             min_keys: score_softmax::MIN_KEYS as u64,
@@ -509,8 +510,10 @@ const METAL_QUERY_TILES: oi_kit_inference_core::attention::QueryTileSelection =
             // on scores can compact oversized allocator backing. The value
             // product consumes the row-major probabilities directly.
             score_bytes: 3 * 2,
-            // Softmax dimensions and scale, two product indices and bias slots.
-            row_bytes: (5 + 2 + 2) * 4,
+            // Each product may bind a group index per output row. Its optional
+            // bias placeholder and the softmax dimensions and scale are per tile.
+            row_bytes: 2 * 4,
+            tile_bytes: (5 + 2) * 4,
         }),
         wide_bf16_max_keys: score_softmax::MAX_KEYS as u64,
     };

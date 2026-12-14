@@ -309,6 +309,9 @@ pub struct PrefillScoreWorkspace {
     pub score_bytes: u64,
     /// Bound for auxiliary arguments and indices per live batch/head/query row.
     pub row_bytes: u64,
+    /// Fixed arguments shared by all batches, heads and rows of one query tile.
+    #[serde(default)]
+    pub tile_bytes: u64,
 }
 
 /// Full-key selection for ordered F32 products and compatible BF16 scores.
