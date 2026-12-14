@@ -49,7 +49,8 @@ cargo run --locked -p oi-kit-inference-evaluation --bin oi-kit-inference-parity 
 Each report names its own tensor file. Relative paths resolve from the report
 directory. Keep the two exports in separate files, even when comparing identical
 scores. The comparator rejects ambiguous paths and aliases of the same file.
-Even with `--overwrite`, the comparison output must be separate from both
+Probe and reference outputs must be separate from replay inputs and their
+tensor payloads. Even with `--overwrite`, the comparison output must be separate from both
 reports and both tensor files. For older reports that repeat the output directory in a relative path, verify
 the payload and set `output.tensor_file` to its basename before comparison.
 

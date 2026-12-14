@@ -95,9 +95,18 @@ def import_runtime():
     return torch, transformers, save_file
 
 
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
 def read_probe(path: pathlib.Path) -> dict:
     try:
-        report = json.loads(path.read_text())
+        report = json.loads(path.read_text(), object_pairs_hook=unique_fields)
         input_ids = report["input"]["token_ids"]
         fed_ids = report["output"]["fed_token_ids"]
     except (OSError, json.JSONDecodeError, KeyError, TypeError) as error:
@@ -308,15 +317,41 @@ def output_paths(prefix: pathlib.Path):
     return prefix.with_suffix(".json"), prefix.with_suffix(".safetensors")
 
 
-def ensure_outputs(json_path: pathlib.Path, tensor_path: pathlib.Path, overwrite: bool) -> None:
-    if json_path == tensor_path:
-        raise ValueError("JSON and SafeTensors output paths must differ")
-    if not overwrite:
-        for path in (json_path, tensor_path):
-            if path.exists():
-                raise ValueError("refusing to replace {}; pass --overwrite".format(path))
-    json_path.parent.mkdir(parents=True, exist_ok=True)
-    tensor_path.parent.mkdir(parents=True, exist_ok=True)
+def reference_inputs(args, probe: dict, model: pathlib.Path) -> list[pathlib.Path]:
+    inputs = [args.probe]
+    if "tensor_file" in probe["output"]:
+        inputs.append(args.probe.parent / probe["output"]["tensor_file"])
+    if args.max_memory:
+        inputs.append(args.max_memory)
+    if model.is_dir():
+        inputs.extend(model / name for name in (
+            "config.json", "generation_config.json", "model.safetensors",
+            "model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json",
+        ))
+        for index in model.glob("*.index.json"):
+            if index.name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+                shards = json.loads(index.read_text(), object_pairs_hook=unique_fields)["weight_map"]
+                inputs.extend(model / name for name in set(shards.values()))
+    elif model.is_file():
+        inputs.append(model)
+    return inputs
+
+
+def ensure_outputs(json_path: pathlib.Path, tensor_path: pathlib.Path, overwrite: bool,
+                   inputs: list[pathlib.Path]) -> None:
+    protected = list(inputs)
+    for path in (json_path, tensor_path):
+        if path.is_symlink() or any(
+            path.resolve() == source.resolve()
+            or (path.exists() and source.exists() and path.samefile(source))
+            for source in protected
+        ):
+            raise ValueError(f"output aliases an input or another output: {path}")
+        if path.exists() and not overwrite:
+            raise ValueError("refusing to replace {}; pass --overwrite".format(path))
+        protected.append(path)
+    for path in (json_path, tensor_path):
+        path.parent.mkdir(parents=True, exist_ok=True)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -329,7 +364,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "--revision is required when the reference model is not a local path"
             )
         json_path, tensor_path = output_paths(args.output)
-        ensure_outputs(json_path, tensor_path, args.overwrite)
+        ensure_outputs(json_path, tensor_path, args.overwrite,
+                       reference_inputs(args, probe, pathlib.Path(model_source)))
         torch, transformers, save_file = import_runtime()
         device = torch.device(args.device)
         if device.type == "cuda" and not torch.cuda.is_available():
@@ -337,7 +373,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         # A multimodal checkpoint's nested text model is not its loader type.
         if pathlib.Path(model_source).is_dir():
-            model_type = json.loads((pathlib.Path(model_source) / "config.json").read_text())["model_type"]
+            model_type = json.loads((pathlib.Path(model_source) / "config.json").read_text(),
+                                    object_pairs_hook=unique_fields)["model_type"]
         else:
             model_type = transformers.AutoConfig.from_pretrained(
                 model_source, revision=args.revision, local_files_only=args.local_files_only,

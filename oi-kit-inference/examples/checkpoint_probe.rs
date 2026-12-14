@@ -17,7 +17,9 @@ use clap::{Parser, ValueEnum};
 use oi_kit_inference_backend_mlx::backend::MlxBackend;
 use oi_kit_inference_backend_mlx::native::ExecutionContext;
 use oi_kit_inference_core::{
-    artifact::{inspect_artifact_source, ArtifactSource, CompanionSelection},
+    artifact::{
+        inspect_artifact_source, ArtifactSource, CompanionSelection, ModelConfigurationResolver,
+    },
     backend::TextSessionNative,
     prepare_inspected_model, BackendSession as _, Completion as _, InputExtent, InputMetadataKey,
     InputModality, InputPayloadKind, ObservationValue, PreparedInputPart, PreparedInputPayload,
@@ -512,7 +514,7 @@ fn main() -> Result<()> {
 
     let json_path = args.output.with_extension("json");
     let tensor_path = args.output.with_extension("safetensors");
-    ensure_distinct_outputs(&json_path, &tensor_path)?;
+    ensure_distinct_outputs(&args, &json_path, &tensor_path)?;
     ensure_output_policy(&json_path, &tensor_path, args.overwrite)?;
     create_parent(&json_path)?;
     create_parent(&tensor_path)?;
@@ -594,10 +596,43 @@ fn main() -> Result<()> {
     } else {
         source
     };
-    let inspection = inspect_artifact_source(
-        &source,
-        &oi_kit_inference_architectures::configuration::MODEL_CONFIGURATIONS,
-    )?;
+    let resolver = &oi_kit_inference_architectures::configuration::MODEL_CONFIGURATIONS;
+    let inspection = inspect_artifact_source(&source, resolver)?;
+    // Only admitted payloads are inputs. An index can point into subdirectories,
+    // and a sibling SafeTensors file can be a previous score export.
+    let mut inputs = Vec::new();
+    let plan = inspection.architecture_plan();
+    let (root, sidecars) = if let Some(gguf) = inspection.validated_gguf() {
+        for checkpoint in std::iter::once(gguf.checkpoint()).chain(
+            gguf.companions()
+                .map(|(_, companion)| companion.checkpoint()),
+        ) {
+            inputs.extend(checkpoint.shards().iter().map(|s| s.path().to_owned()));
+        }
+        (
+            args.model.parent().unwrap_or(Path::new(".")),
+            resolver.gguf_sidecar_names(plan),
+        )
+    } else {
+        let shards = inspection
+            .safetensors_shards()
+            .context("missing inspected shards")?;
+        inputs.extend_from_slice(shards.payload_paths());
+        inputs.push(args.model.join("model.safetensors.index.json"));
+        (args.model.as_path(), resolver.sidecar_names(plan))
+    };
+    inputs.extend(sidecars.iter().map(|name| root.join(name)));
+    for name in [
+        "config.json",
+        "generation_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "processor_config.json",
+        "preprocessor_config.json",
+    ] {
+        inputs.push(root.join(name));
+    }
+    protect_inputs(inputs, &json_path, &tensor_path)?;
     let configuration = inspection.configuration();
     let model_family = configuration.family().to_owned();
     let declared_model_type = configuration.declared_model_type().to_owned();
@@ -1075,9 +1110,47 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-fn ensure_distinct_outputs(json: &Path, tensors: &Path) -> Result<()> {
-    if json == tensors {
-        bail!("JSON and SafeTensors output paths must differ");
+fn ensure_distinct_outputs(args: &Args, json: &Path, tensors: &Path) -> Result<()> {
+    let mut protected = Vec::new();
+    for path in [&args.residency_plan, &args.expert_cache_plan]
+        .into_iter()
+        .flatten()
+    {
+        protected.push(path.clone());
+    }
+    if let Some(path) = &args.image_reference {
+        let reference: ImageReference = serde_json::from_slice(&fs::read(path)?)?;
+        protected.extend([
+            path.clone(),
+            path.with_file_name(reference.output.tensor_file),
+        ]);
+    }
+    if let Some(path) = &args.prepared_reference {
+        let reference: PreparedReference = serde_json::from_slice(&fs::read(path)?)?;
+        protected.extend([path.clone(), path.with_file_name(reference.tensor_file)]);
+    }
+    protect_inputs(protected, json, tensors)
+}
+
+fn protect_inputs(mut protected: Vec<PathBuf>, json: &Path, tensors: &Path) -> Result<()> {
+    for output in [json, tensors] {
+        ensure!(
+            !output.is_symlink(),
+            "refusing symbolic link output {}",
+            output.display()
+        );
+        for input in &protected {
+            ensure!(
+                output != input
+                    && !(output.try_exists()?
+                        && input.try_exists()?
+                        && same_file::is_same_file(output, input)?),
+                "output {} aliases {}",
+                output.display(),
+                input.display()
+            );
+        }
+        protected.push(output.to_owned());
     }
     Ok(())
 }
