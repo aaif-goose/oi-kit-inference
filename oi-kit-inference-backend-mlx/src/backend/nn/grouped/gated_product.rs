@@ -11,6 +11,15 @@ mod prepared;
 
 const GROUPED_PROJECTION_CHUNK_THRESHOLD: i32 = 64;
 const GROUPED_PROJECTION_CHUNK_TOKENS: i32 = 32;
+pub(crate) const INDEXED_EXPERT_REDUCTION:
+    oi_kit_inference_core::admission::IndexedExpertReduction =
+    oi_kit_inference_core::admission::IndexedExpertReduction {
+        minimum_window: std::num::NonZeroU32::new(GROUPED_PROJECTION_CHUNK_TOKENS as u32).unwrap(),
+        unsplit_tokens: GROUPED_PROJECTION_CHUNK_THRESHOLD as u32,
+        dense_work_bytes: GROUPED_PREFILL_WORK_BYTES as u64,
+        dense_limit: std::num::NonZeroU32::new(256).unwrap(),
+    };
+
 const BATCHED_ROUTE_PLAN_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -809,10 +818,11 @@ impl PackedGatedProductGroups {
         let Some(fitting) = GROUPED_PREFILL_WORK_BYTES.checked_div(standard_bytes) else {
             return Ok(PrefillWindow::full(GROUPED_PROJECTION_CHUNK_TOKENS));
         };
-        let ordinary = fitting.clamp(
-            GROUPED_PROJECTION_CHUNK_TOKENS as usize,
-            if routed_bf16 && !compact { 256 } else { 512 },
-        ) as i32;
+        let ordinary = if routed_bf16 && !compact {
+            INDEXED_EXPERT_REDUCTION.dense_window(hidden as u64, middle as u64, slots as u64) as i32
+        } else {
+            fitting.clamp(GROUPED_PROJECTION_CHUNK_TOKENS as usize, 512) as i32
+        };
         if grouped_k {
             // Merge whole projection windows. A short final window can select
             // the Q4_K vector dot, whose reduction order differs from batched dots.

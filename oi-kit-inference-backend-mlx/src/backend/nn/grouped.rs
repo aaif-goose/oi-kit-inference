@@ -40,6 +40,7 @@ use units::observe_units;
 pub(crate) use units::NativeGroupedUnitObserver;
 
 pub use gated_product::PackedGatedProductGroups;
+pub(crate) use gated_product::INDEXED_EXPERT_REDUCTION;
 pub use packed_linear::packed_grouped_linear;
 pub use relu2::PackedRelu2Groups;
 pub(crate) use selection::{restore_grouped_slots, weighted_group_sum, GroupSelectionOutput};

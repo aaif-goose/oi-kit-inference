@@ -934,7 +934,10 @@ pub(in crate::backend::nn) fn routed_sum_dtype(
     values: Dtype,
     weights: Dtype,
 ) -> Option<Dtype> {
-    if !(2..=8).contains(&slots) || width < 32 {
+    if !oi_kit_inference_core::admission::IndexedExpertReduction::supports_shape(
+        slots.max(0) as u64,
+        width.max(0) as u64,
+    ) {
         return None;
     }
     match (values, weights) {

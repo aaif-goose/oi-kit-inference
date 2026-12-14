@@ -60,6 +60,41 @@ impl ArchitecturePreparationCapabilities {
     }
 }
 
+/// Ordinary combined expert prefill with a slot-indexed reduction directly
+/// into token rows. Applies to paired unbiased projections, ordered reduction
+/// with F32 coefficients and ordinary GELU on dense BF16 or affine F32 inputs.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IndexedExpertReduction {
+    /// Default affine window and minimum dense window, in tokens.
+    pub minimum_window: std::num::NonZeroU32,
+    /// Invocations up to this many tokens run without splitting.
+    pub unsplit_tokens: u32,
+    /// Scratch budget used to select the ordinary dense window.
+    pub dense_work_bytes: u64,
+    /// Largest ordinary dense window in tokens.
+    pub dense_limit: std::num::NonZeroU32,
+}
+
+impl IndexedExpertReduction {
+    /// The indexed kernel accepts this range for both BF16 and F32 projections.
+    pub fn supports_shape(slots: u64, width: u64) -> bool {
+        (2..=8).contains(&slots) && width >= 32
+    }
+
+    /// Ordinary BF16 projections budget widened intermediates per selected slot.
+    pub fn dense_window(self, hidden: u64, middle: u64, slots: u64) -> u64 {
+        let elements = hidden
+            .saturating_mul(2)
+            .saturating_add(middle.saturating_mul(3));
+        let per_token = elements.saturating_mul(slots).saturating_mul(4);
+        self.dense_work_bytes
+            .checked_div(per_token)
+            .unwrap_or(0)
+            .min(u64::from(self.dense_limit.get()))
+            .max(u64::from(self.minimum_window.get()))
+    }
+}
+
 /// Cold mechanism facts supplied by a concrete backend adapter.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PreparationMechanismCapabilities {
@@ -71,6 +106,9 @@ pub struct PreparationMechanismCapabilities {
     /// companions preserve F32, including weightless value normalization.
     #[serde(default)]
     pub preserves_attention_operand_precision: bool,
+    /// Selected combined expert prefill reduction and its ordinary window policy.
+    #[serde(default)]
+    pub indexed_expert_reduction: Option<IndexedExpertReduction>,
     /// Operator temporaries from a completed layer can be reused by the next layer.
     pub eager_layer_workspace: bool,
     /// Indexed attention gathers and evaluates at most one query's history per lane at a time.
@@ -93,6 +131,7 @@ impl PreparationMechanismCapabilities {
         Self {
             gated_delta_scan: None,
             preserves_attention_operand_precision: false,
+            indexed_expert_reduction: None,
             eager_layer_workspace: false,
             serial_indexed_rows: false,
             safetensors,
