@@ -1,5 +1,7 @@
 //! Authoritative Hugging Face and GGUF family identity and configuration validation.
 
+pub(crate) mod companion_roles;
+
 use oi_kit_inference_checkpoint::{
     recipe::{AtomicRecipeSet, RecipeCatalog},
     schema::{GgufCheckpointPlan, SafetensorsCheckpointPlan},
@@ -230,7 +232,7 @@ impl ModelConfigurationResolver for ModelConfigurations {
                     )
                 })?;
                 let resolved_plan = if let Some(companion) =
-                    validated.companion(&crate::deepseek::draft_gguf::artifact_role())
+                    validated.companion(&companion_roles::deepseek_draft())
                 {
                     let Some(GgufModelConfig::DeepSeekV4(args)) =
                         resolved_plan.gguf_plan().map(|plan| plan.model())
@@ -2728,7 +2730,7 @@ pub fn inspect_artifact_source(
 > {
     use oi_kit_inference_core::artifact::CompanionSelection;
 
-    let role = crate::deepseek::draft_gguf::artifact_role();
+    let role = companion_roles::deepseek_draft();
     let selection = source.companion_selection(&role);
     if !source.path().is_dir()
         || source

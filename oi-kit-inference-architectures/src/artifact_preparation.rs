@@ -342,7 +342,7 @@ pub(crate) fn source_declarations(
                         let keys = source.resolution().source_keys().iter().map(|key| {
                             format!("{}{key}", crate::deepseek::draft_safetensors::NAMESPACE)
                         }).collect();
-                        let id = PhysicalArtifactId::Companion(crate::deepseek::draft_gguf::artifact_role());
+                        let id = PhysicalArtifactId::Companion(crate::configuration::companion_roles::deepseek_draft());
                         declarations.roles.insert(ArtifactSourceRole::Prediction, BTreeMap::from([(id.clone(), keys)]));
                         declarations.artifacts.insert(id, source);
                     } else {
@@ -364,7 +364,7 @@ pub(crate) fn source_declarations(
             oi_kit_inference_core::ArtifactFormat::Gguf => {
                 let primary = plan.gguf_plan().ok_or_else(|| invalid("GGUF artifact omitted its architecture plan".into()))?;
                 let validated = inspection.validated_gguf().ok_or_else(|| invalid("GGUF artifact omitted its validated headers".into()))?;
-                let draft_role = crate::deepseek::draft_gguf::artifact_role();
+                let draft_role = crate::configuration::companion_roles::deepseek_draft();
                 if validated.companions().any(|(role, _)| {
                     *role != ArtifactCompanionRole::MediaProjector
                         && (*role != draft_role || plan.deepseek_gguf_draft().is_none())

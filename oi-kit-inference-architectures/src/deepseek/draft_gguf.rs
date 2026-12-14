@@ -255,10 +255,7 @@ fn source_projection(
     Ok((checkpoint, mapping, resolution))
 }
 
-/// Portable role for an independently stored DeepSeek-V4 predictor.
-pub fn artifact_role() -> oi_kit_inference_core::ArtifactCompanionRole {
-    oi_kit_inference_core::ArtifactCompanionRole::Named("deepseek-v4-draft".into())
-}
+pub use crate::configuration::companion_roles::deepseek_draft as artifact_role;
 
 /// Candidate names scoped to the publisher's matching target profile.
 /// Selecting an exact path disambiguates directories containing both encodings.

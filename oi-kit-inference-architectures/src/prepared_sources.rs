@@ -1883,7 +1883,7 @@ fn source_graph_identity(
                 )
             }));
             for (role, companion) in validated.companions() {
-                if *role == crate::deepseek::draft_gguf::artifact_role()
+                if *role == crate::configuration::companion_roles::deepseek_draft()
                     && inspection
                         .architecture_plan()
                         .prediction_extension()
@@ -2049,7 +2049,7 @@ fn prepare_ordinary_sources(
         })
         .collect::<BTreeMap<_, _>>();
     let mut target_companions = companion_resolutions.clone();
-    target_companions.remove(&crate::deepseek::draft_gguf::artifact_role());
+    target_companions.remove(&crate::configuration::companion_roles::deepseek_draft());
     Ok(PreparedModelSourceGraph {
         prediction_placement: Arc::default(),
         source_identity,
