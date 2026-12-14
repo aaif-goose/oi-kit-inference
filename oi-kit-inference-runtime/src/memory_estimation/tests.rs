@@ -12,6 +12,7 @@ fn workspace(
     persistent: u64,
 ) -> Result<MemoryBytes, CapabilityError> {
     super::workspace(
+        MemoryPhase::Decode,
         execution,
         request,
         positions,
@@ -1709,6 +1710,29 @@ fn iterative_forecast_includes_whole_canvas_after_zero_cache_growth() {
         score_buffer_copies: 8,
     });
     request.domains[0].executions[0].execution_topology = Some(topology);
+    // The same three-token prompt is encoded irrespective of canvas width.
+    let forecast = estimate_generation_memory(&request).unwrap();
+    let mut wider = request.clone();
+    wider.domains[0].executions[0]
+        .execution_topology
+        .as_mut()
+        .unwrap()
+        .iterative
+        .as_mut()
+        .unwrap()
+        .query_rows *= 2;
+    let wide_forecast = estimate_generation_memory(&wider).unwrap();
+    let phases = &forecast.domains[0].phases;
+    let wide_phases = &wide_forecast.domains[0].phases;
+    for (phase, wider) in phases.iter().zip(wide_phases) {
+        match phase.phase {
+            MemoryPhase::Prefill => assert_eq!(phase.workspace, wider.workspace),
+            MemoryPhase::Decode => {
+                assert!(wider.workspace.upper_bytes > phase.workspace.upper_bytes)
+            }
+            _ => {}
+        }
+    }
     let plan = ContinuationMemoryPlan {
         current_positions: 3,
         additional_input_tokens: 0,

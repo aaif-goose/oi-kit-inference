@@ -372,6 +372,11 @@ impl EmbeddedPredictionMemoryPlan {
             MemoryBytes::exact(0)
         } else if self.execution.execution_topology.is_some() {
             crate::workspace_resources::workspace(
+                if prefill {
+                    MemoryPhase::Prefill
+                } else {
+                    MemoryPhase::Decode
+                },
                 &self.execution,
                 target,
                 positions,

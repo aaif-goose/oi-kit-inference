@@ -487,6 +487,13 @@ pub enum MemoryPhase {
     SpeculativeCommit,
 }
 
+impl MemoryPhase {
+    /// Authoritative text invocations encode prompt or finalized block tokens.
+    pub(crate) fn encodes_context(self) -> bool {
+        matches!(self, Self::Prefill | Self::RefinementCommit)
+    }
+}
+
 /// Explainable simultaneous contributions at a phase peak.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseMemoryEstimate {
@@ -589,6 +596,7 @@ fn has_nonmonotonic_state(layout: &StateMemoryLayout) -> bool {
 }
 
 fn workspace(
+    phase: MemoryPhase,
     execution: &ExecutionMemoryPlan,
     request: &GenerationMemoryRequest,
     positions: u64,
@@ -601,7 +609,7 @@ fn workspace(
             "upper live copies must be positive",
         ));
     }
-    crate::workspace_resources::workspace(execution, request, positions, query, persistent)
+    crate::workspace_resources::workspace(phase, execution, request, positions, query, persistent)
 }
 
 pub(crate) fn phase(
@@ -726,6 +734,7 @@ fn phase_over_prefixes(
             transient = transient.add(&media)?;
         }
         transient = transient.add(&workspace(
+            phase,
             execution,
             request,
             positions,
