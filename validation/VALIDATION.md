@@ -490,7 +490,10 @@ the job. To reproduce this placement, build the example with
 `--backend mlx --device cpu:0 --ring-loopback` to `run.py`.
 For a single recipe, pass `--ring 2x1x1` directly to the MLX executable.
 The three numbers select tensor, pipeline, and expert rank counts. The
-launcher requires every local rank to complete successfully.
+launcher requires every local rank to complete successfully. Its deadline is
+180 seconds for DFlash2 and 900 seconds for VoiceChat. The Python runner also
+bounds the whole process group with `--exclusive-timeout` (default 900 seconds)
+and kills remaining ranks on launcher exit, timeout or interruption.
 For VoiceChat, each rank materializes its Nemotron-H backbone partition and the
 replicated speech graph. The cases compare restored and forked PCM within each
 rank, and the launcher compares the complete PCM including codec drain across

@@ -148,7 +148,7 @@ The release gate's Linux build denies workspace Clippy warnings and checks each
 weakly forwarded facade feature (`metal`, `cuda`, `nccl`, `image`, and `audio`)
 without `mlx` at the minimum supported Rust version. Full native validation
 includes integration and documentation targets, ignored semantic/cache tests,
-and five representative Ring smoke contracts. The macOS consumer job runs the
+and six representative Ring smoke contracts. The macOS consumer job runs the
 tests and doctests. Three additional macOS jobs divide the enabled example
 executables between them and link each one with the same package features and
 test profile. Each runner uses Cargo's default compiler parallelism.
@@ -165,7 +165,7 @@ verified baseline `084458c34eabd80eb3bf8d85d13d3c7ea1c5b499`.
 The **Extended Ring conformance** workflow runs the complete synthetic Ring suite
 weekly and on manual dispatch, independently of routine CI and the release
 compatibility gate. It builds the `oi-kit-inference` native Ring integration executable
-once with the optimized `conformance` profile. Five synthetic cases exercise
+once with the optimized `conformance` profile. Six synthetic cases exercise
 partitioned checkpoint loading, bounded consensus, rank-local failure agreement,
 and realtime execution and publication. Released-checkpoint cases run separately
 with their pinned fixtures. Each CI case runs in a fresh process with a deadline

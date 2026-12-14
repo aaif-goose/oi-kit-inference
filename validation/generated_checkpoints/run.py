@@ -38,6 +38,28 @@ def await_case(process: subprocess.Popen, log: Path, deadline: float, timeout: i
             return f"exceeded {timeout}s deadline"
 
 
+def await_ring(process: subprocess.Popen, timeout: int) -> str | None:
+    # Ring runs serially on the main thread. Rank failure markers belong to
+    # the launcher, which normally reaps all of its children before exiting.
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        status = process.wait(timeout=timeout)
+        return f"exit status {status}" if status else None
+    except subprocess.TimeoutExpired:
+        return f"exceeded {timeout}s deadline"
+    finally:
+        try:
+            # A crash or interruption can bypass the launcher's destructors.
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+
 def run_case(executable: Path, placement: list[str], case: dict, directory: Path, timeout: int,
              *, ring: bool = False) -> dict:
     started = time.monotonic()
@@ -59,14 +81,7 @@ def run_case(executable: Path, placement: list[str], case: dict, directory: Path
                 cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, env=env, start_new_session=ring,
             ) as process:
                 if ring:
-                    # Rank failure markers belong to the launcher. Let it reap
-                    # its children, with a final deadline for the whole group.
-                    try:
-                        if status := process.wait(timeout=timeout):
-                            error = f"exit status {status}"
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        error = f"exceeded {timeout}s deadline"
+                    error = await_ring(process, timeout)
                 else:
                     error = await_case(process, log, started + timeout, timeout)
         except OSError as exc:
