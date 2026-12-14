@@ -103,10 +103,11 @@ def main() -> int:
     parser.add_argument("--device", default="cpu:0")
     parser.add_argument("--ring-loopback", action="store_true",
                         help="also run selected Ring fixtures on two local MLX CPU ranks")
-    parser.add_argument("--jobs", default=2)
-    parser.add_argument("--timeout", default=120)
+    # Defer missing numeric values until the input and result paths are known.
+    parser.add_argument("--jobs", nargs="?", const="", default=2)
+    parser.add_argument("--timeout", nargs="?", const="", default=120)
     parser.add_argument(
-        "--exclusive-timeout", default=900,
+        "--exclusive-timeout", nargs="?", const="", default=900,
         help="seconds allowed per exclusive case, including full-geometry checkpoint preparation",
     )
     args = parser.parse_args()

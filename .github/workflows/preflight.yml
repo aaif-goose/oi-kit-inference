@@ -138,7 +138,7 @@ jobs:
         timeout-minutes: 20
         run: |
           python3 validation/run_native_ring_tests.py --features mlx,distributed,metal \
-            --test-timeout 600 --suite-timeout 900 --fail-fast --results-dir target/native-results/ring-smoke
+            --test-timeout 600 --suite-timeout 900 --fail-fast --results-dir "target/native-results/ring-smoke-${{ github.run_id }}-${{ github.run_attempt }}"
       - name: Test concurrent MLX use
         if: inputs.full && matrix.suite == 'consumers'
         run: cargo test --locked -p safemlx --features metal,accelerate --lib concurrent_safe -- --test-threads=1
@@ -148,7 +148,7 @@ jobs:
           name: native-${{ matrix.suite }}-results
           path: |
             target/cargo-timings
-            target/native-results
+            target/native-results/ring-smoke-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 7
       - uses: ./.github/actions/save-rust-cache
         if: matrix.suite != 'portable' && !startsWith(matrix.suite, 'examples-')
