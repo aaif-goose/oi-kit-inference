@@ -456,17 +456,22 @@ runner cannot fit the full-geometry speech cases. The Metal jobs use
 `macos-26-xlarge` by default. Set `GENERATED_CHECKPOINT_METAL_RUNNER` to
 use a different Metal-capable runner. The native release gate runs the CUDA
 catalog on both backends when its Linux GPU input is selected.
-To reproduce a Flash Next Ring run, build the example with
-`--features mlx,distributed,image,audio` and pass `--backend mlx --device cpu:0
---ring 2x1x1` to the Q8_0 DFlash2 case. The three numbers select tensor,
-pipeline, and expert ranks. The launcher generates one shared fixture and
-requires every local rank to complete successfully.
-Use `--ring 2x1x1` with any of the six VoiceChat facade recipes on MLX CPU or
-Metal. Each rank materializes its Nemotron-H backbone partition and the
+
+After the ordinary cases, MLX CPU runs each selected `ring-loopback` case
+serially on two local processes. These include three Flash Next DFlash2
+GGUF cases and six VoiceChat facade cases. The runner records their logs
+separately and reports them in `ring_cases`. A failure in either run fails
+the job. To reproduce this placement, build the example with
+`--features mlx,distributed,image,audio` and pass
+`--backend mlx --device cpu:0 --ring-loopback` to `run.py`.
+For a single recipe, pass `--ring 2x1x1` directly to the MLX executable.
+The three numbers select tensor, pipeline, and expert rank counts. The
+launcher requires every local rank to complete successfully.
+For VoiceChat, each rank materializes its Nemotron-H backbone partition and the
 replicated speech graph. The cases compare restored and forked PCM within each
 rank, and the launcher compares the complete PCM including codec drain across
-ranks. Run these tensor, pipeline, and expert parallel fixtures manually. The
-regular generated-checkpoint jobs exercise single-device execution.
+ranks. Other topologies and Metal Ring runs are manual.
+
 The results list registered architecture families that
 have no generated case, those without an execution case, and the known
 published layout gaps from the catalog. Entries under review identify pinned

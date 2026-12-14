@@ -173,7 +173,7 @@
       "path": "oi-kit-inference/examples/support/generated_checkpoints/ring.rs",
       "tags": [
         "qwen4-exp-checkpoint",
-        "voicechat-rank-pcm"
+        "ring-loopback"
       ]
     },
     {

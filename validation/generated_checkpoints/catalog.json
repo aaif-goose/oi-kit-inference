@@ -3963,7 +3963,8 @@
       "tags": [
         "qwen4-exp-checkpoint",
         "speculative",
-        "dflash2-text-commit-rollback"
+        "dflash2-text-commit-rollback",
+        "ring-loopback"
       ],
       "sources": [
         {
@@ -3988,7 +3989,8 @@
       "tags": [
         "qwen4-exp-checkpoint",
         "speculative",
-        "dflash2-text-commit-rollback"
+        "dflash2-text-commit-rollback",
+        "ring-loopback"
       ],
       "sources": [
         {
@@ -4014,7 +4016,8 @@
         "qwen4-exp-checkpoint",
         "image",
         "speculative",
-        "dflash2-text-commit-rollback"
+        "dflash2-text-commit-rollback",
+        "ring-loopback"
       ],
       "sources": [
         {
@@ -19597,7 +19600,8 @@
       "tags": [
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
-        "voicechat-aria-conditioning"
+        "voicechat-aria-conditioning",
+        "ring-loopback"
       ],
       "sources": [
         {
@@ -19632,7 +19636,8 @@
       "tags": [
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
-        "voicechat-aria-conditioning"
+        "voicechat-aria-conditioning",
+        "ring-loopback"
       ],
       "sources": [
         {
@@ -19667,7 +19672,8 @@
       "tags": [
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
-        "voicechat-aria-conditioning"
+        "voicechat-aria-conditioning",
+        "ring-loopback"
       ],
       "sources": [
         {
@@ -19711,7 +19717,8 @@
       "tags": [
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
-        "voicechat-aria-conditioning"
+        "voicechat-aria-conditioning",
+        "ring-loopback"
       ],
       "sources": [
         {
@@ -19736,7 +19743,8 @@
       "tags": [
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
-        "voicechat-aria-conditioning"
+        "voicechat-aria-conditioning",
+        "ring-loopback"
       ],
       "sources": [
         {
@@ -19761,7 +19769,8 @@
       "tags": [
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
-        "voicechat-aria-conditioning"
+        "voicechat-aria-conditioning",
+        "ring-loopback"
       ],
       "sources": [
         {

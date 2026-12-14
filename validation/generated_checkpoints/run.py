@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import time
 
@@ -14,6 +15,7 @@ from plan import ID, ROOT, resolve
 
 
 TERMINAL_FAILURE = b"\nGENERATED_CHECKPOINT_FAILED\n"
+RING_TOPOLOGY = "2x1x1"
 
 
 def await_case(process: subprocess.Popen, log: Path, deadline: float, timeout: int) -> str | None:
@@ -36,9 +38,12 @@ def await_case(process: subprocess.Popen, log: Path, deadline: float, timeout: i
             return f"exceeded {timeout}s deadline"
 
 
-def run_case(executable: Path, placement: list[str], case: dict, directory: Path, timeout: int) -> dict:
+def run_case(executable: Path, placement: list[str], case: dict, directory: Path, timeout: int,
+             *, ring: bool = False) -> dict:
     started = time.monotonic()
-    log = directory / f"{case['id']}.log"
+    log = directory / (case["id"] + (".ring.log" if ring else ".log"))
+    if ring:
+        placement = [*placement, "--ring", RING_TOPOLOGY]
     env = dict(os.environ)
     env.setdefault("MLX_ENABLE_TF32", "0")
     if not case.get("exclusive", False):
@@ -49,13 +54,24 @@ def run_case(executable: Path, placement: list[str], case: dict, directory: Path
             with subprocess.Popen(
                 [executable, case["recipe"], "--family", case["family"],
                  "--format", case["format"], "--quantization", case["quantization"], *placement],
-                cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, env=env,
+                cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, env=env, start_new_session=ring,
             ) as process:
-                error = await_case(process, log, started + timeout, timeout)
+                if ring:
+                    # Rank failure markers belong to the launcher. Let it reap
+                    # its children, with a final deadline for the whole group.
+                    try:
+                        if status := process.wait(timeout=timeout):
+                            error = f"exit status {status}"
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        error = f"exceeded {timeout}s deadline"
+                else:
+                    error = await_case(process, log, started + timeout, timeout)
         except OSError as exc:
             error = str(exc)
     return {
         "id": case["id"], "workload": case["workload"],
+        **({"ring": RING_TOPOLOGY} if ring else {}),
         "passed": error is None,
         "error": error, "seconds": round(time.monotonic() - started, 3), "log": log.name,
     }
@@ -68,6 +84,8 @@ def main() -> int:
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--backend", default="candle")
     parser.add_argument("--device", default="cpu:0")
+    parser.add_argument("--ring-loopback", action="store_true",
+                        help="also run selected Ring fixtures on two local MLX CPU ranks")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument(
@@ -77,6 +95,8 @@ def main() -> int:
     args = parser.parse_args()
     if min(args.jobs, args.timeout, args.exclusive_timeout) < 1:
         parser.error("--jobs and case timeouts must be positive")
+    if args.ring_loopback and (args.backend, args.device) != ("mlx", "cpu:0"):
+        parser.error("--ring-loopback requires --backend mlx --device cpu:0")
 
     plan = json.loads(args.plan.read_text())
     if plan["head"] != resolve("HEAD"):
@@ -90,6 +110,7 @@ def main() -> int:
 
     args.results.mkdir(parents=True, exist_ok=True)
     results = []
+    ring_cases = []
     missing_families = None
     missing_execution_families = None
     if cases:
@@ -111,9 +132,14 @@ def main() -> int:
             parser.error("complete inventory lacks execution cases for: " + ", ".join(missing_execution_families))
 
         def report(result: dict) -> None:
-            results.append(result)
+            label = ""
+            if "ring" in result:
+                ring_cases.append(result)
+                label = f" Ring {result['ring']}"
+            else:
+                results.append(result)
             status = "PASS" if result["passed"] else "FAIL"
-            print(f"{status} {result['id']} ({result['seconds']}s)", flush=True)
+            print(f"{status} {result['id']}{label} ({result['seconds']}s)", flush=True)
             if not result["passed"]:
                 print(result["error"], flush=True)
                 print((args.results / result["log"]).read_text(errors="replace"), flush=True)
@@ -128,6 +154,11 @@ def main() -> int:
         for case in cases:
             if case.get("exclusive", False):
                 report(run_case(executable, placement, case, args.results, args.exclusive_timeout))
+        if args.ring_loopback:
+            for case in cases:
+                if "ring-loopback" in case["tags"]:
+                    report(run_case(executable, placement, case, args.results,
+                                    args.exclusive_timeout, ring=True))
 
     order = {case["id"]: index for index, case in enumerate(cases)}
     results.sort(key=lambda result: order[result["id"]])
@@ -136,10 +167,12 @@ def main() -> int:
         "execution": {"backend": args.backend, "device": args.device},
         "missing_registry_families": missing_families,
         "missing_execution_families": missing_execution_families,
-        "coverage_gaps": plan["coverage_gaps"], "cases": results,
+        "coverage_gaps": plan["coverage_gaps"], "cases": results, "ring_cases": ring_cases,
     }, indent=2) + "\n")
     print(f"{len(results)} generated checkpoint cases executed", flush=True)
-    return int(any(not row["passed"] for row in results))
+    if ring_cases:
+        print(f"{len(ring_cases)} additional Ring loopback cases executed", flush=True)
+    return int(any(not row["passed"] for row in results + ring_cases))
 
 
 if __name__ == "__main__":
