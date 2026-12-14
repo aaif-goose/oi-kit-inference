@@ -340,6 +340,18 @@ pub struct IterativeWorkspaceTopology {
     pub score_buffer_copies: u64,
 }
 
+/// Plain-token attention whose Q/K/V operators preserve the embedding type for
+/// compatible parameter representations, including across residual layers.
+/// Plain prefill uses no mask or boolean visibility. The architecture declares
+/// the lookup owner and selection resolves its physical operand representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenAttentionFlow {
+    /// Canonical vocabulary parameter used by token ingress.
+    pub embedding: String,
+    /// Uniform selected Q/K/V dtype, absent until the complete flow is proven.
+    pub element: Option<oi_kit_inference_core::checkpoint::TensorDtype>,
+}
+
 /// Ordinary construction topology for one target or prediction execution stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextExecutionTopology {
@@ -369,6 +381,9 @@ pub struct TextExecutionTopology {
     /// Empty means attribution is unavailable, so observed conversions cannot credit it.
     #[serde(default)]
     pub selected_parameter_promotion_payloads: std::collections::BTreeMap<String, u64>,
+    /// Optional token-to-attention operand flow for ordinary contiguous prefill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_attention: Option<TokenAttentionFlow>,
     /// Architecture dtype-flow declarations. For each ordinary projection owner,
     /// all listed ungrouped learned RMS gains must produce F32 for its input to
     /// be F32. The equations between normalization and projection must preserve

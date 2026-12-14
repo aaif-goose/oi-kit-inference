@@ -191,8 +191,13 @@ impl LoadedMemoryGeometry {
         local_unmodified_parameters: bool,
         report: Option<&crate::ResidencyReport>,
     ) {
-        if self.fully_resident && local_unmodified_parameters {
-            if let (Some(topology), Some(report)) = (self.execution_topology.as_mut(), report) {
+        let Some(topology) = &mut self.execution_topology else {
+            return;
+        };
+        if !local_unmodified_parameters {
+            topology.token_attention = None;
+        } else if self.fully_resident {
+            if let Some(report) = report {
                 topology.projection_storage = report.projection_storage().clone();
                 topology.f32_rms_normalization_gains = report.f32_rms_normalization_gains().clone();
             }

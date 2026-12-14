@@ -66,6 +66,11 @@ pub struct PreparationMechanismCapabilities {
     /// Chunk schedule and completion behavior of the selected gated-delta implementation.
     #[serde(default)]
     pub gated_delta_scan: Option<crate::recurrent::GatedDeltaScanWorkspace>,
+    /// Dense same-type BF16 projections/RMS/rotary preserve BF16. For F32
+    /// inputs these operators and affine projections with F16/BF16/F32
+    /// companions preserve F32, including weightless value normalization.
+    #[serde(default)]
+    pub preserves_attention_operand_precision: bool,
     /// Operator temporaries from a completed layer can be reused by the next layer.
     pub eager_layer_workspace: bool,
     /// Indexed attention gathers and evaluates at most one query's history per lane at a time.
@@ -87,6 +92,7 @@ impl PreparationMechanismCapabilities {
     pub const fn new(safetensors: bool, gguf: bool) -> Self {
         Self {
             gated_delta_scan: None,
+            preserves_attention_operand_precision: false,
             eager_layer_workspace: false,
             serial_indexed_rows: false,
             safetensors,

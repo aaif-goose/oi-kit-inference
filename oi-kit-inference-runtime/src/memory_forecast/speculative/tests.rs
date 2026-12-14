@@ -866,6 +866,7 @@ fn use_generic_topology(request: &mut GenerationMemoryRequest) {
                 selected_parameter_promotion_bytes: None,
                 selected_parameter_promotion_payloads: Default::default(),
                 projection_storage: Default::default(),
+                token_attention: None,
                 projection_input_normalizations: Default::default(),
                 f32_rms_normalization_gains: Default::default(),
                 output_invocations: 1,

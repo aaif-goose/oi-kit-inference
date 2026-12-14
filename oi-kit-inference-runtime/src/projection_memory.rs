@@ -228,6 +228,7 @@ mod tests {
             selected_parameter_promotion_bytes: Some(128 * 128 * 4),
             selected_parameter_promotion_payloads: [("shared".into(), 128 * 128 * 4)].into(),
             missing: vec![],
+            token_attention: None,
             projection_input_normalizations: [("shared".into(), vec!["norm".into()])].into(),
             f32_rms_normalization_gains: ["norm".into()].into(),
             projection_storage: [(

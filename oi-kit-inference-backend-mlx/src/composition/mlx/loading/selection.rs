@@ -100,6 +100,8 @@ impl oi_kit_inference_core::preparation::NativePreparation for MlxPreparationMec
         // Gathered fallback rows complete individually. The fused prefill kernel
         // reads indexed history directly without materializing gathered rows.
         facts.serial_indexed_rows = true;
+        facts.preserves_attention_operand_precision =
+            self.text.metal && cfg!(all(feature = "metal", not(feature = "cuda")));
         use oi_kit_inference_core::recurrent::GatedDeltaScanWorkspace;
         facts.gated_delta_scan = Some(if self.text.metal && !cfg!(feature = "cuda") {
             GatedDeltaScanWorkspace::Chunked(crate::backend::nn::gated_delta::CHUNKED_SCAN)

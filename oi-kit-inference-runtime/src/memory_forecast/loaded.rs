@@ -69,6 +69,13 @@ pub fn loaded_generation_request(
     let (execution_domain, placements) =
         static_parameter_placement(&profile.parameters, &profile.placement, None)?;
     let mut geometry = profile.geometry;
+    if contract.input_retention == PrefillInputRetention::PreparedProducts
+        || contract.full_pass_reason.is_some()
+    {
+        if let Some(topology) = &mut geometry.execution_topology {
+            topology.token_attention = None;
+        }
+    }
     let retention_reports = profile.parameters.parameter_conversion_retention.value();
     if let Some(reports) = retention_reports {
         if let Some(conversions) = &profile.parameter_conversions {

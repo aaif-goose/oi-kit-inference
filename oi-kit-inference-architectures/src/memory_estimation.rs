@@ -47,14 +47,25 @@ pub fn selected_generation_memory_geometry(
         };
         topology.visit_projections_mut(update);
         apply_workspace_mechanisms(topology, preparation.admission().mechanisms());
+        if let Some(flow) = &mut topology.token_attention {
+            flow.element = if preparation
+                .admission()
+                .mechanisms()
+                .preserves_attention_operand_precision
+                && execution.parallel_topology().is_none()
+                && matches!(
+                    text.state().policy(),
+                    oi_kit_inference_runtime::CacheResidencyPolicy::Device
+                ) {
+                selected_token_attention_dtype(text, &flow.embedding)
+            } else {
+                None
+            };
+        }
         let nominal = text.state().floating_dtype().map(|d| d.bytes().get());
         let wider = text.materialization_tasks().iter().any(|task| {
-            let dtype = task
-                .derived_output()
-                .map(|o| o.dtype().clone())
-                .or_else(|| task.source_encoding().scalar_dtype().map(Into::into));
             matches!(
-                dtype,
+                materialization_dtype(task),
                 Some(oi_kit_inference_checkpoint::recipe::RecipeDtype::F32)
             )
         });
@@ -110,6 +121,48 @@ pub fn selected_generation_memory_geometry(
             assumptions: selected_memory_assumptions(plan, preparation),
         },
     )
+}
+
+fn materialization_dtype(
+    task: &oi_kit_inference_runtime::ReplicatedTextMaterializationTask,
+) -> Option<oi_kit_inference_checkpoint::recipe::RecipeDtype> {
+    task.derived_output()
+        .map(|output| output.dtype().clone())
+        .or_else(|| task.source_encoding().scalar_dtype().map(Into::into))
+}
+
+/// Resolve an architecture-declared token-to-Q/K/V path from actual selected
+/// tasks. The embedding determines the residual dtype. Wider or transformed
+/// parameters can change a normalized projection's dtype before the residual
+/// is restored. Require a compatible binding throughout the stack.
+fn selected_token_attention_dtype(
+    text: &oi_kit_inference_runtime::SelectedReplicatedTextRealization,
+    embedding: &str,
+) -> Option<oi_kit_inference_core::checkpoint::TensorDtype> {
+    use oi_kit_inference_checkpoint::{recipe::RecipeDtype, LinearFormat};
+    use oi_kit_inference_core::{checkpoint::TensorDtype, preparation::StateStorageDtype};
+    let tasks = text.materialization_tasks();
+    let lookup = tasks.iter().find(|task| task.name() == embedding)?;
+    let element = match (
+        lookup.executable(),
+        materialization_dtype(lookup)?,
+        text.state().floating_dtype()?,
+    ) {
+        (LinearFormat::Affine(_), RecipeDtype::U32, StateStorageDtype::F32)
+        | (LinearFormat::Dense, RecipeDtype::F32, StateStorageDtype::F32) => TensorDtype::F32,
+        (LinearFormat::Dense, RecipeDtype::BF16, StateStorageDtype::Bf16) => TensorDtype::Bf16,
+        _ => return None,
+    };
+    let compatible = |task: &oi_kit_inference_runtime::ReplicatedTextMaterializationTask| {
+        !task.lowering().transforms_payload()
+            && match (task.executable(), materialization_dtype(task)) {
+                (LinearFormat::Dense, Some(RecipeDtype::BF16)) => true,
+                (LinearFormat::Dense, Some(RecipeDtype::F16 | RecipeDtype::F32))
+                | (LinearFormat::Affine(_), Some(RecipeDtype::U32)) => element == TensorDtype::F32,
+                _ => false,
+            }
+    };
+    tasks.iter().all(compatible).then_some(element)
 }
 
 /// Assumptions accompanying the retained state and invocation geometry.
