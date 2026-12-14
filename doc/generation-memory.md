@@ -1548,8 +1548,10 @@ when a downstream evaluation consumes them. For a selected indexed reduction, mu
 through sorted indices and write token rows. The envelope includes index and
 coefficient scratch, per-window token outputs and their concatenation. A
 singleton tail or an unresolved execution path retains the general slot layout.
-The final bank output and routing
-selection can still supply views, so their backing remains in the retained set.
+After downstream evaluation the indexed sum retains its independent token-row
+result. Routing metadata, projected slots and partial window sums expire.
+Other final bank outputs and routing selections can still supply views, so
+their backing remains in the retained set.
 The estimator releases the completed attention invocation's score/layout workspace separately
 from its retained outputs. It deliberately keeps residual, normalization, mixer,
 final feed-forward and completed attention outputs, plus convolution inputs and
