@@ -189,7 +189,7 @@ def full_baseline(head: str) -> str:
     ], cwd=ROOT))
     for run in runs:
         sha = run["headSha"]
-        if run["event"] not in ("push", "workflow_dispatch", "schedule"):
+        if run["event"] not in ("push", "workflow_dispatch"):
             continue
         if subprocess.run(["git", "merge-base", "--is-ancestor", sha, head], cwd=ROOT).returncode:
             continue
@@ -205,7 +205,8 @@ def full_baseline(head: str) -> str:
                 ], cwd=ROOT)
                 with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
                     plan = json.loads(zipped.read("release-plan.json"))
-                if plan["full"] and plan["head"] == sha:
+                if (plan.get("full") is True and plan.get("release_targets") is True
+                        and plan.get("head") == sha):
                     return sha
     return BOOTSTRAP_BASE
 
@@ -286,11 +287,13 @@ def main():
     head = git("rev-parse", args.head)
     result = plan(args.base or full_baseline(head), head,
                   publishable_packages(cargo_metadata(ROOT)), args.full)
+    result["release_targets"] = result["full"] and os.environ.get("GITHUB_EVENT_NAME") != "schedule"
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
     if output := os.environ.get("GITHUB_OUTPUT"):
         with open(output, "a") as stream:
             stream.write(f"full={str(result['full']).lower()}\n")
+            stream.write(f"release_targets={str(result['release_targets']).lower()}\n")
             stream.write(f"packages={json.dumps(result['packages'])}\n")
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as stream:
