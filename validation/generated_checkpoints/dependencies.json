@@ -825,12 +825,6 @@
       ]
     },
     {
-      "path": "oi-kit-inference-architectures/src/diffusion_gemma/composite.rs",
-      "tags": [
-        "diffusion-gemma-checkpoint"
-      ]
-    },
-    {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/speculative.rs",
       "all": true
     },
