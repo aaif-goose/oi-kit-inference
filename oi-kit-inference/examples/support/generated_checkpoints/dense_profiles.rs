@@ -69,7 +69,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
             | "nemotron-labs-diffusion"
             | "kimi-linear"),
             bits,
-        )) => (base, Some(bits.parse::<i32>()?)),
+        )) => (base, Some(super::affine_bits(bits)?)),
         _ => (recipe, None),
     };
     let recipe = match (recipe, affine) {
