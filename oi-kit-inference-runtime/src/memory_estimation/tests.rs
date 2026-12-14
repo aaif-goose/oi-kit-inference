@@ -774,6 +774,7 @@ fn full_key_attention_bounds_shared_layouts_live_scores_and_completed_outputs() 
         key_blocks: None,
         max_key_positions: 32,
         wider_score_tile_elements: None,
+        preserves_key_value_heads: false,
         shared_key_value_copies: 4,
         max_live_query_tiles: 3,
         retained_output_copies: 2,
@@ -1168,6 +1169,7 @@ fn generic_explicit_attention_uses_native_tile_contract_without_score_matrix_fal
                 key_blocks: None,
                 max_key_positions: 128,
                 wider_score_tile_elements: None,
+                preserves_key_value_heads: false,
                 shared_key_value_copies: 4,
                 max_live_query_tiles: 2,
                 retained_output_copies: 2,
@@ -1181,6 +1183,24 @@ fn generic_explicit_attention_uses_native_tile_contract_without_score_matrix_fal
     assert_eq!(
         estimate_generation_memory(&r).unwrap().domains,
         bounded.domains
+    );
+    let mut grouped = r.clone();
+    grouped.domains[0].executions[0]
+        .input_score_attention_mechanism
+        .as_mut()
+        .unwrap()
+        .full_key_tiles
+        .as_mut()
+        .unwrap()
+        .preserves_key_value_heads = true;
+    let physical = estimate_generation_memory(&grouped).unwrap();
+    assert!(
+        physical.domains[0].generation_peak.upper_bytes
+            < bounded.domains[0].generation_peak.upper_bytes
+    );
+    assert_eq!(
+        physical.domains[0].generation_peak.lower_bytes,
+        bounded.domains[0].generation_peak.lower_bytes
     );
     // Softcap selects an explicit full matrix even with Fused arithmetic. It
     // must not inherit InputScores query-tile savings or change the arithmetic.
@@ -1383,6 +1403,7 @@ fn archived_aggregate_mechanism_bounds_remain_exact_after_lifetime_lowering() {
                     key_blocks: None,
                     max_key_positions: 32,
                     wider_score_tile_elements: None,
+                    preserves_key_value_heads: false,
                     shared_key_value_copies: 4,
                     max_live_query_tiles: 3,
                     retained_output_copies: 2,
@@ -1467,6 +1488,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
             key_blocks: None,
             max_key_positions: 64,
             wider_score_tile_elements: None,
+            preserves_key_value_heads: false,
             shared_key_value_copies: 4,
             max_live_query_tiles: 2,
             retained_output_copies: 2,

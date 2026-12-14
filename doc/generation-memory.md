@@ -762,10 +762,12 @@ Small calls remain lazy. The backend supplies an 8,192 query-by-key element
 threshold and at most 32 query rows per tile. Wider ordered FP32 tiles retain
 at most as many live score rows as the ordinary tiles.
 
-For full-key calls the forecast charges four query-width K/V payloads per
-invocation, at most 32 live tiles of score scratch at 32 bytes per element
-(including a possible sink column), and two whole-query output payloads for
-completed tiles and concatenation. Mixed-width execution allows at least four
+For full-key calls the forecast charges four shared K/V layouts per invocation.
+When the backend declares that preparation preserves the physical K/V heads,
+ordinary grouped-query attention sizes those layouts by the K/V head count.
+Without that fact it allows the expanded query width. The forecast also covers
+at most 32 live score tiles at 32 bytes per element (including a possible sink
+column) and two whole-query output payloads for completed tiles and concatenation. Mixed-width execution allows at least four
 bytes per scalar for K/V and output. Selection retains these native facts for
 cold inspection and cached-selection validation. Runtime composes them with
 ordinary attention geometry instead of adding another whole-score-matrix fallback.
