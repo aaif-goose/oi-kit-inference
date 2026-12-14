@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+Codec construction and execution expose runtime 0.5 and neural 0.3 types. Use matching versions for partition plans and backend implementations.
+
 ## 0.4.0
 
 Codec preparation and execution APIs use runtime 0.4. Consumers passing component definitions, partition types or residency settings should use the same runtime version.

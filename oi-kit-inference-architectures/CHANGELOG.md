@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+Shares MLA and expert execution across DeepSeek-V3/R1 and GLM-4.7-Flash. Replace `deepseek::v3` and `V3Args` with `deepseek::mla_moe` and `MlaMoeArgs`. Family plans use runtime 0.5.
+
 ## 0.4.0
 
 Family execution and construction use runtime and codec 0.4. Update runtime and codec dependencies used alongside architecture plans and speculative execution traits.

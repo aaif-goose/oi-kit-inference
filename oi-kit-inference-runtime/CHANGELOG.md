@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+Updates memory planning for attention and expert execution. Construction errors retain classified sources. Remove the backend error parameter from `PreparedExecutionError` and use core 0.4 contracts.
+
 ## 0.4.0
 
 Speculative prefill can retain and restore settled target and draft prefixes. Implementations of `AutoregressiveMechanisms` must supply a `Clone + 'static` checkpoint. Store owned data or shared ownership in checkpoints that previously borrowed request state.
