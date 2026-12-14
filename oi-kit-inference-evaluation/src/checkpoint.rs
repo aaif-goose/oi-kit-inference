@@ -17,7 +17,6 @@ use crate::{
     ParityPolicy, ParityReport, ParityRule,
 };
 
-const LOGIT_TENSORS: [&str; 2] = ["prefill.logits", "decode.logits"];
 const ACTIVATION_PREFIX: &str = "activations.";
 
 /// SafeTensors name for one decoder-visit output. Invocation zero is prefill.
@@ -211,7 +210,32 @@ fn read_checkpoint_observations(
     let tensor_path = resolve_tensor_path(path, Path::new(tensor_path))?;
     let bytes = fs::read(&tensor_path)?;
     let tensors = SafeTensors::deserialize(&bytes)?;
+    let invalid = |message: String| CheckpointParityError::InvalidArtifact {
+        path: tensor_path.clone(),
+        message,
+    };
+    let names = tensors.names();
+    for (name, reported) in [("input.token_ids", &input), ("output.fed_token_ids", &fed)] {
+        if names.contains(&name) && tensor_ids(&tensors, name, &tensor_path)? != *reported {
+            return Err(invalid(format!("{name} differs from the JSON report")));
+        }
+    }
+    let mut greedy = names
+        .contains(&"output.greedy_token_ids")
+        .then(|| tensor_ids(&tensors, "output.greedy_token_ids", &tensor_path))
+        .transpose()?;
+    for section in ["output", "reference"] {
+        if report[section].get("greedy_token_ids").is_some() {
+            let reported = json_integer_array(&report, &[section, "greedy_token_ids"], path)?;
+            if greedy.as_ref().is_some_and(|ids| *ids != reported) {
+                return Err(invalid("conflicting greedy token IDs".into()));
+            }
+            greedy = Some(reported);
+        }
+    }
 
+    let prompt_len = input.len();
+    let steps = fed.len();
     let mut observations = ObservationSet::new();
     observations.insert(
         "input.token_ids",
@@ -227,7 +251,7 @@ fn read_checkpoint_observations(
             TensorObservationData::I64(fed),
         )?),
     )?;
-    let read_f32 = |name: &str| -> Result<ObservationValue, CheckpointParityError> {
+    let read_f32 = |name: &str| -> Result<TensorObservation, CheckpointParityError> {
         let tensor = tensors.tensor(name)?;
         if tensor.dtype() != Dtype::F32 {
             return Err(CheckpointParityError::InvalidArtifact {
@@ -246,16 +270,48 @@ fn read_checkpoint_observations(
             .iter()
             .map(|bytes| f32::from_le_bytes(*bytes))
             .collect();
-        Ok(ObservationValue::Tensor(TensorObservation::new(
+        Ok(TensorObservation::new(
             tensor.shape().to_vec(),
             TensorObservationData::F32(values),
-        )?))
+        )?)
     };
-    for name in LOGIT_TENSORS {
-        observations.insert(format!("logits.{name}"), read_f32(name)?)?;
+    let prefill = read_f32("prefill.logits")?;
+    let decode = read_f32("decode.logits")?;
+    // Text references can retain every prompt row. The last one predicts
+    // the first greedy token, followed by one prediction per cache feed.
+    let width = match prefill.shape() {
+        [rows, width] if *width > 0 && *rows > 0 && (*rows == 1 || *rows == prompt_len) => *width,
+        shape => return Err(invalid(format!("invalid prefill.logits shape {shape:?}"))),
+    };
+    if decode.shape() != [steps, width] {
+        return Err(invalid(format!(
+            "expected decode.logits shape [{steps}, {width}], got {:?}",
+            decode.shape()
+        )));
     }
+    if let Some(ids) = greedy {
+        let (TensorObservationData::F32(first), TensorObservationData::F32(rest)) =
+            (prefill.data(), decode.data())
+        else {
+            unreachable!("read_f32 always returns F32")
+        };
+        if ids.len() != steps + 1 {
+            return Err(invalid("expected one greedy ID per prediction".into()));
+        }
+        let rows = std::iter::once(&first[first.len() - width..]).chain(rest.chunks_exact(width));
+        for (index, (id, row)) in ids.into_iter().zip(rows).enumerate() {
+            let score = usize::try_from(id).ok().and_then(|i| row.get(i));
+            if !score.is_some_and(|score| row.iter().all(|value| value <= score)) {
+                return Err(invalid(format!(
+                    "invalid greedy token {id} at prediction {index}"
+                )));
+            }
+        }
+    }
+    observations.insert("logits.prefill.logits", ObservationValue::Tensor(prefill))?;
+    observations.insert("logits.decode.logits", ObservationValue::Tensor(decode))?;
     let mut activations = BTreeMap::new();
-    for name in tensors.names() {
+    for name in names {
         let Some(coordinates) = name.strip_prefix(ACTIVATION_PREFIX) else {
             continue;
         };
@@ -269,9 +325,49 @@ fn read_checkpoint_observations(
         if *name != checkpoint_activation_key(invocation, visit) {
             return Err(invalid());
         }
-        activations.insert((invocation, visit), read_f32(name)?);
+        activations.insert(
+            (invocation, visit),
+            ObservationValue::Tensor(read_f32(name)?),
+        );
     }
     Ok((observations, activations, tensor_path))
+}
+
+fn tensor_ids(
+    tensors: &SafeTensors<'_>,
+    name: &str,
+    path: &Path,
+) -> Result<Vec<i64>, CheckpointParityError> {
+    let tensor = tensors.tensor(name)?;
+    let invalid = || CheckpointParityError::InvalidArtifact {
+        path: path.into(),
+        message: format!("{name} must be a one-dimensional integer token array"),
+    };
+    if tensor.shape().len() != 1 {
+        return Err(invalid());
+    }
+    let data = tensor.data();
+    Ok(match tensor.dtype() {
+        Dtype::U32 => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i64::from(u32::from_le_bytes(*b)))
+            .collect(),
+        Dtype::I32 => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i64::from(i32::from_le_bytes(*b)))
+            .collect(),
+        Dtype::I64 => data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| i64::from_le_bytes(*b))
+            .collect(),
+        _ => return Err(invalid()),
+    })
 }
 
 fn json_integer_array(

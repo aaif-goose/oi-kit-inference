@@ -52,7 +52,13 @@ scores. The comparator rejects ambiguous paths and aliases of the same file.
 For older reports that repeat the output directory in a relative path, verify
 the payload and set `output.tensor_file` to its basename before comparison.
 
-The report covers the final prefill score row and cached decode rows. Check the family record for any additional greedy-ID, media or speculative acceptance criteria. The comparator exits 0 on success, 1 for a comparison failure, and 2 for an invalid invocation or artifact.
+Prefill contains the final score row or one row per prompt token. Decode has
+one row per fed token and the same vocabulary width as prefill. Token arrays
+in the sidecar must agree with the JSON report. Each recorded greedy ID must
+select a maximum in its own score row, including tied maxima. Check the family
+record for additional media or speculative acceptance criteria. The comparator
+exits 0 on success, 1 for a comparison failure, and 2 for an invalid invocation
+or artifact.
 
 ## Generated checkpoint coverage
 
