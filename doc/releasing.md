@@ -156,12 +156,13 @@ test profile. Each runner uses Cargo's default compiler parallelism.
 For a deliberately scoped release check, disable `full`. The planner compares
 the candidate with the most recent successful full main gate, retaining the
 plan as the `release-plan` artifact. Only its narrow reviewed implementation
-scope is eligible: public surface, native/build/toolchain, external dependency,
+scope is eligible. Public surface, native/build/toolchain, external dependency
 and unrecognized changes require the complete matrix. More than 20 files or
 1,000 changed lines also requires full coverage. A move counts as a deletion
 and an addition for both ownership and size limits. The public surface check
-includes grouped re-exports and conservatively compares entire Rust implementation
-blocks, including associated items. This classifier never expands routine PR CI.
+preserves module nesting, private types and constants, grouped re-exports and
+entire Rust implementation blocks. It allows plain free-function body edits
+and signature changes in the explicitly private helper module. This classifier never expands routine PR CI.
 Weekly checks omit the release-only tvOS and visionOS targets. Only successful
 main push or manual runs with a matching receipt that records both `full` and
 `release_targets` as true qualify as new baselines. If none qualifies, the

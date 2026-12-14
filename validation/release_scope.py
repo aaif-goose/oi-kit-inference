@@ -40,65 +40,55 @@ def git(*args: str) -> str:
 
 
 def public_surface(source: str, *, private: bool = False) -> list[list[str]]:
-    """Compare public declarations, including multiline signatures and fields.
+    """Retain module structure and all declarations, including private types.
 
-    Deliberately over-selects: a public struct's private field edit also requires
-    full verification. This is a scope guard, not a Rust API compatibility proof.
+    Only plain free functions can lose their bodies here. Constants, impls,
+    nested modules, opaque returns and async functions can all affect callers
+    without a change to the spelling of a public signature.
     """
     tokens = [m.group() for m in TOKEN.finditer(source)
               if not m.group().startswith(("//", "/*"))]
-    declarations = []
-    for start, token in enumerate(tokens):
-        # A local binding can change the identity behind an unchanged public
-        # signature. Trait implementations can escape a private module too.
-        if token not in ("impl", "use", "type") and (
-            private or token != "pub" or tokens[start + 1:start + 2] == ["("]
-        ):
+    items = []
+    start = 0
+    body = None
+    stack = []
+    closing = {"(": ")", "[": "]", "{": "}"}
+    for i, token in enumerate(tokens):
+        if token in closing:
+            if not stack and token == "{":
+                body = i
+            stack.append(closing[token])
+        elif token in closing.values():
+            if not stack or stack.pop() != token:
+                return [[source]]
+        if stack or token not in (";", "}"):
             continue
-        # Attributes can hide or change a public item even when its signature
-        # stays identical (for example adding #[test] or #[cfg(test)]).
-        attribute_start = start
-        while attribute_start > 0 and tokens[attribute_start - 1] == "]":
-            position = attribute_start - 1
-            nested = 1
-            while position > 0 and nested:
-                position -= 1
-                nested += (tokens[position] == "]") - (tokens[position] == "[")
-            if position == 0 or tokens[position - 1] != "#":
-                break
-            attribute_start = position - 1
-        declaration = tokens[attribute_start:start]
-        depth = 0
-        brackets = 0
-        parentheses = 0
-        angles = 0
-        # Trait implementations expose associated items without a pub token.
-        # Keep whole impl blocks when visibility cannot be established here.
-        aggregate = token == "impl"
-        for item in tokens[start:]:
-            declaration.append(item)
-            aggregate |= item in ("struct", "enum", "trait", "union", "use")
-            brackets += (item == "[") - (item == "]")
-            parentheses += (item == "(") - (item == ")")
-            if depth == 0:
-                angles = max(0, angles + (item == "<") - (item == ">"))
-            if item == "{":
-                if not aggregate or (token == "impl" and not depth and (angles or parentheses or brackets)):
-                    if brackets or parentheses or angles:
-                        # Const expressions in signatures need a real Rust
-                        # parser. Conservatively include the remainder so any
-                        # edit here requires full verification.
-                        declaration.extend(tokens[attribute_start + len(declaration):])
-                    break
-                depth += 1
-            elif item == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            elif item == ";" and depth == 0 and brackets == 0 and parentheses == 0:
-                break
-        declarations.append(declaration)
-    return declarations
+
+        item = tokens[start:i + 1]
+        if body is not None:
+            header = tokens[start:body]
+            contents = tokens[body + 1:i]
+            plain = header[:1] == ["fn"] or header[:2] == ["pub", "fn"]
+            test = header[:5] == ["#", "[", "test", "]", "fn"]
+            # Keep const-generic expressions and any local item that could
+            # introduce a binding, implementation or exported symbol.
+            signature = header[4:] if test else header
+            if ((plain or test) and "(" in signature and ")" in signature
+                    and not set(signature).intersection({"impl", "const", "<", "!", "["})
+                    and not set(contents).intersection({"impl", "use", "type", "pub", "extern", "#"})):
+                if test:
+                    item = []
+                else:
+                    item = ["fn"] if private else header
+        if item:
+            items.append(item)
+        start = i + 1
+        body = None
+    if stack:
+        return [[source]]
+    if start < len(tokens):
+        items.append(tokens[start:])
+    return items
 
 
 def opaque_surface(source: str) -> list[list[str]]:
