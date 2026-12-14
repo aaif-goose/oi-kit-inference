@@ -1778,6 +1778,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
     // context for each query tile. Old reports still use the fallback.
     let mut blockwise = e.clone();
     let blocks = KeyBlockAttentionTiles {
+        borrows_input_heads: false,
         max_live_row_keys: 32,
         retained_output_bytes_per_element: 36,
     };
@@ -1789,6 +1790,29 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         .as_mut()
         .unwrap()
         .key_blocks = Some(blocks);
+    let scanned = |borrowed, dtype, keys| {
+        let mut candidate = r.clone();
+        let mut execution = blockwise.clone();
+        execution
+            .input_score_attention_mechanism
+            .as_mut()
+            .unwrap()
+            .full_key_tiles
+            .as_mut()
+            .unwrap()
+            .key_blocks
+            .as_mut()
+            .unwrap()
+            .borrows_input_heads = borrowed;
+        candidate.domains[0].executions[0] = execution;
+        prefill_workspace(&candidate, dtype, keys)
+    };
+    assert!(scanned(true, Some(TensorDtype::F32), 65) < scanned(false, Some(TensorDtype::F32), 65));
+    assert_eq!(scanned(true, None, 65), scanned(false, None, 65));
+    assert_eq!(
+        scanned(true, Some(TensorDtype::F32), 64),
+        scanned(false, Some(TensorDtype::F32), 64)
+    );
     let at = workspace(&blockwise, &r, 64, 32, 0)
         .unwrap()
         .upper_bytes

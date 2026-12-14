@@ -1847,11 +1847,22 @@ fn explicit_attention(
     {
         let group = blocks.max_live_row_keys.min(mul(query, positions)?);
         let work_scalar = scalar.max(4);
-        // A block view pins its input. Count one full K/V pair per call
-        // (query-width upper bound also covers expanded heads), plus a dense
-        // additive mask. Installed cache capacity has a separate owner.
-        let inputs = product(&[batch, expanded_width, positions, work_scalar, 2])?;
-        let mask = product(&[batch, heads, query, positions, work_scalar])?;
+        // The views keep the full input backing alive. Head expansion inside
+        // a native block does not enlarge the backing of the entire prefix.
+        // Installed cache capacity and a cropped mask's parent have own charges.
+        let (input_width, mask_heads) = if blocks.borrows_input_heads
+            && geometry.operand_type.is_some()
+            && arithmetic == AttentionArithmetic::InputScores
+        {
+            (
+                physical_kv_width.unwrap_or(expanded_width),
+                geometry.mask_heads,
+            )
+        } else {
+            (expanded_width, heads)
+        };
+        let inputs = product(&[batch, input_width, positions, work_scalar, 2])?;
+        let mask = product(&[batch, mask_heads, query, positions, work_scalar])?;
         let layouts = product(&[
             batch,
             expanded_width,

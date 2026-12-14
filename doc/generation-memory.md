@@ -1538,7 +1538,10 @@ the final partial batch, when the invocation exceeds its live tile limit and the
 key row is at most 8,192 positions. The forecast uses the selected batch size
 when known and allows up to 32 live tiles otherwise. The evaluation declaration
 establishes this boundary. Longer key rows use the backend's synchronous
-key-block contract when available. Short full-key invocations and Fused softcap keep their lazy
+key-block contract when available. A scan that borrows grouped K/V and
+broadcast visibility pins their physical input backing for the invocation.
+Expanded native layouts, scores and mask operations overlap within the active
+block group. Short full-key invocations and Fused softcap keep their lazy
 retention bounds.
 
 At those frontiers, completed feed-forward intermediate projections/products and
