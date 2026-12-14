@@ -99,6 +99,12 @@ struct Args {
     format: Option<String>,
     #[arg(long, requires = "recipe")]
     quantization: Option<String>,
+    /// Expected coverage from the catalog.
+    #[arg(long, requires = "recipe")]
+    workload: Option<String>,
+    /// Whether the catalog selects this recipe for additional loopback execution.
+    #[arg(long, requires = "recipe", action = clap::ArgAction::Set)]
+    ring_eligible: Option<bool>,
     /// Run a compatible case across MLX Ring ranks as TENSORxPIPELINExEXPERT.
     #[cfg(all(feature = "mlx", feature = "distributed"))]
     #[arg(long, requires = "recipe")]
@@ -143,13 +149,19 @@ fn run() -> Result<()> {
     } else {
         Backend::Mlx
     });
+    let recipe = args.recipe.as_deref().unwrap_or_default();
+    let voicechat = recipe.starts_with("voicechat-facade-");
+    let ring_eligible = recipe.starts_with("flash-next-dflash2-gguf-") || voicechat;
+    if let Some(planned) = args.ring_eligible {
+        anyhow::ensure!(
+            planned == ring_eligible,
+            "catalog Ring eligibility {planned} differs from recipe {ring_eligible}"
+        );
+    }
     #[cfg(all(feature = "mlx", feature = "distributed"))]
     if let Some(topology) = &args.ring {
-        let recipe = args.recipe.as_deref().unwrap_or_default();
-        let voicechat = recipe.starts_with("voicechat-facade-");
         anyhow::ensure!(
-            matches!(backend, Backend::Mlx)
-                && (recipe.starts_with("flash-next-dflash2-gguf-") || voicechat),
+            matches!(backend, Backend::Mlx) && ring_eligible,
             "Ring checkpoint execution requires an MLX Flash Next DFlash2 or VoiceChat facade case"
         );
         match &args.ring_workdir {

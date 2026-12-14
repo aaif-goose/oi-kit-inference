@@ -1336,6 +1336,20 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         .recipe
         .as_deref()
         .context("missing checkpoint recipe")?;
+    let admission = match recipe {
+        "voicechat-admission-f32" => Some((None, Encoding::F32)),
+        "voicechat-admission-affine4" => Some((Some(4), Encoding::Affine4)),
+        "voicechat-admission-affine8" => Some((Some(8), Encoding::Affine8)),
+        _ => None,
+    };
+    if let Some(planned) = args.workload.as_deref() {
+        let actual = if admission.is_some() { "admission" } else { "execution" };
+        ensure!(planned == actual, "catalog workload {planned} differs from recipe {actual}");
+    }
+    if let Some((bits, encoding)) = admission {
+        arguments.validate_case("nemotron_voicechat", "safetensors", encoding)?;
+        return voicechat::admit(scratch.path(), bits);
+    }
     if recipe == "voicechat-facade-gguf-f16" {
         arguments.validate_case("nemotron_voicechat", "gguf", Encoding::GgufF16)?;
         return voicechat::facade_gguf(scratch.path(), false);
@@ -1390,16 +1404,6 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         return fixtures::gemma4_unified_projector(scratch.path(), encoding, target_encoding);
     }
 
-    if let Some((bits, encoding)) = match recipe {
-        "voicechat-admission-f32" => Some((None, Encoding::F32)),
-        "voicechat-admission-affine4" => Some((Some(4), Encoding::Affine4)),
-        "voicechat-admission-affine8" => Some((Some(8), Encoding::Affine8)),
-        _ => None,
-    } {
-        arguments.validate_case("nemotron_voicechat", "safetensors", encoding)?;
-        voicechat::admit(scratch.path(), bits)?;
-        return Ok(());
-    }
     #[cfg(feature = "audio")]
     #[cfg(feature = "image")]
     if let Some(encoding) = match recipe {
