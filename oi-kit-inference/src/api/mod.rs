@@ -44,6 +44,8 @@ pub use memory_estimation::*;
 mod forecast;
 pub use forecast::*;
 mod draft;
+mod draft_prefill;
+pub use draft_prefill::{DraftPrefill, DraftPrefillLimits, DraftProgress, DraftStatus};
 mod loaded;
 mod prompt_cache;
 pub use oi_kit_inference_core::cache::{

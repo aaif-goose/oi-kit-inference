@@ -655,7 +655,11 @@ where
                 self.remaining_tokens != Some(0) && tokens > self.prefill.get() as u64
             })
         {
-            if capture.request().prompt_tokens != tokens {
+            // Empty observation plans keep the logical full prompt even when
+            // an exact cache hit leaves only the physical suffix to execute.
+            if (!capture.is_empty() || intervention.is_some())
+                && capture.request().prompt_tokens != tokens
+            {
                 return Err(crate::capture::CaptureError::Invalid(
                     "decoder prompt length differs from admitted capture geometry".into(),
                 ));

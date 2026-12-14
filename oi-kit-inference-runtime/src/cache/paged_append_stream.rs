@@ -144,19 +144,14 @@ impl<M: CacheTensorStorage + LiveCacheSelectedReadBackend<Event: 'static>> Paged
             .map_err(cache_error)
     }
 
-    /// Copies local mutable roots into an already forked model-wide manager.
-    /// The state owner forks the shared manager once for all its streams.
+    /// A fork shares the immutable tail until its next append replaces it.
     pub fn fork_into(
         &self,
         manager: CacheResidencyManager<M>,
-        queue: &M::Queue,
+        _queue: &M::Queue,
     ) -> Result<Self, AppendStreamError> {
         Ok(Self {
             manager,
-            cursor: self
-                .cursor
-                .fork_cursor(|tensor| M::copy_tensor(tensor, queue))
-                .map_err(oi_kit_inference_nn::Error::from)?,
             ..self.clone()
         })
     }

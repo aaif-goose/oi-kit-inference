@@ -1055,3 +1055,192 @@ fn check_prompt_cache_contracts(root: Fixture) {
 #[cfg(all(unix, feature = "distributed"))]
 #[path = "native_execution_control/paged_ring.rs"]
 mod paged_ring;
+
+#[test]
+#[cfg_attr(feature = "metal", ignore = "requires Metal initialization")]
+fn unsent_drafts_share_prefixes_and_isolate_branches() {
+    let root = fixture(false);
+    let device = oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap();
+    let plan = ExecutionPlan::fully_resident(device);
+    let glm = glm_fixture(false);
+    let (mut compressed, _) =
+        LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &glm.0, &plan, None)
+            .unwrap()
+            .into_parts();
+    draft_conformance(&mut compressed);
+    for plan in [
+        plan.clone(),
+        plan.with_paged_state(
+            oi_kit_inference_core::PagedStatePlan::new(4, 4 << 20, 4 << 20).unwrap(),
+        ),
+    ] {
+        let (mut model, _) =
+            LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &root.0, &plan, None)
+                .unwrap()
+                .into_parts();
+        draft_conformance(&mut model);
+    }
+}
+
+#[cfg(feature = "candle")]
+#[test]
+fn candle_unsent_drafts_share_prefixes_and_isolate_branches() {
+    let root = fixture(false);
+    for device in [
+        "cpu:0",
+        #[cfg(feature = "candle-metal")]
+        "metal:0",
+        #[cfg(feature = "candle-cuda")]
+        "cuda:0",
+    ] {
+        let plan = ExecutionPlan::fully_resident(
+            oi_kit_inference_core::DevicePlan::new("candle", device).unwrap(),
+        );
+        let factory =
+            oi_kit_inference_backend_candle::CandleBackendFactory::for_device(plan.device())
+                .unwrap();
+        let (mut model, _) = LoadedModel::load_execution_plan(&factory, &root.0, &plan, None)
+            .unwrap()
+            .into_parts();
+        draft_conformance(&mut model);
+    }
+}
+
+fn draft_conformance<B, S>(model: &mut LoadedModel<B, S>)
+where
+    B: oi_kit_inference_core::TextGenerationBackend,
+    S: oi_kit_inference_core::TextExecutionSession<B>
+        + NativeTextStateSession<B>
+        + oi_kit_inference_core::AutomaticPromptCacheSession<B>,
+{
+    let chat = model
+        .prepare_chat(ChatTemplateRequest {
+            messages: vec![serde_json::json!({
+                "role": "user", "content": "left right left right left right left right"
+            })],
+            add_generation_prompt: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let left = model.encode(chat.rendered_prompt(), false).unwrap();
+    let mut right = left.clone();
+    right[4..].fill(7);
+    let settings = PreparedChatGenerationSettings {
+        overrides: GenerationConfigOverrides {
+            temperature: Some(0.0),
+            max_new_tokens: Some(4),
+            ..Default::default()
+        },
+        prefill: PrefillChunkPolicy::Bounded(4.try_into().unwrap()),
+        ..Default::default()
+    };
+    let request = |ids| GenerationRequest {
+        input: PreparedChatInput::token_ids(&chat, ids),
+        settings,
+        output_mode: OutputMode::Text,
+        caller_stop_sequences: &[],
+        cancellation: Default::default(),
+        control_handle: None,
+        on_event: |_| {},
+    };
+    let limits = DraftPrefillLimits {
+        retained_bytes: 4 << 20,
+        chunk: 4.try_into().unwrap(),
+        tail: 1.try_into().unwrap(),
+    };
+    let mut a = model.begin_draft();
+    let step = model
+        .advance_draft(
+            &mut a,
+            request(left.clone()).input,
+            settings,
+            limits,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(step.computed, 4);
+    assert!(model.fork_draft(&a, 0).unwrap().is_none());
+    let mut b = model
+        .fork_draft(&a, limits.retained_bytes)
+        .unwrap()
+        .unwrap();
+    let cancel = oi_kit_inference_core::GenerationCancellationToken::new();
+    cancel.cancel();
+    assert_eq!(
+        model
+            .advance_draft(
+                &mut b,
+                request(right.clone()).input,
+                settings,
+                limits,
+                &cancel
+            )
+            .unwrap()
+            .status,
+        DraftStatus::Cancelled
+    );
+    for (draft, ids) in [(&mut a, &left), (&mut b, &right)] {
+        let step = model
+            .advance_draft(
+                draft,
+                request(ids.clone()).input,
+                settings,
+                limits,
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!((step.reused, step.computed), (4, 4));
+    }
+    // A replacement inside a completed prefix needs a fresh start. Its old
+    // sibling remains usable with newly selected Send settings.
+    let mut revision = model
+        .fork_draft(&b, limits.retained_bytes)
+        .unwrap()
+        .unwrap();
+    let changed = model
+        .advance_draft(
+            &mut revision,
+            request(left.clone()).input,
+            settings,
+            limits,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        (changed.discarded, changed.reused, changed.computed),
+        (8, 0, 4)
+    );
+    let sampled = || {
+        let mut r = request(left.clone());
+        r.settings.overrides.temperature = Some(0.7);
+        r.settings.seed = 13;
+        r
+    };
+    let expected = model.session().generate(sampled()).unwrap();
+    let actual = model
+        .session()
+        .generate_with_draft(sampled(), revision)
+        .unwrap();
+    assert_eq!(actual.token_ids(), expected.token_ids());
+    assert_eq!(actual.finish_reason(), expected.finish_reason());
+    let stale = model
+        .fork_draft(&b, limits.retained_bytes)
+        .unwrap()
+        .unwrap();
+    let expected = model.session().generate(request(right.clone())).unwrap();
+    let actual = model.generate_with_draft(request(right), b).unwrap();
+    assert_eq!(actual.stats().draft_prefix_tokens, 8);
+    assert_eq!(expected.token_ids(), actual.token_ids());
+    let expected = model.session().generate(request(left.clone())).unwrap();
+    let fallback = model.generate_with_draft(request(left), stale).unwrap();
+    assert_eq!(fallback.stats().draft_prefix_tokens, 0);
+    assert_eq!(fallback.token_ids(), expected.token_ids());
+    let prepared = model.prepare_controlled_chat(&chat, settings).unwrap();
+    let emit = |_| ControlFlow::Continue(());
+    let mut run = model
+        .start_controlled_with_draft(prepared, &[], Default::default(), emit, OutputMode::Text, a)
+        .unwrap();
+    assert_eq!(run.draft_prefix_tokens(), 8);
+    run.run(emit).unwrap();
+    assert_eq!(run.token_ids(), expected.token_ids());
+}

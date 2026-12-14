@@ -57,6 +57,97 @@ reuse. Sessions that retain an architecture-specific prefill cursor also bypass
 automatic reuse because intermediate steps can retain ingress state outside
 the persisted decoder cache. Resident restoration assembles one layer's pages at a time.
 
+## Unsent chat drafts
+
+A `DraftPrefill` holds a settled model prefix and its exact IDs. It has no
+borrow of the model between calls. Applications choose how many to retain,
+when to expire them and which conversation owns each value. Keep them on
+the model worker. Only one operation uses the loaded execution at a time.
+An edit can extend a value or start from an explicitly retained shorter
+fork. Dropping a value releases its ownership. There is no global draft list.
+
+The first chat preparation caches tokenizer-wide constraint analysis for the
+loaded model. Individual request grammars and parser state remain independent.
+
+1. Prepare the complete current chat with the ordinary template, history,
+   tools and generation marker. On a typing pause call `model.begin_draft()`
+   once and supply the value to `model.advance_draft`. Pass the current
+   complete rendered input, session-bound text or exact token IDs, anticipated
+   settings, `DraftPrefillLimits` and a fresh cancellation token. Reuse the
+   encoded IDs across chunks of one revision. Re-render and re-encode after edits.
+2. Each advance imports at most one ordinary store entry and runs at most one
+   nonfinal chunk. It never advances sampling, streams events, dispatches tools
+   or publishes the unsent prefix to the prompt store. Requeue a pending step
+   only if the revision still matches. A nonzero tail reserves space for
+   template closers and unstable tokenization. No tail size proves a match.
+3. On Send, signal cancellation from outside the worker queue and give the
+   submitted request priority over further advances. A native operation already
+   in flight must settle. Cancellation can leave a newly completed prefix.
+   Use separate cancellation tokens for Send and draft work. Drop queued stale
+   requests and release unwanted values on memory pressure or model changes.
+4. Prepare the full submitted request independently. Pass it and the chosen
+   draft to `generate_with_draft` on the loaded or planned model. For explicit
+   advancement use `start_controlled_with_draft`. Both consume the supplied
+   value. Ordinary request validation, context accounting, sampling settings,
+   grammar, streaming and termination apply. An unsuccessful optimization
+   can be omitted by calling ordinary generation. Native errors remain errors.
+
+For a matching session and parameter generation the entire saved prefix must
+match the submitted IDs and leave at least one real prompt position for fresh
+scores. A longer compatible ordinary store entry wins. An edit within the
+saved prefix invalidates that boundary even if later tokens coincide.
+`matching_positions` helps choose among saved values. A shorter independent
+boundary is necessary because sliding windows can evict older keys and
+recurrent state can summarize discarded input. A miss follows normal
+prompt-cache lookup and suffix or full prefill. Send can publish the last
+nonfinal chunk of the remaining suffix. A short suffix can leave the prior
+store entry unchanged.
+
+`fork_draft` shares the complete settled slot under a caller-supplied byte
+allowance. The last owner moves it into execution. Other writers first fork
+the slot on advance or Send. Immutable attention prefixes, sealed pages,
+append-stream values, fixed carry and token IDs can share storage. Page catalogs and positions
+advance independently. Paged appends replace their tails. Resident prefix
+reservations detach on divergent writes. Compressed resident attention
+detaches before writing shared spare capacity. Other mutable layouts can
+require a physical copy. A fork shares a known prefix by construction.
+Independently prepared drafts do not search one another for matching data.
+
+`retained_bytes()` is a logical charge including shared payloads. Growth
+admission is conservative and includes possible private copies. A budget
+decline can precede work or prevent retaining a result. The application
+also budgets aggregate residency, temporary workspace, allocator pools and
+ordinary cache staging. For device-only privacy use a resident or memory-only
+plan without disk spill and avoid logging draft prompts.
+
+The operation uses shared execution contracts on MLX and Candle. It requires
+local, chunkable autoregressive text with independently resumable prefix
+boundaries and native state exchange. Prompt-cache persistence is optional.
+Examples include Llama and Mistral attention, GLM-4.7-Flash compressed
+attention and LFM3-1.7B text on MLX. The same checks apply to hybrid
+decoders such as LFM2 and Qwen with recurrent state. Check the selected
+execution and input at runtime. A family name alone cannot establish support.
+
+Use a positive anticipated output allowance for admission. Zero output
+does not request prefill. The explicit nonfinal step prevents sampling.
+`DraftStatus::Unavailable` means the input or execution has no admitted
+draft route. Prepared media and retained cursors can carry ingress state
+outside the decoder slot. Partitioned execution needs agreement on the selected
+prefix and cancellation across ranks. Refinement and speculative generation
+can have extra canvas or prediction state. These paths do not receive
+target-only draft acceleration. Active overlays, captures, interventions and
+explicit unchunked policy without an invocation limit bypass reuse. Direct
+generation with a decoding control handle retains its ordinary cache bypass.
+
+`DraftProgress` reports restored or retained positions, newly computed
+positions and the prior prefix invalidated by an edit. On Send,
+`draft_prefix_tokens` includes the whole adopted slot, even positions it
+imported from a store. `cached_prompt_tokens()` counts the winning prefix once.
+For incremental savings compare against an ordinary Send with the same
+initial store. The [paired MLX example](../oi-kit-inference/examples/draft_prefill.rs)
+checks IDs, events and finish reasons and reports timing and memory for
+unchanged text, appends, rewrites, deletions, short prompts and interrupted work.
+
 ## Candle local execution
 
 Candle CPU and Metal support ordinary and controlled text generation with

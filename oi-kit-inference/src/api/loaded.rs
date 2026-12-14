@@ -182,7 +182,7 @@ impl<
         Ok(())
     }
 
-    fn tokenize_rendered_input<'a>(
+    pub(super) fn tokenize_rendered_input<'a>(
         &self,
         input: PreparedChatInput<'a, S::Prompt>,
     ) -> Result<PreparedChatInput<'a, S::Prompt>, PreparedChatError> {
@@ -303,12 +303,13 @@ impl<
         &mut self,
         request: GenerationRequest<'_, S::Prompt, F>,
         started: std::time::Instant,
+        draft: Option<&mut dyn super::draft_prefill::Candidate<B, S>>,
     ) -> Result<GenerationOutput, PreparedChatError>
     where
         F: FnMut(SemanticEvent),
     {
         let mode = request.output_mode;
-        self.generate_prepared(request, None, started, mode, None)
+        self.generate_prepared(request, None, started, mode, None, draft)
     }
 
     pub(super) fn generate_prepared<'a, F>(
@@ -318,6 +319,7 @@ impl<
         generation_started: std::time::Instant,
         mode: OutputMode,
         canvas: Option<std::sync::Arc<oi_kit_inference_core::refinement::RefinementCanvas>>,
+        draft: Option<&mut dyn super::draft_prefill::Candidate<B, S>>,
     ) -> Result<GenerationOutput, PreparedChatError>
     where
         F: FnMut(SemanticEvent),
@@ -380,22 +382,31 @@ impl<
             && delivery
                 .as_ref()
                 .is_none_or(|delivery| delivery.plan.is_empty() && delivery.intervention.is_none());
-        let prompt_cache = match (&self.prompt_cache_store, &input) {
-            (Some(cache), PreparedChatInput::TokenIds { token_ids, .. }) if cache_eligible => {
-                cache.prepare(&mut self.runtime, &mut config, token_ids, &cancellation)?
+        let (prompt_cache, draft_prefix_tokens) = match &input {
+            PreparedChatInput::TokenIds { token_ids, .. } if cache_eligible => {
+                super::draft_prefill::prepare_prefix(
+                    &mut self.runtime,
+                    &self.session_identity,
+                    self.prompt_cache_store.as_ref(),
+                    draft,
+                    &mut config,
+                    token_ids,
+                    &cancellation,
+                )?
             }
-            _ => None,
+            _ => (None, 0),
         };
-        let reused = prompt_cache
-            .as_ref()
-            .map_or(0, |cache| cache.stats.reused_tokens);
+        let reused = draft_prefix_tokens
+            + prompt_cache
+                .as_ref()
+                .map_or(0, |cache| cache.stats.reused_tokens);
         let decoder = PreparedChatTokenDecoder {
             decoder: self.text_decoder(true),
         };
         let raw_decoder =
             RawTokenDecoder::with_structural_tokens(decoder, control.structural_tokens);
         let mut pipeline = CommittedTokenPipeline::new(raw_decoder, control.parser);
-        let used_cache = prompt_cache.is_some();
+        let used_cache = prompt_cache.is_some() || draft_prefix_tokens != 0;
         let result = (|| {
             let prompt = match input {
                 PreparedChatInput::TokenIds { mut token_ids, .. } => {
@@ -486,6 +497,7 @@ impl<
             )
             .map_err(map_committed_generation_error)?;
             let stats = super::GenerationStats {
+                draft_prefix_tokens,
                 prompt_cache: source.prompt_cache.take().map(|cache| cache.stats),
                 prefill_chunk_tokens: source.generator.prefill_chunk_tokens(),
                 ..Default::default()
@@ -883,14 +895,15 @@ impl<
             .chat_template
             .clone()
             .ok_or(TextModelError::MissingChatTemplate)?;
-        let constraint_compiler =
-            ConstraintCompiler::from_tokenizer(&self.tokenizer, &self.eos_token_ids);
+        let constraint_compiler = self.constraint_compiler.get_or_insert_with(|| {
+            ConstraintCompiler::from_tokenizer(&self.tokenizer, &self.eos_token_ids)
+        });
         prepare_chat_from_parts(
             &mut self.tokenizer,
             template,
             &self.model_id,
             &self.eos_token_ids,
-            Some(&constraint_compiler),
+            Some(constraint_compiler),
             request,
         )
     }

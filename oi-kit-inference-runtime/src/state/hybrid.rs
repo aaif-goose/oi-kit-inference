@@ -797,7 +797,7 @@ impl<M: HybridCacheStorage> HybridState<M> {
         self.copy_candidate(stream, false)
     }
 
-    /// Retains sealed attention pages and copies mutable attention and fixed tensors.
+    /// Shares immutable roots and sealed pages, isolating mutable attention tails.
     pub fn isolated_snapshot(&self, stream: &M::Queue) -> Result<Self, HybridStateError> {
         self.copy_candidate(stream, true)
     }
@@ -823,27 +823,9 @@ impl<M: HybridCacheStorage> HybridState<M> {
                     .map(|state| state.copy_candidate(manager.as_ref(), stream, isolated))
                     .transpose()
                     .map_err(HybridStateError::from)?;
-                let fixed = if !isolated {
-                    layer.fixed.clone()
-                } else {
-                    layer
-                        .fixed
-                        .iter()
-                        .map(|(role, value)| {
-                            Ok((
-                                *role,
-                                value
-                                    .as_ref()
-                                    .map(|value| {
-                                        M::copy_tensor(M::storage_ref(value), stream)
-                                            .map(M::into_value)
-                                            .map_err(HybridStateError::from)
-                                    })
-                                    .transpose()?,
-                            ))
-                        })
-                        .collect::<Result<_, HybridStateError>>()?
-                };
+                // Carry and recurrent outputs replace whole immutable values. Each
+                // branch owns its map and installs new tensors independently.
+                let fixed = layer.fixed.clone();
                 Ok(HybridLayerState {
                     streams: if isolated {
                         layer

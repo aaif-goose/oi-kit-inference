@@ -25,6 +25,8 @@ pub struct GenerationStats {
     pub drafting: Option<SpeculativeStats>,
     /// Diagnostics from the target-only serialized prompt store.
     pub prompt_cache: Option<super::PromptCacheStats>,
+    /// Exact positions adopted from a caller-owned unsent draft.
+    pub draft_prefix_tokens: usize,
     /// Largest completed plain-text prefill chunk, if its size is known.
     pub prefill_chunk_tokens: Option<usize>,
 }
@@ -34,9 +36,11 @@ impl GenerationStats {
     pub fn cached_prompt_tokens(&self) -> usize {
         self.drafting.as_ref().map_or_else(
             || {
-                self.prompt_cache
-                    .as_ref()
-                    .map_or(0, |cache| cache.reused_tokens)
+                self.draft_prefix_tokens
+                    + self
+                        .prompt_cache
+                        .as_ref()
+                        .map_or(0, |cache| cache.reused_tokens)
             },
             |draft| draft.cached_prompt_tokens(),
         )
@@ -213,7 +217,28 @@ where
     /// enter the callback.
     pub fn generate<F: FnMut(SemanticEvent)>(
         &mut self,
+        request: GenerationRequest<'_, I::Prompt, F>,
+    ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
+        self.generate_inner(request, None)
+    }
+
+    /// Sends the full request, offering a previously prepared prefix to the
+    /// target-only path. Speculative sources retain their normal paired state.
+    pub fn generate_with_draft<F: FnMut(SemanticEvent)>(
+        &mut self,
+        request: GenerationRequest<'_, I::Prompt, F>,
+        mut draft: super::DraftPrefill<I::NativeTextState>,
+    ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError>
+    where
+        I: oi_kit_inference_core::execution_control::NativeTextStateSession<B>,
+    {
+        self.generate_inner(request, Some(&mut draft))
+    }
+
+    fn generate_inner<F: FnMut(SemanticEvent)>(
+        &mut self,
         mut request: GenerationRequest<'_, I::Prompt, F>,
+        draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
         let started = std::time::Instant::now();
         request.link_cancellation();
@@ -234,6 +259,7 @@ where
             limits,
             started,
             self.prefix_cache.clone(),
+            draft,
         )
     }
 }
@@ -352,6 +378,7 @@ trait Source<
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         prefix_cache: Option<SpeculativePromptCache>,
+        draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError>;
 }
 impl<B, I> Source<B, I> for NoDrafting
@@ -367,8 +394,9 @@ where
         _limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         _prefix_cache: Option<SpeculativePromptCache>,
+        draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
-        model.generate_request(request, started)
+        model.generate_request(request, started, draft)
     }
 }
 impl<B, I> Source<B, I> for SpeculativeDraft<'_, B::Drafter>
@@ -383,6 +411,7 @@ where
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         prefix_cache: Option<SpeculativePromptCache>,
+        _draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
         model
             .generate_speculative_request(with_source(
@@ -408,6 +437,7 @@ where
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         prefix_cache: Option<SpeculativePromptCache>,
+        draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
         match self.as_speculative_draft() {
             Some(drafting) => model
@@ -419,7 +449,7 @@ where
                     prefix_cache,
                 ))
                 .map(speculative_output),
-            None => model.generate_request(request, started),
+            None => model.generate_request(request, started, draft),
         }
     }
 }

@@ -153,9 +153,11 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
                 let manager = manager.ok_or_else(|| {
                     invalid_state("copied paged attention requires a paging catalog")
                 })?;
-                Ok(Self::Paged(cache.fork_into(manager.clone(), |tensor| {
-                    M::copy_tensor(tensor, queue)
-                })?))
+                // Stream append and truncation replace their tails. The catalog
+                // reserves private growth even while these views are shared.
+                Ok(Self::Paged(
+                    cache.fork_into(manager.clone(), |tensor| Ok(tensor.clone()))?,
+                ))
             }
         }
     }
@@ -661,8 +663,8 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
         self.copy_candidate(stream, false)
     }
 
-    /// Copies device arrays and mutable tails and retains sealed blocks with independent
-    /// namespace ownership. Every paged copy remains in the same finite pool.
+    /// Shares immutable prefixes and replaces tails independently on append.
+    /// Every paged branch has its own namespace in the same finite pool.
     pub fn isolated_snapshot(&self, stream: &M::Queue) -> Result<Self, KeyValueStateError> {
         self.copy_candidate(stream, true)
     }

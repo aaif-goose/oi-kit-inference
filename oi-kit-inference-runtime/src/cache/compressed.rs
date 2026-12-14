@@ -36,7 +36,8 @@ const COMPRESSED_LATENT_CACHE_STEP: i32 = 256;
 pub struct CompressedLatentCache<M: CompressedCacheStorage> {
     resident: Option<[Storage<M>; 2]>,
     offset: i32,
-    prefix_bytes: [u64; 2],
+    // A branch must detach before overwriting shared spare capacity.
+    backing: std::sync::Arc<()>,
     capacity: i32,
     step: i32,
     paged: Option<Box<PagedCompressedLatentCache<M>>>,
@@ -47,7 +48,7 @@ impl<M: CompressedCacheStorage> Default for CompressedLatentCache<M> {
         Self {
             resident: None,
             offset: 0,
-            prefix_bytes: [0; 2],
+            backing: Default::default(),
             capacity: 0,
             step: COMPRESSED_LATENT_CACHE_STEP,
             paged: None,
@@ -78,10 +79,8 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
         Some(padded.max(u64::try_from(self.capacity).ok()?))
     }
 
-    /// Copies logical state into independent compact buffers. Resident padding
-    /// is discarded so snapshot storage matches the retained logical arrays;
-    /// continuation accounting separately includes future chunk allocation.
-    /// Paged state retains its sealed prefix in a new catalog.
+    /// Share the committed backing until a divergent write. Paged streams
+    /// replace tails on append and keep independent catalogs.
     pub fn isolated_snapshot(&self, stream: &Queue<M>) -> Result<Self, BackendFailure> {
         let manager = self
             .paged_stream()
@@ -94,22 +93,13 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
     pub(crate) fn fork_into(
         &self,
         manager: Option<&CacheResidencyManager<M>>,
-        stream: &Queue<M>,
+        _stream: &Queue<M>,
     ) -> Result<Self, BackendFailure> {
         let mut snapshot = self.clone();
         if let Some(paged) = snapshot.paged.as_deref_mut() {
             paged.manager = manager
                 .ok_or_else(|| invalid("copied paged latent state requires its forked catalog"))?
                 .clone();
-            paged.cursor = paged
-                .cursor
-                .fork_cursor(|tensor| M::copy_tensor(tensor, stream))?;
-        } else if let Some([latent, rotary]) = self.logical_arrays(stream)? {
-            snapshot.resident = Some([
-                M::copy_tensor(&latent, stream)?,
-                M::copy_tensor(&rotary, stream)?,
-            ]);
-            snapshot.capacity = snapshot.offset;
         }
         Ok(snapshot)
     }
@@ -122,6 +112,7 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
     pub fn deep_clone_state(&self) -> Result<Self, BackendFailure> {
         let mut clone = self.clone();
         if let Some([latent, rotary]) = &self.resident {
+            clone.backing = Default::default();
             clone.resident = Some([M::fork_tensor(latent)?, M::fork_tensor(rotary)?]);
         }
         if let (Some(clone), Some(source)) = (clone.paged.as_deref_mut(), self.paged.as_deref()) {
@@ -234,7 +225,7 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
                 "resident compressed-cache shape does not match the prefix",
             ));
         }
-        self.prefix_bytes = [M::bytes(latent), M::bytes(rotary)];
+        self.backing = Default::default();
         self.capacity = frontier;
         self.offset = frontier;
         self.resident = Some(arrays);
@@ -260,19 +251,11 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
         }
     }
 
-    /// Payload and rank copied into an isolated snapshot, excluding resident padding.
+    /// Shared capacity stays resident until the last branch releases it.
     pub(crate) fn snapshot_payloads(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
         self.retained_arrays()
             .into_iter()
-            .enumerate()
-            .map(|(index, tensor)| {
-                let bytes = if self.is_paged() {
-                    M::bytes(tensor)
-                } else {
-                    self.prefix_bytes[index]
-                };
-                (bytes, M::shape(tensor).len())
-            })
+            .map(|tensor| (M::bytes(tensor), M::shape(tensor).len()))
     }
 
     /// Clears all retained state.
@@ -282,7 +265,7 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
         }
         self.resident = None;
         self.offset = 0;
-        self.prefix_bytes = [0; 2];
+        self.backing = Default::default();
         self.capacity = 0;
         Ok(())
     }
@@ -389,6 +372,14 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
         };
         let [latent, rotary] = match &mut self.resident {
             Some(storage) if self.capacity == capacity => {
+                if std::sync::Arc::get_mut(&mut self.backing).is_none() {
+                    let detached = [
+                        M::copy_tensor(&storage[0], stream)?,
+                        M::copy_tensor(&storage[1], stream)?,
+                    ];
+                    *storage = detached;
+                    self.backing = Default::default();
+                }
                 write(storage)?;
                 Self::prefix_views(storage, required, stream)?
             }
@@ -413,11 +404,11 @@ impl<M: CompressedCacheStorage> CompressedLatentCache<M> {
                 };
                 let views = Self::prefix_views(&storage, required, stream)?;
                 *previous = Some(storage);
+                self.backing = Default::default();
                 views
             }
         };
         self.offset = required;
-        self.prefix_bytes = [M::bytes(&latent), M::bytes(&rotary)];
         self.capacity = capacity;
         Ok((latent, rotary))
     }

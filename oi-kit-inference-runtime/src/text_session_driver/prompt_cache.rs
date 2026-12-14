@@ -131,7 +131,8 @@ where
     >,
 {
     fn has_prompt_cache_prefix_boundaries(&self) -> bool {
-        !self.payload.model.as_ref().retains_prefill_cursor()
+        N::control_transport(&self.payload.retained).is_none()
+            && !self.payload.model.as_ref().retains_prefill_cursor()
     }
 
     fn prompt_cache_source_identity(

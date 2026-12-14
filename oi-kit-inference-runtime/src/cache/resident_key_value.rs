@@ -94,9 +94,13 @@ impl<M: ResidentKeyValueStorage> ResidentKeyValueCache<M> {
         Some(bound.max(u64::try_from(self.capacity).ok()?))
     }
 
-    /// Independent snapshot of retained elements, including strided/windowed views.
-    /// Private append capacity is discarded; offsets and window metadata persist.
+    /// Immutable roots share their committed view. Append reservations arbitrate
+    /// the first divergent write and detach the losing writer. Overwrite caches
+    /// require independent storage even before the first write.
     pub fn isolated_snapshot(&self, stream: &Queue<M>) -> Result<Self, BackendFailure> {
+        if self.has_immutable_roots() {
+            return Ok(self.clone());
+        }
         let mut cache = self.clone();
         cache.keys = self
             .keys
@@ -108,11 +112,6 @@ impl<M: ResidentKeyValueStorage> ResidentKeyValueCache<M> {
             .as_ref()
             .map(|array| M::copy_tensor(array, stream))
             .transpose()?;
-        if cache.append_only {
-            cache.key_buffer = None;
-            cache.value_buffer = None;
-            cache.capacity = cache.length;
-        }
         Ok(cache)
     }
 

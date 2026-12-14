@@ -302,6 +302,25 @@ fn run_cases(device: DeviceType, families: Vec<(&str, tempfile::TempDir)>) {
                     )
                     .unwrap()
                     {}
+                    // Leave a completed prefix in a caller-owned slot, advance
+                    // the installed sibling differently and resume the original.
+                    // The following score checks cover both prefill and decode.
+                    if length == 9 && chunk == 4 {
+                        use oi_kit_inference_core::execution_control::NativeTextStateSession;
+                        let estimate = LoadedSession::estimate_native_text_state(&runtime, None)
+                            .unwrap()
+                            .unwrap();
+                        assert!(estimate.retained_bytes <= 4 << 20);
+                        let mut saved =
+                            LoadedSession::capture_native_text_state(&mut runtime).unwrap();
+                        let divergent =
+                            LoadedSession::prepare_text_prompt(runtime.backend(), vec![12, 21])
+                                .unwrap();
+                        runtime.prefill(divergent).unwrap().wait().unwrap();
+                        runtime.reset().unwrap();
+                        LoadedSession::exchange_native_text_state(&mut runtime, &mut saved)
+                            .unwrap();
+                    }
                     assert_eq!(prompt.cache_identity(), identity.as_ref());
                     let output = runtime.prefill(prompt).unwrap().wait().unwrap();
                     assert_eq!(output.logits().unwrap().as_array().shape(), &[1, 64]);
