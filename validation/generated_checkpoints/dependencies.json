@@ -11,6 +11,14 @@
       ]
     },
     {
+      "path": "oi-kit-inference-architectures/src/gemma4/text.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/gemma4/text/specs.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/grouped.rs",
       "all": true
     },

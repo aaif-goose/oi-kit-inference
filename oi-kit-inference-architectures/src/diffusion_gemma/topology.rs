@@ -92,6 +92,7 @@ pub(crate) fn text(config: &FamilyConfig) -> Result<TextExecutionTopology, Error
         selected_parameter_promotion_bytes: None,
         selected_parameter_promotion_payloads: Default::default(),
         token_attention: Some(TokenAttentionFlow {
+            private_query_path: true,
             shared_head_visibility: true,
             ordered_token_experts: args.approximate_gelu_policy()
                 == oi_kit_inference_nn::GatedProductPolicy::ordinary_gelu_approximate()
