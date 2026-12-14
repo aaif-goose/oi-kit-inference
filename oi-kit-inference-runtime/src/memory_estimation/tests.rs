@@ -981,6 +981,7 @@ fn mixed_precision_covers_parameter_casts_and_promoted_state_without_double_char
 fn generic_topology() -> crate::execution_topology::TextExecutionTopology {
     use crate::execution_topology::*;
     let projection = |name: &str, input, output| ProjectionTopology {
+        shared_affine_gather_companions: 0,
         arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
         input,
         output,
@@ -1278,6 +1279,7 @@ fn generic_target_rejects_zero_kernels_and_inconsistent_projection_contracts() {
 fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
     use crate::execution_topology::*;
     let projection = |name: &str, input, output| ProjectionTopology {
+        shared_affine_gather_companions: 0,
         arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
         input,
         output,
@@ -1311,7 +1313,7 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
     );
     // The slot-indexed sum writes token rows. A one-row tail, a missing
     // selection, or decode still requires the general slot layout.
-    let prefill = |tokens, indexed: bool, affine_middle: Option<u64>| {
+    let prefill = |tokens, indexed: bool, affine: Option<(u64, u8)>| {
         use oi_kit_inference_checkpoint::{AffineQuantization, LinearFormat};
         use oi_kit_inference_core::checkpoint::TensorDtype;
         let mut candidate = r.clone();
@@ -1321,7 +1323,7 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
             shared_head_visibility: false,
             ordered_token_experts: true,
             embedding: "token-table".into(),
-            element: Some(if affine_middle.is_some() {
+            element: Some(if affine.is_some() {
                 TensorDtype::F32
             } else {
                 TensorDtype::Bf16
@@ -1343,12 +1345,13 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
         } = &mut topology.layers[0].feed_forward
         {
             *selected = 8;
-            if let Some(middle) = affine_middle {
+            if let Some((middle, companions)) = affine {
                 candidate.scalar_bytes = NonZeroU8::new(4).unwrap();
                 *intermediate_size = middle;
                 projections[0].output = middle * 2;
                 projections[1].input = middle;
                 for projection in projections {
+                    projection.shared_affine_gather_companions = companions;
                     projection.format =
                         LinearFormat::Affine(AffineQuantization::new(32, 4).unwrap());
                 }
@@ -1372,8 +1375,16 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
     assert_eq!(prefill(17, true, None), prefill(17, false, None));
     // Widening a fused affine expert grows its activation once and reuses
     // it for the down projection, even when two windows are pending.
-    let growth = |indexed| prefill(16, indexed, Some(128)) - prefill(16, indexed, Some(64));
+    let growth =
+        |indexed| prefill(16, indexed, Some((128, 0))) - prefill(16, indexed, Some((64, 0)));
     assert!(growth(true) < growth(false));
+    // Every pending invocation owns one set of companion casts across its
+    // windows, including a one-token tail using the general reduction.
+    let casts =
+        |tokens| prefill(tokens, true, Some((64, 2))) - prefill(tokens, true, Some((64, 0)));
+    assert!(casts(8) > 0);
+    assert_eq!(casts(8), casts(16));
+    assert_eq!(casts(8), casts(17));
     if let FeedForwardTopology::Routed { selected, .. } = &mut topology.layers[0].feed_forward {
         *selected = 9;
     }
@@ -1784,7 +1795,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
     // Enlarging expert gate/up activations affects every pending bank in a
     // lazy stack, but only pending consumers up to the next evaluated mixer.
     let route_growth = |execution: &ExecutionMemoryPlan| {
-        let routed = |middle: u64| {
+        let routed = |middle: u64, companions: u8| {
             let mut execution = execution.clone();
             for layer in &mut execution.execution_topology.as_mut().unwrap().layers {
                 let crate::execution_topology::FeedForwardTopology::Gated { projections, .. } =
@@ -1794,9 +1805,13 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
                 };
                 let mut gate = projections[0].clone();
                 gate.output = 2 * middle;
+                gate.format = oi_kit_inference_checkpoint::LinearFormat::Affine(
+                    oi_kit_inference_checkpoint::AffineQuantization::new(32, 4).unwrap(),
+                );
                 let mut down = projections.last().unwrap().clone();
                 down.input = middle;
                 let mut router = gate.clone();
+                gate.shared_affine_gather_companions = companions;
                 router.output = 8;
                 layer.feed_forward = crate::execution_topology::FeedForwardTopology::Routed {
                     experts: 8,
@@ -1811,9 +1826,13 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
                 .upper_bytes
                 .unwrap()
         };
-        routed(8192) - routed(4096)
+        let base = routed(4096, 0);
+        (routed(8192, 0) - base, routed(4096, 2) - base)
     };
-    assert!(route_growth(&lazy) > 2 * route_growth(&e));
+    let (lazy_activations, lazy_casts) = route_growth(&lazy);
+    let (settled_activations, settled_casts) = route_growth(&e);
+    assert!(lazy_activations > 2 * settled_activations);
+    assert!(settled_casts > 0 && lazy_casts > 2 * settled_casts);
     // All six layers retain the extra output backing through the frontiers,
     // with the default 25% capacity margin over those live bytes.
     let mut more_outputs = e.clone();
@@ -1935,6 +1954,7 @@ fn recurrent_workspace_retains_known_output_and_unknown_scan_tail() {
         kernel: 4,
         projections: vec![
             ProjectionTopology {
+                shared_affine_gather_companions: 0,
                 arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
                 input: 32,
                 output: 6144,
@@ -1943,6 +1963,7 @@ fn recurrent_workspace_retains_known_output_and_unknown_scan_tail() {
                 bias: false,
             },
             ProjectionTopology {
+                shared_affine_gather_companions: 0,
                 input: 2048,
                 arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
                 output: 32,

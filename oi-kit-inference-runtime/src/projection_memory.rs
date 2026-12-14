@@ -194,6 +194,7 @@ mod tests {
     use oi_kit_inference_core::residency::projection::ProjectionRowStorage;
     fn topology() -> TextExecutionTopology {
         let p = ProjectionTopology {
+            shared_affine_gather_companions: 0,
             arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
             input: 128,
             output: 128,

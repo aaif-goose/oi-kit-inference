@@ -53,6 +53,7 @@ pub(super) fn profile(runtime: &ModelRuntime<MockBackend, MockSession>) -> Loade
         Observed::exact(vec![report], "live ledger");
     profile.parameter_conversions = Some(conversions);
     let projection = |name: &str| ProjectionTopology {
+        shared_affine_gather_companions: 0,
         input: 2,
         output: 2,
         format: oi_kit_inference_checkpoint::LinearFormat::Dense,
@@ -92,6 +93,7 @@ pub(super) fn profile(runtime: &ModelRuntime<MockBackend, MockSession>) -> Loade
             },
         }],
         output: ProjectionTopology {
+            shared_affine_gather_companions: 0,
             input: 2,
             output: 2,
             format: oi_kit_inference_checkpoint::LinearFormat::Dense,

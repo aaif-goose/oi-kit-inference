@@ -849,6 +849,7 @@ fn continuation_unattributed_sampling_and_capture_storage_covers_discrete_pools(
 fn use_generic_topology(request: &mut GenerationMemoryRequest) {
     use crate::execution_topology::*;
     let projection = |name: &str, input, output| ProjectionTopology {
+        shared_affine_gather_companions: 0,
         arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
         input,
         output,
