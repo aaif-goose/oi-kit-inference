@@ -116,6 +116,14 @@ def resolve(revision: str) -> str:
     return git("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}").decode().strip()
 
 
+def check_retirements(catalog: dict, previous: dict) -> None:
+    removed = {case["id"] for case in previous["cases"]} - {
+        case["id"] for case in catalog["cases"]
+    }
+    if unrecorded := sorted(removed - catalog["retired"].keys()):
+        raise ValueError(f"removed cases need retirement reasons: {', '.join(unrecorded)}")
+
+
 def select(args: argparse.Namespace) -> dict:
     head = resolve(args.head)
     catalog = read_catalog(document(CATALOG, head))
@@ -146,17 +154,22 @@ def select(args: argparse.Namespace) -> dict:
     elif not full_reason:
         full_reason = "no comparison revision supplied"
 
+    # A cancelled push may have introduced cases absent at the verified tip.
+    if args.retirement_base:
+        try:
+            pushed_catalog = read_catalog(document(CATALOG, resolve(args.retirement_base)))
+        except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+            full_reason = full_reason or "previous push catalog unavailable"
+        else:
+            check_retirements(catalog, pushed_catalog)
+
     if base:
         try:
             previous_catalog = read_catalog(document(CATALOG, base))
         except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
             full_reason = full_reason or "comparison catalog unavailable"
         else:
-            removed = {case["id"] for case in previous_catalog["cases"]} - {
-                case["id"] for case in cases
-            }
-            if unrecorded := sorted(removed - catalog["retired"].keys()):
-                raise ValueError(f"removed cases need retirement reasons: {', '.join(unrecorded)}")
+            check_retirements(catalog, previous_catalog)
             # Missing historical rules cannot suppress the retirement check.
             try:
                 previous_rules = read_rules(document(DEPENDENCIES, base))
@@ -210,7 +223,8 @@ def main() -> None:
     parser.add_argument("--head", default="HEAD")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--base", help="target branch tip for a PR merge-base diff")
-    group.add_argument("--previous", help="previous tip for a fast-forward push")
+    group.add_argument("--previous", help="verified ancestor for a fast-forward push")
+    parser.add_argument("--retirement-base", help="additional push tip to check for removed cases")
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

@@ -3,6 +3,9 @@ name: Generated checkpoints
 on:
   workflow_call:
     inputs:
+      verified:
+        type: string
+        default: ''
       full:
         type: boolean
         default: false
@@ -44,13 +47,19 @@ jobs:
           FULL: ${{ inputs.full }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PREVIOUS: ${{ github.event.before }}
+          VERIFIED: ${{ inputs.verified }}
         run: |
           args=()
-          if [[ "$FULL" == true ]]; then
+          if [[ "$FULL" == true || ( "$GITHUB_EVENT_NAME" == push && -z "$VERIFIED" ) ]]; then
             args+=(--full)
           fi
           if [[ -n "$PR_BASE" ]]; then
             args+=(--base "$PR_BASE")
+          elif [[ -n "$VERIFIED" ]]; then
+            args+=(--previous "$VERIFIED")
+            if [[ -n "$PREVIOUS" && "$PREVIOUS" != "$VERIFIED" ]]; then
+              args+=(--retirement-base "$PREVIOUS")
+            fi
           elif [[ -n "$PREVIOUS" ]]; then
             args+=(--previous "$PREVIOUS")
           fi

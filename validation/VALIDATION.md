@@ -407,8 +407,12 @@ The planner rejects Candle and MLX placement names as dependency selectors.
 The workflow chooses a backend and device for the entire plan. The runner
 records both in the top-level `execution` field of `results.json`.
 
-Select against the merge base of the PR head
-and target tip, or against the old tip of a fast-forward push. An unclassified
+Pull requests compare the head with its merge base with the target branch.
+Main pushes compare against the nearest ancestor among the last 100 successful
+main push runs of CI. This includes changes from cancelled or failed runs.
+If no verified ancestor is available, CI selects every case. The previous push
+tip also participates in retirement checks when it differs from the verified
+ancestor. An unclassified
 path, unresolved tag, missing history or changed coverage policy selects all
 cases. Paths on both sides of a rename participate in the comparison. When
 removing a case, record its ID and reason in the catalog's `retired` table.
