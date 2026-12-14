@@ -384,6 +384,7 @@ impl Parameters {
         }
         Ok(TextExecutionTopology {
             eager_layer_workspace: false,
+            bf16_expert_panel: None,
             hidden_size: args.hidden_size as u64,
             vocabulary_size: args.vocab_size as u64,
             output_invocations: if prediction { layers.len() as u64 } else { 1 },

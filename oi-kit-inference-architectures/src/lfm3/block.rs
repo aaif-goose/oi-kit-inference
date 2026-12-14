@@ -1217,6 +1217,7 @@ pub(crate) fn execution_topology(
     );
     Ok(TextExecutionTopology {
         eager_layer_workspace: false,
+        bf16_expert_panel: None,
         iterative: None,
         hidden_size: positive(statics.embedding_spec().dimensions)?,
         vocabulary_size: positive(statics.embedding_spec().vocabulary)?,

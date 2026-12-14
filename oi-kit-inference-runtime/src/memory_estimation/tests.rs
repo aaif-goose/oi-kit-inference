@@ -1025,6 +1025,7 @@ fn generic_topology() -> crate::execution_topology::TextExecutionTopology {
     };
     TextExecutionTopology {
         eager_layer_workspace: false,
+        bf16_expert_panel: None,
         iterative: None,
         hidden_size: 32,
         vocabulary_size: 128,
@@ -1313,6 +1314,53 @@ fn generic_expert_mechanism_bounds_selected_routes_without_a_family_dispatch() {
         more_routes.domains[0].phases[0].workspace.upper_bytes
             > first.domains[0].phases[0].workspace.upper_bytes
     );
+    // Eight selections per bank activate the BF16 packed panels, even with no
+    // token dtype proof or indexed final reduction. Gathered inputs coexist.
+    use oi_kit_inference_checkpoint::{AffineQuantization, LinearFormat};
+    let panel_peak = |rows, panel, format| {
+        let mut candidate = r.clone();
+        let mut topology = topology.clone();
+        topology.selected_parameter_promotion_bytes = Some(0);
+        topology.bf16_expert_panel = panel;
+        if let FeedForwardTopology::Routed { projections, .. } =
+            &mut topology.layers[0].feed_forward
+        {
+            for p in projections {
+                p.format = format;
+            }
+        }
+        candidate.domains[0].executions[0].execution_topology = Some(topology);
+        phase(
+            &candidate.domains[0],
+            &candidate,
+            MemoryPhase::Prefill,
+            rows,
+            rows,
+        )
+        .unwrap()
+        .workspace
+        .upper_bytes
+        .unwrap()
+    };
+    let panel = Some(oi_kit_inference_core::admission::Bf16ExpertPanel {
+        max_experts: 8,
+        min_selections_per_expert: 8,
+        max_input_width: 128,
+        input_multiple: 32u32.try_into().unwrap(),
+        output_multiple: 4u32.try_into().unwrap(),
+        block_width: 256u32.try_into().unwrap(),
+    });
+    assert_eq!(
+        panel_peak(15, panel, LinearFormat::Dense),
+        panel_peak(15, None, LinearFormat::Dense)
+    );
+    // Four slots per row, with 32- and 64-element operands padded to 256.
+    assert_eq!(
+        panel_peak(16, panel, LinearFormat::Dense) - panel_peak(16, None, LinearFormat::Dense),
+        16 * 4 * ((256 - 32) + (256 - 64)) * 2
+    );
+    let packed = LinearFormat::Affine(AffineQuantization::new(32, 4).unwrap());
+    assert_eq!(panel_peak(16, panel, packed), panel_peak(16, None, packed));
     // The slot-indexed sum writes token rows. A one-row tail, a missing
     // selection, or decode still requires the general slot layout.
     let prefill_layout = |tokens, indexed: bool, affine: Option<(u64, u8)>, strided_affine_gelu| {

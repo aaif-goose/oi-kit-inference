@@ -104,6 +104,7 @@ impl oi_kit_inference_core::preparation::NativePreparation for MlxPreparationMec
         facts.preserves_attention_operand_precision =
             self.text.metal && cfg!(all(feature = "metal", not(feature = "cuda")));
         if self.text.metal && cfg!(all(feature = "metal", not(feature = "cuda"))) {
+            facts.bf16_expert_panel = Some(crate::backend::nn::matrix::BF16_EXPERT_PANEL);
             facts.indexed_expert_reduction =
                 Some(crate::backend::nn::grouped::INDEXED_EXPERT_REDUCTION);
         }

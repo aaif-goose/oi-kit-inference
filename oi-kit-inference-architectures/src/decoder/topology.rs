@@ -187,6 +187,7 @@ pub(crate) fn text_with_scopes(
     let output = ProjectionTopology::from_spec(&declaration.statics.output_projection_spec())?;
     Ok(TextExecutionTopology {
         eager_layer_workspace: false,
+        bf16_expert_panel: None,
         iterative: None,
         hidden_size: positive(declaration.statics.embedding_spec().dimensions)?,
         vocabulary_size: positive(declaration.statics.embedding_spec().vocabulary)?,

@@ -63,6 +63,7 @@ pub(super) fn profile(runtime: &ModelRuntime<MockBackend, MockSession>) -> Loade
     };
     profile.geometry.execution_topology = Some(TextExecutionTopology {
         eager_layer_workspace: false,
+        bf16_expert_panel: None,
         iterative: None,
         hidden_size: 2,
         vocabulary_size: 2,

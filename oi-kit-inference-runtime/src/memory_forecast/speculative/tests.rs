@@ -861,6 +861,7 @@ fn use_generic_topology(request: &mut GenerationMemoryRequest) {
         for execution in &mut domain.executions {
             execution.execution_topology = Some(TextExecutionTopology {
                 eager_layer_workspace: false,
+                bf16_expert_panel: None,
                 iterative: None,
                 hidden_size: 32,
                 vocabulary_size: 128,

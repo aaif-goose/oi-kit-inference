@@ -121,6 +121,7 @@ impl TargetSpec {
         )?;
         Ok(TextExecutionTopology {
             eager_layer_workspace: false,
+            bf16_expert_panel: None,
             iterative: None,
             hidden_size: self.config.hidden_size as u64,
             vocabulary_size: self.config.vocabulary as u64,
@@ -162,6 +163,7 @@ impl crate::qwen4_exp::mtp::PredictionSpec {
         }
         Ok(TextExecutionTopology {
             eager_layer_workspace: false,
+            bf16_expert_panel: None,
             iterative: None,
             hidden_size: output.input,
             vocabulary_size: output.output,

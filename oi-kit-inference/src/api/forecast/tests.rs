@@ -199,6 +199,7 @@ fn generic_topology_credits_resident_conversions_without_losing_promotion() {
         profile.geometry.workspace = None;
         profile.geometry.execution_topology = Some(TextExecutionTopology {
             eager_layer_workspace: false,
+            bf16_expert_panel: None,
             iterative: None,
             hidden_size: 16,
             vocabulary_size: 32,
