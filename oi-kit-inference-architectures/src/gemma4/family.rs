@@ -187,6 +187,47 @@ pub(crate) fn media_config_type(value: &serde_json::Value) -> Option<&str> {
     value.get("model_type").and_then(serde_json::Value::as_str)
 }
 
+/// Unified conversions can omit redundant dimensions. Both model construction
+/// and host preprocessing use a single pooled patch and raw waveform blocks.
+pub(crate) fn complete_unified_geometry(
+    vision: Option<&mut serde_json::Value>,
+    audio: Option<&mut serde_json::Value>,
+) -> Result<(), &'static str> {
+    let dimension = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)?
+            .as_u64()
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|&n| n > 0)
+    };
+    if let Some(value) = vision {
+        if media_config_type(value) == Some("gemma4_unified_vision")
+            && !is_media_config_stub(value)
+            && value.get("model_patch_size").is_none()
+        {
+            let patch = dimension(value, "patch_size")
+                .zip(dimension(value, "pooling_kernel_size"))
+                .and_then(|(size, pool)| size.checked_mul(pool))
+                .ok_or("invalid unified Gemma 4 pooled patch size")?;
+            value["model_patch_size"] = patch.into();
+        }
+    }
+    if let Some(value) = audio {
+        let widths = ["audio_samples_per_token", "hidden_size", "output_proj_dims"];
+        if media_config_type(value) == Some("gemma4_unified_audio")
+            && !is_media_config_stub(value)
+            && widths.iter().all(|key| value.get(*key).is_none())
+        {
+            let width = dimension(value, "audio_embed_dim")
+                .ok_or("invalid unified Gemma 4 waveform width")?;
+            for key in widths {
+                value[key] = width.into();
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 struct UnifiedVisionSource {
     model_patch_size: i32,
@@ -639,7 +680,9 @@ impl FamilyConfig {
         let audio_disabled = json
             .get("audio_config")
             .is_some_and(serde_json::Value::is_null);
-        let source: FamilySource = serde_json::from_value(json)?;
+        let mut source: FamilySource = serde_json::from_value(json)?;
+        complete_unified_geometry(source.vision_config.as_mut(), source.audio_config.as_mut())
+            .map_err(|message| FamilyConfigError::Invalid(message.into()))?;
         if !matches!(source.model_type.as_str(), "gemma4" | "gemma4_unified") {
             return Err(FamilyConfigError::Invalid(format!(
                 "unsupported Gemma 4 family model_type {:?}",

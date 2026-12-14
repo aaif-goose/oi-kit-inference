@@ -189,6 +189,13 @@ cases retain their 8-bit MLP overrides. Image and waveform inputs exercise the
 unified media projections, including their packed weights and scale and bias
 companions. The affine assistants generate verified proposals with the
 matching unified target geometry.
+For Unified 12B and 26B-A4B the separate base and QAT publications share
+packed layouts at matching widths. Their compact fixtures retain the single
+base stop token and three instruction stop tokens. The seven Unified QAT
+conversions also omit redundant projector dimensions. The model and processor
+derive a 48-pixel patch from 16-pixel patches pooled three across and a
+640-sample waveform block from the audio embedding width. The Unified BF16
+base and instruction cases exercise explicit geometry with distinct stop sets.
 For 31B, the BF16 and affine cases represent both base and instruction variants
 using the same published tensor layout.
 The 26B-A4B MLX cases exercise separately stacked gate, up and down expert
