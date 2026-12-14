@@ -160,8 +160,10 @@ scope is eligible: public surface, native/build/toolchain, external dependency,
 and unrecognized changes require the complete matrix. More than 20 files or
 1,000 changed lines also requires full coverage. A move counts as a deletion
 and an addition for both ownership and size limits. This classifier never expands routine PR CI.
-Weekly checks always select full coverage, apart from the release-only targets. Missing or expired receipts fall back to the
-verified baseline `084458c34eabd80eb3bf8d85d13d3c7ea1c5b499`.
+Weekly checks omit the release-only tvOS and visionOS targets. Only successful
+main push or manual runs with a matching receipt that records both `full` and
+`release_targets` as true qualify as new baselines. If none qualifies, the
+planner uses the verified baseline `084458c34eabd80eb3bf8d85d13d3c7ea1c5b499`.
 
 The **Extended Ring conformance** workflow runs the complete synthetic Ring suite
 weekly and on manual dispatch, independently of routine CI and the release

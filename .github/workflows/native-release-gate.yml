@@ -39,6 +39,7 @@ jobs:
       actions: read
     outputs:
       full: ${{ steps.scope.outputs.full }}
+      release_targets: ${{ steps.scope.outputs.release_targets }}
       packages: ${{ steps.scope.outputs.packages }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,7 +79,7 @@ jobs:
     if: needs.plan.outputs.full == 'true'
     uses: ./.github/workflows/apple-platforms.yml
     with:
-      release_targets: ${{ github.event_name != 'schedule' }}
+      release_targets: ${{ needs.plan.outputs.release_targets == 'true' }}
 
   linux:
     needs: plan
