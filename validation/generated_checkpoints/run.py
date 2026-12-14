@@ -12,6 +12,7 @@ import subprocess
 import time
 import uuid
 
+from outputs import check_outputs
 from plan import ROOT, parse_document, select
 from supervision import Supervisor
 
@@ -89,29 +90,6 @@ def verify_plan(raw: bytes) -> dict:
     if json.dumps(plan, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("checkpoint plan differs from selection at HEAD, regenerate it")
     return expected
-
-
-def check_outputs(inputs: list[Path], outputs: list[Path]) -> None:
-    paths = {path.resolve() for path in inputs}
-    identities = set()
-
-    def identity(path):
-        status = path.stat()
-        return status.st_dev, status.st_ino
-
-    for path in inputs:
-        if path.exists():
-            identities.add(identity(path))
-    for path in outputs:
-        resolved = path.resolve()
-        if path.is_symlink() or resolved in paths:
-            raise ValueError(f"unsafe or aliased output path: {path}")
-        paths.add(resolved)
-        if path.exists():
-            key = identity(path)
-            if key in identities or not path.is_file():
-                raise ValueError(f"unsafe or aliased output file: {path}")
-            identities.add(key)
 
 
 def main() -> int:
