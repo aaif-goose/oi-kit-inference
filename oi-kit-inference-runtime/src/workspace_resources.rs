@@ -987,7 +987,8 @@ fn describe_topology_workspace(
                             product(&[rows, *selected, 16])?,
                         )?,
                     )?;
-                    for p in projections {
+                    transient_pending.insert(index);
+                    for (ordinal, p) in projections.iter().enumerate() {
                         let invocation = MechanismInvocation::ExpertDispatch {
                             rows,
                             experts: *experts,
@@ -998,23 +999,37 @@ fn describe_topology_workspace(
                             element: scalar,
                         };
                         let output = output_bytes(&invocation)?;
-                        charge(
-                            &mut schedule,
+                        // The final bank may publish per-slot rows or their views.
+                        // Earlier projections feed the gated product and have no
+                        // independent owner after the downstream input is evaluated.
+                        let lifetime = if ordinal + 1 == projections.len() {
+                            &hold
+                        } else {
+                            &transient
+                        };
+                        schedule.allocation(
                             "expert-projection",
-                            output,
-                            product(&[
-                                rows,
-                                *selected,
-                                add(p.input, mul(p.output, 2)?)?,
-                                upper_scalar,
-                            ])?,
+                            MemoryBytes::estimated(
+                                output,
+                                product(&[
+                                    rows,
+                                    *selected,
+                                    add(p.input, mul(p.output, 2)?)?,
+                                    upper_scalar,
+                                ])?,
+                                "selected rows, bank projection output and layout workspace",
+                            ),
+                            lifetime.clone(),
                         )?;
                     }
-                    charge(
-                        &mut schedule,
+                    schedule.allocation(
                         "expert-gated-product",
-                        0,
-                        product(&[rows, *selected, *intermediate_size, upper_scalar, 2])?,
+                        MemoryBytes::estimated(
+                            0,
+                            product(&[rows, *selected, *intermediate_size, upper_scalar, 2])?,
+                            "expanded expert activations consumed by the output projection",
+                        ),
+                        transient.clone(),
                     )?;
                 }
                 FeedForwardTopology::None => {}
