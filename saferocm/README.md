@@ -719,6 +719,12 @@ not finite gives NaN outputs and sets `IndexStatus::NON_FINITE` in the
 status word; nothing waits. `BlockFp8Kernel::RoundRows` has one
 instantiation per input dtype (3).
 
+A `BlockFp8Matrix` describes E4M3 bytes `[rows, columns]` (U8) with one
+inverse scale (F32, F16 or BF16) per block of 128 rows by 128 columns,
+rows forming equal partitions with their own scale rows; the value of a
+byte is `decode(byte) * scale`, one rounded multiplication (exact for BF16
+and F16 scales), and codes `0x7F` and `0xFF` are NaN.
+
 ### Matrix products and convolutions
 
 `Gemm::array_matmul` and `Gemm::array_matmul_into` (and `Array::matmul`,

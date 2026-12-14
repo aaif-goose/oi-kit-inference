@@ -24,6 +24,13 @@
 //! A block holding a value that is not finite has no result: its outputs
 //! are NaN and the kernel sets [`IndexStatus::NON_FINITE`] in the status
 //! word, which the caller reports when it observes the word.
+//!
+//! A [`BlockFp8Matrix`] holds an E4M3 matrix with one inverse scale per
+//! block of [`BLOCK_FP8_EDGE`] rows by as many columns; its value at `[j,
+//! p]` is `decode(byte) * scale`, one rounded multiplication with the scale
+//! widened exactly to `float`. Rows may form equal partitions, each with its
+//! own scale rows: row `j` takes scale row `j / rpp * ceil(rpp / 128) + (j %
+//! rpp) / 128` for `rpp` rows per partition. Codes `0x7F` and `0xFF` are NaN.
 
 use std::sync::OnceLock;
 
@@ -38,8 +45,14 @@ use crate::stream::Stream;
 use super::indexing::{check_status, push_status};
 use super::{blocks_per_multiprocessor, Array, IndexStatus};
 
+/// The rows and columns of one scale block of a block-FP8 matrix.
+pub const BLOCK_FP8_EDGE: usize = 128;
+
 /// The input dtypes of [`Array::round_block_fp8_rows`].
 pub const BLOCK_FP8_INPUT_DTYPES: [DType; 3] = [DType::F32, DType::F16, DType::BF16];
+
+/// The scale dtypes of block-FP8 matrices.
+pub const BLOCK_FP8_SCALE_DTYPES: [DType; 3] = [DType::F32, DType::F16, DType::BF16];
 
 /// The largest activation block [`Array::round_block_fp8_rows`] takes.
 pub const BLOCK_FP8_MAX_BLOCK: usize = 1024;
@@ -178,6 +191,75 @@ struct RoundGeometry {
 }
 
 impl KernelValue for RoundGeometry {}
+
+/// A block-FP8 matrix: E4M3 bytes `[rows, columns]` (U8, unit column
+/// stride) and inverse scales `[scale rows, ceil(columns / 128)]` (F32, F16
+/// or BF16, unit column stride), rows forming partitions of
+/// `rows_per_partition` rows with their own scale rows (see the module
+/// documentation).
+#[derive(Clone, Copy, Debug)]
+pub struct BlockFp8Matrix<'a> {
+    pub weight: &'a Array,
+    pub scales: &'a Array,
+    pub rows_per_partition: usize,
+}
+
+impl BlockFp8Matrix<'_> {
+    /// Rows and columns of the matrix.
+    pub fn shape(&self) -> Result<(usize, usize)> {
+        match self.weight.shape() {
+            &[rows, columns] => Ok((rows, columns)),
+            shape => Err(Error::InvalidArgument(format!(
+                "a block-FP8 matrix has rank two, got {shape:?}"
+            ))),
+        }
+    }
+
+    /// Scale rows of one partition.
+    pub fn partition_scale_rows(&self) -> usize {
+        self.rows_per_partition.div_ceil(BLOCK_FP8_EDGE)
+    }
+
+    /// Checks dtypes, shapes, strides and devices against `stream`.
+    pub fn check(&self, stream: &Stream) -> Result<()> {
+        let (rows, columns) = self.shape()?;
+        let invalid = |reason: String| {
+            Err(Error::InvalidArgument(format!(
+                "block-FP8 matrix: {reason}"
+            )))
+        };
+        if self.weight.dtype() != DType::U8 {
+            return invalid(format!("weight dtype {}", self.weight.dtype()));
+        }
+        if !BLOCK_FP8_SCALE_DTYPES.contains(&self.scales.dtype()) {
+            return invalid(format!("scale dtype {}", self.scales.dtype()));
+        }
+        let rpp = self.rows_per_partition;
+        if rpp == 0 || !rows.is_multiple_of(rpp) {
+            return invalid(format!("{rows} rows in partitions of {rpp}"));
+        }
+        let scale_rows = mul(
+            rows / rpp,
+            self.partition_scale_rows(),
+            "block-FP8 scale rows",
+        )?;
+        let scale_columns = columns.div_ceil(BLOCK_FP8_EDGE);
+        if self.scales.shape() != [scale_rows, scale_columns] {
+            return invalid(format!(
+                "scales {:?} for a [{rows}, {columns}] matrix in partitions of {rpp} rows",
+                self.scales.shape()
+            ));
+        }
+        if self.weight.strides()[1] != 1 || self.weight.strides()[0] < 0 {
+            return invalid(format!("weight strides {:?}", self.weight.strides()));
+        }
+        if self.scales.strides()[1] != 1 || self.scales.strides()[0] < 0 {
+            return invalid(format!("scale strides {:?}", self.scales.strides()));
+        }
+        self.weight.check_device(stream)?;
+        self.scales.check_device(stream)
+    }
+}
 
 impl Array {
     /// The block-FP8 activation rounding of every row (the last axis) in
