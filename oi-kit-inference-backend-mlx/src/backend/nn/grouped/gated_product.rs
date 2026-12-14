@@ -14,6 +14,7 @@ const GROUPED_PROJECTION_CHUNK_TOKENS: i32 = 32;
 pub(crate) const INDEXED_EXPERT_REDUCTION:
     oi_kit_inference_core::admission::IndexedExpertReduction =
     oi_kit_inference_core::admission::IndexedExpertReduction {
+        strided_affine_gelu: true,
         minimum_window: std::num::NonZeroU32::new(GROUPED_PROJECTION_CHUNK_TOKENS as u32).unwrap(),
         unsplit_tokens: GROUPED_PROJECTION_CHUNK_THRESHOLD as u32,
         dense_work_bytes: GROUPED_PREFILL_WORK_BYTES as u64,

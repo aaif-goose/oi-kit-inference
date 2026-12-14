@@ -63,10 +63,14 @@ impl ArchitecturePreparationCapabilities {
 /// Ordinary combined expert prefill with a slot-indexed reduction directly
 /// into token rows. Applies to paired unbiased projections, ordered reduction
 /// with F32 coefficients and ordinary GELU on dense BF16 or affine F32 inputs.
-/// On the affine F32 path, an i32-indexable GELU product reads two contiguous
-/// halves and writes the contiguous down operand, with five F32 scalar arguments.
+/// On the affine F32 path, an i32-indexable GELU product writes the contiguous
+/// down operand, with five F32 scalar arguments.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub struct IndexedExpertReduction {
+    /// The fused affine GELU reads gate/up views directly from their bank
+    /// output, including when the two halves have non-contiguous rows.
+    #[serde(default)]
+    pub strided_affine_gelu: bool,
     /// Default affine window and minimum dense window, in tokens.
     pub minimum_window: std::num::NonZeroU32,
     /// Invocations up to this many tokens run without splitting.
