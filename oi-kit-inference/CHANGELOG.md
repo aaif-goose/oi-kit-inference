@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+Adds token sessions and per-pool memory admission forecasts. Match `LoadedModelLoadError::Load` and inspect the nested core 0.4 `ModelLoadError` for artifact, selection and backend failures.
+
 ## 0.4.0
 
 Planned models can retain settled speculative prompt prefixes and report reused tokens in controlled and uninterrupted generation. Public inspection, planning and execution interfaces use architecture and runtime 0.4 types.

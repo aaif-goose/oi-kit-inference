@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+The server admits workers against per-pool memory budgets. Completion requests default to 1,024 tokens and larger requests are rejected by default. Set `serve --max-completion-tokens` to change both the default and the ceiling.
+
 ## 0.4.0
 
 Automatic server planning sizes the prompt cache from per-model memory headroom. Pass `--prompt-cache-bytes 268435456` to retain the previous 256 MiB ceiling. Speculative requests can reuse settled prefixes, and `serve --verbose` reports per-request generation statistics.

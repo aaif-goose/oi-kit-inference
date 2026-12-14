@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+Updates checkpoint validation and parity tooling. Pass runtime, architecture and codec 0.5 types to the shared execution and evaluation drivers.
+
 ## 0.4.0
 
 Evaluation drivers accept runtime, architecture and codec 0.4 types. Use matching versions for execution-control fixtures and codec inputs.

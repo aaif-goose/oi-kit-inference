@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+Adds attention and expert workspace capabilities. Handle `ModelLoadError` from plan installation in place of `ExecutionPlanTargetLoadError` and use `GatedDeltaScanWorkspace` for scan sizing.
+
 ## 0.3.1
 
 Speculative prefill and generation statistics report the number of prompt tokens restored from a settled prefix. Existing constructors and decomposition methods retain their signatures.

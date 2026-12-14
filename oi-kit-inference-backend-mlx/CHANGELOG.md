@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+Implements revised attention, routing and checkpoint contracts. Use SafeMLX 0.6 for native values and core 0.4 and nn 0.3 for backend traits.
+
 ## 0.3.0
 
 Implements the revised core and neural backend contracts with SafeMLX 0.5. Metal prefill reuses quantized weight tiles and retained attention data.
