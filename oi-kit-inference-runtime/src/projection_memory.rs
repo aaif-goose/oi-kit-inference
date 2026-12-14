@@ -157,11 +157,13 @@ pub(crate) fn refine(
             visit(projection, rows.max(iteration.query_rows), true)?;
         }
     }
-    visit(
-        &topology.output,
-        output_rows,
-        topology.output_invocations == 1,
-    )?;
+    if output_rows > 0 {
+        visit(
+            &topology.output,
+            output_rows,
+            topology.output_invocations == 1,
+        )?;
+    }
     let credit = covered
         .into_iter()
         .filter(|(_, yes)| *yes)

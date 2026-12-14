@@ -326,6 +326,10 @@ pub struct IterativeWorkspaceTopology {
     /// its current query rows, including during authoritative context updates.
     #[serde(default)]
     pub uses_retained_layer_windows: bool,
+    /// Authoritative context appends return normalized hidden states and skip
+    /// the vocabulary readout. Absent evidence retains the logits allowance.
+    #[serde(default)]
+    pub context_returns_hidden_states: bool,
     /// Canvas rows evaluated together, independently of committed output count.
     pub query_rows: u64,
     /// Feedback projections applied before the residual stack.
