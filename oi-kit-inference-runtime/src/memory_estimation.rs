@@ -824,18 +824,19 @@ pub(crate) fn fit(
     })
 }
 
-/// Last reachable full chunk for each complete-key query tile width. Within
+/// Last reachable key length for each complete-key query tile width. Within
 /// such an interval score/layout sizes grow with the frontier. At the next
 /// width, fewer rows may remain live or a synchronous batch may retire graphs.
 /// A sliding layer that has reached its window stays on a constant key length.
-fn full_chunk_frontiers(
-    plan: &DomainMemoryPlan,
-    restored: u64,
-    chunk: u64,
+pub(crate) fn full_key_frontiers(
+    executions: &[ExecutionMemoryPlan],
+    first: u64,
     last: u64,
+    stride: u64,
+    query: u64,
 ) -> Result<std::collections::BTreeSet<u64>, CapabilityError> {
     let mut ends = std::collections::BTreeSet::from([last]);
-    for execution in &plan.executions {
+    for execution in executions {
         let facts = if let Some(topology) = &execution.execution_topology {
             use crate::execution_topology::TokenMixerTopology;
             if !topology.layers.iter().any(|layer| {
@@ -873,7 +874,7 @@ fn full_chunk_frontiers(
             ));
         }
         let last_tiled = last.min(full.max_key_positions);
-        let mut keys = add(restored, chunk)?;
+        let mut keys = first;
         while keys <= last_tiled {
             // The row-limited wide batch depends on both tile widths. Each
             // stays constant through the last key count giving that quotient.
@@ -892,8 +893,8 @@ fn full_chunk_frontiers(
                     until = until.min(selection.wide_bf16_max_keys);
                 }
             }
-            if keys <= facts.score_tile_elements / chunk {
-                until = facts.score_tile_elements / chunk;
+            if keys <= facts.score_tile_elements / query {
+                until = facts.score_tile_elements / query;
             }
             // Within a fixed tile schedule, the selected score-storage rule
             // can still change at either inclusive kernel limit.
@@ -909,12 +910,12 @@ fn full_chunk_frontiers(
                     until = until.min(kernel.max_keys);
                 }
             }
-            let end = restored + (until.min(last_tiled) - restored) / chunk * chunk;
+            let end = first + (until.min(last_tiled) - first) / stride * stride;
             ends.insert(end);
-            if last_tiled - end < chunk {
+            if last_tiled - end < stride {
                 break;
             }
-            keys = end + chunk;
+            keys = end + stride;
         }
     }
     Ok(ends)
@@ -943,7 +944,9 @@ fn prefill_phases(
             chunk,
         )?;
         let mut start = restored_positions;
-        for &end in full_chunk_frontiers(plan, start, chunk, last)?.range(..last) {
+        for &end in full_key_frontiers(&plan.executions, add(start, chunk)?, last, chunk, chunk)?
+            .range(..last)
+        {
             let interior =
                 phase_over_prefixes(plan, request, MemoryPhase::Prefill, start..=end, chunk)?;
             if interior.total.lower_bytes > last_full.total.lower_bytes

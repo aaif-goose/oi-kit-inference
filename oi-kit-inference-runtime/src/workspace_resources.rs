@@ -1551,42 +1551,40 @@ pub(crate) fn workspace(
         )?;
         workspace_peak(&plan)
     };
-    let peak = peak_at(positions)?;
-    // Prefill already visits reachable chunk frontiers, including the last
-    // full-key chunk. A final partial chunk is one exact invocation.
-    if phase == MemoryPhase::Prefill {
+    let mut peak = peak_at(positions)?;
+    // Prefill already visits each relevant full-chunk frontier. The other
+    // phases bound a horizon, whose earlier tile batches may stay lazy.
+    if query == 0 || phase == MemoryPhase::Prefill {
         return Ok(peak);
     }
-    // The request bounds every step through its horizon. A smaller full-key
-    // invocation can have more live scratch than the final blockwise scan.
-    let (facts, canvas) = match &execution.execution_topology {
-        Some(topology) => (
-            execution.input_score_attention_mechanism,
-            topology
-                .iterative
-                .as_ref()
-                .filter(|_| !phase.encodes_context())
-                .map_or(0, |iteration| iteration.query_rows),
-        ),
-        None => (
-            execution
-                .workspace
-                .as_ref()
-                .and_then(|g| g.input_score_attention.as_ref())
-                .and_then(|attention| attention.mechanism),
-            0,
-        ),
-    };
-    if let Some(full) = facts.and_then(|m| m.full_key_tiles).filter(|full| {
-        full.key_blocks.is_some() && query > 0 && query.max(canvas) <= full.max_key_positions
-    }) {
-        let boundary = full.max_key_positions - additional_canvas_keys(phase, canvas);
-        if positions > boundary {
-            let at_boundary = peak_at(boundary)?;
-            return Ok(MemoryBytes {
-                upper_bytes: peak.maximum(&at_boundary).upper_bytes,
-                ..peak
-            });
+    let canvas = execution
+        .execution_topology
+        .as_ref()
+        .and_then(|topology| topology.iterative.as_ref())
+        .filter(|_| !phase.encodes_context())
+        .map_or(0, |iteration| iteration.query_rows);
+    let extra = additional_canvas_keys(phase, canvas);
+    let last = add(positions, extra)?;
+    let rows = query.max(canvas);
+    // Explicit refinement already includes the tentative rows in its frontier.
+    // The commitment schedule may advance by less than a whole canvas.
+    let first = request
+        .input
+        .model_positions
+        .saturating_add(if phase == MemoryPhase::Refinement {
+            rows
+        } else {
+            extra
+        })
+        .max(rows)
+        .max(1)
+        .min(last);
+    if first < last {
+        for &keys in
+            full_key_frontiers(std::slice::from_ref(execution), first, last, 1, rows)?.range(..last)
+        {
+            let at = peak_at(keys - extra)?;
+            peak.upper_bytes = peak.maximum(&at).upper_bytes;
         }
     }
     Ok(peak)

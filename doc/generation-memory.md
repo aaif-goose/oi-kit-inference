@@ -812,7 +812,8 @@ separately. MLX processes 32 key positions at a time for all canvas queries and
 evaluates the final output. Sliding layers read the retained window plus the
 new query span. A suffix view can keep the original mask or cache allocation
 live. The cold envelope covers both refinement and authoritative context
-updates and includes the peak at the full-key threshold when a request crosses it.
+updates. A generation horizon includes earlier full-key tile transitions and the
+last complete-key invocation when it crosses into the key-block scan.
 
 During chunked prefill the estimator compares reachable full chunks at changes
 in the native query tile width, the last full chunk and the final partial chunk.
