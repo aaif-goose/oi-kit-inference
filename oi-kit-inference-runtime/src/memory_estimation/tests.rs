@@ -1763,7 +1763,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         prefill_workspace(&chunked, None, 32)
     );
     for (mut chunked, dtype) in [
-        (chunked, None),
+        (chunked.clone(), None),
         (selected.clone(), Some(TensorDtype::F32)),
         (selected, Some(TensorDtype::Bf16)),
     ] {
@@ -1806,6 +1806,32 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
             assert!(peak > last_full.total.upper_bytes);
         }
         assert_eq!(observed, peak);
+    }
+    // Extending a refinement horizon must still cover every earlier canvas,
+    // including the last one whose query tiles all remain lazy.
+    let mut horizon = chunked.clone();
+    horizon.input = InputTokenCount::text(8);
+    let refinement = crate::memory_forecast::RefinementMemoryPlan {
+        canvas_positions: std::num::NonZeroU32::new(24).unwrap(),
+        vocabulary_size: std::num::NonZeroU32::new(128).unwrap(),
+        bytes_per_vocabulary_entry: MemoryBytes::exact(4),
+        stability_history: 1,
+    };
+    let mut previous = 0;
+    for output in [24, 48, 96, 240] {
+        horizon.max_output_tokens = Some(output);
+        let estimate =
+            crate::memory_forecast::estimate_refinement_memory(&horizon, &refinement).unwrap();
+        let upper = estimate.domains[0]
+            .phases
+            .iter()
+            .find(|p| p.phase == MemoryPhase::Refinement)
+            .unwrap()
+            .total
+            .upper_bytes
+            .unwrap();
+        assert!(upper >= previous);
+        previous = upper;
     }
     let mut lazy = e.clone();
     lazy.input_score_attention_mechanism
