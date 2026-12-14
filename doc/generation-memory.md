@@ -775,7 +775,9 @@ at most 32 live score tiles. The generic allowance is 32 bytes per element,
 including a possible sink column. For plain-token ordered F32 prefill from
 128 through 4,096 keys, Metal computes scores and probabilities in threadgroup
 memory. The forecast covers dispatch arguments, contiguous query tiles and
-full visibility backing through the kernel call. Plain-token BF16 prefill
+full visibility backing through the kernel call. When the invocation declares
+shared-head visibility, the mask has one physical head. A window suffix keeps
+the already charged absolute backing live. Plain-token BF16 prefill
 with 32-aligned key head dimensions and 4 through 4,096 keys uses prepared
 products and a masked softmax. Its allowance covers BF16 scores and
 probabilities, a possible contiguous layout of each, and kernel arguments.

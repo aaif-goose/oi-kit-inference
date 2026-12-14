@@ -533,6 +533,7 @@ fn describe_topology_workspace(
                     .and_then(|_| execution.state_layout.layer_layout().get(index))
                     .and_then(|layer| layer.attention())
                     .and_then(|attention| attention.window());
+                let absolute_positions = positions;
                 let positions = if let Some(window) = window {
                     let keys = positions.min(add(u64::from(window.get() - 1), query)?);
                     if keys < positions {
@@ -622,12 +623,25 @@ fn describe_topology_workspace(
                     )?;
                 }
                 if *input_scores || *float32_attention || *softcap {
+                    // Native selected score kernels borrow broadcast visibility.
+                    // A cropped shared-head suffix already has a separately
+                    // charged absolute backing through the layer lifetime.
+                    let mask_heads = if topology
+                        .token_attention
+                        .as_ref()
+                        .is_some_and(|flow| flow.shared_head_visibility)
+                    {
+                        u64::from(positions == absolute_positions)
+                    } else {
+                        *query_heads
+                    };
                     let bytes = explicit_attention(
                         tile_facts,
                         ExplicitAttentionGeometry {
                             batch: request.batch_size,
                             heads: *query_heads,
                             expanded_width: mul(*query_heads, (*key_width).max(*value_width))?,
+                            mask_heads,
                             key_width: Some(*key_width),
                             operand_type: token_operand,
                             plain_scores: !*softcap && !*sinks,
@@ -766,6 +780,7 @@ fn describe_topology_workspace(
                         ExplicitAttentionGeometry {
                             batch: request.batch_size,
                             heads: *heads,
+                            mask_heads: *heads,
                             key_width: None,
                             operand_type: None,
                             plain_scores: true,
@@ -1489,6 +1504,8 @@ struct ExplicitAttentionGeometry {
     heads: u64,
     expanded_width: u64,
     physical_kv_width: Option<u64>,
+    /// Physical heads of visibility beyond any independently charged backing.
+    mask_heads: u64,
     key_width: Option<u64>,
     operand_type: Option<TensorElementType>,
     plain_scores: bool,
@@ -1735,7 +1752,7 @@ fn explicit_attention(
         // broadcast or slice of the entire invocation's boolean visibility;
         // keep space for that backing and its mask construction graph.
         let query_layout = product(&[batch, live_rows, expanded_width, scalar])?;
-        let mask = product(&[batch, heads, query, positions, 4])?;
+        let mask = product(&[batch, geometry.mask_heads, query, positions, 4])?;
         add(score_rows, add(query_layout, mask)?)?
     } else {
         product(&[batch, heads, live_rows, score_positions, facts.score_bytes])?

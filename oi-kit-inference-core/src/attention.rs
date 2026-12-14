@@ -291,7 +291,8 @@ impl QueryTileMode {
     }
 }
 
-/// Native storage for a full-key plain-token prefill kernel. Boolean visibility
+/// Native storage for a full-key plain-token prefill kernel that reads strided
+/// and broadcast masks without materializing them. Boolean visibility
 /// and its backing, a contiguous query layout, physical K/V layouts and returned
 /// tile outputs are accounted for separately from the score products.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
