@@ -300,6 +300,9 @@ pub struct PrefillScoreWorkspace {
     pub min_keys: u64,
     /// Last supported key position.
     pub max_keys: u64,
+    /// Required alignment of each query/key head width, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_width_multiple: Option<std::num::NonZeroU64>,
     /// Global score/probability storage per live score element. A threadgroup-
     /// local reduction can produce its output without global score storage.
     pub score_bytes: u64,
@@ -314,6 +317,9 @@ pub struct QueryTileSelection {
     /// Selected ordered F32 full-key prefill with no sinks or score transform.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordered_f32_prefill: Option<PrefillScoreWorkspace>,
+    /// Prepared BF16 score and value products with fused masked softmax.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bf16_prefill: Option<PrefillScoreWorkspace>,
     /// Longest BF16 key row supported by the wider score kernel.
     pub wide_bf16_max_keys: u64,
 }

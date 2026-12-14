@@ -897,7 +897,12 @@ fn full_chunk_frontiers(
             }
             // Within a fixed tile schedule, the selected score-storage rule
             // can still change at either inclusive kernel limit.
-            if let Some(kernel) = full.selection.and_then(|rules| rules.ordered_f32_prefill) {
+            for kernel in full
+                .selection
+                .into_iter()
+                .flat_map(|rules| [rules.ordered_f32_prefill, rules.bf16_prefill])
+                .flatten()
+            {
                 if keys < kernel.min_keys {
                     until = until.min(kernel.min_keys - 1);
                 } else if keys <= kernel.max_keys {

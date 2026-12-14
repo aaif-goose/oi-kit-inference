@@ -7,6 +7,7 @@ use safemlx::{
 use std::cell::RefCell;
 
 // One row of FP32 exponentials fits in threadgroup memory.
+pub(super) const MIN_KEYS: i32 = 4;
 pub(super) const MAX_KEYS: i32 = 4096;
 
 pub(super) fn apply(
@@ -19,7 +20,7 @@ pub(super) fn apply(
         return Ok(None);
     };
     if scores.dtype() != Dtype::Bfloat16
-        || !(4..=MAX_KEYS).contains(keys)
+        || !(MIN_KEYS..=MAX_KEYS).contains(keys)
         || scores.size() == 0
         || stream.get_device()?.get_type()? != DeviceType::Gpu
     {

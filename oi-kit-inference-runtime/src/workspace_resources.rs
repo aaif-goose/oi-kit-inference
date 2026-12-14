@@ -608,6 +608,7 @@ fn describe_topology_workspace(
                             batch: request.batch_size,
                             heads: *query_heads,
                             expanded_width: mul(*query_heads, (*key_width).max(*value_width))?,
+                            key_width: Some(*key_width),
                             operand_type: token_operand,
                             plain_scores: !*softcap && !*sinks,
                             physical_kv_width: Some(mul(
@@ -741,6 +742,7 @@ fn describe_topology_workspace(
                         ExplicitAttentionGeometry {
                             batch: request.batch_size,
                             heads: *heads,
+                            key_width: None,
                             operand_type: None,
                             plain_scores: true,
                             physical_kv_width: None,
@@ -1463,6 +1465,7 @@ struct ExplicitAttentionGeometry {
     heads: u64,
     expanded_width: u64,
     physical_kv_width: Option<u64>,
+    key_width: Option<u64>,
     operand_type: Option<TensorElementType>,
     plain_scores: bool,
     queries: u64,
@@ -1687,9 +1690,17 @@ fn explicit_attention(
         })
         .and_then(|selection| match geometry.operand_type {
             Some(TensorElementType::F32) => selection.ordered_f32_prefill,
+            Some(TensorElementType::Bf16) => selection.bf16_prefill,
             _ => None,
         })
-        .filter(|kernel| (kernel.min_keys..=kernel.max_keys).contains(&positions));
+        .filter(|kernel| {
+            (kernel.min_keys..=kernel.max_keys).contains(&positions)
+                && kernel.key_width_multiple.is_none_or(|multiple| {
+                    geometry
+                        .key_width
+                        .is_some_and(|width| width.is_multiple_of(multiple.get()))
+                })
+        });
     let scores = if let Some(kernel) = score_kernel {
         let row_count = product(&[batch, heads, live_rows])?;
         let score_rows = mul(

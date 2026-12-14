@@ -486,10 +486,22 @@ const METAL_QUERY_TILES: oi_kit_inference_core::attention::QueryTileSelection =
         ordered_f32_prefill: Some(oi_kit_inference_core::attention::PrefillScoreWorkspace {
             min_keys: super::ordered_f32::PREFILL_MIN_POSITIONS as u64,
             max_keys: super::ordered_f32::INLINE_ATTENTION_MAX_POSITIONS as u64,
+            key_width_multiple: None,
             // Inline scores and probabilities live in threadgroup memory. Each
             // dispatch binds six I32 dimensions and one F32 scale.
             score_bytes: 0,
             row_bytes: 7 * 4,
+        }),
+        bf16_prefill: Some(oi_kit_inference_core::attention::PrefillScoreWorkspace {
+            min_keys: score_softmax::MIN_KEYS as u64,
+            max_keys: score_softmax::MAX_KEYS as u64,
+            // Aligned key widths always admit a prepared score product.
+            key_width_multiple: std::num::NonZeroU64::new(32),
+            // BF16 scores, probabilities and a possible contiguous copy of
+            // each. Accumulators and the softmax exponentials are kernel-local.
+            score_bytes: 4 * 2,
+            // Softmax dimensions and scale, two product indices and bias slots.
+            row_bytes: (5 + 2 + 2) * 4,
         }),
         wide_bf16_max_keys: score_softmax::MAX_KEYS as u64,
     };
