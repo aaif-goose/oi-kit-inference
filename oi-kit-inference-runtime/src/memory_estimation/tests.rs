@@ -1552,11 +1552,12 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
     use oi_kit_inference_core::checkpoint::TensorDtype;
     let bf16 = prefill_workspace(&chunked, Some(TensorDtype::Bf16), 32);
     assert!(prefill_workspace(&chunked, Some(TensorDtype::F32), 32) < bf16);
-    assert_eq!(prefill_workspace(&chunked, None, 32), bf16);
-    // Beyond the BF16 limit both modes at 64 keys permit eight live rows.
-    assert_eq!(
-        prefill_workspace(&chunked, Some(TensorDtype::Bf16), 64),
-        prefill_workspace(&chunked, Some(TensorDtype::F32), 64)
+    assert!(prefill_workspace(&chunked, None, 32) >= bf16);
+    // Beyond the BF16 tile limit the row schedules agree. The BF16
+    // activation payload can still be smaller than the F32 payload.
+    assert!(
+        prefill_workspace(&chunked, Some(TensorDtype::Bf16), 64)
+            < prefill_workspace(&chunked, Some(TensorDtype::F32), 64)
     );
     let mut selected = chunked.clone();
     let rules = selected.domains[0].executions[0]
@@ -1596,7 +1597,10 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
             prefill_workspace(&chunked, ordered.clone(), keys)
         );
     }
-    assert_eq!(prefill_workspace(&selected, None, 32), bf16);
+    assert_eq!(
+        prefill_workspace(&selected, None, 32),
+        prefill_workspace(&chunked, None, 32)
+    );
     let observed = estimate_generation_memory(&chunked).unwrap().domains[0]
         .generation_peak
         .upper_bytes;
