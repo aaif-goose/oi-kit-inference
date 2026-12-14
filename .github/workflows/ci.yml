@@ -38,11 +38,15 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
       pull-requests: read
     outputs:
       release: ${{ steps.scope.outputs.release }}
+      verified: ${{ steps.baseline.outputs.verified }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
       - name: Install the repository Rust toolchain
         run: rustup toolchain install
       - name: Check workspace formatting
@@ -55,6 +59,21 @@ jobs:
         run: |
           release=$(bash validation/is_release_pr.sh)
           echo "release=$release" >> "$GITHUB_OUTPUT"
+      - name: Find the last successful main push for checkpoint coverage
+        id: baseline
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          candidates="$RUNNER_TEMP/verified-pushes"
+          if gh run list --workflow ci.yml --branch main --event push --status success \
+              --limit 100 --json headSha --jq '.[].headSha' > "$candidates" &&
+              verified=$(git rev-list --first-parent HEAD^ | grep -Fx -f "$candidates" | sed -n '1p'); then
+            echo "verified=$verified" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No verified main ancestor available. Running every generated checkpoint."
+          fi
 
   tests:
     if: github.event_name != 'workflow_dispatch' || !inputs.full_generated_checkpoints
@@ -66,6 +85,7 @@ jobs:
     needs: format
     uses: ./.github/workflows/generated-checkpoints.yml
     with:
+      verified: ${{ needs.format.outputs.verified }}
       full: ${{ needs.format.outputs.release == 'true' || (github.event_name == 'workflow_dispatch' && inputs.full_generated_checkpoints) }}
       placement: ${{ github.event_name == 'workflow_dispatch' && inputs.full_generated_checkpoints && inputs.generated_checkpoint_placement || 'all' }}
 
