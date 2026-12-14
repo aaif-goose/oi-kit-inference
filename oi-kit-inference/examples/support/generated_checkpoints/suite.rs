@@ -1563,7 +1563,12 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         "inkling2-mini-dspark-mlx-readout-8bit" => Some(8),
         _ => None,
     } {
-        arguments.validate_case("inkling2_loop", "safetensors", Encoding::MlxAffine(bits))?;
+        arguments.validate_target(
+            "inkling2_loop",
+            "safetensors",
+            Encoding::MlxAffine(bits),
+            true,
+        )?;
         return inkling2::mini_dspark_mlx_packed_readout(scratch.path(), bits);
     }
 
@@ -1594,7 +1599,7 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         } else {
             "gguf"
         };
-        arguments.validate_case("gemma4", format, encoding)?;
+        arguments.validate_target("gemma4", format, encoding, true)?;
         return fixtures::gemma4_assistant(scratch.path(), encoding, None);
     }
 
@@ -2267,6 +2272,24 @@ struct CaseArguments<'a>(&'a crate::Args);
 
 impl CaseArguments<'_> {
     fn validate_case(&self, family: &str, format: &str, encoding: Encoding) -> Result<()> {
+        self.validate_target(family, format, encoding, false)
+    }
+
+    fn validate_target(
+        &self,
+        family: &str,
+        format: &str,
+        encoding: Encoding,
+        builds_gguf_target: bool,
+    ) -> Result<()> {
+        // GGUF recipes already participate through their primary format.
+        let cross_format = builds_gguf_target && format != "gguf";
+        if let Some(planned) = self.0.gguf_target {
+            ensure!(
+                planned == cross_format,
+                "catalog gguf-target {planned} differs from recipe {cross_format}"
+            );
+        }
         for (field, planned, actual) in [
             ("family", self.0.family.as_deref(), family),
             ("format", self.0.format.as_deref(), format),

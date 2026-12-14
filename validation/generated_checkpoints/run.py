@@ -57,6 +57,7 @@ def run_case(executable: Path, placement: list[str], case: dict, directory: Path
                 [executable, case["recipe"], "--family", case["family"],
                  "--format", case["format"], "--quantization", case["quantization"],
                  "--workload", case["workload"],
+                 "--gguf-target", str("gguf-target" in case["tags"]).lower(),
                  "--ring-eligible", str("ring-loopback" in case["tags"]).lower(), *placement],
                 cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, env=env,
             ) as process:
