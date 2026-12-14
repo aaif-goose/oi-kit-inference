@@ -34,12 +34,13 @@ use crate::{
 /// A strided `saferocm` array with its logical shape in the neutral
 /// dimension representation. Clones and views share the device buffer.
 ///
-/// A parameter loaded from GGUF blocks, and the parameter slot that
-/// receives it, record the block format, so binding can check that a slot
-/// declared for one encoding receives a weight loaded from it. Such a
-/// parameter holds the packed blocks (a U8 `[rows, row bytes]` array; its
-/// logical shape is `[rows, columns]` and its values are F32, see
-/// `quantized`). Results of operations and views carry no format.
+/// A parameter whose bytes encode its values, and the parameter slot that
+/// receives it, record the [`Encoding`], so binding can check that a slot
+/// declared for one encoding receives a weight loaded in it. A parameter
+/// loaded from GGUF blocks holds the packed blocks (a U8 `[rows, row
+/// bytes]` array; its logical shape is `[rows, columns]` and its values
+/// are F32, see `quantized`). Results of operations and views carry no
+/// encoding.
 ///
 /// A view of cache storage also holds the cache's claim on the positions it
 /// shows (see `cache`), and so does every view derived from it, so the
@@ -49,12 +50,19 @@ use crate::{
 pub struct RocmTensor {
     array: Array,
     shape: Box<[i32]>,
-    blocks: Option<GgmlType>,
+    encoding: Option<Encoding>,
     owner: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     /// Set only on a mask built by `causal_mask`, whose values are exactly
     /// this geometry's visibility; views and results of operations on it
     /// do not carry it.
     causal: Option<crate::attention::CausalTag>,
+}
+
+/// How the bytes of a parameter encode its values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Encoding {
+    /// Packed GGUF blocks of a format kept packed (see `quantized`).
+    Gguf(GgmlType),
 }
 
 impl std::fmt::Debug for RocmTensor {
@@ -64,7 +72,7 @@ impl std::fmt::Debug for RocmTensor {
             .field("shape", &self.shape)
             .field("strides", &self.array.strides())
             .field("device", &self.array.device().ordinal())
-            .field("blocks", &self.blocks)
+            .field("encoding", &self.encoding)
             .finish()
     }
 }
@@ -81,7 +89,7 @@ impl RocmTensor {
         Ok(Self {
             array,
             shape,
-            blocks: None,
+            encoding: None,
             owner: None,
             causal: None,
         })
@@ -105,10 +113,17 @@ impl RocmTensor {
         })
     }
 
-    /// This tensor recorded as loaded from GGUF blocks of `format`. A
-    /// rank-2 U8 array is the packed blocks, whose logical shape is their
-    /// rows by the values the row bytes hold.
-    pub(crate) fn with_blocks(mut self, format: GgmlType) -> Self {
+    /// This tensor recorded as loaded from GGUF blocks of `format` (see
+    /// [`Self::with_encoding`]).
+    pub(crate) fn with_blocks(self, format: GgmlType) -> Self {
+        self.with_encoding(Encoding::Gguf(format))
+    }
+
+    /// This tensor recorded as holding values in `encoding`. A rank-2 U8
+    /// array of GGUF blocks is the packed blocks, whose logical shape is
+    /// their rows by the values the row bytes hold.
+    pub(crate) fn with_encoding(mut self, encoding: Encoding) -> Self {
+        let Encoding::Gguf(format) = encoding;
         if let (DType::U8, &[rows, row_bytes]) = (self.array.dtype(), self.array.shape()) {
             if let Some(columns) = crate::quantized::packed_columns(format, row_bytes) {
                 if let (Ok(rows), Ok(columns)) = (i32::try_from(rows), i32::try_from(columns)) {
@@ -116,7 +131,7 @@ impl RocmTensor {
                 }
             }
         }
-        self.blocks = Some(format);
+        self.encoding = Some(encoding);
         self
     }
 
@@ -131,14 +146,19 @@ impl RocmTensor {
         self.causal
     }
 
-    /// Whether this parameter holds packed GGUF blocks.
+    /// Whether this parameter holds encoded bytes rather than its values.
     pub(crate) fn is_packed(&self) -> bool {
-        self.blocks.is_some() && self.array.dtype() == DType::U8
+        self.encoding.is_some() && self.array.dtype() == DType::U8
+    }
+
+    /// The encoding of this parameter or slot.
+    pub(crate) fn encoding(&self) -> Option<Encoding> {
+        self.encoding
     }
 
     /// The GGUF block format of this parameter or slot.
     pub(crate) fn blocks(&self) -> Option<GgmlType> {
-        self.blocks
+        self.encoding.map(|Encoding::Gguf(format)| format)
     }
 
     /// The native array.
@@ -191,10 +211,11 @@ impl RocmTensor {
     /// any other tensor as it is. Operations without a packed kernel go
     /// through this, so none of them reads the encoded bytes as values.
     pub(crate) fn logical(&self, context: &RocmContext) -> Result<Cow<'_, Self>, Error> {
-        if self.is_packed() {
-            crate::quantized::dequantized(self, context).map(Cow::Owned)
-        } else {
-            Ok(Cow::Borrowed(self))
+        match self.encoding {
+            Some(Encoding::Gguf(_)) if self.is_packed() => {
+                crate::quantized::dequantized(self, context).map(Cow::Owned)
+            }
+            _ => Ok(Cow::Borrowed(self)),
         }
     }
 
