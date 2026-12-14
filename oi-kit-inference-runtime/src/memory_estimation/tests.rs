@@ -1521,6 +1521,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
     full.max_key_positions = 256;
     full.wider_score_tile_elements = Some(256);
     full.selection = Some(oi_kit_inference_core::attention::QueryTileSelection {
+        bf16_prefill: None,
         ordered_f32_prefill: None,
         wide_bf16_max_keys: 48,
     });
@@ -1569,11 +1570,21 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         .as_mut()
         .unwrap();
     rules.ordered_f32_prefill = Some(oi_kit_inference_core::attention::PrefillScoreWorkspace {
+        key_width_multiple: None,
         min_keys: 25,
         max_keys: 48,
         score_bytes: 0,
         row_bytes: 28,
     });
+    rules.bf16_prefill = Some(oi_kit_inference_core::attention::PrefillScoreWorkspace {
+        min_keys: 4,
+        max_keys: 48,
+        key_width_multiple: std::num::NonZeroU64::new(8),
+        score_bytes: 8,
+        row_bytes: 36,
+    });
+    let matched = prefill_workspace(&selected, Some(TensorDtype::Bf16), 32);
+    assert!(matched < bf16);
     let ordered = Some(TensorDtype::F32);
     assert!(
         prefill_workspace(&selected, ordered.clone(), 32)

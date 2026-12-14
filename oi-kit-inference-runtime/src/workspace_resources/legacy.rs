@@ -248,6 +248,7 @@ fn aggregate_envelope(
                         batch: request.batch_size,
                         heads: g.query_heads,
                         expanded_width: g.query_width,
+                        key_width: None,
                         operand_type: None,
                         plain_scores: true,
                         physical_kv_width: None,
