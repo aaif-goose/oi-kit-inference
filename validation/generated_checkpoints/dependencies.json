@@ -645,7 +645,8 @@
     {
       "prefix": "oi-kit-inference-architectures/src/lfm2/",
       "tags": [
-        "lfm2-checkpoint"
+        "lfm2-checkpoint",
+        "lfm3-audio"
       ]
     },
     {
