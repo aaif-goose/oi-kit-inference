@@ -1,5 +1,6 @@
 //! Workspace refinement from exact backend projection storage facts.
 
+use crate::memory_estimation::MemoryPhase;
 use oi_kit_inference_core::checkpoint::TensorDtype;
 use oi_kit_inference_core::residency::projection::ProjectionStorageFacts;
 
@@ -38,6 +39,7 @@ fn covered_prefix(
 /// copies; output tensors remain with the existing topology producer.
 pub(crate) fn refine(
     topology: &crate::execution_topology::TextExecutionTopology,
+    phase: MemoryPhase,
     rows: u64,
     output_rows: u64,
 ) -> Result<(u64, u64, Vec<String>), oi_kit_inference_core::CapabilityError> {
@@ -146,7 +148,11 @@ pub(crate) fn refine(
             }
         }
     }
-    if let Some(iteration) = &topology.iterative {
+    if let Some(iteration) = topology
+        .iterative
+        .as_ref()
+        .filter(|_| !phase.encodes_context())
+    {
         for projection in &iteration.conditioning {
             visit(projection, rows.max(iteration.query_rows), true)?;
         }
@@ -253,35 +259,35 @@ mod tests {
     #[test]
     fn covered_invocations_deduplicate_promotion_but_sum_native_workspace() {
         let t = topology();
-        let (credit, scratch, details) = refine(&t, 128, 128).unwrap();
+        let (credit, scratch, details) = refine(&t, MemoryPhase::Decode, 128, 128).unwrap();
         assert_eq!(credit, 128 * 128 * 4);
         assert_eq!(scratch, 2 * 128 * (128 * 4 * 2 + 128 * 4));
         assert_eq!(details.len(), 2);
-        let (credit, scratch, _) = refine(&t, 1, 1).unwrap();
+        let (credit, scratch, _) = refine(&t, MemoryPhase::Decode, 1, 1).unwrap();
         assert_eq!(credit, 128 * 128 * 4);
         assert_eq!(scratch, 2 * 128 * 4);
     }
     #[test]
     fn partial_shared_coverage_wrong_dtype_shape_and_unattributed_cost_stay_conservative() {
         let mut t = topology();
-        assert_eq!(refine(&t, 2001, 1).unwrap().0, 0);
+        assert_eq!(refine(&t, MemoryPhase::Decode, 2001, 1).unwrap().0, 0);
         t.f32_rms_normalization_gains.clear();
-        assert_eq!(refine(&t, 128, 128).unwrap().0, 0);
+        assert_eq!(refine(&t, MemoryPhase::Decode, 128, 128).unwrap().0, 0);
         t.f32_rms_normalization_gains.insert("norm".into());
         t.projection_input_normalizations
             .get_mut("shared")
             .unwrap()
             .push("unknown".into());
-        assert_eq!(refine(&t, 128, 128).unwrap().0, 0);
+        assert_eq!(refine(&t, MemoryPhase::Decode, 128, 128).unwrap().0, 0);
         t.projection_input_normalizations
             .get_mut("shared")
             .unwrap()
             .pop();
         t.output.input += 1;
-        assert_eq!(refine(&t, 128, 128).unwrap().0, 0);
+        assert_eq!(refine(&t, MemoryPhase::Decode, 128, 128).unwrap().0, 0);
         t.output.input -= 1;
         t.selected_parameter_promotion_payloads.clear();
-        assert_eq!(refine(&t, 128, 128).unwrap().0, 0);
+        assert_eq!(refine(&t, MemoryPhase::Decode, 128, 128).unwrap().0, 0);
     }
     #[test]
     fn split_k_interior_peaks_and_coverage_gaps_are_conservative() {
@@ -295,13 +301,13 @@ mod tests {
             mechanism: "gemm".into(),
             partial_bytes_per_row: 0,
         });
-        let (credit, scratch, _) = refine(&t, 128, 128).unwrap();
+        let (credit, scratch, _) = refine(&t, MemoryPhase::Decode, 128, 128).unwrap();
         assert_eq!(credit, 128 * 128 * 4);
         assert_eq!(scratch, 2 * (8 * 4096 + 128 * 128 * 4));
         t.projection_storage.get_mut("shared").unwrap().rows[2].first = 10;
-        assert_eq!(refine(&t, 128, 128).unwrap().0, 0);
+        assert_eq!(refine(&t, MemoryPhase::Decode, 128, 128).unwrap().0, 0);
         t.projection_storage.get_mut("shared").unwrap().rows[2].first = 8;
-        assert!(refine(&t, 128, 128).is_err());
+        assert!(refine(&t, MemoryPhase::Decode, 128, 128).is_err());
     }
 
     #[test]
@@ -310,10 +316,13 @@ mod tests {
         t.selected_parameter_promotion_payloads
             .insert("shared".into(), 0);
         t.selected_parameter_promotion_bytes = Some(0);
-        assert_eq!(refine(&t, 128, 128).unwrap().0, 0);
+        assert_eq!(refine(&t, MemoryPhase::Decode, 128, 128).unwrap().0, 0);
         let mut value = serde_json::to_value(topology()).unwrap();
         value.as_object_mut().unwrap().remove("projection_storage");
         let cold: TextExecutionTopology = serde_json::from_value(value).unwrap();
-        assert_eq!(refine(&cold, 128, 128).unwrap(), (0, 0, vec![]));
+        assert_eq!(
+            refine(&cold, MemoryPhase::Decode, 128, 128).unwrap(),
+            (0, 0, vec![])
+        );
     }
 }

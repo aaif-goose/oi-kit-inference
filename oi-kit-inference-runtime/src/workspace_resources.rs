@@ -194,6 +194,7 @@ pub fn describe_text_workspace(
     persistent: u64,
 ) -> Result<ResourceLifetimePlan, CapabilityError> {
     describe_workspace_range(
+        MemoryPhase::Decode,
         execution,
         request,
         positions,
@@ -203,6 +204,7 @@ pub fn describe_text_workspace(
 }
 
 fn describe_workspace_range(
+    phase: MemoryPhase,
     execution: &ExecutionMemoryPlan,
     request: &GenerationMemoryRequest,
     positions: u64,
@@ -219,6 +221,7 @@ fn describe_workspace_range(
     }
     match &execution.execution_topology {
         Some(topology) => describe_topology_workspace(
+            phase,
             topology,
             execution,
             request,
@@ -231,6 +234,7 @@ fn describe_workspace_range(
 }
 
 fn describe_topology_workspace(
+    phase: MemoryPhase,
     topology: &TextExecutionTopology,
     execution: &ExecutionMemoryPlan,
     request: &GenerationMemoryRequest,
@@ -238,20 +242,15 @@ fn describe_topology_workspace(
     query: u64,
     persistent: u64,
 ) -> Result<ResourceLifetimePlan, CapabilityError> {
-    // The envelope includes a whole-canvas invocation even when the current
-    // commitment horizon ends within its first block.
-    let invocation_query = topology
+    // Context appends encode exactly the supplied rows. The decode envelope
+    // also covers a whole canvas when the commitment horizon is shorter.
+    let iteration = topology
         .iterative
         .as_ref()
-        .map_or(query, |iteration| query.max(iteration.query_rows));
-    let positions = add(
-        positions,
-        topology
-            .iterative
-            .as_ref()
-            .map_or(0, |iteration| iteration.query_rows),
-    )?;
-    let query = invocation_query;
+        .filter(|_| !phase.encodes_context());
+    let canvas = iteration.map_or(0, |iteration| iteration.query_rows);
+    let query = query.max(canvas);
+    let positions = add(positions, canvas)?;
     if topology.hidden_size == 0
         || topology.vocabulary_size == 0
         || topology.output_invocations == 0
@@ -327,7 +326,7 @@ fn describe_topology_workspace(
         ),
         global.clone(),
     )?;
-    if let Some(iteration) = &topology.iterative {
+    if let Some(iteration) = iteration {
         if iteration.query_rows == 0
             || iteration.intermediate_size == 0
             || iteration.score_buffer_copies == 0
@@ -1093,7 +1092,7 @@ fn describe_topology_workspace(
     }
     schedule.allocation("sampling", MemoryBytes::estimated(0, product(&[logits_rows, topology.vocabulary_size, 4])?, "legacy portable float32 probability allowance; native sampling scratch is covered by backend overhead calibration"), global.clone())?;
     let (credit, projection_scratch, projection_details) =
-        crate::projection_memory::refine(topology, rows, logits_rows)?;
+        crate::projection_memory::refine(topology, phase, rows, logits_rows)?;
     if !projection_details.is_empty() {
         schedule.global_allocation(
             "covered-projection-workspace",
@@ -1136,6 +1135,7 @@ fn describe_topology_workspace(
 }
 
 pub(crate) fn workspace(
+    phase: MemoryPhase,
     execution: &ExecutionMemoryPlan,
     request: &GenerationMemoryRequest,
     positions: u64,
@@ -1143,8 +1143,14 @@ pub(crate) fn workspace(
     persistent: std::ops::RangeInclusive<u64>,
 ) -> Result<MemoryBytes, CapabilityError> {
     let peak_at = |frontier| {
-        let plan =
-            describe_workspace_range(execution, request, frontier, query, persistent.clone())?;
+        let plan = describe_workspace_range(
+            phase,
+            execution,
+            request,
+            frontier,
+            query,
+            persistent.clone(),
+        )?;
         workspace_peak(&plan)
     };
     let peak = peak_at(positions)?;
@@ -1156,6 +1162,7 @@ pub(crate) fn workspace(
             topology
                 .iterative
                 .as_ref()
+                .filter(|_| !phase.encodes_context())
                 .map_or(0, |iteration| iteration.query_rows),
         ),
         None => (
