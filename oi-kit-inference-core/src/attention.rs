@@ -291,10 +291,29 @@ impl QueryTileMode {
     }
 }
 
+/// Native storage for a full-key plain-token prefill kernel. Boolean visibility
+/// and its backing, a contiguous query layout, physical K/V layouts and returned
+/// tile outputs are accounted for separately from the score products.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefillScoreWorkspace {
+    /// Inclusive range of key positions using the declared score kernel.
+    pub min_keys: u64,
+    /// Last supported key position.
+    pub max_keys: u64,
+    /// Global score/probability storage per live score element. A threadgroup-
+    /// local reduction can produce its output without global score storage.
+    pub score_bytes: u64,
+    /// Bound for auxiliary arguments and indices per live batch/head/query row.
+    pub row_bytes: u64,
+}
+
 /// Full-key selection for ordered F32 products and compatible BF16 scores.
 /// Other operand combinations use ordinary tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryTileSelection {
+    /// Selected ordered F32 full-key prefill with no sinks or score transform.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordered_f32_prefill: Option<PrefillScoreWorkspace>,
     /// Longest BF16 key row supported by the wider score kernel.
     pub wide_bf16_max_keys: u64,
 }

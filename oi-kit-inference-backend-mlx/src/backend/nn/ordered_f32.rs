@@ -23,7 +23,8 @@ const SOFTMAX_MIN_WIDTH: i32 = 128;
 const STAGED_ATTENTION_MAX_POSITIONS: i32 = 8192;
 // One mass per four scores. Larger rows reuse this threadgroup storage in order.
 const SOFTMAX_MAX_GROUPS: u32 = 2048;
-const INLINE_ATTENTION_MAX_POSITIONS: i32 = 4096;
+pub(super) const PREFILL_MIN_POSITIONS: i32 = 128;
+pub(super) const INLINE_ATTENTION_MAX_POSITIONS: i32 = 4096;
 const FUSED_ATTENTION_THREADS: i32 = 256;
 const DECODE_SOFTMAX_THREADS: i32 = 256;
 pub(super) const ROW_SUM_SOURCE: &str = include_str!("ordered_f32_sum_last.metal");
@@ -186,7 +187,7 @@ pub(super) fn fused_attention(
     } else {
         INLINE_ATTENTION_MAX_POSITIONS
     };
-    let min_positions = if decode { 1 } else { 128 };
+    let min_positions = if decode { 1 } else { PREFILL_MIN_POSITIONS };
     if !(min_positions..=max_positions).contains(&positions)
         || query.size() == 0
         || output_width == 0

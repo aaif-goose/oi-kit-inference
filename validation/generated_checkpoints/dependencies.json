@@ -15,6 +15,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_f32.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/composition/mlx/loading/selection.rs",
       "all": true
     },

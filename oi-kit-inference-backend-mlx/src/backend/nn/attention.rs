@@ -483,6 +483,14 @@ pub(crate) fn input_score_workspace(
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 const METAL_QUERY_TILES: oi_kit_inference_core::attention::QueryTileSelection =
     oi_kit_inference_core::attention::QueryTileSelection {
+        ordered_f32_prefill: Some(oi_kit_inference_core::attention::PrefillScoreWorkspace {
+            min_keys: super::ordered_f32::PREFILL_MIN_POSITIONS as u64,
+            max_keys: super::ordered_f32::INLINE_ATTENTION_MAX_POSITIONS as u64,
+            // Inline scores and probabilities live in threadgroup memory. Each
+            // dispatch binds six I32 dimensions and one F32 scale.
+            score_bytes: 0,
+            row_bytes: 7 * 4,
+        }),
         wide_bf16_max_keys: score_softmax::MAX_KEYS as u64,
     };
 

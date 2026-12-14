@@ -609,7 +609,7 @@ fn describe_topology_workspace(
                             heads: *query_heads,
                             expanded_width: mul(*query_heads, (*key_width).max(*value_width))?,
                             operand_type: token_operand,
-                            bf16_score_compatible: !*softcap && !*sinks,
+                            plain_scores: !*softcap && !*sinks,
                             physical_kv_width: Some(mul(
                                 *kv_heads,
                                 (*key_width).max(*value_width),
@@ -742,7 +742,7 @@ fn describe_topology_workspace(
                             batch: request.batch_size,
                             heads: *heads,
                             operand_type: None,
-                            bf16_score_compatible: true,
+                            plain_scores: true,
                             physical_kv_width: None,
                             expanded_width: mul(
                                 *heads,
@@ -1464,7 +1464,7 @@ struct ExplicitAttentionGeometry {
     expanded_width: u64,
     physical_kv_width: Option<u64>,
     operand_type: Option<TensorElementType>,
-    bf16_score_compatible: bool,
+    plain_scores: bool,
     queries: u64,
     keys: u64,
     arithmetic: AttentionArithmetic,
@@ -1530,8 +1530,7 @@ fn full_key_batch(
         AttentionArithmetic::Float32 => Some(TensorElementType::F32),
         _ => geometry.operand_type,
     };
-    let mode =
-        |ordered, bf16| selection.mode(keys, ordered, bf16 && geometry.bf16_score_compatible);
+    let mode = |ordered, bf16| selection.mode(keys, ordered, bf16 && geometry.plain_scores);
     if let Some(dtype) = selected {
         return Ok(schedule(mode(
             dtype == TensorElementType::F32,
@@ -1679,7 +1678,33 @@ fn explicit_attention(
         expanded_width
     };
     let layouts = product(&[batch, layout_width, positions, scalar, copies])?;
-    let scores = product(&[batch, heads, live_rows, score_positions, facts.score_bytes])?;
+    let score_kernel = facts
+        .full_key_tiles
+        .filter(|full| positions <= full.max_key_positions)
+        .and_then(|full| full.selection)
+        .filter(|_| {
+            query > 1 && geometry.plain_scores && arithmetic == AttentionArithmetic::InputScores
+        })
+        .and_then(|selection| match geometry.operand_type {
+            Some(TensorElementType::F32) => selection.ordered_f32_prefill,
+            _ => None,
+        })
+        .filter(|kernel| (kernel.min_keys..=kernel.max_keys).contains(&positions));
+    let scores = if let Some(kernel) = score_kernel {
+        let row_count = product(&[batch, heads, live_rows])?;
+        let score_rows = mul(
+            row_count,
+            add(mul(positions, kernel.score_bytes)?, kernel.row_bytes)?,
+        )?;
+        // A strided tile can need a contiguous query. Its mask can be a
+        // broadcast or slice of the entire invocation's boolean visibility;
+        // keep space for that backing and its mask construction graph.
+        let query_layout = product(&[batch, live_rows, expanded_width, scalar])?;
+        let mask = product(&[batch, heads, query, positions, 4])?;
+        add(score_rows, add(query_layout, mask)?)?
+    } else {
+        product(&[batch, heads, live_rows, score_positions, facts.score_bytes])?
+    };
     let outputs = product(&[batch, expanded_width, query, scalar, output_copies])?;
     Ok(ExplicitAttentionWorkspace {
         total: MemoryBytes::estimated(
