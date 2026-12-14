@@ -13,6 +13,11 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional, Sequence
 
+if __package__:
+    from .run_pilot_case import select_prompt
+else:
+    from run_pilot_case import select_prompt
+
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 
 
@@ -129,6 +134,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 or comparison.get("passed") is not (return_code == 0)
             ):
                 raise ValueError("pilot comparison is missing or inconsistent")
+            if return_code != 2:
+                case, = (c for c in manifest["cases"] if c["id"] == args.case)
+                steps = manifest["correctness_profiles"][case["correctness_profile"]]["teacher_forced_decode_steps"]
+                actual = pilot["evidence"]["oi_kit_inference_correctness"]
+                reference = pilot["evidence"]["transformers_correctness"]
+                if (pilot["model"] != case["model"]
+                        or actual["input"]["prompt"] != select_prompt(manifest, prompt_id)["text"]
+                        or actual["decode_steps"] != steps or reference["decode_steps"] != steps
+                        or pilot["pilot_scope"]["decode_steps"] != steps):
+                    raise ValueError("pilot evidence differs from the requested case, prompt or feed")
             prompt_summary = {
                 "return_code": return_code,
                 "status": pilot["status"],
@@ -137,6 +152,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 .get("input", {})
                 .get("token_count"),
                 "comparison": comparison,
+                "pilot_scope": pilot["pilot_scope"],
                 "pilot_summary": str(pilot_path),
             }
             any_error |= pilot["status"] == "error"
