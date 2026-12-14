@@ -214,7 +214,18 @@ def plan(base: str, head: str, packages: dict, force_full: bool = False) -> dict
     head = git("rev-parse", head)
     if subprocess.run(["git", "merge-base", "--is-ancestor", base, head], cwd=ROOT).returncode:
         raise RuntimeError("full verification baseline must be an ancestor of the candidate")
-    paths = git("diff", "--name-only", base, head).splitlines()
+    # Treat moves as deletion plus addition so a documentation destination
+    # cannot obscure a source change. Count lines from the same raw records.
+    stats = subprocess.check_output(
+        ["git", "diff", "--no-renames", "--numstat", "-z", base, head, "--"], cwd=ROOT,
+    )
+    paths = []
+    changed_lines = 0
+    for row in stats.split(b"\0"):
+        if row:
+            added, removed, path = row.split(b"\t", 2)
+            paths.append(os.fsdecode(path))
+            changed_lines += sum(int(n) for n in (added, removed) if n.isdigit())
     members = set(packages)
     reasons = []
     selected = set()
@@ -235,7 +246,10 @@ def plan(base: str, head: str, packages: dict, force_full: bool = False) -> dict
                 ["git", "merge-base", "--is-ancestor", released, head], cwd=ROOT
             ).returncode == 0:
                 reference = released
-        if git("diff", "--name-only", reference, head, "--", directory):
+        if subprocess.check_output(
+            ["git", "diff", "--no-renames", "--name-only", "-z", reference, head, "--", directory],
+            cwd=ROOT,
+        ):
             selected.add(name)
     for path in paths:
         def read(revision):
@@ -251,8 +265,6 @@ def plan(base: str, head: str, packages: dict, force_full: bool = False) -> dict
                 return None
         if not scoped_change(path, read(base), read(head), members):
             reasons.append(path)
-    changed_lines = sum(int(value) for row in git("diff", "--numstat", base, head).splitlines()
-                        for value in row.split("\t")[:2] if value.isdigit())
     if changed_lines > 1000 or len(paths) > 20:
         reasons.append("change exceeds the scoped limit (1,000 changed lines / 20 files)")
     full = force_full or bool(reasons)

@@ -158,7 +158,8 @@ the candidate with the most recent successful full main gate, retaining the
 plan as the `release-plan` artifact. Only its narrow reviewed implementation
 scope is eligible: public surface, native/build/toolchain, external dependency,
 and unrecognized changes require the complete matrix. More than 20 files or
-1,000 changed lines also requires full coverage. This classifier never expands routine PR CI.
+1,000 changed lines also requires full coverage. A move counts as a deletion
+and an addition for both ownership and size limits. This classifier never expands routine PR CI.
 Weekly checks always select full coverage, apart from the release-only targets. Missing or expired receipts fall back to the
 verified baseline `084458c34eabd80eb3bf8d85d13d3c7ea1c5b499`.
 
