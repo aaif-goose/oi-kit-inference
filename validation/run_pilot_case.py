@@ -249,7 +249,7 @@ def artifact_metrics(path: pathlib.Path) -> dict:
     }
 
 
-def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict, steps: int,
+def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict | None, steps: int,
                       *, probe: pathlib.Path | None = None) -> None:
     report = json.loads(path.read_text())
     inputs, output, runtime = report["input"], report["output"], report["runtime"]
@@ -260,7 +260,7 @@ def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict,
     if len(output["fed_token_ids"]) != steps or len(output["greedy_token_ids"]) != steps + 1:
         raise ValueError(f"{path} does not cover the requested {steps} decode steps")
     if probe is None:
-        if inputs["prompt"] != prompt["text"] or inputs["add_special_tokens"] is not False:
+        if inputs["prompt"] != (prompt["text"] if prompt else None) or inputs["add_special_tokens"] is not False:
             raise ValueError("the exported prompt differs from the requested text")
         if (runtime["cuda_feature"] is not True or runtime["device_type"] != "gpu"
                 or runtime["device_index"] != 0):
@@ -270,6 +270,39 @@ def check_text_export(path: pathlib.Path, model_dir: pathlib.Path, prompt: dict,
     elif (runtime["device"] != "cuda:0" or report["kind"] != "transformers_checkpoint_reference"
           or pathlib.Path(report["source_probe"]).resolve() != probe.resolve()):
         raise ValueError("the reference did not replay this probe on CUDA device 0")
+
+
+def check_performance(path: pathlib.Path, model_dir: pathlib.Path, ids: list[int], steps: int) -> None:
+    check_text_export(path, model_dir, None, steps)
+    report = json.loads(path.read_text())
+    if report["input"]["token_ids"] != ids:
+        raise ValueError("the performance prompt differs from the requested token sequence")
+    timings = report["timings"]
+    decode = timings["decode_wall_seconds"]
+    if (timings["warmup_runs"] != 1 or timings["prefill_invocations"] != 1
+            or not isinstance(decode, list) or len(decode) != steps):
+        raise ValueError("incorrect performance invocation or timing count")
+    for value in [timings["load_wall_seconds"], timings["warmup_wall_seconds"],
+                  timings["prefill_wall_seconds"], timings["decode_total_wall_seconds"], *decode]:
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError("invalid performance timing")
+    if not math.isclose(sum(decode), timings["decode_total_wall_seconds"]):
+        raise ValueError("inconsistent performance decode timings")
+
+    from safetensors import safe_open
+
+    sidecar = path.with_suffix(".safetensors")
+    if report["output"]["tensor_file"] != sidecar.name:
+        raise ValueError("unexpected performance sidecar")
+    with safe_open(sidecar, framework="np") as tensors:
+        for section, field in (("input", "token_ids"), ("output", "fed_token_ids"),
+                               ("output", "greedy_token_ids")):
+            if tensors.get_tensor(f"{section}.{field}").tolist() != report[section][field]:
+                raise ValueError(f"inconsistent performance {field}")
+        prefill = tensors.get_slice("prefill.logits").get_shape()
+        if (len(prefill) != 2 or prefill[0] != 1 or prefill[1] < 1
+                or tensors.get_slice("decode.logits").get_shape() != [steps, prefill[1]]):
+            raise ValueError("incorrect performance logit dimensions")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -317,6 +350,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     write_json(summary_path, summary)
 
     try:
+        actual_prefix = output_dir / "correctness-oi-kit-inference"
+        actual_json = actual_prefix.with_suffix(".json")
+        reference_prefix = output_dir / "correctness-transformers"
+        reference_json = reference_prefix.with_suffix(".json")
+        comparison_json = output_dir / "correctness-comparison.json"
+        performance_prefix = output_dir / (
+            f"performance-oi-kit-inference-{args.performance_prompt_tokens}x{args.performance_decode_steps}"
+        )
+        if args.overwrite:
+            outputs = [actual_json, reference_json, comparison_json,
+                       actual_prefix.with_suffix(".safetensors"),
+                       reference_prefix.with_suffix(".safetensors")]
+            if not args.skip_performance:
+                outputs.extend(performance_prefix.with_suffix(ext) for ext in (".json", ".safetensors"))
+            for output in outputs:
+                output.unlink(missing_ok=True)
+        if args.skip_performance:
+            summary["phases"]["oi_kit_inference_performance"] = {"status": "skipped"}
         profile = text_profile(manifest, case, not args.skip_performance)
         steps = profile["teacher_forced_decode_steps"]
         # A pilot compares the last prefill row and cached continuation only.
@@ -345,16 +396,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         write_json(summary_path, summary)
 
-        actual_prefix = output_dir / "correctness-oi-kit-inference"
-        actual_json = actual_prefix.with_suffix(".json")
-        reference_prefix = output_dir / "correctness-transformers"
-        reference_json = reference_prefix.with_suffix(".json")
-        comparison_json = output_dir / "correctness-comparison.json"
-        if args.overwrite:
-            for output in (actual_json, reference_json, comparison_json,
-                           actual_prefix.with_suffix(".safetensors"),
-                           reference_prefix.with_suffix(".safetensors")):
-                output.unlink(missing_ok=True)
         run_command(
             [
                 "checkpoint_probe",
@@ -453,7 +494,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             performance_ids = repeat_token_ids(
                 correctness_report["input"]["token_ids"], args.performance_prompt_tokens
             )
-            performance_prefix = output_dir / "performance-oi-kit-inference-128x128"
             performance_json = performance_prefix.with_suffix(".json")
             run_command(
                 [
@@ -475,6 +515,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 summary["phases"].setdefault("oi_kit_inference_performance", {}),
                 output_dir / "oi-kit-inference-performance.log",
             )
+            try:
+                check_performance(performance_json, model_dir, performance_ids, args.performance_decode_steps)
+            except Exception:
+                summary["phases"]["oi_kit_inference_performance"]["status"] = "failed"
+                raise
             summary["artifacts"]["oi_kit_inference_performance"] = str(performance_json)
         summary["evidence"] = {
             "comparison": comparison,

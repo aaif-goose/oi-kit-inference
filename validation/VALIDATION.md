@@ -615,7 +615,11 @@ profile acceptance requires separate evidence for those checks.
 1. download the checkpoint at its immutable revision;
 2. run oi-kit-inference and Transformers correctness on the same 16-token decode path;
 3. compare the logits with the manifest tolerance profile; and
-4. run a oi-kit-inference 128-token prefill plus 128-token decode performance smoke.
+4. run a performance smoke with 128 prompt tokens and 128 decode steps by default.
+
+The performance filename records the requested dimensions. The pilot checks
+the repeated prompt IDs, greedy continuation, CUDA placement, tensor sidecar
+and per-step wall times. Correctness-only summaries mark performance as skipped.
 
 After publishing the oi-kit-inference validation image, pin the reported digest in the
 pilot environment using this form:
