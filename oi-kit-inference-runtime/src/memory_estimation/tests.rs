@@ -1775,6 +1775,12 @@ fn iterative_forecast_includes_whole_canvas_after_zero_cache_growth() {
             _ => {}
         }
     }
+    // Explicit refinement and the cold decode envelope describe the same
+    // attention call from opposite sides of the tentative canvas append.
+    let pool = &request.domains[0];
+    let cold = phase(pool, &request, MemoryPhase::Decode, 3, 1).unwrap();
+    let explicit = phase(pool, &request, MemoryPhase::Refinement, 3 + 16, 16).unwrap();
+    assert_eq!(cold.workspace, explicit.workspace);
     let plan = ContinuationMemoryPlan {
         current_positions: 3,
         additional_input_tokens: 0,
