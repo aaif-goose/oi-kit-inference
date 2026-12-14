@@ -50,6 +50,7 @@
 mod activation;
 mod arange;
 mod attention;
+mod block_fp8;
 mod conv;
 mod copy_pairs;
 mod gated;
@@ -101,6 +102,7 @@ pub use attention::{
     ATTENTION_DTYPES, KEY_CHUNK, MAX_CHUNKS, MAX_CHUNK_SCALE, PROMPT_ROWS, ROWS_FORM_BYTES,
     SCORE_LANES, SUM_LANES,
 };
+pub use block_fp8::{BlockFp8Kernel, BLOCK_FP8_INPUT_DTYPES, BLOCK_FP8_MAX_BLOCK};
 pub use conv::{
     CausalConvKernel, CausalConvStep, Conv1dParams, Conv2dParams, ConvTranspose1dParams,
     CAUSAL_CONV_DTYPES, CONV_WORKSPACE_LIMIT,

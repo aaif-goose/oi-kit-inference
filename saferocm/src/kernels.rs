@@ -173,8 +173,9 @@ pub(crate) fn gemm_fallback_source(dtype: DType) -> Result<&'static KernelSource
 /// [`crate::array::LinalgKernel::catalogue`], the packed block kernels
 /// of [`crate::array::PackedKernel::catalogue`] and the gated-delta scan
 /// kernels of [`crate::array::GatedDeltaKernel::catalogue`] and
-/// [`crate::array::ProjectedGatedDeltaKernel::catalogue`], and the causal
-/// convolution kernels of [`crate::array::CausalConvKernel::catalogue`].
+/// [`crate::array::ProjectedGatedDeltaKernel::catalogue`], the causal
+/// convolution kernels of [`crate::array::CausalConvKernel::catalogue`] and
+/// the block-FP8 kernels of [`crate::array::BlockFp8Kernel::catalogue`].
 pub fn shipped_sources() -> Result<Vec<&'static KernelSource>> {
     let mut sources = Vec::new();
     for kernel in crate::array::LinalgKernel::catalogue() {
@@ -190,6 +191,9 @@ pub fn shipped_sources() -> Result<Vec<&'static KernelSource>> {
         sources.push(kernel.source()?);
     }
     for kernel in crate::array::CausalConvKernel::catalogue() {
+        sources.push(kernel.source()?);
+    }
+    for kernel in crate::array::BlockFp8Kernel::catalogue() {
         sources.push(kernel.source()?);
     }
     Ok(sources)

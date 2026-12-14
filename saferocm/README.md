@@ -705,6 +705,20 @@ epilogues of `linear_rows`; values are bit-identical to `packed_linear`
 followed by the separate operation for finite values; NaN results stay
 NaN.
 
+### Block-FP8 activations and matrices
+
+`round_block_fp8_rows(block, status)` realizes the block-FP8 activation
+arithmetic of `oi_kit_inference_nn::block_fp8::round_activation_rows` bit
+for bit: each row of an F32, F16 or BF16 input is cut into blocks of
+`block` columns (the last possibly shorter); per block `scale =
+max(1e-4, max |x|) / 448`, and each value becomes `decode(encode(x /
+scale)) * scale` with the saturating, ties-to-even E4M3 encoder, each
+division correctly rounded and nothing fused. The result is a new F32
+array of the input's shape, in one launch. A block holding a value that is
+not finite gives NaN outputs and sets `IndexStatus::NON_FINITE` in the
+status word; nothing waits. `BlockFp8Kernel::RoundRows` has one
+instantiation per input dtype (3).
+
 ### Matrix products and convolutions
 
 `Gemm::array_matmul` and `Gemm::array_matmul_into` (and `Array::matmul`,
