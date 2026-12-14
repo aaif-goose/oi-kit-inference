@@ -399,3 +399,7 @@ required-features = ["candle"]
 
 [[example]]
 name = "generated_checkpoint"
+
+[[example]]
+name = "draft_prefill"
+required-features = ["mlx", "metal"]

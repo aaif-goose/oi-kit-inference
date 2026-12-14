@@ -517,6 +517,10 @@ pub struct LoadedModel<B: TextGenerationBackend, S: TextExecutionSession<B>> {
     pub(super) prompt_cache_store: Option<super::prompt_cache::AttachedPromptCache<B, S>>,
     pub(crate) runtime: ModelRuntime<B, S>,
     pub(crate) tokenizer: ChatTokenizer,
+    // The tokenizer and EOS domain are fixed for the lifetime of this load.
+    // Request grammars and parser state are still constructed independently.
+    pub(super) constraint_compiler:
+        Option<Result<crate::runtime::chat::constraints::ConstraintCompiler, String>>,
     pub(crate) tokenizer_fingerprint: [u8; 32],
     pub(crate) token_validity: std::sync::Arc<oi_kit_inference_core::TokenFilter>,
     pub(crate) chat_template: Option<ModelChatTemplate>,
@@ -593,6 +597,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
         Self {
             session_identity: super::observed::new_identity("session"),
             prompt_cache_store: None,
+            constraint_compiler: None,
             runtime,
             tokenizer,
             tokenizer_fingerprint,

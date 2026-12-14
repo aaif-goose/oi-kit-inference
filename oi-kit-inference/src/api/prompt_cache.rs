@@ -110,7 +110,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> PromptCacheRun<'_, B,
 }
 
 impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B, S> {
-    fn eligible(runtime: &ModelRuntime<B, S>, config: &TextGenerationConfig) -> bool {
+    pub(super) fn eligible(runtime: &ModelRuntime<B, S>, config: &TextGenerationConfig) -> bool {
         (config.prefill_chunk_policy() != PrefillChunkPolicy::Unchunked
             || runtime.session().prefill_invocation_limit().is_some())
             && matches!(
@@ -147,12 +147,13 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         identity: PromptCacheModelIdentity,
         tokens: &[u32],
         stats: &mut PromptCacheStats,
+        minimum: usize,
     ) -> Result<usize, PreparedChatError> {
         let started = Instant::now();
         let Some(read) = self.store.open_longest(&mut |manifest| {
             let n = manifest.total_prefix_tokens;
             if manifest.checkpoint_fingerprint != self.checkpoint
-                || n == 0
+                || n <= minimum
                 || n >= tokens.len()
                 || manifest.prefix_sha256 != prompt_cache_token_fingerprint(&tokens[..n])
             {
@@ -179,17 +180,14 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         Ok(n)
     }
 
-    pub(super) fn prepare(
+    pub(super) fn lookup(
         &self,
         runtime: &mut ModelRuntime<B, S>,
-        config: &mut TextGenerationConfig,
         tokens: &[u32],
-        cancel: &GenerationCancellationToken,
-    ) -> Result<Option<PromptCacheRun<'_, B, S>>, PreparedChatError> {
-        if !self.prefix_boundaries || !Self::eligible(runtime, config) {
-            return Ok(None);
-        }
-        if cancel.is_cancelled() {
+        minimum: usize,
+        stats: &mut PromptCacheStats,
+    ) -> Result<Option<usize>, PreparedChatError> {
+        if !self.prefix_boundaries {
             return Ok(None);
         }
         let identity = (self.identity)(runtime).map_err(PreparedChatError::Backend)?;
@@ -201,9 +199,18 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         {
             return Ok(None);
         }
-        let started = Instant::now();
-        let mut stats = PromptCacheStats::default();
-        let reused = self.restore_prefix(runtime, identity, tokens, &mut stats)?;
+        self.restore_prefix(runtime, identity, tokens, stats, minimum)
+            .map(Some)
+    }
+
+    pub(super) fn plan_publication(
+        &self,
+        runtime: &ModelRuntime<B, S>,
+        config: &mut TextGenerationConfig,
+        tokens: &[u32],
+        reused: usize,
+        stats: PromptCacheStats,
+    ) -> PromptCacheRun<'_, B, S> {
         let remaining = tokens.len() - reused;
         let policy = config.prefill_chunk_policy();
         let mut limit = runtime.effective_prefill_chunk(policy, Some(remaining), reused);
@@ -225,18 +232,16 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
             .with_prefill_chunk_policy(PrefillChunkPolicy::Bounded(limit));
         let chunk = limit.get();
         let chunks = remaining.saturating_sub(1) / chunk;
-        Ok(Some(PromptCacheRun {
+        PromptCacheRun {
             attached: self,
             publication: (chunks != 0)
                 .then(|| (chunks as u64, tokens[..reused + chunks * chunk].to_vec())),
             stats: PromptCacheStats {
                 input_tokens: tokens.len(),
-                reused_tokens: reused,
-                prefill_time: started.elapsed(),
                 retained_bytes: self.store.retained_bytes(),
                 ..stats
             },
-        }))
+        }
     }
 }
 

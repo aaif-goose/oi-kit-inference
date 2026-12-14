@@ -3834,6 +3834,14 @@ where
         )
     }
 
+    /// Remaining plain-text positions, excluding any already restored prefix.
+    pub fn pending_prefill_tokens(&self) -> Option<usize> {
+        match self.inner.step.as_ref()? {
+            PendingTextInput::Prefill(prompt) => S::plain_text_prefill_tokens(prompt),
+            _ => None,
+        }
+    }
+
     /// Borrows the model at a completed boundary before the final prefill.
     /// The caller drains the step's captures before accessing the runtime.
     pub fn prefill_boundary(&mut self) -> Result<Option<&mut ModelRuntime<B, S>>, B::Error> {

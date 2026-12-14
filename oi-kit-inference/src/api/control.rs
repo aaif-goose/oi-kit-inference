@@ -418,6 +418,7 @@ pub struct ControlledGenerationSession<
     cursor: CommittedGenerationCursor,
     pipeline: CommittedTokenPipeline<PreparedChatTokenDecoder>,
     lifecycle: GenerationLifecycle,
+    draft_prefix_tokens: usize,
     prompt_cache: Option<(String, super::prompt_cache::PromptCacheRun<'a, B, S>)>,
     delivery: Delivery,
 }
@@ -510,7 +511,11 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
     pub fn emitted_bytes(&self) -> u64 {
         self.delivery.budget.emitted_bytes()
     }
-    /// Automatic cache activity for the active root run, when eligible.
+    /// Exact positions adopted from the unsent draft at startup.
+    pub fn draft_prefix_tokens(&self) -> usize {
+        self.draft_prefix_tokens
+    }
+    /// Automatic prompt-store lookup and publication statistics.
     pub fn prompt_cache_stats(&self) -> Option<&super::PromptCacheStats> {
         self.prompt_cache
             .as_ref()
@@ -1000,8 +1005,43 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
         prepared: PreparedObservedGeneration<S::Prompt>,
         caller_stop_sequences: &[String],
         control: GenerationControlHandle,
+        emit: impl FnMut(ControlledGenerationRecord) -> ControlFlow<()>,
+        mode: OutputMode,
+    ) -> Result<ControlledGenerationSession<'a, B, S>, ControlledGenerationError> {
+        self.start_controlled_inner(prepared, caller_stop_sequences, control, emit, mode, None)
+    }
+
+    /// Starts ordinary controlled generation with an optional exact draft prefix.
+    pub fn start_controlled_with_draft<'a>(
+        &'a mut self,
+        prepared: PreparedObservedGeneration<S::Prompt>,
+        caller_stop_sequences: &[String],
+        control: GenerationControlHandle,
+        emit: impl FnMut(ControlledGenerationRecord) -> ControlFlow<()>,
+        mode: OutputMode,
+        mut draft: super::DraftPrefill<S::NativeTextState>,
+    ) -> Result<ControlledGenerationSession<'a, B, S>, ControlledGenerationError>
+    where
+        S: NativeTextStateSession<B>,
+    {
+        self.start_controlled_inner(
+            prepared,
+            caller_stop_sequences,
+            control,
+            emit,
+            mode,
+            Some(&mut draft),
+        )
+    }
+
+    fn start_controlled_inner<'a>(
+        &'a mut self,
+        prepared: PreparedObservedGeneration<S::Prompt>,
+        caller_stop_sequences: &[String],
+        control: GenerationControlHandle,
         mut emit: impl FnMut(ControlledGenerationRecord) -> ControlFlow<()>,
         mode: OutputMode,
+        draft: Option<&mut dyn super::draft_prefill::Candidate<B, S>>,
     ) -> Result<ControlledGenerationSession<'a, B, S>, ControlledGenerationError> {
         let control = prepared.control_handle.clone().unwrap_or(control);
         let cancellation = prepared
@@ -1168,20 +1208,24 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
         #[cfg(feature = "tensor-capture")]
         let cache_eligible =
             cache_eligible && prepared.plan.is_empty() && prepared.intervention.is_none();
-        let prompt_cache = match &self.prompt_cache_store {
-            Some(cache) if cache_eligible => cache
-                .prepare(
-                    &mut self.runtime,
-                    &mut config,
-                    &prepared.prompt_token_ids,
-                    &delivery.cancellation,
-                )?
-                .map(|cache| (delivery.template.run_id.clone(), cache)),
-            _ => None,
+        let (cache, draft_prefix_tokens) = if cache_eligible {
+            super::draft_prefill::prepare_prefix(
+                &mut self.runtime,
+                &self.session_identity,
+                self.prompt_cache_store.as_ref(),
+                draft,
+                &mut config,
+                &prepared.prompt_token_ids,
+                &delivery.cancellation,
+            )?
+        } else {
+            (None, 0)
         };
-        let reused = prompt_cache
-            .as_ref()
-            .map_or(0, |(_, cache)| cache.stats.reused_tokens);
+        let prompt_cache = cache.map(|cache| (delivery.template.run_id.clone(), cache));
+        let reused = draft_prefix_tokens
+            + prompt_cache
+                .as_ref()
+                .map_or(0, |(_, cache)| cache.stats.reused_tokens);
         let prompt = match prepared.prompt {
             Some(prompt) => Ok(prompt),
             None => S::prepare_text_prompt(
@@ -1250,6 +1294,7 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
             cursor,
             pipeline,
             lifecycle: GenerationLifecycle::default(),
+            draft_prefix_tokens,
             prompt_cache,
             delivery,
         })

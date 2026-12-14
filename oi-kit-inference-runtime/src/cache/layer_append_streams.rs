@@ -200,29 +200,20 @@ impl<M: CacheTensorStorage + LiveCacheSelectedReadBackend<Event: 'static>> Layer
         }
         Ok(())
     }
-    /// Copies each lane for an isolated branch.
-    pub fn fork(
-        &self,
-        manager: Option<&CacheResidencyManager<M>>,
-        stream: &M::Queue,
-    ) -> Result<Self, LayerAppendStreamError> {
-        self.copy_candidate(manager, stream, true)
-    }
-
     /// Builds a transaction candidate with shared immutable resident roots.
     pub fn transaction_candidate(
         &self,
         manager: Option<&CacheResidencyManager<M>>,
         stream: &M::Queue,
     ) -> Result<Self, LayerAppendStreamError> {
-        self.copy_candidate(manager, stream, false)
+        self.fork(manager, stream)
     }
 
-    fn copy_candidate(
+    /// Forks each lane with shared immutable values and a separate catalog.
+    pub fn fork(
         &self,
         manager: Option<&CacheResidencyManager<M>>,
         stream: &M::Queue,
-        isolated: bool,
     ) -> Result<Self, LayerAppendStreamError> {
         Ok(Self {
             bindings: self.bindings.clone(),
@@ -234,13 +225,8 @@ impl<M: CacheTensorStorage + LiveCacheSelectedReadBackend<Event: 'static>> Layer
                         *slot,
                         *lane,
                         match value {
-                            LayerAppendStream::Resident(s) if !isolated => {
-                                LayerAppendStream::Resident(s.clone())
-                            }
                             LayerAppendStream::Resident(s) => {
-                                LayerAppendStream::Resident(s.try_clone_with(|value| {
-                                    M::copy_tensor(M::storage_ref(value), stream).map(M::into_value)
-                                })?)
+                                LayerAppendStream::Resident(s.clone())
                             }
                             LayerAppendStream::Paged(s) => LayerAppendStream::Paged(
                                 s.fork_into(

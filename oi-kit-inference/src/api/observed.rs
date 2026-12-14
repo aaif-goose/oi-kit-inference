@@ -871,6 +871,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
             started,
             mode,
             prepared.canvas,
+            None,
         );
         let mut delivery = delivery.into_inner();
         if let Some(event) = delivery.drafts.clear() {

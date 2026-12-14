@@ -388,14 +388,16 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
             .clone()
             .ok_or(TextModelError::MissingChatTemplate)?;
         let (request, bindings, format) = lower_request(request, &template)?;
-        let compiler = ConstraintCompiler::from_tokenizer(&self.tokenizer, &self.eos_token_ids);
+        let compiler = self.constraint_compiler.get_or_insert_with(|| {
+            ConstraintCompiler::from_tokenizer(&self.tokenizer, &self.eos_token_ids)
+        });
         let tools_enabled = !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
         let mut chat = super::request::prepare_chat_from_parts_with_history(
             &mut self.tokenizer,
             template,
             &self.model_id,
             &self.eos_token_ids,
-            Some(&compiler),
+            Some(compiler),
             request,
             Some(format),
             schema.as_ref(),
@@ -417,6 +419,8 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
             };
             chat.text_constraint = Some(
                 compiler
+                    .as_ref()
+                    .map_err(Clone::clone)
                     .and_then(|compiler| compiler.compile_json_schema(schema))
                     .map_err(|reason| {
                         TextModelError::from(super::ConstraintPreparationError::Compiler { reason })
