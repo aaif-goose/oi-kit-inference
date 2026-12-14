@@ -1518,6 +1518,10 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
         .unwrap();
     full.max_live_query_tiles = 8;
     full.max_key_positions = 256;
+    full.wider_score_tile_elements = Some(256);
+    full.selection = Some(oi_kit_inference_core::attention::QueryTileSelection {
+        wide_bf16_max_keys: 48,
+    });
     let observed = estimate_generation_memory(&chunked).unwrap().domains[0]
         .generation_peak
         .upper_bytes;

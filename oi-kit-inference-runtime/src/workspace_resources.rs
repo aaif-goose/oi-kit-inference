@@ -266,6 +266,15 @@ fn describe_topology_workspace(
         .iterative
         .as_ref()
         .filter(|_| !phase.encodes_context());
+    // The prefill planner visits tile transitions for each actual chunk.
+    // Other phase envelopes can include segmented cache reads or a range of
+    // calls without established contiguous operand and mask provenance.
+    let mut tile_facts = execution.input_score_attention_mechanism;
+    if phase != MemoryPhase::Prefill {
+        if let Some(full) = tile_facts.as_mut().and_then(|f| f.full_key_tiles.as_mut()) {
+            full.selection = None;
+        }
+    }
     let canvas = iteration.map_or(0, |iteration| iteration.query_rows);
     let query = query.max(canvas);
     let positions = add(positions, additional_canvas_keys(phase, canvas))?;
@@ -577,11 +586,13 @@ fn describe_topology_workspace(
                 }
                 if *input_scores || *float32_attention || *softcap {
                     let bytes = explicit_attention(
-                        execution.input_score_attention_mechanism,
+                        tile_facts,
                         ExplicitAttentionGeometry {
                             batch: request.batch_size,
                             heads: *query_heads,
                             expanded_width: mul(*query_heads, (*key_width).max(*value_width))?,
+                            operand_type: None,
+                            bf16_score_compatible: !*softcap && !*sinks,
                             physical_kv_width: Some(mul(
                                 *kv_heads,
                                 (*key_width).max(*value_width),
@@ -704,10 +715,12 @@ fn describe_topology_workspace(
                 )?;
                 if *input_scores {
                     let bytes = explicit_attention(
-                        execution.input_score_attention_mechanism,
+                        tile_facts,
                         ExplicitAttentionGeometry {
                             batch: request.batch_size,
                             heads: *heads,
+                            operand_type: None,
+                            bf16_score_compatible: true,
                             physical_kv_width: None,
                             expanded_width: mul(
                                 *heads,
@@ -1426,6 +1439,8 @@ struct ExplicitAttentionGeometry {
     heads: u64,
     expanded_width: u64,
     physical_kv_width: Option<u64>,
+    operand_type: Option<TensorElementType>,
+    bf16_score_compatible: bool,
     queries: u64,
     keys: u64,
     arithmetic: AttentionArithmetic,
@@ -1440,24 +1455,56 @@ struct ExplicitAttentionWorkspace {
     evaluates_inputs: bool,
 }
 
-/// Selection predicate for synchronous complete-key query tile batches.
-fn input_score_evaluates_dependencies(
-    facts: Option<InputScoreAttentionMechanism>,
-    queries: u64,
-    keys: u64,
-) -> Result<bool, CapabilityError> {
-    let Some(facts) = facts else { return Ok(false) };
-    let Some(full) = facts.full_key_tiles else {
-        return Ok(false);
-    };
-    if !full.evaluates_input_dependencies
-        || keys > full.max_key_positions
-        || mul(queries, keys)? <= facts.score_tile_elements
+/// Maximum simultaneous score rows and whether every admissible schedule
+/// evaluates its inputs. An unknown operand may require the laziest schedule.
+fn full_key_batch(
+    facts: InputScoreAttentionMechanism,
+    full: FullKeyAttentionTiles,
+    geometry: &ExplicitAttentionGeometry,
+) -> Result<(u64, bool), CapabilityError> {
+    use oi_kit_inference_core::attention::QueryTileMode;
+    let query = geometry.queries;
+    let keys = geometry.keys;
+    if geometry.arithmetic == AttentionArithmetic::Fused
+        || mul(query, keys)? <= facts.score_tile_elements
     {
-        return Ok(false);
+        return Ok((query, false));
     }
-    let tile = (facts.query_tile_score_bound(keys) / keys.max(1)).clamp(1, facts.max_query_rows);
-    Ok(queries.div_ceil(tile) > full.max_live_query_tiles)
+    let schedule = |mode: QueryTileMode| {
+        let (rows, tiles) = mode.geometry(facts, keys, full.max_live_query_tiles);
+        // Cap before multiplying so an unused, very large native limit is harmless.
+        let evaluates = query.div_ceil(rows) > tiles;
+        (
+            if evaluates { rows * tiles } else { query },
+            evaluates && full.evaluates_input_dependencies,
+        )
+    };
+    let Some(selection) = full.selection else {
+        let (rows, evaluates) = schedule(QueryTileMode::Wide);
+        return Ok((
+            rows,
+            evaluates && geometry.arithmetic == AttentionArithmetic::InputScores,
+        ));
+    };
+    let selected = match geometry.arithmetic {
+        AttentionArithmetic::Float32 => Some(TensorElementType::F32),
+        _ => geometry.operand_type,
+    };
+    let mode =
+        |ordered, bf16| selection.mode(keys, ordered, bf16 && geometry.bf16_score_compatible);
+    if let Some(dtype) = selected {
+        return Ok(schedule(mode(
+            dtype == TensorElementType::F32,
+            dtype == TensorElementType::Bf16,
+        )));
+    }
+    let ordinary = schedule(QueryTileMode::Ordinary);
+    let bf16 = schedule(mode(false, true));
+    let ordered = schedule(mode(true, false));
+    Ok((
+        ordinary.0.max(bf16.0).max(ordered.0),
+        ordinary.1 && bf16.1 && ordered.1,
+    ))
 }
 
 fn explicit_attention(
@@ -1473,6 +1520,7 @@ fn explicit_attention(
         queries: query,
         keys: positions,
         arithmetic,
+        ..
     } = geometry;
     let Some(facts) = facts else {
         return Ok(ExplicitAttentionWorkspace {
@@ -1558,21 +1606,27 @@ fn explicit_attention(
         (facts.query_tile_score_bound(positions) / positions.max(1)).clamp(1, facts.max_query_rows)
     };
     let tiles = query.div_ceil(tile);
-    let (copies, live_rows, output_copies, score_positions) = match facts
+    let (copies, live_rows, output_copies, score_positions, evaluates_inputs) = match facts
         .full_key_tiles
         .filter(|full| positions <= full.max_key_positions)
     {
-        Some(full) => (
-            full.shared_key_value_copies,
-            if tiles <= full.max_live_query_tiles {
-                query
-            } else {
-                mul(tile, full.max_live_query_tiles)?
-            },
-            full.retained_output_copies,
-            add(positions, 1)?,
+        Some(full) => {
+            let (live_rows, evaluates) = full_key_batch(facts, full, &geometry)?;
+            (
+                full.shared_key_value_copies,
+                live_rows,
+                full.retained_output_copies,
+                add(positions, 1)?,
+                evaluates,
+            )
+        }
+        None => (
+            mul(facts.key_value_copies, tiles)?,
+            query,
+            0,
+            positions,
+            false,
         ),
-        None => (mul(facts.key_value_copies, tiles)?, query, 0, positions),
     };
     // Score rows and joined tile outputs still span every query head. Only
     // the shared RHS preparations can use the physical grouped-query width.
@@ -1587,8 +1641,6 @@ fn explicit_attention(
     let layouts = product(&[batch, layout_width, positions, scalar, copies])?;
     let scores = product(&[batch, heads, live_rows, score_positions, facts.score_bytes])?;
     let outputs = product(&[batch, expanded_width, query, scalar, output_copies])?;
-    let evaluates_inputs = arithmetic == AttentionArithmetic::InputScores
-        && input_score_evaluates_dependencies(Some(facts), query, positions)?;
     Ok(ExplicitAttentionWorkspace {
         total: MemoryBytes::estimated(
             0,

@@ -759,8 +759,13 @@ layouts across query tiles in an invocation. Large
 calls evaluate batches of at most 32 query-tile outputs and retain completed
 outputs for final concatenation, releasing each batch's score/softmax graphs.
 Small calls remain lazy. The backend supplies an 8,192 query-by-key element
-threshold and at most 32 query rows per tile. Wider ordered FP32 tiles retain
-at most as many live score rows as the ordinary tiles.
+threshold and at most 32 query rows per tile. Metal's ordered FP32 path uses
+a wider tile and fits whole tiles within the ordinary batch's score-row budget,
+with a minimum of one tile. Compatible BF16 scores use wide tiles through
+4,096 keys with the ordinary batch size. Above that limit they use ordinary
+tiles. For prefill with uncertain operands the estimator takes the largest
+live row count and releases input dependencies only when every eligible mode
+evaluates them.
 
 For full-key calls the forecast charges four shared K/V layouts per invocation.
 When the backend declares that preparation preserves the physical K/V heads,

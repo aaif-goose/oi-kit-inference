@@ -875,15 +875,26 @@ fn full_chunk_frontiers(
         let last_tiled = last.min(full.max_key_positions);
         let mut keys = add(restored, chunk)?;
         while keys <= last_tiled {
-            let budget = facts.query_tile_score_bound(keys);
-            let tile = (budget / keys).clamp(1, facts.max_query_rows).min(chunk);
-            let until = if keys <= facts.score_tile_elements / chunk {
-                facts.score_tile_elements / chunk
-            } else if tile == 1 {
-                last_tiled
-            } else {
-                budget / tile
+            // The row-limited wide batch depends on both tile widths. Each
+            // stays constant through the last key count giving that quotient.
+            let width_end = |budget: u64| {
+                let width = (budget / keys).clamp(1, facts.max_query_rows);
+                if width == 1 {
+                    last_tiled
+                } else {
+                    budget / width
+                }
             };
+            let mut until = width_end(facts.query_tile_score_bound(keys));
+            if let Some(selection) = full.selection {
+                until = until.min(width_end(facts.score_tile_elements));
+                if keys <= selection.wide_bf16_max_keys {
+                    until = until.min(selection.wide_bf16_max_keys);
+                }
+            }
+            if keys <= facts.score_tile_elements / chunk {
+                until = facts.score_tile_elements / chunk;
+            }
             let end = restored + (until.min(last_tiled) - restored) / chunk * chunk;
             ends.insert(end);
             if last_tiled - end < chunk {

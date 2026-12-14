@@ -237,12 +237,19 @@ fn aggregate_envelope(
                 } else {
                     u64::from(request.scalar_bytes.get())
                 };
+                // Aggregate contracts lack operand and invocation provenance.
+                let mut facts = facts;
+                if let Some(full) = facts.full_key_tiles.as_mut() {
+                    full.selection = None;
+                }
                 let mut extra = explicit_attention(
                     Some(facts),
                     ExplicitAttentionGeometry {
                         batch: request.batch_size,
                         heads: g.query_heads,
                         expanded_width: g.query_width,
+                        operand_type: None,
+                        bf16_score_compatible: true,
                         physical_kv_width: None,
                         queries: query,
                         keys: positions,
