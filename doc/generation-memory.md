@@ -790,6 +790,10 @@ new query span. A suffix view can keep the original mask or cache allocation
 live. The cold envelope covers both refinement and authoritative context
 updates and includes the peak at the full-key threshold when a request crosses it.
 
+During chunked prefill the estimator compares reachable full chunks at changes
+in the native query tile width, the last full chunk and the final partial chunk.
+An earlier chunk can retain more unevaluated layer work than a later one.
+
 Ordinary replicated LFM2/LFM2.5 prefill supports caller-selected chunks. Cold
 selection and loaded request forecasts use the effective chunk size and a
 final-position vocabulary projection; attention state still follows total context

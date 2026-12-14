@@ -1250,6 +1250,11 @@ pub(crate) fn workspace(
         workspace_peak(&plan)
     };
     let peak = peak_at(positions)?;
+    // Prefill already visits reachable chunk frontiers, including the last
+    // full-key chunk. A final partial chunk is one exact invocation.
+    if phase == MemoryPhase::Prefill {
+        return Ok(peak);
+    }
     // The request bounds every step through its horizon. A smaller full-key
     // invocation can have more live scratch than the final blockwise scan.
     let (facts, canvas) = match &execution.execution_topology {
