@@ -536,12 +536,19 @@ fn describe_topology_workspace(
             )?;
         }
         let charge_projection =
-            |schedule: &mut Schedule, p: &ProjectionTopology, lifetime: &ResourceLifetime| {
+            |schedule: &mut Schedule,
+             p: &ProjectionTopology,
+             lifetime: &ResourceLifetime,
+             output_element: Option<TensorElementType>| {
                 schedule.allocation(
                     "mixer-projection",
                     MemoryBytes::estimated(
-                        output_bytes(&projection(p, rows, scalar))?,
-                        product(&[rows, p.output, upper_scalar])?,
+                        output_bytes(&projection(p, rows, output_element.unwrap_or(scalar)))?,
+                        product(&[
+                            rows,
+                            p.output,
+                            output_element.map(element_bytes).unwrap_or(upper_scalar),
+                        ])?,
                         "selected mixer projection output",
                     ),
                     lifetime.clone(),
@@ -554,7 +561,7 @@ fn describe_topology_workspace(
             | TokenMixerTopology::GatedDelta { projections, .. }
             | TokenMixerTopology::GatedConvolution { projections, .. } => {
                 for p in projections {
-                    charge_projection(&mut schedule, p, &hold)?;
+                    charge_projection(&mut schedule, p, &hold, None)?;
                 }
             }
             TokenMixerTopology::Attention { .. } | TokenMixerTopology::Unknown { .. } => {}
@@ -644,7 +651,14 @@ fn describe_topology_workspace(
                     } else {
                         &hold
                     };
-                    charge_projection(&mut schedule, p, lifetime)?;
+                    // This flow proves the Q/K/V representation. A fused gate
+                    // or the final output projection can have other arithmetic.
+                    let projected_operand = input_score_type.filter(|_| {
+                        ordinal + 1 < projections.len()
+                            && !*output_gate
+                            && p.arithmetic == oi_kit_inference_nn::LinearArithmetic::Native
+                    });
+                    charge_projection(&mut schedule, p, lifetime, projected_operand)?;
                 }
                 let invocation = MechanismInvocation::Attention {
                     batch: request.batch_size,
