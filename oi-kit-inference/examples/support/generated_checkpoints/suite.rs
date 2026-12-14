@@ -1329,6 +1329,14 @@ fn causal(fixture: Fixture) -> Result<()> {
     Ok(())
 }
 
+fn affine_bits(width: &str) -> Result<i32> {
+    ensure!(
+        matches!(width, "2" | "3" | "4" | "5" | "6" | "8"),
+        "invalid or noncanonical MLX affine width {width}"
+    );
+    Ok(width.parse()?)
+}
+
 pub(super) fn run(args: &crate::Args) -> Result<()> {
     let arguments = CaseArguments(args);
     let scratch = tempfile::tempdir()?;
@@ -1458,21 +1466,29 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
             .strip_prefix("base-")
             .map_or((false, variant), |storage| (true, storage));
         let qat = storage.starts_with("qat-");
+        ensure!(
+            !base || (model != "31b" && !dense_projectors && !qat),
+            "unexpected Gemma 4 base modifier in {recipe}"
+        );
+        ensure!(
+            !dense_projectors || matches!(storage, "affine8" | "ud3" | "ud4"),
+            "unexpected Gemma 4 Unsloth storage in {recipe}"
+        );
         let ud_bits = match storage {
             "ud3" => Some(3),
             "ud4" => Some(4),
             _ => None,
         };
         let encoding = match storage.strip_prefix("qat-").unwrap_or(storage) {
-            "bf16" => Encoding::Bf16,
+            "bf16" if !qat => Encoding::Bf16,
             "affine4" => Encoding::Affine4,
-            "affine4-g32" => Encoding::Affine4G32,
-            "optiq4" => Encoding::OptiQ4,
+            "affine4-g32" if qat => Encoding::Affine4G32,
+            "optiq4" if !qat && !base => Encoding::OptiQ4,
             "affine5" => Encoding::Affine5,
             "affine6" => Encoding::Affine6,
             "affine8" => Encoding::Affine8,
-            "ud3" => Encoding::MlxAffine(3),
-            "ud4" => Encoding::Affine4,
+            "ud3" if dense_projectors => Encoding::MlxAffine(3),
+            "ud4" if dense_projectors => Encoding::Affine4,
             "mxfp4" => Encoding::MxFp4,
             "mxfp8" => Encoding::MxFp8,
             "nvfp4" => Encoding::NvFp4Block,
@@ -1899,7 +1915,7 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         "k2-horizon-mlx-oq6e" => packed_profiles::k2_horizon_mlx(scratch.path(), 6)?,
         "nanbeige-mlx-optiq-4bit" => packed_profiles::nanbeige_optiq(scratch.path())?,
         recipe if recipe.starts_with("lfm2-moe-mlx-affine") => {
-            let bits = recipe.trim_start_matches("lfm2-moe-mlx-affine").parse()?;
+            let bits = affine_bits(&recipe["lfm2-moe-mlx-affine".len()..])?;
             ensure!(
                 (3..=6).contains(&bits) || bits == 8,
                 "invalid LFM2 MLX width"

@@ -95,6 +95,8 @@ def read_catalog(data: dict) -> dict:
         for key in ("profile", "format", "recipe"):
             if not isinstance(case.get(key), str) or not ID.fullmatch(case[key]):
                 raise ValueError(f"{case_id} has invalid {key}")
+        if re.search(r"-mlx-affine0[0-9]+$", case["recipe"]):
+            raise ValueError(f"{case_id} has a noncanonical affine width")
         if case["recipe"] in recipes:
             raise ValueError(f"{case_id} duplicates recipe {case['recipe']}")
         recipes.add(case["recipe"])
