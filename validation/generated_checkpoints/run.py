@@ -53,7 +53,9 @@ def run_case(executable: Path, placement: list[str], case: dict, directory: Path
         try:
             with subprocess.Popen(
                 [executable, case["recipe"], "--family", case["family"],
-                 "--format", case["format"], "--quantization", case["quantization"], *placement],
+                 "--format", case["format"], "--quantization", case["quantization"],
+                 "--workload", case["workload"],
+                 "--ring-eligible", str("ring-loopback" in case["tags"]).lower(), *placement],
                 cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, env=env, start_new_session=ring,
             ) as process:
                 if ring:
@@ -105,6 +107,8 @@ def main() -> int:
     ids = {case["id"] for case in cases}
     if len(ids) != len(cases) or any(not ID.fullmatch(case_id) for case_id in ids):
         parser.error("plan contains invalid or duplicate case IDs")
+    if len({case["recipe"] for case in cases}) != len(cases):
+        parser.error("plan contains duplicate recipes")
     if cases and (not args.executable or not args.executable.is_file()):
         parser.error("nonempty plan requires a built runner executable")
 

@@ -85,6 +85,7 @@ def catalog_ids(data: dict) -> set[str]:
 
 def read_catalog(data: dict) -> dict:
     ids = catalog_ids(data)
+    recipes = set()
     if (type(data.get("inventory_complete")) is not bool
             or not isinstance(data.get("retired"), dict)
             or not isinstance(data.get("gaps", []), list)):
@@ -94,6 +95,9 @@ def read_catalog(data: dict) -> dict:
         for key in ("profile", "format", "recipe"):
             if not isinstance(case.get(key), str) or not ID.fullmatch(case[key]):
                 raise ValueError(f"{case_id} has invalid {key}")
+        if case["recipe"] in recipes:
+            raise ValueError(f"{case_id} duplicates recipe {case['recipe']}")
+        recipes.add(case["recipe"])
         if not isinstance(case.get("family"), str) or not FAMILY.fullmatch(case["family"]):
             raise ValueError(f"{case_id} has invalid registry family")
         if case.get("workload", "execution") not in ("execution", "admission"):
