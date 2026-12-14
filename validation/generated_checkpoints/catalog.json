@@ -4250,7 +4250,8 @@
         "qwen4-exp-checkpoint",
         "image",
         "video",
-        "speculative"
+        "speculative",
+        "embedded-prediction"
       ],
       "sources": [
         {
@@ -4347,7 +4348,8 @@
         "qwen4-exp-checkpoint",
         "image",
         "video",
-        "speculative"
+        "speculative",
+        "embedded-prediction"
       ],
       "sources": [
         {
@@ -4394,7 +4396,8 @@
         "qwen4-exp-checkpoint",
         "image",
         "video",
-        "speculative"
+        "speculative",
+        "embedded-prediction"
       ],
       "sources": [
         {
@@ -4448,7 +4451,8 @@
         "qwen4-exp-checkpoint",
         "image",
         "video",
-        "speculative"
+        "speculative",
+        "embedded-prediction"
       ],
       "sources": [
         {
