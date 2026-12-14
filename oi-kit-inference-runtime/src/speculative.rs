@@ -365,3 +365,49 @@ pub use prepared_external::{
 mod target_operation;
 pub(crate) use target_operation::ExternalTextOperation;
 pub use target_operation::{ExternalTargetPlacements, PreparedExternalTargetOperation};
+
+/// Evaluates a single unpublished prefix. Ordinary scheduler submission can
+/// sample immediately, so this visitor never submits a generation request.
+#[derive(Default)]
+pub struct PrefillOnly {
+    /// Settled new positions and restored positions, when a forward ran.
+    pub progress: Option<(usize, usize)>,
+}
+
+impl SpeculativeGenerationVisitor for &mut PrefillOnly {
+    fn run<'a, E, S, C, P>(
+        self,
+        executor: &'a mut E,
+        mut lanes: Vec<PreparedSpeculativeLane<'a, E, S, C, P>>,
+        _: oi_kit_inference_core::SpeculativeExecutionTopology,
+        _: bool,
+        _: bool,
+        context: E::Context<'a>,
+    ) -> Result<SpeculativeGenerationBatchOutput, SpeculativeDriverError<E::Error>>
+    where
+        E: SpeculativeExecutor + 'a,
+        S: SpeculativeSampling<Logits = E::Logits, Error = E::Error, Context<'a> = E::Context<'a>>
+            + 'a,
+        C: SpeculativeConstraint,
+        P: SpeculativePublisher<C>,
+    {
+        if lanes.len() != 1 {
+            return Err(SpeculativeDriverError::Coordination(
+                "draft prefill requires one lane",
+            ));
+        }
+        let mut lane = lanes.pop().expect("single lane");
+        if !lane.runtime_mut().cancellation().is_cancelled() && !executor.uses_completed_decisions()
+        {
+            let mut cache = lane.take_cache();
+            let prefill = executor.prefill(lane.take_input(), &mut cache, context)?;
+            let reused = prefill.cached_tokens();
+            let (_, _, computed) = prefill.into_parts();
+            self.progress = Some((computed, reused));
+        }
+        Ok(SpeculativeGenerationBatchOutput::new(
+            Vec::new(),
+            Default::default(),
+        ))
+    }
+}

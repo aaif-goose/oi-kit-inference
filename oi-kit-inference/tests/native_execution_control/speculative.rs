@@ -790,6 +790,112 @@ fn glm_embedded_predictor_preserves_shared_speculative_state() {
     );
 }
 
+// Keep the assertion shared across the concrete installed session types.
+macro_rules! check_paired_draft {
+    ($planned:ident,$chat:ident,$settings:ident) => {{
+        let request = || GenerationRequest {
+            output_mode: OutputMode::Semantic,
+            control_handle: None,
+            input: PreparedChatInput::token_ids(&$chat, vec![1, 4, 2, 7, 5, 8, 1, 6, 9]),
+            settings: $settings,
+            caller_stop_sequences: &[],
+            cancellation: Default::default(),
+            on_event: |_| {},
+        };
+        let reference = $planned.generate(request()).unwrap();
+        let mut prefix = $planned.model().begin_managed_draft(4.try_into().unwrap());
+        let limits = DraftPrefillLimits {
+            retained_bytes: 32 << 20,
+            chunk: 4.try_into().unwrap(),
+            tail: 1.try_into().unwrap(),
+        };
+        for offset in [0, 4] {
+            let progress = $planned
+                .advance_draft(
+                    &mut prefix,
+                    request().input,
+                    $settings,
+                    limits,
+                    &Default::default(),
+                )
+                .unwrap();
+            assert_eq!(
+                (progress.reused, progress.computed, prefix.positions()),
+                (offset, 4, offset + 4),
+                "{progress:?}"
+            );
+        }
+        let fork = $planned
+            .model()
+            .fork_draft(&prefix, limits.retained_bytes)
+            .unwrap()
+            .unwrap();
+        let actual = $planned.generate_with_draft(request(), prefix).unwrap();
+        let controlled = $planned
+            .with_controlled_with_draft(request(), fork, Default::default(), |control| {
+                while control.step()?.is_some() {}
+                Ok(())
+            })
+            .unwrap();
+        for output in [actual, controlled] {
+            assert_eq!(output.stats().draft_prefix_tokens, 8);
+            assert_eq!(output.token_ids(), reference.token_ids());
+            assert_eq!(output.finish_reason(), reference.finish_reason());
+        }
+    }};
+}
+
+#[cfg(feature = "candle")]
+#[test]
+fn candle_independent_draft_handoff() {
+    let target = fixture(false);
+    let source = fixture(false);
+    for root in [&target, &source] {
+        super::candidate_domain::install_vocabulary(&root.0);
+    }
+    for device in [
+        "cpu:0",
+        #[cfg(feature = "candle-metal")]
+        "metal:0",
+        #[cfg(feature = "candle-cuda")]
+        "cuda:0",
+    ] {
+        let plan = ExecutionPlan::fully_resident(
+            oi_kit_inference_core::DevicePlan::new("candle", device).unwrap(),
+        )
+        .with_drafting(DraftingPlan::External {
+            residency: oi_kit_inference_core::ResidencyPlan::FullyResident,
+            model: source.0.display().to_string(),
+            placement: DraftPlacementPlan::Target,
+            max_draft_tokens: 2,
+            lookahead: false,
+            adaptive_lookahead: false,
+        });
+        let factory =
+            oi_kit_inference_backend_candle::CandleBackendFactory::for_device(plan.device())
+                .unwrap();
+        let mut planned =
+            LoadedModel::load_execution_plan(&factory, &target.0, &plan, None).unwrap();
+        let chat = planned
+            .model_mut()
+            .prepare_chat(ChatTemplateRequest {
+                messages: vec![serde_json::json!({"role":"user","content":"hello"})],
+                add_generation_prompt: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let settings = PreparedChatGenerationSettings {
+            overrides: GenerationConfigOverrides {
+                max_new_tokens: Some(7),
+                temperature: Some(0.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        check_paired_draft!(planned, chat, settings);
+    }
+}
+
 fn compare_speculative_control(
     target: Fixture,
     plan: &ExecutionPlan,
@@ -880,6 +986,13 @@ fn compare_speculative_control(
         seed,
         ..Default::default()
     };
+    if edit == AssistantEdit::None && target_device == "cpu:0" {
+        let mut planned = model.drafting_session(
+            drafting.as_speculative_draft().unwrap(),
+            Some(generation_options),
+        );
+        check_paired_draft!(planned, chat, settings);
+    }
     let expected = if compare {
         Some(
             model

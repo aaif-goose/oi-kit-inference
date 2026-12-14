@@ -404,6 +404,40 @@ fn refinement_plain_text_prefix_chunks_preserve_committed_tokens() {
     let actual = run(PrefillChunkPolicy::Bounded(
         std::num::NonZeroUsize::new(3).unwrap(),
     ));
+    let request = || GenerationRequest {
+        input: PreparedChatInput::token_ids(&chat, vec![1, 4, 2, 7, 5, 8, 1, 6, 9]),
+        settings: PreparedChatGenerationSettings {
+            seed: 17,
+            overrides: GenerationConfigOverrides {
+                max_new_tokens: Some(5),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        output_mode: OutputMode::Text,
+        control_handle: None,
+        caller_stop_sequences: &[],
+        cancellation: Default::default(),
+        on_event: |_| {},
+    };
+    let mut prefix = model.begin_draft();
+    let progress = model
+        .advance_draft(
+            &mut prefix,
+            request().input,
+            request().settings,
+            DraftPrefillLimits {
+                retained_bytes: 8 << 20,
+                chunk: 3.try_into().unwrap(),
+                tail: 1.try_into().unwrap(),
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(progress.computed, 3, "{progress:?}");
+    let resumed = model.generate_with_draft(request(), prefix).unwrap();
+    assert_eq!(resumed.stats().draft_prefix_tokens, 3);
+    assert_eq!(resumed.token_ids(), expected.token_ids());
     assert_eq!(actual.stats().prefill_chunk_tokens, Some(3));
     assert_eq!(actual.token_ids(), expected.token_ids());
 }

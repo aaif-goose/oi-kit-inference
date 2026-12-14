@@ -1,0 +1,289 @@
+//! Private target and assistant frontiers scoped to a planning owner.
+use super::*;
+
+impl<B, S> LoadedModel<B, S>
+where
+    B: crate::runtime::speculative::SpeculativeBatchBackend<S>,
+    S: TextExecutionSession<B> + NativeTextStateSession<B> + AutomaticPromptCacheSession<B>,
+{
+    fn run_paired_prefill(
+        &mut self,
+        source: oi_kit_inference_core::SpeculativeDraft<'_, B::Drafter>,
+        input: PreparedChatInput<'_, S::Prompt>,
+        settings: PreparedChatGenerationSettings,
+        cancel: &GenerationCancellationToken,
+        cache: &SpeculativePromptCache,
+    ) -> Result<oi_kit_inference_runtime::speculative::PrefillOnly, PreparedChatError> {
+        use oi_kit_inference_core::SpeculativeDraft;
+        let mut driver = oi_kit_inference_runtime::speculative::PrefillOnly::default();
+        let target = matches!(source, SpeculativeDraft::Target);
+        let shared = matches!(source, SpeculativeDraft::SharedBackbone)
+            || target && self.runtime.session().decoding_capabilities().speculation;
+        let lanes = self.prepare_speculative_lanes(
+            vec![crate::api::PreparedChatSpeculativeBatchLane {
+                input,
+                settings,
+                caller_stop_sequences: &[],
+                cancellation: cancel.clone(),
+                control_handle: None,
+                on_event: Box::new(|_| {}),
+            }],
+            crate::api::loaded::source_scheduler(settings),
+            None,
+            shared,
+            target,
+            None,
+            Some(cache),
+        )?;
+        let result = crate::runtime::speculative::execute_speculative_batch(
+            &mut self.runtime,
+            source,
+            lanes,
+            &mut driver,
+        );
+        self.start_independent_request()
+            .map_err(PreparedChatError::Backend)?;
+        result.map_err(crate::api::loaded::map_speculative_batch_error)?;
+        Ok(driver)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::api) fn exact_paired(
+        &mut self,
+        owner: &str,
+        source: oi_kit_inference_core::SpeculativeDraft<'_, B::Drafter>,
+        draft: &mut DraftPrefill<S::NativeTextState>,
+        input: PreparedChatInput<'_, S::Prompt>,
+        settings: PreparedChatGenerationSettings,
+        max_positions: NonZeroUsize,
+        retained_bytes: u64,
+        cancel: &GenerationCancellationToken,
+    ) -> Result<DraftProgress, PreparedChatError> {
+        use DraftStatus::*;
+        let mut step = DraftProgress {
+            status: Unavailable,
+            reused: 0,
+            computed: 0,
+            discarded: 0,
+        };
+        if cancel.is_cancelled() {
+            step.status = Cancelled;
+            return Ok(step);
+        }
+        if !(self.runtime.session().has_prompt_cache_prefix_boundaries()
+            || self.runtime.session().has_draft_cursor())
+            || self.prompt_cache_store.is_some()
+            || self.runtime.session().active_parameter_overlay().is_some()
+            || self.runtime.session().generation_score_kind()
+                != oi_kit_inference_core::refinement::PredictionScoreKind::CausalConditional
+        {
+            return Ok(step);
+        }
+        input
+            .validate_session(&self.session_identity)
+            .map_err(PreparedChatError::Backend)?;
+        self.resolve_chat_input_settings(settings, &input)?;
+        let input = input.into_unbound();
+        let PreparedChatInput::PreparedInput { prompt, .. } = &input else {
+            return Ok(step);
+        };
+        let Some(key) = S::draft_input_identity(prompt) else {
+            return Ok(step);
+        };
+        let Some(n) = self
+            .runtime
+            .session()
+            .prepared_prompt_positions(prompt)
+            .and_then(|n| usize::try_from(n).ok())
+        else {
+            return Ok(step);
+        };
+        if n > max_positions.get() || retained_bytes == 0 {
+            step.status = Budget;
+            return Ok(step);
+        }
+        if draft.session == self.session_identity
+            && draft.retained_bytes() <= retained_bytes
+            && matches!(draft.current.as_ref().map(|b|&b.state),Some(Payload::Paired{owner:source,cache}) if source==owner && cache.exact_input()==Some((key,n)))
+        {
+            step.status = Ready;
+            step.reused = n;
+            return Ok(step);
+        }
+        let mut cache = SpeculativePromptCache::private_exact(retained_bytes, key.to_owned(), n);
+        let driver = self.run_paired_prefill(source, input, settings, cancel, &cache)?;
+        if let Some((computed, _)) = driver.progress {
+            step.computed = computed;
+            if cache.over_budget() {
+                step.status = Budget;
+            }
+            if let Some((saved, bytes)) = cache.finish_prefix() {
+                if saved != n || computed != n {
+                    return Err(PreparedChatError::Alignment {
+                        actual: computed,
+                        expected: n as u64,
+                    });
+                }
+                step.discarded = draft.positions();
+                draft.trim_to(0);
+                draft.session.clone_from(&self.session_identity);
+                draft.current = Some(Boundary {
+                    prefix: Rc::from([]),
+                    state: Payload::Paired {
+                        owner: owner.to_owned(),
+                        cache,
+                    },
+                    bytes,
+                });
+                step.status = Ready;
+            }
+        }
+        if cancel.is_cancelled() {
+            step.status = Cancelled;
+        }
+        Ok(step)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::api) fn advance_paired(
+        &mut self,
+        owner: &str,
+        store: Option<&SpeculativePromptCache>,
+        source: oi_kit_inference_core::SpeculativeDraft<'_, B::Drafter>,
+        draft: &mut DraftPrefill<S::NativeTextState>,
+        input: PreparedChatInput<'_, S::Prompt>,
+        settings: PreparedChatGenerationSettings,
+        limits: DraftPrefillLimits,
+        cancel: &GenerationCancellationToken,
+    ) -> Result<DraftProgress, PreparedChatError> {
+        use DraftStatus::*;
+
+        let mut step = DraftProgress {
+            status: Unavailable,
+            reused: 0,
+            computed: 0,
+            discarded: 0,
+        };
+        if cancel.is_cancelled() {
+            step.status = Cancelled;
+            return Ok(step);
+        }
+        if !self.runtime.session().has_prompt_cache_prefix_boundaries()
+            || self.runtime.session().active_parameter_overlay().is_some()
+            || self.runtime.session().generation_score_kind()
+                != oi_kit_inference_core::refinement::PredictionScoreKind::CausalConditional
+            || self.prompt_cache_store.is_some()
+        {
+            return Ok(step);
+        }
+        input
+            .validate_session(&self.session_identity)
+            .map_err(PreparedChatError::Backend)?;
+        let input = self.tokenize_rendered_input(input)?.into_unbound();
+        let PreparedChatInput::TokenIds {
+            prepared_chat,
+            ref token_ids,
+        } = input
+        else {
+            return Ok(step);
+        };
+        self.resolve_chat_input_settings(settings, &input)?;
+        let matched =
+            if draft.session == self.session_identity && draft.paired_owner() == Some(owner) {
+                draft.matching_positions(token_ids)
+            } else {
+                0
+            };
+        step.discarded = draft.positions() - matched;
+        draft.rewind(matched);
+        draft.trim_to(limits.retained_bytes);
+        let goal = token_ids.len().saturating_sub(limits.tail.get());
+        if let Some((cache, n, bytes)) = store.and_then(|cache| {
+            cache.borrow_prefix(
+                &self.session_identity,
+                &token_ids[..goal],
+                draft.positions(),
+                limits.retained_bytes,
+            )
+        }) {
+            if draft.interval.is_some() {
+                if let Some(boundary) = draft.current.take() {
+                    draft.history.push_back(boundary);
+                }
+            }
+            draft.reserve_history(limits.retained_bytes - bytes);
+            draft.session.clone_from(&self.session_identity);
+            draft.current = Some(Boundary {
+                prefix: Rc::from(&token_ids[..n]),
+                state: Payload::Paired {
+                    owner: owner.to_owned(),
+                    cache,
+                },
+                bytes,
+            });
+        }
+        let matched = draft.positions();
+        if matched >= goal {
+            step.status = Ready;
+            step.reused = matched;
+            return Ok(step);
+        }
+        let (chunk, checkpoint) = draft.next_chunk(matched, limits.chunk);
+        let end = goal.min(matched.saturating_add(chunk.get()));
+        let prior = draft.current.as_ref().and_then(|b| match &b.state {
+            Payload::Paired { cache, .. } => Some(cache),
+            _ => None,
+        });
+        let Some(budget) = limits
+            .retained_bytes
+            .checked_sub((end as u64).saturating_mul(4))
+        else {
+            step.status = Budget;
+            return Ok(step);
+        };
+        let mut cache = SpeculativePromptCache::private_prefix(budget, prior);
+        let driver = self.run_paired_prefill(
+            source,
+            PreparedChatInput::token_ids(prepared_chat, token_ids[..end].to_vec()),
+            settings,
+            cancel,
+            &cache,
+        )?;
+        if let Some((computed, reused)) = driver.progress {
+            step.computed = computed;
+            step.reused = reused;
+            if cache.over_budget() {
+                step.status = Budget;
+            }
+            if let Some((saved, bytes)) = cache.finish_prefix() {
+                if saved != end || reused != matched || computed != end - matched {
+                    return Err(PreparedChatError::Alignment {
+                        actual: computed,
+                        expected: (end - matched) as u64,
+                    });
+                }
+                let bytes = bytes + (end as u64) * 4;
+                if checkpoint {
+                    draft
+                        .history
+                        .push_back(draft.current.take().expect("paired checkpoint"));
+                }
+                draft.reserve_history(limits.retained_bytes - bytes);
+                draft.session.clone_from(&self.session_identity);
+                draft.current = Some(Boundary {
+                    prefix: Rc::from(&token_ids[..end]),
+                    bytes,
+                    state: Payload::Paired {
+                        owner: owner.to_owned(),
+                        cache,
+                    },
+                });
+                step.status = if end == goal { Ready } else { Pending };
+            }
+        }
+        if cancel.is_cancelled() {
+            step.status = Cancelled;
+        }
+        Ok(step)
+    }
+}

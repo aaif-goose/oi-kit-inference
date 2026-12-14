@@ -227,6 +227,59 @@ fn compare_execution(
         stats.accepted_tokens(),
         stats.draft_tokens()
     );
+    if rank.is_none() && media.is_some() {
+        let mut draft = session.model().begin_draft();
+        let prepared = session.model_mut().prepare_chat_input(input())?;
+        let positions = usize::try_from(prepared.count().model_positions)?;
+        let (chat, payload) = prepared.into_parts();
+        let step = session.prefill_exact_draft(
+            &mut draft,
+            payload.into_input(session.model(), &chat)?,
+            settings,
+            positions.try_into()?,
+            64 << 20,
+            &Default::default(),
+        )?;
+        ensure!(
+            step.computed == positions && draft.positions() == positions,
+            "missing paired media prefill {step:?}"
+        );
+        let sibling = session
+            .model()
+            .fork_draft(&draft, 64 << 20)?
+            .context("missing paired media fork")?;
+        for (prefix, controlled) in [(draft, false), (sibling, true)] {
+            let (chat, payload) = session
+                .model_mut()
+                .prepare_chat_input(input())?
+                .into_parts();
+            let request = GenerationRequest {
+                input: payload.into_input(session.model(), &chat)?,
+                output_mode: OutputMode::Text,
+                settings,
+                caller_stop_sequences: &[],
+                cancellation: Default::default(),
+                control_handle: None,
+                on_event: |_| {},
+            };
+            let resumed = if controlled {
+                session.with_controlled_with_draft(
+                    request,
+                    prefix,
+                    Default::default(),
+                    |control| control.run(),
+                )?
+            } else {
+                session.generate_with_draft(request, prefix)?
+            };
+            ensure!(
+                resumed.stats().draft_prefix_tokens == positions
+                    && resumed.token_ids == actual.token_ids
+                    && resumed.finish_reason == actual.finish_reason,
+                "paired media handoff mismatch"
+            );
+        }
+    }
     if check_uninterrupted {
         let (chat, payload) = session
             .model_mut()

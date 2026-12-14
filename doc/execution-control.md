@@ -59,7 +59,7 @@ the persisted decoder cache. Resident restoration assembles one layer's pages at
 
 ## Unsent chat drafts
 
-A `DraftPrefill` holds a settled model prefix and its exact IDs. It has no
+A `DraftPrefill` holds a settled model boundary and its input identity. It has no
 borrow of the model between calls. Applications choose how many to retain,
 when to expire them and which conversation owns each value. Keep them on
 the model worker. Only one operation uses the loaded execution at a time.
@@ -109,12 +109,13 @@ loaded model. Individual request grammars and parser state remain independent.
    requests and release unwanted values on memory pressure or model changes.
 4. Prepare the full submitted request independently. Pass it and the chosen
    draft to `generate_with_draft` on the loaded or planned model. For explicit
-   advancement use `start_controlled_with_draft`. Both consume the supplied
+   advancement use `start_controlled_with_draft` or the planned model’s
+   `with_controlled_with_draft`. These operations consume the supplied
    value. Ordinary request validation, context accounting, sampling settings,
    grammar, streaming and termination apply. An unsuccessful optimization
    can be omitted by calling ordinary generation. Native errors remain errors.
 
-For a matching session and parameter generation the entire saved prefix must
+For token prefixes, the session, parameter generation and entire saved prefix must
 match the submitted IDs and leave at least one real prompt position for fresh
 scores. A longer compatible ordinary store entry wins. An edit within the
 saved prefix invalidates that boundary even if later tokens coincide.
@@ -142,24 +143,60 @@ also budgets aggregate residency, temporary workspace, allocator pools and
 ordinary cache staging. For device-only privacy use a resident or memory-only
 plan without disk spill and avoid logging draft prompts.
 
-The operation uses shared execution contracts on MLX and Candle. It requires
-local, chunkable autoregressive text with independently resumable prefix
-boundaries and native state exchange. Prompt-cache persistence is optional.
-Examples include Llama and Mistral attention, GLM-4.7-Flash compressed
-attention and LFM3-1.7B text on MLX. The same checks apply to hybrid
-decoders such as LFM2 and Qwen with recurrent state. Check the selected
-execution and input at runtime. A family name alone cannot establish support.
+### Selecting a draft operation
 
-Use a positive anticipated output allowance for admission. Zero output
-does not request prefill. The explicit nonfinal step prevents sampling.
-`DraftStatus::Unavailable` means the input or execution has no admitted
-draft route. Prepared media and retained cursors can carry ingress state
-outside the decoder slot. Partitioned execution needs agreement on the selected
-prefix and cancellation across ranks. Refinement and speculative generation
-can have extra canvas or prediction state. These paths do not receive
-target-only draft acceleration. Active overlays, captures, interventions and
-explicit unchunked policy without an invocation limit bypass reuse. Direct
-generation with a decoding control handle retains its ordinary cache bypass.
+Both MLX and Candle use the installed execution's prefill and state contracts.
+Use a positive anticipated output allowance for admission. A zero output
+allowance does not request prefill. The final submitted request independently
+selects sampling settings, constraints and output policy.
+
+- For incremental text, call `advance_draft`. Attention, compressed attention
+  and hybrid recurrent models use the same boundary matching. This includes
+  LFM3-1.7B text, LFM2 and Qwen on executions admitting split prefill. A
+  refinement model with a causal, chunkable context can commit nonfinal text
+  positions this way. The final context pass and numerical generation belong
+  to Send.
+- With speculative decoding, create the value on `planned.model()`, then
+  advance and submit it on the **same planned model**. It owns the binding
+  between target and source. Mutable access to both through `parts_mut`
+  invalidates the pairing. Ordinary preparation through `model_mut` preserves
+  it. A private checkpoint includes the target and the applicable independent
+  assistant, conditioning, shared backbone or embedded predictor state.
+  A submitted speculative cache can supply a longer compatible prefix.
+  Only Send publishes to that cache or enters the generation scheduler.
+- Retained media cursors use `advance_draft` on the complete prepared input.
+  A step may project one media item with zero new decoder positions. Continue
+  while status is `Pending`. The saved cursor includes its immutable ingress
+  products, decoder progress and remaining schedule. Reuse requires the exact
+  prepared descriptor and semantic digest, including all tokens and media.
+  A change to trailing text can invalidate all media progress.
+- For an indivisible prepared causal input or paired media, use
+  `prefill_exact_draft(draft, input, settings, max_positions, retained_bytes, cancel)`.
+  This explicitly admits a whole invocation, including the final score tensor
+  and any required conditioning. An invocation exceeding `max_positions`
+  declines before execution. The retained byte limit includes scores. Native
+  work already submitted can delay Send until the invocation settles.
+  Call ordinary preparation again for Send. The submitted input must match
+  exactly. Sampling still starts on Send. Neither whole-input mode exposes
+  token-only rewind points. Both accept single and managed values and support
+  explicit forks.
+- For a partitioned text decoder admitting independent prefix spans, every
+  rank calls the same draft operations in order. Even a rank with no retained
+  state supplies an empty value to Send. Each participant owns its local state.
+  All ranks agree on the complete token digest, selected span and cancellation
+  before prefill. A mismatched boundary on Send causes collective full prefill.
+  Retention budgets and trimming are rank-local. Participation communicates
+  unsent content to the selected ranks, so use only a topology approved for
+  that content.
+
+`DraftStatus::Unavailable` means no reusable boundary was admitted. It is
+safe to omit the hint. A miss or unavailable route preserves the ordinary
+request's execution and errors. Active overlays, captures requiring full
+prompt observations and interventions bypass state reuse. Explicit unchunked
+policy without an invocation limit disables incremental local prefill.
+Partitioned paired execution and partitioned media cursors lack a collective
+handoff for their extra state. Completed-decision sources that own a numerical
+canvas have no paired draft handoff. These restrictions apply to acceleration.
 
 `DraftProgress` reports restored or retained positions, newly computed
 positions and the prior prefix invalidated by an edit. On Send,
@@ -3324,5 +3361,5 @@ requests with `set_speculative_prompt_cache_bytes`. Controlled and uninterrupted
 generation restore the same target and draft frontier before evaluating the
 suffix. Sampling, constraints and request budgets start fresh. The cache retains
 only model state with a known byte bound. Requests with activation instrumentation
-execute the full prefill to deliver their observations. Partitioned execution
-also uses full prefill because prefix admission and eviction are local.
+execute the full prefill to deliver their observations. Partitioned speculative execution
+uses full prefill because paired prefix admission and eviction are local.

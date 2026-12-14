@@ -606,6 +606,24 @@ where
         cache
             .bind_prepared_input(Some(&identity))
             .map_err(N::session_error)?;
+        if let Some((_,positions))=&spans.exact {
+            if let Some(saved)=spans.saved.as_ref().and_then(|s|s.upgrade()) {
+                if let Some((snapshot,output))=saved.downcast_ref::<(Self::TargetCache,EmbeddedPredictionOutput<B::Tensor>)>() {
+                    if let Some(copy)=self.control_target_snapshot(snapshot,context).map_err(N::session_error)? {
+                        cache.restore_prefix(copy);
+                        return Ok((output.clone(),0,*positions));
+                    }
+                }
+            }
+            let (output,count)=self.prefill_prediction_span(input,cache,context,observers,Some(&identity),&mut tail,false)?;
+            let estimate=self.control_target_estimate(cache).and_then(|e|[&output.logits,&output.capture,&output.tokens].into_iter()
+                .try_fold(e.retained_bytes,|bytes,t|bytes.checked_add(M::control_tensor_estimate(t)?.retained_bytes)));
+            spans.publish_optional(estimate,||{
+                let Some(snapshot)=self.control_target_snapshot(cache,context).map_err(N::session_error)? else{return Ok(None)};
+                Ok::<_,M::Error>(Some((snapshot,output.clone())))
+            })?;
+            return Ok((output,count,0));
+        }
         if let Some(saved) = spans.saved.take() {
             let saved = saved.upgrade().and_then(|state| {
                 state
@@ -630,7 +648,7 @@ where
         }
         let mut evaluated = 0;
         if let Some(prefix) = spans.prefix.take() {
-            evaluated = self
+            let (output,count) = self
                 .prefill_prediction_span(
                     prefix,
                     cache,
@@ -639,8 +657,8 @@ where
                     Some(&identity),
                     &mut tail,
                     true,
-                )?
-                .1;
+                )?;
+            evaluated = count;
             let estimate = self.control_target_estimate(cache).and_then(|e| {
                 e.retained_bytes.checked_add(match &tail {
                     Some(tensor) => M::control_tensor_estimate(tensor)?.retained_bytes,
@@ -666,9 +684,10 @@ where
                 };
                 Ok::<_, M::Error>(Some((snapshot, previous)))
             })?;
+            if spans.suffix.is_none() { return Ok((output, count, spans.offset)); }
         }
         let (output, count) = self.prefill_prediction_span(
-            spans.suffix,
+            spans.suffix.expect("submitted suffix"),
             cache,
             context,
             observers,

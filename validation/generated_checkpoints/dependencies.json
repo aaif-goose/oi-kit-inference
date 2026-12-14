@@ -21,6 +21,18 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-architectures/src/decoder.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/src/runtime/speculative.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference/src/api/draft_prefill/",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/src/api/draft_prefill.rs",
       "all": true
     },
@@ -809,6 +821,7 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/multimodal.rs",
       "tags": [
+        "draft-media",
         "image-video",
         "image",
         "video",

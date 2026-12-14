@@ -17,6 +17,13 @@ use oi_kit_inference_runtime::speculative::autoregressive::{
 pub trait SpeculativeBatchBackend<S: oi_kit_inference_core::TextExecutionSession<Self>>:
     SpeculativeGenerationBackend<S>
 {
+    /// Attaches whole-input state only when the semantic prepared identity matches.
+    fn bind_exact_prompt(
+        _cache: &oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache,
+        _prompt: &mut S::Prompt,
+    ) {
+    }
+
     /// Prepares a plain prompt with reusable speculative prefix spans when supported.
     fn prepare_prefix_prompt(
         backend: &Self,
@@ -76,6 +83,13 @@ where
         + From<<M as AutoregressiveMechanisms>::Error>
         + From<SpeculativeDriverError<<M as AutoregressiveMechanisms>::Error>>,
 {
+    fn bind_exact_prompt(
+        cache: &oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache,
+        prompt: &mut TextPromptFor<B>,
+    ) {
+        cache.bind_exact(prompt);
+    }
+
     fn prepare_prefix_prompt(
         backend: &Self,
         session: &str,
@@ -211,6 +225,13 @@ impl<B> SpeculativeBatchBackend<LocalCausalSession<B>> for B
 where
     B: LocalCausalBackend,
 {
+    fn bind_exact_prompt(
+        cache: &oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache,
+        prompt: &mut TextPromptFor<B>,
+    ) {
+        cache.bind_exact(prompt);
+    }
+
     fn prepare_prefix_prompt(
         backend: &Self,
         session: &str,

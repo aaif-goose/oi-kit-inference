@@ -1423,6 +1423,17 @@ pub trait TextSessionLifecycle<B: BackendProvider>: BackendSession<B> {
         Ok(status.local_outcome())
     }
 
+    /// Whether this execution accepts collectively selected plain prefix spans.
+    fn collective_draft(&self) -> bool {
+        false
+    }
+
+    /// Compares the exact prompt, operation and span before any state exchange.
+    /// A disagreement declines the optional acceleration on every participant.
+    fn agree_draft_span(&self, _digest: [u8; 32]) -> Result<bool, BackendFailure> {
+        Ok(false)
+    }
+
     /// Cumulative logical agreement costs of the actual session, not model state.
     fn text_preparation_usage(
         &self,
@@ -2186,10 +2197,40 @@ pub trait CausalTextSession<B: BackendProvider, Prompt, Token, State>: BackendSe
     }
 }
 
+/// Settled, independently resumable input state for one exact prepared request.
+/// A media step can advance ingress without adding decoder positions.
+pub struct DraftCursor<P> {
+    /// Pending request and completed immutable ingress products.
+    pub pending: P,
+    /// Number of completed decoder positions.
+    pub position: usize,
+    /// Next nonfinal decoder span, zero for ingress, absent before final scoring.
+    pub next: Option<usize>,
+    /// Logical bytes charged to this saved input, excluding decoder state.
+    pub bytes: u64,
+}
+
 /// Portable dispatch of a text session's physical operations.
 pub trait TextOperationDriver<B: TextGenerationBackend>: BackendSession<B> + Sized {
     /// Prepared input owned by this portable operation driver.
     type Prompt: 'static;
+
+    /// Attaches settled scores from an exact, previously admitted whole input.
+    fn adopt_draft_scores(_prompt: &mut Self::Prompt, _saved: &Self::Prompt) -> bool {
+        false
+    }
+
+    /// Complete identity for local requests whose input cursor can be retained.
+    fn draft_input_identity(_prompt: &Self::Prompt) -> Option<&str> {
+        None
+    }
+
+    /// Retains an independent cursor at a settled boundary, without the sampler.
+    fn copy_draft_cursor(
+        _prompt: &Self::Prompt,
+    ) -> Result<Option<DraftCursor<Self::Prompt>>, BackendFailure> {
+        Ok(None)
+    }
 
     /// Effective decoder context of the loaded target. Unknown by default.
     fn effective_context_positions(&self) -> Option<u64> {
@@ -2578,6 +2619,30 @@ pub trait AutomaticPromptCacheSession<B: TextGenerationBackend>: BackendSession<
     /// Whether a nonfinal plain-text prefill step commits an independently reusable prefix.
     fn has_prompt_cache_prefix_boundaries(&self) -> bool {
         true
+    }
+
+    /// Executes one indivisible causal prompt, retaining its scores without sampling.
+    fn score_draft(
+        _runtime: &mut ModelRuntime<B, Self>,
+        _input: <Self as TextOperationDriver<B>>::Prompt,
+    ) -> Result<Option<(<Self as TextOperationDriver<B>>::Prompt, u64)>, B::Error>
+    where
+        Self: TextOperationDriver<B>,
+    {
+        Ok(None)
+    }
+
+    /// Prepares an agreed nonfinal span for ordinary model prefill without a sampler.
+    fn collective_draft_input(
+        _backend: &B,
+        _ids: Vec<u32>,
+    ) -> Result<Option<Self::PrefillInput>, BackendFailure> {
+        Ok(None)
+    }
+
+    /// Whether a local draft can retain and resume the entire pending input.
+    fn has_draft_cursor(&self) -> bool {
+        false
     }
 
     /// Exact checkpoint source identity, if the installed session retains one.
@@ -3832,6 +3897,15 @@ where
             local.map_err(crate::run_preparation::TextCaptureSetupError::Capture),
             crate::run_preparation::TextCaptureSetupError::Preparation,
         )
+    }
+
+    /// Saves the settled pending input, including completed media preparation.
+    pub fn draft_cursor(&mut self) -> Result<Option<DraftCursor<S::Prompt>>, BackendFailure> {
+        self.settle_step().map_err(BackendFailure::classified)?;
+        match self.inner.step.as_ref() {
+            Some(PendingTextInput::Prefill(prompt)) => S::copy_draft_cursor(prompt),
+            _ => Ok(None),
+        }
     }
 
     /// Remaining plain-text positions, excluding any already restored prefix.

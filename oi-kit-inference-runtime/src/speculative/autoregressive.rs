@@ -127,7 +127,7 @@ pub trait AutoregressiveMechanisms {
     /// Complete sequence logits.
     type Output;
     /// One sampling distribution.
-    type Logits: Clone;
+    type Logits: Clone + 'static;
     /// Selected native placement.
     type Context<'a>: Copy;
     /// Exact verification completion.
@@ -531,6 +531,7 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
                     draft: M::checkpoint(&cache.draft)?,
                 })
             },
+            M::logits_snapshot_estimate,
         )?;
         Ok(SpeculativePrefill::new(
             logits,

@@ -69,6 +69,14 @@ impl ErasedPrefillCursor {
                     .map_err(|error| PrefillCursorError::Progress(Box::new(error)))
             },
             retained_bytes: physical_bytes,
+            logical_bytes: Some(|cursor| {
+                let mut values = Vec::new();
+                cursor.visit_retained_values(|value| values.push(value));
+                let metadata = cursor
+                    .retained_metadata_bytes()
+                    .ok_or(PrefillCursorError::RetentionUnavailable)?;
+                logical_bytes(metadata, values)
+            }),
         }))
     }
 
@@ -86,24 +94,14 @@ impl ErasedPrefillCursor {
             position: PrefillCursor::position,
             token_count: PrefillCursor::token_count,
             next_step: |cursor| Ok(cursor.next_step()),
+            logical_bytes: None,
             retained_bytes: |cursor| {
                 let request = cursor.request();
                 let mut values = request.request_values();
                 if let Some(continuation) = cursor.continuation() {
                     values.extend(request.retained_values(continuation));
                 }
-                values
-                    .into_iter()
-                    .try_fold(std::mem::size_of_val(cursor), |bytes, value| {
-                        let logical = oi_kit_inference_nn::tensor_storage::logical_bytes(
-                            value.shape(),
-                            value.element_type(),
-                        )?;
-                        logical
-                            .and_then(|length| usize::try_from(length).ok())
-                            .and_then(|length| bytes.checked_add(length))
-                            .ok_or(PrefillCursorError::RetentionUnavailable)
-                    })
+                logical_bytes(std::mem::size_of_val(cursor), values)
             },
         }))
     }
@@ -150,8 +148,22 @@ impl ErasedPrefillCursor {
 
     /// Retention charged by the cursor's selected assessment.
     pub fn retained_bytes(&self) -> CursorResult<usize> {
-        self.0.retained_bytes()
+        self.0.retained_bytes(false)
     }
+
+    /// Logical tensor extents for a caller-owned draft, independent of allocator visibility.
+    pub(crate) fn draft_bytes(&self) -> CursorResult<usize> {
+        self.0.retained_bytes(true)
+    }
+}
+
+fn logical_bytes<T: Tensor>(metadata: usize, values: Vec<&T>) -> CursorResult<usize> {
+    values.into_iter().try_fold(metadata, |bytes, value| {
+        oi_kit_inference_nn::tensor_storage::logical_bytes(value.shape(), value.element_type())?
+            .and_then(|length| usize::try_from(length).ok())
+            .and_then(|length| bytes.checked_add(length))
+            .ok_or(PrefillCursorError::RetentionUnavailable)
+    })
 }
 
 fn physical_bytes<C: RetainedPrefillCursor>(cursor: &C) -> CursorResult<usize> {
@@ -182,7 +194,7 @@ trait Cursor {
     fn decoder_position(&self) -> usize;
     fn token_count(&self) -> usize;
     fn next_step(&self) -> CursorResult<PrefillStep>;
-    fn retained_bytes(&self) -> CursorResult<usize>;
+    fn retained_bytes(&self, logical: bool) -> CursorResult<usize>;
 }
 
 #[derive(Clone)]
@@ -191,6 +203,7 @@ struct TypedCursor<C> {
     position: fn(&C) -> usize,
     token_count: fn(&C) -> usize,
     next_step: fn(&C) -> CursorResult<PrefillStep>,
+    logical_bytes: Option<fn(&C) -> CursorResult<usize>>,
     retained_bytes: fn(&C) -> CursorResult<usize>,
 }
 
@@ -210,9 +223,14 @@ impl<C: Clone + 'static> Cursor for TypedCursor<C> {
     fn next_step(&self) -> CursorResult<PrefillStep> {
         (self.next_step)(&self.cursor)
     }
-    fn retained_bytes(&self) -> CursorResult<usize> {
+    fn retained_bytes(&self, logical: bool) -> CursorResult<usize> {
         let overhead = std::mem::size_of::<Self>() - std::mem::size_of::<C>();
-        (self.retained_bytes)(&self.cursor)?
+        let assess = if logical {
+            self.logical_bytes.unwrap_or(self.retained_bytes)
+        } else {
+            self.retained_bytes
+        };
+        assess(&self.cursor)?
             .checked_add(overhead)
             .ok_or(PrefillCursorError::RetentionUnavailable)
     }

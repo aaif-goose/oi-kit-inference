@@ -70,6 +70,7 @@ pub struct PreparedTextPrompt<T> {
     cache_identity: Option<PreparedInputCacheIdentity>,
     fragment: bool,
     cursor: Option<ErasedPrefillCursor>,
+    pub(super) scores: Option<(std::rc::Rc<dyn std::any::Any>, u64)>,
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for PreparedTextPrompt<T> {
@@ -94,6 +95,7 @@ impl<T: Clone> From<TextPromptView<'_, T>> for PreparedTextPrompt<T> {
             fragment: input.prefill_fragment,
             cursor: None,
             speculative_prefix: None,
+            scores: None,
         }
     }
 }
@@ -114,6 +116,7 @@ impl<T> PreparedTextPrompt<T> {
             fragment: false,
             cursor: None,
             speculative_prefix: None,
+            scores: None,
         })
     }
 
@@ -127,6 +130,7 @@ impl<T> PreparedTextPrompt<T> {
             fragment: false,
             cursor: None,
             speculative_prefix: None,
+            scores: None,
         }
     }
 
@@ -168,6 +172,7 @@ impl<T> PreparedTextPrompt<T> {
             fragment: false,
             cursor: None,
             speculative_prefix: None,
+            scores: None,
         })
     }
 
@@ -204,6 +209,17 @@ impl<T> PreparedTextPrompt<T> {
         Ok(self)
     }
 
+    pub(super) fn scores_only(scores: std::rc::Rc<dyn std::any::Any>, bytes: u64) -> Self {
+        Self {
+            parts: vec![],
+            cache_identity: None,
+            fragment: false,
+            cursor: None,
+            speculative_prefix: None,
+            scores: Some((scores, bytes)),
+        }
+    }
+
     /// Returns the unadorned token tensor of a plain text prompt.
     pub fn plain_token_tensor(&self) -> Option<&T> {
         let [part] = self.parts.as_slice() else {
@@ -234,6 +250,10 @@ impl<T> TextPrefillInput for PreparedTextPrompt<T> {
             cache_identity: self.cache_identity.as_ref(),
             prefill_fragment: self.fragment,
         }
+    }
+
+    fn draft_scores(&self) -> Option<&dyn std::any::Any> {
+        self.scores.as_ref().map(|(scores, _)| scores.as_ref())
     }
 
     fn prompt_cache_identity(&self) -> Option<&PreparedInputCacheIdentity> {
@@ -313,6 +333,7 @@ where
                 fragment: true,
                 cursor: None,
                 speculative_prefix: None,
+                scores: None,
             },
             Self {
                 parts: vec![part(suffix)?],
@@ -320,6 +341,7 @@ where
                 fragment: true,
                 cursor: None,
                 speculative_prefix: None,
+                scores: None,
             },
         ))
     }
@@ -339,4 +361,37 @@ fn prepared_prompt_identity<T: Clone>(
     let identity = oi_kit_inference_core::PreparedInputIdentity::new(descriptors)
         .map_err(BackendFailure::from_error)?;
     PreparedInputCacheIdentity::new(identity, fingerprint).map_err(BackendFailure::from_error)
+}
+
+impl<T: Clone> PreparedTextPrompt<T> {
+    pub(super) fn draft_cursor(
+        &self,
+    ) -> Result<Option<oi_kit_inference_core::backend::DraftCursor<Self>>, BackendFailure> {
+        use crate::prefill::PrefillStep;
+        let (Some(cursor), Some(identity)) = (self.prefill_cursor(), self.cache_identity()) else {
+            return Ok(None);
+        };
+        let next = match cursor.next_step().map_err(BackendFailure::from_error)? {
+            PrefillStep::Decoder(span) if span.end < cursor.token_count() => Some(span.len()),
+            PrefillStep::PrepareInput => Some(0),
+            PrefillStep::Decoder(_) => None,
+            PrefillStep::Complete => return Ok(None),
+        };
+        let Ok(payload) = cursor.draft_bytes() else {
+            return Ok(None);
+        };
+        let Some(bytes) = identity
+            .logical_metadata_bytes()
+            .and_then(|n| n.checked_add(payload as u64))
+            .and_then(|n| n.checked_add(std::mem::size_of::<Self>() as u64))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(oi_kit_inference_core::backend::DraftCursor {
+            pending: self.clone(),
+            position: cursor.decoder_position(),
+            next,
+            bytes,
+        }))
+    }
 }
