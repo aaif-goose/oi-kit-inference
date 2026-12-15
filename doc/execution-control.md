@@ -136,8 +136,9 @@ detaches before writing shared spare capacity. Other mutable layouts can
 require a physical copy. A fork shares a known prefix by construction.
 Independently prepared drafts do not search one another for matching data.
 
-`retained_bytes()` is a logical charge including shared payloads. Growth
-admission is conservative and includes possible private copies. A budget
+`retained_bytes()` is a logical charge including shared payloads. The runtime checks
+settled retention before committing a step. Conservative growth estimates
+include temporary copies and can require preserving a rollback point. A budget
 decline can precede work or prevent retaining a result. The application
 also budgets aggregate residency, temporary workspace, allocator pools and
 ordinary cache staging. For device-only privacy use a resident or memory-only

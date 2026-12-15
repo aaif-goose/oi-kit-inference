@@ -144,16 +144,15 @@ impl<
                 local.map_err(backend),
                 PreparedChatError::Backend,
             )?;
-            let local =
-                S::estimate_native_text_state(&self.runtime, Some(&slot)).and_then(|base| {
-                    let growth =
-                        S::estimate_native_text_growth(&self.runtime, &slot, (end - start) as u64)?;
-                    Ok(base
-                        .zip(growth)
-                        .and_then(|(base, growth)| base.retained_bytes.checked_add(growth))
-                        .and_then(|n| n.checked_add((end as u64).checked_mul(4)?))
-                        .filter(|n| *n <= limits.retained_bytes))
-                });
+            // The original slot remains available on every rank until
+            // the measured post-step retention vote succeeds.
+            let local = S::estimate_native_text_state(&self.runtime, Some(&slot)).map(|base| {
+                base.and_then(|base| {
+                    base.retained_bytes
+                        .checked_add((end as u64).checked_mul(4)?)
+                })
+                .filter(|n| *n <= limits.retained_bytes)
+            });
             if self
                 .runtime
                 .finish_text_preparation_cancellable(

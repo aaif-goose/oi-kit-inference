@@ -596,21 +596,18 @@ impl<
         let required = growth
             .and_then(|n| base.checked_add(n))
             .and_then(|n| n.checked_add((additional as u64).checked_mul(4)?));
-        let Some(allowance) = required.and_then(|n| limits.retained_bytes.checked_sub(n)) else {
+        // Growth estimates include temporary copy buffers and the full future
+        // payload. They determine whether we can move the sole slot safely.
+        // Otherwise preserve a rollback point and charge the settled result.
+        if (matched + additional) as u64 > limits.retained_bytes / 4 {
             progress.status = Budget;
             return Ok(progress);
-        };
+        }
         if cancel.is_cancelled() {
             progress.status = Cancelled;
             return Ok(progress);
         }
-        if checkpoint && base <= allowance {
-            draft.reserve_history(allowance - base);
-            draft
-                .history
-                .push_back(draft.current.take().expect("matched draft"));
-        } else {
-            draft.reserve_history(allowance);
+        if matched == 0 || (!checkpoint && required.is_some_and(|n| n <= limits.retained_bytes)) {
             draft.current = None;
         }
         draft.session.clone_from(&self.session_identity);
@@ -706,6 +703,11 @@ impl<
                     return Ok(progress);
                 };
                 S::exchange_native_text_state(&mut self.runtime, &mut slot).map_err(backend)?;
+                if checkpoint && n > matched {
+                    draft
+                        .history
+                        .push_back(draft.current.take().expect("matched draft"));
+                }
                 draft.reserve_history(limits.retained_bytes - bytes);
                 draft.current = Some(Boundary {
                     state: Payload::Native(Rc::new(slot)),
@@ -720,13 +722,7 @@ impl<
             draft.history.clear();
             return Err(PreparedChatError::Backend(error));
         }
-        // No progress (including a cancellation race) must not duplicate a
-        // checkpoint or strand earlier boundaries without an active prefix.
-        if draft
-            .history
-            .back()
-            .is_some_and(|b| b.prefix.len() >= draft.positions())
-        {
+        if draft.current.is_none() {
             draft.current = draft.history.pop_back();
         }
         result
