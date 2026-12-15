@@ -247,20 +247,6 @@ pub(in crate::api) fn eligible<B: TextGenerationBackend, S: TextExecutionSession
         }
 }
 
-fn supported<B, S>(runtime: &ModelRuntime<B, S>, media: bool) -> bool
-where
-    B: TextGenerationBackend,
-    S: TextExecutionSession<B> + NativeTextStateSession<B> + AutomaticPromptCacheSession<B>,
-{
-    (runtime.session().collective_draft()
-        || runtime.session().has_prompt_cache_prefix_boundaries()
-        || media && runtime.session().has_draft_cursor())
-        && matches!(
-            S::native_text_state_support(runtime),
-            ControlSupport::Supported
-        )
-}
-
 impl<B, S> Retain<B, S> for Transfer<S::NativeTextState>
 where
     B: TextGenerationBackend,
@@ -301,9 +287,7 @@ where
             }
             _ => return Ok(()),
         };
-        if !eligible(runtime, config, self.media.is_some())
-            || !supported(runtime, self.media.is_some())
-        {
+        if !eligible(runtime, config, self.media.is_some()) || !supports_native_draft(runtime) {
             return Ok(());
         }
         self.started = true;
@@ -387,7 +371,7 @@ where
     };
     let available = decoding.active == DecodingMode::Autoregressive
         && decoding.acknowledgement.is_none()
-        && supported(runtime, prompt.media.is_some());
+        && supports_native_draft(runtime);
     let n = prompt.base() + prompt.ids.len() + evaluated.len();
     let local = if available {
         S::estimate_native_text_state(runtime, None).map_err(backend)

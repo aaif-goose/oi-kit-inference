@@ -25,6 +25,20 @@ pub use tool_turn::{
     MultimodalToolRevision, ToolResult, ToolResultRevision, ToolTurn, ToolTurnError,
 };
 
+fn supports_native_draft<B, S>(runtime: &ModelRuntime<B, S>) -> bool
+where
+    B: TextGenerationBackend,
+    S: TextExecutionSession<B> + NativeTextStateSession<B> + AutomaticPromptCacheSession<B>,
+{
+    (runtime.session().collective_draft()
+        || runtime.session().has_prompt_cache_prefix_boundaries()
+        || runtime.session().has_draft_cursor())
+        && matches!(
+            S::native_text_state_support(runtime),
+            ControlSupport::Supported
+        )
+}
+
 /// Caller-owned prefix bound to one loaded execution. Drop to release its state.
 /// Fork explicitly through the model so that the session can admit the copy.
 pub struct DraftPrefill<T> {
@@ -766,13 +780,7 @@ impl<
             return Ok(progress);
         }
 
-        if !(self.runtime.session().has_prompt_cache_prefix_boundaries()
-            || self.runtime.session().has_draft_cursor())
-            || !matches!(
-                S::native_text_state_support(&self.runtime),
-                ControlSupport::Supported
-            )
-        {
+        if !supports_native_draft(&self.runtime) {
             return Ok(progress);
         }
         input
