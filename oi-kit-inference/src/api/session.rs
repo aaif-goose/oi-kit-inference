@@ -1,6 +1,6 @@
 //! Generation over a retained target and optional drafting resources.
 
-use super::draft_prefill::handoff::{DraftIo, Transfer};
+use super::draft_prefill::handoff::{DraftIo, PairedHandoff, Transfer};
 use super::request::SourceRequest;
 use super::{
     GenerationForecast, GenerationForecastError, GenerationForecastOptions,
@@ -309,14 +309,7 @@ where
     {
         let session = &self.model().session_identity;
         let cache = self.handoff_cache(&mut draft, retained_bytes);
-        let terminal = cache
-            .as_ref()
-            .and_then(SpeculativePromptCache::terminal_receiver);
-        let (chat, stops, mode) = (
-            request.input.prepared_chat(),
-            request.caller_stop_sequences,
-            request.output_mode,
-        );
+        let terminal = PairedHandoff::new(&request, cache.as_ref(), retained_bytes);
         let mut transfer = Transfer::new(session, &draft, retained_bytes);
         let output = self.generate_inner(
             request,
@@ -326,16 +319,9 @@ where
             },
             cache,
         )?;
-        transfer.handoff.finish_paired(
-            self.model(),
-            &self.source_identity,
-            terminal.as_ref(),
-            retained_bytes,
-            &output,
-            chat,
-            stops,
-            mode,
-        )?;
+        transfer
+            .handoff
+            .finish_paired(self.model(), &self.source_identity, &output, terminal)?;
         Ok((output, transfer.handoff))
     }
 
@@ -885,14 +871,7 @@ where
         let interval = draft.interval;
         let mut draft = draft;
         let cache = self.handoff_cache(&mut draft, retained_bytes);
-        let terminal = cache
-            .as_ref()
-            .and_then(SpeculativePromptCache::terminal_receiver);
-        let (chat, stops, mode) = (
-            request.input.prepared_chat(),
-            request.caller_stop_sequences,
-            request.output_mode,
-        );
+        let terminal = PairedHandoff::new(&request, cache.as_ref(), retained_bytes);
         let mut handoff = super::DraftHandoff::new(&self.model().session_identity, interval);
         let output = self.control_inner(
             request,
@@ -907,16 +886,7 @@ where
             Some(&mut draft),
             cache,
         )?;
-        handoff.finish_paired(
-            self.model(),
-            &self.source_identity,
-            terminal.as_ref(),
-            retained_bytes,
-            &output,
-            chat,
-            stops,
-            mode,
-        )?;
+        handoff.finish_paired(self.model(), &self.source_identity, &output, terminal)?;
         Ok((output, handoff))
     }
 

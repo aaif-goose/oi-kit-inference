@@ -231,7 +231,8 @@ let (reply, next_handoff) = model.generate_retaining_draft(
 
 `into_tool_turn` needs a complete accepted batch and enough space for its
 assistant history. A plain answer, rejected or unfinished call, or cancelled
-generation supplies no tool turn. Keep the normal event handler and ordinary
+generation supplies no tool turn. Cancelling in the final event callback also
+discards the handoff. Keep the normal event handler and ordinary
 history path available when retention is declined. Choose the next request's
 tool choice and thinking options in the supplied history. Each revision
 replaces all result messages. Supply one result per call in call order, using

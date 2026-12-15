@@ -248,7 +248,9 @@ across decode and batched prefill kernels.
 
 The handoff reports `Ready` for a saved boundary, `Budget` for insufficient
 logical retention, `Cancelled` for cancellation and `Unavailable` without
-an eligible completed boundary. Only `Ready` contains decoder state. A
+an eligible completed boundary. Cancellation during final event delivery leaves
+the completed output intact and discards both state and assistant history.
+Only `Ready` contains decoder state. A
 completed assistant message that fits can still start a tool turn with an
 empty draft. Native failures propagate. The logical charge includes saved
 state, evaluated IDs and retained assistant data. Caller-supplied history,
