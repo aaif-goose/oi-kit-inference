@@ -1,6 +1,10 @@
 {
   "rules": [
     {
+      "path": "oi-kit-inference/tests/native_execution_control/speculative/shared_target.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-core/src/media.rs",
       "all": true
     },

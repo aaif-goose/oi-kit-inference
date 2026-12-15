@@ -906,6 +906,8 @@ macro_rules! check_paired_draft {
     }};
 }
 
+pub(super) use check_paired_draft;
+
 #[cfg(feature = "candle")]
 #[test]
 fn candle_independent_draft_handoff() {

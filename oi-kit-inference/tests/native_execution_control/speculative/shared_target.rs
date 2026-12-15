@@ -14,11 +14,12 @@ fn shared_target_prepared_modes_preserve_output_and_pending_adapter_forecasts() 
 
 pub(crate) fn artifacts() -> (Fixture, Fixture) {
     let root = fixture(false);
+    // Token zero occurs in the greedy output and must be pinnable as a draft seed.
     let config = serde_json::json!({
         "model_type":"nemotron_labs_diffusion", "hidden_size":6, "head_dim":4,
         "num_attention_heads":2, "num_key_value_heads":2, "num_hidden_layers":2,
         "intermediate_size":8, "vocab_size":64, "rms_norm_eps":0.00001,
-        "block_size":3, "mask_token_id":0, "hidden_act":"silu", "dlm_paradigm":"bidirectional",
+        "block_size":3, "mask_token_id":63, "hidden_act":"silu", "dlm_paradigm":"bidirectional",
         "tie_word_embeddings":false, "attention_bias":false, "mlp_bias":false,
         "max_position_embeddings":64, "sliding_window":null,
         "rope_parameters":{"rope_type":"yarn","factor":2.0,"rope_theta":10000.0,
@@ -141,6 +142,17 @@ pub(crate) fn exercise(
         .try_into()
         .unwrap(),
     );
+    {
+        let settings = PreparedChatGenerationSettings {
+            decoding_mode: Some(speculation),
+            ..settings
+        };
+        let mut planned = model.drafting_session(
+            oi_kit_inference_core::SpeculativeDraft::SharedBackbone,
+            None,
+        );
+        super::check_paired_draft!(planned, chat, settings);
+    }
     let limit = CaptureUsage {
         captures: 128,
         retained_bytes: 8 << 20,
