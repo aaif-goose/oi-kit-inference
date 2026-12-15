@@ -623,7 +623,24 @@ fn tool_turn_handoff_checks_revisions_against_ordinary_generation() {
         }
         drop(revision);
         assert!(turn.retained_bytes() <= limits.retained_bytes);
-        if edited {
+        if !edited {
+            let full = model
+                .prepare_chat_text_input(turn.request(&results).unwrap())
+                .unwrap()
+                .count()
+                .model_positions as usize;
+            let wider = DraftPrefillLimits {
+                tail: 64.try_into().unwrap(),
+                ..limits
+            };
+            let step = model
+                .advance_tool_turn(&mut turn, &results, settings(), wider, &Default::default())
+                .unwrap();
+            assert!(step.discarded > 0);
+            assert!(turn.positions() <= full - wider.tail.get());
+            assert_eq!(step.reused + step.computed, turn.positions());
+            retained = turn.positions();
+        } else {
             results[0].content = "Replaced.".into();
         }
         let plain = model

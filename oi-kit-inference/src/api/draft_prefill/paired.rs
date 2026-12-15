@@ -187,16 +187,20 @@ where
                 .map_err(PreparedChatError::Backend)?;
             let input = self.tokenize_rendered_input(input)?.into_unbound();
             self.resolve_chat_input_settings(settings, &input)?;
-            let media = match &input {
-                PreparedChatInput::TokenIds { .. } => None,
+            let (media, positions) = match &input {
+                PreparedChatInput::TokenIds { token_ids, .. } => (None, token_ids.len()),
                 PreparedChatInput::PreparedInput { prompt, .. } => {
                     let Some(media) = self.runtime.session().draft_media_input(prompt) else {
                         return Ok(None);
                     };
-                    Some(media)
+                    let positions = Sequence::media(&media).positions();
+                    (Some(media), positions)
                 }
                 _ => return Ok(None),
             };
+            if partitioned && !collective::fits_invocation(&self.runtime, positions) {
+                return Ok(None);
+            }
             Ok(Some((input, media)))
         })();
         let Some((input, media)) = self.runtime.finish_text_preparation_cancellable(

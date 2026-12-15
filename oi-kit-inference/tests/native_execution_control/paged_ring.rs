@@ -102,8 +102,8 @@ fn shared_read_worker() {
         assert_eq!(row.len(), 64);
         target_error = target_error.max(max_error(row, reference));
     }
-    // Six paired handoff runs, one mode-switch proposal and four refinement canvases.
-    let proposals = 6 * 6 + 1;
+    // Eight paired runs including the stale prefix and its reference, one mode-switch proposal and four refinement canvases.
+    let proposals = 8 * 6 + 1;
     assert_eq!(canvases.len(), proposals + 4);
     assert_eq!(canvases.len(), reference_canvases.len());
     let mut proposal_scores = 0;
@@ -290,9 +290,21 @@ fn paged_fork_worker() {
     for handoff in [ordinary, child] {
         assert_eq!(handoff.status(), DraftStatus::Ready);
         assert_eq!(handoff.positions(), evaluated);
-        let resumed = model
-            .generate_with_draft(follow_up(), handoff.into_draft())
+        let draft = handoff.into_draft();
+        let sibling = model
+            .fork_draft(&draft, limits.retained_bytes)
+            .unwrap()
             .unwrap();
+        let mut oversized_ids = ids.clone();
+        oversized_ids.resize(33, 4);
+        let oversized = || GenerationRequest {
+            input: PreparedChatInput::token_ids(&chat, oversized_ids.clone()),
+            ..request()
+        };
+        let rejected = model.session().generate(oversized()).unwrap_err();
+        let resumed = model.generate_with_draft(oversized(), sibling).unwrap_err();
+        assert_eq!(rejected.to_string(), resumed.to_string());
+        let resumed = model.generate_with_draft(follow_up(), draft).unwrap();
         assert_eq!(resumed.stats().draft_prefix_tokens, evaluated);
         assert_eq!(resumed.token_ids(), baseline.token_ids());
     }

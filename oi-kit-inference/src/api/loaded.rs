@@ -810,10 +810,15 @@ impl<
                 }
                 _ => None,
             };
+            // Preserve full-request admission even if a restored suffix would
+            // fit the wire. An oversized lane reaches ordinary prefill intact.
+            let sequence = sequence.filter(|seq| {
+                super::draft_prefill::collective::fits_invocation(&self.runtime, seq.positions())
+            });
             let digest = sequence.map_or([0; 32], |seq| {
                 let matched =
                     prefix_cache.map_or(0, |cache| cache.private_match(seq.media, seq.ids));
-                sequence_span(seq, matched, seq.ids.len(), 0)
+                sequence_span(seq, matched, seq.positions(), 0)
             });
             let agreed = self
                 .runtime
