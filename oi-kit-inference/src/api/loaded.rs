@@ -303,7 +303,7 @@ impl<
         &mut self,
         request: GenerationRequest<'_, S::Prompt, F>,
         started: std::time::Instant,
-        draft: Option<&mut dyn super::draft_prefill::Candidate<B, S>>,
+        draft: super::draft_prefill::handoff::DraftIo<'_, B, S>,
     ) -> Result<GenerationOutput, PreparedChatError>
     where
         F: FnMut(SemanticEvent),
@@ -319,7 +319,7 @@ impl<
         generation_started: std::time::Instant,
         mode: OutputMode,
         canvas: Option<std::sync::Arc<oi_kit_inference_core::refinement::RefinementCanvas>>,
-        draft: Option<&mut dyn super::draft_prefill::Candidate<B, S>>,
+        draft: super::draft_prefill::handoff::DraftIo<'_, B, S>,
     ) -> Result<GenerationOutput, PreparedChatError>
     where
         F: FnMut(SemanticEvent),
@@ -376,12 +376,23 @@ impl<
         };
         self.start_independent_request()
             .map_err(PreparedChatError::Backend)?;
+        let super::draft_prefill::handoff::DraftIo {
+            input: draft,
+            output: mut retain,
+        } = draft;
         let cache_eligible = control_handle.is_none() || draft.is_some();
         #[cfg(feature = "tensor-capture")]
         let cache_eligible = cache_eligible
             && delivery
                 .as_ref()
                 .is_none_or(|delivery| delivery.plan.is_empty() && delivery.intervention.is_none());
+        if cache_eligible && !cancellation.is_cancelled() {
+            if let (Some(sink), PreparedChatInput::TokenIds { token_ids, .. }) =
+                (&mut retain, &input)
+            {
+                sink.start(&mut self.runtime, &config, token_ids)?;
+            }
+        }
         let (cursor, draft) = match draft {
             Some(d)
                 if cache_eligible
@@ -417,7 +428,10 @@ impl<
         let raw_decoder =
             RawTokenDecoder::with_structural_tokens(decoder, control.structural_tokens);
         let mut pipeline = CommittedTokenPipeline::new(raw_decoder, control.parser);
-        let used_cache = prompt_cache.is_some() || draft_prefix_tokens != 0 || cursor.is_some();
+        let reset_after = prompt_cache.is_some()
+            || draft_prefix_tokens != 0
+            || cursor.is_some()
+            || (retain.is_some() && !self.runtime.session().collective_draft());
         let result = (|| {
             let prompt = match input {
                 PreparedChatInput::TokenIds { mut token_ids, .. } => {
@@ -502,17 +516,24 @@ impl<
                 prompt_cache,
                 cancellation: cancellation.clone(),
             };
+            let record_tools = pipeline.tool_calls_enabled();
             let (token_ids, finish_reason) = drive_committed_generation_cancellable(
                 &mut source,
                 &mut pipeline,
                 prepared_chat.eos_token_ids(),
                 max_tokens,
                 &cancellation,
-                &mut on_event,
+                &mut |event| {
+                    if let Some(sink) = retain.as_mut().filter(|_| record_tools) {
+                        sink.event(&event);
+                    }
+                    on_event(event);
+                },
             )
             .map_err(map_committed_generation_error)?;
             let prefill_chunk_tokens = source.generator.prefill_chunk_tokens();
             let first = source.time_to_first_token;
+            let decoding = source.generator.decoding_state();
             let mut cache = source.prompt_cache.take();
             drop(source);
             if let Some(cache) = &mut cache {
@@ -526,6 +547,13 @@ impl<
                 prefill_chunk_tokens,
                 ..Default::default()
             };
+            if let Some(sink) = retain {
+                if finish_reason == FinishReason::Cancelled || cancellation.is_cancelled() {
+                    sink.cancel();
+                } else {
+                    sink.finish(&mut self.runtime, decoding, &token_ids)?;
+                }
+            }
             Ok(GenerationOutput::new(
                 token_ids,
                 finish_reason,
@@ -533,7 +561,7 @@ impl<
                 stats,
             ))
         })();
-        if used_cache {
+        if reset_after {
             let reset = self.runtime.reset().map_err(PreparedChatError::Backend);
             if result.is_ok() {
                 reset?;

@@ -1,7 +1,9 @@
 //! Caller-owned, in-process prompt prefixes. Only Send may enter the token driver.
 mod collective;
+pub(super) mod handoff;
 mod paired;
 mod prepared;
+mod tool_turn;
 use super::{
     loaded::map_controlled_generation_error,
     prompt_cache::{AttachedPromptCache, PromptCacheRun},
@@ -9,6 +11,7 @@ use super::{
     PreparedChatGenerationSettings, PreparedChatInput, PromptCacheStats,
 };
 use crate::runtime::chat::constraints::ConstraintController;
+pub use handoff::DraftHandoff;
 use oi_kit_inference_core::{
     execution_control::{ControlSupport, NativeTextStateSession},
     AutomaticPromptCacheSession, BackendFailure, ControlledTextGeneration,
@@ -17,6 +20,7 @@ use oi_kit_inference_core::{
 };
 use oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache;
 use std::{collections::VecDeque, num::NonZeroUsize, rc::Rc, time::Instant};
+pub use tool_turn::{ToolResult, ToolResultRevision, ToolTurn, ToolTurnError};
 
 /// Caller-owned prefix bound to one loaded execution. Drop to release its state.
 /// Fork explicitly through the model so that the session can admit the copy.
@@ -27,7 +31,7 @@ pub struct DraftPrefill<T> {
     tokens: Rc<Vec<u32>>,
     current: Option<Boundary<T>>,
     cursor: Option<SavedCursor<T>>,
-    interval: Option<NonZeroUsize>,
+    pub(super) interval: Option<NonZeroUsize>,
     // All boundaries belong to one lineage, ordered by increasing length.
     history: VecDeque<Boundary<T>>,
 }
@@ -95,6 +99,17 @@ impl<T> Clone for Boundary<T> {
 }
 
 impl<T> DraftPrefill<T> {
+    fn empty(session: &str, interval: Option<NonZeroUsize>) -> Self {
+        Self {
+            session: session.to_owned(),
+            tokens: Rc::default(),
+            current: None,
+            cursor: None,
+            interval,
+            history: VecDeque::new(),
+        }
+    }
+
     /// Completed decoder positions including any ordinary store hit.
     pub fn positions(&self) -> usize {
         if let Some(cursor) = &self.cursor {
@@ -532,24 +547,14 @@ impl<
 {
     /// Creates an empty draft without allocating native storage or borrowing the model.
     pub fn begin_draft(&self) -> DraftPrefill<S::NativeTextState> {
-        DraftPrefill {
-            session: self.session_identity.clone(),
-            tokens: Rc::default(),
-            current: None,
-            cursor: None,
-            interval: None,
-            history: VecDeque::new(),
-        }
+        DraftPrefill::empty(&self.session_identity, None)
     }
 
     /// Automatically retain earlier boundaries for edits and Send. The interval
     /// is in decoder positions. Each advance uses the supplied logical byte
     /// limit for the active prefix and all checkpoints together.
     pub fn begin_managed_draft(&self, interval: NonZeroUsize) -> DraftPrefill<S::NativeTextState> {
-        DraftPrefill {
-            interval: Some(interval),
-            ..self.begin_draft()
-        }
+        DraftPrefill::empty(&self.session_identity, Some(interval))
     }
 
     /// Share a completed boundary until either value needs a writable slot.
@@ -845,6 +850,18 @@ impl<
             draft.truncate_index();
         }
         result
+    }
+
+    /// Sends a complete request with a private prefix and keeps the settled
+    /// causal state for the next turn. Pass a new draft for the first turn.
+    pub fn generate_retaining_draft<F: FnMut(SemanticEvent)>(
+        &mut self,
+        request: GenerationRequest<'_, S::Prompt, F>,
+        draft: DraftPrefill<S::NativeTextState>,
+        retained_bytes: u64,
+    ) -> Result<(GenerationOutput, DraftHandoff<S::NativeTextState>), PreparedChatError> {
+        self.session()
+            .generate_retaining_draft(request, draft, retained_bytes)
     }
 
     /// Consumes an optional acceleration hint. Full ordinary Send admission,

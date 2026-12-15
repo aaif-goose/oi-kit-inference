@@ -1,5 +1,6 @@
 //! Generation over a retained target and optional drafting resources.
 
+use super::draft_prefill::handoff::{DraftIo, Transfer};
 use super::request::SourceRequest;
 use super::{
     GenerationForecast, GenerationForecastError, GenerationForecastOptions,
@@ -223,7 +224,14 @@ where
         &mut self,
         request: GenerationRequest<'_, I::Prompt, F>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
-        self.generate_inner(request, None, self.prefix_cache.clone())
+        self.generate_inner(
+            request,
+            DraftIo {
+                input: None,
+                output: None,
+            },
+            self.prefix_cache.clone(),
+        )
     }
 
     /// Sends the full request, offering a previously prepared prefix to the
@@ -241,13 +249,54 @@ where
             &self.source_identity,
             self.prefix_cache.clone(),
         );
-        self.generate_inner(request, Some(&mut draft), cache)
+        self.generate_inner(
+            request,
+            DraftIo {
+                input: Some(&mut draft),
+                output: None,
+            },
+            cache,
+        )
+    }
+
+    /// Generates with an optional prefix and returns a fresh private boundary
+    /// under the supplied logical byte limit. Pass `model.begin_draft()` or a
+    /// managed value on the first turn. Unsupported sources still generate.
+    pub fn generate_retaining_draft<F: FnMut(SemanticEvent)>(
+        &mut self,
+        request: GenerationRequest<'_, I::Prompt, F>,
+        mut draft: super::DraftPrefill<I::NativeTextState>,
+        retained_bytes: u64,
+    ) -> Result<
+        (
+            super::GenerationOutput,
+            super::DraftHandoff<I::NativeTextState>,
+        ),
+        PreparedChatError,
+    >
+    where
+        I: oi_kit_inference_core::execution_control::NativeTextStateSession<B>
+            + oi_kit_inference_core::AutomaticPromptCacheSession<B>,
+    {
+        let session = &self.model().session_identity;
+        let cache = draft.send_cache(session, &self.source_identity, self.prefix_cache.clone());
+        let mut transfer = Transfer::new(session, &draft, retained_bytes);
+        let output = self.generate_inner(
+            request,
+            DraftIo {
+                input: Some(&mut draft),
+                output: Some(&mut transfer),
+            },
+            cache,
+        )?;
+        transfer.handoff.complete(output.finish_reason());
+        Ok((output, transfer.handoff))
     }
 
     fn generate_inner<F: FnMut(SemanticEvent)>(
         &mut self,
         mut request: GenerationRequest<'_, I::Prompt, F>,
-        draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
+        draft: DraftIo<'_, B, I>,
         cache: Option<SpeculativePromptCache>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
         let started = std::time::Instant::now();
@@ -410,7 +459,7 @@ trait Source<
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         prefix_cache: Option<SpeculativePromptCache>,
-        draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
+        draft: DraftIo<'_, B, I>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError>;
 }
 impl<B, I> Source<B, I> for NoDrafting
@@ -426,7 +475,7 @@ where
         _limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         _prefix_cache: Option<SpeculativePromptCache>,
-        draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
+        draft: DraftIo<'_, B, I>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
         model.generate_request(request, started, draft)
     }
@@ -443,7 +492,7 @@ where
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         prefix_cache: Option<SpeculativePromptCache>,
-        _draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
+        _draft: DraftIo<'_, B, I>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
         model
             .generate_speculative_request(with_source(
@@ -469,7 +518,7 @@ where
         limits: Option<SpeculationOptions>,
         started: std::time::Instant,
         prefix_cache: Option<SpeculativePromptCache>,
-        draft: Option<&mut dyn super::draft_prefill::Candidate<B, I>>,
+        draft: DraftIo<'_, B, I>,
     ) -> Result<GenerationOutput<GenerationStats>, PreparedChatError> {
         match self.as_speculative_draft() {
             Some(drafting) => model
@@ -763,6 +812,41 @@ where
             self.prefix_cache.clone(),
         );
         self.control_inner(request, options, drive, Some(&mut draft), cache)
+    }
+
+    /// Drives a submitted draft explicitly and retains the terminal causal
+    /// prefix. Returning from the scope early cancels without a handoff.
+    pub fn with_controlled_retaining_draft<F, D>(
+        &mut self,
+        request: GenerationRequest<'_, I::Prompt, F>,
+        draft: super::DraftPrefill<I::NativeTextState>,
+        retained_bytes: u64,
+        options: GenerationControlOptions,
+        drive: D,
+    ) -> Result<
+        (
+            super::GenerationOutput,
+            super::DraftHandoff<I::NativeTextState>,
+        ),
+        SessionControlError,
+    >
+    where
+        I: oi_kit_inference_core::execution_control::NativeTextStateSession<B>
+            + oi_kit_inference_core::AutomaticPromptCacheSession<B>,
+        F: FnMut(SemanticEvent),
+        D: FnOnce(&mut GenerationControl<'_, '_, B, I>) -> Result<(), SessionControlError>,
+    {
+        let interval = draft.interval;
+        let mut handoff = super::DraftHandoff::new(&self.model().session_identity, interval);
+        let output = self.with_controlled_with_draft(request, draft, options, |control| {
+            drive(control)?;
+            if let Some(session) = control.ordinary() {
+                handoff = session.completed_draft(retained_bytes, interval)?;
+            }
+            Ok(())
+        })?;
+        handoff.complete(output.finish_reason());
+        Ok((output, handoff))
     }
 
     fn control_inner<F, D>(
