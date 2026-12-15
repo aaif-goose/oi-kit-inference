@@ -128,7 +128,7 @@ where
                 draft.trim_to(0);
                 draft.session.clone_from(&self.session_identity);
                 draft.current = Some(Boundary {
-                    prefix: Rc::from([]),
+                    position: 0,
                     state: Payload::Paired {
                         owner: owner.to_owned(),
                         cache,
@@ -214,14 +214,18 @@ where
             }
             draft.reserve_history(limits.retained_bytes - bytes);
             draft.session.clone_from(&self.session_identity);
-            draft.current = Some(Boundary {
-                prefix: Rc::from(&token_ids[..n]),
-                state: Payload::Paired {
-                    owner: owner.to_owned(),
-                    cache,
+            draft.install(
+                token_ids,
+                0,
+                Boundary {
+                    position: n,
+                    state: Payload::Paired {
+                        owner: owner.to_owned(),
+                        cache,
+                    },
+                    bytes,
                 },
-                bytes,
-            });
+            );
         }
         let matched = draft.positions();
         if matched >= goal {
@@ -271,14 +275,18 @@ where
                 }
                 draft.reserve_history(limits.retained_bytes - bytes);
                 draft.session.clone_from(&self.session_identity);
-                draft.current = Some(Boundary {
-                    prefix: Rc::from(&token_ids[..end]),
-                    bytes,
-                    state: Payload::Paired {
-                        owner: owner.to_owned(),
-                        cache,
+                draft.install(
+                    token_ids,
+                    matched,
+                    Boundary {
+                        position: end,
+                        bytes,
+                        state: Payload::Paired {
+                            owner: owner.to_owned(),
+                            cache,
+                        },
                     },
-                });
+                );
                 step.status = if end == goal { Ready } else { Pending };
             }
         }

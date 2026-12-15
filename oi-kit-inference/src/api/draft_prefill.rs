@@ -22,6 +22,9 @@ use std::{collections::VecDeque, num::NonZeroUsize, rc::Rc, time::Instant};
 /// Fork explicitly through the model so that the session can admit the copy.
 pub struct DraftPrefill<T> {
     session: String,
+    // Every checkpoint lies on the same prefix. Forks share this index until
+    // an edit or append diverges, independently of native slot ownership.
+    tokens: Rc<Vec<u32>>,
     current: Option<Boundary<T>>,
     cursor: Option<SavedCursor<T>>,
     interval: Option<NonZeroUsize>,
@@ -63,15 +66,22 @@ enum Payload<T> {
 }
 
 struct Boundary<T> {
-    prefix: Rc<[u32]>,
+    position: usize,
     state: Payload<T>,
     bytes: u64,
+}
+
+impl<T> Boundary<T> {
+    // The active boundary pays for the shared index. History only pays for state.
+    fn state_bytes(&self) -> u64 {
+        self.bytes - (self.position as u64) * 4
+    }
 }
 
 impl<T> Clone for Boundary<T> {
     fn clone(&self) -> Self {
         Self {
-            prefix: self.prefix.clone(),
+            position: self.position,
             state: match &self.state {
                 Payload::Native(slot) => Payload::Native(slot.clone()),
                 Payload::Paired { owner, cache } => Payload::Paired {
@@ -91,8 +101,8 @@ impl<T> DraftPrefill<T> {
             return cursor.position;
         }
         self.current.as_ref().map_or(0, |b| match &b.state {
-            Payload::Paired { cache, .. } => cache.exact_input().map_or(b.prefix.len(), |(_, n)| n),
-            _ => b.prefix.len(),
+            Payload::Paired { cache, .. } => cache.exact_input().map_or(b.position, |(_, n)| n),
+            _ => b.position,
         })
     }
     /// Logical state and prefix bytes across all retained boundaries.
@@ -101,11 +111,8 @@ impl<T> DraftPrefill<T> {
         if let Some(cursor) = &self.cursor {
             return cursor.bytes;
         }
-        self.current
-            .iter()
-            .chain(&self.history)
-            .map(|b| b.bytes)
-            .sum()
+        self.current.as_ref().map_or(0, |b| b.bytes)
+            + self.history.iter().map(Boundary::state_bytes).sum::<u64>()
     }
     /// Longest usable complete boundary in this value for the submitted IDs.
     pub fn matching_positions(&self, tokens: &[u32]) -> usize {
@@ -113,11 +120,18 @@ impl<T> DraftPrefill<T> {
     }
 
     fn matching_up_to(&self, tokens: &[u32], goal: usize) -> usize {
+        let common = self
+            .tokens
+            .iter()
+            .zip(tokens)
+            .take(goal)
+            .take_while(|(a, b)| a == b)
+            .count();
         self.current
             .iter()
             .chain(self.history.iter().rev())
-            .find(|b| b.prefix.len() <= goal && tokens.starts_with(&b.prefix))
-            .map_or(0, |b| b.prefix.len())
+            .find(|b| b.position <= common)
+            .map_or(0, |b| b.position)
     }
 
     /// Evict oldest checkpoints first, then the active prefix if necessary.
@@ -126,9 +140,10 @@ impl<T> DraftPrefill<T> {
         let mut bytes = self.retained_bytes();
         while bytes > limit {
             if let Some(old) = self.history.pop_front() {
-                bytes -= old.bytes;
+                bytes -= old.state_bytes();
             } else {
                 self.current = None;
+                self.tokens = Rc::default();
                 self.cursor = None;
                 return 0;
             }
@@ -140,7 +155,7 @@ impl<T> DraftPrefill<T> {
         let mut chunk_limit = limit;
         let mut checkpoint = false;
         if let Some(interval) = self.interval {
-            let last = self.history.back().map_or(0, |b| b.prefix.len());
+            let last = self.history.back().map_or(0, |b| b.position);
             let distance = matched - last;
             checkpoint = distance >= interval.get();
             let until_next = if checkpoint {
@@ -181,7 +196,8 @@ impl<T> DraftPrefill<T> {
                         Payload::Paired { cache, .. } => Some(cache),
                         _ => None,
                     }
-                })),
+                }))
+                .with_lineage(self.tokens.clone()),
         );
         self.trim_to(0);
         cache
@@ -192,13 +208,41 @@ impl<T> DraftPrefill<T> {
         while self.positions() > matched {
             self.current = self.history.pop_back();
         }
+        self.truncate_index();
+    }
+
+    fn truncate_index(&mut self) {
+        let n = self.current.as_ref().map_or(0, |b| b.position);
+        if n == 0 {
+            self.tokens = Rc::default();
+        } else if n < self.tokens.len() {
+            if let Some(tokens) = Rc::get_mut(&mut self.tokens) {
+                tokens.truncate(n);
+            } else {
+                self.tokens = Rc::new(self.tokens[..n].to_vec());
+            }
+        }
+    }
+
+    fn install(&mut self, tokens: &[u32], matched: usize, boundary: Boundary<T>) {
+        if matched == 0 {
+            self.tokens = Rc::new(tokens[..boundary.position].to_vec());
+        } else if boundary.position > matched {
+            let index = Rc::make_mut(&mut self.tokens);
+            index.extend_from_slice(&tokens[matched..boundary.position]);
+        }
+        self.current = Some(boundary);
     }
 
     // Reserve room for the new active slot before detaching its predecessor.
     fn reserve_history(&mut self, allowance: u64) {
-        let mut bytes: u64 = self.history.iter().map(|b| b.bytes).sum();
+        let mut bytes: u64 = self.history.iter().map(Boundary::state_bytes).sum();
         while bytes > allowance {
-            bytes -= self.history.pop_front().expect("nonempty history").bytes;
+            bytes -= self
+                .history
+                .pop_front()
+                .expect("nonempty history")
+                .state_bytes();
         }
     }
 }
@@ -353,7 +397,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B> + NativeTextStateSessi
             return None;
         };
         let retained = slot.clone();
-        let prefix = boundary.prefix.clone();
+        let prefix = self.tokens.clone();
         Some(Box::new(move |runtime, cache, cancel| {
             if cancel.is_cancelled() {
                 return Ok(());
@@ -490,6 +534,7 @@ impl<
     pub fn begin_draft(&self) -> DraftPrefill<S::NativeTextState> {
         DraftPrefill {
             session: self.session_identity.clone(),
+            tokens: Rc::default(),
             current: None,
             cursor: None,
             interval: None,
@@ -519,6 +564,7 @@ impl<
         }
         Ok(Some(DraftPrefill {
             session: draft.session.clone(),
+            tokens: draft.tokens.clone(),
             current: draft.current.clone(),
             cursor: draft.cursor.clone(),
             interval: draft.interval,
@@ -776,21 +822,27 @@ impl<
                         .push_back(draft.current.take().expect("matched draft"));
                 }
                 draft.reserve_history(limits.retained_bytes - bytes);
-                draft.current = Some(Boundary {
-                    state: Payload::Native(Rc::new(slot)),
-                    prefix: Rc::from(&token_ids[..n]),
-                    bytes,
-                });
+                draft.install(
+                    token_ids,
+                    matched,
+                    Boundary {
+                        state: Payload::Native(Rc::new(slot)),
+                        position: n,
+                        bytes,
+                    },
+                );
             }
             Ok(progress)
         })();
         if let Err(error) = self.runtime.reset() {
             draft.current = None;
+            draft.tokens = Rc::default();
             draft.history.clear();
             return Err(PreparedChatError::Backend(error));
         }
         if draft.current.is_none() {
             draft.current = draft.history.pop_back();
+            draft.truncate_index();
         }
         result
     }

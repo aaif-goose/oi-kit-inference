@@ -158,8 +158,7 @@ impl<
         })();
         self.runtime.reset().map_err(PreparedChatError::Backend)?;
         if let Some(cursor) = result? {
-            draft.current = None;
-            draft.history.clear();
+            draft.trim_to(0);
             draft.session.clone_from(&self.session_identity);
             draft.cursor = Some(cursor);
         }

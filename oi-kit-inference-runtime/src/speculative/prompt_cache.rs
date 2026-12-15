@@ -7,10 +7,46 @@ use std::{
     rc::{Rc, Weak},
 };
 
+// Submitted entries own their IDs. A managed draft already owns one exact
+// token index for all its boundaries, so private snapshots only keep a
+// fixed-size content check to guard against a misbound index.
+#[derive(Clone)]
+enum PrefixKey {
+    Submitted(Rc<[u32]>),
+    Private { positions: usize, digest: [u8; 32] },
+}
+
+impl PrefixKey {
+    fn len(&self) -> usize {
+        match self {
+            Self::Submitted(ids) => ids.len(),
+            Self::Private { positions, .. } => *positions,
+        }
+    }
+
+    fn digest(ids: &[u32]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for id in ids {
+            hash.update(id.to_le_bytes());
+        }
+        hash.finalize().into()
+    }
+
+    fn matches(&self, ids: &[u32]) -> bool {
+        match self {
+            Self::Submitted(prefix) => ids.starts_with(prefix),
+            Self::Private { positions, digest } => ids
+                .get(..*positions)
+                .is_some_and(|span| Self::digest(span) == *digest),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     exact: Option<(String, usize)>,
-    tokens: Rc<[u32]>,
+    tokens: PrefixKey,
     state: Rc<dyn Any>,
     bytes: u64,
 }
@@ -40,6 +76,7 @@ pub struct SpeculativePromptCache {
     // Private snapshots are borrowed by one operation. Only the destination
     // store receives publications, so typing cannot displace submitted history.
     hints: Vec<Entry>,
+    lineage: Option<Rc<Vec<u32>>>,
     stop_at_prefix: bool,
     exact: Option<(String, usize)>,
     selected: Rc<std::cell::Cell<usize>>,
@@ -58,6 +95,7 @@ impl SpeculativePromptCache {
                 entries: VecDeque::new(),
             })),
             hints: vec![],
+            lineage: None,
             exact: None,
             stop_at_prefix: false,
             selected: Default::default(),
@@ -80,12 +118,12 @@ impl SpeculativePromptCache {
         let (entry, charge) = store
             .entries
             .iter()
-            .filter(|e| e.tokens.len() > minimum && ids.starts_with(&e.tokens))
+            .filter(|e| e.tokens.len() > minimum && e.tokens.matches(ids))
             .filter_map(|e| {
                 Some((
                     e,
                     e.bytes
-                        .checked_add(std::mem::size_of_val(&*e.tokens) as u64)?,
+                        .checked_add((e.tokens.len() as u64).checked_mul(4)?)?,
                 ))
             })
             .filter(|(_, bytes)| *bytes <= budget)
@@ -177,6 +215,7 @@ impl SpeculativePromptCache {
         let mut result = Self {
             store: self.store.clone(),
             hints: vec![],
+            lineage: None,
             exact: None,
             stop_at_prefix: false,
             selected: Default::default(),
@@ -199,6 +238,13 @@ impl SpeculativePromptCache {
         self.store.borrow_mut().clear();
     }
 
+    /// Limits private candidates to the common prefix of a single exact
+    /// token lineage. Each selected entry also verifies its own content.
+    pub fn with_lineage(mut self, ids: Rc<Vec<u32>>) -> Self {
+        self.lineage = Some(ids);
+        self
+    }
+
     /// Tracks attribution without pinning any candidate model state.
     pub fn selection(&self) -> impl Fn() -> usize + use<> {
         let selected = self.selected.clone();
@@ -209,6 +255,7 @@ impl SpeculativePromptCache {
         Self {
             store: self.store.clone(),
             hints: selected.into_iter().cloned().collect(),
+            lineage: None,
             stop_at_prefix: self.stop_at_prefix,
             exact: self.exact.clone(),
             selected: self.selected.clone(),
@@ -257,11 +304,27 @@ impl SpeculativePromptCache {
             store.clear();
             store.session = session.to_owned();
         }
-        let hint = self
+        let common = self.lineage.as_ref().map_or(last, |prefix| {
+            prefix
+                .iter()
+                .zip(ids)
+                .take(last)
+                .take_while(|(a, b)| a == b)
+                .count()
+        });
+        let candidates = self
             .hints
             .iter()
-            .filter(|e| e.exact.is_none() && e.tokens.len() <= last && ids.starts_with(&e.tokens))
-            .max_by_key(|e| e.tokens.len());
+            .filter(|e| e.exact.is_none() && e.tokens.len() <= common);
+        let hint = if self.lineage.is_some() {
+            candidates
+                .max_by_key(|e| e.tokens.len())
+                .filter(|e| e.tokens.matches(ids))
+        } else {
+            candidates
+                .filter(|e| e.tokens.matches(ids))
+                .max_by_key(|e| e.tokens.len())
+        };
         if let Some(e) = hint {
             boundary = boundary.max(e.tokens.len());
         }
@@ -269,9 +332,7 @@ impl SpeculativePromptCache {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                e.exact.is_none() && e.tokens.len() <= last && ids.starts_with(&e.tokens)
-            })
+            .filter(|(_, e)| e.exact.is_none() && e.tokens.len() <= last && e.tokens.matches(ids))
             .max_by_key(|(_, e)| e.tokens.len())
             .map(|(i, _)| i);
         let selected =
@@ -350,7 +411,13 @@ impl<P> PrefixPrefill<P> {
         }
         let Some(bytes) = estimate
             .and_then(|n| n.checked_add(self.exact.as_ref().map_or(0, |(key, _)| key.len() as u64)))
-            .and_then(|n| n.checked_add(std::mem::size_of_val(&*self.tokens) as u64))
+            .and_then(|n| {
+                if self.cache.stop_at_prefix {
+                    Some(n)
+                } else {
+                    n.checked_add(std::mem::size_of_val(&*self.tokens) as u64)
+                }
+            })
             .and_then(|n| n.checked_add(std::mem::size_of::<Entry>() as u64))
         else {
             return Ok(());
@@ -373,7 +440,14 @@ impl<P> PrefixPrefill<P> {
         let state = Rc::new(snapshot);
         store.entries.push_back(Entry {
             exact: self.exact.clone(),
-            tokens: self.tokens.clone(),
+            tokens: if self.cache.stop_at_prefix {
+                PrefixKey::Private {
+                    positions: self.tokens.len(),
+                    digest: PrefixKey::digest(&self.tokens),
+                }
+            } else {
+                PrefixKey::Submitted(self.tokens.clone())
+            },
             state,
             bytes,
         });
