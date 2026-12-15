@@ -17,11 +17,15 @@ use oi_kit_inference_runtime::speculative::autoregressive::{
 pub trait SpeculativeBatchBackend<S: oi_kit_inference_core::TextExecutionSession<Self>>:
     SpeculativeGenerationBackend<S>
 {
-    /// Attaches whole-input state only when the semantic prepared identity matches.
-    fn bind_exact_prompt(
+    /// Binds a whole-input or verified media prefix to an intact prompt.
+    fn bind_prepared_prompt(
+        _backend: &Self,
+        _session: &str,
         _cache: &oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache,
         _prompt: &mut S::Prompt,
-    ) {
+        _media: Option<oi_kit_inference_core::backend::DraftMediaInput>,
+    ) -> Result<(), Self::Error> {
+        Ok(())
     }
 
     /// Prepares a plain prompt with reusable speculative prefix spans when supported.
@@ -83,11 +87,17 @@ where
         + From<<M as AutoregressiveMechanisms>::Error>
         + From<SpeculativeDriverError<<M as AutoregressiveMechanisms>::Error>>,
 {
-    fn bind_exact_prompt(
+    fn bind_prepared_prompt(
+        backend: &Self,
+        session: &str,
         cache: &oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache,
         prompt: &mut TextPromptFor<B>,
-    ) {
-        cache.bind_exact(prompt);
+        media: Option<oi_kit_inference_core::backend::DraftMediaInput>,
+    ) -> Result<(), Self::Error> {
+        use oi_kit_inference_core::backend::TextOperationDriver;
+        cache.bind_prepared(session, prompt, media, |tokens| {
+            <BatchSession<B, M> as TextOperationDriver<B>>::prepare_text_prompt(backend, tokens)
+        })
     }
 
     fn prepare_prefix_prompt(
@@ -225,11 +235,17 @@ impl<B> SpeculativeBatchBackend<LocalCausalSession<B>> for B
 where
     B: LocalCausalBackend,
 {
-    fn bind_exact_prompt(
+    fn bind_prepared_prompt(
+        backend: &Self,
+        session: &str,
         cache: &oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache,
         prompt: &mut TextPromptFor<B>,
-    ) {
-        cache.bind_exact(prompt);
+        media: Option<oi_kit_inference_core::backend::DraftMediaInput>,
+    ) -> Result<(), Self::Error> {
+        use oi_kit_inference_core::backend::TextOperationDriver;
+        cache.bind_prepared(session, prompt, media, |tokens| {
+            <LocalCausalSession<B> as TextOperationDriver<B>>::prepare_text_prompt(backend, tokens)
+        })
     }
 
     fn prepare_prefix_prompt(

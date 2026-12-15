@@ -68,12 +68,12 @@ impl<T> DraftHandoff<T> {
                 super::tool_turn::Assistant::from_output(model, chat, stops, output, limit)?;
         }
         if let Some(cache) = cache {
-            if let Some((saved, prefix, bytes)) = cache.take_terminal() {
+            if let Some((saved, media, prefix, bytes)) = cache.take_terminal() {
                 if bytes <= limit - self.assistant.bytes {
                     self.draft.tokens = prefix;
                     self.draft.current = Some(Boundary {
-                        media: None,
-                        position: self.draft.tokens.len(),
+                        media,
+                        position: media.map_or(0, |m| m.positions) + self.draft.tokens.len(),
                         bytes,
                         state: Payload::Paired {
                             owner: owner.to_owned(),

@@ -169,7 +169,8 @@ where
             step.status = Cancelled;
             return Ok(step);
         }
-        if !self.runtime.session().has_prompt_cache_prefix_boundaries()
+        if !(self.runtime.session().has_prompt_cache_prefix_boundaries()
+            || self.runtime.session().has_draft_cursor())
             || self.runtime.session().active_parameter_overlay().is_some()
             || self.runtime.session().generation_score_kind()
                 != oi_kit_inference_core::refinement::PredictionScoreKind::CausalConditional
@@ -181,21 +182,27 @@ where
             .validate_session(&self.session_identity)
             .map_err(PreparedChatError::Backend)?;
         let input = self.tokenize_rendered_input(input)?.into_unbound();
-        let PreparedChatInput::TokenIds {
-            prepared_chat,
-            ref token_ids,
-        } = input
-        else {
-            return Ok(step);
-        };
         self.resolve_chat_input_settings(settings, &input)?;
-        let span = draft.plan(
-            &self.session_identity,
-            Some(owner),
-            Sequence::text(token_ids),
-            limits,
-            false,
-        );
+        let media;
+        let sequence = match &input {
+            PreparedChatInput::TokenIds { token_ids, .. } => Sequence::text(token_ids),
+            PreparedChatInput::PreparedInput { prompt, .. } => {
+                let Some(prepared) = self.runtime.session().draft_media_input(prompt) else {
+                    return Ok(step);
+                };
+                media = prepared;
+                Sequence::media(&media)
+            }
+            _ => return Ok(step),
+        };
+        let span = draft.plan(&self.session_identity, Some(owner), sequence, limits, false);
+        if span.start < sequence.base() {
+            step.discarded = span.discarded;
+            return Ok(step);
+        }
+        let base = sequence.base();
+        let token_ids = sequence.ids;
+        let store = store.filter(|_| sequence.media.is_none());
         step.discarded = span.discarded;
         let goal = span.goal;
         if let Some((cache, n, bytes)) = store.and_then(|cache| {
@@ -235,10 +242,8 @@ where
             Payload::Paired { cache, .. } => Some(cache),
             _ => None,
         });
-        let Some(budget) = limits
-            .retained_bytes
-            .checked_sub((end as u64).saturating_mul(4))
-        else {
+        let index_bytes = sequence.bytes(end);
+        let Some(budget) = limits.retained_bytes.checked_sub(index_bytes) else {
             step.status = Budget;
             return Ok(step);
         };
@@ -254,7 +259,10 @@ where
         };
         let driver = self.run_paired_prefill(
             source,
-            PreparedChatInput::token_ids(prepared_chat, token_ids[matched..end].to_vec()),
+            PreparedChatInput::token_ids(
+                input.prepared_chat(),
+                token_ids[matched - base..end - base].to_vec(),
+            ),
             settings,
             cancel,
             &cache,
@@ -272,13 +280,13 @@ where
                         expected: (end - matched) as u64,
                     });
                 }
-                let bytes = bytes + (end as u64) * 4;
+                let bytes = bytes + index_bytes;
                 draft.install(
                     &self.session_identity,
                     token_ids,
                     matched,
                     Boundary {
-                        media: None,
+                        media: sequence.media,
                         position: end,
                         bytes,
                         state: Payload::Paired {

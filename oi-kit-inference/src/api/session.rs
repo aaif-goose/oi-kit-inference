@@ -186,7 +186,8 @@ impl<
             &self.source_identity,
             self.prefix_cache.clone(),
         );
-        if !model.runtime.session().has_prompt_cache_prefix_boundaries()
+        if !(model.runtime.session().has_prompt_cache_prefix_boundaries()
+            || model.runtime.session().has_draft_cursor())
             || model.runtime.session().active_parameter_overlay().is_some()
         {
             return cache;

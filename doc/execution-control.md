@@ -271,7 +271,11 @@ remaining literal IDs. Extending the same input only evaluates the text
 suffix on that state. A changed image, audio sample, video sampling policy
 or earlier text invalidates the boundary, even at identical geometry.
 An incomplete ingress cursor remains bound to its exact full input.
-A media prefix never matches an ordinary token-only lookup.
+A media prefix never matches an ordinary token-only lookup. A paired
+checkpoint retains the same media binding. Conditioned prediction also
+needs the last evaluated text token to bridge to the next suffix. A
+request ending immediately after media with no evaluated text can still
+use the exact whole-input API.
 
 Refinement canvases, unsettled mode transitions and executors without
 a compatible paired checkpoint return `Unavailable` for terminal state.
