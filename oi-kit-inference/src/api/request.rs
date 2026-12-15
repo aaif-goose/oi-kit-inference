@@ -621,7 +621,7 @@ pub(super) enum GenerationStepKind {
     Failed,
 }
 
-pub(super) struct BackendGenerationTokenSource<'a, 'delivery, B, S>
+pub(super) struct BackendGenerationTokenSource<'a, 'delivery, 'cache, B, S>
 where
     B: oi_kit_inference_core::TextGenerationBackend,
     S: oi_kit_inference_core::TextExecutionSession<B>,
@@ -633,11 +633,11 @@ where
         Option<&'delivery dyn Fn() -> Option<oi_kit_inference_core::capture::CaptureError>>,
     pub(super) generation_started: std::time::Instant,
     pub(super) time_to_first_token: Option<std::time::Duration>,
-    pub(super) prompt_cache: Option<super::prompt_cache::PromptCacheRun<'a, B, S>>,
+    pub(super) prompt_cache: Option<super::prompt_cache::PromptCacheRun<'cache, B, S>>,
     pub(super) cancellation: GenerationCancellationToken,
 }
 
-impl<B, S> CommittedTokenSource for BackendGenerationTokenSource<'_, '_, B, S>
+impl<B, S> CommittedTokenSource for BackendGenerationTokenSource<'_, '_, '_, B, S>
 where
     B: oi_kit_inference_core::TextGenerationBackend,
     S: oi_kit_inference_core::TextExecutionSession<B>,
