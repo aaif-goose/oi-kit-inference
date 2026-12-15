@@ -97,6 +97,7 @@ fn query_info(ordinal: i32) -> Result<DeviceInfo> {
         warp_size: u32::try_from(attribute(sys::hipDeviceAttributeWarpSize)?).unwrap_or(0),
         multiprocessor_count: u32::try_from(attribute(sys::hipDeviceAttributeMultiprocessorCount)?)
             .unwrap_or(0),
+        max_threads_per_multiprocessor: limit(sys::hipDeviceAttributeMaxThreadsPerMultiProcessor)?,
         limits: LaunchLimits {
             max_threads_per_block: limit(sys::hipDeviceAttributeMaxThreadsPerBlock)?,
             max_block: [
@@ -128,6 +129,8 @@ pub struct DeviceInfo {
     /// the first kernel is loaded).
     pub warp_size: u32,
     pub multiprocessor_count: u32,
+    /// Threads one multiprocessor holds at once.
+    pub max_threads_per_multiprocessor: u32,
     /// Launch limits every kernel launch is checked against.
     pub limits: LaunchLimits,
 }
