@@ -247,6 +247,16 @@ the results with `advance_tool_turn` or `advance_tool_revision`. Prepare
 the final input through `plan.model_mut().finish_tool_turn(turn, &results)`
 and send it through that plan.
 
+For a conversation or result containing media, supply
+`ToolResult<Vec<ChatPart>>` with ordered parts. Use
+`let mut revision = turn.multimodal_revision(&results)` and the same
+`revision.advance` or `plan.advance_tool_revision` operation. The revision
+keeps one materialized input until dropped. Account for those temporary
+buffers separately. Submit with `model.finish_multimodal_tool_turn(turn, &results)`.
+A changed or newly added media item requires preparing its ingress again.
+The checkpoint template and processor must accept the requested roles and
+modalities. The text-only operations remain available without media support.
+
 For multiple chunks of one update, create `let mut revision = turn.revision(&results)`
 and call `revision.advance(&mut model, settings, limits, &draft_cancel)` once
 per worker step while pending. This reuses the render and IDs. Drop the

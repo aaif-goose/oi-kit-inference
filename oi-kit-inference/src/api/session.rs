@@ -1376,13 +1376,16 @@ where
     }
 
     /// Advances one worker step of a typed tool revision with this plan's source.
-    pub fn advance_tool_revision(
+    pub fn advance_tool_revision<C, P>(
         &mut self,
-        revision: &mut super::ToolResultRevision<'_, I::NativeTextState>,
+        revision: &mut super::ToolResultRevision<'_, I::NativeTextState, C, P>,
         settings: super::PreparedChatGenerationSettings,
         mut limits: super::DraftPrefillLimits,
         cancel: &oi_kit_inference_core::GenerationCancellationToken,
-    ) -> Result<super::DraftProgress, super::ToolTurnError> {
+    ) -> Result<super::DraftProgress, super::ToolTurnError>
+    where
+        P: super::draft_prefill::tool_turn::RevisionInput<B, I, C>,
+    {
         let (input, draft) = match revision.prepare(self.model_mut(), &mut limits, cancel)? {
             std::ops::ControlFlow::Continue(parts) => parts,
             std::ops::ControlFlow::Break(step) => return Ok(step),

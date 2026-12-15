@@ -46,8 +46,8 @@ pub use forecast::*;
 mod draft;
 mod draft_prefill;
 pub use draft_prefill::{
-    DraftHandoff, DraftPrefill, DraftPrefillLimits, DraftProgress, DraftStatus, ToolResult,
-    ToolResultRevision, ToolTurn, ToolTurnError,
+    DraftHandoff, DraftPrefill, DraftPrefillLimits, DraftProgress, DraftStatus,
+    MultimodalToolRevision, ToolResult, ToolResultRevision, ToolTurn, ToolTurnError,
 };
 mod loaded;
 mod prompt_cache;

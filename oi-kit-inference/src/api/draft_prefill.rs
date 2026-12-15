@@ -3,7 +3,7 @@ pub(super) mod collective;
 pub(super) mod handoff;
 mod paired;
 mod prepared;
-mod tool_turn;
+pub(super) mod tool_turn;
 use super::{
     loaded::map_controlled_generation_error,
     prompt_cache::{AttachedPromptCache, PromptCacheRun},
@@ -21,7 +21,9 @@ use oi_kit_inference_core::{
 };
 use oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache;
 use std::{collections::VecDeque, num::NonZeroUsize, rc::Rc, time::Instant};
-pub use tool_turn::{ToolResult, ToolResultRevision, ToolTurn, ToolTurnError};
+pub use tool_turn::{
+    MultimodalToolRevision, ToolResult, ToolResultRevision, ToolTurn, ToolTurnError,
+};
 
 /// Caller-owned prefix bound to one loaded execution. Drop to release its state.
 /// Fork explicitly through the model so that the session can admit the copy.

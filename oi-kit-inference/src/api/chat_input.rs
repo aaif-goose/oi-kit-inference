@@ -233,6 +233,7 @@ impl PreparedTypedChat {
     }
 }
 
+#[derive(Clone)]
 enum Prompt<P> {
     Tokens(Vec<u32>),
     Prepared(P),
@@ -315,6 +316,22 @@ pub struct PreparedChatRequest<P> {
 }
 
 impl<P> PreparedChatRequest<P> {
+    pub(super) fn draft_input<B: TextGenerationBackend, S: TextExecutionSession<B, Prompt = P>>(
+        &self,
+        model: &LoadedModel<B, S>,
+    ) -> Result<PreparedChatInput<'_, P>, ChatInputPreparationError>
+    where
+        P: Clone,
+    {
+        if self.payload.session_identity != model.session_identity {
+            return Err(ChatInputPreparationError::SessionMismatch);
+        }
+        Ok(match self.payload.prompt.clone() {
+            Prompt::Tokens(ids) => PreparedChatInput::token_ids(&self.chat, ids),
+            Prompt::Prepared(prompt) => PreparedChatInput::prepared_input(&self.chat, prompt),
+        })
+    }
+
     /// Rendered prompt and generation semantics.
     pub fn chat(&self) -> &PreparedChat {
         &self.chat
