@@ -1747,7 +1747,14 @@ fn media_outputs(
                         "controlled text continuation differs from ordinary generation"
                     );
                 }
-                let resumed = session.generate_with_draft(request(ids), text)?;
+                let positions = ids.len() + expected.token_ids().len() - 1;
+                let (resumed, handoff) =
+                    session.generate_retaining_draft(request(ids), text, limits.retained_bytes)?;
+                ensure!(
+                    handoff.positions() == if split { positions } else { 0 },
+                    "plain text handoff retained {} positions with status {:?}",
+                    handoff.positions(), handoff.status()
+                );
                 ensure!(
                     resumed.stats().draft_prefix_tokens == if split { 4 } else { 0 }
                         && resumed.token_ids() == expected.token_ids()
