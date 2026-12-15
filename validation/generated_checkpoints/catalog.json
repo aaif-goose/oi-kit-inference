@@ -6349,6 +6349,7 @@
       "recipe": "gemma4-e2b-media-safetensors-bf16",
       "tags": [
         "draft-media",
+        "draft-attachment-replacement",
         "draft-text-edits",
         "gemma4-checkpoint",
         "image-video"
@@ -11307,6 +11308,7 @@
       "recipe": "inkling-small-media-safetensors-bf16",
       "tags": [
         "draft-media",
+        "draft-attachment-replacement",
         "draft-text-edits",
         "inkling-checkpoint",
         "image-video"
@@ -14062,6 +14064,7 @@
       "recipe": "lfm3-vl-bf16",
       "tags": [
         "draft-media",
+        "draft-attachment-replacement",
         "draft-text-edits",
         "lfm3-checkpoint",
         "lfm3-vision",
@@ -15699,6 +15702,7 @@
       "recipe": "muse-spark-media-bf16",
       "tags": [
         "draft-media",
+        "draft-attachment-replacement",
         "draft-text-edits",
         "muse-checkpoint",
         "image-video"
@@ -17387,6 +17391,7 @@
       "recipe": "qwen3-vl-bf16",
       "tags": [
         "draft-media",
+        "draft-attachment-replacement",
         "draft-text-edits",
         "qwen-checkpoint",
         "qwen-vision",
@@ -18183,6 +18188,7 @@
       "recipe": "qwen35-bf16",
       "tags": [
         "draft-media",
+        "draft-attachment-replacement",
         "draft-text-edits",
         "qwen-checkpoint",
         "qwen-vision",

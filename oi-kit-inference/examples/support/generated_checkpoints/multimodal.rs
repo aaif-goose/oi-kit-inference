@@ -1610,6 +1610,16 @@ fn media_outputs(
         .load()?;
     let side: u32 = if family == "gemma4" { 84 } else { 8 };
     let mut media = vision_inputs(side, include_video)?;
+    // Keep modality, token IDs, geometry and position count identical.
+    // Replacing only the pixel content must invalidate the first draft.
+    media.insert(
+        1,
+        ChatPart::Image(RgbImage::new(
+            vec![173; side as usize * side as usize * 3],
+            side,
+            side,
+        )?),
+    );
     #[cfg(feature = "audio")]
     if include_audio {
         use oi_kit_inference_core::Audio;
