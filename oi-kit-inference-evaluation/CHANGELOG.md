@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0
+
+Use runtime, architecture and codec 0.6 types when supplying continuation state, model fixtures or codec inputs to the evaluation drivers.
+
 ## 0.5.0
 
 Updates checkpoint validation and parity tooling. Pass runtime, architecture and codec 0.5 types to the shared execution and evaluation drivers.

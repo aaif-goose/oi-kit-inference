@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0
+
+Codec bindings and partition plans use runtime 0.6. Update the runtime dependency when supplying component definitions or implementing `ParameterUnitMechanisms`.
+
 ## 0.5.0
 
 Codec construction and execution expose runtime 0.5 and neural 0.3 types. Use matching versions for partition plans and backend implementations.

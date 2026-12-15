@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1
+
+The command line and server use the 0.6 inference and runtime libraries. Flags and defaults are unchanged.
+
 ## 0.5.0
 
 The server admits workers against per-pool memory budgets. Completion requests default to 1,024 tokens and larger requests are rejected by default. Set `serve --max-completion-tokens` to change both the default and the ceiling.
