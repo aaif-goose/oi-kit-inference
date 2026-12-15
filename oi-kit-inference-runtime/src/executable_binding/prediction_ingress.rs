@@ -60,13 +60,18 @@ where
 {
     type Input = crate::text_session_driver::PreparedTextPrompt<M::InputTensor>;
 
+    fn supports_prefix_restore() -> bool {
+        A::supports_chunked_prefill()
+    }
+
     fn prefix_spans(
         input: &mut Self::Input,
     ) -> Option<(
         Box<crate::speculative::prompt_cache::PrefixPrefill<Self::Input>>,
         PreparedInputCacheIdentity,
     )> {
-        if !A::supports_chunked_prefill() {
+        if !<Self as ReplicatedPredictionInput<A, B, S, NativeError<M>>>::supports_prefix_restore()
+        {
             return None;
         }
         Some((
@@ -136,13 +141,18 @@ where
 {
     type Input = crate::text_session_driver::PreparedTextPrompt<M::InputTensor>;
 
+    fn supports_prefix_restore() -> bool {
+        A::supports_chunked_text_prefill()
+    }
+
     fn prefix_spans(
         input: &mut Self::Input,
     ) -> Option<(
         Box<crate::speculative::prompt_cache::PrefixPrefill<Self::Input>>,
         PreparedInputCacheIdentity,
     )> {
-        if !A::supports_chunked_text_prefill() && input.speculative_prefix.as_ref()?.exact.is_none()
+        if !<Self as ReplicatedPredictionInput<A, B, S, NativeError<M>>>::supports_prefix_restore()
+            && input.speculative_prefix.as_ref()?.exact.is_none()
         {
             return None;
         }
