@@ -401,7 +401,7 @@ pub(super) fn prepare_prefix<'a, B: TextGenerationBackend, S: TextExecutionSessi
     let mut live = draft.as_mut().map_or(0, |d| d.matched(session, tokens));
     let active =
         if let Some(cache) = store.filter(|_| AttachedPromptCache::eligible(runtime, config)) {
-            if let Some(n) = cache.lookup(runtime, tokens, live, &mut stats)? {
+            if let Some(n) = cache.lookup(runtime, tokens, live, None, &mut stats)? {
                 if n > 0 {
                     live = 0;
                     stats.reused_tokens = n;
@@ -571,13 +571,7 @@ impl<
             .filter(|_| AttachedPromptCache::eligible(&self.runtime, &config));
         let previous = draft.positions();
         let (chunk_limit, checkpoint) = draft.next_chunk(matched, limits.chunk);
-        // A store hit can advance directly to the goal. Admit that worst
-        // case before importing anything. Without a lookup only one chunk can grow.
-        let additional = if matched == 0 && store.is_some() {
-            goal
-        } else {
-            chunk_limit.get().min(goal.saturating_sub(matched))
-        };
+        let additional = chunk_limit.get().min(goal.saturating_sub(matched));
         let (source, base) = if matched > 0 {
             let current = draft.current.as_ref().expect("matched draft");
             let Payload::Native(state) = &current.state else {
@@ -633,9 +627,22 @@ impl<
                             &mut self.runtime,
                             &token_ids[..goal.saturating_add(1).min(token_ids.len())],
                             0,
+                            Some(limits.retained_bytes),
                             &mut PromptCacheStats::default(),
                         )?
                         .unwrap_or(0);
+                    if progress.reused > 0 {
+                        let restored = S::estimate_native_text_state(&self.runtime, None)
+                            .map_err(backend)?
+                            .and_then(|e| {
+                                e.retained_bytes
+                                    .checked_add((progress.reused as u64).checked_mul(4)?)
+                            });
+                        if restored.is_none_or(|n| n > limits.retained_bytes) {
+                            self.runtime.reset().map_err(PreparedChatError::Backend)?;
+                            progress.reused = 0;
+                        }
+                    }
                 }
             }
             if cancel.is_cancelled() {

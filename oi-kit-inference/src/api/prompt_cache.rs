@@ -155,6 +155,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         tokens: &[u32],
         stats: &mut PromptCacheStats,
         minimum: usize,
+        draft_budget: Option<u64>,
     ) -> Result<usize, PreparedChatError> {
         let started = Instant::now();
         let Some(read) = self.store.open_longest(&mut |manifest| {
@@ -165,6 +166,19 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
                 || manifest.prefix_sha256 != prompt_cache_token_fingerprint(&tokens[..n])
             {
                 return Ok(false);
+            }
+            // Reject oversized candidates before reading any shards. The
+            // installed state is measured separately after restoration.
+            if let Some(budget) = draft_budget {
+                let payload = manifest
+                    .blocks
+                    .iter()
+                    .map(|b| b.logical_bytes)
+                    .chain(manifest.state_tensors.iter().map(|t| t.logical_bytes))
+                    .try_fold((n as u64).saturating_mul(4), u64::checked_add);
+                if payload.is_none_or(|bytes| bytes > budget) {
+                    return Ok(false);
+                }
             }
             let descriptor = self
                 .descriptor(runtime, identity.clone(), &tokens[..n])
@@ -192,6 +206,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         runtime: &mut ModelRuntime<B, S>,
         tokens: &[u32],
         minimum: usize,
+        draft_budget: Option<u64>,
         stats: &mut PromptCacheStats,
     ) -> Result<Option<usize>, PreparedChatError> {
         if !self.prefix_boundaries {
@@ -206,7 +221,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         {
             return Ok(None);
         }
-        self.restore_prefix(runtime, identity, tokens, stats, minimum)
+        self.restore_prefix(runtime, identity, tokens, stats, minimum, draft_budget)
             .map(Some)
     }
 
