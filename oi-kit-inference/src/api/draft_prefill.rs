@@ -98,7 +98,61 @@ impl<T> Clone for Boundary<T> {
     }
 }
 
+// Every incremental route matches the submitted render before scheduling work.
+// Local single-slot execution can defer eviction until growth is admitted.
+struct DraftSpan {
+    start: usize,
+    goal: usize,
+    discarded: usize,
+}
+
 impl<T> DraftPrefill<T> {
+    fn plan(
+        &mut self,
+        session: &str,
+        owner: Option<&str>,
+        ids: &[u32],
+        limits: DraftPrefillLimits,
+        defer_eviction: bool,
+    ) -> DraftSpan {
+        let previous = self.positions();
+        let goal = ids.len().saturating_sub(limits.tail.get());
+        let matched = if self.session == session && self.paired_owner() == owner {
+            self.matching_up_to(ids, goal)
+        } else {
+            0
+        };
+        if !defer_eviction || self.interval.is_some() || goal == 0 || self.cursor.is_some() {
+            self.rewind(matched);
+            self.trim_to(limits.retained_bytes);
+        }
+        DraftSpan {
+            start: matched.min(self.positions()),
+            goal,
+            discarded: previous - self.positions(),
+        }
+    }
+
+    fn install(
+        &mut self,
+        session: &str,
+        ids: &[u32],
+        matched: usize,
+        boundary: Boundary<T>,
+        checkpoint: bool,
+        limit: u64,
+    ) {
+        if checkpoint {
+            if let Some(prior) = self.current.take() {
+                self.history.push_back(prior);
+            }
+        }
+        self.reserve_history(limit - boundary.bytes);
+        self.session = session.to_owned();
+        self.cursor = None;
+        self.update_index(ids, matched, boundary);
+    }
+
     fn empty(session: &str, interval: Option<NonZeroUsize>) -> Self {
         Self {
             session: session.to_owned(),
@@ -239,7 +293,7 @@ impl<T> DraftPrefill<T> {
         }
     }
 
-    fn install(&mut self, tokens: &[u32], matched: usize, boundary: Boundary<T>) {
+    fn update_index(&mut self, tokens: &[u32], matched: usize, boundary: Boundary<T>) {
         if matched == 0 {
             self.tokens = Rc::new(tokens[..boundary.position].to_vec());
         } else if boundary.position > matched {
@@ -629,23 +683,13 @@ impl<
             }
             _ => return Ok(progress),
         };
-        let goal = token_ids.len().saturating_sub(limits.tail.get());
-        let matched = if draft.session == self.session_identity && draft.paired_owner().is_none() {
-            draft.matching_up_to(token_ids, goal)
-        } else {
-            0
-        };
         if cancel.is_cancelled() {
             progress.status = Cancelled;
             return Ok(progress);
         }
-        if draft.interval.is_some() || goal == 0 || draft.cursor.is_some() {
-            let previous = draft.positions();
-            draft.rewind(matched);
-            draft.trim_to(limits.retained_bytes);
-            progress.discarded = previous - draft.positions();
-        }
-        let matched = matched.min(draft.positions());
+        let span = draft.plan(&self.session_identity, None, token_ids, limits, true);
+        let (matched, goal) = (span.start, span.goal);
+        progress.discarded = span.discarded;
         if matched > 0 && draft.retained_bytes() > limits.retained_bytes {
             progress.status = Budget;
             return Ok(progress);
@@ -821,13 +865,8 @@ impl<
                     return Ok(progress);
                 };
                 S::exchange_native_text_state(&mut self.runtime, &mut slot).map_err(backend)?;
-                if checkpoint && n > matched {
-                    draft
-                        .history
-                        .push_back(draft.current.take().expect("matched draft"));
-                }
-                draft.reserve_history(limits.retained_bytes - bytes);
                 draft.install(
+                    &self.session_identity,
                     token_ids,
                     matched,
                     Boundary {
@@ -835,6 +874,8 @@ impl<
                         position: n,
                         bytes,
                     },
+                    checkpoint && n > matched,
+                    limits.retained_bytes,
                 );
             }
             Ok(progress)

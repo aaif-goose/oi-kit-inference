@@ -235,11 +235,36 @@ impl<T> ToolResultRevision<'_, T> {
             + NativeTextStateSession<B, NativeTextState = T>
             + AutomaticPromptCacheSession<B>,
     {
-        let idle = |status| DraftProgress {
-            status,
-            reused: 0,
-            computed: 0,
-            discarded: 0,
+        let (input, draft) = match self.prepare(model, &mut limits, cancel)? {
+            std::ops::ControlFlow::Continue(parts) => parts,
+            std::ops::ControlFlow::Break(step) => return Ok(step),
+        };
+        Ok(model.advance_draft(draft, input, settings, limits, cancel)?)
+    }
+
+    pub(in crate::api) fn prepare<B, S>(
+        &mut self,
+        model: &mut LoadedModel<B, S>,
+        limits: &mut DraftPrefillLimits,
+        cancel: &GenerationCancellationToken,
+    ) -> Result<
+        std::ops::ControlFlow<
+            DraftProgress,
+            (PreparedChatInput<'_, S::Prompt>, &mut DraftPrefill<T>),
+        >,
+        ToolTurnError,
+    >
+    where
+        B: TextGenerationBackend,
+        S: TextExecutionSession<B>,
+    {
+        let idle = |status| {
+            std::ops::ControlFlow::Break(DraftProgress {
+                status,
+                reused: 0,
+                computed: 0,
+                discarded: 0,
+            })
         };
         if cancel.is_cancelled() {
             return Ok(idle(DraftStatus::Cancelled));
@@ -262,7 +287,10 @@ impl<T> ToolResultRevision<'_, T> {
         let (prepared, ids) = self.prepared.as_ref().expect("prepared revision");
         model.validate_typed_chat(prepared)?;
         let input = PreparedChatInput::token_ids(prepared.chat(), ids.clone());
-        Ok(model.advance_draft(&mut self.turn.draft, input, settings, limits, cancel)?)
+        Ok(std::ops::ControlFlow::Continue((
+            input,
+            &mut self.turn.draft,
+        )))
     }
 }
 
