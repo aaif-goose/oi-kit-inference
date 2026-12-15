@@ -518,22 +518,44 @@ where
         cache.snapshot_estimate(self.extension.snapshot_estimate(cache.prediction()))
     }
 
-    fn export_prefix<'a>(&self, cache: &Self::TargetCache, capture: &M::Tensor, limit: u64, context: M::Context<'a>)
-       -> Result<oi_kit_inference_core::speculative::SpeculativePrefix,M::Error> {
+    fn export_prefix<'a>(
+        &self,
+        cache: &Self::TargetCache,
+        capture: &M::Tensor,
+        limit: u64,
+        context: M::Context<'a>,
+    ) -> Result<oi_kit_inference_core::speculative::SpeculativePrefix, M::Error> {
         use oi_kit_inference_core::speculative::SpeculativePrefix;
+        if !I::supports_prefix_restore() {
+            return Ok(SpeculativePrefix::Unavailable);
+        }
         // Only shifted prediction needs the last target row to bridge the suffix.
         let tail = (self.extension.prefill_sequence_len(1) == 0).then_some(capture);
-        let bytes = self.control_target_estimate(cache).and_then(|e| e.retained_bytes.checked_add(
-            match tail {Some(t) => M::control_tensor_estimate(t)?.retained_bytes, None => 0}));
-        SpeculativePrefix::capture(bytes,limit,|| {
-            let Some(copy) = self.control_target_snapshot(cache,context).map_err(N::session_error)? else {return Ok(None)};
+        let bytes = self.control_target_estimate(cache).and_then(|estimate| {
+            let row = match tail {
+                Some(tensor) => M::control_tensor_estimate(tensor)?.retained_bytes,
+                None => 0,
+            };
+            estimate.retained_bytes.checked_add(row)
+        });
+        SpeculativePrefix::capture(bytes, limit, || {
+            let Some(copy) = self.control_target_snapshot(cache, context).map_err(N::session_error)?
+            else {
+                return Ok(None);
+            };
             let row = if let Some(tensor) = tail {
-                let Some(row) = M::control_tensor_snapshot(tensor,context).map_err(N::session_error)? else {return Ok(None)};
+                let Some(row) = M::control_tensor_snapshot(tensor, context).map_err(N::session_error)?
+                else {
+                    return Ok(None);
+                };
                 Some(row)
-            } else {None};
-            Ok(Some((copy,row)))
+            } else {
+                None
+            };
+            Ok(Some((copy, row)))
         })
     }
+
     fn control_target_snapshot<'a>(
         &self,
         cache: &Self::TargetCache,

@@ -218,7 +218,13 @@ where
     /// Owned request input accepted by the public backend.
     type Input;
 
-    /// Takes spans only for plain inputs admitting independent causal chunks.
+    /// Whether a settled pair can be restored for a literal text suffix.
+    /// A whole-input score checkpoint alone does not provide this operation.
+    fn supports_prefix_restore() -> bool {
+        false
+    }
+
+    /// Takes a compatible whole-input or incremental prefill binding.
     fn prefix_spans(
         _input: &mut Self::Input,
     ) -> Option<(
