@@ -1068,6 +1068,45 @@ fn unsent_drafts_share_prefixes_and_isolate_branches() {
             .unwrap()
             .into_parts();
     draft_conformance(&mut compressed);
+    let persistent = plan
+        .clone()
+        .with_paged_state(oi_kit_inference_core::PagedStatePlan::new(4, 4 << 20, 4 << 20).unwrap())
+        .with_prompt_cache_persistence(true);
+    let (mut cached, _) =
+        LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &root.0, &persistent, None)
+            .unwrap()
+            .into_parts();
+    cached
+        .set_prompt_cache_store("fixture", Box::new(MemoryPromptCacheStore::new(4 << 20)))
+        .unwrap();
+    let chat = cached
+        .prepare_chat(ChatTemplateRequest {
+            messages: vec![serde_json::json!({"role":"user","content":"left right"})],
+            add_generation_prompt: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut draft = cached.begin_draft();
+    let step = cached
+        .advance_draft(
+            &mut draft,
+            PreparedChatInput::token_ids(&chat, vec![4; 512]),
+            PreparedChatGenerationSettings {
+                overrides: GenerationConfigOverrides {
+                    max_new_tokens: Some(4),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            DraftPrefillLimits {
+                chunk: 4.try_into().unwrap(),
+                tail: 1.try_into().unwrap(),
+                retained_bytes: 4 << 20,
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!((step.status, step.computed), (DraftStatus::Pending, 4));
     for plan in [
         plan.clone(),
         plan.with_paged_state(
