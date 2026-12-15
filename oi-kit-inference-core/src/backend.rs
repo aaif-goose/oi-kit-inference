@@ -2632,6 +2632,16 @@ pub trait AutomaticPromptCacheSession<B: TextGenerationBackend>: BackendSession<
         Ok(None)
     }
 
+    /// Materializes just one nonfinal plain-text span, preserving the
+    /// cumulative prompt identity used for later prefix publication.
+    /// Sessions returning None use the controlled prefill driver.
+    fn plain_draft_input(
+        _backend: &B,
+        _ids: &[u32],
+    ) -> Result<Option<Self::PrefillInput>, BackendFailure> {
+        Ok(None)
+    }
+
     /// Prepares an agreed nonfinal span for ordinary model prefill without a sampler.
     fn collective_draft_input(
         _backend: &B,

@@ -101,6 +101,12 @@ impl<T: Clone> From<TextPromptView<'_, T>> for PreparedTextPrompt<T> {
 }
 
 impl<T> PreparedTextPrompt<T> {
+    pub(super) fn into_plain_fragment(mut self) -> Self {
+        self.cache_identity = None;
+        self.fragment = true;
+        self
+    }
+
     /// Wraps an already admitted token tensor as a new invocation input.
     pub(crate) fn from_committed_tokens(tokens: T) -> Result<Self, BackendFailure> {
         let part = PreparedInputPart::new_with_extents(

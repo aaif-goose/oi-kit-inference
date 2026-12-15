@@ -702,32 +702,54 @@ impl<
                         Some(pending.len()),
                         progress.reused,
                     ));
-                let config = config.with_prefill_chunk_policy(PrefillChunkPolicy::Bounded(chunk));
-                let controller = ConstraintController::text(self.token_validity.clone());
-                let mut driver = ControlledTextGeneration::new(
-                    &mut self.runtime,
-                    pending.to_vec(),
-                    config,
-                    controller,
-                )
-                .map_err(map_controlled_generation_error)?;
-                driver.set_cancellation_token(cancel.clone());
-                if driver
-                    .advance_prefill()
-                    .map_err(map_controlled_generation_error)?
+                let advanced = if let Some(input) =
+                    S::plain_draft_input(self.runtime.backend(), &pending[..chunk.get()])
+                        .map_err(PreparedChatError::Backend)?
                 {
-                    driver.settle_step().map_err(backend)?;
-                    let remaining = driver.pending_prefill_tokens().ok_or_else(|| {
-                        oi_kit_inference_core::CapabilityError::Observation(
-                            "missing plain text suffix".into(),
-                        )
-                    })?;
-                    if remaining != pending.len() - chunk.get() {
-                        return Err(PreparedChatError::Alignment {
-                            actual: remaining,
-                            expected: (pending.len() - chunk.get()) as u64,
-                        });
+                    if cancel.is_cancelled() {
+                        false
+                    } else {
+                        self.runtime
+                            .prefill(input)
+                            .and_then(|submission| submission.wait())
+                            .map_err(backend)?;
+                        true
                     }
+                } else {
+                    // A nonfinal controlled step needs one additional token.
+                    let config =
+                        config.with_prefill_chunk_policy(PrefillChunkPolicy::Bounded(chunk));
+                    let controller = ConstraintController::text(self.token_validity.clone());
+                    let mut driver = ControlledTextGeneration::new(
+                        &mut self.runtime,
+                        pending[..=chunk.get()].to_vec(),
+                        config,
+                        controller,
+                    )
+                    .map_err(map_controlled_generation_error)?;
+                    driver.set_cancellation_token(cancel.clone());
+                    if driver
+                        .advance_prefill()
+                        .map_err(map_controlled_generation_error)?
+                    {
+                        driver.settle_step().map_err(backend)?;
+                        let remaining = driver.pending_prefill_tokens().ok_or_else(|| {
+                            oi_kit_inference_core::CapabilityError::Observation(
+                                "missing plain text suffix".into(),
+                            )
+                        })?;
+                        if remaining != 1 {
+                            return Err(PreparedChatError::Alignment {
+                                actual: remaining,
+                                expected: 1,
+                            });
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if advanced {
                     progress.computed = chunk.get();
                     progress.status = if progress.reused + progress.computed == goal {
                         Ready
