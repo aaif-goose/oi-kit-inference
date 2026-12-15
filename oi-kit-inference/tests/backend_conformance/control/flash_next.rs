@@ -50,12 +50,20 @@ fn model(first: Option<u32>, pieces: &[&str]) -> LoadedModel<MockBackend, MockSe
     tokenizer
         .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
         .unwrap();
+    // A one-token opener round trips exactly through historical rendering.
+    if pieces.first() == Some(&"<tool_call>") {
+        tokenizer
+            .add_tokens([AddedToken::from("<tool_call>", false)])
+            .unwrap();
+    }
+    let mut runtime = ModelRuntime::install::<MockSession>(
+        MockBackend,
+        fixture_prepared_model(Default::default()),
+    )
+    .unwrap();
+    runtime.session_mut().invocation_limit = NonZeroUsize::new(VOCABULARY as usize);
     LoadedModel::from_runtime(
-        ModelRuntime::install::<MockSession>(
-            MockBackend,
-            fixture_prepared_model(Default::default()),
-        )
-        .unwrap(),
+        runtime,
         ChatTokenizer::from_tokenizer(tokenizer),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen4Exp,
@@ -436,5 +444,211 @@ fn tool_names_restore_through_ordinary_and_controlled_speculative_visitors() {
         } else {
             expected = Some(events);
         }
+    }
+}
+
+#[test]
+fn tool_turn_handoff_checks_revisions_against_ordinary_generation() {
+    use oi_kit_inference::api::{
+        ChatInputRequest, ChatMessage, ChatPart, ChatPreparationOptions, ChatToolDefinition,
+        DraftPrefillLimits, DraftStatus, OutputMode, ToolResult, ToolTurnError,
+    };
+    let original = "goose.extension.lookup";
+    let (source, wire) = normalized_request(false, original);
+    let history = ChatInputRequest {
+        messages: vec![ChatMessage::User(vec![ChatPart::Text(
+            "Find two places near Paris.".into(),
+        )])],
+        tools: vec![ChatToolDefinition {
+            name: original.into(),
+            description: Some("Find places".into()),
+            parameters: source.tools[0]["function"]["parameters"].clone(),
+        }],
+        options: ChatPreparationOptions {
+            tool_choice: ToolChoice::Auto,
+            enable_thinking: Some(false),
+            add_generation_prompt: true,
+            ..Default::default()
+        },
+    };
+    let close = format!("\n<function={wire}>\n<parameter=query>\nParis\n</parameter>\n<parameter=limit>\n2\n</parameter>\n</function>\n</tool_call>");
+    let pieces = ["<tool_call>", close.as_str()];
+    let mut probe = model(None, &pieces);
+    let first = probe
+        .prepare_chat_text_input(history.clone())
+        .unwrap()
+        .count()
+        .model_positions;
+    let mut model = model(Some(first as u32), &pieces);
+    let chat = model.prepare_chat_text_input(history.clone()).unwrap();
+    let limits = DraftPrefillLimits {
+        chunk: 32.try_into().unwrap(),
+        tail: 4.try_into().unwrap(),
+        retained_bytes: 1 << 20,
+    };
+    let mut events = vec![];
+    let (output, ordinary) = model
+        .generate_retaining_draft(
+            GenerationRequest {
+                input: PreparedChatInput::rendered_prompt(chat.chat()),
+                settings: settings(),
+                output_mode: OutputMode::Semantic,
+                caller_stop_sequences: &[],
+                control_handle: None,
+                cancellation: Default::default(),
+                on_event: |event| events.push(event),
+            },
+            model.begin_managed_draft(limits.chunk),
+            limits.retained_bytes,
+        )
+        .unwrap();
+    assert_eq!(output.finish_reason(), FinishReason::GrammarComplete);
+    let id = events
+        .iter()
+        .find_map(|e| match e {
+            SemanticEvent::ToolCallCompleted { id, name, .. } if name == original => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let request = || GenerationRequest {
+        input: PreparedChatInput::rendered_prompt(chat.chat()),
+        settings: settings(),
+        output_mode: OutputMode::Semantic,
+        caller_stop_sequences: &[],
+        control_handle: None,
+        cancellation: Default::default(),
+        on_event: |_| {},
+    };
+    let (unchanged, denied) = model
+        .generate_retaining_draft(request(), model.begin_draft(), 0)
+        .unwrap();
+    assert_eq!(unchanged.token_ids(), output.token_ids());
+    assert_eq!(denied.status(), DraftStatus::Budget);
+    assert_eq!(denied.retained_bytes(), 0);
+    // When only history fits the tool loop can still submit a normal request.
+    let budget = ordinary.retained_bytes() - 1;
+    let (_, limited) = model
+        .generate_retaining_draft(request(), model.begin_draft(), budget)
+        .unwrap();
+    assert_eq!(limited.status(), DraftStatus::Budget);
+    assert_eq!(limited.positions(), 0);
+    assert!(limited.retained_bytes() <= budget);
+    let history_only = limited.into_tool_turn(history.clone()).unwrap();
+    assert!(history_only
+        .request(&[ToolResult {
+            tool_call_id: id.clone(),
+            content: "Done".into(),
+        }])
+        .is_ok());
+    let mut scoped = model.session();
+    let (cancelled, discarded) = scoped
+        .with_controlled_retaining_draft(
+            request(),
+            scoped.model().begin_draft(),
+            limits.retained_bytes,
+            Default::default(),
+            |control| {
+                control.step()?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(cancelled.finish_reason(), FinishReason::Cancelled);
+    assert_eq!(discarded.status(), DraftStatus::Cancelled);
+    assert!(matches!(
+        discarded.into_tool_turn(history.clone()),
+        Err(ToolTurnError::NoCompletedTurn)
+    ));
+    let (completed, controlled) = scoped
+        .with_controlled_retaining_draft(
+            request(),
+            scoped.model().begin_draft(),
+            limits.retained_bytes,
+            Default::default(),
+            |control| control.run(),
+        )
+        .unwrap();
+    assert_eq!(completed.token_ids(), output.token_ids());
+
+    for (handoff, edited) in [(ordinary, false), (controlled, true)] {
+        assert_eq!(handoff.status(), DraftStatus::Ready);
+        assert_eq!(handoff.positions(), first as usize + 1);
+        let mut turn = handoff.into_tool_turn(history.clone()).unwrap();
+        let mut results = [ToolResult {
+            tool_call_id: "stale".into(),
+            content: "Found two places. ".repeat(20),
+        }];
+        assert!(matches!(
+            turn.request(&results),
+            Err(ToolTurnError::CallMismatch { .. })
+        ));
+        results[0].tool_call_id = id.clone();
+        let cancel = oi_kit_inference_core::GenerationCancellationToken::new();
+        cancel.cancel();
+        assert_eq!(
+            model
+                .advance_tool_turn(&mut turn, &results, settings(), limits, &cancel)
+                .unwrap()
+                .status,
+            DraftStatus::Cancelled
+        );
+        let mut revision = turn.revision(&results);
+        let mut retained = first as usize + 1;
+        loop {
+            let step = revision
+                .advance(&mut model, settings(), limits, &Default::default())
+                .unwrap();
+            assert_eq!(step.reused, retained);
+            assert!(step.computed > 0 && step.computed <= limits.chunk.get());
+            retained += step.computed;
+            if step.status == DraftStatus::Ready {
+                break;
+            }
+            assert_eq!(step.status, DraftStatus::Pending);
+        }
+        drop(revision);
+        assert!(turn.retained_bytes() <= limits.retained_bytes);
+        if edited {
+            results[0].content = "Replaced.".into();
+        }
+        let plain = model
+            .prepare_chat_text_input(turn.request(&results).unwrap())
+            .unwrap();
+        let (submitted, draft) = model.finish_tool_turn(turn, &results).unwrap();
+        let mut settings = settings();
+        settings.overrides.max_new_tokens = Some(2);
+        let (submitted_chat, payload) = submitted.into_parts();
+        let submitted_input = payload.into_input(&model, &submitted_chat).unwrap();
+        let mut events = Vec::new();
+        let mut send = |input, draft| {
+            let mut observed = vec![];
+            let request = GenerationRequest {
+                input,
+                settings,
+                output_mode: OutputMode::Semantic,
+                caller_stop_sequences: &[],
+                control_handle: None,
+                cancellation: Default::default(),
+                on_event: |event| observed.push(event),
+            };
+            let output = match draft {
+                Some(draft) => model.generate_with_draft(request, draft),
+                None => model.session().generate(request),
+            }
+            .unwrap();
+            events.push(observed);
+            output
+        };
+        let expected = send(PreparedChatInput::rendered_prompt(plain.chat()), None);
+        let actual = send(submitted_input, Some(draft));
+        assert_eq!(events[0], events[1]);
+        assert_eq!(
+            actual.stats().draft_prefix_tokens,
+            if edited { 0 } else { retained }
+        );
+        assert_eq!(actual.token_ids(), expected.token_ids());
+        assert_eq!(actual.finish_reason(), expected.finish_reason());
     }
 }

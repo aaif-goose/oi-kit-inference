@@ -154,6 +154,7 @@ impl<E: std::error::Error + Send + Sync + 'static>
 
 struct Delivery {
     configuration_identity: [u8; 32],
+    handoff_eligible: bool,
     template: ObservedGenerationRecord,
     budget: TraceBudget,
     control: GenerationControlHandle,
@@ -419,6 +420,8 @@ pub struct ControlledGenerationSession<
     pipeline: CommittedTokenPipeline<PreparedChatTokenDecoder>,
     lifecycle: GenerationLifecycle,
     draft_prefix_tokens: usize,
+    // Branches change the delivery session ID but share the loaded driver.
+    model_identity: &'a str,
     prompt_cache: Option<(String, super::prompt_cache::PromptCacheRun<'a, B, S>)>,
     delivery: Delivery,
 }
@@ -1148,6 +1151,7 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
             let cursor = CommittedGenerationCursor::new(prepared.chat.eos_token_ids(), max_tokens);
             let delivery = Delivery {
                 configuration_identity,
+                handoff_eligible: false,
                 template: ObservedGenerationRecord {
                     schema_version: super::observed::GENERATION_SCHEMA_VERSION,
                     run_id: new_identity("run"),
@@ -1213,6 +1217,9 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
         #[cfg(feature = "tensor-capture")]
         let cache_eligible =
             cache_eligible && prepared.plan.is_empty() && prepared.intervention.is_none();
+        delivery.handoff_eligible = cache_eligible
+            && prepared.prompt.is_none()
+            && super::draft_prefill::handoff::eligible(&self.runtime, &config);
         let (draft_cursor, draft) = match draft {
             Some(d)
                 if cache_eligible
@@ -1313,6 +1320,7 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
             cursor,
             pipeline,
             lifecycle: GenerationLifecycle::default(),
+            model_identity: &self.session_identity,
             draft_prefix_tokens,
             prompt_cache,
             delivery,
@@ -1366,5 +1374,62 @@ impl<
         oi_kit_inference_core::BackendFailure,
     > {
         S::parameter_conversion_retention(self.driver.runtime())
+    }
+}
+
+impl<B, S> ControlledGenerationSession<'_, B, S>
+where
+    B: TextGenerationBackend,
+    S: TextExecutionSession<B> + NativeTextStateSession<B> + AutomaticPromptCacheSession<B>,
+{
+    /// Consumes a completed run and retains its evaluated causal prefix.
+    /// No sampler, grammar, observation budget or delivery state is resumed.
+    /// An unfinished run cannot produce a handoff. An optional interval
+    /// selects managed checkpoints for later result revisions.
+    pub fn into_draft(
+        mut self,
+        retained_bytes: u64,
+        interval: Option<std::num::NonZeroUsize>,
+    ) -> Result<super::DraftHandoff<S::NativeTextState>, ControlledGenerationError> {
+        self.completed_draft(retained_bytes, interval)
+    }
+
+    pub(super) fn completed_draft(
+        &mut self,
+        retained_bytes: u64,
+        interval: Option<std::num::NonZeroUsize>,
+    ) -> Result<super::DraftHandoff<S::NativeTextState>, ControlledGenerationError> {
+        use super::draft_prefill::handoff::{retain, DraftHandoff};
+        let mut handoff = DraftHandoff::new(self.model_identity, interval);
+        if self.cancellation_requested() || self.status() == GenerationStatus::Cancelled {
+            handoff.complete(FinishReason::Cancelled);
+            return Ok(handoff);
+        }
+        if self.status() != GenerationStatus::Completed {
+            return Ok(handoff);
+        }
+        if self.pipeline.tool_calls_enabled() {
+            for event in &self.delivery.semantic_prefix {
+                handoff.assistant.record(event, retained_bytes);
+            }
+        }
+        handoff.complete(self.finish_reason().expect("completed run"));
+        if self.delivery.handoff_eligible {
+            let mut boundary = self.state.boundary(&mut self.driver)?;
+            let decoding = boundary.decoding_state();
+            let (runtime, _, pending) = boundary.mechanism_parts();
+            if matches!(pending, Some(PendingTextInput::Decode(_))) {
+                retain(
+                    runtime,
+                    &mut handoff,
+                    retained_bytes,
+                    &self.delivery.prompt_token_ids,
+                    self.cursor.token_ids(),
+                    decoding,
+                    None,
+                )?;
+            }
+        }
+        Ok(handoff)
     }
 }

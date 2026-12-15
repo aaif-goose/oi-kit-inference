@@ -447,17 +447,24 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
         &self,
         prepared: PreparedTypedChat,
     ) -> Result<PreparedChatRequest<S::Prompt>, ChatInputPreparationError> {
-        self.validate_typed_chat(&prepared)?;
-        if prepared.media.is_some() {
-            return Err(ChatInputPreparationError::MediaRequiresBackend);
-        }
-        let ids = self.encode(prepared.chat.rendered_prompt(), false)?;
+        let ids = self.encode_typed_text(&prepared)?;
         let count = InputTokenCount::text(u64::try_from(ids.len()).map_err(|_| {
             CapabilityError::ArithmeticOverflow {
                 operation: "typed chat token-id length",
             }
         })?);
         Ok(self.finish_chat_input(prepared, Prompt::Tokens(ids), count))
+    }
+
+    pub(super) fn encode_typed_text(
+        &self,
+        prepared: &PreparedTypedChat,
+    ) -> Result<Vec<u32>, ChatInputPreparationError> {
+        self.validate_typed_chat(prepared)?;
+        if prepared.media.is_some() {
+            return Err(ChatInputPreparationError::MediaRequiresBackend);
+        }
+        Ok(self.encode(prepared.chat.rendered_prompt(), false)?)
     }
 
     /// Renders, encodes and counts typed text on any text backend.
@@ -469,7 +476,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> LoadedModel<B, S> {
         self.materialize_chat_text_input(prepared)
     }
 
-    fn validate_typed_chat(
+    pub(super) fn validate_typed_chat(
         &self,
         prepared: &PreparedTypedChat,
     ) -> Result<(), ChatInputPreparationError> {

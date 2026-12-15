@@ -45,7 +45,10 @@ mod forecast;
 pub use forecast::*;
 mod draft;
 mod draft_prefill;
-pub use draft_prefill::{DraftPrefill, DraftPrefillLimits, DraftProgress, DraftStatus};
+pub use draft_prefill::{
+    DraftHandoff, DraftPrefill, DraftPrefillLimits, DraftProgress, DraftStatus, ToolResult,
+    ToolResultRevision, ToolTurn, ToolTurnError,
+};
 mod loaded;
 mod prompt_cache;
 pub use oi_kit_inference_core::cache::{

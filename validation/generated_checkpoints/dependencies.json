@@ -1,6 +1,14 @@
 {
   "rules": [
     {
+      "path": "oi-kit-inference/tests/native_execution_control.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/tests/backend_conformance/control/flash_next.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/src/api/chat_input.rs",
       "all": true
     },
@@ -58,6 +66,14 @@
     },
     {
       "path": "oi-kit-inference/src/api/control.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/src/api/control/branch.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/src/api/control/snapshot.rs",
       "all": true
     },
     {

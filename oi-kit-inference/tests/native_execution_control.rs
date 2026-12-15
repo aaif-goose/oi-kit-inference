@@ -733,7 +733,30 @@ fn check_prompt_cache_contracts(root: Fixture) {
         run.resume(emit).unwrap();
         assert_eq!(run.token_ids(), expected.token_ids());
         drop(branch);
-        drop(run);
+        let child = run.into_draft(limits.retained_bytes, None).unwrap();
+        let mut follow_up = tokens.clone();
+        follow_up.extend_from_slice(expected.token_ids());
+        follow_up.push(1);
+        let reference = generate(&mut cold, follow_up.clone(), Default::default());
+        let resumed = model
+            .generate_with_draft(
+                GenerationRequest {
+                    input: PreparedChatInput::token_ids(&chat, follow_up),
+                    output_mode: OutputMode::Text,
+                    settings,
+                    caller_stop_sequences: &[],
+                    cancellation: Default::default(),
+                    control_handle: None,
+                    on_event: |_| {},
+                },
+                child.into_draft(),
+            )
+            .unwrap();
+        assert_eq!(
+            resumed.stats().draft_prefix_tokens,
+            tokens.len() + expected.token_ids().len() - 1
+        );
+        assert_eq!(resumed.token_ids(), reference.token_ids());
 
         let prepared = model.prepare_controlled_chat(&chat, settings).unwrap();
         let mut run = model
@@ -1474,7 +1497,9 @@ where
     assert_eq!(actual.stats().draft_prefix_tokens, 8);
     assert_eq!(expected.token_ids(), actual.token_ids());
     let expected = model.session().generate(request(left.clone())).unwrap();
-    let fallback = model.generate_with_draft(request(left), stale).unwrap();
+    let fallback = model
+        .generate_with_draft(request(left.clone()), stale)
+        .unwrap();
     assert_eq!(fallback.stats().draft_prefix_tokens, 0);
     assert_eq!(fallback.token_ids(), expected.token_ids());
     let prepared = model.prepare_controlled_chat(&chat, settings).unwrap();
@@ -1485,6 +1510,45 @@ where
     assert_eq!(run.draft_prefix_tokens(), 8);
     run.run(emit).unwrap();
     assert_eq!(run.token_ids(), expected.token_ids());
+    let controlled = run.into_draft(limits.retained_bytes, None).unwrap();
+    let (generated, ordinary) = model
+        .generate_retaining_draft(
+            request(left.clone()),
+            model.begin_managed_draft(limits.chunk),
+            limits.retained_bytes,
+        )
+        .unwrap();
+    assert_eq!(generated.token_ids(), expected.token_ids());
+    let mut next = left;
+    next.extend_from_slice(generated.token_ids());
+    let evaluated = next.len() - 1; // The final sample is still pending.
+    next.extend([1, 2, 1, 2, 1, 2]);
+    let baseline = model.session().generate(request(next.clone())).unwrap();
+    for handoff in [controlled, ordinary] {
+        assert_eq!(handoff.status(), DraftStatus::Ready);
+        assert_eq!(handoff.positions(), evaluated);
+        assert!(handoff.retained_bytes() <= limits.retained_bytes);
+        let mut draft = handoff.into_draft();
+        let progress = model
+            .advance_draft(
+                &mut draft,
+                request(next.clone()).input,
+                settings,
+                limits,
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(progress.reused, evaluated);
+        let actual = model
+            .generate_with_draft(request(next.clone()), draft)
+            .unwrap();
+        assert_eq!(
+            actual.stats().draft_prefix_tokens,
+            evaluated + progress.computed
+        );
+        assert_eq!(actual.token_ids(), baseline.token_ids());
+        assert_eq!(actual.finish_reason(), baseline.finish_reason());
+    }
 }
 
 #[test]

@@ -72,6 +72,7 @@ pub struct ControlledGenerationSnapshot<
     pub(super) metadata: GenerationSnapshotMetadata,
     pub(super) semantic_prefix: Vec<SemanticEvent>,
     pub(super) prompt_token_ids: std::sync::Arc<[u32]>,
+    pub(super) handoff_eligible: bool,
 }
 impl<
         B: TextSnapshotBackend<S>,
@@ -290,6 +291,7 @@ impl<
             metadata,
             semantic_prefix: self.delivery.semantic_prefix.clone(),
             prompt_token_ids: std::sync::Arc::clone(&self.delivery.prompt_token_ids),
+            handoff_eligible: self.delivery.handoff_eligible,
         };
         let max_predictions = snapshot.cursor.max_predictions();
         self.branch_growth_known = matches!(

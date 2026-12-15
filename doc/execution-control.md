@@ -214,6 +214,55 @@ unchanged text, appends, rewrites, deletions, short prompts and interrupted work
 The rewind cases submit the same edit with a single boundary and with
 automatic checkpoints.
 
+## From generation to the next turn
+
+`generate_retaining_draft(request, draft, retained_bytes)` on a loaded or
+planned model consumes a private prefix and returns the ordinary output plus
+a `DraftHandoff`. Pass an empty or managed draft on the first turn. The
+handoff inherits its checkpoint interval. Prior checkpoints belong to the
+submitted request and are released. Use `handoff.into_draft()` for an
+arbitrary next prompt, or [continue a tool turn](tool-calling.md#prefilling-tool-results)
+with the completed semantic assistant message.
+
+For explicit advancement, consume a completed `ControlledGenerationSession`
+with `into_draft(retained_bytes, interval)`. The planned model's
+`with_controlled_retaining_draft` has the same scope and cancellation rules
+as `with_controlled_with_draft`. The current branch's committed history and
+settled model state supply the handoff. No pending choice, random stream,
+grammar, parser, intervention, delivery history or budget resumes in the next
+request. The controlled path admits an independent native copy at completion
+and resets the installed state. Uninterrupted generation reserves an empty
+slot before importing the submitted prefix and exchanges it with the live
+state after terminal delivery. Budget for temporary copies, the current
+request and the previous draft separately.
+
+A causal prompt of P tokens and N committed outputs leaves P + N − 1
+evaluated positions, including any restored input. The final sampled token
+is pending, even for EOS or a grammar stop. The new render supplies the
+entire suffix from that boundary. It can supply a different terminator.
+Every adoption checks all evaluated IDs, the loaded session and its parameter
+generation, and leaves at least one position for fresh scores. An earlier
+mismatch needs an independently saved boundary or ordinary prefill. A
+matching prefix does not guarantee bit-identical floating-point execution
+across decode and batched prefill kernels.
+
+The handoff reports `Ready` for a saved boundary, `Budget` for insufficient
+logical retention, `Cancelled` for cancellation and `Unavailable` without
+an eligible completed boundary. Only `Ready` contains decoder state. A
+completed assistant message that fits can still start a tool turn with an
+empty draft. Native failures propagate. The logical charge includes saved
+state, evaluated IDs and retained assistant data. Caller-supplied history,
+temporary rendering, working memory and allocator overhead are separate.
+
+Retention requires local causal text with independently reusable chunk
+boundaries and bounded native state. Prepared media and retained cursors
+need ingress identity beyond the text IDs. Speculative sources need a
+settled paired target and predictor state. Refinement and mode transitions
+can have a different pending input or retained canvas. Partitioned state
+requires rank agreement on the exported frontier. These routes have no
+terminal handoff here. Overlays, capture and interventions also disable
+retention. Unsupported requests still follow normal generation.
+
 ## Candle local execution
 
 Candle CPU and Metal support ordinary and controlled text generation with

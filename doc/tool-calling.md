@@ -5,9 +5,10 @@ emits protocol-neutral semantic events. Applications do not need to build a
 grammar, inspect tokenizer internals, or parse a checkpoint-specific wire
 format.
 
-The sole model-level chat-rendering entry point is `LoadedModel::prepare_chat`,
-including for chats without tools. It renders the selected checkpoint template,
-validates the request, and returns the prompt and its generation metadata.
+JSON conversations use `LoadedModel::prepare_chat`. Typed text conversations use
+`LoadedModel::prepare_chat_text_input`, which also encodes and counts the prompt.
+Both paths validate the request, render the selected checkpoint template
+and return the prompt and its generation metadata.
 Applications can encode `PreparedChat::rendered_prompt()` for raw token
 generation or pass the prepared chat to `session.generate` with semantic output.
 Backend authors can use the generic `LoadedModel<B, S>` surface instead.
@@ -168,6 +169,87 @@ the selected checkpoint template. oi-kit-inference validates placeholder count a
 order, then lets the architecture processor insert its own boundary tokens and
 media tensors. Applications should not manually insert architecture media token
 IDs into rendered text.
+
+## Prefilling tool results
+
+A text application can keep the evaluated prefix of an assistant call while
+tools run. Start with a typed `ChatInputRequest` named `history`, including
+the generation marker and tool declarations. Keep the original application
+names. Use the same ordered history and schemas to maximize reuse. The
+application authorizes and executes tools after `ToolCallCompleted`. Wait
+for terminal generation before taking the handoff because more calls can
+follow the first completion.
+
+```rust,ignore
+let (chat, payload) = model.prepare_chat_text_input(history.clone())?.into_parts();
+let limits = DraftPrefillLimits {
+    retained_bytes: 128 << 20,
+    chunk: 64.try_into()?,
+    tail: 12.try_into()?,
+};
+let draft = model.begin_managed_draft(limits.chunk);
+let (output, handoff) = model.generate_retaining_draft(
+    GenerationRequest {
+        input: payload.into_input(&model, &chat)?,
+        settings,
+        output_mode: OutputMode::Semantic,
+        caller_stop_sequences: &[],
+        control_handle: None,
+        cancellation: generation_cancel,
+        on_event: handle_event,
+    },
+    draft,
+    limits.retained_bytes,
+)?;
+
+// For a completed call, use its application ID and current result text.
+let mut turn = handoff.into_tool_turn(history)?;
+let mut results = [ToolResult { tool_call_id: call_id, content: partial_text }];
+let progress = model.advance_tool_turn(
+    &mut turn, &results, settings, limits, &draft_cancel,
+)?;
+
+// Send takes priority. The final message can differ from every revision.
+results[0].content = final_text;
+let next_history = turn.request(&results)?;
+let (submitted, draft) = model.finish_tool_turn(turn, &results)?;
+let (chat, payload) = submitted.into_parts();
+let (reply, next_handoff) = model.generate_retaining_draft(
+    GenerationRequest {
+        input: payload.into_input(&model, &chat)?,
+        settings,
+        output_mode: OutputMode::Semantic,
+        caller_stop_sequences: &[],
+        control_handle: None,
+        cancellation: send_cancel,
+        on_event: handle_reply,
+    },
+    draft,
+    limits.retained_bytes,
+)?;
+```
+
+`into_tool_turn` needs a complete accepted batch and enough space for its
+assistant history. A plain answer, rejected or unfinished call, or cancelled
+generation supplies no tool turn. Keep the normal event handler and ordinary
+history path available when retention is declined. Choose the next request's
+tool choice and thinking options in the supplied history. Each revision
+replaces all result messages. Supply one result per call in call order, using
+empty text for a pending result. The facade checks IDs, restores the assistant
+text, reasoning and parsed calls, and uses ordinary typed template preparation.
+The final request must contain the application's actual authorized results.
+Under memory pressure, `turn.trim_to(0)` releases decoder state and keeps
+the assistant message. Drop the turn to release the conversation as well.
+
+For multiple chunks of one update, create `let mut revision = turn.revision(&results)`
+and call `revision.advance(&mut model, settings, limits, &draft_cancel)` once
+per worker step while pending. This reuses the render and IDs. Drop the
+revision before editing or submitting. The tail reduces wasted work at the
+end of an update. Only the exact token check on each new render establishes
+reuse. A template can change whitespace, omit reasoning or reformat arguments.
+An edited result can invalidate earlier tokenization. A miss falls back to
+an earlier checkpoint, the prompt store or full prefill. Unsent results never
+publish or produce semantic events. See [handoff limits and controlled execution](execution-control.md#from-generation-to-the-next-turn).
 
 ## Semantic events
 

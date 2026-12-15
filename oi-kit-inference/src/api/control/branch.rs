@@ -291,6 +291,9 @@ impl<
                         snapshot.cursor.clone(),
                         Delivery {
                             configuration_identity: snapshot.metadata.configuration_identity,
+                            // Removing an intervention later cannot undo its effect on the prefix.
+                            handoff_eligible: snapshot.handoff_eligible
+                                && template.intervention_plan_id.is_none(),
                             template,
                             budget: TraceBudget::new(options.trace_limits),
                             cancellation: control.cancellation().clone(),
