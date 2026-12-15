@@ -1158,10 +1158,18 @@ fn oq_weights(
     let mut tensor_index = 0;
     let mut add =
         |name: &str, shape: &[usize], bits: Option<i32>, f32_storage: bool| -> Result<()> {
-            let values = dense_values(name, shape, 64, tensor_index);
+            let mut values = dense_values(name, shape, 64, tensor_index);
             tensor_index += 1;
             if let Some(bits) = bits {
                 let (&input, output) = shape.split_last().context("missing affine input width")?;
+                if name == "lm_head" {
+                    // Give each token a distinct hidden channel in the square readout.
+                    // Adding the identity before packing separates greedy scores that
+                    // can otherwise round to the same BF16 value across prefill shapes.
+                    for (token, row) in values.chunks_exact_mut(input).enumerate() {
+                        row[token] += 1.0;
+                    }
+                }
                 let format = WeightQuantization::Affine(AffineQuantization::new(64, bits)?);
                 let geometry = format.packed_word_geometry(input)?;
                 let suffixes = [

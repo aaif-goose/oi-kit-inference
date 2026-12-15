@@ -2210,6 +2210,24 @@ pub struct DraftCursor<P> {
     pub bytes: u64,
 }
 
+/// Immutable media and preceding text within a loaded session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DraftMediaPrefix {
+    /// Digest of ordered input through the last media item.
+    pub digest: [u8; 32],
+    /// Decoder positions including any processor framing.
+    pub positions: usize,
+}
+
+/// A prepared causal input whose final text can be extended independently.
+#[derive(Clone, Debug)]
+pub struct DraftMediaInput {
+    /// Bound content and geometry before the trailing text.
+    pub prefix: DraftMediaPrefix,
+    /// Exact trailing tokens, excluding any expanded media positions.
+    pub tokens: std::sync::Arc<[u32]>,
+}
+
 /// Portable dispatch of a text session's physical operations.
 pub trait TextOperationDriver<B: TextGenerationBackend>: BackendSession<B> + Sized {
     /// Prepared input owned by this portable operation driver.
@@ -2222,6 +2240,12 @@ pub trait TextOperationDriver<B: TextGenerationBackend>: BackendSession<B> + Siz
 
     /// Complete identity for local requests whose input cursor can be retained.
     fn draft_input_identity(_prompt: &Self::Prompt) -> Option<&str> {
+        None
+    }
+
+    /// Identifies an intact media input with a literal causal text suffix.
+    /// A matching prefix permits ordinary text prefill on settled state.
+    fn draft_media_input(&self, _prompt: &Self::Prompt) -> Option<DraftMediaInput> {
         None
     }
 

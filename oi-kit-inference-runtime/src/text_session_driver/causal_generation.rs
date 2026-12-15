@@ -149,6 +149,15 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
         Some(prompt.cache_identity()?.prefix_content_fingerprint())
     }
 
+    fn draft_media_input(
+        &self,
+        prompt: &Self::Prompt,
+    ) -> Option<oi_kit_inference_core::backend::DraftMediaInput> {
+        prompt
+            .cache_identity()?
+            .media_input(self.prompt_positions::<B>(prompt)?)
+    }
+
     fn copy_draft_cursor(
         prompt: &Self::Prompt,
     ) -> Result<Option<oi_kit_inference_core::backend::DraftCursor<Self::Prompt>>, BackendFailure>

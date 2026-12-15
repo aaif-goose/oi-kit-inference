@@ -70,6 +70,11 @@ pub(super) fn scope_scalar_projections(
     NativeTensor::scope_scalar_projections(context(runtime), rows)
 }
 
+pub(super) fn scope_thread_projections(_rows: i32) -> Option<ScalarProjectionScope> {
+    // MLX scopes are bound to a specific stream owned by the loaded session.
+    None
+}
+
 pub(super) fn materialize(lease: CheckpointLease, context: &Context) -> Result<NativeTensor> {
     let weight_context = Factory::default().open_realtime_host()?;
     let materialization = MlxParameterMaterializationContext::new(weight_context.stream(), context);

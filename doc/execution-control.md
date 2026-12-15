@@ -264,8 +264,16 @@ without delivering the events again. Keep the same plan for revision and
 Send. A changed draft source or loaded model invalidates the pair.
 
 Retention requires independently reusable boundaries and bounded state.
-Prepared media and retained cursors need ingress identity beyond the text
-IDs. Refinement canvases, unsettled mode transitions and executors without
+For prepared media, the processor must preserve a literal final text
+segment. A private boundary identifies all ordered text and decoded media
+through the last media item, the number of expanded positions, and the
+remaining literal IDs. Extending the same input only evaluates the text
+suffix on that state. A changed image, audio sample, video sampling policy
+or earlier text invalidates the boundary, even at identical geometry.
+An incomplete ingress cursor remains bound to its exact full input.
+A media prefix never matches an ordinary token-only lookup.
+
+Refinement canvases, unsettled mode transitions and executors without
 a compatible paired checkpoint return `Unavailable` for terminal state.
 Partitioned speculative lanes lack a coordinated paired restore and cannot
 reuse rank-local paired prefixes.

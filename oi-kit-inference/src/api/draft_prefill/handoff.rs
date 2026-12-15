@@ -72,6 +72,7 @@ impl<T> DraftHandoff<T> {
                 if bytes <= limit - self.assistant.bytes {
                     self.draft.tokens = prefix;
                     self.draft.current = Some(Boundary {
+                        media: None,
                         position: self.draft.tokens.len(),
                         bytes,
                         state: Payload::Paired {
@@ -115,7 +116,7 @@ pub(in crate::api) trait Retain<B: TextGenerationBackend, S: TextExecutionSessio
         &mut self,
         runtime: &mut ModelRuntime<B, S>,
         config: &TextGenerationConfig,
-        ids: &[u32],
+        input: &PreparedChatInput<'_, S::Prompt>,
     ) -> Result<(), PreparedChatError>;
     fn finish(
         &mut self,
@@ -130,6 +131,8 @@ pub(in crate::api) struct Transfer<T> {
     limit: u64,
     empty: Option<T>,
     prompt: Vec<u32>,
+    media: Option<DraftMediaPrefix>,
+    started: bool,
     staging_bytes: u64,
 }
 
@@ -140,6 +143,8 @@ impl<T> Transfer<T> {
             limit,
             empty: None,
             prompt: Vec::new(),
+            media: None,
+            started: false,
             staging_bytes: 0,
         }
     }
@@ -148,22 +153,26 @@ impl<T> Transfer<T> {
 pub(in crate::api) fn eligible<B: TextGenerationBackend, S: TextExecutionSession<B>>(
     runtime: &ModelRuntime<B, S>,
     config: &TextGenerationConfig,
+    media: bool,
 ) -> bool {
     runtime.session().generation_score_kind() == PredictionScoreKind::CausalConditional
-        && if runtime.session().collective_draft() {
+        && if media {
+            score_eligible(runtime, config) && collective::eligible_config(runtime, config)
+        } else if runtime.session().collective_draft() {
             collective::eligible_config(runtime, config)
         } else {
             AttachedPromptCache::eligible(runtime, config)
         }
 }
 
-fn supported<B, S>(runtime: &ModelRuntime<B, S>) -> bool
+fn supported<B, S>(runtime: &ModelRuntime<B, S>, media: bool) -> bool
 where
     B: TextGenerationBackend,
     S: TextExecutionSession<B> + NativeTextStateSession<B> + AutomaticPromptCacheSession<B>,
 {
-    (runtime.session().collective_draft() || runtime.session().has_prompt_cache_prefix_boundaries())
-        && !runtime.session().has_draft_cursor()
+    (runtime.session().collective_draft()
+        || runtime.session().has_prompt_cache_prefix_boundaries()
+        || media && runtime.session().has_draft_cursor())
         && matches!(
             S::native_text_state_support(runtime),
             ControlSupport::Supported
@@ -195,11 +204,27 @@ where
         &mut self,
         runtime: &mut ModelRuntime<B, S>,
         config: &TextGenerationConfig,
-        ids: &[u32],
+        input: &PreparedChatInput<'_, S::Prompt>,
     ) -> Result<(), PreparedChatError> {
-        if !eligible(runtime, config) || !supported(runtime) {
+        let media;
+        let ids = match input {
+            PreparedChatInput::TokenIds { token_ids, .. } => token_ids.as_slice(),
+            PreparedChatInput::PreparedInput { prompt, .. } => {
+                let Some(input) = runtime.session().draft_media_input(prompt) else {
+                    return Ok(());
+                };
+                self.media = Some(input.prefix);
+                media = input.tokens;
+                &media
+            }
+            _ => return Ok(()),
+        };
+        if !eligible(runtime, config, self.media.is_some())
+            || !supported(runtime, self.media.is_some())
+        {
             return Ok(());
         }
+        self.started = true;
         // A collective copy is admitted by all ranks at completion. Never
         // change the order of collectives on a local budget decline.
         if runtime.session().collective_draft() {
@@ -235,12 +260,15 @@ where
         if !self.handoff.assistant.complete() {
             self.handoff.assistant = Default::default();
         }
-        if self.empty.is_some() || runtime.session().collective_draft() {
+        if self.empty.is_some() || self.started && runtime.session().collective_draft() {
             retain(
                 runtime,
                 &mut self.handoff,
                 self.limit,
-                &self.prompt,
+                Sequence {
+                    media: self.media,
+                    ids: &self.prompt,
+                },
                 generated,
                 decoding,
                 self.empty.take(),
@@ -260,7 +288,7 @@ pub(in crate::api) fn retain<B, S>(
     runtime: &mut ModelRuntime<B, S>,
     result: &mut DraftHandoff<S::NativeTextState>,
     limit: u64,
-    prompt: &[u32],
+    prompt: Sequence<'_>,
     generated: &[u32],
     decoding: DecodingState,
     empty: Option<S::NativeTextState>,
@@ -277,8 +305,8 @@ where
     };
     let available = decoding.active == DecodingMode::Autoregressive
         && decoding.acknowledgement.is_none()
-        && supported(runtime);
-    let n = prompt.len() + evaluated.len();
+        && supported(runtime, prompt.media.is_some());
+    let n = prompt.base() + prompt.ids.len() + evaluated.len();
     let local = if available {
         S::estimate_native_text_state(runtime, None).map_err(backend)
     } else {
@@ -290,17 +318,26 @@ where
         local?
     };
     let Some(cost) = estimate else { return Ok(()) };
+    let bytes = cost.retained_bytes.checked_add(prompt.bytes(n));
     let admitted = result.status != DraftStatus::Budget
-        && fits(cost.retained_bytes, n, limit - result.assistant.bytes);
+        && bytes.is_some_and(|n| n <= limit - result.assistant.bytes);
     if !collective::agree(runtime, admitted)? {
         result.status = DraftStatus::Budget;
         return Ok(());
     }
-    let prefix = [prompt, evaluated].concat();
+    let prefix = [prompt.ids, evaluated].concat();
     if collective
         && !runtime
             .session()
-            .agree_draft_span(collective::span(&prefix, prompt.len(), n, n))
+            .agree_draft_span(collective::sequence_span(
+                Sequence {
+                    media: prompt.media,
+                    ids: &prefix,
+                },
+                prompt.base() + prompt.ids.len(),
+                n,
+                n,
+            ))
             .map_err(PreparedChatError::Backend)?
     {
         return Ok(());
@@ -329,8 +366,9 @@ where
     };
     result.draft.tokens = Rc::new(prefix);
     result.draft.current = Some(Boundary {
+        media: prompt.media,
         position: n,
-        bytes: cost.retained_bytes + n as u64 * 4,
+        bytes: bytes.expect("admitted"),
         state: Payload::Native(Rc::new(state)),
     });
     result.status = DraftStatus::Ready;

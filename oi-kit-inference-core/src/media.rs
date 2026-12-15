@@ -375,10 +375,33 @@ impl TokenizedMultimodalRequest {
 
     /// Derives a stable digest of the exact ordered tokens and decoded media.
     pub fn semantic_content_fingerprint(&self) -> String {
+        let bytes = Self::digest(&self.segments);
+        let mut encoded = String::with_capacity(71);
+        encoded.push_str("sha256:");
+        for byte in bytes {
+            use std::fmt::Write as _;
+            write!(&mut encoded, "{byte:02x}").expect("writing to a string cannot fail");
+        }
+        encoded
+    }
+
+    /// Identifies everything through the last media item, independently of
+    /// edits to the final text. Processors must separately guarantee that
+    /// this text maps directly to trailing causal decoder positions.
+    pub fn media_prefix_and_text(&self) -> ([u8; 32], &[u32]) {
+        match self.segments.split_last() {
+            Some((TokenizedMultimodalSegment::TokenIds(ids), prefix)) => {
+                (Self::digest(prefix), ids)
+            }
+            _ => (Self::digest(&self.segments), &[]),
+        }
+    }
+
+    fn digest(segments: &[TokenizedMultimodalSegment]) -> [u8; 32] {
         let mut digest = Sha256::new();
         digest.update(b"oi-kit-inference-tokenized-multimodal-input-v1\0");
-        digest.update((self.segments.len() as u64).to_le_bytes());
-        for segment in &self.segments {
+        digest.update((segments.len() as u64).to_le_bytes());
+        for segment in segments {
             match segment {
                 TokenizedMultimodalSegment::TokenIds(tokens) => {
                     digest.update([0]);
@@ -390,14 +413,7 @@ impl TokenizedMultimodalRequest {
                 TokenizedMultimodalSegment::Media(media) => hash_media(&mut digest, media),
             }
         }
-        let bytes = digest.finalize();
-        let mut encoded = String::with_capacity(71);
-        encoded.push_str("sha256:");
-        for byte in bytes {
-            use std::fmt::Write as _;
-            write!(&mut encoded, "{byte:02x}").expect("writing to a string cannot fail");
-        }
-        encoded
+        digest.finalize().into()
     }
 }
 

@@ -387,16 +387,16 @@ impl<
                 .as_ref()
                 .is_none_or(|delivery| delivery.plan.is_empty() && delivery.intervention.is_none());
         if cache_eligible && !cancellation.is_cancelled() {
-            if let (Some(sink), PreparedChatInput::TokenIds { token_ids, .. }) =
-                (&mut retain, &input)
-            {
-                sink.start(&mut self.runtime, &config, token_ids)?;
+            if let Some(sink) = &mut retain {
+                sink.start(&mut self.runtime, &config, &input)?;
             }
         }
         let (cursor, draft) = match draft {
             Some(d)
                 if cache_eligible
-                    && d.cursor_eligible(&self.runtime, &self.session_identity, &config) =>
+                    && (d.cursor_eligible(&self.runtime, &self.session_identity, &config)
+                        || self.runtime.session().collective_draft()
+                            && matches!(input, PreparedChatInput::PreparedInput { .. })) =>
             {
                 (Some(d), None)
             }
