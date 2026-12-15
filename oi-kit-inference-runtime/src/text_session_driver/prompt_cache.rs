@@ -152,6 +152,14 @@ where
         }))
     }
 
+    fn plain_draft_input(
+        backend: &B,
+        ids: &[u32],
+    ) -> Result<Option<Self::PrefillInput>, BackendFailure> {
+        Self::collective_draft_input(backend, ids.to_vec())
+            .map(|input| input.map(PreparedTextPrompt::into_plain_fragment))
+    }
+
     fn collective_draft_input(
         backend: &B,
         ids: Vec<u32>,
