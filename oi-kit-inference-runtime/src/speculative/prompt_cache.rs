@@ -287,7 +287,16 @@ impl SpeculativePromptCache {
         } else {
             (0, None)
         };
-        boundary = boundary.max(offset);
+        // A private hint without a publication destination needs only the
+        // restored state and one suffix. A miss runs the intact submission.
+        if !self.stop_at_prefix && store.budget == 0 {
+            if offset == 0 {
+                return Ok(None);
+            }
+            boundary = offset;
+        } else {
+            boundary = boundary.max(offset);
+        }
         let generation = Rc::downgrade(&store.generation);
         drop(store);
         Ok(Some(PrefixPrefill {

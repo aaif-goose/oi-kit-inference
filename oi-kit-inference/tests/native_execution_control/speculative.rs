@@ -830,6 +830,20 @@ macro_rules! check_paired_draft {
             .fork_draft(&prefix, limits.retained_bytes)
             .unwrap()
             .unwrap();
+        let stale = $planned
+            .model()
+            .fork_draft(&prefix, limits.retained_bytes)
+            .unwrap()
+            .unwrap();
+        let changed = || GenerationRequest {
+            input: PreparedChatInput::token_ids(&$chat, vec![7, 4, 2, 7, 5, 8, 1, 6, 9]),
+            ..request()
+        };
+        let expected = $planned.generate(changed()).unwrap();
+        let miss = $planned.generate_with_draft(changed(), stale).unwrap();
+        assert_eq!(miss.stats().cached_prompt_tokens(), 0);
+        assert_eq!(miss.token_ids(), expected.token_ids());
+        assert_eq!(miss.finish_reason(), expected.finish_reason());
         let actual = $planned.generate_with_draft(request(), prefix).unwrap();
         let controlled = $planned
             .with_controlled_with_draft(request(), fork, Default::default(), |control| {
