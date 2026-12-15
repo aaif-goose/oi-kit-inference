@@ -382,12 +382,45 @@ fn paged_fork_worker() {
     }
 }
 
+#[test]
+#[ignore = "opens MLX Ring ranks on loopback"]
+fn tool_history_admission_agrees_across_ranks() {
+    let source = tool_fixture();
+    workers::run(
+        "paged_ring::tool_history_worker",
+        Duration::from_secs(90),
+        |command, _| {
+            command.env(ARTIFACT, &source.0);
+        },
+    );
+}
+
+#[test]
+fn tool_history_worker() {
+    let Some(path) = std::env::var_os(ARTIFACT) else {
+        return;
+    };
+    let rank = std::env::var("MLX_RANK").unwrap().parse().unwrap();
+    let topology = ParallelTopology::new(1, 2, 1, 1).unwrap();
+    let parallel = parallel_request_with_limit(topology, rank, 1024);
+    let factory = MlxBackendFactory::default().with_world_backend("ring".parse().unwrap());
+    check_required_tool_events(Path::new(&path), &factory, Some(parallel));
+}
+
 fn parallel_request(topology: ParallelTopology, rank: usize) -> ParallelLoadRequest {
+    parallel_request_with_limit(topology, rank, 32)
+}
+
+fn parallel_request_with_limit(
+    topology: ParallelTopology,
+    rank: usize,
+    limit: i32,
+) -> ParallelLoadRequest {
     ParallelLoadRequest::new(
         ParallelRankTopology::new(topology, rank).unwrap(),
         PipelineWireContract::new(PipelineActivationDtype::Float32),
         1,
-        32,
+        limit,
         CommunicationCompletionPolicy::new(
             Duration::from_secs(20),
             CompletionCancellationMode::QuarantineUntilComplete,

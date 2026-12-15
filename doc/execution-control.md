@@ -290,9 +290,11 @@ prompt store remains local and does not participate in rank selection.
 For partitioned text, all ranks opt in together, including when a local
 budget is zero. Each rank captures its own state after agreeing on the
 evaluated prefix and retention admission. A single budget decline leaves all
-ranks with an empty draft. Use the same tool operations in order on all ranks.
-Rendering errors and cancellation are coordinated before entering prefill. Overlays, capture and interventions also disable
-retention. Unsupported requests still follow normal generation.
+ranks with an empty draft. Assistant history is admitted separately. If it
+does not fit on every rank, every participant receives `NoCompletedTurn`
+from `into_tool_turn`. Use the same tool operations in order on all ranks.
+Rendering errors and cancellation are coordinated before entering prefill.
+Overlays, capture and interventions also disable retention. Unsupported requests still follow normal generation.
 
 ## Candle local execution
 
