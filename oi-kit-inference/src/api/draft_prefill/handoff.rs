@@ -42,6 +42,18 @@ impl<T> DraftHandoff<T> {
         }
     }
 
+    // A turn is useful only when every rank can construct its next revision.
+    // A decoder budget decline alone can still leave the transcript available.
+    pub(in crate::api) fn settle_assistant<B: TextGenerationBackend, S: TextExecutionSession<B>>(
+        &mut self,
+        runtime: &ModelRuntime<B, S>,
+    ) -> Result<(), PreparedChatError> {
+        if !collective::agree(runtime, self.assistant.complete())? {
+            self.assistant = Default::default();
+        }
+        Ok(())
+    }
+
     pub(in crate::api) fn finish_paired<B, S>(
         &mut self,
         model: &LoadedModel<B, S>,
@@ -63,10 +75,17 @@ impl<T> DraftHandoff<T> {
         }
         // Controlled speculation may have exchanged or restored a branch.
         // Parse just the final canonical IDs without callback delivery or model work.
-        if mode == crate::api::OutputMode::Semantic && limit > 0 {
-            self.assistant =
-                super::tool_turn::Assistant::from_output(model, chat, stops, output, limit)?;
-        }
+        let assistant = if mode == crate::api::OutputMode::Semantic && limit > 0 {
+            super::tool_turn::Assistant::from_output(model, chat, stops, output, limit)
+        } else {
+            Ok(Default::default())
+        };
+        self.assistant = model.runtime.finish_text_preparation(
+            oi_kit_inference_core::run_preparation::TextPreparationStage::Delivery,
+            assistant,
+            PreparedChatError::Backend,
+        )?;
+        self.settle_assistant(&model.runtime)?;
         let saved = cache.and_then(SpeculativePromptCache::take_terminal);
         let budget = !cache.is_some_and(SpeculativePromptCache::terminal_over_budget)
             && saved
@@ -278,9 +297,7 @@ where
         decoding: DecodingState,
         generated: &[u32],
     ) -> Result<(), PreparedChatError> {
-        if !self.handoff.assistant.complete() {
-            self.handoff.assistant = Default::default();
-        }
+        self.handoff.settle_assistant(runtime)?;
         if self.empty.is_some()
             || runtime.session().collective_draft() && collective::agree(runtime, self.started)?
         {

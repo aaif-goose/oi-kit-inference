@@ -1554,6 +1554,10 @@ where
 #[test]
 #[cfg_attr(feature = "metal", ignore = "requires Metal initialization")]
 fn unsent_drafts_preserve_required_tool_events() {
+    check_required_tool_events(&tool_fixture().0, &MlxBackendFactory::default(), None);
+}
+
+fn tool_fixture() -> Fixture {
     let root = fixture(false);
     // Byte-level tokens let the constraint engine complete any legal
     // fragment of the tool grammar, including the envelope and JSON keys.
@@ -1587,13 +1591,27 @@ fn unsent_drafts_preserve_required_tool_events() {
     let resolved =
         oi_kit_inference_architectures::configuration::resolve_model_config(&config).unwrap();
     write_tensor_plan(&root.0, resolved.architecture.checkpoint());
+    root
+}
+
+fn check_required_tool_events(
+    root: &Path,
+    factory: &MlxBackendFactory,
+    parallel: Option<oi_kit_inference_runtime::ParallelLoadRequest>,
+) {
     let plan = ExecutionPlan::fully_resident(
         oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap(),
     );
-    let (mut model, _) =
-        LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &root.0, &plan, None)
-            .unwrap()
-            .into_parts();
+    let plan = match &parallel {
+        Some(request) => plan.with_topology(request.rank().topology()),
+        None => plan,
+    };
+    let rank = parallel
+        .as_ref()
+        .map(|request| request.rank().global_rank());
+    let (mut model, _) = LoadedModel::load_execution_plan(factory, root, &plan, parallel)
+        .unwrap()
+        .into_parts();
     let chat = model
         .prepare_chat(ChatTemplateRequest {
             messages: vec![serde_json::json!({"role":"user", "content":"Call lookup."})],
@@ -1685,6 +1703,24 @@ fn unsent_drafts_preserve_required_tool_events() {
             1
         );
         let result = (run.token_ids().to_vec(), run.finish_reason(), events);
+        // Only one rank is short on space. First reject the whole transcript,
+        // then allow history without a decoder checkpoint on every rank.
+        let history_fits = rank.is_none() || baseline.is_some();
+        let budget = match rank {
+            Some(0) if !history_fits => 0,
+            Some(0) => 4096,
+            _ => 4 << 20,
+        };
+        let handoff = run.into_draft(budget, None).unwrap();
+        if rank.is_some() {
+            assert_eq!(handoff.positions(), 0);
+        }
+        let turn = handoff.into_tool_turn(Default::default());
+        if history_fits {
+            assert!(!turn.unwrap().history().messages.is_empty());
+        } else {
+            assert!(matches!(turn, Err(ToolTurnError::NoCompletedTurn)));
+        }
         if let Some(expected) = &baseline {
             assert_eq!(expected, &result)
         } else {

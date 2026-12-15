@@ -1435,7 +1435,7 @@ where
                 handoff.assistant.record(event, retained_bytes);
             }
         }
-        handoff.complete(self.finish_reason().expect("completed run"));
+        handoff.settle_assistant(self.driver.runtime())?;
         if super::draft_prefill::collective::agree(
             self.driver.runtime(),
             self.delivery.handoff_eligible,
