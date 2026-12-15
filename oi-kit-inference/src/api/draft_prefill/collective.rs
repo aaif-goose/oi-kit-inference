@@ -4,6 +4,22 @@ use super::*;
 use oi_kit_inference_core::run_preparation::TextPreparationStage::Request;
 use sha2::{Digest, Sha256};
 
+pub(in crate::api) fn agree<B: TextGenerationBackend, S: TextExecutionSession<B>>(
+    runtime: &ModelRuntime<B, S>,
+    ready: bool,
+) -> Result<bool, PreparedChatError> {
+    if !runtime.session().collective_draft() {
+        return Ok(ready);
+    }
+    Ok(runtime
+        .finish_text_preparation_cancellable(
+            Request,
+            Ok(ready.then_some(())),
+            PreparedChatError::Backend,
+        )?
+        .is_some())
+}
+
 pub(super) fn span(tokens: &[u32], start: usize, end: usize, goal: usize) -> [u8; 32] {
     let mut digest = Sha256::new();
     for n in [start, end, goal] {
@@ -26,7 +42,14 @@ pub(super) fn eligible<B: TextGenerationBackend, S: TextExecutionSession<B>>(
         .session()
         .prefill_invocation_limit()
         .is_none_or(|n| positions <= n.get())
-        && config.sampling().max_new_tokens != Some(0)
+        && eligible_config(runtime, config)
+}
+
+pub(super) fn eligible_config<B: TextGenerationBackend, S: TextExecutionSession<B>>(
+    runtime: &ModelRuntime<B, S>,
+    config: &TextGenerationConfig,
+) -> bool {
+    config.sampling().max_new_tokens != Some(0)
         && config.refinement_canvas().is_none()
         && config.prefill_chunk_policy() != PrefillChunkPolicy::Unchunked
         && runtime.session().active_parameter_overlay().is_none()
@@ -52,14 +75,7 @@ impl<
             computed: 0,
             discarded: 0,
         };
-        let vote = |ok: bool| {
-            self.runtime.finish_text_preparation_cancellable(
-                Request,
-                Ok(ok.then_some(())),
-                PreparedChatError::Backend,
-            )
-        };
-        if vote(!cancel.is_cancelled())?.is_none() {
+        if !agree(&self.runtime, !cancel.is_cancelled())? {
             return Ok(step);
         }
         step.status = Unavailable;

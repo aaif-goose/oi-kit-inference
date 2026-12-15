@@ -254,13 +254,16 @@ empty draft. Native failures propagate. The logical charge includes saved
 state, evaluated IDs and retained assistant data. Caller-supplied history,
 temporary rendering, working memory and allocator overhead are separate.
 
-Retention requires local causal text with independently reusable chunk
+Retention requires causal text with independently reusable chunk
 boundaries and bounded native state. Prepared media and retained cursors
 need ingress identity beyond the text IDs. Speculative sources need a
 settled paired target and predictor state. Refinement and mode transitions
-can have a different pending input or retained canvas. Partitioned state
-requires rank agreement on the exported frontier. These routes have no
-terminal handoff here. Overlays, capture and interventions also disable
+can have a different pending input or retained canvas. These routes have no terminal handoff here.
+For partitioned text, all ranks opt in together, including when a local
+budget is zero. Each rank captures its own state after agreeing on the
+evaluated prefix and retention admission. A single budget decline leaves all
+ranks with an empty draft. Use the same tool operations in order on all ranks.
+Rendering errors and cancellation are coordinated before entering prefill. Overlays, capture and interventions also disable
 retention. Unsupported requests still follow normal generation.
 
 ## Candle local execution

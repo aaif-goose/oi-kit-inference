@@ -548,7 +548,10 @@ impl<
                 ..Default::default()
             };
             if let Some(sink) = retain {
-                if finish_reason == FinishReason::Cancelled || cancellation.is_cancelled() {
+                if !super::draft_prefill::collective::agree(
+                    &self.runtime,
+                    finish_reason != FinishReason::Cancelled && !cancellation.is_cancelled(),
+                )? {
                     sink.cancel();
                 } else {
                     sink.finish(&mut self.runtime, decoding, &token_ids)?;
