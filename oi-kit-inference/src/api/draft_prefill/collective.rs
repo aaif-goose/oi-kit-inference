@@ -18,8 +18,15 @@ pub(super) fn span(tokens: &[u32], start: usize, end: usize, goal: usize) -> [u8
 pub(super) fn eligible<B: TextGenerationBackend, S: TextExecutionSession<B>>(
     runtime: &ModelRuntime<B, S>,
     config: &TextGenerationConfig,
+    positions: usize,
 ) -> bool {
-    config.sampling().max_new_tokens != Some(0)
+    // A partitioned decoder admits the complete request as one invocation.
+    // Leave oversized submissions intact for the ordinary driver to reject.
+    runtime
+        .session()
+        .prefill_invocation_limit()
+        .is_none_or(|n| positions <= n.get())
+        && config.sampling().max_new_tokens != Some(0)
         && config.refinement_canvas().is_none()
         && config.prefill_chunk_policy() != PrefillChunkPolicy::Unchunked
         && runtime.session().active_parameter_overlay().is_none()
@@ -62,7 +69,10 @@ impl<
                 .map_err(PreparedChatError::Backend)?;
             let input = self.tokenize_rendered_input(input)?.into_unbound();
             let (config, _) = self.resolve_chat_input_settings(settings, &input)?;
-            if !eligible(&self.runtime, &config)
+            let PreparedChatInput::TokenIds { token_ids, .. } = input else {
+                return Ok(None);
+            };
+            if !eligible(&self.runtime, &config, token_ids.len())
                 || !matches!(
                     S::native_text_state_support(&self.runtime),
                     ControlSupport::Supported
@@ -70,9 +80,6 @@ impl<
             {
                 return Ok(None);
             }
-            let PreparedChatInput::TokenIds { token_ids, .. } = input else {
-                return Ok(None);
-            };
             let limit = match config.prefill_chunk_policy() {
                 PrefillChunkPolicy::Bounded(n) => n.min(limits.chunk),
                 _ => limits.chunk,
