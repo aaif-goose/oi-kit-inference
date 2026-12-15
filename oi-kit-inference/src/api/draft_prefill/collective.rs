@@ -213,11 +213,15 @@ impl<
             }
             draft.reserve_history(limits.retained_bytes - bytes);
             draft.session.clone_from(&self.session_identity);
-            draft.current = Some(Boundary {
-                prefix: Rc::from(&ids[..end]),
-                state: Payload::Native(Rc::new(slot)),
-                bytes,
-            });
+            draft.install(
+                &ids,
+                start,
+                Boundary {
+                    position: end,
+                    state: Payload::Native(Rc::new(slot)),
+                    bytes,
+                },
+            );
             step.status = if end == goal { Ready } else { Pending };
             Ok(step)
         })();

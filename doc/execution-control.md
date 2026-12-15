@@ -83,7 +83,8 @@ that preserves the first 75 token IDs resumes at 64. The next call recomputes
 from there. The interval trades extra state and smaller advances for less
 recomputation. Managed checkpoints and the current prefix share one
 `DraftPrefillLimits::retained_bytes` allowance. Older checkpoints are evicted
-first to make room for growth. Call `draft.trim_to(bytes)` to shrink the
+first to make room for growth. Checkpoints record offsets into one exact
+token sequence. Forks share that sequence until a branch changes it. Call `draft.trim_to(bytes)` to shrink the
 allowance immediately, including while idle. Pass the reduced limit on later
 advances. Zero releases every boundary.
 
