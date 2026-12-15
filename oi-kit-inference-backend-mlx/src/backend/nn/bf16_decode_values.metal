@@ -9,7 +9,9 @@ uint positions = v_shape[2];
 uint lane = thread_position_in_threadgroup.x;
 uint chain = lane / 8;
 uint column = threadgroup_position_in_grid.y * 8 + lane % 8;
-size_t base = batch * v_strides[0] + kv_head * v_strides[1] + column * v_strides[3];
+// Keep all four chains active for the shuffles in a partial channel group.
+uint source = WIDTH % 8 == 0 ? column : min(column, uint(WIDTH - 1));
+size_t base = batch * v_strides[0] + kv_head * v_strides[1] + source * v_strides[3];
 auto probability = probs + size_t(batch) * probs_strides[0] + (bank % heads) * probs_strides[1];
 size_t step = probs_strides[3];
 uint end = positions & ~3u;
@@ -24,5 +26,5 @@ if (chain == 0) {
 float b = simd_shuffle_down(sum, 8);
 float c = simd_shuffle_down(sum, 16);
 float d = simd_shuffle_down(sum, 24);
-if (chain == 0)
+if (chain == 0 && (WIDTH % 8 == 0 || column < WIDTH))
     output[size_t(bank) * WIDTH + column] = bfloat16_t(((sum + b) + c) + d);

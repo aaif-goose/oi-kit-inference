@@ -1,24 +1,29 @@
-// Adjacent lanes read adjacent value channels. Each lane keeps the four
-// ordered FP32 chains for one output and rounds once after merging them.
+// Adjacent lanes read adjacent value channels. Context and query lengths come
+// from the views so the same pipeline handles growing caches and tile tails.
+#pragma clang fp reassociate(off)
 uint column = thread_position_in_grid.x;
 uint row = thread_position_in_grid.y;
 uint head = thread_position_in_grid.z;
-uint bank = (head / HEADS) * KV_HEADS + (head % HEADS) / REPEATS;
-size_t values_base = size_t(bank) * WIDTH * OUTPUTS + column;
-size_t input_base = (size_t(head) * ROWS + row) * WIDTH;
-constexpr uint full = (WIDTH / 4) * 4;
+uint positions = input_shape[3];
+size_t row_index = size_t(head) * input_shape[2] + row;
+size_t input_base = row_index * positions;
+size_t values_base = size_t(head / REPEATS) * positions * OUTPUTS + column;
+uint full = SEQUENTIAL ? 0u : (positions & ~3u);
 float4 sum = 0.0f;
+
+#pragma clang loop unroll_count(4)
 for (uint i = 0; i < full; i += 4) {
-    float4 p = float4(float(input[input_base + i]), float(input[input_base + i + 1]),
-                      float(input[input_base + i + 2]), float(input[input_base + i + 3]));
-    size_t offset = values_base + size_t(i) * OUTPUTS;
-    float4 v = float4(float(values[offset]), float(values[offset + OUTPUTS]),
-                      float(values[offset + 2 * OUTPUTS]), float(values[offset + 3 * OUTPUTS]));
+    size_t vi = values_base + size_t(i) * OUTPUTS;
+    size_t pi = input_base + i;
+    float4 v = float4(float(values[vi]), float(values[vi + OUTPUTS]),
+                      float(values[vi + 2 * OUTPUTS]), float(values[vi + 3 * OUTPUTS]));
+    float4 p = float4(float(input[pi]), float(input[pi + 1]),
+                      float(input[pi + 2]), float(input[pi + 3]));
     sum += p * v;
 }
-// The scalar column product appends the incomplete quartet to its first chain.
-for (uint i = full; i < WIDTH; ++i) {
+// The incomplete quartet belongs to chain zero. Tiny products accumulate
+// the entire dot sequentially in this chain.
+for (uint i = full; i < positions; ++i)
     sum.x += float(input[input_base + i]) * float(values[values_base + size_t(i) * OUTPUTS]);
-}
-output[(size_t(head) * ROWS + row) * OUTPUTS + column] =
-    bfloat16_t(((sum.x + sum.y) + sum.z) + sum.w);
+output[row_index * OUTPUTS + column] =
+    bfloat16_t(SEQUENTIAL ? sum.x : ((sum.x + sum.y) + sum.z) + sum.w);

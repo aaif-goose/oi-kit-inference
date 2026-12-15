@@ -83,6 +83,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/bf16_dense_tile.metal",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference-backend-mlx/src/backend/nn/matrix/",
       "all": true
     },
@@ -108,6 +112,14 @@
     },
     {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/bf16_decode_values.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/bf16_grouped_score_tile.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/bf16_grouped_value_tile.metal",
       "all": true
     },
     {
