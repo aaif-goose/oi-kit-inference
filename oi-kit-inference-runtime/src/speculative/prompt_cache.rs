@@ -1,5 +1,6 @@
 //! Request-independent, byte-bounded snapshots scoped to one target and draft pair.
 
+use oi_kit_inference_core::cache::{prompt_cache_token_fingerprint, PromptCacheTokenDigest};
 use std::{
     any::Any,
     cell::RefCell,
@@ -13,32 +14,50 @@ use std::{
 #[derive(Clone)]
 enum PrefixKey {
     Submitted(Rc<[u32]>),
-    Private { positions: usize, digest: [u8; 32] },
+    Private {
+        digest: PromptCacheTokenDigest,
+        last: Option<u32>,
+    },
 }
 
 impl PrefixKey {
     fn len(&self) -> usize {
         match self {
             Self::Submitted(ids) => ids.len(),
-            Self::Private { positions, .. } => *positions,
+            Self::Private { digest, .. } => digest.token_count(),
         }
     }
 
-    fn digest(ids: &[u32]) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        for id in ids {
-            hash.update(id.to_le_bytes());
+    fn last(&self) -> Option<u32> {
+        match self {
+            Self::Submitted(ids) => ids.last().copied(),
+            Self::Private { last, .. } => *last,
         }
-        hash.finalize().into()
+    }
+
+    fn extend(previous: Option<&Self>, ids: &[u32]) -> Self {
+        let mut digest = match previous {
+            Some(Self::Private { digest, .. }) => digest.clone(),
+            Some(Self::Submitted(tokens)) => {
+                let mut digest = PromptCacheTokenDigest::default();
+                digest.append(tokens);
+                digest
+            }
+            None => PromptCacheTokenDigest::default(),
+        };
+        digest.append(ids);
+        Self::Private {
+            digest,
+            last: ids.last().copied(),
+        }
     }
 
     fn matches(&self, ids: &[u32]) -> bool {
         match self {
             Self::Submitted(prefix) => ids.starts_with(prefix),
-            Self::Private { positions, digest } => ids
-                .get(..*positions)
-                .is_some_and(|span| Self::digest(span) == *digest),
+            Self::Private { digest, .. } => ids
+                .get(..digest.token_count())
+                .is_some_and(|span| prompt_cache_token_fingerprint(span) == digest.fingerprint()),
         }
     }
 }
@@ -78,6 +97,7 @@ pub struct SpeculativePromptCache {
     hints: Vec<Entry>,
     lineage: Option<Rc<Vec<u32>>>,
     stop_at_prefix: bool,
+    extension: bool,
     exact: Option<(String, usize)>,
     selected: Rc<std::cell::Cell<usize>>,
 }
@@ -98,6 +118,7 @@ impl SpeculativePromptCache {
             lineage: None,
             exact: None,
             stop_at_prefix: false,
+            extension: false,
             selected: Default::default(),
         }
     }
@@ -156,6 +177,21 @@ impl SpeculativePromptCache {
         result
     }
 
+    /// Continues one validated private checkpoint using only new token IDs.
+    /// The caller verifies the exact preceding IDs against its shared index.
+    /// A submitted request always supplies the complete input instead.
+    pub fn private_extension(budget: u64, previous: &Self) -> Option<Self> {
+        let mut result = Self::private_prefix(budget, Some(previous));
+        let [entry] = result.hints.as_slice() else {
+            return None;
+        };
+        if entry.exact.is_some() || entry.tokens.last().is_none() {
+            return None;
+        }
+        result.extension = true;
+        Some(result)
+    }
+
     /// Admits a single whole prepared input. This store is private to the draft.
     pub fn private_exact(budget: u64, key: String, positions: usize) -> Self {
         let mut cache = Self::private_prefix(budget, None);
@@ -202,6 +238,7 @@ impl SpeculativePromptCache {
     /// Finalizes a private checkpoint and releases its predecessor.
     pub fn finish_prefix(&mut self) -> Option<(usize, u64)> {
         self.hints.clear();
+        self.extension = false;
         let store = self.store.borrow();
         let entry = store.entries.back()?;
         Some((
@@ -218,6 +255,7 @@ impl SpeculativePromptCache {
             lineage: None,
             exact: None,
             stop_at_prefix: false,
+            extension: false,
             selected: Default::default(),
         };
         for prefix in prefixes {
@@ -257,6 +295,7 @@ impl SpeculativePromptCache {
             hints: selected.into_iter().cloned().collect(),
             lineage: None,
             stop_at_prefix: self.stop_at_prefix,
+            extension: self.extension,
             exact: self.exact.clone(),
             selected: self.selected.clone(),
         }
@@ -284,6 +323,25 @@ impl SpeculativePromptCache {
         ids: &[u32],
         mut prepare: impl FnMut(Vec<u32>) -> Result<P, E>,
     ) -> Result<Option<PrefixPrefill<P>>, E> {
+        if self.extension {
+            let Some(previous) = self.hints.first() else {
+                return Ok(None);
+            };
+            let mut store = self.store.borrow_mut();
+            store.session = session.to_owned();
+            let generation = Rc::downgrade(&store.generation);
+            drop(store);
+            return Ok(Some(PrefixPrefill {
+                exact: None,
+                cache: self.for_span(Some(previous)),
+                generation,
+                saved: Some(Rc::downgrade(&previous.state)),
+                offset: previous.tokens.len(),
+                tokens: ids.into(),
+                prefix: Some(prepare(ids.to_vec())?),
+                suffix: None,
+            }));
+        }
         let Some(last) = ids
             .len()
             .checked_sub(1)
@@ -393,6 +451,17 @@ pub struct PrefixPrefill<P> {
 }
 
 impl<P> PrefixPrefill<P> {
+    pub(crate) fn previous_token(&self) -> u32 {
+        if self.cache.extension {
+            self.cache.hints[0]
+                .tokens
+                .last()
+                .expect("nonempty extension base")
+        } else {
+            self.tokens[self.offset - 1]
+        }
+    }
+
     pub(crate) fn publish<S: 'static, E>(
         &self,
         estimate: Option<u64>,
@@ -441,10 +510,8 @@ impl<P> PrefixPrefill<P> {
         store.entries.push_back(Entry {
             exact: self.exact.clone(),
             tokens: if self.cache.stop_at_prefix {
-                PrefixKey::Private {
-                    positions: self.tokens.len(),
-                    digest: PrefixKey::digest(&self.tokens),
-                }
+                let previous = self.cache.extension.then(|| &self.cache.hints[0].tokens);
+                PrefixKey::extend(previous, &self.tokens)
             } else {
                 PrefixKey::Submitted(self.tokens.clone())
             },

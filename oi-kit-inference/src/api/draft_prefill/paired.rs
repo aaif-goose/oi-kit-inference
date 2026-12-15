@@ -246,10 +246,19 @@ where
             step.status = Budget;
             return Ok(step);
         };
-        let mut cache = SpeculativePromptCache::private_prefix(budget, prior);
+        let mut cache = match prior {
+            Some(previous) => {
+                let Some(extension) = SpeculativePromptCache::private_extension(budget, previous)
+                else {
+                    return Ok(step);
+                };
+                extension
+            }
+            None => SpeculativePromptCache::private_prefix(budget, None),
+        };
         let driver = self.run_paired_prefill(
             source,
-            PreparedChatInput::token_ids(prepared_chat, token_ids[..end].to_vec()),
+            PreparedChatInput::token_ids(prepared_chat, token_ids[matched..end].to_vec()),
             settings,
             cancel,
             &cache,

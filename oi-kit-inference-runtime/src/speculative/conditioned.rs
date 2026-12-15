@@ -296,7 +296,7 @@ where
                     self.target,
                     self.assistant,
                     state,
-                    fragments.tokens[fragments.offset - 1],
+                    fragments.previous_token(),
                     0,
                     cache.placement(),
                     &mut self.traffic,
