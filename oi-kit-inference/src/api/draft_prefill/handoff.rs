@@ -3,6 +3,35 @@ use super::*;
 use crate::api::{DecodingMode, DecodingState};
 use oi_kit_inference_core::{refinement::PredictionScoreKind, FinishReason};
 
+// Keep the request data needed after the speculative driver delivers its final event.
+pub(in crate::api) struct PairedHandoff<'a> {
+    chat: &'a crate::runtime::chat::PreparedChat,
+    stops: &'a [String],
+    mode: crate::api::OutputMode,
+    cancellation: GenerationCancellationToken,
+    control: Option<&'a oi_kit_inference_core::execution_control::GenerationControlHandle>,
+    cache: Option<SpeculativePromptCache>,
+    limit: u64,
+}
+
+impl<'a> PairedHandoff<'a> {
+    pub(in crate::api) fn new<P, F>(
+        request: &GenerationRequest<'a, P, F>,
+        cache: Option<&SpeculativePromptCache>,
+        limit: u64,
+    ) -> Self {
+        Self {
+            chat: request.input.prepared_chat(),
+            stops: request.caller_stop_sequences,
+            mode: request.output_mode,
+            cancellation: request.cancellation.clone(),
+            control: request.control_handle,
+            cache: cache.and_then(SpeculativePromptCache::terminal_receiver),
+            limit,
+        }
+    }
+}
+
 /// Outcome of an opt-in transfer from generation to private prefill. Only
 /// decoder state and its evaluated input IDs pass into the next generation.
 /// A completed semantic tool turn can also supply typed assistant history.
@@ -58,21 +87,34 @@ impl<T> DraftHandoff<T> {
         &mut self,
         model: &LoadedModel<B, S>,
         owner: &str,
-        cache: Option<&SpeculativePromptCache>,
-        limit: u64,
         output: &GenerationOutput,
-        chat: &crate::runtime::chat::PreparedChat,
-        stops: &[String],
-        mode: crate::api::OutputMode,
+        terminal: PairedHandoff<'_>,
     ) -> Result<(), PreparedChatError>
     where
         B: TextGenerationBackend,
         S: TextExecutionSession<B>,
     {
         self.complete(output.finish_reason());
-        if output.stats().drafting.is_none() || self.status == DraftStatus::Cancelled {
+        if output.stats().drafting.is_none() {
             return Ok(());
         }
+        let PairedHandoff {
+            chat,
+            stops,
+            mode,
+            cancellation,
+            control,
+            cache,
+            limit,
+        } = terminal;
+        let active = self.status != DraftStatus::Cancelled
+            && !cancellation.is_cancelled()
+            && !control.is_some_and(|handle| handle.cancellation().is_cancelled());
+        if !collective::agree(&model.runtime, active)? {
+            self.complete(FinishReason::Cancelled);
+            return Ok(());
+        }
+        let cache = cache.as_ref();
         // Controlled speculation may have exchanged or restored a branch.
         // Parse just the final canonical IDs without callback delivery or model work.
         let assistant = if mode == crate::api::OutputMode::Semantic && limit > 0 {

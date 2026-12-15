@@ -375,7 +375,10 @@ fn tool_names_restore_through_ordinary_and_controlled_speculative_visitors() {
         "\n</parameter>\n<parameter=limit>\n2\n</parameter>\n</function>\n</tool_call>",
     ];
     let mut expected = None;
-    for controlled in [false, true] {
+    for (controlled, cancel_on_finish) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let stop = oi_kit_inference_core::GenerationCancellationToken::new();
         let mut model = model(Some(7), &pieces);
         let chat = model.prepare_chat(request.clone()).unwrap();
         let mut events = Vec::new();
@@ -393,11 +396,14 @@ fn tool_names_restore_through_ordinary_and_controlled_speculative_visitors() {
                     ..Default::default()
                 },
                 caller_stop_sequences: &[],
-                cancellation: Default::default(),
+                cancellation: stop.clone(),
                 control_handle: None,
                 on_event: |event| {
                     if matches!(event, SemanticEvent::ToolCallCompleted { .. }) {
                         completed.set(completed.get() + 1);
+                    }
+                    if cancel_on_finish && matches!(event, SemanticEvent::Finished { .. }) {
+                        stop.cancel();
                     }
                     events.push(event);
                 },
@@ -430,6 +436,19 @@ fn tool_names_restore_through_ordinary_and_controlled_speculative_visitors() {
                 .unwrap()
         };
         assert_eq!(output.token_ids(), &[7, 11]);
+        if cancel_on_finish {
+            assert_eq!(output.finish_reason(), FinishReason::MaxTokens);
+            assert_eq!(&events, expected.as_ref().unwrap());
+            assert_eq!(
+                handoff.status(),
+                oi_kit_inference::api::DraftStatus::Cancelled
+            );
+            assert!(matches!(
+                handoff.into_tool_turn(Default::default()),
+                Err(oi_kit_inference::api::ToolTurnError::NoCompletedTurn)
+            ));
+            continue;
+        }
         let turn = handoff
             .into_tool_turn(oi_kit_inference::api::ChatInputRequest {
                 messages: vec![],
@@ -530,6 +549,33 @@ fn tool_turn_handoff_checks_revisions_against_ordinary_generation() {
         cancellation: Default::default(),
         on_event: |_| {},
     };
+    let stop = oi_kit_inference_core::GenerationCancellationToken::new();
+    let (finished, discarded) = model
+        .generate_retaining_draft(
+            GenerationRequest {
+                input: request().input,
+                settings: settings(),
+                output_mode: OutputMode::Semantic,
+                caller_stop_sequences: &[],
+                control_handle: None,
+                cancellation: stop.clone(),
+                on_event: |event| {
+                    if matches!(event, SemanticEvent::Finished { .. }) {
+                        stop.cancel();
+                    }
+                },
+            },
+            model.begin_draft(),
+            limits.retained_bytes,
+        )
+        .unwrap();
+    assert_eq!(finished.token_ids(), output.token_ids());
+    assert_eq!(finished.finish_reason(), output.finish_reason());
+    assert_eq!(discarded.status(), DraftStatus::Cancelled);
+    assert!(matches!(
+        discarded.into_tool_turn(history.clone()),
+        Err(ToolTurnError::NoCompletedTurn)
+    ));
     let (unchanged, denied) = model
         .generate_retaining_draft(request(), model.begin_draft(), 0)
         .unwrap();
