@@ -29,6 +29,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference/src/api/draft_prefill/collective.rs",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference/src/api/draft_prefill/",
       "all": true
     },

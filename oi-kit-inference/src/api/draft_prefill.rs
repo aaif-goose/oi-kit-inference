@@ -374,7 +374,8 @@ pub(super) fn prepare_prefix<'a, B: TextGenerationBackend, S: TextExecutionSessi
         let Some(draft) = draft else {
             return Ok((None, 0));
         };
-        let live = if !cancel.is_cancelled() && collective::eligible(runtime, config) {
+        let live = if !cancel.is_cancelled() && collective::eligible(runtime, config, tokens.len())
+        {
             draft.matched(session, tokens)
         } else {
             0

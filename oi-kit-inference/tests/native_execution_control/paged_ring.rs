@@ -215,6 +215,29 @@ fn paged_fork_worker() {
             .unwrap();
         assert_eq!((step.reused, step.computed), (n, 4), "{step:?}");
     }
+    // Restoring eight positions would make the suffix fit the 32-token wire.
+    // All entry points must reject the same full request before sampling.
+    let oversized = || GenerationRequest {
+        input: PreparedChatInput::token_ids(&chat, vec![4; 33]),
+        ..request()
+    };
+    let ordinary = model.session().generate(oversized()).unwrap_err();
+    let sibling = model
+        .fork_draft(&draft, limits.retained_bytes)
+        .unwrap()
+        .unwrap();
+    let resumed = model.generate_with_draft(oversized(), sibling).unwrap_err();
+    assert_eq!(ordinary.to_string(), resumed.to_string());
+    let sibling = model
+        .fork_draft(&draft, limits.retained_bytes)
+        .unwrap()
+        .unwrap();
+    assert!(model
+        .session()
+        .with_controlled_with_draft(oversized(), sibling, Default::default(), |_| panic!(
+            "invalid prompt admitted"
+        ))
+        .is_err());
     let cancel = oi_kit_inference_core::GenerationCancellationToken::new();
     if rank == 0 {
         cancel.cancel();
