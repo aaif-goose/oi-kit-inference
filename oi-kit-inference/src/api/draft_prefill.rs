@@ -76,8 +76,8 @@ enum Payload<T> {
 /// literal tail is compared as tokens or sent to a text invocation.
 #[derive(Clone, Copy)]
 pub(super) struct Sequence<'a> {
-    media: Option<DraftMediaPrefix>,
-    ids: &'a [u32],
+    pub(super) media: Option<DraftMediaPrefix>,
+    pub(super) ids: &'a [u32],
 }
 
 impl<'a> Sequence<'a> {
@@ -437,6 +437,7 @@ pub(super) trait Candidate<B: TextGenerationBackend, S: TextExecutionSession<B>>
         runtime: &ModelRuntime<B, S>,
         session: &str,
         config: &TextGenerationConfig,
+        prepared: bool,
     ) -> bool;
     fn resume_cursor(
         &mut self,
@@ -464,9 +465,12 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B> + NativeTextStateSessi
         runtime: &ModelRuntime<B, S>,
         session: &str,
         config: &TextGenerationConfig,
+        prepared: bool,
     ) -> bool {
-        if self.current.as_ref().is_some_and(|b| b.media.is_some()) && self.session == session {
-            return handoff::eligible(runtime, config, true);
+        if runtime.session().collective_draft()
+            || self.current.as_ref().is_some_and(|b| b.media.is_some())
+        {
+            return prepared && handoff::eligible(runtime, config, true);
         }
         let Some(saved) = self.cursor.as_ref().filter(|_| self.session == session) else {
             return false;
@@ -487,9 +491,11 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B> + NativeTextStateSessi
         if self.current.as_ref().is_some_and(|b| b.media.is_some())
             || runtime.session().collective_draft()
         {
-            let Some(media) = runtime.session().draft_media_input(prompt) else {
+            let media = runtime.session().draft_media_input(prompt);
+            if !collective::agree(runtime, media.is_some())? {
                 return Ok(0);
-            };
+            }
+            let media = media.expect("admitted media");
             let sequence = Sequence::media(&media);
             let matched = if session == self.session && self.paired_owner().is_none() {
                 self.matching_sequence(sequence)

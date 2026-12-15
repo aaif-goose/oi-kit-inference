@@ -1232,9 +1232,12 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
         let (draft_cursor, draft) = match draft {
             Some(d)
                 if cache_eligible
-                    && (d.cursor_eligible(&self.runtime, &self.session_identity, &config)
-                        || self.runtime.session().collective_draft()
-                            && prepared.prompt.is_some()) =>
+                    && d.cursor_eligible(
+                        &self.runtime,
+                        &self.session_identity,
+                        &config,
+                        prepared.prompt.is_some(),
+                    ) =>
             {
                 (Some(d), None)
             }
@@ -1433,7 +1436,10 @@ where
             }
         }
         handoff.complete(self.finish_reason().expect("completed run"));
-        if self.delivery.handoff_eligible {
+        if super::draft_prefill::collective::agree(
+            self.driver.runtime(),
+            self.delivery.handoff_eligible,
+        )? {
             let mut boundary = self.state.boundary(&mut self.driver)?;
             let decoding = boundary.decoding_state();
             let (runtime, _, pending) = boundary.mechanism_parts();

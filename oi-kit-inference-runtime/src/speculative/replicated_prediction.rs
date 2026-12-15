@@ -609,9 +609,10 @@ where
         observers: &mut EmbeddedPredictionObservers<B::Tensor, M::Logits, M::Error>,
     ) -> Result<(EmbeddedPredictionOutput<B::Tensor>, usize, usize), M::Error> {
         use crate::capture::SpeculativeCaptureMechanisms;
-        let spans = (!observers.is_observed() && M::Capture::partition_binding(&context).is_none())
+        let spans = (!observers.is_observed())
             .then(|| I::prefix_spans(&mut input))
-            .flatten();
+            .flatten()
+            .filter(|(span, _)| span.coordinated() || M::Capture::partition_binding(&context).is_none());
         let mut tail = None;
         let Some((mut spans, identity)) = spans else {
             let (output, count) = self.prefill_prediction_span(
@@ -686,19 +687,16 @@ where
             })?;
             return Ok((output, count, 0));
         }
-        if let Some(saved) = spans.saved.take() {
-            let saved = saved.upgrade().and_then(|state| {
-                state
-                    .downcast::<(Self::TargetCache, Option<B::Tensor>)>()
-                    .ok()
-            });
-            let copy = match saved.as_deref() {
-                Some((snapshot, previous)) => self
-                    .control_target_snapshot(snapshot, context)
-                    .map_err(N::session_error)?
-                    .map(|copy| (copy, previous.clone())),
-                None => None,
-            };
+        if spans.saved.is_some() {
+            let copy = spans.restore(
+                |(snapshot, previous): &(Self::TargetCache, Option<B::Tensor>)| {
+                    Ok(self.control_target_snapshot(snapshot, context)
+                        .map_err(N::session_error)?
+                        .map(|copy| (copy, previous.clone())))
+                },
+                |stage, status| M::agree_text_preparation(stage, status, context),
+                M::observation_error,
+            )?;
             let Some((copy, previous)) = copy else {
                 let (output, count) = self.prefill_prediction_span(
                     input, cache, context, observers, None, &mut tail, false,

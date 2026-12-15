@@ -227,7 +227,7 @@ fn compare_execution(
         stats.accepted_tokens(),
         stats.draft_tokens()
     );
-    if let Some(part) = media.filter(|_| rank.is_none()) {
+    if let Some(part) = media {
         use oi_kit_inference::api::DraftPrefillLimits;
         use oi_kit_inference_core::{Media, MultimodalRequest, MultimodalSegment as Segment};
         let item = match part {
@@ -238,7 +238,9 @@ fn compare_execution(
         };
         let prompt = |tail| {
             MultimodalRequest::new(vec![
-                Segment::TokenIds(prefix()),
+                // Keep the full replay, including expanded video, eight
+                // generated tokens and the result, within the 32-row plan.
+                Segment::TokenIds(vec![1]),
                 Segment::Media(item.clone()),
                 Segment::TokenIds(tail),
             ])
@@ -302,7 +304,8 @@ fn compare_execution(
                 && resumed.finish_reason == fresh.finish_reason,
             "terminal paired media continuation differs from full prefill"
         );
-
+    }
+    if rank.is_none() && media.is_some() {
         let mut draft = session.model().begin_draft();
         let prepared = session.model_mut().prepare_chat_input(input())?;
         let positions = usize::try_from(prepared.count().model_positions)?;
@@ -377,6 +380,64 @@ fn compare_execution(
                 && uninterrupted_stats.draft_tokens() == stats.draft_tokens(),
             "uninterrupted and controlled speculative execution differ"
         );
+        if let Some(rank) = rank.filter(|_| media.is_none()) {
+            use oi_kit_inference::api::DraftPrefillLimits;
+            let (_, handoff) = session.generate_retaining_draft(
+                request(PreparedChatInput::token_ids(&chat, prefix())),
+                session.model().begin_draft(),
+                64 << 20,
+            )?;
+            let evaluated = handoff.positions();
+            ensure!(
+                evaluated >= prefix().len() + actual.token_ids.len() - 1,
+                "missing rank-local paired handoff: {:?}",
+                handoff.status()
+            );
+            let mut ids = prefix();
+            ids.extend_from_slice(&actual.token_ids);
+            ids.extend_from_slice(&[4, 17, 7, 5]);
+            let follow_up = || PreparedChatInput::token_ids(&chat, ids.clone());
+            let mut saved = handoff.into_draft();
+            let step = session.advance_draft(
+                &mut saved,
+                follow_up(),
+                settings,
+                DraftPrefillLimits {
+                    chunk: 2.try_into()?,
+                    tail: 1.try_into()?,
+                    retained_bytes: 64 << 20,
+                },
+                &Default::default(),
+            )?;
+            ensure!(
+                step.reused == evaluated && step.computed == 2,
+                "rank-local paired advance: {step:?}"
+            );
+            let mut stale = session
+                .model()
+                .fork_draft(&saved, 64 << 20)?
+                .context("paired fork")?;
+            if rank.global_rank() == 0 {
+                stale.trim_to(0);
+            }
+            let miss = session.generate_with_draft(request(follow_up()), stale)?;
+            ensure!(
+                miss.stats().draft_prefix_tokens == 0,
+                "uneven collective reuse"
+            );
+            let resumed = session.with_controlled_with_draft(
+                request(follow_up()),
+                saved,
+                Default::default(),
+                |advance| advance.run(),
+            )?;
+            ensure!(
+                resumed.stats().draft_prefix_tokens == evaluated + 2
+                    && resumed.token_ids == miss.token_ids
+                    && resumed.finish_reason == miss.finish_reason,
+                "collective pair differs from full prefill"
+            );
+        }
         if media.is_none() {
             let options = GenerationControlOptions {
                 speculative_snapshots: Some(SnapshotLimits {

@@ -239,9 +239,9 @@ where
             None
         };
         let result = (|| {
-            let fragments = input.speculative_prefix.take().filter(|_| {
+            let fragments = input.speculative_prefix.take().filter(|span| {
                 !self.assistant.observers.has_observers()
-                    && M::Capture::partition_binding(&context).is_none()
+                    && (span.coordinated() || M::Capture::partition_binding(&context).is_none())
             });
             let Some(mut fragments) = fragments else {
                 return self.prefill_span(input, cache, None, context);
@@ -280,28 +280,32 @@ where
                 return Ok(SpeculativePrefill::new(logits, seed, count));
             }
             let mut prior = None;
-            if let Some(saved) = fragments.saved.take() {
-                let saved = saved.upgrade();
-                let Some((native, state)) = saved
-                    .as_deref()
-                    .and_then(|s| s.downcast_ref::<(M::NativeCacheCheckpoint, A::TargetState)>())
-                else {
+            if fragments.saved.is_some() {
+                let previous = fragments.previous_token();
+                prior = fragments.restore(
+                    |(native, state): &(M::NativeCacheCheckpoint, A::TargetState)| {
+                        M::control_restore(cache.native_mut(), native, context)?;
+                        cache
+                            .advance_frontier(M::native_cache_len(cache.native())?)
+                            .map_err(M::error)?;
+                        A::begin_proposal(
+                            self.target,
+                            self.assistant,
+                            state,
+                            previous,
+                            0,
+                            cache.placement(),
+                            &mut self.traffic,
+                            context,
+                        )
+                        .map(Some)
+                    },
+                    |stage, status| M::agree_text_preparation(stage, status, context),
+                    |message| M::error(message.to_owned()),
+                )?;
+                if prior.is_none() {
                     return self.prefill_span(input, cache, None, context);
-                };
-                M::control_restore(cache.native_mut(), native, context)?;
-                cache
-                    .advance_frontier(M::native_cache_len(cache.native())?)
-                    .map_err(M::error)?;
-                prior = Some(A::begin_proposal(
-                    self.target,
-                    self.assistant,
-                    state,
-                    fragments.previous_token(),
-                    0,
-                    cache.placement(),
-                    &mut self.traffic,
-                    context,
-                )?);
+                }
             }
             let mut evaluated = 0;
             if let Some(prefix) = fragments.prefix.take() {

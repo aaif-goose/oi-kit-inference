@@ -1423,6 +1423,12 @@ pub trait TextSessionLifecycle<B: BackendProvider>: BackendSession<B> {
         Ok(status.local_outcome())
     }
 
+    /// Whether rank-local private state requires agreement before use,
+    /// including when a speculative executor owns its own paired caches.
+    fn requires_draft_agreement(&self) -> bool {
+        self.collective_draft()
+    }
+
     /// Whether this execution accepts collectively selected plain prefix spans.
     fn collective_draft(&self) -> bool {
         false
