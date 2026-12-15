@@ -102,7 +102,9 @@ fn shared_read_worker() {
         assert_eq!(row.len(), 64);
         target_error = target_error.max(max_error(row, reference));
     }
-    assert_eq!(canvases.len(), 5);
+    // Six paired handoff runs, one mode-switch proposal and four refinement canvases.
+    let proposals = 6 * 6 + 1;
+    assert_eq!(canvases.len(), proposals + 4);
     assert_eq!(canvases.len(), reference_canvases.len());
     let mut proposal_scores = 0;
     let mut proposal_error = 0f32;
@@ -119,9 +121,10 @@ fn shared_read_worker() {
         }
         canvas_error = canvas_error.max(error);
     }
-    assert_eq!(proposal_scores, 192);
+    assert_eq!(proposal_scores, proposals * 3 * 64);
+    let canvas_scores = canvases.len() * 3 * 64;
     let summary = format!(
-        "TP{tp}/PP{pp} rank {rank}: 384 target scores max error {target_error}, {proposal_scores} raw draft scores max error {proposal_error}, 960 refinement scores max error {canvas_error}"
+        "TP{tp}/PP{pp} rank {rank}: 384 target scores max error {target_error}, {proposal_scores} raw draft scores max error {proposal_error}, {canvas_scores} refinement scores max error {canvas_error}"
     );
     assert!(target_error < 2e-5 && canvas_error < 2e-5, "{summary}");
     std::fs::write(
