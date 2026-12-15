@@ -103,6 +103,18 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_bf16_attention.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/bf16_decode_values.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/relative_attention.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_f32_fused_attention.metal",
       "all": true
     },
