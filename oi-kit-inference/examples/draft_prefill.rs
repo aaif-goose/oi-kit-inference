@@ -1,5 +1,8 @@
 //! Paired on-device Send benchmark. Run with CHECKPOINT [PAIRS]. The two
 //! arms recreate the same ordinary prompt-store entry before every trial.
+//! Each trial continues with the generated assistant response and a follow-up.
+//! The typing case replays an edit every 100 ms and excludes idle time from
+//! worker time. Memory samples cover the first turn through synchronization.
 use oi_kit_inference::{api::*, runtime::chat::ChatTemplateRequest};
 use oi_kit_inference_backend_mlx::{allocator_memory, reset_allocator_peak, MlxBackendFactory};
 use oi_kit_inference_core::{DevicePlan, ExecutionPlan, GenerationConfigOverrides};
@@ -57,6 +60,7 @@ fn main() -> anyhow::Result<()> {
     for (case, before, after) in [
         ("unchanged", &appended[..], &appended[..]),
         ("append", &original, &appended),
+        ("typing", &text, &appended),
         ("rewrite", &original, &edited),
         ("delete", &original, short),
         ("rewind", &original, &revised),
@@ -83,12 +87,16 @@ fn main() -> anyhow::Result<()> {
                 model.synchronize()?;
                 reset_allocator_peak()?;
                 let base = allocator_memory()?.active_bytes();
-                let mut draft = if case == "managed-rewind" {
+                let mut draft = if matches!(case, "managed-rewind" | "typing") {
                     model.begin_managed_draft(limits.chunk)
                 } else {
                     model.begin_draft()
                 };
                 let mut computed = 0;
+                let mut discarded = 0;
+                let mut updates = 0;
+                let mut idle = std::time::Duration::ZERO;
+                let mut restored = 0;
                 let mut max_step = 0.;
                 let start = Instant::now();
                 let mut interrupted = None;
@@ -116,7 +124,11 @@ fn main() -> anyhow::Result<()> {
                             &cancel,
                         )?;
                         max_step = f64::max(max_step, step.elapsed().as_secs_f64() * 1000.);
+                        if computed == 0 {
+                            restored = progress.reused;
+                        }
                         computed += progress.computed;
+                        discarded += progress.discarded;
                         if let Some(signal) = signal {
                             interrupted = Some(signal.join().unwrap());
                             break;
@@ -126,10 +138,62 @@ fn main() -> anyhow::Result<()> {
                         }
                         anyhow::ensure!(progress.status == DraftStatus::Pending, "{progress:?}");
                     }
+                    if case == "typing" {
+                        // Replay ten characters per second after a paste. Skip
+                        // superseded edits if the worker falls behind, and start
+                        // the Send clock at the final keystroke.
+                        let cadence = std::time::Duration::from_millis(100);
+                        let edits: Vec<_> = after
+                            .char_indices()
+                            .map(|(i, _)| i)
+                            .filter(|&i| i > before.len())
+                            .collect();
+                        let typing = Instant::now();
+                        let deadline = typing + cadence * (edits.len() as u32 + 1);
+                        let mut latest = 0;
+                        while latest < edits.len() {
+                            let wait = Instant::now();
+                            let scheduled = typing + cadence * (latest as u32 + 1);
+                            std::thread::sleep(scheduled.saturating_duration_since(wait));
+                            let step = Instant::now();
+                            idle += step.duration_since(wait);
+                            let index = (step.duration_since(typing).as_millis()
+                                / cadence.as_millis())
+                                as usize;
+                            if index > edits.len() {
+                                break;
+                            }
+                            let offset = edits[index - 1];
+                            let current = model.prepare_chat(chat(&after[..offset]))?;
+                            let progress = model.advance_draft(
+                                &mut draft,
+                                PreparedChatInput::rendered_prompt(&current),
+                                settings,
+                                limits,
+                                &Default::default(),
+                            )?;
+                            anyhow::ensure!(
+                                matches!(
+                                    progress.status,
+                                    DraftStatus::Pending | DraftStatus::Ready
+                                ),
+                                "{progress:?}"
+                            );
+                            max_step = f64::max(max_step, step.elapsed().as_secs_f64() * 1000.);
+                            computed += progress.computed;
+                            discarded += progress.discarded;
+                            latest = index;
+                            updates += 1;
+                        }
+                        let wait = Instant::now();
+                        std::thread::sleep(deadline.saturating_duration_since(wait));
+                        idle += wait.elapsed();
+                        interrupted = Some(deadline);
+                    }
                 }
-                let preparation_ms = start.elapsed().as_secs_f64() * 1000.;
+                let preparation_ms = (start.elapsed() - idle).as_secs_f64() * 1000.;
                 let retained = draft.retained_bytes();
-                let restored = draft.positions().saturating_sub(computed);
+                let prepared_positions = draft.positions();
                 let ready = allocator_memory()?.active_bytes();
                 anyhow::ensure!(store.retained_bytes() == initial_store);
                 // Probe ownership overhead separately from Send. Keep the
@@ -169,8 +233,41 @@ fn main() -> anyhow::Result<()> {
                         .time_to_first_token()
                         .ok_or_else(|| anyhow::anyhow!("no token"))?;
                 model.synchronize()?;
+                let first_elapsed = send.elapsed();
                 let mem = allocator_memory()?;
-                let result = (output.token_ids().to_vec(), output.finish_reason(), events);
+                let first_store = store.retained_bytes();
+                let mut next = chat(after);
+                next.messages.push(
+                    json!({"role":"assistant","content":model.decode(output.token_ids(),true)?}),
+                );
+                next.messages
+                    .push(json!({"role":"user","content":"Shorter, please."}));
+                let started = Instant::now();
+                let next = model.prepare_chat(next)?;
+                let mut next_events = vec![];
+                let next_render = started.elapsed();
+                let follow_up = model.session().generate(GenerationRequest {
+                    input: PreparedChatInput::rendered_prompt(&next),
+                    settings,
+                    output_mode: OutputMode::Text,
+                    caller_stop_sequences: &[],
+                    control_handle: None,
+                    cancellation: Default::default(),
+                    on_event: |event| next_events.push(event),
+                })?;
+                let next_ttft = next_render
+                    + follow_up
+                        .timing()
+                        .time_to_first_token()
+                        .ok_or_else(|| anyhow::anyhow!("no follow-up token"))?;
+                let result = (
+                    output.token_ids().to_vec(),
+                    output.finish_reason(),
+                    events,
+                    follow_up.token_ids().to_vec(),
+                    follow_up.finish_reason(),
+                    next_events,
+                );
                 if let Some(expected) = &reference {
                     anyhow::ensure!(
                         expected == &result,
@@ -186,8 +283,16 @@ fn main() -> anyhow::Result<()> {
                         json!({
                             "case":case,"pair":pair,"wait_ms":wait.as_secs_f64()*1000.,"render_ms":(render-wait).as_secs_f64()*1000.,"draft":warm,"send_ms":ttft.as_secs_f64()*1000.,
                             "draft_ms":preparation_ms,"max_step_ms":max_step,"input":stats.prompt_cache.as_ref().map(|s|s.input_tokens),
-                            "reused":stats.cached_prompt_tokens(),"computed":computed,"discarded":computed.saturating_sub(stats.draft_prefix_tokens.saturating_sub(restored)),
-                            "draft_bytes":retained,"fork_extra_active":fork_bytes,"store_before":initial_store,"store_after":store.retained_bytes(),
+                            "first_turn_ms":first_elapsed.as_secs_f64()*1000.,
+                            "publication_ms":stats.prompt_cache.as_ref().map(|s|s.publication_time.as_secs_f64()*1000.),
+                            "next_input":follow_up.stats().prompt_cache.as_ref().map(|s|s.input_tokens),
+                            "updates":updates,"imported":restored,"draft_reused":stats.draft_prefix_tokens,
+                            "reused":stats.cached_prompt_tokens(),"computed":computed,
+                            "discarded":computed.saturating_sub(stats.draft_prefix_tokens.saturating_sub(restored)),
+                            "discarded_edits":discarded,"discarded_send":prepared_positions.saturating_sub(stats.draft_prefix_tokens),
+                            "next_send_ms":next_ttft.as_secs_f64()*1000.,"next_reused":follow_up.stats().cached_prompt_tokens(),
+                            "two_sends_ms":(ttft+next_ttft).as_secs_f64()*1000.,
+                            "draft_bytes":retained,"fork_extra_active":fork_bytes,"store_before":initial_store,"store_after":first_store,
                             "active_before":base,"active_ready":ready,"active_after":mem.active_bytes(),"peak":mem.peak_bytes(),"allocator_cache":mem.cached_bytes()
                         })
                     );
