@@ -94,16 +94,12 @@ impl<
         else {
             return Ok(step);
         };
-        let goal = ids.len().saturating_sub(limits.tail.get());
         let previous = draft.positions();
-        let matched = if draft.session == self.session_identity && draft.paired_owner().is_none() {
-            draft.matching_up_to(&ids, goal)
-        } else {
-            0
-        };
-        draft.rewind(matched);
-        draft.trim_to(limits.retained_bytes);
-        let start = draft.positions();
+        let DraftSpan {
+            start,
+            goal,
+            discarded,
+        } = draft.plan(&self.session_identity, None, &ids, limits, false);
         let (chunk, checkpoint) = draft.next_chunk(start, limit);
         let end = goal.min(start.saturating_add(chunk.get()));
         if !self
@@ -117,7 +113,7 @@ impl<
             return Ok(step);
         }
         step.reused = start;
-        step.discarded = previous - start;
+        step.discarded = discarded;
         if start >= goal {
             step.status = Ready;
             return Ok(step);
@@ -206,14 +202,8 @@ impl<
                 return Ok(step);
             };
             S::exchange_native_text_state(&mut self.runtime, &mut slot).map_err(backend)?;
-            if checkpoint {
-                draft
-                    .history
-                    .push_back(draft.current.take().expect("checkpoint"));
-            }
-            draft.reserve_history(limits.retained_bytes - bytes);
-            draft.session.clone_from(&self.session_identity);
             draft.install(
+                &self.session_identity,
                 &ids,
                 start,
                 Boundary {
@@ -221,6 +211,8 @@ impl<
                     state: Payload::Native(Rc::new(slot)),
                     bytes,
                 },
+                checkpoint,
+                limits.retained_bytes,
             );
             step.status = if end == goal { Ready } else { Pending };
             Ok(step)

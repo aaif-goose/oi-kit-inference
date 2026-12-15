@@ -1306,6 +1306,33 @@ where
         }
     }
 
+    /// Advances one worker step of a typed tool revision with this plan's source.
+    pub fn advance_tool_revision(
+        &mut self,
+        revision: &mut super::ToolResultRevision<'_, I::NativeTextState>,
+        settings: super::PreparedChatGenerationSettings,
+        mut limits: super::DraftPrefillLimits,
+        cancel: &oi_kit_inference_core::GenerationCancellationToken,
+    ) -> Result<super::DraftProgress, super::ToolTurnError> {
+        let (input, draft) = match revision.prepare(self.model_mut(), &mut limits, cancel)? {
+            std::ops::ControlFlow::Continue(parts) => parts,
+            std::ops::ControlFlow::Break(step) => return Ok(step),
+        };
+        Ok(self.advance_draft(draft, input, settings, limits, cancel)?)
+    }
+
+    /// Renders a new result revision and advances its target and source together.
+    pub fn advance_tool_turn(
+        &mut self,
+        turn: &mut super::ToolTurn<I::NativeTextState>,
+        results: &[super::ToolResult],
+        settings: super::PreparedChatGenerationSettings,
+        limits: super::DraftPrefillLimits,
+        cancel: &oi_kit_inference_core::GenerationCancellationToken,
+    ) -> Result<super::DraftProgress, super::ToolTurnError> {
+        self.advance_tool_revision(&mut turn.revision(results), settings, limits, cancel)
+    }
+
     /// Advance the retained source and target together. Create or fork the
     /// value on `model()` and keep this planning owner through Send.
     pub fn advance_draft(

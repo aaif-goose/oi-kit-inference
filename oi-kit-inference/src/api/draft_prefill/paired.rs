@@ -188,17 +188,15 @@ where
             return Ok(step);
         };
         self.resolve_chat_input_settings(settings, &input)?;
-        let goal = token_ids.len().saturating_sub(limits.tail.get());
-        let matched =
-            if draft.session == self.session_identity && draft.paired_owner() == Some(owner) {
-                draft.matching_up_to(token_ids, goal)
-            } else {
-                0
-            };
-        let previous = draft.positions();
-        draft.rewind(matched);
-        draft.trim_to(limits.retained_bytes);
-        step.discarded = previous - draft.positions();
+        let span = draft.plan(
+            &self.session_identity,
+            Some(owner),
+            token_ids,
+            limits,
+            false,
+        );
+        step.discarded = span.discarded;
+        let goal = span.goal;
         if let Some((cache, n, bytes)) = store.and_then(|cache| {
             cache.borrow_prefix(
                 &self.session_identity,
@@ -207,14 +205,8 @@ where
                 limits.retained_bytes,
             )
         }) {
-            if draft.interval.is_some() {
-                if let Some(boundary) = draft.current.take() {
-                    draft.history.push_back(boundary);
-                }
-            }
-            draft.reserve_history(limits.retained_bytes - bytes);
-            draft.session.clone_from(&self.session_identity);
             draft.install(
+                &self.session_identity,
                 token_ids,
                 0,
                 Boundary {
@@ -225,6 +217,8 @@ where
                     },
                     bytes,
                 },
+                draft.interval.is_some(),
+                limits.retained_bytes,
             );
         }
         let matched = draft.positions();
@@ -277,14 +271,8 @@ where
                     });
                 }
                 let bytes = bytes + (end as u64) * 4;
-                if checkpoint {
-                    draft
-                        .history
-                        .push_back(draft.current.take().expect("paired checkpoint"));
-                }
-                draft.reserve_history(limits.retained_bytes - bytes);
-                draft.session.clone_from(&self.session_identity);
                 draft.install(
+                    &self.session_identity,
                     token_ids,
                     matched,
                     Boundary {
@@ -295,6 +283,8 @@ where
                             cache,
                         },
                     },
+                    checkpoint,
+                    limits.retained_bytes,
                 );
                 step.status = if end == goal { Ready } else { Pending };
             }
