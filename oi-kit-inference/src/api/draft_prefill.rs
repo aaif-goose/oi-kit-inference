@@ -569,18 +569,14 @@ impl<
         if !AttachedPromptCache::live_eligible(&self.runtime, &config) {
             return Ok(progress);
         }
-        if self.runtime.session().has_draft_cursor() {
-            let prompt = match input {
-                PreparedChatInput::PreparedInput { prompt, .. } => prompt,
-                PreparedChatInput::TokenIds { token_ids, .. } => {
-                    S::prepare_text_prompt(self.runtime.backend(), token_ids).map_err(backend)?
-                }
-                _ => return Ok(progress),
-            };
-            return self.advance_cursor(draft, prompt, config, limits, cancel);
-        }
-        let PreparedChatInput::TokenIds { ref token_ids, .. } = input else {
-            return Ok(progress);
+        let token_ids = match input {
+            PreparedChatInput::TokenIds { ref token_ids, .. } => token_ids,
+            PreparedChatInput::PreparedInput { prompt, .. }
+                if self.runtime.session().has_draft_cursor() =>
+            {
+                return self.advance_cursor(draft, prompt, config, limits, cancel);
+            }
+            _ => return Ok(progress),
         };
         let goal = token_ids.len().saturating_sub(limits.tail.get());
         let matched = if draft.session == self.session_identity && draft.paired_owner().is_none() {

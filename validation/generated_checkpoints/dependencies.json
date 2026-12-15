@@ -826,6 +826,7 @@
       "path": "oi-kit-inference/examples/support/generated_checkpoints/multimodal.rs",
       "tags": [
         "draft-media",
+        "draft-text-edits",
         "image-video",
         "image",
         "video",

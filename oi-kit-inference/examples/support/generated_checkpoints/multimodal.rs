@@ -1678,6 +1678,42 @@ fn media_outputs(
                 chunk: 2.try_into()?,
                 tail: 1.try_into()?,
             };
+            if outputs.is_empty() {
+                // A media-capable execution can also receive plain token IDs.
+                // Successive renders append tokens and then replace the tail.
+                let mut text = session.model().begin_managed_draft(limits.chunk);
+                let request = |ids| GenerationRequest {
+                    input: oi_kit_inference::api::PreparedChatInput::token_ids(&chat, ids),
+                    output_mode: OutputMode::Text,
+                    settings,
+                    caller_stop_sequences: &[],
+                    cancellation: Default::default(),
+                    control_handle: None,
+                    on_event: |_| {},
+                };
+                for length in [3, 5, 7] {
+                    let step = session.advance_draft(
+                        &mut text,
+                        request(vec![4; length]).input,
+                        settings,
+                        limits,
+                        &Default::default(),
+                    )?;
+                    ensure!(
+                        (step.reused, step.computed) == (length - 3, 2),
+                        "plain text stopped advancing: {step:?}"
+                    );
+                }
+                let ids = vec![4, 4, 4, 4, 5, 5, 5];
+                let expected = session.generate(request(ids.clone()))?;
+                let resumed = session.generate_with_draft(request(ids), text)?;
+                ensure!(
+                    resumed.stats().draft_prefix_tokens == 4
+                        && resumed.token_ids() == expected.token_ids()
+                        && resumed.finish_reason() == expected.finish_reason(),
+                    "plain text rewind differs from ordinary generation"
+                );
+            }
             for _ in 0..count.model_positions + 8 {
                 let (chat, payload) = session
                     .model_mut()
