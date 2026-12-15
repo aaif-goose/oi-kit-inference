@@ -1278,12 +1278,16 @@ fn bf16_value_tile(
     })
 }
 
+/// Decode reads the cache directly. Query tiles share contiguous projection
+/// layouts, including token-major values for multi-row products.
+enum Bf16BatchedLayout {
+    Decode(Array),
+    Projection(Array),
+}
+
 /// Invocation-local RHS layouts for exact batched BF16 products.
-/// Query tiles share the contiguous layout nodes. A multi-row value tile reads
-/// channels directly from token-major values, and the scalar path uses its
-/// transposed layout. Unused layouts stay lazy.
 pub(crate) struct PreparedBf16BatchedProduct {
-    weights: Array,
+    layout: Bf16BatchedLayout,
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     value_rows: Option<Array>,
     batch: i32,
@@ -1317,10 +1321,19 @@ impl PreparedBf16BatchedProduct {
             .ok_or_else(|| Exception::custom("matrix batch count overflow"))?;
         let width = rhs.dim(2);
         let outputs = rhs.dim(3);
-        let weights = rhs
-            .swap_axes(-1, -2, stream)?
-            .reshape(&[batches, outputs, width], stream)?
-            .contiguous(false, stream)?;
+        // A growing cache changes the score column count and the value dot
+        // width on every step. Keep both out of Metal template arguments.
+        let layout = if query_rows == 1
+            && (!columns || (reduction == BatchedDotReduction::Native && outputs % 8 == 0))
+        {
+            Bf16BatchedLayout::Decode(rhs.clone())
+        } else {
+            Bf16BatchedLayout::Projection(
+                rhs.swap_axes(-1, -2, stream)?
+                    .reshape(&[batches, outputs, width], stream)?
+                    .contiguous(false, stream)?,
+            )
+        };
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
         let value_rows = (columns
             && reduction == BatchedDotReduction::Native
@@ -1328,10 +1341,8 @@ impl PreparedBf16BatchedProduct {
             && outputs % 32 == 0)
             .then(|| rhs.contiguous(false, stream))
             .transpose()?;
-        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
-        let _ = query_rows;
         Ok(Some(Self {
-            weights,
+            layout,
             #[cfg(all(feature = "metal", not(feature = "cuda")))]
             value_rows,
             batch: rhs.dim(0),
@@ -1360,6 +1371,20 @@ impl PreparedBf16BatchedProduct {
             .batch
             .checked_mul(heads)
             .ok_or_else(|| Exception::custom("matrix batch count overflow"))?;
+        let weights = match &self.layout {
+            Bf16BatchedLayout::Projection(weights) => weights,
+            Bf16BatchedLayout::Decode(rhs) => {
+                use super::ordered_bf16_attention::{decode_values, OrderedBf16Attention};
+                if rows != 1 {
+                    return Ok(None);
+                }
+                return if self.columns {
+                    decode_values(lhs, rhs, query_banks, stream).map(Some)
+                } else {
+                    OrderedBf16Attention::strided_scores(lhs, rhs, self.reduction, stream)
+                };
+            }
+        };
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
         let batches = ProjectionBatches {
             query_heads: heads,
@@ -1374,7 +1399,7 @@ impl PreparedBf16BatchedProduct {
         if !self.columns && self.reduction == BatchedDotReduction::Row32 && self.outputs >= 64 {
             return bf16_row_tile(
                 lhs,
-                &self.weights,
+                weights,
                 rows,
                 self.width,
                 self.outputs,
@@ -1393,7 +1418,7 @@ impl PreparedBf16BatchedProduct {
         let groups = Array::from_slice(&ids, &[ids.len() as i32]);
         bf16_projection(
             &input,
-            &self.weights,
+            weights,
             Some(ProjectionGroups::ContiguousBatches(&groups)),
             self.columns,
             self.reduction,

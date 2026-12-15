@@ -192,7 +192,7 @@ impl RelativeAttentionKernel {
         } else {
             config.with_template_arg_bool("PUBLISH_PROBABILITIES", split_values)
         };
-        let probabilities_shape = [self.queries.dim(0), self.queries.dim(1), positions];
+        let probabilities_shape = [self.queries.dim(0), self.queries.dim(1), 1, positions];
         let output_shape = if split_values {
             probabilities_shape.as_slice()
         } else {
@@ -275,30 +275,7 @@ impl RelativeAttentionKernel {
         if !split_values {
             return Ok(Some(result));
         }
-        thread_local! { static VALUES: RefCell<Option<MetalKernel>> = const { RefCell::new(None) }; }
-        let config = CustomKernelConfig::new()
-            .with_template_arg_int("WIDTH", width)
-            .with_grid([32, width / 8, banks])
-            .with_thread_group([32, 1, 1])
-            .with_output_arg(self.queries.shape(), Dtype::Bfloat16);
-        VALUES.with_borrow_mut(|kernel| {
-            if kernel.is_none() {
-                *kernel = Some(MetalKernel::new(
-                    "bf16_relative_values",
-                    ["probs", "v"],
-                    ["output"],
-                    include_str!("relative_attention/decode_values.metal"),
-                    "",
-                    false,
-                    false,
-                )?);
-            }
-            kernel
-                .as_ref()
-                .expect("relative value kernel initialized")
-                .apply_one_device([&result, values], &config, stream)
-                .map(Some)
-        })
+        super::ordered_bf16_attention::decode_values(&result, values, banks, stream).map(Some)
     }
 
     /// Scores positions directly when the ordered Metal kernel supports the inputs.

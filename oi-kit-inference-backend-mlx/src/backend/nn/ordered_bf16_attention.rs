@@ -2,6 +2,34 @@
 
 use safemlx::{error::Exception, ops::indexing::TryIndexOp, Array, Stream};
 
+/// One query per head. The four FP32 chains read the original cache strides
+/// and fold an incomplete quartet into chain zero before the final BF16 cast.
+pub(super) fn decode_values(
+    probabilities: &Array,
+    values: &Array,
+    banks: i32,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    {
+        let width = values.dim(3);
+        debug_assert_eq!(width % 8, 0);
+        debug_assert_eq!(probabilities.dim(2), 1);
+        let shape = [probabilities.dim(0), probabilities.dim(1), 1, width];
+        let config = safemlx::fast::CustomKernelConfig::new()
+            .with_template_arg_int("WIDTH", width)
+            .with_grid([32, width / 8, banks])
+            .with_thread_group([32, 1, 1])
+            .with_output_arg(shape, safemlx::Dtype::Bfloat16);
+        decode_values_kernel::apply([probabilities, values], &config, stream)
+    }
+    #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+    {
+        let _ = (probabilities, values, banks, stream);
+        Err(unsupported())
+    }
+}
+
 /// The retained normalization and value roots of a three-sweep attention scan.
 #[derive(Default)]
 pub(crate) struct OrderedBf16Attention {
@@ -281,5 +309,15 @@ kernel!(
     "paged_bf16_scores.metal",
     ["q", "k"],
     "scores",
+    false
+);
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+kernel!(
+    decode_values_kernel,
+    "bf16_decode_values",
+    "bf16_decode_values.metal",
+    ["probs", "v"],
+    "output",
     false
 );
