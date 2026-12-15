@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0
+
+Partitioned decoders support chunked text prefill. Processors identify when a draft can reuse the media prefix after edits to the final text. Qwen4 resumes plain text at the committed decoder position. Use runtime and codec 0.6 types for family plans and execution.
+
 ## 0.5.0
 
 Shares MLA and expert execution across DeepSeek-V3/R1 and GLM-4.7-Flash. Replace `deepseek::v3` and `V3Args` with `deepseek::mla_moe` and `MlaMoeArgs`. Family plans use runtime 0.5.

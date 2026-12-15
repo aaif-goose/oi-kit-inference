@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+Metal reuses BF16 attention pipelines across query and cache lengths and reads strided cache views during single-token decode. The backend requires core 0.4.1.
+
 ## 0.4.0
 
 Implements revised attention, routing and checkpoint contracts. Use SafeMLX 0.6 for native values and core 0.4 and nn 0.3 for backend traits.

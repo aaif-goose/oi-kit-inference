@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+Draft prefill retains settled causal and speculative prefixes and coordinates their reuse across ranks. Implementations of `AutoregressiveMechanisms` must use `Clone + 'static` logits. Use owned or reference-counted values for scores that outlive a request. For automatic prompt caching with `TextSessionDriver`, use `TextPromptFor<B>` as the prefill input.
+
+`DriveControlledSpeculation` is no longer `Send` or `Sync`. Construct and run it on the same thread as the session.
+
 ## 0.5.0
 
 Updates memory planning for attention and expert execution. Construction errors retain classified sources. Remove the backend error parameter from `PreparedExecutionError` and use core 0.4 contracts.

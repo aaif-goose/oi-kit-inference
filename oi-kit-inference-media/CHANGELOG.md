@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+Media validation now requires core 0.4.1. Existing video and audio inputs remain compatible.
+
 ## 0.4.0
 
 Video validation accepts the core 0.4 `Video` type. Update the core dependency when constructing inputs.

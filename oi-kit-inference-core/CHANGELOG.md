@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+Adds optional session hooks for draft prefill, media prefix matching and export of settled speculative state. Existing implementations can use the defaults. An empty observation plan accepts a cached prompt whose remaining suffix is shorter than the full request.
+
 ## 0.4.0
 
 Adds attention and expert workspace capabilities. Handle `ModelLoadError` from plan installation in place of `ExecutionPlanTargetLoadError` and use `GatedDeltaScanWorkspace` for scan sizing.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0
+
+Use facade, architecture and runtime 0.6 types for model inspections, catalogue entries and memory forecasts.
+
 ## 0.5.0
 
 Hub inspection includes supplemental SafeTensors members. Use facade, architecture and runtime 0.5 types for inspections, memory forecasts and assessments.
