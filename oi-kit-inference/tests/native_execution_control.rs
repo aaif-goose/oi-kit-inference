@@ -1486,3 +1486,145 @@ where
     run.run(emit).unwrap();
     assert_eq!(run.token_ids(), expected.token_ids());
 }
+
+#[test]
+#[cfg_attr(feature = "metal", ignore = "requires Metal initialization")]
+fn unsent_drafts_preserve_required_tool_events() {
+    let root = fixture(false);
+    // Byte-level tokens let the constraint engine complete any legal
+    // fragment of the tool grammar, including the envelope and JSON keys.
+    let mut alphabet = ByteLevel::alphabet().into_iter().collect::<Vec<_>>();
+    alphabet.sort_unstable();
+    let vocabulary = alphabet
+        .into_iter()
+        .enumerate()
+        .map(|(id, ch)| (ch.to_string(), id as u32))
+        .collect::<tokenizers::models::bpe::Vocab>();
+    let mut tokenizer = Tokenizer::new(
+        tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocabulary, Vec::new())
+            .build()
+            .unwrap(),
+    );
+    tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
+    tokenizer.with_decoder(Some(ByteLevel::default()));
+    tokenizer
+        .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
+        .unwrap();
+    tokenizer
+        .save(root.0.join("tokenizer.json"), false)
+        .unwrap();
+    let path = root.0.join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["vocab_size"] = tokenizer.get_vocab_size(true).into();
+    config["eos_token_id"] = tokenizer.token_to_id("<|im_end|>").unwrap().into();
+    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let resolved =
+        oi_kit_inference_architectures::configuration::resolve_model_config(&config).unwrap();
+    write_tensor_plan(&root.0, resolved.architecture.checkpoint());
+    let plan = ExecutionPlan::fully_resident(
+        oi_kit_inference_core::DevicePlan::new("mlx", "cpu:0").unwrap(),
+    );
+    let (mut model, _) =
+        LoadedModel::load_execution_plan(&MlxBackendFactory::default(), &root.0, &plan, None)
+            .unwrap()
+            .into_parts();
+    let chat = model
+        .prepare_chat(ChatTemplateRequest {
+            messages: vec![serde_json::json!({"role":"user", "content":"Call lookup."})],
+            tools: vec![serde_json::json!({
+                "type":"function",
+                "function":{
+                    "name":"lookup",
+                    "parameters":{"type":"object","properties":{},"additionalProperties":false}
+                }
+            })],
+            tool_choice: ToolChoice::Required,
+            add_generation_prompt: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let settings = PreparedChatGenerationSettings {
+        overrides: GenerationConfigOverrides {
+            temperature: Some(0.7),
+            max_new_tokens: Some(128),
+            ..Default::default()
+        },
+        seed: 17,
+        ..Default::default()
+    };
+    let mut draft = model.begin_draft();
+    let step = model
+        .advance_draft(
+            &mut draft,
+            PreparedChatInput::rendered_prompt(&chat),
+            settings,
+            DraftPrefillLimits {
+                chunk: 4.try_into().unwrap(),
+                tail: 1.try_into().unwrap(),
+                retained_bytes: 4 << 20,
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(step.computed, 4);
+    // Script a valid assistant turn through the actual sampler and parser.
+    // The tiny fixture weights alone do not reliably choose a tool trigger.
+    let call = model
+        .encode(
+            "<tool_call>\n{\"name\":\"lookup\",\"arguments\":{}}\n</tool_call>",
+            false,
+        )
+        .unwrap();
+    let mut baseline = None;
+    for branch in [None, Some(draft)] {
+        let prepared = model.prepare_controlled_chat(&chat, settings).unwrap();
+        let mut records = Vec::new();
+        let mut run = if let Some(branch) = branch {
+            let session = model
+                .start_controlled_with_draft(
+                    prepared,
+                    &[],
+                    Default::default(),
+                    collect(&mut records),
+                    OutputMode::Semantic,
+                    branch,
+                )
+                .unwrap();
+            assert_eq!(session.draft_prefix_tokens(), 4);
+            session
+        } else {
+            model
+                .start_controlled(
+                    prepared,
+                    &[],
+                    Default::default(),
+                    collect(&mut records),
+                    OutputMode::Semantic,
+                )
+                .unwrap()
+        };
+        for (index, &token) in call.iter().enumerate() {
+            run.force_next_token(token).unwrap();
+            while run.token_ids().len() == index && run.finish_reason().is_none() {
+                run.step(collect(&mut records)).unwrap();
+            }
+        }
+        run.run(collect(&mut records)).unwrap();
+        let events = semantics(&records);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, SemanticEvent::ToolCallCompleted { .. }))
+                .count(),
+            1
+        );
+        let result = (run.token_ids().to_vec(), run.finish_reason(), events);
+        if let Some(expected) = &baseline {
+            assert_eq!(expected, &result)
+        } else {
+            baseline = Some(result)
+        }
+    }
+}
