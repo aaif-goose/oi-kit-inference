@@ -157,15 +157,19 @@ impl<T> DraftPrefill<T> {
     }
 
     pub(super) fn send_cache(
-        &self,
+        &mut self,
         session: &str,
         owner: &str,
         store: Option<SpeculativePromptCache>,
     ) -> Option<SpeculativePromptCache> {
-        if self.session != session || self.paired_owner() != Some(owner) {
+        let Some(paired) = self.paired_owner() else {
+            return store;
+        };
+        if self.session != session || paired != owner {
+            self.trim_to(0);
             return store;
         }
-        Some(
+        let cache = Some(
             store
                 .unwrap_or_else(|| SpeculativePromptCache::new(0))
                 .with_prefixes(self.current.iter().chain(&self.history).filter_map(|b| {
@@ -174,7 +178,9 @@ impl<T> DraftPrefill<T> {
                         _ => None,
                     }
                 })),
-        )
+        );
+        self.trim_to(0);
+        cache
     }
 
     fn rewind(&mut self, matched: usize) {

@@ -617,6 +617,8 @@ impl<
                     == oi_kit_inference_core::refinement::PredictionScoreKind::CausalConditional
             }),
         )?;
+        // The prepared lane pins only the winning checkpoint.
+        drop(prefix_cache);
         let output = crate::runtime::speculative::execute_speculative_batch(
             &mut self.runtime,
             drafting,

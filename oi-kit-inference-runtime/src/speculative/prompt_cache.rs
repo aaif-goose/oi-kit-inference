@@ -150,7 +150,7 @@ impl SpeculativePromptCache {
             self.selected.set(exact.1);
         }
         prompt.speculative_prefix = Some(Box::new(PrefixPrefill {
-            cache: self.clone(),
+            cache: self.for_span(hit),
             generation: Rc::downgrade(&self.store.borrow().generation),
             saved: hit.map(|e| Rc::downgrade(&e.state)),
             offset: 0,
@@ -197,6 +197,22 @@ impl SpeculativePromptCache {
     /// Discards snapshots when the caller can replace the paired source.
     pub fn clear(&self) {
         self.store.borrow_mut().clear();
+    }
+
+    /// Tracks attribution without pinning any candidate model state.
+    pub fn selection(&self) -> impl Fn() -> usize + use<> {
+        let selected = self.selected.clone();
+        move || selected.get()
+    }
+
+    fn for_span(&self, selected: Option<&Entry>) -> Self {
+        Self {
+            store: self.store.clone(),
+            hints: selected.into_iter().cloned().collect(),
+            stop_at_prefix: self.stop_at_prefix,
+            exact: self.exact.clone(),
+            selected: self.selected.clone(),
+        }
     }
 
     /// Materializes an intact prompt and the plain token spans eligible for native prefix reuse.
@@ -258,9 +274,9 @@ impl SpeculativePromptCache {
             })
             .max_by_key(|(_, e)| e.tokens.len())
             .map(|(i, _)| i);
-        let (offset, saved) = if let Some(e) =
-            hint.filter(|e| hit.is_none_or(|i| store.entries[i].tokens.len() <= e.tokens.len()))
-        {
+        let selected =
+            hint.filter(|e| hit.is_none_or(|i| store.entries[i].tokens.len() <= e.tokens.len()));
+        let (offset, saved) = if let Some(e) = selected {
             self.selected.set(e.tokens.len());
             (e.tokens.len(), Some(Rc::downgrade(&e.state)))
         } else if let Some(i) = hit {
@@ -276,7 +292,7 @@ impl SpeculativePromptCache {
         drop(store);
         Ok(Some(PrefixPrefill {
             exact: None,
-            cache: self.clone(),
+            cache: self.for_span(selected),
             generation,
             saved,
             offset,

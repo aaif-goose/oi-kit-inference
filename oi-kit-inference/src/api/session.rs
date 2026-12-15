@@ -263,15 +263,19 @@ where
             }
         };
         let limits = self.drafting_options()?;
+        let selected = cache.as_ref().map(SpeculativePromptCache::selection);
         let output = self.drafting.generate(
             self.model.borrow_mut(),
             request,
             limits,
             started,
-            cache.clone(),
+            cache,
             draft,
         )?;
-        Ok(attribute_prefix(output, cache.as_ref()))
+        Ok(attribute_prefix(
+            output,
+            selected.map(|read| read()).unwrap_or_default(),
+        ))
     }
 }
 
@@ -357,12 +361,12 @@ impl<
 
 fn attribute_prefix(
     output: GenerationOutput<GenerationStats>,
-    cache: Option<&SpeculativePromptCache>,
+    selected: usize,
 ) -> GenerationOutput<GenerationStats> {
     output.map_stats(|mut stats| {
-        if let (Some(cache), Some(paired)) = (cache, stats.drafting.as_ref()) {
-            if cache.selected_prefix() == paired.cached_prompt_tokens() {
-                stats.draft_prefix_tokens = cache.selected_prefix();
+        if let Some(paired) = stats.drafting.as_ref() {
+            if selected == paired.cached_prompt_tokens() {
+                stats.draft_prefix_tokens = selected;
             }
         }
         stats
@@ -788,17 +792,21 @@ where
         let limits = self
             .drafting_options()
             .map_err(PreparedChatError::Generation)?;
+        let selected = cache.as_ref().map(SpeculativePromptCache::selection);
         let output = self.drafting.controlled(
             self.model.borrow_mut(),
             request,
             options,
             limits,
             started,
-            cache.clone(),
+            cache,
             draft,
             drive,
         )?;
-        Ok(attribute_prefix(output, cache.as_ref()))
+        Ok(attribute_prefix(
+            output,
+            selected.map(|read| read()).unwrap_or_default(),
+        ))
     }
     /// Runs explicit advancement continuously, delivering bounded records on demand.
     /// Breaking delivery cancels the same driver and closes further step delivery.
