@@ -157,7 +157,8 @@ selects sampling settings, constraints and output policy.
   LFM3-1.7B text, LFM2 and Qwen on executions admitting split prefill. A
   refinement model with a causal, chunkable context can commit nonfinal text
   positions this way. The final context pass and numerical generation belong
-  to Send.
+  to Send. Plain token IDs on media-capable executions support the same
+  append and rewind behavior.
 - With speculative decoding, create the value on `planned.model()`, then
   advance and submit it on the **same planned model**. It owns the binding
   between target and source. Mutable access to both through `parts_mut`
