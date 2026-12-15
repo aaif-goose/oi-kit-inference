@@ -524,21 +524,27 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
     }
 
     fn publish_prompt_cache(&mut self) -> Result<(), ControlledGenerationError> {
-        if self.cancellation_requested()
-            || self.state.position().committed_tokens != 0
-            || !self.state.is_prefill_pending()
-        {
+        if self.cancellation_requested() {
             return Ok(());
         }
         let Some((run_id, cache)) = &mut self.prompt_cache else {
             return Ok(());
         };
-        if self.delivery.template.run_id == *run_id
-            && cache.publication_due(
-                self.state.position().execution_step,
-                &self.delivery.cancellation,
-            )
-        {
+        if self.delivery.template.run_id != *run_id {
+            return Ok(());
+        }
+        if self.state.position().committed_tokens != 0 || !self.state.is_prefill_pending() {
+            if let Some(promote) = cache.promotion.take() {
+                let mut boundary = self.state.boundary(&mut self.driver)?;
+                let (runtime, _, _) = boundary.mechanism_parts();
+                promote(runtime, cache, &self.delivery.cancellation)?;
+            }
+            return Ok(());
+        }
+        if cache.publication_due(
+            self.state.position().execution_step,
+            &self.delivery.cancellation,
+        ) {
             let mut boundary = self.state.boundary(&mut self.driver)?;
             let (runtime, _, _) = boundary.mechanism_parts();
             cache.publish(runtime, &self.delivery.cancellation)?;

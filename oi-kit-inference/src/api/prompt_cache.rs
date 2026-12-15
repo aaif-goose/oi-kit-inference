@@ -53,13 +53,37 @@ pub(super) struct AttachedPromptCache<B: TextGenerationBackend, S: TextExecution
     ) -> Result<oi_kit_inference_core::cache::PromptCacheManifest, BackendFailure>,
 }
 
+pub(super) type Promotion<'a, B, S> = Box<
+    dyn FnOnce(
+            &mut ModelRuntime<B, S>,
+            &mut PromptCacheRun<'a, B, S>,
+            &GenerationCancellationToken,
+        ) -> Result<(), PreparedChatError>
+        + 'a,
+>;
+
 pub(super) struct PromptCacheRun<'a, B: TextGenerationBackend, S: TextExecutionSession<B>> {
     attached: &'a AttachedPromptCache<B, S>,
     pub(super) stats: PromptCacheStats,
     publication: Option<(u64, Vec<u32>)>,
+    pub(super) promotion: Option<Promotion<'a, B, S>>,
 }
 
 impl<B: TextGenerationBackend, S: TextExecutionSession<B>> PromptCacheRun<'_, B, S> {
+    pub(super) fn needs_promotion(&self) -> bool {
+        self.publication.is_none()
+    }
+
+    pub(super) fn publish_prefix(
+        &mut self,
+        runtime: &mut ModelRuntime<B, S>,
+        cancel: &GenerationCancellationToken,
+        prefix: Vec<u32>,
+    ) -> Result<(), PreparedChatError> {
+        self.publication = Some((0, prefix));
+        self.publish(runtime, cancel)
+    }
+
     pub(super) fn publication_due(&self, step: u64, cancel: &GenerationCancellationToken) -> bool {
         !cancel.is_cancelled()
             && self
@@ -256,6 +280,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B>> AttachedPromptCache<B
         let chunks = remaining.saturating_sub(1) / chunk;
         PromptCacheRun {
             attached: self,
+            promotion: None,
             publication: (chunks != 0)
                 .then(|| (chunks as u64, tokens[..reused + chunks * chunk].to_vec())),
             stats: PromptCacheStats {

@@ -123,8 +123,9 @@ saved prefix invalidates that boundary even if later tokens coincide.
 boundary is necessary because sliding windows can evict older keys and
 recurrent state can summarize discarded input. A miss follows normal
 prompt-cache lookup and suffix or full prefill. Send can publish the last
-nonfinal chunk of the remaining suffix. A short suffix can leave the prior
-store entry unchanged.
+nonfinal chunk of the remaining suffix. For a shorter suffix the adopted native boundary
+remains available for publication after committed output, so later turns
+can reuse it even when the remaining prefill fits in a single chunk.
 
 `fork_draft` shares the complete settled slot under a caller-supplied byte
 allowance. The last owner moves it into execution. Other writers first fork

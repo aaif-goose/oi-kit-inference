@@ -276,6 +276,10 @@ pub(super) trait Candidate<B: TextGenerationBackend, S: TextExecutionSession<B>>
         session: &str,
         prompt: &mut S::Prompt,
     ) -> Result<usize, PreparedChatError>;
+    fn promotion<'a>(&self) -> Option<super::prompt_cache::Promotion<'a, B, S>>
+    where
+        B: 'a,
+        S: 'a;
     fn matched(&mut self, session: &str, tokens: &[u32]) -> usize;
     fn consume(
         &mut self,
@@ -335,6 +339,29 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B> + NativeTextStateSessi
         *prompt = cursor.pending;
         Ok(cursor.position)
     }
+    fn promotion<'a>(&self) -> Option<super::prompt_cache::Promotion<'a, B, S>>
+    where
+        B: 'a,
+        S: 'a,
+    {
+        let boundary = self.current.as_ref()?;
+        let Payload::Native(slot) = &boundary.state else {
+            return None;
+        };
+        let retained = slot.clone();
+        let prefix = boundary.prefix.clone();
+        Some(Box::new(move |runtime, cache, cancel| {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let mut slot = writable_slot(runtime, retained)?;
+            S::exchange_native_text_state(runtime, &mut slot).map_err(backend)?;
+            let result = cache.publish_prefix(runtime, cancel, prefix.to_vec());
+            S::exchange_native_text_state(runtime, &mut slot).map_err(backend)?;
+            result
+        }))
+    }
+
     fn matched(&mut self, session: &str, tokens: &[u32]) -> usize {
         let n = if self.session == session && self.paired_owner().is_none() {
             self.matching_positions(tokens)
@@ -419,12 +446,24 @@ pub(super) fn prepare_prefix<'a, B: TextGenerationBackend, S: TextExecutionSessi
         } else {
             None
         };
-    if let Some(draft) = draft {
+    let promotion = if let Some(draft) = draft {
+        let saved = if live > 0 && active.is_some() {
+            draft.promotion()
+        } else {
+            None
+        };
         draft.consume(runtime, live > 0)?;
-    }
+        saved
+    } else {
+        None
+    };
     stats.prefill_time = started.elapsed();
     let reused = live + stats.reused_tokens;
-    let run = active.map(|cache| cache.plan_publication(runtime, config, tokens, reused, stats));
+    let mut run =
+        active.map(|cache| cache.plan_publication(runtime, config, tokens, reused, stats));
+    if let Some(cache) = run.as_mut().filter(|c| c.needs_promotion()) {
+        cache.promotion = promotion;
+    }
     if run.is_none() && live > 0 {
         let limit = runtime.effective_prefill_chunk(
             config.prefill_chunk_policy(),

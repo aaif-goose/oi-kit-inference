@@ -511,16 +511,25 @@ impl<
                 &mut on_event,
             )
             .map_err(map_committed_generation_error)?;
+            let prefill_chunk_tokens = source.generator.prefill_chunk_tokens();
+            let first = source.time_to_first_token;
+            let mut cache = source.prompt_cache.take();
+            drop(source);
+            if let Some(cache) = &mut cache {
+                if let Some(promote) = cache.promotion.take() {
+                    promote(&mut self.runtime, cache, &cancellation)?;
+                }
+            }
             let stats = super::GenerationStats {
                 draft_prefix_tokens,
-                prompt_cache: source.prompt_cache.take().map(|cache| cache.stats),
-                prefill_chunk_tokens: source.generator.prefill_chunk_tokens(),
+                prompt_cache: cache.map(|cache| cache.stats),
+                prefill_chunk_tokens,
                 ..Default::default()
             };
             Ok(GenerationOutput::new(
                 token_ids,
                 finish_reason,
-                oi_kit_inference_core::GenerationTiming::new(source.time_to_first_token),
+                oi_kit_inference_core::GenerationTiming::new(first),
                 stats,
             ))
         })();

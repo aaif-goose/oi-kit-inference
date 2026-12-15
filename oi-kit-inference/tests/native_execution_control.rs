@@ -1107,6 +1107,37 @@ fn unsent_drafts_share_prefixes_and_isolate_branches() {
         )
         .unwrap();
     assert_eq!((step.status, step.computed), (DraftStatus::Pending, 4));
+    let request = || GenerationRequest {
+        input: PreparedChatInput::token_ids(&chat, vec![4; 5]),
+        settings: PreparedChatGenerationSettings {
+            overrides: GenerationConfigOverrides {
+                temperature: Some(0.),
+                max_new_tokens: Some(4),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        output_mode: OutputMode::Text,
+        control_handle: None,
+        cancellation: Default::default(),
+        caller_stop_sequences: &[],
+        on_event: |_| {},
+    };
+    let sibling = cached.fork_draft(&draft, 4 << 20).unwrap().unwrap();
+    for (branch, controlled) in [(draft, false), (sibling, true)] {
+        cached.prompt_cache_store().unwrap().clear().unwrap();
+        let submitted = if controlled {
+            cached
+                .session()
+                .with_controlled_with_draft(request(), branch, Default::default(), |c| c.run())
+                .unwrap()
+        } else {
+            cached.generate_with_draft(request(), branch).unwrap()
+        };
+        let next = cached.session().generate(request()).unwrap();
+        assert_eq!(next.stats().cached_prompt_tokens(), 4);
+        assert_eq!(submitted.token_ids(), next.token_ids());
+    }
     for plan in [
         plan.clone(),
         plan.with_paged_state(
