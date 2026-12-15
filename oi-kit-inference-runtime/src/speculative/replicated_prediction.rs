@@ -606,23 +606,69 @@ where
         cache
             .bind_prepared_input(Some(&identity))
             .map_err(N::session_error)?;
-        if let Some((_,positions))=&spans.exact {
-            if let Some(saved)=spans.saved.as_ref().and_then(|s|s.upgrade()) {
-                if let Some((snapshot,output))=saved.downcast_ref::<(Self::TargetCache,EmbeddedPredictionOutput<B::Tensor>)>() {
-                    if let Some(copy)=self.control_target_snapshot(snapshot,context).map_err(N::session_error)? {
+        if let Some((_, positions)) = &spans.exact {
+            if let Some(saved) = spans.saved.as_ref().and_then(|s| s.upgrade()) {
+                if let Some((snapshot, output)) =
+                    saved.downcast_ref::<(Self::TargetCache, EmbeddedPredictionOutput<B::Tensor>)>()
+                {
+                    if let Some(copy) = self
+                        .control_target_snapshot(snapshot, context)
+                        .map_err(N::session_error)?
+                    {
                         cache.restore_prefix(copy);
-                        return Ok((output.clone(),0,*positions));
+                        return Ok((output.clone(), 0, *positions));
                     }
                 }
             }
-            let (output,count)=self.prefill_prediction_span(input,cache,context,observers,Some(&identity),&mut tail,false)?;
-            let estimate=self.control_target_estimate(cache).and_then(|e|[&output.logits,&output.capture,&output.tokens].into_iter()
-                .try_fold(e.retained_bytes,|bytes,t|bytes.checked_add(M::control_tensor_estimate(t)?.retained_bytes)));
-            spans.publish_optional(estimate,||{
-                let Some(snapshot)=self.control_target_snapshot(cache,context).map_err(N::session_error)? else{return Ok(None)};
-                Ok::<_,M::Error>(Some((snapshot,output.clone())))
+            let (output, count) = self.prefill_prediction_span(
+                input,
+                cache,
+                context,
+                observers,
+                Some(&identity),
+                &mut tail,
+                false,
+            )?;
+            // Prediction has already consumed the prompt. Only its final row
+            // seeds the first proposal. Copy views to release the full backing.
+            let sequence = validate_prediction_output::<M>(&output, None)?;
+            let row = sequence
+                .checked_sub(1)
+                .ok_or_else(M::empty_prediction_input)?;
+            let last = [
+                M::tensor_row(output.logits(), row, context)?,
+                M::tensor_row(output.capture(), row, context)?,
+                M::token_range(output.tokens(), row, sequence, context)?,
+            ];
+            let estimate = self.control_target_estimate(cache).and_then(|e| {
+                last.iter().try_fold(e.retained_bytes, |bytes, t| {
+                    bytes.checked_add(M::control_tensor_estimate(t)?.retained_bytes)
+                })
+            });
+            spans.publish_optional(estimate, || {
+                let Some(snapshot) = self
+                    .control_target_snapshot(cache, context)
+                    .map_err(N::session_error)?
+                else {
+                    return Ok(None);
+                };
+                let copy =
+                    |tensor| M::control_tensor_snapshot(tensor, context).map_err(N::session_error);
+                let Some(logits) = copy(&last[0])? else {
+                    return Ok(None);
+                };
+                let Some(capture) = copy(&last[1])? else {
+                    return Ok(None);
+                };
+                let Some(tokens) = copy(&last[2])? else {
+                    return Ok(None);
+                };
+                Ok::<_, M::Error>(Some((
+                    snapshot,
+                    EmbeddedPredictionOutput::new(logits, capture, tokens),
+                )))
             })?;
-            return Ok((output,count,0));
+            return Ok((output, count, 0));
         }
         if let Some(saved) = spans.saved.take() {
             let saved = saved.upgrade().and_then(|state| {
