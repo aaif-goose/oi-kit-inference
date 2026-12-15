@@ -255,16 +255,7 @@ pub(crate) fn bf16_row_projection(
     groups: Option<(&Array, bool)>,
     stream: &Stream,
 ) -> Result<Option<Array>, Exception> {
-    bf16_projection(
-        input,
-        weight,
-        groups.map(|(ids, sorted)| ProjectionGroups::Unchecked { ids, sorted }),
-        false,
-        BatchedDotReduction::Native,
-        None,
-        stream,
-        groups.is_none(),
-    )
+    bf16_projection(input, weight, groups, false, None, stream, groups.is_none())
 }
 
 /// Reduced-precision column-major affine dot order. Parameters retain packed
@@ -316,7 +307,6 @@ fn ordered_bf16_affine(
             &contiguous_weight,
             None,
             columns_order,
-            BatchedDotReduction::Native,
             contiguous_bias.as_ref(),
             stream,
             false,
@@ -377,12 +367,6 @@ fn ordered_bf16_affine(
     Ok(Some(Array::from_slice(&output, &shape)))
 }
 
-// Host-generated batch indices are bounded by construction. Preserve device
-// validation for arbitrary routed rows without synchronizing every attention tile.
-enum ProjectionGroups<'a> {
-    Unchecked { ids: &'a Array, sorted: bool },
-    ContiguousBatches(&'a Array),
-}
 fn validate_projection_group_geometry(ids: &Array, rows: i32) -> Result<(), Exception> {
     if ids.ndim() != 1
         || ids.dim(0) != rows
@@ -501,9 +485,8 @@ fn row_dot_load_steps(width: i32, columns: i32) -> i32 {
 fn bf16_projection(
     input: &Array,
     weight: &Array,
-    groups: Option<ProjectionGroups<'_>>,
+    groups: Option<(&Array, bool)>,
     columns: bool,
-    reduction: BatchedDotReduction,
     bias: Option<&Array>,
     stream: &Stream,
     tile_dense: bool,
@@ -521,7 +504,7 @@ fn bf16_projection(
         let width = input.dim(-1);
         if input.dtype() != Dtype::Bfloat16
             || weight.dtype() != Dtype::Bfloat16
-            || (!columns && width % 32 != 0 && reduction != BatchedDotReduction::Sequential)
+            || (!columns && width % 32 != 0)
             || width == 0
             || stream.get_device()?.get_type()? != DeviceType::Gpu
         {
@@ -539,7 +522,6 @@ fn bf16_projection(
             return Err(Exception::custom("invalid row projection geometry"));
         }
         if columns
-            && reduction == BatchedDotReduction::Native
             && groups.is_none()
             && bias.is_none()
             && (4..=32).contains(&width)
@@ -572,18 +554,14 @@ fn bf16_projection(
             )
             .map(Some);
         }
-        let ids = match groups.as_ref() {
-            Some(ProjectionGroups::Unchecked { ids, sorted }) => {
+        let ids = match groups {
+            Some((ids, sorted)) => {
                 let banks = weight.dim(0);
                 let ids = validate_projection_groups(ids, rows, banks, stream)?;
-                if reduction == BatchedDotReduction::Native && outputs >= 64 && outputs % 4 == 0 {
-                    return bf16_group_tile(input, weight, &ids, *sorted, None, stream).map(Some);
+                if outputs >= 64 && outputs % 4 == 0 {
+                    return bf16_group_tile(input, weight, &ids, sorted, None, stream).map(Some);
                 }
                 ids
-            }
-            Some(ProjectionGroups::ContiguousBatches(ids)) => {
-                validate_projection_group_geometry(ids, rows)?;
-                ids.as_dtype(Dtype::Int32, stream)?
             }
             None => Array::from_slice(&[0i32], &[1]),
         };
@@ -602,10 +580,6 @@ fn bf16_projection(
             .with_template_arg_int("BIAS", i32::from(bias.is_some()))
             .with_template_arg_int("WIDTH", width)
             .with_template_arg_int("COLUMNS", i32::from(columns))
-            .with_template_arg_int(
-                "SEQUENTIAL",
-                i32::from(reduction == BatchedDotReduction::Sequential),
-            )
             .with_template_arg_int("OUTPUTS", outputs)
             .with_template_arg_int("GROUPED", i32::from(groups.is_some()))
             // Each lane reuses one weight load across four independent dots.
@@ -662,7 +636,6 @@ fn bf16_projection(
                         " } return;",
                         "}",
                         "float sum = 0.0f;",
-                        "if (SEQUENTIAL) { if(lane==0) { for(uint k=0;k<WIDTH;++k) sum+=float(input[size_t(row)*WIDTH+k])*float(weight[base+k]); output[size_t(row)*OUTPUTS+col]=bfloat16_t(BIAS ? sum + float(bias[col]) : sum); } return; }",
                         "if (COLUMNS) {",
                         " if(lane<4) { for(uint k=lane; k+3-lane<WIDTH; k+=4) sum+=float(input[size_t(row)*WIDTH+k])*float(weight[base+k]); }",
                         " if(lane==0) { for(uint k=(WIDTH/4)*4; k<WIDTH; ++k) sum+=float(input[size_t(row)*WIDTH+k])*float(weight[base+k]); }",
@@ -693,24 +666,14 @@ fn bf16_projection(
     }
     #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
     {
-        let _ = (
-            input, weight, groups, columns, reduction, bias, stream, tile_dense,
-        );
+        let _ = (input, weight, groups, columns, bias, stream, tile_dense);
         Ok(None)
     }
 }
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
-struct ProjectionBatches {
-    query_heads: i32,
-    key_value_heads: i32,
-    query_banks: i32,
-}
-
-#[cfg(all(feature = "metal", not(feature = "cuda")))]
 enum RowProjectionTile<'a> {
     Dense,
-    RepeatedHeads(ProjectionBatches),
     Indexed(&'a Array),
     Routed {
         tiles: &'a Array,
@@ -1011,41 +974,23 @@ fn bf16_row_tile(
     if matches!(tile, RowProjectionTile::Dense) && rows > 1 && outputs % 32 == 0 {
         return bf16_paired_row_tile(input, weight, rows, width, outputs, stream);
     }
-    let (batches, indices, tiles, tile_columns) = match tile {
-        RowProjectionTile::Dense => (None, None, None, 1),
-        RowProjectionTile::RepeatedHeads(batches) => (Some(batches), None, None, 1),
-        RowProjectionTile::Indexed(ids) => (None, Some(ids), None, 1),
+    let (indices, tiles, tile_columns) = match tile {
+        RowProjectionTile::Dense => (None, None, 1),
+        RowProjectionTile::Indexed(ids) => (Some(ids), None, 1),
         RowProjectionTile::Routed {
             tiles,
             rows,
             columns,
-        } => (None, None, Some((tiles, rows)), columns),
+        } => (None, Some((tiles, rows)), columns),
     };
-    let grouped = batches.is_some();
-    let batches = batches.unwrap_or(ProjectionBatches {
-        query_heads: 1,
-        key_value_heads: 1,
-        query_banks: 1,
-    });
-    let tile_rows = match (rows, grouped, indices.is_some(), tiles) {
-        (_, _, _, Some((_, tile_rows))) => tile_rows,
-        (1, _, _, _) | (_, _, true, _) => 1,
-        (_, true, _, _) => 4,
+    let tile_rows = match (rows, indices.is_some(), tiles) {
+        (_, _, Some((_, tile_rows))) => tile_rows,
+        (1, _, _) | (_, true, _) => 1,
         _ => 8,
     };
-    let row_tiles = (rows - 1) / tile_rows + 1;
-    let grid_depth = if let Some((tiles, _)) = tiles {
-        tiles.dim(0) - 1
-    } else {
-        batches
-            .query_banks
-            .checked_mul(row_tiles)
-            .ok_or_else(|| Exception::custom("projection tile count overflow"))?
-    };
+    let grid_depth = tiles.map_or((rows - 1) / tile_rows + 1, |(tiles, _)| tiles.dim(0) - 1);
     let (grid_columns, simd_groups) = if indices.is_some() {
         (outputs / 4, 1)
-    } else if grouped {
-        (((outputs - 1) / 16 + 1) * 4, 4)
     } else {
         let columns = outputs / (4 * tile_columns);
         let simd = if columns % 4 == 0 {
@@ -1071,18 +1016,13 @@ fn bf16_row_tile(
     *shape.last_mut().expect("matrix input rank") = outputs;
     let config = CustomKernelConfig::new()
         .with_template_arg_int("WIDTH", width)
-        .with_template_arg_int("OUTPUTS", outputs)
-        .with_template_arg_int("ROWS", rows)
         .with_template_arg_int("TILE_ROWS", tile_rows)
         .with_template_arg_int("TILE_COLUMNS", tile_columns)
-        .with_template_arg_bool("GROUPED", grouped)
         .with_template_arg_bool("INDEXED", indices.is_some())
         .with_template_arg_bool("SHARED_INPUT", shared_input)
         .with_template_arg_bool("ROUTED_TILES", tiles.is_some())
-        .with_template_arg_int("HEADS", batches.query_heads)
-        .with_template_arg_int("KV_HEADS", batches.key_value_heads)
-        .with_template_arg_int("REPEATS", batches.query_heads / batches.key_value_heads)
-        .with_template_arg_int("ROW_TILES", row_tiles)
+        .with_template_arg_int("OUTPUTS", outputs)
+        .with_template_arg_int("ROWS", rows)
         .with_grid([32, grid_columns, grid_depth])
         .with_thread_group([32, simd_groups, 1])
         .with_output_arg(shape, Dtype::Bfloat16);
@@ -1233,75 +1173,89 @@ fn bf16_short_column_projection(
 }
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
-fn bf16_value_tile(
+fn bf16_attention_tile(
     input: &Array,
-    values: &Array,
-    outputs: i32,
-    batches: ProjectionBatches,
+    rhs: &Array,
+    banks: i32,
+    reduction: BatchedDotReduction,
+    values: bool,
     stream: &Stream,
 ) -> Result<Array, Exception> {
     use safemlx::fast::{CustomKernelConfig, MetalKernel};
     use std::cell::RefCell;
 
     thread_local! {
-        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        static SCORES: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        static VALUES: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
     let rows = input.dim(2);
-    let mut shape = input.shape().to_vec();
-    shape[3] = outputs;
+    let outputs = if values { rhs.dim(3) } else { rhs.dim(2) };
     let config = CustomKernelConfig::new()
-        .with_template_arg_int("WIDTH", input.dim(3))
-        .with_template_arg_int("OUTPUTS", outputs)
-        .with_template_arg_int("ROWS", rows)
-        .with_template_arg_int("HEADS", batches.query_heads)
-        .with_template_arg_int("KV_HEADS", batches.key_value_heads)
-        .with_template_arg_int("REPEATS", batches.query_heads / batches.key_value_heads)
-        .with_grid([outputs, rows, batches.query_banks])
-        .with_thread_group([32, 1, 1])
-        .with_output_arg(shape, Dtype::Bfloat16);
-    KERNEL.with(|cell| {
-        if cell.borrow().is_none() {
-            *cell.borrow_mut() = Some(MetalKernel::new(
-                "bf16_grouped_value_tile",
-                ["input", "values"],
+        .with_template_arg_int("REPEATS", input.dim(1) / rhs.dim(1))
+        .with_output_arg([input.dim(0), input.dim(1), rows, outputs], Dtype::Bfloat16);
+    let (slot, name, inputs, source, config) = if values {
+        (
+            &VALUES,
+            "bf16_grouped_value_tile",
+            ["input", "values"],
+            include_str!("bf16_grouped_value_tile.metal"),
+            config
+                .with_template_arg_bool("SEQUENTIAL", reduction == BatchedDotReduction::Sequential)
+                .with_template_arg_int("OUTPUTS", outputs)
+                .with_grid([outputs, rows, banks])
+                .with_thread_group([32, 1, 1]),
+        )
+    } else {
+        let threads = ((rows - 1) / 4 + 1)
+            .checked_mul(32)
+            .ok_or_else(|| Exception::custom("attention tile count overflow"))?;
+        (
+            &SCORES,
+            "bf16_grouped_score_tile",
+            ["q", "k"],
+            include_str!("bf16_grouped_score_tile.metal"),
+            config
+                .with_template_arg_int("WIDTH", input.dim(3))
+                .with_grid([threads, ((outputs - 1) / 16 + 1) * 4, banks])
+                .with_thread_group([32, 4, 1]),
+        )
+    };
+    slot.with_borrow_mut(|kernel| {
+        if kernel.is_none() {
+            *kernel = Some(MetalKernel::new(
+                name,
+                inputs,
                 ["output"],
-                include_str!("bf16_grouped_value_tile.metal"),
+                source,
                 "",
                 true,
                 false,
             )?);
         }
-        cell.borrow()
+        kernel
             .as_ref()
-            .expect("grouped value tile kernel initialized")
-            .apply_one_device([input, values], &config, stream)
+            .expect("initialized attention tile")
+            .apply_one_device([input, rhs], &config, stream)
     })
 }
 
-/// Decode reads the cache directly. Query tiles share contiguous projection
-/// layouts, including token-major values for multi-row products.
 enum Bf16BatchedLayout {
-    Decode(Array),
-    Projection(Array),
+    StridedScores(Array),
+    TiledScores(Array),
+    Values(Array),
 }
 
-/// Invocation-local RHS layouts for exact batched BF16 products.
+/// Select the reduction before tiling. Prepare contiguous KV heads once for
+/// tiled products, retaining strided cache views for single-query decode.
 pub(crate) struct PreparedBf16BatchedProduct {
     layout: Bf16BatchedLayout,
-    #[cfg(all(feature = "metal", not(feature = "cuda")))]
-    value_rows: Option<Array>,
-    batch: i32,
-    heads: i32,
-    width: i32,
-    outputs: i32,
-    columns: bool,
     reduction: BatchedDotReduction,
 }
 
 impl PreparedBf16BatchedProduct {
     pub(crate) fn new(
         rhs: &Array,
-        columns: bool,
+        values: bool,
         reduction: BatchedDotReduction,
         query_rows: i32,
         stream: &Stream,
@@ -1310,124 +1264,63 @@ impl PreparedBf16BatchedProduct {
             || rhs.size() == 0
             || rhs.dtype() != safemlx::Dtype::Bfloat16
             || rhs.ndim() != 4
-            || (!columns && rhs.dim(2) % 32 != 0 && reduction != BatchedDotReduction::Sequential)
+            || (!values && rhs.dim(2) % 32 != 0 && reduction != BatchedDotReduction::Sequential)
             || stream.get_device()?.get_type()? != safemlx::DeviceType::Gpu
         {
             return Ok(None);
         }
-        let batches = rhs
-            .dim(0)
-            .checked_mul(rhs.dim(1))
-            .ok_or_else(|| Exception::custom("matrix batch count overflow"))?;
-        let width = rhs.dim(2);
-        let outputs = rhs.dim(3);
-        // A growing cache changes the score column count and the value dot
-        // width on every step. Keep both out of Metal template arguments.
-        let layout = if query_rows == 1
-            && (!columns || (reduction == BatchedDotReduction::Native && outputs % 8 == 0))
-        {
-            Bf16BatchedLayout::Decode(rhs.clone())
-        } else {
-            Bf16BatchedLayout::Projection(
-                rhs.swap_axes(-1, -2, stream)?
-                    .reshape(&[batches, outputs, width], stream)?
-                    .contiguous(false, stream)?,
+        let layout = if values {
+            Bf16BatchedLayout::Values(if query_rows > 1 {
+                rhs.contiguous(false, stream)?
+            } else {
+                rhs.clone()
+            })
+        } else if query_rows > 1 && reduction == BatchedDotReduction::Row32 && rhs.dim(3) >= 64 {
+            Bf16BatchedLayout::TiledScores(
+                rhs.swap_axes(-1, -2, stream)?.contiguous(false, stream)?,
             )
+        } else {
+            Bf16BatchedLayout::StridedScores(rhs.clone())
         };
-        #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        let value_rows = (columns
-            && reduction == BatchedDotReduction::Native
-            && query_rows > 1
-            && outputs % 32 == 0)
-            .then(|| rhs.contiguous(false, stream))
-            .transpose()?;
-        Ok(Some(Self {
-            layout,
-            #[cfg(all(feature = "metal", not(feature = "cuda")))]
-            value_rows,
-            batch: rhs.dim(0),
-            heads: rhs.dim(1),
-            width,
-            outputs,
-            columns,
-            reduction,
-        }))
+        Ok(Some(Self { layout, reduction }))
     }
 
     pub(crate) fn apply(&self, lhs: &Array, stream: &Stream) -> Result<Option<Array>, Exception> {
+        use super::ordered_bf16_attention::{decode_values, OrderedBf16Attention};
+        let (rhs, width) = match &self.layout {
+            Bf16BatchedLayout::StridedScores(rhs) | Bf16BatchedLayout::Values(rhs) => {
+                (rhs, rhs.dim(2))
+            }
+            Bf16BatchedLayout::TiledScores(rhs) => (rhs, rhs.dim(3)),
+        };
         if lhs.size() == 0
             || lhs.dtype() != safemlx::Dtype::Bfloat16
             || lhs.ndim() != 4
-            || lhs.dim(0) != self.batch
-            || lhs.dim(1) % self.heads != 0
-            || lhs.dim(3) != self.width
+            || lhs.dim(0) != rhs.dim(0)
+            || lhs.dim(1) % rhs.dim(1) != 0
+            || lhs.dim(3) != width
         {
             return Ok(None);
         }
         let rows = lhs.dim(2);
         let heads = lhs.dim(1);
-        let repeats = heads / self.heads;
-        let query_banks = self
-            .batch
+        let query_banks = lhs
+            .dim(0)
             .checked_mul(heads)
             .ok_or_else(|| Exception::custom("matrix batch count overflow"))?;
-        let weights = match &self.layout {
-            Bf16BatchedLayout::Projection(weights) => weights,
-            Bf16BatchedLayout::Decode(rhs) => {
-                use super::ordered_bf16_attention::{decode_values, OrderedBf16Attention};
-                if rows != 1 {
-                    return Ok(None);
-                }
-                return if self.columns {
-                    decode_values(lhs, rhs, query_banks, stream).map(Some)
-                } else {
-                    OrderedBf16Attention::strided_scores(lhs, rhs, self.reduction, stream)
-                };
-            }
-        };
-        #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        let batches = ProjectionBatches {
-            query_heads: heads,
-            key_value_heads: self.heads,
-            query_banks,
-        };
-        #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        if let Some(values) = self.value_rows.as_ref().filter(|_| rows > 1) {
-            return bf16_value_tile(lhs, values, self.outputs, batches, stream).map(Some);
+        if matches!(self.layout, Bf16BatchedLayout::StridedScores(_)) {
+            return OrderedBf16Attention::strided_scores(lhs, rhs, self.reduction, stream);
+        }
+        let values = matches!(self.layout, Bf16BatchedLayout::Values(_));
+        if values && rows == 1 && self.reduction == BatchedDotReduction::Native {
+            return decode_values(lhs, rhs, query_banks, stream).map(Some);
         }
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        if !self.columns && self.reduction == BatchedDotReduction::Row32 && self.outputs >= 64 {
-            return bf16_row_tile(
-                lhs,
-                weights,
-                rows,
-                self.width,
-                self.outputs,
-                RowProjectionTile::RepeatedHeads(batches),
-                None,
-                stream,
-            )
-            .map(Some);
+        {
+            bf16_attention_tile(lhs, rhs, query_banks, self.reduction, values, stream).map(Some)
         }
-        let input = lhs.reshape(&[-1, self.width], stream)?;
-        // query_banks = batch * heads and repeats = heads / key-value heads;
-        // every generated bank is in 0..batch*key-value-heads (weights.dim(0)).
-        let ids = (0..query_banks)
-            .flat_map(|head| std::iter::repeat_n(head / repeats, rows as usize))
-            .collect::<Vec<_>>();
-        let groups = Array::from_slice(&ids, &[ids.len() as i32]);
-        bf16_projection(
-            &input,
-            weights,
-            Some(ProjectionGroups::ContiguousBatches(&groups)),
-            self.columns,
-            self.reduction,
-            None,
-            stream,
-            false,
-        )?
-        .map(|output| output.reshape(&[self.batch, heads, rows, self.outputs], stream))
-        .transpose()
+        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+        Ok(None)
     }
 }
 

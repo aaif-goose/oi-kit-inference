@@ -13,12 +13,12 @@ pub(super) fn decode_values(
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     {
         let width = values.dim(3);
-        debug_assert_eq!(width % 8, 0);
+        debug_assert!(width > 0);
         debug_assert_eq!(probabilities.dim(2), 1);
         let shape = [probabilities.dim(0), probabilities.dim(1), 1, width];
         let config = safemlx::fast::CustomKernelConfig::new()
             .with_template_arg_int("WIDTH", width)
-            .with_grid([32, width / 8, banks])
+            .with_grid([32, (width - 1) / 8 + 1, banks])
             .with_thread_group([32, 1, 1])
             .with_output_arg(shape, safemlx::Dtype::Bfloat16);
         decode_values_kernel::apply([probabilities, values], &config, stream)
