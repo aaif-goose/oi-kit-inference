@@ -1701,6 +1701,7 @@ fn media_outputs(
                     control_handle: None,
                     on_event: |_| {},
                 };
+                let split = session.model().prefill_chunking_support().is_ok();
                 for length in [3, 5, 7] {
                     let step = session.advance_draft(
                         &mut text,
@@ -1709,6 +1710,13 @@ fn media_outputs(
                         limits,
                         &Default::default(),
                     )?;
+                    if !split {
+                        ensure!(
+                            step.status == DraftStatus::Unavailable && text.positions() == 0,
+                            "indivisible execution retained a partial prefix: {step:?}"
+                        );
+                        continue;
+                    }
                     ensure!(
                         (step.reused, step.computed) == (length - 3, 2),
                         "plain text stopped advancing: {step:?}"
@@ -1718,7 +1726,7 @@ fn media_outputs(
                 let expected = session.generate(request(ids.clone()))?;
                 let resumed = session.generate_with_draft(request(ids), text)?;
                 ensure!(
-                    resumed.stats().draft_prefix_tokens == 4
+                    resumed.stats().draft_prefix_tokens == if split { 4 } else { 0 }
                         && resumed.token_ids() == expected.token_ids()
                         && resumed.finish_reason() == expected.finish_reason(),
                     "plain text rewind differs from ordinary generation"
