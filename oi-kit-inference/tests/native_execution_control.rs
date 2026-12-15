@@ -1123,6 +1123,38 @@ fn unsent_drafts_share_prefixes_and_isolate_branches() {
         caller_stop_sequences: &[],
         on_event: |_| {},
     };
+    // A longer matching entry exceeds a one-chunk budget. A stale
+    // entry fits but has different content. Neither prevents fresh work.
+    let longer = || {
+        let mut r = request();
+        r.input = PreparedChatInput::token_ids(&chat, vec![4; 17]);
+        r.settings.prefill = PrefillChunkPolicy::Bounded(16.try_into().unwrap());
+        r
+    };
+    cached.session().generate(longer()).unwrap();
+    let hit = cached.session().generate(longer()).unwrap();
+    assert_eq!(hit.stats().cached_prompt_tokens(), 16);
+    for (id, budget) in [(4, draft.retained_bytes()), (5, 4 << 20)] {
+        let mut fresh = cached.begin_draft();
+        let step = cached
+            .advance_draft(
+                &mut fresh,
+                PreparedChatInput::token_ids(&chat, vec![id; 512]),
+                request().settings,
+                DraftPrefillLimits {
+                    chunk: 4.try_into().unwrap(),
+                    tail: 1.try_into().unwrap(),
+                    retained_bytes: budget,
+                },
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            (step.status, step.reused, step.computed),
+            (DraftStatus::Pending, 0, 4)
+        );
+        assert!(fresh.retained_bytes() <= budget);
+    }
     let sibling = cached.fork_draft(&draft, 4 << 20).unwrap().unwrap();
     for (branch, controlled) in [(draft, false), (sibling, true)] {
         cached.prompt_cache_store().unwrap().clear().unwrap();
