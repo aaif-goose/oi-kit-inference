@@ -3909,6 +3909,9 @@
       "quantization": "BF16-I64-LEXICAL-CONTROLS",
       "recipe": "flash-next-bf16",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image-video",
         "embedded-prediction"
@@ -3935,6 +3938,9 @@
       "quantization": "FP8-BLOCK128-SCALAR-LEXICAL",
       "recipe": "flash-next-fp8",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image-video",
         "embedded-prediction"
@@ -4042,6 +4048,9 @@
       "quantization": "MLX-AFFINE4",
       "recipe": "flash-next-mlx-4bit",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image",
         "video"
@@ -4088,6 +4097,9 @@
       "quantization": "MLX-AFFINE4-MTP",
       "recipe": "flash-next-mlx-4bit-mtp",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image",
         "video",
@@ -4138,6 +4150,9 @@
       "quantization": "MLX-OPTIQ2",
       "recipe": "flash-next-mlx-optiq-2bit",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image",
         "video"
@@ -4184,6 +4199,9 @@
       "quantization": "MLX-OQ4-MTP",
       "recipe": "flash-next-mlx-oq4-mtp",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image",
         "video",
@@ -4231,6 +4249,9 @@
       "quantization": "MLX-OQ6E-MTP",
       "recipe": "flash-next-mlx-oq6e-mtp",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image",
         "video",
@@ -4285,6 +4306,9 @@
       "quantization": "MLX-OQ8E-MTP",
       "recipe": "flash-next-mlx-oq8e-mtp",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image",
         "video",
@@ -4347,6 +4371,9 @@
       "quantization": "MLX-AFFINE4-G32",
       "recipe": "flash-next-mlx-lexical-table-4bit",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image",
         "video"
@@ -4410,6 +4437,9 @@
       "quantization": "MLX-AFFINE4-G32",
       "recipe": "flash-next-mlx-lexical-table-optiq",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image",
         "video"
@@ -4443,6 +4473,9 @@
       "quantization": "MLX-AFFINE6-G32",
       "recipe": "flash-next-mlx-lexical-table-6bit",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image",
         "video"
@@ -4476,6 +4509,9 @@
       "quantization": "MLX-AFFINE8-G32",
       "recipe": "flash-next-mlx-lexical-table-8bit",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image",
         "video"
@@ -5148,6 +5184,9 @@
       "quantization": "Q8_0",
       "recipe": "flash-next-projector-ggml-org-q8-0",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image-video"
       ],
@@ -5172,6 +5211,9 @@
       "quantization": "BF16",
       "recipe": "flash-next-projector-unsloth-bf16",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image-video"
       ],
@@ -5202,6 +5244,9 @@
       "quantization": "F16",
       "recipe": "flash-next-projector-unsloth-f16",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "qwen4-exp-checkpoint",
         "image-video"
       ],

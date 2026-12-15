@@ -1724,6 +1724,29 @@ fn media_outputs(
                 }
                 let ids = vec![4, 4, 4, 4, 5, 5, 5];
                 let expected = session.generate(request(ids.clone()))?;
+                if split {
+                    // Exercise both the first and subsequent suffix spans after
+                    // restoring four positions from a longer draft.
+                    let branch = session
+                        .model()
+                        .fork_draft(&text, limits.retained_bytes)?
+                        .context("plain text draft fork")?;
+                    let mut bounded = request(ids.clone());
+                    bounded.settings.prefill =
+                        oi_kit_inference::api::PrefillChunkPolicy::Bounded(limits.chunk);
+                    let controlled = session.with_controlled_with_draft(
+                        bounded,
+                        branch,
+                        Default::default(),
+                        |control| control.run(),
+                    )?;
+                    ensure!(
+                        controlled.stats().draft_prefix_tokens == 4
+                            && controlled.token_ids() == expected.token_ids()
+                            && controlled.finish_reason() == expected.finish_reason(),
+                        "controlled text continuation differs from ordinary generation"
+                    );
+                }
                 let resumed = session.generate_with_draft(request(ids), text)?;
                 ensure!(
                     resumed.stats().draft_prefix_tokens == if split { 4 } else { 0 }
