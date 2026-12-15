@@ -227,7 +227,82 @@ fn compare_execution(
         stats.accepted_tokens(),
         stats.draft_tokens()
     );
-    if rank.is_none() && media.is_some() {
+    if let Some(part) = media.filter(|_| rank.is_none()) {
+        use oi_kit_inference::api::DraftPrefillLimits;
+        use oi_kit_inference_core::{Media, MultimodalRequest, MultimodalSegment as Segment};
+        let item = match part {
+            ChatPart::Image(image) => Media::Image(image.clone()),
+            ChatPart::Video(video) => Media::Video(video.clone()),
+            ChatPart::Audio(audio) => Media::Audio(audio.clone()),
+            ChatPart::Text(_) => unreachable!(),
+        };
+        let prompt = |tail| {
+            MultimodalRequest::new(vec![
+                Segment::TokenIds(prefix()),
+                Segment::Media(item.clone()),
+                Segment::TokenIds(tail),
+            ])
+        };
+        let original = session
+            .model()
+            .prepare_multimodal_input(&prompt(vec![5])?)?;
+        let initial = usize::try_from(
+            session
+                .model()
+                .count_prepared_input(&original)?
+                .model_positions,
+        )?;
+        let (output, handoff) = session.with_controlled_retaining_draft(
+            request(PreparedChatInput::prepared_input(&chat, original)),
+            session.model().begin_draft(),
+            64 << 20,
+            Default::default(),
+            |advance| advance.run(),
+        )?;
+        let evaluated = handoff
+            .positions()
+            .checked_sub(initial)
+            .with_context(|| format!("no terminal media pair: {:?}", handoff.status()))?;
+        ensure!(
+            evaluated <= output.token_ids.len() && evaluated + 1 >= output.token_ids.len(),
+            "tentative or missing media positions"
+        );
+        let mut tail = vec![5];
+        tail.extend_from_slice(&output.token_ids);
+        tail.extend_from_slice(&[4, 17, 7, 5]);
+        let extended = prompt(tail)?;
+        let mut saved = handoff.into_draft();
+        let full = session.model().prepare_multimodal_input(&extended)?;
+        let progress = session.advance_draft(
+            &mut saved,
+            PreparedChatInput::prepared_input(&chat, full),
+            settings,
+            DraftPrefillLimits {
+                chunk: 2.try_into()?,
+                tail: 1.try_into()?,
+                retained_bytes: 64 << 20,
+            },
+            &Default::default(),
+        )?;
+        ensure!(
+            progress.reused == initial + evaluated && progress.computed == 2,
+            "paired media suffix did not advance: {progress:?}"
+        );
+        let reused = saved.positions();
+        let full = session.model().prepare_multimodal_input(&extended)?;
+        let resumed = session.generate_with_draft(
+            request(PreparedChatInput::prepared_input(&chat, full)),
+            saved,
+        )?;
+        let full = session.model().prepare_multimodal_input(&extended)?;
+        let fresh = session.generate(request(PreparedChatInput::prepared_input(&chat, full)))?;
+        ensure!(
+            resumed.stats().draft_prefix_tokens == reused
+                && resumed.token_ids == fresh.token_ids
+                && resumed.finish_reason == fresh.finish_reason,
+            "terminal paired media continuation differs from full prefill"
+        );
+
         let mut draft = session.model().begin_draft();
         let prepared = session.model_mut().prepare_chat_input(input())?;
         let positions = usize::try_from(prepared.count().model_positions)?;

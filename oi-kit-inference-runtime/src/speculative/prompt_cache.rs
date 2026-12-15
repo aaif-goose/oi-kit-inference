@@ -1,5 +1,6 @@
 //! Request-independent, byte-bounded snapshots scoped to one target and draft pair.
 
+use oi_kit_inference_core::backend::{DraftMediaInput, DraftMediaPrefix};
 use oi_kit_inference_core::cache::{prompt_cache_token_fingerprint, PromptCacheTokenDigest};
 use std::{
     any::Any,
@@ -64,6 +65,7 @@ impl PrefixKey {
 
 #[derive(Clone)]
 struct Entry {
+    media: Option<DraftMediaPrefix>,
     exact: Option<(String, usize)>,
     tokens: PrefixKey,
     state: Rc<dyn Any>,
@@ -107,19 +109,31 @@ pub struct SpeculativePromptCache {
 #[derive(Clone)]
 pub(super) struct TerminalPrefix {
     limit: u64,
-    prompt: Rc<RefCell<Vec<u32>>>,
+    prompt: Rc<RefCell<Option<(Option<DraftMediaPrefix>, Vec<u32>)>>>,
     destination: Rc<RefCell<Entries>>,
 }
 
 impl TerminalPrefix {
+    fn start(&self, media: Option<DraftMediaPrefix>, ids: &[u32]) {
+        if std::mem::size_of_val(ids) as u64 <= self.limit {
+            self.prompt.replace(Some((media, ids.to_vec())));
+        } else {
+            self.destination.borrow_mut().declined = true;
+        }
+    }
+
     pub(super) fn save<E>(
         &self,
         evaluated: &[u32],
         capture: impl FnOnce(u64) -> Result<oi_kit_inference_core::speculative::SpeculativePrefix, E>,
     ) -> Result<(), E> {
         use oi_kit_inference_core::speculative::SpeculativePrefix;
-        let mut ids = self.prompt.take();
-        if ids.is_empty() {
+        let Some((media, mut ids)) = self.prompt.take() else {
+            return Ok(());
+        };
+        // A conditioned assistant needs the last evaluated text token to
+        // bridge the saved predictor state to the next prefill.
+        if ids.is_empty() && evaluated.is_empty() {
             return Ok(());
         }
         let mut store = self.destination.borrow_mut();
@@ -135,12 +149,13 @@ impl TerminalPrefix {
                 let bytes = bytes + overhead;
                 store.retained = bytes;
                 store.entries.push_back(Entry {
+                    media,
                     exact: None,
                     tokens: PrefixKey::extend(None, &ids),
                     state,
                     bytes,
                 });
-                self.prompt.replace(ids);
+                self.prompt.replace(Some((media, ids)));
             }
             SpeculativePrefix::Unavailable => {}
             _ => store.declined = true,
@@ -168,17 +183,17 @@ impl SpeculativePromptCache {
     }
 
     /// Consumes the single private export, leaving the submitted cache unchanged.
-    pub fn take_terminal(&self) -> Option<(Self, Rc<Vec<u32>>, u64)> {
+    pub fn take_terminal(&self) -> Option<(Self, Option<DraftMediaPrefix>, Rc<Vec<u32>>, u64)> {
         let pending = self.terminal.as_ref()?;
         let cache = Self::new(pending.limit);
         let mut store = pending.destination.borrow_mut();
         let entry = store.entries.pop_back()?;
-        let tokens = Rc::new(pending.prompt.take());
+        let (media, tokens) = pending.prompt.take()?;
         let bytes = entry.bytes;
         store.retained = 0;
         cache.store.borrow_mut().retained = bytes;
         cache.store.borrow_mut().entries.push_back(entry);
-        Some((cache, tokens, bytes))
+        Some((cache, media, Rc::new(tokens), bytes))
     }
 
     /// Whether terminal export was declined because of the retention budget.
@@ -225,7 +240,7 @@ impl SpeculativePromptCache {
         let (entry, charge) = store
             .entries
             .iter()
-            .filter(|e| e.tokens.len() > minimum && e.tokens.matches(ids))
+            .filter(|e| e.media.is_none() && e.tokens.len() > minimum && e.tokens.matches(ids))
             .filter_map(|e| {
                 Some((
                     e,
@@ -290,6 +305,29 @@ impl SpeculativePromptCache {
         self.exact.as_ref().map(|(key, n)| (key.as_str(), *n))
     }
 
+    /// Keeps the intact prompt as the fallback. A matching private media
+    /// checkpoint supplies a separate literal text invocation on a hit.
+    pub fn bind_prepared<T, E>(
+        &self,
+        session: &str,
+        prompt: &mut crate::text_session_driver::PreparedTextPrompt<T>,
+        media: Option<DraftMediaInput>,
+        prepare: impl FnMut(Vec<u32>) -> Result<crate::text_session_driver::PreparedTextPrompt<T>, E>,
+    ) -> Result<(), E> {
+        self.bind_exact(prompt);
+        if let Some(media) = media {
+            if let Some(terminal) = &self.terminal {
+                terminal.start(Some(media.prefix), &media.tokens);
+            }
+            if prompt.speculative_prefix.is_none() && !self.hints.is_empty() {
+                prompt.speculative_prefix = self
+                    .prepare(session, Some(media.prefix), &media.tokens, prepare)?
+                    .map(Box::new);
+            }
+        }
+        Ok(())
+    }
+
     /// Binds a private whole-request save or restore to this exact prepared prompt.
     pub fn bind_exact<T>(&self, prompt: &mut crate::text_session_driver::PreparedTextPrompt<T>) {
         let Some(identity) = prompt.cache_identity() else {
@@ -312,6 +350,7 @@ impl SpeculativePromptCache {
         prompt.speculative_prefix = Some(Box::new(PrefixPrefill {
             cache: self.for_span(hit),
             generation: Rc::downgrade(&self.store.borrow().generation),
+            media: None,
             saved: hit.map(|e| Rc::downgrade(&e.state)),
             offset: 0,
             tokens: Rc::from([]),
@@ -328,7 +367,10 @@ impl SpeculativePromptCache {
         let store = self.store.borrow();
         let entry = store.entries.back()?;
         Some((
-            entry.exact.as_ref().map_or(entry.tokens.len(), |(_, n)| *n),
+            entry.exact.as_ref().map_or(
+                entry.media.map_or(0, |m| m.positions) + entry.tokens.len(),
+                |(_, n)| *n,
+            ),
             store.retained,
         ))
     }
@@ -399,17 +441,13 @@ impl SpeculativePromptCache {
         ) -> Result<crate::text_session_driver::PreparedTextPrompt<T>, E>,
     ) -> Result<crate::text_session_driver::PreparedTextPrompt<T>, E> {
         if let Some(terminal) = &self.terminal {
-            if std::mem::size_of_val(&*ids) as u64 <= terminal.limit {
-                terminal.prompt.replace(ids.clone());
-            } else {
-                terminal.destination.borrow_mut().declined = true;
-            }
+            terminal.start(None, &ids);
             // Export alone must not change prompt chunking.
             if self.hints.is_empty() && self.store.borrow().budget == 0 {
                 return prepare(ids);
             }
         }
-        let spans = self.prepare(session, &ids, &mut prepare)?;
+        let spans = self.prepare(session, None, &ids, &mut prepare)?;
         let mut prompt = prepare(ids)?;
         prompt.speculative_prefix = spans.map(Box::new);
         Ok(prompt)
@@ -419,6 +457,7 @@ impl SpeculativePromptCache {
     fn prepare<P, E>(
         &self,
         session: &str,
+        media: Option<DraftMediaPrefix>,
         ids: &[u32],
         mut prepare: impl FnMut(Vec<u32>) -> Result<P, E>,
     ) -> Result<Option<PrefixPrefill<P>>, E> {
@@ -432,10 +471,11 @@ impl SpeculativePromptCache {
             drop(store);
             return Ok(Some(PrefixPrefill {
                 exact: None,
+                media: previous.media,
                 cache: self.for_span(Some(previous)),
                 generation,
                 saved: Some(Rc::downgrade(&previous.state)),
-                offset: previous.tokens.len(),
+                offset: previous.media.map_or(0, |m| m.positions) + previous.tokens.len(),
                 tokens: ids.into(),
                 prefix: Some(prepare(ids.to_vec())?),
                 suffix: None,
@@ -461,6 +501,7 @@ impl SpeculativePromptCache {
             store.clear();
             store.session = session.to_owned();
         }
+        let base = media.map_or(0, |m| m.positions);
         let common = self.lineage.as_ref().map_or(last, |prefix| {
             prefix
                 .iter()
@@ -472,7 +513,7 @@ impl SpeculativePromptCache {
         let candidates = self
             .hints
             .iter()
-            .filter(|e| e.exact.is_none() && e.tokens.len() <= common);
+            .filter(|e| e.media == media && e.exact.is_none() && e.tokens.len() <= common);
         let hint = if self.lineage.is_some() {
             candidates
                 .max_by_key(|e| e.tokens.len())
@@ -483,19 +524,30 @@ impl SpeculativePromptCache {
                 .max_by_key(|e| e.tokens.len())
         };
         if let Some(e) = hint {
-            boundary = boundary.max(e.tokens.len());
+            boundary = if media.is_some() && !self.stop_at_prefix {
+                e.tokens.len()
+            } else {
+                boundary.max(e.tokens.len())
+            };
+        } else if media.is_some() {
+            return Ok(None);
         }
         let hit = store
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.exact.is_none() && e.tokens.len() <= last && e.tokens.matches(ids))
+            .filter(|(_, e)| {
+                e.media == media
+                    && e.exact.is_none()
+                    && e.tokens.len() <= last
+                    && e.tokens.matches(ids)
+            })
             .max_by_key(|(_, e)| e.tokens.len())
             .map(|(i, _)| i);
         let selected =
             hint.filter(|e| hit.is_none_or(|i| store.entries[i].tokens.len() <= e.tokens.len()));
         let (offset, saved) = if let Some(e) = selected {
-            self.selected.set(e.tokens.len());
+            self.selected.set(base + e.tokens.len());
             (e.tokens.len(), Some(Rc::downgrade(&e.state)))
         } else if let Some(i) = hit {
             let e = store.entries.remove(i).unwrap();
@@ -522,7 +574,8 @@ impl SpeculativePromptCache {
             cache: self.for_span(selected),
             generation,
             saved,
-            offset,
+            media,
+            offset: base + offset,
             tokens: ids[..boundary].into(),
             prefix: if offset < boundary {
                 Some(prepare(ids[offset..boundary].to_vec())?)
@@ -539,6 +592,7 @@ impl SpeculativePromptCache {
 /// Prepared spans and a settled checkpoint for a single plain-text prefill.
 #[derive(Clone)]
 pub struct PrefixPrefill<P> {
+    pub(crate) media: Option<DraftMediaPrefix>,
     pub(crate) exact: Option<(String, usize)>,
     cache: SpeculativePromptCache,
     generation: Weak<()>,
@@ -557,7 +611,7 @@ impl<P> PrefixPrefill<P> {
                 .last()
                 .expect("nonempty extension base")
         } else {
-            self.tokens[self.offset - 1]
+            self.tokens[self.offset - self.media.map_or(0, |m| m.positions) - 1]
         }
     }
 
@@ -574,7 +628,7 @@ impl<P> PrefixPrefill<P> {
         estimate: Option<u64>,
         snapshot: impl FnOnce() -> Result<Option<S>, E>,
     ) -> Result<(), E> {
-        if self.exact.is_some() && !self.cache.stop_at_prefix {
+        if (self.exact.is_some() || self.media.is_some()) && !self.cache.stop_at_prefix {
             return Ok(());
         }
         let Some(bytes) = estimate
@@ -607,6 +661,7 @@ impl<P> PrefixPrefill<P> {
         };
         let state = Rc::new(snapshot);
         store.entries.push_back(Entry {
+            media: self.media,
             exact: self.exact.clone(),
             tokens: if self.cache.stop_at_prefix {
                 let previous = self.cache.extension.then(|| &self.cache.hints[0].tokens);

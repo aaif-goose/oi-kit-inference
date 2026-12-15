@@ -817,7 +817,19 @@ impl<
                         })?,
                         PreparedChatInput::PreparedInput { mut prompt, .. } => {
                             if let Some(cache) = prefix_cache {
-                                B::bind_exact_prompt(cache, &mut prompt);
+                                let media = self.runtime.session().draft_media_input(&prompt);
+                                B::bind_prepared_prompt(
+                                    self.runtime.backend(),
+                                    &self.session_identity,
+                                    cache,
+                                    &mut prompt,
+                                    media,
+                                )
+                                .map_err(|error| {
+                                    PreparedChatError::Backend(
+                                        oi_kit_inference_core::BackendFailure::from_error(error),
+                                    )
+                                })?;
                             }
                             prompt
                         }
