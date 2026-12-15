@@ -84,9 +84,9 @@ from there. The interval trades extra state and smaller advances for less
 recomputation. Managed checkpoints and the current prefix share one
 `DraftPrefillLimits::retained_bytes` allowance. Older checkpoints are evicted
 first to make room for growth. Checkpoints record offsets into one exact
-token sequence. Forks share that sequence until a branch changes it. Call `draft.trim_to(bytes)` to shrink the
-allowance immediately, including while idle. Pass the reduced limit on later
-advances. Zero releases every boundary.
+token sequence. Forks share that sequence until a branch changes it. Call
+`draft.trim_to(bytes)` to shrink the allowance immediately, including while idle.
+Pass the reduced limit on later advances. Zero releases every boundary.
 
 The first chat preparation caches tokenizer-wide constraint analysis for the
 loaded model. Individual request grammars and parser state remain independent.
@@ -158,8 +158,9 @@ selects sampling settings, constraints and output policy.
   LFM3-1.7B text, LFM2 and Qwen on executions admitting split prefill. A
   refinement model with a causal, chunkable context can commit nonfinal text
   positions this way. The final context pass and numerical generation belong
-  to Send. Plain token IDs on media-capable executions support the same
-  append and rewind behavior.
+  to Send. Plain token IDs on media-capable executions with chunked text
+  prefill support the same append and rewind behavior. An indivisible
+  execution reports `Unavailable` and runs the complete text input on Send.
 - With speculative decoding, create the value on `planned.model()`, then
   advance and submit it on the **same planned model**. It owns the binding
   between target and source. Mutable access to both through `parts_mut`
