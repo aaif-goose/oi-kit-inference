@@ -852,6 +852,7 @@
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
+        "qwen4-exp-checkpoint",
         "image-video",
         "image",
         "video",

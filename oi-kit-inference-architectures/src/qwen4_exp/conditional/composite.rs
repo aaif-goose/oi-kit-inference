@@ -424,6 +424,30 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> ConditionalKernel<B> {
             .validate_policy(this.ingress.admission_config())
             .map_err(Error::invalid_input_source)?;
         if let Some(chunk) = MediaInputPartPlan::chunk(input.admitted().parts()) {
+            // After prefix adoption the cursor indexes the remaining IDs from
+            // zero. The text target derives absolute rotary positions from the
+            // committed state. Media spans still require the original coordinates.
+            if input
+                .admitted()
+                .parts()
+                .iter()
+                .all(|part| matches!(part.shared(), QwenInputPartPlan::TextTokens { .. }))
+                && state.layer(0).map_err(Error::backend)?.position() > chunk.range.start
+            {
+                use oi_kit_inference_nn::Index;
+                let ids = chunk.prepared.token_ids().index(
+                    &[
+                        Index::Full,
+                        Index::Range(chunk.range.start, chunk.range.end),
+                    ],
+                    context,
+                )?;
+                return this.begin(
+                    <Self as TextComponentKernel<B>>::text_input(&ids, None),
+                    state,
+                    context,
+                );
+            }
             return this.begin(
                 ConditionalInput::MediaChunk {
                     prepared: &chunk.prepared,
