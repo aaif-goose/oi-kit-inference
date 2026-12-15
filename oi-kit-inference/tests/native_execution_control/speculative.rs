@@ -793,6 +793,7 @@ fn glm_embedded_predictor_preserves_shared_speculative_state() {
 // Keep the assertion shared across the concrete installed session types.
 macro_rules! check_paired_draft {
     ($planned:ident,$chat:ident,$settings:ident) => {{
+        let events = std::cell::RefCell::new(Vec::new());
         let request = || GenerationRequest {
             output_mode: OutputMode::Semantic,
             control_handle: None,
@@ -800,9 +801,10 @@ macro_rules! check_paired_draft {
             settings: $settings,
             caller_stop_sequences: &[],
             cancellation: Default::default(),
-            on_event: |_| {},
+            on_event: |event| events.borrow_mut().push(event),
         };
         let reference = $planned.generate(request()).unwrap();
+        let reference_events = events.take();
         let mut prefix = $planned.model().begin_managed_draft(4.try_into().unwrap());
         let limits = DraftPrefillLimits {
             retained_bytes: 32 << 20,
@@ -839,18 +841,23 @@ macro_rules! check_paired_draft {
             input: PreparedChatInput::token_ids(&$chat, vec![7, 4, 2, 7, 5, 8, 1, 6, 9]),
             ..request()
         };
+        assert!(events.borrow().is_empty());
         let expected = $planned.generate(changed()).unwrap();
+        let expected_events = events.take();
         let miss = $planned.generate_with_draft(changed(), stale).unwrap();
+        assert_eq!(events.take(), expected_events);
         assert_eq!(miss.stats().cached_prompt_tokens(), 0);
         assert_eq!(miss.token_ids(), expected.token_ids());
         assert_eq!(miss.finish_reason(), expected.finish_reason());
         let actual = $planned.generate_with_draft(request(), prefix).unwrap();
+        assert_eq!(events.take(), reference_events);
         let controlled = $planned
             .with_controlled_with_draft(request(), fork, Default::default(), |control| {
                 while control.step()?.is_some() {}
                 Ok(())
             })
             .unwrap();
+        assert_eq!(events.take(), reference_events);
         for output in [actual, controlled] {
             assert_eq!(output.stats().draft_prefix_tokens, 8);
             assert_eq!(output.token_ids(), reference.token_ids());

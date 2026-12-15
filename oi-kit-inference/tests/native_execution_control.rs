@@ -1421,6 +1421,43 @@ where
         r.settings.seed = 13;
         r
     };
+    for stop_early in [false, true] {
+        let branch = model
+            .fork_draft(&revision, limits.retained_bytes)
+            .unwrap()
+            .unwrap();
+        let mut reference = None;
+        for branch in [None, Some(branch)] {
+            let cancellation = oi_kit_inference_core::GenerationCancellationToken::new();
+            let mut events = Vec::new();
+            let r = sampled();
+            let request = GenerationRequest {
+                input: r.input,
+                settings: r.settings,
+                output_mode: r.output_mode,
+                caller_stop_sequences: r.caller_stop_sequences,
+                control_handle: None,
+                cancellation: cancellation.clone(),
+                on_event: |event| {
+                    events.push(event);
+                    if stop_early {
+                        cancellation.cancel();
+                    }
+                },
+            };
+            let output = if let Some(branch) = branch {
+                model.generate_with_draft(request, branch).unwrap()
+            } else {
+                model.session().generate(request).unwrap()
+            };
+            let outcome = (output.token_ids().to_vec(), output.finish_reason(), events);
+            if let Some(expected) = &reference {
+                assert_eq!(expected, &outcome)
+            } else {
+                reference = Some(outcome)
+            }
+        }
+    }
     let expected = model.session().generate(sampled()).unwrap();
     let actual = model
         .session()
