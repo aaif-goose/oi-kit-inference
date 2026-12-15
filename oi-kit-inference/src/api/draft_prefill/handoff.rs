@@ -42,6 +42,54 @@ impl<T> DraftHandoff<T> {
         }
     }
 
+    pub(in crate::api) fn finish_paired<B, S>(
+        &mut self,
+        model: &LoadedModel<B, S>,
+        owner: &str,
+        cache: Option<&SpeculativePromptCache>,
+        limit: u64,
+        output: &GenerationOutput,
+        chat: &crate::runtime::chat::PreparedChat,
+        stops: &[String],
+        mode: crate::api::OutputMode,
+    ) -> Result<(), PreparedChatError>
+    where
+        B: TextGenerationBackend,
+        S: TextExecutionSession<B>,
+    {
+        self.complete(output.finish_reason());
+        if output.stats().drafting.is_none() || self.status == DraftStatus::Cancelled {
+            return Ok(());
+        }
+        // Controlled speculation may have exchanged or restored a branch.
+        // Parse just the final canonical IDs without callback delivery or model work.
+        if mode == crate::api::OutputMode::Semantic && limit > 0 {
+            self.assistant =
+                super::tool_turn::Assistant::from_output(model, chat, stops, output, limit)?;
+        }
+        if let Some(cache) = cache {
+            if let Some((saved, prefix, bytes)) = cache.take_terminal() {
+                if bytes <= limit - self.assistant.bytes {
+                    self.draft.tokens = prefix;
+                    self.draft.current = Some(Boundary {
+                        position: self.draft.tokens.len(),
+                        bytes,
+                        state: Payload::Paired {
+                            owner: owner.to_owned(),
+                            cache: saved,
+                        },
+                    });
+                    self.status = DraftStatus::Ready;
+                } else {
+                    self.status = DraftStatus::Budget;
+                }
+            } else if cache.terminal_over_budget() {
+                self.status = DraftStatus::Budget;
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::api) fn complete(&mut self, reason: FinishReason) {
         if reason == FinishReason::Cancelled {
             self.status = DraftStatus::Cancelled;

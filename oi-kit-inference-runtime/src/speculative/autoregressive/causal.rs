@@ -326,6 +326,24 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
             }),
         )
     }
+    fn export_prefix<'a>(
+        &self,
+        cache: &Self::Cache,
+        _state: &Self::TargetState,
+        limit: u64,
+        _context: Self::Context<'a>,
+    ) -> Result<oi_kit_inference_core::speculative::SpeculativePrefix, Self::Error>
+    where
+        Self: 'a,
+    {
+        use oi_kit_inference_core::speculative::SpeculativePrefix;
+        SpeculativePrefix::capture(
+            M::estimate_state(cache).map(|s| s.retained_bytes),
+            limit,
+            || M::checkpoint(cache).map(Some),
+        )
+    }
+
     fn control_snapshot_estimate(
         &self,
         cache: &M::State,

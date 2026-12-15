@@ -163,6 +163,19 @@ pub trait ErasedGenerationExecutor<T: GenerationExecutorTypes, P> {
         state: &DynGenerationTargetState,
         additional: u64,
     ) -> Result<Option<crate::speculative::SpeculativeContinuationObservation>, crate::BackendFailure>;
+    /// Captures a private prefill checkpoint without exposing erased state types.
+    fn export_prefix<'a>(
+        &self,
+        _cache: &DynGenerationCache,
+        _state: &DynGenerationTargetState,
+        _limit: u64,
+        _context: T::Context<'a>,
+    ) -> Result<super::SpeculativePrefix, T::Error>
+    where
+        Self: 'a,
+    {
+        Ok(super::SpeculativePrefix::Unavailable)
+    }
     /// Complete durable snapshot bound for the erased canonical lane.
     fn control_snapshot_estimate(
         &self,
@@ -454,6 +467,24 @@ where
         )
     }
 
+    fn export_prefix<'a>(
+        &self,
+        cache: &DynGenerationCache,
+        state: &DynGenerationTargetState,
+        limit: u64,
+        context: T::Context<'a>,
+    ) -> Result<super::SpeculativePrefix, T::Error>
+    where
+        Self: 'a,
+    {
+        SpeculativeExecutor::export_prefix(
+            self,
+            erased_ref::<E::Cache, T>(&cache.0, "prefix cache")?,
+            erased_ref::<E::TargetState, T>(&state.0, "prefix seed")?,
+            limit,
+            <E as GenerationExecutorCacheFactory<T>>::bind_context(context),
+        )
+    }
     fn control_snapshot_estimate(
         &self,
         cache: &DynGenerationCache,
@@ -956,6 +987,18 @@ impl<T: GenerationExecutorTypes, P> SpeculativeExecutor for DynGenerationExecuto
             .continuation_memory_observation(cache, state, additional)
     }
 
+    fn export_prefix<'a>(
+        &self,
+        cache: &Self::Cache,
+        state: &Self::TargetState,
+        limit: u64,
+        context: Self::Context<'a>,
+    ) -> Result<super::SpeculativePrefix, Self::Error>
+    where
+        Self: 'a,
+    {
+        self.inner.export_prefix(cache, state, limit, context)
+    }
     fn control_snapshot_estimate(
         &self,
         cache: &Self::Cache,

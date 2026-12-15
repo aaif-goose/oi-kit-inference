@@ -1,6 +1,26 @@
 {
   "rules": [
     {
+      "path": "oi-kit-inference/tests/native_execution_control/speculative.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/src/api/request.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/src/api/controlled_speculative.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/speculative/erasure.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/speculative.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/tests/native_execution_control/paged_ring.rs",
       "all": true
     },

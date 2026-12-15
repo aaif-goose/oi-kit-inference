@@ -685,6 +685,32 @@ where
         }))
     }
 
+    fn export_prefix<'a>(
+        &self,
+        cache: &Self::Cache,
+        state: &Self::TargetState,
+        limit: u64,
+        context: Self::Context<'a>,
+    ) -> Result<oi_kit_inference_core::speculative::SpeculativePrefix, Self::Error>
+    where
+        Self: 'a,
+    {
+        use oi_kit_inference_core::speculative::SpeculativePrefix;
+        if self.assistant.observers.has_observers() || !cache.publication().same(&state.publication)
+        {
+            return Ok(SpeculativePrefix::Unavailable);
+        }
+        let bytes = self
+            .control_snapshot_estimate(cache, state)
+            .map(|s| s.retained_bytes);
+        SpeculativePrefix::capture(bytes, limit, || {
+            Ok(Some((
+                M::control_checkpoint(cache.native(), context)?,
+                A::snapshot_state(&state.state, context)?,
+            )))
+        })
+    }
+
     fn control_snapshot_estimate(
         &self,
         cache: &Self::Cache,

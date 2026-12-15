@@ -439,6 +439,9 @@ pub(super) struct PreparedChatSemanticState {
 }
 
 impl PreparedChatSemanticState {
+    pub(super) fn tool_calls_enabled(&self) -> bool {
+        self.pipeline.tool_calls_enabled()
+    }
     pub(super) fn new(
         decoder: PreparedChatTokenDecoder,
         parser: crate::runtime::generation::streaming::ToolRuntimeParser,

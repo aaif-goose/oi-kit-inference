@@ -938,6 +938,46 @@ pub trait SpeculativeCacheFactory<Binding = ()>: SpeculativeExecutor {
         Self: 'a;
 }
 
+/// A request-independent causal checkpoint in the executor's prefill format.
+/// The payload stays local to the planning owner. It contains no sampling,
+/// delivery, verification or proposal state.
+pub enum SpeculativePrefix {
+    /// The executor cannot supply a compatible checkpoint.
+    Unavailable,
+    /// The complete checkpoint would exceed the supplied allowance.
+    Budget,
+    /// Settled storage and the logical charge for all retained roles.
+    Saved {
+        /// Opaque value understood by the executor's prefix restoration path.
+        state: std::rc::Rc<dyn std::any::Any>,
+        /// Total retained payload bytes.
+        bytes: u64,
+    },
+}
+
+impl SpeculativePrefix {
+    /// Only acquire storage after admitting the complete estimate.
+    pub fn capture<T: 'static, E>(
+        estimate: Option<u64>,
+        limit: u64,
+        save: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<Self, E> {
+        let Some(bytes) = estimate else {
+            return Ok(Self::Unavailable);
+        };
+        if bytes > limit {
+            return Ok(Self::Budget);
+        }
+        Ok(match save()? {
+            Some(state) => Self::Saved {
+                state: std::rc::Rc::new(state),
+                bytes,
+            },
+            None => Self::Unavailable,
+        })
+    }
+}
+
 /// Whole-session speculative execution contract.
 ///
 /// Tensor values, execution queues, caches, model state, logits, native
@@ -1246,6 +1286,21 @@ pub trait SpeculativeExecutor {
         _additional_positions: u64,
     ) -> Result<Option<SpeculativeContinuationObservation>, crate::BackendFailure> {
         Ok(None)
+    }
+
+    /// Exports a settled causal prefix in the same format as private prefill.
+    /// No retained tentative work or request-specific policy may enter this copy.
+    fn export_prefix<'a>(
+        &self,
+        _cache: &Self::Cache,
+        _state: &Self::TargetState,
+        _limit: u64,
+        _context: Self::Context<'a>,
+    ) -> Result<SpeculativePrefix, Self::Error>
+    where
+        Self: 'a,
+    {
+        Ok(SpeculativePrefix::Unavailable)
     }
 
     /// Complete bound for a durable canonical cache and assistant seed snapshot.
@@ -3686,6 +3741,45 @@ where
     /// Canonical committed token sequence.
     pub const fn sequence(&self) -> &GenerationSequence {
         self.runtime.sequence()
+    }
+
+    /// Committed output already present in all causal roles. A replacement or
+    /// bonus token may still be pending, while a terminal accepted token can
+    /// already belong to the verified prefix.
+    pub fn evaluated_output(&self) -> Option<&[u32]> {
+        if self.status() != SpeculativeRequestStatus::Completed
+            || self.runtime.cancellation().is_cancelled()
+            || self.pending.is_some()
+            || self.block.is_some()
+            || self.refinement.is_some()
+            || self.target_state.is_none()
+        {
+            return None;
+        }
+        self.sequence()
+            .tokens()
+            .strip_suffix(&self.pending_committed_tokens[..])
+    }
+
+    /// Captures only the terminal state corresponding to `evaluated_output`.
+    pub fn export_prefix<'a>(
+        &self,
+        executor: &E,
+        limit: u64,
+        context: E::Context<'a>,
+    ) -> Result<SpeculativePrefix, E::Error>
+    where
+        E: 'a,
+    {
+        if executor.uses_completed_decisions() || self.evaluated_output().is_none() {
+            return Ok(SpeculativePrefix::Unavailable);
+        }
+        executor.export_prefix(
+            &self.cache,
+            self.target_state.as_ref().expect("settled seed"),
+            limit,
+            context,
+        )
     }
 
     /// Authoritative suffix still awaiting one causal append.

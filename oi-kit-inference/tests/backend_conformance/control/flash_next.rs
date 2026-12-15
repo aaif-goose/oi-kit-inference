@@ -403,38 +403,47 @@ fn tool_names_restore_through_ordinary_and_controlled_speculative_visitors() {
                 },
             },
         );
-        let tokens = if controlled {
-            {
-                let (drafting, request) = request;
-                model.drafting_session(drafting, None).with_controlled(
-                    request,
-                    Default::default(),
-                    |session| {
-                        let session = session.speculative().expect("speculative executor");
-                        while session.step()?.is_some() {
-                            assert_eq!(
-                                completed.get(),
-                                usize::from(session.token_ids().contains(&11)),
-                                "completion requires the committed closing token"
-                            );
-                        }
-                        Ok(())
-                    },
-                )
-            }
+        let draft = model.begin_draft();
+        let (drafting, request) = request;
+        let mut plan = model.drafting_session(drafting, None);
+        let (output, handoff) = if controlled {
+            plan.with_controlled_retaining_draft(
+                request,
+                draft,
+                1 << 20,
+                Default::default(),
+                |session| {
+                    let session = session.speculative().expect("speculative executor");
+                    while session.step()?.is_some() {
+                        assert_eq!(
+                            completed.get(),
+                            usize::from(session.token_ids().contains(&11)),
+                            "completion requires the committed closing token"
+                        );
+                    }
+                    Ok(())
+                },
+            )
             .unwrap()
-            .token_ids()
-            .to_vec()
         } else {
-            {
-                let (drafting, mut request) = request;
-                request.output_mode = oi_kit_inference::api::OutputMode::Semantic;
-                model.drafting_session(drafting, None).generate(request)
-            }
-            .unwrap()
-            .token_ids
+            plan.generate_retaining_draft(request, draft, 1 << 20)
+                .unwrap()
         };
-        assert_eq!(tokens, vec![7, 11]);
+        assert_eq!(output.token_ids(), &[7, 11]);
+        let turn = handoff
+            .into_tool_turn(oi_kit_inference::api::ChatInputRequest {
+                messages: vec![],
+                tools: vec![],
+                options: Default::default(),
+            })
+            .unwrap();
+        let [oi_kit_inference::api::ChatMessage::Assistant { tool_calls, .. }] =
+            turn.history().messages.as_slice()
+        else {
+            panic!("expected assistant history")
+        };
+        assert_eq!(tool_calls[0].name, original);
+        assert_eq!(json!(tool_calls[0].arguments), arguments(&events));
         assert_eq!(completed.get(), 1);
         assert!(events.iter().any(|event| matches!(event,
             SemanticEvent::ToolCallCompleted { name, .. } if name == original)));

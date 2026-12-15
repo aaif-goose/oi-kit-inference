@@ -373,6 +373,16 @@ pub trait EmbeddedPredictionStrategy<M: SpeculativeTensorMechanisms + 'static> {
     ) -> Option<oi_kit_inference_core::execution_control::SnapshotEstimate> {
         None
     }
+    /// Retains the accepted prediction state and any shifted capture row.
+    fn export_prefix<'a>(
+        &self,
+        _cache: &Self::TargetCache,
+        _capture: &M::Tensor,
+        _limit: u64,
+        _context: M::Context<'a>,
+    ) -> Result<oi_kit_inference_core::speculative::SpeculativePrefix, M::Error> {
+        Ok(oi_kit_inference_core::speculative::SpeculativePrefix::Unavailable)
+    }
     /// Copies the full canonical lane after reservation.
     fn control_target_snapshot<'a>(
         &self,
@@ -740,6 +750,24 @@ where
             .control_prediction_estimate(&state.prediction_cache)
             .map(|e| e.retained_bytes);
         Ok(Some(observation))
+    }
+
+    fn export_prefix<'a>(
+        &self,
+        cache: &Self::Cache,
+        state: &Self::TargetState,
+        limit: u64,
+        context: Self::Context<'a>,
+    ) -> Result<oi_kit_inference_core::speculative::SpeculativePrefix, Self::Error>
+    where
+        Self: 'a,
+    {
+        use oi_kit_inference_core::speculative::SpeculativePrefix;
+        if self.observers.is_observed() {
+            return Ok(SpeculativePrefix::Unavailable);
+        }
+        self.strategy
+            .export_prefix(cache, &state.capture, limit, context)
     }
 
     fn control_snapshot_estimate(
