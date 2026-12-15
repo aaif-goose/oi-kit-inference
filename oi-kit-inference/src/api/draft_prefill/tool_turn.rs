@@ -7,13 +7,14 @@ use crate::api::{
 };
 use crate::runtime::generation::storage::SnapshotStorage;
 
-/// The complete current text of one tool result, keyed by its completion event.
+/// One complete result keyed by its completion event. Use `Vec<ChatPart>`
+/// for multimodal history or results, including mixed text and media.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ToolResult {
+pub struct ToolResult<C = String> {
     /// Application call ID from `SemanticEvent::ToolCallCompleted`.
     pub tool_call_id: String,
     /// Entire replacement, including intentional whitespace. Empty text is valid.
-    pub content: String,
+    pub content: C,
 }
 
 /// A typed assistant turn and its private prefill. No model borrow or live
@@ -26,11 +27,15 @@ pub struct ToolTurn<T> {
 
 /// One immutable revision. The first advance renders and encodes the
 /// complete conversation. Drop it before changing results or submitting.
-pub struct ToolResultRevision<'a, T> {
+pub struct ToolResultRevision<'a, T, C = String, P = (crate::api::PreparedTypedChat, Vec<u32>)> {
     turn: &'a mut ToolTurn<T>,
-    results: &'a [ToolResult],
-    prepared: Option<(crate::api::PreparedTypedChat, Vec<u32>)>,
+    results: &'a [ToolResult<C>],
+    prepared: Option<P>,
 }
+
+/// A revision retaining a counted, materialized media request across worker steps.
+pub type MultimodalToolRevision<'a, T, P> =
+    ToolResultRevision<'a, T, Vec<ChatPart>, PreparedChatRequest<P>>;
 
 /// Failure to associate a result revision with its committed call or prepare it.
 #[derive(Debug, thiserror::Error)]
@@ -231,9 +236,38 @@ impl<T> ToolTurn<T> {
         }
     }
 
+    /// Reuse a materialized input across worker steps. The model's prompt
+    /// type is inferred from the call to `advance`.
+    pub fn multimodal_revision<'a, P>(
+        &'a mut self,
+        results: &'a [ToolResult<Vec<ChatPart>>],
+    ) -> MultimodalToolRevision<'a, T, P> {
+        ToolResultRevision {
+            turn: self,
+            results,
+            prepared: None,
+        }
+    }
+
     /// Constructs ordinary typed history. Revisions replace all result
     /// messages together. Use empty content for calls still waiting on data.
     pub fn request(&self, results: &[ToolResult]) -> Result<ChatInputRequest, ToolTurnError> {
+        self.request_with(results, |text| vec![ChatPart::Text(text.clone())])
+    }
+
+    /// Constructs history with ordered text, image, audio or video parts.
+    pub fn multimodal_request(
+        &self,
+        results: &[ToolResult<Vec<ChatPart>>],
+    ) -> Result<ChatInputRequest, ToolTurnError> {
+        self.request_with(results, Clone::clone)
+    }
+
+    fn request_with<C>(
+        &self,
+        results: &[ToolResult<C>],
+        parts: impl Fn(&C) -> Vec<ChatPart>,
+    ) -> Result<ChatInputRequest, ToolTurnError> {
         let Some(ChatMessage::Assistant { tool_calls, .. }) = self.history.messages.last() else {
             unreachable!("tool turns end with their assistant message")
         };
@@ -255,7 +289,7 @@ impl<T> ToolTurn<T> {
             request.messages.push(ChatMessage::Tool {
                 tool_call_id: result.tool_call_id.clone(),
                 name: Some(call.name.clone()),
-                content: vec![ChatPart::Text(result.content.clone())],
+                content: parts(&result.content),
             });
         }
         Ok(request)
@@ -276,9 +310,72 @@ fn agree_render<B: TextGenerationBackend, S: TextExecutionSession<B>, R>(
     )
 }
 
-impl<T> ToolResultRevision<'_, T> {
-    /// Advances a single nonfinal chunk. The temporary host render and
-    /// encoded IDs live only as long as this revision.
+// A revision keeps either encoded text or a complete counted input. The
+// text route remains available on backends without media preparation.
+pub(in crate::api) trait RevisionInput<B: TextGenerationBackend, S: TextExecutionSession<B>, C>:
+    Sized
+{
+    fn render<T>(
+        model: &mut LoadedModel<B, S>,
+        turn: &ToolTurn<T>,
+        results: &[ToolResult<C>],
+    ) -> Result<Self, ToolTurnError>;
+    fn input(
+        &self,
+        model: &LoadedModel<B, S>,
+    ) -> Result<PreparedChatInput<'_, S::Prompt>, ToolTurnError>;
+}
+
+impl<B: TextGenerationBackend, S: TextExecutionSession<B>> RevisionInput<B, S, String>
+    for (crate::api::PreparedTypedChat, Vec<u32>)
+{
+    fn render<T>(
+        model: &mut LoadedModel<B, S>,
+        turn: &ToolTurn<T>,
+        results: &[ToolResult],
+    ) -> Result<Self, ToolTurnError> {
+        let prepared = model.prepare_typed_chat(turn.request(results)?)?;
+        let ids = model.encode_typed_text(&prepared)?;
+        Ok((prepared, ids))
+    }
+
+    fn input(
+        &self,
+        model: &LoadedModel<B, S>,
+    ) -> Result<PreparedChatInput<'_, S::Prompt>, ToolTurnError> {
+        model.validate_typed_chat(&self.0)?;
+        Ok(PreparedChatInput::token_ids(self.0.chat(), self.1.clone()))
+    }
+}
+
+impl<B, S> RevisionInput<B, S, Vec<ChatPart>> for PreparedChatRequest<S::Prompt>
+where
+    B: TextGenerationBackend,
+    S: TextExecutionSession<B>
+        + oi_kit_inference_core::ModelCapabilitySession<B>
+        + oi_kit_inference_core::MultimodalPreparationSession<B>,
+    S::Prompt: Clone,
+{
+    fn render<T>(
+        model: &mut LoadedModel<B, S>,
+        turn: &ToolTurn<T>,
+        results: &[ToolResult<Vec<ChatPart>>],
+    ) -> Result<Self, ToolTurnError> {
+        Ok(model.prepare_chat_input(turn.multimodal_request(results)?)?)
+    }
+
+    fn input(
+        &self,
+        model: &LoadedModel<B, S>,
+    ) -> Result<PreparedChatInput<'_, S::Prompt>, ToolTurnError> {
+        Ok(self.draft_input(model)?)
+    }
+}
+
+#[allow(private_bounds)]
+impl<T, C, P> ToolResultRevision<'_, T, C, P> {
+    /// Advances a single nonfinal chunk. The render and any
+    /// materialized media live only as long as this revision.
     pub fn advance<B, S>(
         &mut self,
         model: &mut LoadedModel<B, S>,
@@ -288,6 +385,7 @@ impl<T> ToolResultRevision<'_, T> {
     ) -> Result<DraftProgress, ToolTurnError>
     where
         B: TextGenerationBackend,
+        P: RevisionInput<B, S, C>,
         S: TextExecutionSession<B>
             + NativeTextStateSession<B, NativeTextState = T>
             + AutomaticPromptCacheSession<B>,
@@ -313,6 +411,7 @@ impl<T> ToolResultRevision<'_, T> {
     >
     where
         B: TextGenerationBackend,
+        P: RevisionInput<B, S, C>,
         S: TextExecutionSession<B>,
     {
         let idle = |status| {
@@ -331,18 +430,18 @@ impl<T> ToolResultRevision<'_, T> {
             return Ok(idle(DraftStatus::Budget));
         }
         limits.retained_bytes = available.expect("agreed budget");
-        let local = (|| {
-            if self.prepared.is_none() {
-                let prepared = model.prepare_typed_chat(self.turn.request(self.results)?)?;
-                let ids = model.encode_typed_text(&prepared)?;
-                self.prepared = Some((prepared, ids));
-            }
-            model.validate_typed_chat(&self.prepared.as_ref().expect("prepared revision").0)?;
-            Ok::<_, ToolTurnError>(())
-        })();
-        agree_render(model, local)?;
-        let (prepared, ids) = self.prepared.as_ref().expect("prepared revision");
-        let input = PreparedChatInput::token_ids(prepared.chat(), ids.clone());
+        let rendered = if self.prepared.is_none() {
+            P::render(model, self.turn, self.results).map(|p| self.prepared = Some(p))
+        } else {
+            Ok(())
+        };
+        let local = rendered.and_then(|()| {
+            self.prepared
+                .as_ref()
+                .expect("prepared revision")
+                .input(model)
+        });
+        let input = agree_render(model, local)?;
         Ok(std::ops::ControlFlow::Continue((
             input,
             &mut self.turn.draft,
@@ -388,5 +487,34 @@ where
             .and_then(|request| Ok(self.prepare_chat_text_input(request)?));
         let prepared = agree_render(self, local)?;
         Ok((prepared, turn.draft))
+    }
+}
+
+impl<B, S> LoadedModel<B, S>
+where
+    B: TextGenerationBackend,
+    S: TextExecutionSession<B>
+        + NativeTextStateSession<B>
+        + AutomaticPromptCacheSession<B>
+        + oi_kit_inference_core::ModelCapabilitySession<B>
+        + oi_kit_inference_core::MultimodalPreparationSession<B>,
+{
+    /// Independently renders and materializes the final conversation with
+    /// all media. Send verifies this request against the retained positions.
+    pub fn finish_multimodal_tool_turn(
+        &mut self,
+        turn: ToolTurn<S::NativeTextState>,
+        results: &[ToolResult<Vec<ChatPart>>],
+    ) -> Result<
+        (
+            PreparedChatRequest<S::Prompt>,
+            DraftPrefill<S::NativeTextState>,
+        ),
+        ToolTurnError,
+    > {
+        let local = turn
+            .multimodal_request(results)
+            .and_then(|request| Ok(self.prepare_chat_input(request)?));
+        Ok((agree_render(self, local)?, turn.draft))
     }
 }

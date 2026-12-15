@@ -603,7 +603,11 @@ fn tool_turn_handoff_checks_revisions_against_ordinary_generation() {
                 .status,
             DraftStatus::Cancelled
         );
-        let mut revision = turn.revision(&results);
+        let parts = [ToolResult {
+            tool_call_id: id.clone(),
+            content: vec![ChatPart::Text(results[0].content.clone())],
+        }];
+        let mut revision = turn.multimodal_revision(&parts);
         let mut retained = first as usize + 1;
         loop {
             let step = revision
@@ -625,7 +629,15 @@ fn tool_turn_handoff_checks_revisions_against_ordinary_generation() {
         let plain = model
             .prepare_chat_text_input(turn.request(&results).unwrap())
             .unwrap();
-        let (submitted, draft) = model.finish_tool_turn(turn, &results).unwrap();
+        let (submitted, draft) = if edited {
+            let parts = [ToolResult {
+                tool_call_id: id.clone(),
+                content: vec![ChatPart::Text(results[0].content.clone())],
+            }];
+            model.finish_multimodal_tool_turn(turn, &parts).unwrap()
+        } else {
+            model.finish_tool_turn(turn, &results).unwrap()
+        };
         let mut settings = settings();
         settings.overrides.max_new_tokens = Some(2);
         let (submitted_chat, payload) = submitted.into_parts();
