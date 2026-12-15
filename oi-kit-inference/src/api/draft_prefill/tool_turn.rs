@@ -300,7 +300,7 @@ fn agree_render<B: TextGenerationBackend, S: TextExecutionSession<B>, R>(
     model: &LoadedModel<B, S>,
     local: Result<R, ToolTurnError>,
 ) -> Result<R, ToolTurnError> {
-    if !model.runtime.session().collective_draft() {
+    if !model.runtime.session().requires_draft_agreement() {
         return local;
     }
     model.runtime.finish_text_preparation(

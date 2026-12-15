@@ -1523,6 +1523,10 @@ where
             .map_err(|error| self.lifecycle_failure(error))
     }
 
+    fn requires_draft_agreement(&self) -> bool {
+        N::control_transport(&self.payload.retained).is_some()
+    }
+
     fn collective_draft(&self) -> bool {
         let model = self.payload.model.as_ref();
         N::control_transport(&self.payload.retained).is_some()

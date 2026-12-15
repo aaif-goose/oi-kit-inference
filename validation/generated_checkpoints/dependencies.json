@@ -1,10 +1,6 @@
 {
   "rules": [
     {
-      "path": "oi-kit-inference/examples/support/generated_checkpoints/multimodal.rs",
-      "all": true
-    },
-    {
       "path": "oi-kit-inference-core/src/media.rs",
       "all": true
     },

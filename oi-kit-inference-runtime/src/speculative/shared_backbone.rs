@@ -754,6 +754,8 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
                 *cache = M::restore(saved, context)?;
                 Ok(())
             },
+            |stage, status| M::agree_text_preparation(stage, status, context),
+            M::invalid,
             |cache| Some(M::estimate_state(cache)?.retained_bytes),
             M::checkpoint,
             M::logits_snapshot_estimate,

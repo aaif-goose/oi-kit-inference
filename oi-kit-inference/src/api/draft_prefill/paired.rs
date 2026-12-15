@@ -165,44 +165,77 @@ where
             computed: 0,
             discarded: 0,
         };
-        if cancel.is_cancelled() {
+        use oi_kit_inference_core::run_preparation::TextPreparationStage::Request;
+        let partitioned = self.runtime.session().requires_draft_agreement();
+        if !collective::agree(&self.runtime, !cancel.is_cancelled())? {
             step.status = Cancelled;
             return Ok(step);
         }
-        if !(self.runtime.session().has_prompt_cache_prefix_boundaries()
-            || self.runtime.session().has_draft_cursor())
-            || self.runtime.session().active_parameter_overlay().is_some()
-            || self.runtime.session().generation_score_kind()
-                != oi_kit_inference_core::refinement::PredictionScoreKind::CausalConditional
-            || self.prompt_cache_store.is_some()
-        {
-            return Ok(step);
-        }
-        input
-            .validate_session(&self.session_identity)
-            .map_err(PreparedChatError::Backend)?;
-        let input = self.tokenize_rendered_input(input)?.into_unbound();
-        self.resolve_chat_input_settings(settings, &input)?;
-        let media;
-        let sequence = match &input {
-            PreparedChatInput::TokenIds { token_ids, .. } => Sequence::text(token_ids),
-            PreparedChatInput::PreparedInput { prompt, .. } => {
-                let Some(prepared) = self.runtime.session().draft_media_input(prompt) else {
-                    return Ok(step);
-                };
-                media = prepared;
-                Sequence::media(&media)
+        let local = (|| {
+            if !(self.runtime.session().has_prompt_cache_prefix_boundaries()
+                || self.runtime.session().has_draft_cursor()
+                || partitioned)
+                || self.runtime.session().active_parameter_overlay().is_some()
+                || self.runtime.session().generation_score_kind()
+                    != oi_kit_inference_core::refinement::PredictionScoreKind::CausalConditional
+                || self.prompt_cache_store.is_some()
+            {
+                return Ok(None);
             }
-            _ => return Ok(step),
+            input
+                .validate_session(&self.session_identity)
+                .map_err(PreparedChatError::Backend)?;
+            let input = self.tokenize_rendered_input(input)?.into_unbound();
+            self.resolve_chat_input_settings(settings, &input)?;
+            let media = match &input {
+                PreparedChatInput::TokenIds { .. } => None,
+                PreparedChatInput::PreparedInput { prompt, .. } => {
+                    let Some(media) = self.runtime.session().draft_media_input(prompt) else {
+                        return Ok(None);
+                    };
+                    Some(media)
+                }
+                _ => return Ok(None),
+            };
+            Ok(Some((input, media)))
+        })();
+        let Some((input, media)) = self.runtime.finish_text_preparation_cancellable(
+            Request,
+            local,
+            PreparedChatError::Backend,
+        )?
+        else {
+            return Ok(step);
+        };
+        let sequence = match (&input, &media) {
+            (_, Some(media)) => Sequence::media(media),
+            (PreparedChatInput::TokenIds { token_ids, .. }, _) => Sequence::text(token_ids),
+            _ => unreachable!("admitted draft input"),
         };
         let span = draft.plan(&self.session_identity, Some(owner), sequence, limits, false);
+        if partitioned {
+            let (chunk, _) = draft.next_chunk(span.start, limits.chunk);
+            let end = span.goal.min(span.start.saturating_add(chunk.get()));
+            if !self
+                .runtime
+                .session()
+                .agree_draft_span(collective::sequence_span(
+                    sequence, span.start, end, span.goal,
+                ))
+                .map_err(PreparedChatError::Backend)?
+            {
+                step.discarded = span.discarded + draft.positions();
+                draft.trim_to(0);
+                return Ok(step);
+            }
+        }
         if span.start < sequence.base() {
             step.discarded = span.discarded;
             return Ok(step);
         }
         let base = sequence.base();
         let token_ids = sequence.ids;
-        let store = store.filter(|_| sequence.media.is_none());
+        let store = store.filter(|_| !partitioned && sequence.media.is_none());
         step.discarded = span.discarded;
         let goal = span.goal;
         if let Some((cache, n, bytes)) = store.and_then(|cache| {
@@ -243,10 +276,12 @@ where
             _ => None,
         });
         let index_bytes = sequence.bytes(end);
-        let Some(budget) = limits.retained_bytes.checked_sub(index_bytes) else {
+        let budget = limits.retained_bytes.checked_sub(index_bytes);
+        if !collective::agree(&self.runtime, budget.is_some())? {
             step.status = Budget;
             return Ok(step);
         };
+        let budget = budget.expect("admitted");
         let mut cache = match prior {
             Some(previous) => {
                 let Some(extension) = SpeculativePromptCache::private_extension(budget, previous)
@@ -270,10 +305,11 @@ where
         if let Some((computed, reused)) = driver.progress {
             step.computed = computed;
             step.reused = reused;
-            if cache.over_budget() {
+            let published = cache.finish_prefix();
+            if !collective::agree(&self.runtime, !cache.over_budget())? {
                 step.status = Budget;
-            }
-            if let Some((saved, bytes)) = cache.finish_prefix() {
+            } else if collective::agree(&self.runtime, published.is_some())? {
+                let (saved, bytes) = published.expect("agreed publication");
                 if saved != end || reused != matched || computed != end - matched {
                     return Err(PreparedChatError::Alignment {
                         actual: computed,
@@ -300,7 +336,7 @@ where
                 step.status = if end == goal { Ready } else { Pending };
             }
         }
-        if cancel.is_cancelled() {
+        if !collective::agree(&self.runtime, !cancel.is_cancelled())? {
             step.status = Cancelled;
         }
         Ok(step)

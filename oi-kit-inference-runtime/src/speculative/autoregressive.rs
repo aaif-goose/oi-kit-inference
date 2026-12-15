@@ -156,7 +156,7 @@ pub trait AutoregressiveMechanisms {
         pass: AutoregressivePass,
         context: Self::Context<'_>,
     ) -> Result<Self::State, Self::Error>;
-    /// Takes request-local prefix spans for an unobserved, unpartitioned invocation.
+    /// Takes request-local prefix spans for an unobserved local or collectively agreed invocation.
     fn prefix_spans(
         _input: &mut Self::Input,
         _context: Self::Context<'_>,
@@ -520,6 +520,8 @@ impl<M: AutoregressiveMechanisms, R: TargetRefinement<M>> SpeculativeExecutor
                 cache.draft = M::restore(&saved.draft, context)?;
                 Ok(())
             },
+            |stage, status| M::agree_text_preparation(stage, status, context),
+            M::invalid,
             |cache| {
                 M::estimate_state(&cache.target)?
                     .retained_bytes

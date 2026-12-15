@@ -177,19 +177,32 @@ where
     }
 
     fn export(
-        &self,
+        &mut self,
         id: oi_kit_inference_core::generation::SpeculativeRequestId,
         terminal: &prompt_cache::TerminalPrefix,
     ) -> Result<(), SpeculativeDriverError<E::Error>> {
-        let Some(request) = self.requests.request(id) else {
-            return Ok(());
+        use oi_kit_inference_core::run_preparation::{
+            finish_preparation, TextPreparationStage::Delivery,
         };
-        if let Some(evaluated) = request.evaluated_output() {
-            terminal.save(evaluated, |limit| {
-                request.export_prefix(self.executor, limit, self.context)
-            })?;
-        }
-        Ok(())
+        let local = (|| {
+            if let Some(request) = self.requests.request(id) {
+                if let Some(evaluated) = request.evaluated_output() {
+                    terminal.save(evaluated, |limit| {
+                        request.export_prefix(self.executor, limit, self.context)
+                    })?;
+                }
+            }
+            Ok(())
+        })();
+        finish_preparation(
+            Delivery,
+            local,
+            |status| {
+                self.executor
+                    .agree_text_preparation(Delivery, status, self.context)
+            },
+            SpeculativeDriverError::Preparation,
+        )
     }
 
     /// Consumes a terminal scheduler into stable ordered results.
@@ -465,10 +478,27 @@ impl SpeculativeGenerationVisitor for &mut PrefillOnly {
             ));
         }
         let mut lane = lanes.pop().expect("single lane");
-        if !lane.runtime_mut().cancellation().is_cancelled() && !executor.uses_completed_decisions()
+        use oi_kit_inference_core::run_preparation::{
+            finish_preparation, finish_preparation_cancellable, TextPreparationStage::Prompt,
+        };
+        let ready = !lane.runtime_mut().cancellation().is_cancelled()
+            && !executor.uses_completed_decisions();
+        if finish_preparation_cancellable(
+            Prompt,
+            Ok(ready.then_some(())),
+            |status| executor.agree_text_preparation(Prompt, status, context),
+            SpeculativeDriverError::Preparation,
+        )?
+        .is_some()
         {
             let mut cache = lane.take_cache();
-            let prefill = executor.prefill(lane.take_input(), &mut cache, context)?;
+            let result = executor.prefill(lane.take_input(), &mut cache, context);
+            let prefill = finish_preparation(
+                Prompt,
+                result.map_err(SpeculativeDriverError::Backend),
+                |status| executor.agree_text_preparation(Prompt, status, context),
+                SpeculativeDriverError::Preparation,
+            )?;
             let reused = prefill.cached_tokens();
             let (_, _, computed) = prefill.into_parts();
             self.progress = Some((computed, reused));

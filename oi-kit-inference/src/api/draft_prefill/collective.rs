@@ -8,7 +8,7 @@ pub(in crate::api) fn agree<B: TextGenerationBackend, S: TextExecutionSession<B>
     runtime: &ModelRuntime<B, S>,
     ready: bool,
 ) -> Result<bool, PreparedChatError> {
-    if !runtime.session().collective_draft() {
+    if !runtime.session().requires_draft_agreement() {
         return Ok(ready);
     }
     Ok(runtime
@@ -24,7 +24,7 @@ pub(super) fn span(tokens: &[u32], start: usize, end: usize, goal: usize) -> [u8
     sequence_span(Sequence::text(tokens), start, end, goal)
 }
 
-pub(super) fn sequence_span(
+pub(in crate::api) fn sequence_span(
     sequence: Sequence<'_>,
     start: usize,
     end: usize,

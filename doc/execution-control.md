@@ -199,9 +199,9 @@ safe to omit the hint. A miss or unavailable route preserves the ordinary
 request's execution and errors. Active overlays, captures requiring full
 prompt observations and interventions bypass state reuse. Explicit unchunked
 policy without an invocation limit disables incremental local prefill.
-Partitioned paired execution and partitioned media cursors lack a collective
-handoff for their extra state. Completed-decision sources that own a numerical
-canvas have no paired draft handoff. These restrictions apply to acceleration.
+An incomplete partitioned media ingress has no independently transferable
+decoder boundary. Completed-decision sources that own a numerical canvas
+have no paired draft handoff. These restrictions apply to acceleration.
 
 `DraftProgress` reports restored or retained positions, newly computed
 positions and the prior prefix invalidated by an edit. On Send,
@@ -279,8 +279,13 @@ use the exact whole-input API.
 
 Refinement canvases, unsettled mode transitions and executors without
 a compatible paired checkpoint return `Unavailable` for terminal state.
-Partitioned speculative lanes lack a coordinated paired restore and cannot
-reuse rank-local paired prefixes.
+Partitioned speculative generation coordinates a single submitted lane.
+All ranks agree on the private prefix and the exact operation, including
+the media digest when present. A missing or shorter hint on any rank
+causes collective full prefill on Send. Each participant restores its own
+pair and reports copy failures before the next forward. A local retention
+decline prevents installing the new pair everywhere. The ordinary speculative
+prompt store remains local and does not participate in rank selection.
 
 For partitioned text, all ranks opt in together, including when a local
 budget is zero. Each rank captures its own state after agreeing on the

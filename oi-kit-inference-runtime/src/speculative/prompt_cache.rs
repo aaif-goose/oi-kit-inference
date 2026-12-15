@@ -2,6 +2,10 @@
 
 use oi_kit_inference_core::backend::{DraftMediaInput, DraftMediaPrefix};
 use oi_kit_inference_core::cache::{prompt_cache_token_fingerprint, PromptCacheTokenDigest};
+use oi_kit_inference_core::run_preparation::{
+    finish_preparation, TextPreparationOutcome, TextPreparationStage, TextPreparationStatus,
+};
+use oi_kit_inference_core::BackendFailure;
 use std::{
     any::Any,
     cell::RefCell,
@@ -100,6 +104,7 @@ pub struct SpeculativePromptCache {
     lineage: Option<Rc<Vec<u32>>>,
     stop_at_prefix: bool,
     extension: bool,
+    coordinated: bool,
     exact: Option<(String, usize)>,
     selected: Rc<std::cell::Cell<usize>>,
     pub(super) terminal: Option<TerminalPrefix>,
@@ -219,6 +224,7 @@ impl SpeculativePromptCache {
             exact: None,
             stop_at_prefix: false,
             extension: false,
+            coordinated: false,
             selected: Default::default(),
             terminal: None,
         }
@@ -384,6 +390,7 @@ impl SpeculativePromptCache {
             exact: None,
             stop_at_prefix: false,
             extension: false,
+            coordinated: false,
             selected: Default::default(),
             terminal: None,
         };
@@ -393,6 +400,55 @@ impl SpeculativePromptCache {
                 .extend(prefix.store.borrow().entries.iter().cloned());
         }
         result
+    }
+
+    /// Candidate selected for a collective vote. Partitioned generation
+    /// uses only private state, never an independently populated local store.
+    pub fn private_match(&self, media: Option<DraftMediaPrefix>, ids: &[u32]) -> usize {
+        if self.extension {
+            return self.hints[0].tokens.len() + self.hints[0].media.map_or(0, |m| m.positions);
+        }
+        self.hint(media, ids)
+            .map_or(0, |e| media.map_or(0, |m| m.positions) + e.tokens.len())
+    }
+
+    fn hint(&self, media: Option<DraftMediaPrefix>, ids: &[u32]) -> Option<&Entry> {
+        let last = ids.len().checked_sub(1)?;
+        let common = self.lineage.as_ref().map_or(last, |prefix| {
+            prefix
+                .iter()
+                .zip(ids)
+                .take(last)
+                .take_while(|(a, b)| a == b)
+                .count()
+        });
+        let candidates = self
+            .hints
+            .iter()
+            .filter(|e| e.media == media && e.exact.is_none() && e.tokens.len() <= common);
+        if self.lineage.is_some() {
+            candidates
+                .max_by_key(|e| e.tokens.len())
+                .filter(|e| e.tokens.matches(ids))
+        } else {
+            candidates
+                .filter(|e| e.tokens.matches(ids))
+                .max_by_key(|e| e.tokens.len())
+        }
+    }
+
+    /// Uses the result of the retained transport's span agreement for this
+    /// one operation. An ordinary Send never publishes rank-local checkpoints.
+    pub fn for_partition(&self, agreed: bool) -> Self {
+        let mut scoped = self.clone();
+        scoped.coordinated = agreed;
+        if !self.stop_at_prefix {
+            scoped.store = Self::new(0).store;
+        }
+        if !agreed {
+            scoped.hints.clear();
+        }
+        scoped
     }
 
     /// Length selected from private state, subject to executor restoration.
@@ -425,6 +481,7 @@ impl SpeculativePromptCache {
             lineage: None,
             stop_at_prefix: self.stop_at_prefix,
             extension: self.extension,
+            coordinated: self.coordinated,
             exact: self.exact.clone(),
             selected: self.selected.clone(),
             terminal: None,
@@ -501,35 +558,15 @@ impl SpeculativePromptCache {
             store.clear();
             store.session = session.to_owned();
         }
+        let hint = self.hint(media, ids);
         let base = media.map_or(0, |m| m.positions);
-        let common = self.lineage.as_ref().map_or(last, |prefix| {
-            prefix
-                .iter()
-                .zip(ids)
-                .take(last)
-                .take_while(|(a, b)| a == b)
-                .count()
-        });
-        let candidates = self
-            .hints
-            .iter()
-            .filter(|e| e.media == media && e.exact.is_none() && e.tokens.len() <= common);
-        let hint = if self.lineage.is_some() {
-            candidates
-                .max_by_key(|e| e.tokens.len())
-                .filter(|e| e.tokens.matches(ids))
-        } else {
-            candidates
-                .filter(|e| e.tokens.matches(ids))
-                .max_by_key(|e| e.tokens.len())
-        };
         if let Some(e) = hint {
-            boundary = if media.is_some() && !self.stop_at_prefix {
+            boundary = if (media.is_some() || self.coordinated) && !self.stop_at_prefix {
                 e.tokens.len()
             } else {
                 boundary.max(e.tokens.len())
             };
-        } else if media.is_some() {
+        } else if media.is_some() || self.coordinated && !self.stop_at_prefix {
             return Ok(None);
         }
         let hit = store
@@ -615,6 +652,39 @@ impl<P> PrefixPrefill<P> {
         }
     }
 
+    pub(crate) fn coordinated(&self) -> bool {
+        self.cache.coordinated
+    }
+
+    // A restore can fail after modifying one rank. Settle that outcome
+    // everywhere before any rank enters the next collective forward.
+    pub(super) fn restore<S: 'static, R, E>(
+        &mut self,
+        copy: impl FnOnce(&S) -> Result<Option<R>, E>,
+        agree: impl FnOnce(
+            TextPreparationStage,
+            TextPreparationStatus,
+        ) -> Result<TextPreparationOutcome, BackendFailure>,
+        failure: impl Fn(&'static str) -> E,
+    ) -> Result<Option<R>, E> {
+        let saved = self.saved.take().and_then(|s| s.upgrade());
+        let local = match saved.as_deref().and_then(|s| s.downcast_ref::<S>()) {
+            Some(snapshot) => copy(snapshot),
+            None => Ok(None),
+        };
+        if !self.coordinated() {
+            return local;
+        }
+        let stage = TextPreparationStage::Prompt;
+        finish_preparation(
+            stage,
+            local.and_then(|v| v.ok_or_else(|| failure("missing agreed speculative prefix"))),
+            |status| agree(stage, status),
+            |_| failure("speculative prefix restore agreement failed"),
+        )
+        .map(Some)
+    }
+
     pub(crate) fn publish<S: 'static, E>(
         &self,
         estimate: Option<u64>,
@@ -686,6 +756,11 @@ pub(crate) fn prefill_causal<P, C, S: 'static, O: Clone + 'static, E>(
     cache: &mut C,
     mut evaluate: impl FnMut(&P, &mut C) -> Result<(O, usize), E>,
     restore: impl FnOnce(&S, &mut C) -> Result<(), E>,
+    agree: impl FnOnce(
+        TextPreparationStage,
+        TextPreparationStatus,
+    ) -> Result<TextPreparationOutcome, BackendFailure>,
+    failure: impl Fn(&'static str) -> E,
     estimate: impl FnOnce(&C) -> Option<u64>,
     save: impl FnOnce(&C) -> Result<S, E>,
     score_bytes: impl FnOnce(&O) -> Option<oi_kit_inference_core::execution_control::SnapshotEstimate>,
@@ -704,13 +779,13 @@ pub(crate) fn prefill_causal<P, C, S: 'static, O: Clone + 'static, E>(
             spans.publish(bytes, || save(cache).map(|state| (state, output.clone())))?;
             return Ok((output, count, 0));
         }
-        if let Some(saved) = spans.saved.take() {
-            if let Some(snapshot) = saved.upgrade().and_then(|state| state.downcast::<S>().ok()) {
-                restore(&snapshot, cache)?;
-            } else {
-                let (output, count) = evaluate(&full, cache)?;
-                return Ok((output, count, 0));
-            }
+        if spans.saved.is_some()
+            && spans
+                .restore(|state| restore(state, cache).map(Some), agree, failure)?
+                .is_none()
+        {
+            let (output, count) = evaluate(&full, cache)?;
+            return Ok((output, count, 0));
         }
         let mut evaluated = 0;
         if let Some(prefix) = spans.prefix.take() {

@@ -394,9 +394,12 @@ impl<
         let (cursor, draft) = match draft {
             Some(d)
                 if cache_eligible
-                    && (d.cursor_eligible(&self.runtime, &self.session_identity, &config)
-                        || self.runtime.session().collective_draft()
-                            && matches!(input, PreparedChatInput::PreparedInput { .. })) =>
+                    && d.cursor_eligible(
+                        &self.runtime,
+                        &self.session_identity,
+                        &config,
+                        matches!(input, PreparedChatInput::PreparedInput { .. }),
+                    ) =>
             {
                 (Some(d), None)
             }
@@ -791,6 +794,39 @@ impl<
         )?;
         self.start_independent_request()
             .map_err(PreparedChatError::Backend)?;
+        // Every rank participates even after a local trim or source change.
+        // Adopt only a private hint chosen at the same evaluated position.
+        let partition_cache;
+        let prefix_cache = if self.runtime.session().requires_draft_agreement() {
+            use super::draft_prefill::{collective::sequence_span, Sequence};
+            let media;
+            let sequence = match host.as_slice() {
+                [((PreparedChatInput::TokenIds { token_ids, .. }, ..), ..)] => {
+                    Some(Sequence::text(token_ids))
+                }
+                [((PreparedChatInput::PreparedInput { prompt, .. }, ..), ..)] => {
+                    media = self.runtime.session().draft_media_input(prompt);
+                    media.as_ref().map(Sequence::media)
+                }
+                _ => None,
+            };
+            let digest = sequence.map_or([0; 32], |seq| {
+                let matched =
+                    prefix_cache.map_or(0, |cache| cache.private_match(seq.media, seq.ids));
+                sequence_span(seq, matched, seq.ids.len(), 0)
+            });
+            let agreed = self
+                .runtime
+                .session()
+                .agree_draft_span(digest)
+                .map_err(PreparedChatError::Backend)?;
+            partition_cache = prefix_cache
+                .filter(|_| sequence.is_some())
+                .map(|cache| cache.for_partition(agreed));
+            partition_cache.as_ref()
+        } else {
+            prefix_cache
+        };
         let prompts = host
             .into_iter()
             .map(

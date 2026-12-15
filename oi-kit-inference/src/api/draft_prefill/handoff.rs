@@ -67,27 +67,48 @@ impl<T> DraftHandoff<T> {
             self.assistant =
                 super::tool_turn::Assistant::from_output(model, chat, stops, output, limit)?;
         }
-        if let Some(cache) = cache {
-            if let Some((saved, media, prefix, bytes)) = cache.take_terminal() {
-                if bytes <= limit - self.assistant.bytes {
-                    self.draft.tokens = prefix;
-                    self.draft.current = Some(Boundary {
-                        media,
-                        position: media.map_or(0, |m| m.positions) + self.draft.tokens.len(),
-                        bytes,
-                        state: Payload::Paired {
-                            owner: owner.to_owned(),
-                            cache: saved,
-                        },
-                    });
-                    self.status = DraftStatus::Ready;
-                } else {
-                    self.status = DraftStatus::Budget;
-                }
-            } else if cache.terminal_over_budget() {
-                self.status = DraftStatus::Budget;
-            }
+        let saved = cache.and_then(SpeculativePromptCache::take_terminal);
+        let budget = !cache.is_some_and(SpeculativePromptCache::terminal_over_budget)
+            && saved
+                .as_ref()
+                .is_none_or(|(_, _, _, bytes)| *bytes <= limit - self.assistant.bytes);
+        if !collective::agree(&model.runtime, budget)? {
+            self.status = DraftStatus::Budget;
+            return Ok(());
         }
+        if !collective::agree(&model.runtime, saved.is_some())? {
+            return Ok(());
+        }
+        let (saved, media, prefix, bytes) = saved.expect("agreed export");
+        let sequence = Sequence {
+            media,
+            ids: &prefix,
+        };
+        if model.runtime.session().requires_draft_agreement()
+            && !model
+                .runtime
+                .session()
+                .agree_draft_span(collective::sequence_span(
+                    sequence,
+                    sequence.base(),
+                    prefix.len(),
+                    0,
+                ))
+                .map_err(PreparedChatError::Backend)?
+        {
+            return Ok(());
+        }
+        self.draft.tokens = prefix;
+        self.draft.current = Some(Boundary {
+            media,
+            position: media.map_or(0, |m| m.positions) + self.draft.tokens.len(),
+            bytes,
+            state: Payload::Paired {
+                owner: owner.to_owned(),
+                cache: saved,
+            },
+        });
+        self.status = DraftStatus::Ready;
         Ok(())
     }
 
@@ -260,7 +281,9 @@ where
         if !self.handoff.assistant.complete() {
             self.handoff.assistant = Default::default();
         }
-        if self.empty.is_some() || self.started && runtime.session().collective_draft() {
+        if self.empty.is_some()
+            || runtime.session().collective_draft() && collective::agree(runtime, self.started)?
+        {
             retain(
                 runtime,
                 &mut self.handoff,

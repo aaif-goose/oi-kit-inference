@@ -202,11 +202,13 @@ impl<M: InstalledSpeculationPrimitives> AutoregressiveMechanisms for M {
         input: &mut Self::Input,
         context: Self::Context<'_>,
     ) -> Option<Box<crate::speculative::prompt_cache::PrefixPrefill<Self::Input>>> {
-        if context.target_observer().is_some() || M::Capture::partition_binding(&context).is_some()
-        {
+        if context.target_observer().is_some() {
             return None;
         }
-        input.speculative_prefix.take()
+        input
+            .speculative_prefix
+            .take()
+            .filter(|s| s.coordinated() || M::Capture::partition_binding(&context).is_none())
     }
 
     fn empty(
