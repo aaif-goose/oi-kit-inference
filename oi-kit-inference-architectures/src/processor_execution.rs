@@ -551,6 +551,17 @@ impl<T: Clone, M: std::fmt::Display>
     oi_kit_inference_runtime::processor_binding::PreparedProcessorProgram<T, M>
     for PreparedProcessor
 {
+    fn preserves_trailing_text(&self) -> bool {
+        match self.kind {
+            ProcessorKind::Gemma4(_)
+            | ProcessorKind::Inkling(_)
+            | ProcessorKind::Inkling2(_)
+            | ProcessorKind::Muse(_)
+            | ProcessorKind::Qwen(_) => true,
+            ProcessorKind::NemotronLabsDiffusion(_) => false,
+        }
+    }
+
     fn execute(
         &self,
         request: &TokenizedMultimodalRequest,

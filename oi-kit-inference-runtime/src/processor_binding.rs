@@ -30,6 +30,12 @@ pub struct ProcessorTextError;
 
 /// A selected portable processor executable parameterized by its neutral tensor mechanisms.
 pub trait PreparedProcessorProgram<T, M: std::fmt::Display>: std::fmt::Debug + Send + Sync {
+    /// Changing the last text segment leaves all earlier prepared positions
+    /// unchanged and supplies those IDs literally as the final positions.
+    fn preserves_trailing_text(&self) -> bool {
+        false
+    }
+
     /// Executes host preparation, native lowering and post-intervention checks.
     fn execute(
         &self,
@@ -125,6 +131,11 @@ where
             request.semantic_content_fingerprint(),
         )
         .map_err(|error| Failure::Backend(BackendFailure::from_error(error).into()))?;
+        let mut identity = identity;
+        if processor.preserves_trailing_text() {
+            let (digest, ids) = request.media_prefix_and_text();
+            identity.media_suffix = Some((digest, ids.into()));
+        }
         Ok((prepared, identity))
     });
     let completed = scope.finish();

@@ -1,6 +1,18 @@
 {
   "rules": [
     {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/multimodal.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/media.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/processor_execution.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/tests/native_execution_control/speculative.rs",
       "all": true
     },
@@ -897,6 +909,7 @@
         "image",
         "video",
         "inkling-checkpoint",
+        "inkling2-checkpoint",
         "gemma4-checkpoint",
         "lfm3-vision",
         "qwen-vision"

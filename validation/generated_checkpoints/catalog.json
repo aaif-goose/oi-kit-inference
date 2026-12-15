@@ -13034,6 +13034,9 @@
       "quantization": "MLX-AFFINE2-AFFINE3",
       "recipe": "inkling2-mini-mlx-oq2-5e-mtp",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image"
@@ -13062,6 +13065,9 @@
       "quantization": "MLX-AFFINE3",
       "recipe": "inkling2-mini-mlx-oq3e-mtp",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image"
@@ -13090,6 +13096,9 @@
       "quantization": "MLX-AFFINE4-NVFP4",
       "recipe": "inkling2-mini-mlx-oq4e-mtp",
       "tags": [
+        "draft-media",
+        "draft-attachment-replacement",
+        "draft-text-edits",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image"

@@ -52,6 +52,12 @@ pub(super) fn scope_scalar_projections(
     NativeTensor::scope_scalar_projections(runtime.backend(), rows)
 }
 
+pub(super) fn scope_thread_projections(rows: i32) -> Option<ScalarProjectionScope> {
+    // Candle selects per-row kernels on the calling thread, including for
+    // Metal submissions. No handle to the model's device is needed.
+    NativeTensor::scope_scalar_projections(&Context::cpu(), rows)
+}
+
 pub(super) fn materialize(lease: CheckpointLease, context: &Context) -> Result<NativeTensor> {
     Ok(Neural::finish_materialization(Neural::materialize(
         lease, context,

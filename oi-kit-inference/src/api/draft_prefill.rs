@@ -13,6 +13,7 @@ use super::{
 use crate::runtime::chat::constraints::ConstraintController;
 pub use handoff::DraftHandoff;
 use oi_kit_inference_core::{
+    backend::{DraftMediaInput, DraftMediaPrefix},
     execution_control::{ControlSupport, NativeTextStateSession},
     AutomaticPromptCacheSession, BackendFailure, ControlledTextGeneration,
     GenerationCancellationToken, ModelRuntime, PrefillChunkPolicy, SemanticEvent,
@@ -69,22 +70,60 @@ enum Payload<T> {
     },
 }
 
+/// Text positions start after any immutable processor input. Only the
+/// literal tail is compared as tokens or sent to a text invocation.
+#[derive(Clone, Copy)]
+pub(super) struct Sequence<'a> {
+    media: Option<DraftMediaPrefix>,
+    ids: &'a [u32],
+}
+
+impl<'a> Sequence<'a> {
+    pub(super) fn text(ids: &'a [u32]) -> Self {
+        Self { media: None, ids }
+    }
+
+    pub(super) fn media(input: &'a DraftMediaInput) -> Self {
+        Self {
+            media: Some(input.prefix),
+            ids: &input.tokens,
+        }
+    }
+
+    fn base(self) -> usize {
+        self.media.map_or(0, |m| m.positions)
+    }
+
+    fn bytes(self, end: usize) -> u64 {
+        let metadata = self
+            .media
+            .map_or(0, |_| std::mem::size_of::<DraftMediaPrefix>() as u64);
+        metadata + (end - self.base()) as u64 * 4
+    }
+}
+
 struct Boundary<T> {
+    media: Option<DraftMediaPrefix>,
     position: usize,
     state: Payload<T>,
     bytes: u64,
 }
 
 impl<T> Boundary<T> {
+    fn text_len(&self) -> usize {
+        self.position - self.media.map_or(0, |m| m.positions)
+    }
+
     // The active boundary pays for the shared index. History only pays for state.
     fn state_bytes(&self) -> u64 {
-        self.bytes - (self.position as u64) * 4
+        self.bytes - (self.text_len() as u64) * 4
     }
 }
 
 impl<T> Clone for Boundary<T> {
     fn clone(&self) -> Self {
         Self {
+            media: self.media,
             position: self.position,
             state: match &self.state {
                 Payload::Native(slot) => Payload::Native(slot.clone()),
@@ -111,14 +150,14 @@ impl<T> DraftPrefill<T> {
         &mut self,
         session: &str,
         owner: Option<&str>,
-        ids: &[u32],
+        sequence: Sequence<'_>,
         limits: DraftPrefillLimits,
         defer_eviction: bool,
     ) -> DraftSpan {
         let previous = self.positions();
-        let goal = ids.len().saturating_sub(limits.tail.get());
+        let goal = (sequence.base() + sequence.ids.len()).saturating_sub(limits.tail.get());
         let matched = if self.session == session && self.paired_owner() == owner {
-            self.matching_up_to(ids, goal)
+            self.matching_up_to(sequence, goal)
         } else {
             0
         };
@@ -185,21 +224,31 @@ impl<T> DraftPrefill<T> {
     }
     /// Longest usable complete boundary in this value for the submitted IDs.
     pub fn matching_positions(&self, tokens: &[u32]) -> usize {
-        self.matching_up_to(tokens, tokens.len().saturating_sub(1))
+        self.matching_sequence(Sequence::text(tokens))
     }
 
-    fn matching_up_to(&self, tokens: &[u32], goal: usize) -> usize {
+    fn matching_sequence(&self, sequence: Sequence<'_>) -> usize {
+        self.matching_up_to(
+            sequence,
+            (sequence.base() + sequence.ids.len()).saturating_sub(1),
+        )
+    }
+
+    fn matching_up_to(&self, sequence: Sequence<'_>, goal: usize) -> usize {
+        if goal < sequence.base() || self.current.as_ref().and_then(|b| b.media) != sequence.media {
+            return 0;
+        }
         let common = self
             .tokens
             .iter()
-            .zip(tokens)
-            .take(goal)
+            .zip(sequence.ids)
+            .take(goal - sequence.base())
             .take_while(|(a, b)| a == b)
             .count();
         self.current
             .iter()
             .chain(self.history.iter().rev())
-            .find(|b| b.position <= common)
+            .find(|b| b.position <= sequence.base() + common)
             .map_or(0, |b| b.position)
     }
 
@@ -281,7 +330,7 @@ impl<T> DraftPrefill<T> {
     }
 
     fn truncate_index(&mut self) {
-        let n = self.current.as_ref().map_or(0, |b| b.position);
+        let n = self.current.as_ref().map_or(0, Boundary::text_len);
         if n == 0 {
             self.tokens = Rc::default();
         } else if n < self.tokens.len() {
@@ -295,10 +344,10 @@ impl<T> DraftPrefill<T> {
 
     fn update_index(&mut self, tokens: &[u32], matched: usize, boundary: Boundary<T>) {
         if matched == 0 {
-            self.tokens = Rc::new(tokens[..boundary.position].to_vec());
+            self.tokens = Rc::new(tokens[..boundary.text_len()].to_vec());
         } else if boundary.position > matched {
             let index = Rc::make_mut(&mut self.tokens);
-            index.extend_from_slice(&tokens[matched..boundary.position]);
+            index.extend_from_slice(&tokens[index.len()..boundary.text_len()]);
         }
         self.current = Some(boundary);
     }
@@ -414,6 +463,9 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B> + NativeTextStateSessi
         session: &str,
         config: &TextGenerationConfig,
     ) -> bool {
+        if self.current.as_ref().is_some_and(|b| b.media.is_some()) && self.session == session {
+            return handoff::eligible(runtime, config, true);
+        }
         let Some(saved) = self.cursor.as_ref().filter(|_| self.session == session) else {
             return false;
         };
@@ -430,6 +482,48 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B> + NativeTextStateSessi
         session: &str,
         prompt: &mut S::Prompt,
     ) -> Result<usize, PreparedChatError> {
+        if self.current.as_ref().is_some_and(|b| b.media.is_some())
+            || runtime.session().collective_draft()
+        {
+            let Some(media) = runtime.session().draft_media_input(prompt) else {
+                return Ok(0);
+            };
+            let sequence = Sequence::media(&media);
+            let matched = if session == self.session && self.paired_owner().is_none() {
+                self.matching_sequence(sequence)
+            } else {
+                0
+            };
+            if runtime.session().collective_draft()
+                && !runtime
+                    .session()
+                    .agree_draft_span(collective::sequence_span(
+                        sequence,
+                        matched,
+                        sequence.base() + sequence.ids.len(),
+                        0,
+                    ))
+                    .map_err(PreparedChatError::Backend)?
+            {
+                return Ok(0);
+            }
+            if matched == 0 {
+                return Ok(0);
+            }
+            let suffix = S::prepare_text_prompt(
+                runtime.backend(),
+                sequence.ids[matched - sequence.base()..].to_vec(),
+            )
+            .map_err(backend);
+            *prompt = runtime.finish_text_preparation(
+                oi_kit_inference_core::run_preparation::TextPreparationStage::Prompt,
+                suffix,
+                PreparedChatError::Backend,
+            )?;
+            self.rewind(matched);
+            self.consume(runtime, true)?;
+            return Ok(matched);
+        }
         let Some(saved) = self.cursor.take() else {
             return Ok(0);
         };
@@ -671,6 +765,23 @@ impl<
             .map_err(PreparedChatError::Backend)?;
         let input = self.tokenize_rendered_input(input)?.into_unbound();
         let (config, _) = self.resolve_chat_input_settings(settings, &input)?;
+        if let PreparedChatInput::PreparedInput { prompt, .. } = &input {
+            if let Some(media) = self.runtime.session().draft_media_input(prompt) {
+                let sequence = Sequence::media(&media);
+                if handoff::eligible(&self.runtime, &config, true)
+                    && self.session_identity == draft.session
+                    && draft.paired_owner().is_none()
+                    && draft.matching_sequence(sequence) > 0
+                {
+                    let chunk = limits.chunk.min(self.runtime.effective_prefill_chunk(
+                        config.prefill_chunk_policy(),
+                        Some(sequence.ids.len()),
+                        draft.positions(),
+                    ));
+                    return self.advance_span(draft, sequence, chunk, limits, cancel);
+                }
+            }
+        }
         if !AttachedPromptCache::live_eligible(&self.runtime, &config) {
             return Ok(progress);
         }
@@ -687,7 +798,13 @@ impl<
             progress.status = Cancelled;
             return Ok(progress);
         }
-        let span = draft.plan(&self.session_identity, None, token_ids, limits, true);
+        let span = draft.plan(
+            &self.session_identity,
+            None,
+            Sequence::text(token_ids),
+            limits,
+            true,
+        );
         let (matched, goal) = (span.start, span.goal);
         progress.discarded = span.discarded;
         if matched > 0 && draft.retained_bytes() > limits.retained_bytes {
@@ -870,6 +987,7 @@ impl<
                     token_ids,
                     matched,
                     Boundary {
+                        media: None,
                         state: Payload::Native(Rc::new(slot)),
                         position: n,
                         bytes,

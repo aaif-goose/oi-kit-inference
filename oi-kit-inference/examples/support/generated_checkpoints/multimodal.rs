@@ -1755,6 +1755,111 @@ fn media_outputs(
                     "plain text rewind differs from ordinary generation"
                 );
             }
+            // One sample leaves the complete media prompt settled. Extend
+            // only its literal trailing text, then compare with full prefill.
+            use oi_kit_inference::api::PreparedChatInput;
+            use oi_kit_inference_core::{Media, MultimodalRequest, MultimodalSegment as Segment};
+            let media = match &part {
+                ChatPart::Image(image) => Media::Image(image.clone()),
+                ChatPart::Video(video) => Media::Video(video.clone()),
+                ChatPart::Audio(audio) => Media::Audio(audio.clone()),
+                ChatPart::Text(_) => unreachable!(),
+            };
+            // Explicit IDs also work with the single-word fixture tokenizer.
+            let prompt = |n| {
+                MultimodalRequest::new(vec![
+                    Segment::TokenIds(vec![3]),
+                    Segment::Media(media.clone()),
+                    Segment::TokenIds(vec![4; n]),
+                ])
+            };
+            let request = |prompt, settings| GenerationRequest {
+                input: PreparedChatInput::prepared_input(&chat, prompt),
+                settings,
+                output_mode: OutputMode::Text,
+                control_handle: None,
+                cancellation: Default::default(),
+                caller_stop_sequences: &[],
+                on_event: |_| {},
+            };
+            let mut first = settings;
+            first.overrides.max_new_tokens = Some(1);
+            let full = session.model().prepare_multimodal_input(&prompt(7)?)?;
+            // Match per-row arithmetic across the full prompt and shorter
+            // suffixes when the backend can scope it on this thread.
+            let rows = session.model().count_prepared_input(&full)?.model_positions;
+            let projections = backend::scope_thread_projections(rows.try_into()?);
+            let expected = session.generate(request(full, settings))?;
+            for controlled in [false, true] {
+                let initial = session.model().prepare_multimodal_input(&prompt(1)?)?;
+                let positions = session
+                    .model()
+                    .count_prepared_input(&initial)?
+                    .model_positions;
+                let empty = session.model().begin_draft();
+                let (_, saved) = if controlled {
+                    session.with_controlled_retaining_draft(
+                        request(initial, first),
+                        empty,
+                        limits.retained_bytes,
+                        Default::default(),
+                        |advance| advance.run(),
+                    )?
+                } else {
+                    session.generate_retaining_draft(
+                        request(initial, first),
+                        empty,
+                        limits.retained_bytes,
+                    )?
+                };
+                ensure!(
+                    saved.positions() as u64 == positions,
+                    "incomplete terminal media draft {:?} at {} of {positions}",
+                    saved.status(),
+                    saved.positions()
+                );
+                let mut saved = saved.into_draft();
+                let extended = session.model().prepare_multimodal_input(&prompt(7)?)?;
+                let step = session.advance_draft(
+                    &mut saved,
+                    PreparedChatInput::prepared_input(&chat, extended),
+                    settings,
+                    limits,
+                    &Default::default(),
+                )?;
+                ensure!(
+                    step.reused as u64 == positions && step.computed == 2,
+                    "expected an incremental text suffix after media, got {step:?}"
+                );
+                let resumed = saved.positions();
+                let full = session.model().prepare_multimodal_input(&prompt(7)?)?;
+                let reply = if controlled {
+                    session.with_controlled_with_draft(
+                        request(full, settings),
+                        saved,
+                        Default::default(),
+                        |advance| advance.run(),
+                    )?
+                } else {
+                    session.generate_with_draft(request(full, settings), saved)?
+                };
+                ensure!(
+                    reply.stats().draft_prefix_tokens == resumed,
+                    "media extension reused {} of {resumed} positions (controlled={controlled})",
+                    reply.stats().draft_prefix_tokens,
+                );
+                ensure!(
+                    reply.token_ids == expected.token_ids
+                        && reply.finish_reason == expected.finish_reason,
+                    "media extension differs from full prefill (controlled={controlled}): got {:?} ({:?}), expected {:?} ({:?})",
+                    reply.token_ids,
+                    reply.finish_reason,
+                    expected.token_ids,
+                    expected.finish_reason,
+                );
+            }
+            drop(projections);
+
             for _ in 0..count.model_positions + 8 {
                 let (chat, payload) = session
                     .model_mut()

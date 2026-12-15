@@ -13,6 +13,7 @@ pub struct PreparedInputCacheIdentity {
     prepared: PreparedInputIdentity,
     semantic_content_fingerprint: String,
     prefix_content_fingerprint: String,
+    pub(crate) media_suffix: Option<([u8; 32], std::sync::Arc<[u32]>)>,
 }
 
 impl PreparedInputCacheIdentity {
@@ -45,6 +46,23 @@ impl PreparedInputCacheIdentity {
             prepared,
             semantic_content_fingerprint,
             prefix_content_fingerprint,
+            media_suffix: None,
+        })
+    }
+
+    pub(crate) fn media_input(
+        &self,
+        positions: u64,
+    ) -> Option<oi_kit_inference_core::backend::DraftMediaInput> {
+        use oi_kit_inference_core::backend::{DraftMediaInput, DraftMediaPrefix};
+        let (digest, tokens) = self.media_suffix.as_ref()?;
+        let positions = usize::try_from(positions).ok()?.checked_sub(tokens.len())?;
+        (positions > 0).then(|| DraftMediaInput {
+            prefix: DraftMediaPrefix {
+                digest: *digest,
+                positions,
+            },
+            tokens: tokens.clone(),
         })
     }
 
@@ -70,7 +88,12 @@ impl PreparedInputCacheIdentity {
             .ok()?
             .checked_add(self.prepared.logical_metadata_bytes()?)?
             .checked_add(u64::try_from(self.semantic_content_fingerprint.len()).ok()?)?
-            .checked_add(u64::try_from(self.prefix_content_fingerprint.len()).ok()?)
+            .checked_add(u64::try_from(self.prefix_content_fingerprint.len()).ok()?)?
+            .checked_add(
+                self.media_suffix
+                    .as_ref()
+                    .map_or(0, |(_, ids)| std::mem::size_of_val(&**ids) as u64),
+            )
     }
 }
 

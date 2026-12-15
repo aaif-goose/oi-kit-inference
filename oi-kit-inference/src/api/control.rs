@@ -422,6 +422,7 @@ pub struct ControlledGenerationSession<
     draft_prefix_tokens: usize,
     // Branches change the delivery session ID but share the loaded driver.
     model_identity: &'a str,
+    media_input: Option<oi_kit_inference_core::backend::DraftMediaInput>,
     prompt_cache: Option<(String, super::prompt_cache::PromptCacheRun<'a, B, S>)>,
     delivery: Delivery,
 }
@@ -1217,13 +1218,23 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
         #[cfg(feature = "tensor-capture")]
         let cache_eligible =
             cache_eligible && prepared.plan.is_empty() && prepared.intervention.is_none();
+        let media_input = prepared
+            .prompt
+            .as_ref()
+            .and_then(|p| self.runtime.session().draft_media_input(p));
         delivery.handoff_eligible = cache_eligible
-            && prepared.prompt.is_none()
-            && super::draft_prefill::handoff::eligible(&self.runtime, &config);
+            && (prepared.prompt.is_none() || media_input.is_some())
+            && super::draft_prefill::handoff::eligible(
+                &self.runtime,
+                &config,
+                media_input.is_some(),
+            );
         let (draft_cursor, draft) = match draft {
             Some(d)
                 if cache_eligible
-                    && d.cursor_eligible(&self.runtime, &self.session_identity, &config) =>
+                    && (d.cursor_eligible(&self.runtime, &self.session_identity, &config)
+                        || self.runtime.session().collective_draft()
+                            && prepared.prompt.is_some()) =>
             {
                 (Some(d), None)
             }
@@ -1321,6 +1332,7 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
             pipeline,
             lifecycle: GenerationLifecycle::default(),
             model_identity: &self.session_identity,
+            media_input,
             draft_prefix_tokens,
             prompt_cache,
             delivery,
@@ -1430,7 +1442,12 @@ where
                     runtime,
                     &mut handoff,
                     retained_bytes,
-                    &self.delivery.prompt_token_ids,
+                    self.media_input
+                        .as_ref()
+                        .map(super::draft_prefill::Sequence::media)
+                        .unwrap_or_else(|| {
+                            super::draft_prefill::Sequence::text(&self.delivery.prompt_token_ids)
+                        }),
                     self.cursor.token_ids(),
                     decoding,
                     None,

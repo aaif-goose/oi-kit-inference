@@ -128,6 +128,7 @@ where
                 draft.trim_to(0);
                 draft.session.clone_from(&self.session_identity);
                 draft.current = Some(Boundary {
+                    media: None,
                     position: 0,
                     state: Payload::Paired {
                         owner: owner.to_owned(),
@@ -191,7 +192,7 @@ where
         let span = draft.plan(
             &self.session_identity,
             Some(owner),
-            token_ids,
+            Sequence::text(token_ids),
             limits,
             false,
         );
@@ -210,6 +211,7 @@ where
                 token_ids,
                 0,
                 Boundary {
+                    media: None,
                     position: n,
                     state: Payload::Paired {
                         owner: owner.to_owned(),
@@ -276,6 +278,7 @@ where
                     token_ids,
                     matched,
                     Boundary {
+                        media: None,
                         position: end,
                         bytes,
                         state: Payload::Paired {
