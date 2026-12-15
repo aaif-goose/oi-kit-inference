@@ -96,6 +96,10 @@ impl<'a> Sequence<'a> {
         self.media.map_or(0, |m| m.positions)
     }
 
+    pub(super) fn positions(self) -> usize {
+        self.base() + self.ids.len()
+    }
+
     fn bytes(self, end: usize) -> u64 {
         let metadata = self
             .media
@@ -157,7 +161,7 @@ impl<T> DraftPrefill<T> {
         defer_eviction: bool,
     ) -> DraftSpan {
         let previous = self.positions();
-        let goal = (sequence.base() + sequence.ids.len()).saturating_sub(limits.tail.get());
+        let goal = sequence.positions().saturating_sub(limits.tail.get());
         let matched = if self.session == session && self.paired_owner() == owner {
             self.matching_up_to(sequence, goal)
         } else {
@@ -230,10 +234,7 @@ impl<T> DraftPrefill<T> {
     }
 
     fn matching_sequence(&self, sequence: Sequence<'_>) -> usize {
-        self.matching_up_to(
-            sequence,
-            (sequence.base() + sequence.ids.len()).saturating_sub(1),
-        )
+        self.matching_up_to(sequence, sequence.positions().saturating_sub(1))
     }
 
     fn matching_up_to(&self, sequence: Sequence<'_>, goal: usize) -> usize {
@@ -491,7 +492,13 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B> + NativeTextStateSessi
         if self.current.as_ref().is_some_and(|b| b.media.is_some())
             || runtime.session().collective_draft()
         {
-            let media = runtime.session().draft_media_input(prompt);
+            let media = runtime.session().draft_media_input(prompt).filter(|input| {
+                runtime
+                    .session()
+                    .chunkable_prefill_positions(prompt)
+                    .is_some()
+                    || collective::fits_invocation(runtime, Sequence::media(input).positions())
+            });
             if !collective::agree(runtime, media.is_some())? {
                 return Ok(0);
             }
@@ -508,7 +515,7 @@ impl<B: TextGenerationBackend, S: TextExecutionSession<B> + NativeTextStateSessi
                     .agree_draft_span(collective::sequence_span(
                         sequence,
                         matched,
-                        sequence.base() + sequence.ids.len(),
+                        sequence.positions(),
                         0,
                     ))
                     .map_err(PreparedChatError::Backend)?

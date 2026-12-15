@@ -45,9 +45,8 @@ pub(in crate::api) fn sequence_span(
     digest.finalize().into()
 }
 
-pub(super) fn eligible<B: TextGenerationBackend, S: TextExecutionSession<B>>(
+pub(in crate::api) fn fits_invocation<B: TextGenerationBackend, S: TextExecutionSession<B>>(
     runtime: &ModelRuntime<B, S>,
-    config: &TextGenerationConfig,
     positions: usize,
 ) -> bool {
     // A partitioned decoder admits the complete request as one invocation.
@@ -56,7 +55,14 @@ pub(super) fn eligible<B: TextGenerationBackend, S: TextExecutionSession<B>>(
         .session()
         .prefill_invocation_limit()
         .is_none_or(|n| positions <= n.get())
-        && eligible_config(runtime, config)
+}
+
+pub(super) fn eligible<B: TextGenerationBackend, S: TextExecutionSession<B>>(
+    runtime: &ModelRuntime<B, S>,
+    config: &TextGenerationConfig,
+    positions: usize,
+) -> bool {
+    fits_invocation(runtime, positions) && eligible_config(runtime, config)
 }
 
 pub(super) fn eligible_config<B: TextGenerationBackend, S: TextExecutionSession<B>>(
