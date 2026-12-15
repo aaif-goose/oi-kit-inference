@@ -476,12 +476,19 @@ squares follows a fixed cascade of four chains of eight lanes with
 multi-level partial sums, the order of the neutral reference's
 eight-lane cascade (`cascaded_sum_squares::<8>` of
 `oi-kit-inference-nn`; the module documentation of `array::rms_cascade`
-states it), so a row's sum equals the reference bit for bit. One group of
-32 threads handles one row. The input is converted to `float` (also F64),
-`v = x * (1 / sqrt(sum / n + epsilon))`, and the output is `v` rounded
-once, or with a weight `v` rounded, multiplied by the weight converted to
-the input dtype and rounded again. `CascadedRmsKernel` has one
-instantiation per input dtype, weight dtype and scaling (17).
+states it), so a row's sum equals the reference bit for bit. One group
+of threads handles one row: the level-0 sums of an accumulator's blocks
+of steps start from `+0`, so several of them per accumulator run on
+separate threads of one block, as many as keep the launch's threads
+within what the device holds at once
+(`DeviceInfo::max_threads_per_multiprocessor` on each multiprocessor),
+and one thread per accumulator carries them into the levels in the
+cascade's order; the bits do not depend on that count. The input is
+converted to `float` (also F64), `v = x * (1 / sqrt(sum / n +
+epsilon))`, and the output is `v` rounded once, or with a weight `v`
+rounded, multiplied by the weight converted to the input dtype and
+rounded again. `CascadedRmsKernel` has one instantiation per input
+dtype, weight dtype and scaling (17).
 
 `RmsNormKernel` has one instantiation per input dtype, weight dtype and
 scale mode (30), `LayerNormKernel` per input dtype, affine dtype, form
