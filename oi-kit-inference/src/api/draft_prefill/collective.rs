@@ -97,7 +97,7 @@ impl<
         let goal = ids.len().saturating_sub(limits.tail.get());
         let previous = draft.positions();
         let matched = if draft.session == self.session_identity && draft.paired_owner().is_none() {
-            draft.matching_positions(&ids)
+            draft.matching_up_to(&ids, goal)
         } else {
             0
         };

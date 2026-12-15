@@ -188,16 +188,17 @@ where
             return Ok(step);
         };
         self.resolve_chat_input_settings(settings, &input)?;
+        let goal = token_ids.len().saturating_sub(limits.tail.get());
         let matched =
             if draft.session == self.session_identity && draft.paired_owner() == Some(owner) {
-                draft.matching_positions(token_ids)
+                draft.matching_up_to(token_ids, goal)
             } else {
                 0
             };
-        step.discarded = draft.positions() - matched;
+        let previous = draft.positions();
         draft.rewind(matched);
         draft.trim_to(limits.retained_bytes);
-        let goal = token_ids.len().saturating_sub(limits.tail.get());
+        step.discarded = previous - draft.positions();
         if let Some((cache, n, bytes)) = store.and_then(|cache| {
             cache.borrow_prefix(
                 &self.session_identity,
