@@ -101,9 +101,12 @@ pub(in crate::api) fn eligible<B: TextGenerationBackend, S: TextExecutionSession
     runtime: &ModelRuntime<B, S>,
     config: &TextGenerationConfig,
 ) -> bool {
-    AttachedPromptCache::eligible(runtime, config)
-        && !runtime.session().collective_draft()
-        && runtime.session().generation_score_kind() == PredictionScoreKind::CausalConditional
+    runtime.session().generation_score_kind() == PredictionScoreKind::CausalConditional
+        && if runtime.session().collective_draft() {
+            collective::eligible_config(runtime, config)
+        } else {
+            AttachedPromptCache::eligible(runtime, config)
+        }
 }
 
 fn supported<B, S>(runtime: &ModelRuntime<B, S>) -> bool
@@ -111,7 +114,7 @@ where
     B: TextGenerationBackend,
     S: TextExecutionSession<B> + NativeTextStateSession<B> + AutomaticPromptCacheSession<B>,
 {
-    runtime.session().has_prompt_cache_prefix_boundaries()
+    (runtime.session().collective_draft() || runtime.session().has_prompt_cache_prefix_boundaries())
         && !runtime.session().has_draft_cursor()
         && matches!(
             S::native_text_state_support(runtime),
@@ -149,6 +152,17 @@ where
         if !eligible(runtime, config) || !supported(runtime) {
             return Ok(());
         }
+        // A collective copy is admitted by all ranks at completion. Never
+        // change the order of collectives on a local budget decline.
+        if runtime.session().collective_draft() {
+            if fits(0, ids.len(), self.limit) {
+                self.prompt = ids.to_vec();
+                self.staging_bytes = ids.len() as u64 * 4;
+            } else {
+                self.handoff.status = DraftStatus::Budget;
+            }
+            return Ok(());
+        }
         // Capture the empty slot before importing a store or draft hit. At
         // completion the live tensors can move into it without a second copy.
         let Some(cost) = S::estimate_native_text_state(runtime, None).map_err(backend)? else {
@@ -173,7 +187,7 @@ where
         if !self.handoff.assistant.complete() {
             self.handoff.assistant = Default::default();
         }
-        if let Some(empty) = self.empty.take() {
+        if self.empty.is_some() || runtime.session().collective_draft() {
             retain(
                 runtime,
                 &mut self.handoff,
@@ -181,7 +195,7 @@ where
                 &self.prompt,
                 generated,
                 decoding,
-                Some(empty),
+                self.empty.take(),
             )?;
         }
         Ok(())
@@ -207,23 +221,40 @@ where
     B: TextGenerationBackend,
     S: TextExecutionSession<B> + NativeTextStateSession<B> + AutomaticPromptCacheSession<B>,
 {
-    // One causal prediction consumes the prompt, each later prediction
-    // consumes its predecessor. The terminal choice (even EOS) remains pending.
+    use oi_kit_inference_core::run_preparation::TextPreparationStage::Request;
+    let collective = runtime.session().collective_draft();
+    // A terminal causal prediction leaves its final sample pending.
     let Some((_, evaluated)) = generated.split_last() else {
         return Ok(());
     };
-    if decoding.active != DecodingMode::Autoregressive
-        || decoding.acknowledgement.is_some()
-        || !supported(runtime)
-    {
+    let available = decoding.active == DecodingMode::Autoregressive
+        && decoding.acknowledgement.is_none()
+        && supported(runtime);
+    let n = prompt.len() + evaluated.len();
+    let local = if available {
+        S::estimate_native_text_state(runtime, None).map_err(backend)
+    } else {
+        Ok(None)
+    };
+    let estimate = if collective {
+        runtime.finish_text_preparation_cancellable(Request, local, PreparedChatError::Backend)?
+    } else {
+        local?
+    };
+    let Some(cost) = estimate else { return Ok(()) };
+    let admitted = result.status != DraftStatus::Budget
+        && fits(cost.retained_bytes, n, limit - result.assistant.bytes);
+    if !collective::agree(runtime, admitted)? {
+        result.status = DraftStatus::Budget;
         return Ok(());
     }
-    let Some(cost) = S::estimate_native_text_state(runtime, None).map_err(backend)? else {
-        return Ok(());
-    };
-    let n = prompt.len() + evaluated.len();
-    if !fits(cost.retained_bytes, n, limit - result.assistant.bytes) {
-        result.status = DraftStatus::Budget;
+    let prefix = [prompt, evaluated].concat();
+    if collective
+        && !runtime
+            .session()
+            .agree_draft_span(collective::span(&prefix, prompt.len(), n, n))
+            .map_err(PreparedChatError::Backend)?
+    {
         return Ok(());
     }
     let state = match empty {
@@ -234,12 +265,21 @@ where
         // Explicit control can request retention for the first time at
         // completion, when there is no pre-reserved empty slot.
         None => {
-            let slot = S::capture_native_text_state(runtime).map_err(backend)?;
-            runtime.reset().map_err(PreparedChatError::Backend)?;
-            slot
+            let copy = S::capture_native_text_state(runtime).map_err(backend);
+            if collective {
+                let slot =
+                    runtime.finish_text_preparation(Request, copy, PreparedChatError::Backend)?;
+                let reset = runtime.reset().map_err(PreparedChatError::Backend);
+                runtime.finish_text_preparation(Request, reset, PreparedChatError::Backend)?;
+                slot
+            } else {
+                let slot = copy?;
+                runtime.reset().map_err(PreparedChatError::Backend)?;
+                slot
+            }
         }
     };
-    result.draft.tokens = Rc::new([prompt, evaluated].concat());
+    result.draft.tokens = Rc::new(prefix);
     result.draft.current = Some(Boundary {
         position: n,
         bytes: cost.retained_bytes + n as u64 * 4,

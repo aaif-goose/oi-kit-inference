@@ -219,6 +219,20 @@ impl<T> ToolTurn<T> {
     }
 }
 
+fn agree_render<B: TextGenerationBackend, S: TextExecutionSession<B>, R>(
+    model: &LoadedModel<B, S>,
+    local: Result<R, ToolTurnError>,
+) -> Result<R, ToolTurnError> {
+    if !model.runtime.session().collective_draft() {
+        return local;
+    }
+    model.runtime.finish_text_preparation(
+        oi_kit_inference_core::run_preparation::TextPreparationStage::Request,
+        local,
+        |error| PreparedChatError::Backend(error).into(),
+    )
+}
+
 impl<T> ToolResultRevision<'_, T> {
     /// Advances a single nonfinal chunk. The temporary host render and
     /// encoded IDs live only as long as this revision.
@@ -266,26 +280,25 @@ impl<T> ToolResultRevision<'_, T> {
                 discarded: 0,
             })
         };
-        if cancel.is_cancelled() {
+        if !collective::agree(&model.runtime, !cancel.is_cancelled())? {
             return Ok(idle(DraftStatus::Cancelled));
         }
-        if model.runtime.session().collective_draft() {
-            return Ok(idle(DraftStatus::Unavailable));
-        }
-        let Some(available) = limits.retained_bytes.checked_sub(self.turn.assistant_bytes) else {
+        let available = limits.retained_bytes.checked_sub(self.turn.assistant_bytes);
+        if !collective::agree(&model.runtime, available.is_some())? {
             return Ok(idle(DraftStatus::Budget));
-        };
-        limits.retained_bytes = available;
-        if self.prepared.is_none() {
-            let prepared = model.prepare_typed_chat(self.turn.request(self.results)?)?;
-            if cancel.is_cancelled() {
-                return Ok(idle(DraftStatus::Cancelled));
-            }
-            let ids = model.encode_typed_text(&prepared)?;
-            self.prepared = Some((prepared, ids));
         }
+        limits.retained_bytes = available.expect("agreed budget");
+        let local = (|| {
+            if self.prepared.is_none() {
+                let prepared = model.prepare_typed_chat(self.turn.request(self.results)?)?;
+                let ids = model.encode_typed_text(&prepared)?;
+                self.prepared = Some((prepared, ids));
+            }
+            model.validate_typed_chat(&self.prepared.as_ref().expect("prepared revision").0)?;
+            Ok::<_, ToolTurnError>(())
+        })();
+        agree_render(model, local)?;
         let (prepared, ids) = self.prepared.as_ref().expect("prepared revision");
-        model.validate_typed_chat(prepared)?;
         let input = PreparedChatInput::token_ids(prepared.chat(), ids.clone());
         Ok(std::ops::ControlFlow::Continue((
             input,
@@ -327,7 +340,10 @@ where
         ),
         ToolTurnError,
     > {
-        let prepared = self.prepare_chat_text_input(turn.request(results)?)?;
+        let local = turn
+            .request(results)
+            .and_then(|request| Ok(self.prepare_chat_text_input(request)?));
+        let prepared = agree_render(self, local)?;
         Ok((prepared, turn.draft))
     }
 }

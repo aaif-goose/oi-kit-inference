@@ -250,11 +250,15 @@ fn paged_fork_worker() {
         .fork_draft(&draft, limits.retained_bytes)
         .unwrap()
         .unwrap();
-    let controlled = model
+    let (controlled, child) = model
         .session()
-        .with_controlled_with_draft(request(), sibling, Default::default(), |control| {
-            control.run()
-        })
+        .with_controlled_retaining_draft(
+            request(),
+            sibling,
+            limits.retained_bytes,
+            Default::default(),
+            |control| control.run(),
+        )
         .unwrap();
     assert_eq!(controlled.stats().draft_prefix_tokens, 8);
     assert_eq!(controlled.token_ids(), expected.token_ids());
@@ -268,7 +272,36 @@ fn paged_fork_worker() {
     let miss = model.generate_with_draft(request(), stale).unwrap();
     assert_eq!(miss.stats().draft_prefix_tokens, 0);
     assert_eq!(miss.token_ids(), expected.token_ids());
-    let actual = model.generate_with_draft(request(), draft).unwrap();
+    let (actual, ordinary) = model
+        .generate_retaining_draft(request(), draft, limits.retained_bytes)
+        .unwrap();
+    let mut ids = vec![4; 17];
+    ids.extend_from_slice(expected.token_ids());
+    let evaluated = ids.len() - 1;
+    ids.extend([1, 2, 4, 1]);
+    let follow_up = || GenerationRequest {
+        input: PreparedChatInput::token_ids(&chat, ids.clone()),
+        ..request()
+    };
+    let baseline = model.session().generate(follow_up()).unwrap();
+    for handoff in [ordinary, child] {
+        assert_eq!(handoff.status(), DraftStatus::Ready);
+        assert_eq!(handoff.positions(), evaluated);
+        let resumed = model
+            .generate_with_draft(follow_up(), handoff.into_draft())
+            .unwrap();
+        assert_eq!(resumed.stats().draft_prefix_tokens, evaluated);
+        assert_eq!(resumed.token_ids(), baseline.token_ids());
+    }
+    let (_, declined) = model
+        .generate_retaining_draft(
+            request(),
+            model.begin_draft(),
+            if rank == 0 { 0 } else { limits.retained_bytes },
+        )
+        .unwrap();
+    assert_eq!(declined.status(), DraftStatus::Budget);
+    assert_eq!(declined.positions(), 0);
     assert_eq!(actual.stats().draft_prefix_tokens, 8);
     assert_eq!(actual.token_ids(), expected.token_ids());
     assert_eq!(actual.finish_reason(), expected.finish_reason());

@@ -1,6 +1,10 @@
 {
   "rules": [
     {
+      "path": "oi-kit-inference/tests/native_execution_control/paged_ring.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/tests/native_execution_control.rs",
       "all": true
     },

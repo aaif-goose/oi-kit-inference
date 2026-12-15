@@ -1,5 +1,5 @@
 //! Caller-owned, in-process prompt prefixes. Only Send may enter the token driver.
-mod collective;
+pub(super) mod collective;
 pub(super) mod handoff;
 mod paired;
 mod prepared;

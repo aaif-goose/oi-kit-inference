@@ -1401,11 +1401,18 @@ where
     ) -> Result<super::DraftHandoff<S::NativeTextState>, ControlledGenerationError> {
         use super::draft_prefill::handoff::{retain, DraftHandoff};
         let mut handoff = DraftHandoff::new(self.model_identity, interval);
-        if self.cancellation_requested() || self.status() == GenerationStatus::Cancelled {
+        if self.status() == GenerationStatus::Cancelled {
             handoff.complete(FinishReason::Cancelled);
             return Ok(handoff);
         }
         if self.status() != GenerationStatus::Completed {
+            return Ok(handoff);
+        }
+        if !super::draft_prefill::collective::agree(
+            self.driver.runtime(),
+            !self.cancellation_requested(),
+        )? {
+            handoff.complete(FinishReason::Cancelled);
             return Ok(handoff);
         }
         if self.pipeline.tool_calls_enabled() {
