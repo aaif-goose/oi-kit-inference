@@ -849,16 +849,56 @@ macro_rules! check_paired_draft {
         assert_eq!(miss.stats().cached_prompt_tokens(), 0);
         assert_eq!(miss.token_ids(), expected.token_ids());
         assert_eq!(miss.finish_reason(), expected.finish_reason());
-        let actual = $planned.generate_with_draft(request(), prefix).unwrap();
-        assert_eq!(events.take(), reference_events);
-        let controlled = $planned
-            .with_controlled_with_draft(request(), fork, Default::default(), |control| {
-                while control.step()?.is_some() {}
-                Ok(())
-            })
+        let (actual, ordinary) = $planned
+            .generate_retaining_draft(request(), prefix, limits.retained_bytes)
             .unwrap();
         assert_eq!(events.take(), reference_events);
-        for output in [actual, controlled] {
+        let (controlled, explicit) = $planned
+            .with_controlled_retaining_draft(
+                request(),
+                fork,
+                limits.retained_bytes,
+                Default::default(),
+                |control| {
+                    while control.step()?.is_some() {}
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(events.take(), reference_events);
+        let mut ids = vec![1, 4, 2, 7, 5, 8, 1, 6, 9];
+        ids.extend_from_slice(reference.token_ids());
+        let end = ids.len();
+        ids.extend([1, 4, 2, 7]);
+        let next = || GenerationRequest {
+            input: PreparedChatInput::token_ids(&$chat, ids.clone()),
+            ..request()
+        };
+        let baseline = $planned.generate(next()).unwrap();
+        let baseline_events = events.take();
+        for (output, handoff) in [(actual, ordinary), (controlled, explicit)] {
+            let n = handoff.positions();
+            assert!(
+                (end - 1..=end).contains(&n),
+                "{:?} {n} end={end}",
+                handoff.status()
+            );
+            let mut draft = handoff.into_draft();
+            let step = $planned
+                .advance_draft(
+                    &mut draft,
+                    next().input,
+                    $settings,
+                    limits,
+                    &Default::default(),
+                )
+                .unwrap();
+            assert_eq!(step.reused, n);
+            let resumed = $planned.generate_with_draft(next(), draft).unwrap();
+            assert_eq!(events.take(), baseline_events);
+            assert_eq!(resumed.stats().draft_prefix_tokens, n + step.computed);
+            assert_eq!(resumed.token_ids(), baseline.token_ids());
+            assert_eq!(resumed.finish_reason(), baseline.finish_reason());
             assert_eq!(output.stats().draft_prefix_tokens, 8);
             assert_eq!(output.token_ids(), reference.token_ids());
             assert_eq!(output.finish_reason(), reference.finish_reason());

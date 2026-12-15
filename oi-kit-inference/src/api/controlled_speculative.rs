@@ -224,6 +224,7 @@ where
             drive,
             &mut failure,
         )
+        .with_terminal(request.prefix_cache.as_ref())
         .with_preparation_started(request.started)
         .with_speculation_limits(request.limits.map(Into::into))
         .with_forecast_profiles(forecast_profiles)

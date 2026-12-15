@@ -597,7 +597,8 @@ impl<
             source_request_scheduler(&request),
             request.started,
         )
-        .with_speculation_limits(request.limits.map(Into::into));
+        .with_speculation_limits(request.limits.map(Into::into))
+        .with_terminal(request.prefix_cache.as_ref());
         self.generate_prepared_speculative_with(request, mode, driver)
     }
 

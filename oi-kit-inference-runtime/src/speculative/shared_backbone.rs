@@ -1027,6 +1027,28 @@ impl<M: SharedBackboneMechanisms> SpeculativeExecutor for SharedBackboneExecutor
             }),
         )
     }
+    fn export_prefix<'a>(
+        &self,
+        cache: &Self::Cache,
+        _state: &Self::TargetState,
+        limit: u64,
+        _context: Self::Context<'a>,
+    ) -> Result<oi_kit_inference_core::speculative::SpeculativePrefix, Self::Error>
+    where
+        Self: 'a,
+    {
+        use oi_kit_inference_core::speculative::SpeculativePrefix;
+        #[cfg(feature = "tensor-capture")]
+        if self.observer.is_some() {
+            return Ok(SpeculativePrefix::Unavailable);
+        }
+        SpeculativePrefix::capture(
+            M::estimate_state(cache).map(|s| s.retained_bytes),
+            limit,
+            || M::checkpoint(cache).map(Some),
+        )
+    }
+
     fn control_snapshot_estimate(
         &self,
         cache: &Self::Cache,

@@ -176,6 +176,22 @@ where
         self.requests.is_finished()
     }
 
+    fn export(
+        &self,
+        id: oi_kit_inference_core::generation::SpeculativeRequestId,
+        terminal: &prompt_cache::TerminalPrefix,
+    ) -> Result<(), SpeculativeDriverError<E::Error>> {
+        let Some(request) = self.requests.request(id) else {
+            return Ok(());
+        };
+        if let Some(evaluated) = request.evaluated_output() {
+            terminal.save(evaluated, |limit| {
+                request.export_prefix(self.executor, limit, self.context)
+            })?;
+        }
+        Ok(())
+    }
+
     /// Consumes a terminal scheduler into stable ordered results.
     pub fn finish(
         self,
@@ -232,7 +248,50 @@ impl RunSpeculativeGeneration {
     }
 }
 
+impl RunSpeculativeGeneration {
+    /// Adds optional single-lane private export without changing batch drivers.
+    pub fn with_terminal(
+        self,
+        cache: Option<&prompt_cache::SpeculativePromptCache>,
+    ) -> impl SpeculativeGenerationVisitor {
+        TerminalGeneration(self, cache.and_then(|c| c.terminal.clone()))
+    }
+}
+
+struct TerminalGeneration(
+    RunSpeculativeGeneration,
+    Option<prompt_cache::TerminalPrefix>,
+);
+
 impl SpeculativeGenerationVisitor for RunSpeculativeGeneration {
+    fn run<'a, E, S, C, P>(
+        self,
+        executor: &'a mut E,
+        lanes: Vec<PreparedSpeculativeLane<'a, E, S, C, P>>,
+        topology: oi_kit_inference_core::SpeculativeExecutionTopology,
+        optimistic_execution_available: bool,
+        component_timings_collected: bool,
+        context: E::Context<'a>,
+    ) -> Result<SpeculativeGenerationBatchOutput, SpeculativeDriverError<E::Error>>
+    where
+        E: SpeculativeExecutor + 'a,
+        S: SpeculativeSampling<Logits = E::Logits, Error = E::Error, Context<'a> = E::Context<'a>>
+            + 'a,
+        C: SpeculativeConstraint,
+        P: SpeculativePublisher<C>,
+    {
+        self.with_terminal(None).run(
+            executor,
+            lanes,
+            topology,
+            optimistic_execution_available,
+            component_timings_collected,
+            context,
+        )
+    }
+}
+
+impl SpeculativeGenerationVisitor for TerminalGeneration {
     fn run<'a, E, S, C, P>(
         self,
         executor: &'a mut E,
@@ -251,23 +310,32 @@ impl SpeculativeGenerationVisitor for RunSpeculativeGeneration {
     {
         let mut scheduler = SpeculativeScheduler::new(
             executor,
-            self.options,
+            self.0.options,
             topology,
             optimistic_execution_available,
             component_timings_collected,
             context,
         )?
-        .with_speculation_limits(self.limits);
+        .with_speculation_limits(self.0.limits);
         let mut preparation_elapsed = Vec::with_capacity(lanes.len());
+        let mut id = None;
         for lane in lanes {
-            preparation_elapsed.push(self.started.elapsed());
-            scheduler.submit(lane)?;
+            preparation_elapsed.push(self.0.started.elapsed());
+            id = Some(scheduler.submit(lane)?);
         }
-        let completed = scheduler.requests.run_and_finish(
-            scheduler.executor,
-            scheduler.optimistic_execution_available,
-            scheduler.context,
-        )?;
+        let completed =
+            if let (Some(terminal), Some(id), 1) = (self.1, id, preparation_elapsed.len()) {
+                // Keep the paired seed alive through adaptive target-only fallback.
+                scheduler.run()?;
+                scheduler.export(id, &terminal)?;
+                scheduler.finish()?
+            } else {
+                scheduler.requests.run_and_finish(
+                    scheduler.executor,
+                    scheduler.optimistic_execution_available,
+                    scheduler.context,
+                )?
+            };
         completed_output(completed, |request| {
             GenerationTiming::new(
                 request

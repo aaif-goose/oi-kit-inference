@@ -100,9 +100,94 @@ pub struct SpeculativePromptCache {
     extension: bool,
     exact: Option<(String, usize)>,
     selected: Rc<std::cell::Cell<usize>>,
+    pub(super) terminal: Option<TerminalPrefix>,
+}
+
+/// One opt-in export. The submitted store never owns generated tokens.
+#[derive(Clone)]
+pub(super) struct TerminalPrefix {
+    limit: u64,
+    prompt: Rc<RefCell<Vec<u32>>>,
+    destination: Rc<RefCell<Entries>>,
+}
+
+impl TerminalPrefix {
+    pub(super) fn save<E>(
+        &self,
+        evaluated: &[u32],
+        capture: impl FnOnce(u64) -> Result<oi_kit_inference_core::speculative::SpeculativePrefix, E>,
+    ) -> Result<(), E> {
+        use oi_kit_inference_core::speculative::SpeculativePrefix;
+        let mut ids = self.prompt.take();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut store = self.destination.borrow_mut();
+        let overhead = (std::mem::size_of::<Entry>() as u64)
+            .saturating_add(((ids.len() + evaluated.len()) as u64).saturating_mul(4));
+        let Some(available) = self.limit.checked_sub(overhead) else {
+            store.declined = true;
+            return Ok(());
+        };
+        match capture(available)? {
+            SpeculativePrefix::Saved { state, bytes } if bytes <= available => {
+                ids.extend_from_slice(evaluated);
+                let bytes = bytes + overhead;
+                store.retained = bytes;
+                store.entries.push_back(Entry {
+                    exact: None,
+                    tokens: PrefixKey::extend(None, &ids),
+                    state,
+                    bytes,
+                });
+                self.prompt.replace(ids);
+            }
+            SpeculativePrefix::Unavailable => {}
+            _ => store.declined = true,
+        }
+        Ok(())
+    }
 }
 
 impl SpeculativePromptCache {
+    /// Attaches one private terminal destination to a single submitted lane.
+    pub fn retaining(mut self, limit: u64) -> Self {
+        self.terminal = Some(TerminalPrefix {
+            limit,
+            prompt: Default::default(),
+            destination: Self::new(limit).store,
+        });
+        self
+    }
+
+    /// Observes terminal export without pinning a prior draft's checkpoints.
+    pub fn terminal_receiver(&self) -> Option<Self> {
+        let mut receiver = Self::new(0);
+        receiver.terminal = Some(self.terminal.clone()?);
+        Some(receiver)
+    }
+
+    /// Consumes the single private export, leaving the submitted cache unchanged.
+    pub fn take_terminal(&self) -> Option<(Self, Rc<Vec<u32>>, u64)> {
+        let pending = self.terminal.as_ref()?;
+        let cache = Self::new(pending.limit);
+        let mut store = pending.destination.borrow_mut();
+        let entry = store.entries.pop_back()?;
+        let tokens = Rc::new(pending.prompt.take());
+        let bytes = entry.bytes;
+        store.retained = 0;
+        cache.store.borrow_mut().retained = bytes;
+        cache.store.borrow_mut().entries.push_back(entry);
+        Some((cache, tokens, bytes))
+    }
+
+    /// Whether terminal export was declined because of the retention budget.
+    pub fn terminal_over_budget(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|t| t.destination.borrow().declined)
+    }
+
     /// Creates an empty cache with a hard retained-byte ceiling.
     pub fn new(budget: u64) -> Self {
         Self {
@@ -120,6 +205,7 @@ impl SpeculativePromptCache {
             stop_at_prefix: false,
             extension: false,
             selected: Default::default(),
+            terminal: None,
         }
     }
 
@@ -257,6 +343,7 @@ impl SpeculativePromptCache {
             stop_at_prefix: false,
             extension: false,
             selected: Default::default(),
+            terminal: None,
         };
         for prefix in prefixes {
             result
@@ -298,6 +385,7 @@ impl SpeculativePromptCache {
             extension: self.extension,
             exact: self.exact.clone(),
             selected: self.selected.clone(),
+            terminal: None,
         }
     }
 
@@ -310,6 +398,17 @@ impl SpeculativePromptCache {
             Vec<u32>,
         ) -> Result<crate::text_session_driver::PreparedTextPrompt<T>, E>,
     ) -> Result<crate::text_session_driver::PreparedTextPrompt<T>, E> {
+        if let Some(terminal) = &self.terminal {
+            if std::mem::size_of_val(&*ids) as u64 <= terminal.limit {
+                terminal.prompt.replace(ids.clone());
+            } else {
+                terminal.destination.borrow_mut().declined = true;
+            }
+            // Export alone must not change prompt chunking.
+            if self.hints.is_empty() && self.store.borrow().budget == 0 {
+                return prepare(ids);
+            }
+        }
         let spans = self.prepare(session, &ids, &mut prepare)?;
         let mut prompt = prepare(ids)?;
         prompt.speculative_prefix = spans.map(Box::new);

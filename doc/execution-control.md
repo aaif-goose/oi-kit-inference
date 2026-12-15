@@ -254,11 +254,22 @@ empty draft. Native failures propagate. The logical charge includes saved
 state, evaluated IDs and retained assistant data. Caller-supplied history,
 temporary rendering, working memory and allocator overhead are separate.
 
-Retention requires causal text with independently reusable chunk
-boundaries and bounded native state. Prepared media and retained cursors
-need ingress identity beyond the text IDs. Speculative sources need a
-settled paired target and predictor state. Refinement and mode transitions
-can have a different pending input or retained canvas. These routes have no terminal handoff here.
+A planned speculative run exports the settled target and predictor together
+into a private prefix owned by that plan. It subtracts the executor's actual
+pending committed suffix. A verified closing token can already be evaluated.
+Proposals, rollback state and uncommitted blocks never enter the prefix.
+Controlled and uninterrupted runs use the same export after completion.
+Semantic tool history comes from parsing the final branch's committed IDs
+without delivering the events again. Keep the same plan for revision and
+Send. A changed draft source or loaded model invalidates the pair.
+
+Retention requires independently reusable boundaries and bounded state.
+Prepared media and retained cursors need ingress identity beyond the text
+IDs. Refinement canvases, unsettled mode transitions and executors without
+a compatible paired checkpoint return `Unavailable` for terminal state.
+Partitioned speculative lanes lack a coordinated paired restore and cannot
+reuse rank-local paired prefixes.
+
 For partitioned text, all ranks opt in together, including when a local
 budget is zero. Each rank captures its own state after agreeing on the
 evaluated prefix and retention admission. A single budget decline leaves all

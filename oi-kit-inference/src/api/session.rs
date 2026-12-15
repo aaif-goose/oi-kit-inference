@@ -171,6 +171,33 @@ impl<
         M: BorrowMut<LoadedModel<B, I>>,
     > PlannedModel<B, I, S, M>
 {
+    fn handoff_cache(
+        &self,
+        draft: &mut super::DraftPrefill<I::NativeTextState>,
+        limit: u64,
+    ) -> Option<SpeculativePromptCache>
+    where
+        I: oi_kit_inference_core::execution_control::NativeTextStateSession<B>
+            + oi_kit_inference_core::AutomaticPromptCacheSession<B>,
+    {
+        let model = self.model();
+        let cache = draft.send_cache(
+            &model.session_identity,
+            &self.source_identity,
+            self.prefix_cache.clone(),
+        );
+        if !model.runtime.session().has_prompt_cache_prefix_boundaries()
+            || model.runtime.session().active_parameter_overlay().is_some()
+        {
+            return cache;
+        }
+        Some(
+            cache
+                .unwrap_or_else(|| SpeculativePromptCache::new(0))
+                .retaining(limit),
+        )
+    }
+
     /// Mutably borrows the target for preparation and lifecycle operations.
     pub fn model_mut(&mut self) -> &mut LoadedModel<B, I> {
         self.model.borrow_mut()
@@ -279,7 +306,15 @@ where
             + oi_kit_inference_core::AutomaticPromptCacheSession<B>,
     {
         let session = &self.model().session_identity;
-        let cache = draft.send_cache(session, &self.source_identity, self.prefix_cache.clone());
+        let cache = self.handoff_cache(&mut draft, retained_bytes);
+        let terminal = cache
+            .as_ref()
+            .and_then(SpeculativePromptCache::terminal_receiver);
+        let (chat, stops, mode) = (
+            request.input.prepared_chat(),
+            request.caller_stop_sequences,
+            request.output_mode,
+        );
         let mut transfer = Transfer::new(session, &draft, retained_bytes);
         let output = self.generate_inner(
             request,
@@ -289,7 +324,16 @@ where
             },
             cache,
         )?;
-        transfer.handoff.complete(output.finish_reason());
+        transfer.handoff.finish_paired(
+            self.model(),
+            &self.source_identity,
+            terminal.as_ref(),
+            retained_bytes,
+            &output,
+            chat,
+            stops,
+            mode,
+        )?;
         Ok((output, transfer.handoff))
     }
 
@@ -837,15 +881,40 @@ where
         D: FnOnce(&mut GenerationControl<'_, '_, B, I>) -> Result<(), SessionControlError>,
     {
         let interval = draft.interval;
+        let mut draft = draft;
+        let cache = self.handoff_cache(&mut draft, retained_bytes);
+        let terminal = cache
+            .as_ref()
+            .and_then(SpeculativePromptCache::terminal_receiver);
+        let (chat, stops, mode) = (
+            request.input.prepared_chat(),
+            request.caller_stop_sequences,
+            request.output_mode,
+        );
         let mut handoff = super::DraftHandoff::new(&self.model().session_identity, interval);
-        let output = self.with_controlled_with_draft(request, draft, options, |control| {
-            drive(control)?;
-            if let Some(session) = control.ordinary() {
-                handoff = session.completed_draft(retained_bytes, interval)?;
-            }
-            Ok(())
-        })?;
-        handoff.complete(output.finish_reason());
+        let output = self.control_inner(
+            request,
+            options,
+            |control| {
+                drive(control)?;
+                if let Some(session) = control.ordinary() {
+                    handoff = session.completed_draft(retained_bytes, interval)?;
+                }
+                Ok(())
+            },
+            Some(&mut draft),
+            cache,
+        )?;
+        handoff.finish_paired(
+            self.model(),
+            &self.source_identity,
+            terminal.as_ref(),
+            retained_bytes,
+            &output,
+            chat,
+            stops,
+            mode,
+        )?;
         Ok((output, handoff))
     }
 

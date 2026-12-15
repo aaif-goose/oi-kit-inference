@@ -1029,6 +1029,7 @@ where
 /// Scoped driver selected by the facade after ordinary speculative preflight.
 pub struct DriveControlledSpeculation<'f, F> {
     run: RunSpeculativeGeneration,
+    terminal: Option<super::prompt_cache::TerminalPrefix>,
     options: ControlledSpeculativeOptions,
     drive: F,
     failure: &'f mut Option<SpeculativeControlError>,
@@ -1053,6 +1054,7 @@ impl<'f, F> DriveControlledSpeculation<'f, F> {
     ) -> Self {
         Self {
             run: RunSpeculativeGeneration::new(scheduler),
+            terminal: None,
             options,
             drive,
             failure,
@@ -1066,6 +1068,14 @@ impl<'f, F> DriveControlledSpeculation<'f, F> {
     }
 }
 impl<F> DriveControlledSpeculation<'_, F> {
+    /// Captures the active committed branch before consuming the scheduler.
+    pub fn with_terminal(
+        mut self,
+        cache: Option<&super::prompt_cache::SpeculativePromptCache>,
+    ) -> Self {
+        self.terminal = cache.and_then(|c| c.terminal.clone());
+        self
+    }
     /// Includes the facade's active request admission in controlled TTFT.
     pub fn with_preparation_started(mut self, started: std::time::Instant) -> Self {
         self.run.started = started;
@@ -1244,6 +1254,12 @@ where
                 session.cancel()?;
             }
             session.agree_delivery(Ok(()))?;
+            if let (Some(id), Some(terminal)) = (session.id, self.terminal) {
+                session
+                    .scheduler
+                    .export(id, &terminal)
+                    .map_err(SpeculativeControlError::backend)?;
+            }
             let timing = session.timing;
             let completed = session
                 .scheduler

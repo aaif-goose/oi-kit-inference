@@ -241,6 +241,12 @@ The final request must contain the application's actual authorized results.
 Under memory pressure, `turn.trim_to(0)` releases decoder state and keeps
 the assistant message. Drop the turn to release the conversation as well.
 
+For speculation, use `generate_retaining_draft` or
+`with_controlled_retaining_draft` on the same planned model that advances
+the results with `advance_tool_turn` or `advance_tool_revision`. Prepare
+the final input through `plan.model_mut().finish_tool_turn(turn, &results)`
+and send it through that plan.
+
 For multiple chunks of one update, create `let mut revision = turn.revision(&results)`
 and call `revision.advance(&mut model, settings, limits, &draft_cancel)` once
 per worker step while pending. This reuses the render and IDs. Drop the

@@ -71,6 +71,49 @@ pub(in crate::api) struct Assistant {
 }
 
 impl Assistant {
+    pub(super) fn from_output<B: TextGenerationBackend, S: TextExecutionSession<B>>(
+        model: &LoadedModel<B, S>,
+        chat: &crate::runtime::chat::PreparedChat,
+        stops: &[String],
+        output: &GenerationOutput,
+        limit: u64,
+    ) -> Result<Self, PreparedChatError> {
+        use crate::api::request::{PreparedChatSemanticState, PreparedChatTokenDecoder};
+        use oi_kit_inference_core::SpeculativeSemanticState;
+        let control = crate::api::OutputMode::Semantic
+            .prepare_control(chat, stops, model.token_validity.clone())
+            .map_err(crate::api::loaded::map_prepared_chat_setup_error)?;
+        let mut state = PreparedChatSemanticState::new(
+            PreparedChatTokenDecoder {
+                decoder: model.text_decoder(true),
+            },
+            control.parser,
+            control.structural_tokens,
+        );
+        let mut assistant = Self::default();
+        if !state.tool_calls_enabled() {
+            return Ok(assistant);
+        }
+        let error = |e: oi_kit_inference_core::speculative::SpeculativeOutputError| {
+            PreparedChatError::Semantic(e.to_string())
+        };
+        for token in output.token_ids() {
+            state.push_token(*token).map_err(error)?;
+            for event in state.take_events() {
+                assistant.record(&event, limit);
+            }
+        }
+        state.finish(output.finish_reason()).map_err(error)?;
+        for event in state.take_events() {
+            assistant.record(&event, limit);
+        }
+        Ok(if assistant.complete() {
+            assistant
+        } else {
+            Self::default()
+        })
+    }
+
     pub(in crate::api) fn record(&mut self, event: &SemanticEvent, limit: u64) {
         use SemanticEvent::*;
         if self.invalid {
