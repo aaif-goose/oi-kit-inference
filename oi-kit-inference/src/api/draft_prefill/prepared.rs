@@ -33,6 +33,10 @@ impl<
             return Ok(step);
         };
         let goal = total.saturating_sub(limits.tail.get());
+        if goal == 0 || draft.positions() > goal {
+            step.discarded = draft.positions();
+            draft.trim_to(0);
+        }
         if goal == 0 {
             step.status = Ready;
             return Ok(step);
@@ -66,7 +70,7 @@ impl<
             }
             prompt = saved.pending;
         } else {
-            step.discarded = draft.positions();
+            step.discarded += draft.positions();
             if let Some(n) = NonZeroUsize::new(goal) {
                 chunk = chunk.min(n);
             }

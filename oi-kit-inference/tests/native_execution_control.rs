@@ -1234,6 +1234,41 @@ where
         assert_eq!(managed.positions(), expected);
         assert!(managed.retained_bytes() <= limits.retained_bytes);
     }
+    let mut wider_tail = model
+        .fork_draft(&managed, limits.retained_bytes)
+        .unwrap()
+        .unwrap();
+    let step = model
+        .advance_draft(
+            &mut wider_tail,
+            request(left[..9].to_vec()).input,
+            settings,
+            DraftPrefillLimits {
+                tail: 4.try_into().unwrap(),
+                ..limits
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            step.reused,
+            step.computed,
+            step.discarded,
+            wider_tail.positions()
+        ),
+        (4, 1, 4, 5)
+    );
+    let step = model
+        .advance_draft(
+            &mut wider_tail,
+            request(left[..1].to_vec()).input,
+            settings,
+            limits,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!((step.discarded, wider_tail.positions()), (5, 0));
     let immediate = model
         .fork_draft(&managed, limits.retained_bytes)
         .unwrap()

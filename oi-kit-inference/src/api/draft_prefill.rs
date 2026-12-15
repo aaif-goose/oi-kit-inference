@@ -109,10 +109,14 @@ impl<T> DraftPrefill<T> {
     }
     /// Longest usable complete boundary in this value for the submitted IDs.
     pub fn matching_positions(&self, tokens: &[u32]) -> usize {
+        self.matching_up_to(tokens, tokens.len().saturating_sub(1))
+    }
+
+    fn matching_up_to(&self, tokens: &[u32], goal: usize) -> usize {
         self.current
             .iter()
             .chain(self.history.iter().rev())
-            .find(|b| b.prefix.len() < tokens.len() && tokens.starts_with(&b.prefix))
+            .find(|b| b.prefix.len() <= goal && tokens.starts_with(&b.prefix))
             .map_or(0, |b| b.prefix.len())
     }
 
@@ -578,10 +582,9 @@ impl<
         let PreparedChatInput::TokenIds { ref token_ids, .. } = input else {
             return Ok(progress);
         };
-        draft.cursor = None;
         let goal = token_ids.len().saturating_sub(limits.tail.get());
         let matched = if draft.session == self.session_identity && draft.paired_owner().is_none() {
-            draft.matching_positions(token_ids)
+            draft.matching_up_to(token_ids, goal)
         } else {
             0
         };
@@ -589,10 +592,11 @@ impl<
             progress.status = Cancelled;
             return Ok(progress);
         }
-        if draft.interval.is_some() {
-            progress.discarded = draft.positions() - matched;
+        if draft.interval.is_some() || goal == 0 || draft.cursor.is_some() {
+            let previous = draft.positions();
             draft.rewind(matched);
             draft.trim_to(limits.retained_bytes);
+            progress.discarded = previous - draft.positions();
         }
         let matched = matched.min(draft.positions());
         if matched > 0 && draft.retained_bytes() > limits.retained_bytes {
