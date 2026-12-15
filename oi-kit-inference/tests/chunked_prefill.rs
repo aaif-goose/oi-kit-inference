@@ -302,11 +302,28 @@ fn run_cases(device: DeviceType, families: Vec<(&str, tempfile::TempDir)>) {
                     )
                     .unwrap()
                     {}
+                    assert_eq!(prompt.cache_identity(), identity.as_ref());
                     // Leave a completed prefix in a caller-owned slot, advance
                     // the installed sibling differently and resume the original.
                     // The following score checks cover both prefill and decode.
                     if length == 9 && chunk == 4 {
-                        use oi_kit_inference_core::execution_control::NativeTextStateSession;
+                        use oi_kit_inference_core::{
+                            execution_control::NativeTextStateSession, AutomaticPromptCacheSession,
+                        };
+                        // Exercise the same bounded materialization used by draft
+                        // advances. Send prepares the remaining IDs independently.
+                        runtime.reset().unwrap();
+                        for span in ids[..8].chunks(chunk) {
+                            let input = LoadedSession::plain_draft_input(runtime.backend(), span)
+                                .unwrap()
+                                .unwrap();
+                            runtime.prefill(input).unwrap().wait().unwrap();
+                        }
+                        prompt = LoadedSession::prepare_text_prompt(
+                            runtime.backend(),
+                            ids[8..].to_vec(),
+                        )
+                        .unwrap();
                         let estimate = LoadedSession::estimate_native_text_state(&runtime, None)
                             .unwrap()
                             .unwrap();
@@ -321,7 +338,6 @@ fn run_cases(device: DeviceType, families: Vec<(&str, tempfile::TempDir)>) {
                         LoadedSession::exchange_native_text_state(&mut runtime, &mut saved)
                             .unwrap();
                     }
-                    assert_eq!(prompt.cache_identity(), identity.as_ref());
                     let output = runtime.prefill(prompt).unwrap().wait().unwrap();
                     assert_eq!(output.logits().unwrap().as_array().shape(), &[1, 64]);
                     assert_close(&values(output.logits().unwrap()), &reference);
