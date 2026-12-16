@@ -703,6 +703,13 @@ impl ParameterBankLoadOptions {
     pub const fn prefill_compact_bank_target_bytes(self) -> u64 {
         self.prefill_compact_bank_target_bytes
     }
+
+    /// The transfer pins every selected member until compact execution finishes.
+    /// A soft prefill target cannot authorize a larger device acquisition.
+    pub fn acquisition_target_bytes(self) -> u64 {
+        self.prefill_compact_bank_target_bytes
+            .min(self.members.device_budget_bytes().unwrap_or(u64::MAX))
+    }
 }
 
 impl Default for ParameterBankLoadOptions {

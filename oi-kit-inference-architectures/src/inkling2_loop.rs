@@ -581,6 +581,7 @@ impl Text {
             query_heads: self.num_attention_heads.max(self.swa_num_attention_heads) as u64,
             vocabulary_size: self.vocab_size as u64,
             relative_routing: Some(RelativeRoutingWorkspace {
+                eager_layer_workspace: false,
                 profile_extent: self.rel_extent as u64,
                 relative_width: self.d_rel as u64,
                 expert_count: self.n_routed_experts as u64,

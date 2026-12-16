@@ -363,6 +363,21 @@ pub trait NativePreparation {
         Err("backend did not report native recipe workspace".into())
     }
 
+    /// Staging additional to a resident destination for a file-backed recipe.
+    /// Without a specialized bound, retain the entire recipe allowance.
+    fn resident_recipe_staging<C: oi_kit_inference_checkpoint::recipe::RecipeCatalog + ?Sized>(
+        &self,
+        recipe: &oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe,
+        source: &C,
+    ) -> Result<u64, String> {
+        self.recipe_materialization_workspace(recipe, source)
+    }
+
+    /// Additional serial checkpoint preparation scratch (e.g. tiled layout conversion).
+    fn checkpoint_tile_workspace(&self) -> u64 {
+        0
+    }
+
     /// Host observation collector facts, independent of model family and devices.
     fn observation_mechanisms(&self) -> crate::ObservationMechanisms {
         crate::ObservationMechanisms::default()

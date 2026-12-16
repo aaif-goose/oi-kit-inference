@@ -200,7 +200,7 @@ pub struct ParameterMaterializationWorkspace {
     /// sources, copies and indices. Multiply by `ordinary_materializations`
     /// when bounding concurrent ordinary materialization.
     pub ordinary_native_peak_bytes: u64,
-    /// Native buffers retained while preparing one independently acquired expert.
+    /// Native buffers retained across one batch of independently acquired experts.
     pub expert_member_native_peak_bytes: u64,
     /// Conservative load-time conversion buffers, including encoded outputs.
     pub conversion_workspace_bytes: u64,
@@ -209,12 +209,22 @@ pub struct ParameterMaterializationWorkspace {
 }
 
 impl ParameterMaterializationWorkspace {
+    /// Live staging during an independent acquisition, including compact copies.
+    pub fn expert_workspace_bytes(&self) -> Result<u64, crate::CapabilityError> {
+        self.expert_member_native_peak_bytes
+            .max(self.expert_member_recipe_peak_bytes)
+            .checked_add(self.compact_bank_bytes)
+            .ok_or(crate::CapabilityError::ArithmeticOverflow {
+                operation: "expert acquisition workspace",
+            })
+    }
+
     /// Concurrent ordinary buffers plus one expert acquisition and compact bank assembly.
     pub fn concurrent_workspace_bytes(&self) -> Result<u64, crate::CapabilityError> {
+        let experts = self.expert_workspace_bytes()?;
         self.ordinary_native_peak_bytes
             .checked_mul(self.ordinary_materializations as u64)
-            .and_then(|bytes| bytes.checked_add(self.expert_member_native_peak_bytes))
-            .and_then(|bytes| bytes.checked_add(self.compact_bank_bytes))
+            .and_then(|bytes| bytes.checked_add(experts))
             .ok_or(crate::CapabilityError::ArithmeticOverflow {
                 operation: "concurrent parameter materialization workspace",
             })
@@ -1004,39 +1014,6 @@ impl CandidateMemoryPeaks {
         }
         self.fits(device, host)
     }
-
-    fn bounded_experts(
-        self,
-        device: u64,
-        host: u64,
-        semantics: HardwareMemorySemantics,
-    ) -> Option<ExpertCachePlan> {
-        if self.resident_expert_bytes == 0 {
-            return None;
-        }
-        let ordinary_peak = self
-            .execution
-            .upper()?
-            .checked_sub(self.resident_expert_bytes)?;
-        let remaining = device.checked_sub(ordinary_peak)?;
-        if remaining < 2 {
-            return None;
-        }
-        let scratch = (remaining / 2).min(1 << 30);
-        let host_cache = if semantics == HardwareMemorySemantics::SeparateTiers {
-            host.saturating_sub(self.separate_host?.upper()?)
-                .min(self.resident_expert_bytes)
-        } else {
-            0
-        };
-        Some(ExpertCachePlan::new(
-            Some((remaining - scratch).min(self.resident_expert_bytes)),
-            Some(host_cache),
-            scratch,
-            scratch,
-            crate::residency::CacheEvictionPolicy::LeastRecentlyUsed,
-        ))
-    }
 }
 
 /// Backend candidate-admission result consumed by the neutral planner.
@@ -1078,6 +1055,19 @@ pub trait AutomaticModelPlanning<Catalog> {
         artifact: &Self::Artifact,
         plan: &ExecutionPlan,
     ) -> Result<CandidateAdmission, AutomaticPlanningError>;
+
+    /// Smallest independent pool and compact workspace that can serve any
+    /// single token of this selection. Unknown geometry cannot establish fit.
+    fn minimum_expert_cache(
+        self,
+        _artifact: &Self::Artifact,
+        _plan: &ExecutionPlan,
+    ) -> Option<ExpertCachePlan>
+    where
+        Self: Sized,
+    {
+        None
+    }
 
     /// Forecasts the admitted candidate using its selected execution representation.
     fn memory_peaks(
@@ -1183,6 +1173,13 @@ struct PlanningValidation<'a, B, P> {
 }
 
 impl<B: AutomaticPlanningBackend<P>, P> PlanningValidation<'_, B, P> {
+    fn model_facts(
+        &self,
+        plan: Option<&ExecutionPlan>,
+    ) -> Result<B::ModelFacts<'_>, AutomaticPlanningError> {
+        self.backend.model_facts(plan)
+    }
+
     fn backend_id(&self) -> crate::execution::BackendId {
         self.backend.backend_id()
     }
@@ -2375,6 +2372,79 @@ impl AutomaticPlanner {
                 .fits(device_budget, host_budget)
                 .unwrap_or_else(|| peaks.allows_resident_attempt(device_budget, host_budget))
         };
+        let try_experts = |candidate: &ExecutionPlan,
+                           experts: u64,
+                           resources: &ModelResourceProfile,
+                           entries: &mut Vec<PlanExplanationEntry>,
+                           minima: &mut Vec<u64>| {
+            if experts == 0
+                || resident_override
+                || !self.policy.allow_independent_expert_cache
+                || candidate.expert_cache().is_some()
+            {
+                return Ok(None);
+            }
+            let facts = backend.model_facts(Some(candidate))?;
+            let Some(minimum) = facts.minimum_expert_cache(&inspection, candidate) else {
+                return Ok(None);
+            };
+            bounded_experts(minimum, experts, device_budget, host_budget, |cache| {
+                let plan = overrides(&candidate.clone().with_expert_cache(Some(cache)), resources)?;
+                validate_candidate(&plan, request, &self.policy)?;
+                if plan.expert_cache().is_none()
+                    || !matches!(plan.residency(), ResidencyPlan::FullyResident)
+                {
+                    return Ok(None);
+                }
+                let admission = backend.admit_candidate(&inspection, &plan)?;
+                let forecast = admission
+                    .supported
+                    .then(|| {
+                        backend.memory_peaks(&inspection, &plan, &hardware, request.memory_workload)
+                    })
+                    .flatten();
+                let fits =
+                    forecast.is_some_and(|p| p.fits(device_budget, host_budget) == Some(true));
+                if admission.supported && !fits {
+                    // The full model's minimum need not apply to a cached plan.
+                    let pool = forecast.unwrap_or_default().execution;
+                    minima.push(pool.loading.lower_bytes.max(pool.generation.lower_bytes));
+                }
+                let reason = forecast.map_or_else(
+                    || {
+                        if admission.supported {
+                            "memory forecast unavailable".to_owned()
+                        } else {
+                            rejection(&admission).to_owned()
+                        }
+                    },
+                    |p| {
+                        format!(
+                            "loading {}, generation {}, budget {device_budget} bytes",
+                            p.execution.loading, p.execution.generation
+                        )
+                    },
+                );
+                entries.push(PlanExplanationEntry {
+                    level: if fits {
+                        PlanExplanationLevel::Decision
+                    } else {
+                        PlanExplanationLevel::Rejection
+                    },
+                    code: if fits {
+                        "expert_cache_candidate"
+                    } else {
+                        "expert_cache_not_admitted"
+                    }
+                    .into(),
+                    detail: format!(
+                        "resident ordinary weights with {:?}, {reason}",
+                        plan.expert_cache().unwrap()
+                    ),
+                });
+                Ok(forecast.filter(|_| fits).map(|p| (plan, p)))
+            })
+        };
         let attempt = |candidate: ExecutionPlan,
                        entries: &mut Vec<PlanExplanationEntry>,
                        minima: &mut Vec<u64>,
@@ -2395,7 +2465,9 @@ impl AutomaticPlanner {
                 .flatten();
             let fit = peaks.and_then(|p| p.fits(device_budget, host_budget));
             let resident = matches!(candidate.residency(), ResidencyPlan::FullyResident);
-            let fits = if resident {
+            let fits = if resident && candidate.expert_cache().is_some() {
+                fit == Some(true)
+            } else if resident {
                 resident_fits(peaks)
             } else {
                 peaks
@@ -2439,54 +2511,18 @@ impl AutomaticPlanner {
                     ),
                 });
             }
-            let cache = peaks
-                .filter(|_| {
-                    resident
-                        && !fits
-                        && !resident_override
-                        && self.policy.allow_independent_expert_cache
-                        && candidate.expert_cache().is_none()
-                })
-                .and_then(|p| {
-                    p.bounded_experts(
-                        device_budget,
-                        host_budget,
-                        hardware.physical_memory_semantics,
-                    )
-                });
-            if let Some(cache) = cache {
-                let bounded =
-                    overrides(&candidate.clone().with_expert_cache(Some(cache)), resources)?;
-                validate_candidate(&bounded, request, &self.policy)?;
-                if bounded.expert_cache().is_some() {
-                    let expert = backend.admit_candidate(&inspection, &bounded)?;
-                    let reason = if expert.supported {
-                        let forecast = backend
-                            .memory_peaks(&inspection, &bounded, &hardware, request.memory_workload)
-                            .unwrap_or_default();
-                        if forecast.fits(device_budget, host_budget) == Some(true) {
-                            entries.push(PlanExplanationEntry {
-                                level: PlanExplanationLevel::Decision,
-                                code: "expert_cache_selected".into(),
-                                detail: "ordinary weights fit, with remaining headroom assigned to an independent expert cache".into(),
-                            });
-                            return Ok(Some((bounded, false)));
-                        }
-                        // The full model's minimum need not apply to a cached plan.
-                        let pool = forecast.execution;
-                        minima.push(pool.loading.lower_bytes.max(pool.generation.lower_bytes));
-                        format!(
-                            "forecast does not establish a fit (loading {}, generation {}, budget {device_budget} bytes)",
-                            pool.loading, pool.generation,
-                        )
-                    } else {
-                        rejection(&expert).to_owned()
-                    };
+            if !fits && admission.supported && resident {
+                let experts = peaks.map_or(0, |p| p.resident_expert_bytes);
+                if let Some(plan) = try_experts(&candidate, experts, resources, entries, minima)? {
                     entries.push(PlanExplanationEntry {
-                        level: PlanExplanationLevel::Rejection,
-                        code: "expert_cache_not_admitted".into(),
-                        detail: format!("independent expert cache: {reason}"),
+                        level: PlanExplanationLevel::Decision,
+                        code: "expert_cache_selected".into(),
+                        detail: format!(
+                            "resident ordinary weights with {:?}",
+                            plan.expert_cache().unwrap()
+                        ),
                     });
+                    return Ok(Some((plan, false)));
                 }
             }
             if !fits && admission.supported {
@@ -2784,7 +2820,9 @@ impl AutomaticPlanner {
             let peaks =
                 backend.memory_peaks(&inspection, feedback, &hardware, request.memory_workload);
             (!full_residency_fits || (resident && feedback.expert_cache().is_none()))
-                && if resident {
+                && if resident && feedback.expert_cache().is_some() {
+                    peaks.and_then(|p| p.fits(device_budget, host_budget)) == Some(true)
+                } else if resident {
                     resident_fits(peaks)
                 } else {
                     peaks.and_then(|p| p.bounded_fit(device_budget, host_budget)) != Some(false)
@@ -3040,6 +3078,46 @@ fn probe_candidate<B: AutomaticPlanningBackend<P>, P>(
 
 fn rejection(admission: &CandidateAdmission) -> &str {
     admission.rejection.as_deref().unwrap_or("not admitted")
+}
+
+/// Probe the smallest exact independent realization before sizing the cache.
+/// Neither transfer batches nor activation lifetimes can be inferred by
+/// subtracting the routed payload from an all-resident peak.
+fn bounded_experts(
+    minimum: ExpertCachePlan,
+    experts: u64,
+    device: u64,
+    host: u64,
+    mut probe: impl FnMut(
+        ExpertCachePlan,
+    ) -> Result<
+        Option<(ExecutionPlan, CandidateMemoryPeaks)>,
+        AutomaticPlanningError,
+    >,
+) -> Result<Option<ExecutionPlan>, AutomaticPlanningError> {
+    let Some((plan, peaks)) = probe(minimum.clone())? else {
+        return Ok(None);
+    };
+    if plan.expert_cache() != Some(&minimum) {
+        return Ok(Some(plan));
+    }
+    // Only grow persistent capacity. Keep the proven acquisition window
+    // and repeat admission and forecasting after applying all overrides.
+    let mut larger = minimum.clone();
+    let slack = device - peaks.execution.upper().expect("proven device fit");
+    larger.device_budget_bytes = minimum
+        .device_budget_bytes
+        .map(|n| n.saturating_add(slack).min(experts.max(n)));
+    if let Some(pool) = peaks.separate_host {
+        larger.host_budget_bytes =
+            Some((host - pool.upper().expect("proven host fit")).min(experts));
+    }
+    if larger != minimum {
+        if let Some((expanded, _)) = probe(larger)? {
+            return Ok(Some(expanded));
+        }
+    }
+    Ok(Some(plan))
 }
 
 fn with_expert_cache(mut plan: ExecutionPlan, policy: &AutomaticPlannerPolicy) -> ExecutionPlan {

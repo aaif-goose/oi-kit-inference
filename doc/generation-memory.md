@@ -571,9 +571,9 @@ unavailable state and leaves a **fresh-request** forecast unbounded rather than
 silently forecasting an empty cache. Use the continuation API for an active run.
 
 Cold and loaded forecasts use the same generation staging estimate. For
-layerwise, disk-streamed and independently cached expert weights, the
-materialization allowance covers concurrent ordinary materializations, one
-expert acquisition and compact-bank buffers. When the host/device split is
+layerwise and disk-streamed ordinary weights, the materialization allowance
+covers concurrent ordinary materializations plus any overlapping expert
+acquisition and compact-bank buffers. When the host/device split is
 unknown, each separate pool includes the full allowance in its upper bound.
 A unified pool counts the allowance once. If generation materializes weights
 and recipe or backend workspace facts are unavailable, the generation peak
@@ -711,6 +711,74 @@ arrays. The recipe
 allowance includes these buffers and can also include the destination already
 charged to resident weights. The operating system's file cache is outside this
 allocation forecast.
+
+### Independently cached experts
+
+For a single-device resident ordinary plan, the file-backed SafeTensors and
+GGUF stores retain readers and weak entries. The full stored tensor size is
+disk capacity. It is not a simultaneous RAM allocation. Partial GGUF reads
+decode the requested blocks without publishing an entire decoded tensor.
+Prepared files consume separate disk space.
+
+* Loading charges ordinary executable destinations, retained row scalars, and
+  the largest overlapping group of checkpoint leases, copies, conversion and
+  preparation buffers. All pinned roles share one group. MLX can fill a whole
+  source directly or take ownership of the converted host buffer. Derived
+  recipes retain the general intermediate and index allowance. Independent
+  members start on disk.
+* Generation charges ordinary destinations and the shared expert and lookup
+  pool, including both tiers on unified memory. The acquisition allowance
+  covers a batch of misses, member conversion, routing and remapping buffers,
+  and compact banks. The soft prefill target bounds the number of rows per
+  acquisition. The device and scratch limits must each fit one complete row.
+  Completion covers the consuming output. The replicated driver also waits
+  for hidden, state and context roots between visits, limiting lazy workspace
+  overlap at the cost of more synchronization.
+* Persistent state, cache updates, request inputs, attention, routed
+  activations and logits follow the selected workload. Paged plans also allow
+  for sealed device and host capacity, including blocks retained for prompt
+  persistence. The logical state allowance can overlap that capacity. A warm
+  loaded forecast can conservatively count existing pool occupancy again.
+  Separate host and device pools each allow for staging of uncertain placement.
+
+The planner compares each phase with the post-reserve budget. A fit is an
+estimate for the specified workload. OS file caching, allocator reuse, driver
+overhead and external prompt-cache storage can affect the actual process
+footprint. The estimate does not guarantee that a given paged configuration
+can store an arbitrary context. Rank-local independent placement without a
+complete resource projection remains uncertain.
+
+The portable metadata test uses sparse SafeTensors files. Its mock device
+reports 8,000,000,000 bytes available. It also checks smaller app headroom,
+separate tiers, dense execution, and rejection of undersized caches and
+scratch. For published geometry, set `OI_KIT_INFERENCE_METADATA_GGUF` to
+the first [Qwen4-35B-A3B Q4_K_M shard](qwen4-exp-validation.md) or the
+[Inkling 2 Mini IQ4_NL target](inkling2-mini-validation.md) beside its Q8_0
+projector. The Metal test needs discovery and valid headers and lengths,
+without reading the parameter payload.
+
+```sh
+cargo test -p oi-kit-inference --no-default-features --test metadata_forecast automatic_expert_residency
+cargo test -p oi-kit-inference --no-default-features --features mlx,metal --test metadata_forecast released_metal_expert_residency -- --ignored --nocapture
+```
+
+With a simulated 8 GB shared allowance and a 10% reserve, the published
+metadata cases below use a 2,048-token prompt, 256 output tokens, batch size
+one, 64-token pages, 512 MiB device and 64 MiB host state limits, and prompt
+cache persistence. Both choose resident ordinary weights with no host expert
+cache. Values are decimal GB except for the device cache column.
+
+| GGUF target | Stored payload | Ordinary weights | Loading upper | Generation upper | Device cache (bytes) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q4_K_M | 32.89 | 3.25 | 4.40 | 7.20 | 412,702,472 |
+| Inkling 2 Mini IQ4_NL | 17.62 | 3.52 | 5.94 | 7.20 | 243,196,352 |
+
+These figures describe planning. They do not establish device execution or
+numerical parity. In particular, the Inkling 2 Mini publisher SafeTensors
+selection requires a complete prefill pass. Its 2,048-token forecast exceeds
+this budget even at the minimum expert capacity.
+
+### Execution workspace
 
 Production target workspace forecasts use `TextExecutionTopology`, retained by
 ordinary preparation and derived from the same projection, convolution, grouped

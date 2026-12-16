@@ -193,13 +193,17 @@ fn safetensors_fixture_with_config(
             json.as_slice(),
         ]
         .concat();
-        let mut full = bytes.clone();
-        full.resize(bytes.len() + offset, 0);
-        std::fs::write(root.path().join(&member), &full).unwrap();
+        // Preserve the validated file length even for production-scale
+        // geometry without allocating or writing tensor payloads.
+        use std::io::Write;
+        let file_len = (bytes.len() + offset) as u64;
+        let mut file = std::fs::File::create(root.path().join(&member)).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.set_len(file_len).unwrap();
         headers.push(SafetensorsHeader {
             member,
             bytes,
-            file_len: full.len() as u64,
+            file_len,
         });
     }
     let index = serde_json::to_vec(&serde_json::json!({"weight_map":weight_map})).unwrap();
@@ -704,12 +708,19 @@ fn supplied_affine_safetensors_forecasts_include_quantization_companions() {
 #[path = "metadata_forecast/qwen4_residency.rs"]
 mod qwen4_residency;
 
+#[path = "metadata_forecast/automatic.rs"]
+mod automatic;
+
 /// The cold facts above plus those qwen4exp preparation reads: an F32 state
 /// representation, addressable table rows and every speculative mechanism.
 struct Qwen4Mechanisms;
 impl ReplicatedTextMechanismSupport for Qwen4Mechanisms {
     fn facts(&self, placement: StateComponentPlacement) -> BackendMechanismFacts {
-        Mechanisms.facts(placement)
+        Mechanisms
+            .facts(placement)
+            .with_prompt_cache(true)
+            .with_indexed_movement(true)
+            .with_addressable_storage(self.row_lookup_storage())
     }
     fn supports_direct(&self, descriptor: &WeightLoweringDescriptor) -> bool {
         Mechanisms.supports_direct(descriptor)
@@ -760,7 +771,13 @@ impl PreparationMechanismProvider for Qwen4Mechanisms {
         Some(self)
     }
     fn preparation_capabilities(&self) -> PreparationMechanismCapabilities {
-        Mechanisms.preparation_capabilities()
+        let mut caps = Mechanisms.preparation_capabilities().with_residency(
+            oi_kit_inference_core::ResidencyRequest::AddressableParameterBanks,
+            true,
+        );
+        caps.gated_delta_scan =
+            Some(oi_kit_inference_core::recurrent::GatedDeltaScanWorkspace::Packed);
+        caps
     }
     fn supports_grouped_operation(&self, requirement: GroupedOperationRequirement) -> bool {
         Mechanisms.supports_grouped_operation(requirement)
@@ -1396,12 +1413,18 @@ fn qwen4_safetensors_config(layers: usize) -> serde_json::Value {
 /// checkpoint plan, with the lexical table's integer controls as I64 and its
 /// one row shard, which the plan does not enumerate.
 fn qwen4_safetensors_fixture(layers: usize) -> tempfile::TempDir {
-    let (root, _) = safetensors_fixture_with_config(false, qwen4_safetensors_config(layers));
+    qwen4_safetensors_with_config(qwen4_safetensors_config(layers))
+}
+
+fn qwen4_safetensors_with_config(config: serde_json::Value) -> tempfile::TempDir {
+    use std::io::{Read, Write};
+    let (root, _) = safetensors_fixture_with_config(false, config);
     let path = root.path().join("model.safetensors");
-    let file = std::fs::read(&path).unwrap();
-    let length = u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+    let mut input = std::fs::File::open(&path).unwrap();
+    let mut length = [0; 8];
+    input.read_exact(&mut length).unwrap();
     let header: BTreeMap<String, serde_json::Value> =
-        serde_json::from_slice(&file[8..8 + length]).unwrap();
+        serde_json::from_reader(input.take(u64::from_le_bytes(length))).unwrap();
     let table = "model.layers.1.ple.ple_embedding";
     let mut tensors: BTreeMap<String, (&str, Vec<u64>)> = header
         .into_iter()
@@ -1433,8 +1456,9 @@ fn qwen4_safetensors_fixture(layers: usize) -> tempfile::TempDir {
     let json = serde_json::to_vec(&header).unwrap();
     let mut file = (json.len() as u64).to_le_bytes().to_vec();
     file.extend(json);
-    file.resize(file.len() + offset as usize, 0);
-    std::fs::write(&path, file).unwrap();
+    let mut output = std::fs::File::create(&path).unwrap();
+    output.write_all(&file).unwrap();
+    output.set_len(file.len() as u64 + offset).unwrap();
     root
 }
 

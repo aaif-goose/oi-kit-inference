@@ -147,6 +147,9 @@ pub struct WorkspaceGeometry {
 /// Row geometry of a routed decoder with learned relative attention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelativeRoutingWorkspace {
+    /// Each visit completes its retained roots before the next visit starts.
+    #[serde(default)]
+    pub eager_layer_workspace: bool,
     /// Learned distance profile entries and projection channels per query head.
     pub profile_extent: u64,
     /// Relative feature channels per head before projection.

@@ -170,6 +170,48 @@ impl<M: PreparationMechanismProvider>
             .bounded_residency_requirement(artifact)
     }
 
+    fn minimum_expert_cache(
+        self,
+        artifact: &Self::Artifact,
+        plan: &oi_kit_inference_core::ExecutionPlan,
+    ) -> Option<oi_kit_inference_core::ExpertCachePlan> {
+        let request = self.preparation.normalize(plan).ok()?;
+        let inspection = crate::preparation_selection::project_text_inspection(
+            artifact.clone(),
+            &self.mechanisms,
+        )
+        .ok()?;
+        let selected = select_cached_preparation(&inspection, &request, &self.mechanisms).ok()?;
+        let routed = selected.execution().routed_realization()?;
+        let row = routed.banks().values().try_fold(0u64, |peak, bank| {
+            Some(
+                peak.max(
+                    crate::routed_text::maximum_selected_compact_bytes(
+                        bank.catalog(),
+                        bank.routes_by_unit(),
+                        routed.text(),
+                    )
+                    .ok()?,
+                ),
+            )
+        })?;
+        if row == 0 {
+            return None;
+        }
+        let rows = routed
+            .row_lookups()
+            .map(|r| r.requirements())
+            .unwrap_or_default();
+        Some(oi_kit_inference_core::ExpertCachePlan::new(
+            Some(row.max(rows.rows.acquisition_bytes)),
+            Some(0),
+            row.max(rows.invocation_bytes)
+                .max(rows.scalar_preparation_bytes),
+            row,
+            oi_kit_inference_core::residency::CacheEvictionPolicy::LeastRecentlyUsed,
+        ))
+    }
+
     fn memory_peaks(
         self,
         artifact: &Self::Artifact,

@@ -641,6 +641,11 @@ impl GgufWeightStore {
         &self,
         request: &TensorReadRequest,
     ) -> Result<Option<SharedCheckpointSource>, StoreError> {
+        // Publishing a decoded tensor walks its entire physical input. A slice
+        // must instead use the bounded block selection of the GGUF lease.
+        if !matches!(request.selection, TensorSelection::Full) {
+            return Ok(None);
+        }
         let Some(cache) = &self.inner.decoded_cache else {
             return Ok(None);
         };

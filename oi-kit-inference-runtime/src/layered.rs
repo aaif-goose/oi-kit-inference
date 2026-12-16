@@ -2717,6 +2717,7 @@ where
     policy: P,
     executors: Option<Vec<B::OwnedExecutor>>,
     last_text_output_only: bool,
+    settle_units: bool,
     backend: std::marker::PhantomData<fn() -> (B, S)>,
 }
 
@@ -2759,6 +2760,7 @@ where
             policy,
             executors: None,
             last_text_output_only: false,
+            settle_units: false,
             backend: std::marker::PhantomData,
         }
     }
@@ -2768,6 +2770,10 @@ where
     /// borrow the architecture's canonical unit constructor first.
     pub const fn new_policy_first(policy: P, architecture: A) -> Self {
         Self::new(architecture, policy)
+    }
+
+    pub(crate) fn settle_units(&mut self) {
+        self.settle_units = true;
     }
 
     pub(crate) fn set_last_text_output_only(&mut self, enabled: bool) {
@@ -3554,14 +3560,31 @@ where
                                 .map_err(LayerwiseRuntimeError::State)?,
                         );
                     }
-                    let context_values = <A as LayeredArchitecture<B, S2>>::retained_context_values(
-                        &self.architecture,
-                        &forward_context,
-                        group,
-                        index,
-                    );
+                    let context_values = || {
+                        <A as LayeredArchitecture<B, S2>>::retained_context_values(
+                            &self.architecture,
+                            &forward_context,
+                            group,
+                            index,
+                        )
+                    };
+                    if self.settle_units {
+                        // A resident policy normally permits lazy graphs to span
+                        // visits. Finish every live root before another visit can
+                        // allocate its own independent bank and activation scratch.
+                        use oi_kit_inference_core::Completion;
+                        let roots = std::iter::once(&hidden)
+                            .chain(state_values.iter().copied())
+                            .chain(context_values());
+                        B::submit(executor, roots)
+                            .map_err(|error| LayerwiseRuntimeError::Submission(error.to_string()))?
+                            .wait()
+                            .map_err(|error| {
+                                LayerwiseRuntimeError::Submission(error.to_string())
+                            })?;
+                    }
                     policy
-                        .complete(&hidden, state_values.into_iter(), context_values)
+                        .complete(&hidden, state_values.into_iter(), context_values())
                         .map_err(LayerwiseRuntimeError::Policy)?;
                 }
             }
