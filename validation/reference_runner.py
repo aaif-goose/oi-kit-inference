@@ -185,6 +185,8 @@ def run_sequence(
     fed_ids,
     capture: bool,
     prefill_mode: str = "full",
+    prefill_kwargs: Optional[dict] = None,
+    require_cache_length: bool = False,
 ) -> ReferenceRun:
     import transformers
 
@@ -224,17 +226,26 @@ def run_sequence(
             cache is None or (isinstance(cache, (tuple, list)) and not cache)
         ):
             raise ValueError(f"reference lost its cache after {consumed} tokens")
+        if require_cache_length:
+            # Generated fixtures use unpadded sequences. A cache object can
+            # survive a call that silently restarts from an empty prefix.
+            length = (
+                cache[0][0].shape[-2] if isinstance(cache, (tuple, list)) else cache.get_seq_length()
+            )
+            if length != consumed:
+                raise ValueError(f"publisher cache covers {length} tokens, expected {consumed}")
         return cache
 
     timer = Timer(torch, device)
     timer.start()
     if prefill_mode == "full":
         outputs = model(
-            input_ids=tokens,
+            input_ids=None if "inputs_embeds" in (prefill_kwargs or {}) else tokens,
             attention_mask=attention_mask,
             past_key_values=past_key_values,
             use_cache=True,
             **position_arguments(0, len(input_ids)),
+            **(prefill_kwargs or {}),
         )
         past_key_values = retained_cache(outputs, past_key_values, len(input_ids))
     elif prefill_mode == "tokenwise":
@@ -276,7 +287,8 @@ def run_sequence(
         timer.start()
         outputs = model(
             input_ids=token,
-            attention_mask=attention_mask,
+            # Unpadded multimodal decode derives one rotary position from the cache.
+            attention_mask=None if prefill_kwargs else attention_mask,
             past_key_values=past_key_values,
             use_cache=True,
             **position_arguments(position, 1),

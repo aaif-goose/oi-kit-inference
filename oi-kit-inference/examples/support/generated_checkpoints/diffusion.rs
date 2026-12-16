@@ -1,13 +1,11 @@
+use super::backend;
 use super::{fixtures, ArtifactFormat, Encoding, Fixture};
 use anyhow::{ensure, Context, Result};
 use oi_kit_inference::api::{
     inspect_artifact, ArtifactSource, ChatInputRequest, ChatMessage, ChatPart, GenerationRequest,
     OutputMode, PreparedChatGenerationSettings, PreparedTextModel,
 };
-use super::backend;
-use oi_kit_inference_core::{
-    decoding::DecodingMode, ExecutionPlan, GenerationConfigOverrides,
-};
+use oi_kit_inference_core::{decoding::DecodingMode, ExecutionPlan, GenerationConfigOverrides};
 use std::{fs, path::Path};
 
 pub(super) fn generate_mlx(
@@ -253,6 +251,8 @@ pub(super) fn generate_mlx(
         fixtures::write_safetensors(&path, &config, 2, true, &weights)?;
         2
     };
+    #[cfg(feature = "image")]
+    super::multimodal::write_gemma_video_processor(&path, &config)?;
     Ok(Fixture {
         checkpoint: path.clone(),
         reference_checkpoint: path,
@@ -280,7 +280,8 @@ fn compare_optiq_metadata_inspection(path: &Path) -> Result<()> {
         let mut prefix = [0; 8];
         file.read_exact(&mut prefix)?;
         let mut bytes = prefix.to_vec();
-        file.take(u64::from_le_bytes(prefix)).read_to_end(&mut bytes)?;
+        file.take(u64::from_le_bytes(prefix))
+            .read_to_end(&mut bytes)?;
         headers.push(SafetensorsHeader {
             member: member.clone(),
             bytes,
@@ -309,11 +310,13 @@ fn compare_optiq_metadata_inspection(path: &Path) -> Result<()> {
                 local.tensors().get(&supplied.name).is_some_and(|local| {
                     supplied.shape == local.shape
                         && supplied.dtype == local.dtype
-                        && supplied.storage.as_ref().zip(local.storage.as_ref()).is_some_and(
-                            |(supplied, local)| {
+                        && supplied
+                            .storage
+                            .as_ref()
+                            .zip(local.storage.as_ref())
+                            .is_some_and(|(supplied, local)| {
                                 supplied.offset == local.offset && supplied.length == local.length
-                            },
-                        )
+                            })
                 })
             }),
         "supplied OptiQ headers disagree with local inspection"
@@ -405,4 +408,146 @@ pub(super) fn compare_generation(path: &Path, media: Option<ChatPart>) -> Result
     );
     println!("compared diffusion token IDs {:?}", ordinary.token_ids);
     Ok(())
+}
+
+pub(super) fn publisher_scores(fixture: &Fixture, input: &str) -> Result<()> {
+    use oi_kit_inference_core::{
+        backend::TextOperationDriver,
+        refinement::{RefinementCanvas, RefinementScoreSelection},
+        resolve_generation_config, TextGenerationConfig, TextGenerationDriver, TokenFilter,
+        TokenFilterController,
+    };
+
+    struct Unconstrained;
+    impl TokenFilterController for Unconstrained {
+        type Error = std::convert::Infallible;
+        fn current_filter(&mut self) -> Result<TokenFilter, Self::Error> {
+            Ok(TokenFilter::All)
+        }
+        fn commit_token(&mut self, _: u32) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn is_complete(&mut self) -> Result<bool, Self::Error> {
+            Ok(false)
+        }
+    }
+
+    let mut runtime = super::load(&fixture.checkpoint, fixture, true)?;
+    let length = <super::TextDriver as TextOperationDriver<super::backend::TextBackend>>::refinement_canvas_length(runtime.session())
+        .context("missing canvas length")?
+        .get();
+    let masked = input == "masked";
+    let canvas = if masked {
+        ensure!(length == 4, "unexpected masked canvas length");
+        vec![7, 63, 63, 14]
+    } else {
+        (0..length).map(|i| (i * 13 + 7) % 32).collect::<Vec<_>>()
+    };
+    let sampling = resolve_generation_config(
+        None,
+        GenerationConfigOverrides {
+            max_new_tokens: Some(8),
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+    )?;
+    let config = TextGenerationConfig::new(sampling)
+        .with_decoding_mode(Some(DecodingMode::Diffusion { policy: None }))
+        .with_refinement_canvas(Some(std::sync::Arc::new(RefinementCanvas {
+            seed_tokens: canvas.iter().copied().map(Some).collect(),
+            // Keep the Gemma canvas identical on the feedback pass.
+            pinned_positions: if masked {
+                vec![]
+            } else {
+                (0..length).collect()
+            },
+        })));
+    let (prompt, prefix, media) = if matches!(input, "diffusion-image" | "diffusion-video") {
+        #[cfg(not(feature = "image"))]
+        anyhow::bail!("image features required");
+        #[cfg(feature = "image")]
+        {
+            use oi_kit_inference_core::{
+                Media, ModelCapabilitySession, MultimodalPreparationSession, MultimodalRequest,
+                MultimodalSegment as Segment,
+            };
+            let media =
+                match super::multimodal::vision_inputs(12, input == "diffusion-video")?.pop() {
+                    Some(ChatPart::Image(image)) => Media::Image(image),
+                    Some(ChatPart::Video(video)) => Media::Video(video),
+                    _ => anyhow::bail!("missing diffusion media"),
+                };
+            let request = MultimodalRequest::new(vec![
+                Segment::TokenIds(vec![1, 17, 7]),
+                Segment::Media(media),
+                Segment::TokenIds(vec![4, 17]),
+            ])?;
+            let artifact = inspect_artifact(&ArtifactSource::new(&fixture.checkpoint))?;
+            let (device, factory) = backend::selection()?;
+            let session = PreparedTextModel::from_artifact(artifact, Default::default())?
+                .select_execution_plan(
+                    &factory,
+                    &ExecutionPlan::fully_resident(device),
+                    Default::default(),
+                )?
+                .load()?;
+            let mut encode = |text: &str| session.model().encode(text, false);
+            let tokens = request.tokenize(&mut encode)?;
+            let prompt = <super::TextDriver as MultimodalPreparationSession<
+                super::backend::TextBackend,
+            >>::prepare_multimodal_input(
+                runtime.session(), &tokens, &mut encode
+            )
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let ids = super::TextDriver::prepared_input_token_ids(&runtime, &prompt)?;
+            let parts = super::multimodal::prepared_features(&runtime, &prompt)?;
+            (prompt, ids, serde_json::json!(parts))
+        }
+    } else {
+        let prefix = vec![1, 17, 7, 4, 17];
+        let prompt = oi_kit_inference_runtime::text_session_driver::prepare_plain_text_prompt(
+            runtime.backend(),
+            prefix.clone(),
+        )?;
+        (prompt, prefix, serde_json::Value::Null)
+    };
+    let mut driver = TextGenerationDriver::new(&mut runtime);
+    let mut state = driver.start(prompt, config, Unconstrained)?;
+    driver
+        .advance_operation(&mut state)?
+        .context("missing refinement prefill")?;
+    driver.take_completed_step(&mut state)?;
+    let mut rows = Vec::new();
+    for _ in 0..if masked { 1 } else { 2 } {
+        let selection = (0..length)
+            .map(|position| RefinementScoreSelection {
+                position,
+                token_ids: (0..fixture.vocabulary as u32).collect(),
+            })
+            .collect();
+        driver.configure_refinement_readout(&mut state, selection)?;
+        driver
+            .advance_operation(&mut state)?
+            .context("missing refinement step")?;
+        driver.take_completed_step(&mut state)?;
+        let scores = driver
+            .take_refinement_readout(&mut state)?
+            .context("missing refinement scores")?;
+        ensure!(
+            scores.len() == length as usize,
+            "missing refinement positions"
+        );
+        rows.extend(
+            scores
+                .into_iter()
+                .map(|row| row.into_iter().map(|s| s.score).collect::<Vec<f32>>()),
+        );
+    }
+    super::publisher_request(
+        &fixture.checkpoint,
+        fixture.family,
+        input,
+        &rows,
+        serde_json::json!({"prompt":prefix,"continuation":canvas,"media":media}),
+    )
 }

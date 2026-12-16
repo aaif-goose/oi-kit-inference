@@ -208,7 +208,9 @@ static DEEPSEEK_V3_GGUF_LAYOUTS: std::sync::LazyLock<Result<TextGgufLayouts, ser
     });
 
 static GLM_47_FLASH_GGUF_LAYOUTS: std::sync::LazyLock<Result<TextGgufLayouts, serde_json::Error>> =
-    std::sync::LazyLock::new(|| serde_json::from_str(include_str!("glm_47_flash_gguf_layouts.json")));
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("glm_47_flash_gguf_layouts.json"))
+    });
 
 static NEMOTRON_GGUF_LAYOUTS: std::sync::LazyLock<Result<TextGgufLayouts, serde_json::Error>> =
     std::sync::LazyLock::new(|| serde_json::from_str(include_str!("nemotron_gguf_layouts.json")));
@@ -380,6 +382,9 @@ pub(super) fn published_text_gguf(root: &Path, recipe: &str) -> Result<Option<Fi
             qwen::model_args_from_gguf_catalog(&keys, &metadata.clone().into_iter().collect())?;
         qwen::gguf_plan(&qwen::Declaration::new(args)?)
     } else {
+        // The GGUF architecture describes the split Llama storage layout.
+        // Preserve the publisher identity for reconstructing the fused model.
+        metadata.insert("general.basename".into(), V::String("Phi-4".into()));
         metadata.insert("llama.rope.freq_base".into(), V::Float32(250_000.0));
         metadata.insert("llama.rope.dimension_count".into(), V::Uint32(64));
         let keys = encodings
@@ -427,8 +432,8 @@ fn mla_moe_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
     } else {
         &DEEPSEEK_V3_GGUF_LAYOUTS
     }
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    .as_ref()
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
     let profile = layouts
         .profiles
         .get(recipe)
@@ -444,7 +449,11 @@ fn mla_moe_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
     let rotary_width = if glm { 64 } else { 32 };
     let reap = recipe.contains("-reap-");
     if glm {
-        let name = if reap { "GLM 4.7 Flash REAP 23B A3B" } else { "GLM 4.7 Flash" };
+        let name = if reap {
+            "GLM 4.7 Flash REAP 23B A3B"
+        } else {
+            "GLM 4.7 Flash"
+        };
         metadata.insert("general.name".into(), V::String(name.into()));
         if !recipe.contains("-ggml-org-") {
             metadata.insert("general.basename".into(), V::String(name.into()));
@@ -455,13 +464,19 @@ fn mla_moe_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
         ("vocab_size", 64),
         ("feed_forward_length", 256),
         ("block_count", profile.layers.len() as u32),
-        ("leading_dense_block_count", if glm { 1 } else { profile.dense_layers as u32 }),
+        (
+            "leading_dense_block_count",
+            if glm { 1 } else { profile.dense_layers as u32 },
+        ),
         ("context_length", 640),
         ("attention.head_count", 2),
         ("attention.head_count_kv", if split_mla { 1 } else { 2 }),
         ("attention.q_lora_rank", 256),
         ("attention.kv_lora_rank", 512),
-        ("attention.key_length", if split_mla { 512 } else { 256 } + rotary_width),
+        (
+            "attention.key_length",
+            if split_mla { 512 } else { 256 } + rotary_width,
+        ),
         ("attention.value_length", if split_mla { 512 } else { 256 }),
         ("rope.dimension_count", rotary_width),
         ("expert_count", if !glm || reap { 4 } else { 8 }),
@@ -473,7 +488,10 @@ fn mla_moe_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
         metadata.insert(format!("deepseek2.{field}"), V::Uint32(value));
     }
     if split_mla {
-        metadata.insert("deepseek2.attention.key_length_mla".into(), V::Uint32(256 + rotary_width));
+        metadata.insert(
+            "deepseek2.attention.key_length_mla".into(),
+            V::Uint32(256 + rotary_width),
+        );
         metadata.insert(
             "deepseek2.attention.value_length_mla".into(),
             V::Uint32(256),
@@ -483,9 +501,15 @@ fn mla_moe_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
         "deepseek2.attention.layer_norm_rms_epsilon".into(),
         V::Float32(if glm { 1e-5 } else { 1e-6 }),
     );
-    metadata.insert("deepseek2.rope.freq_base".into(), V::Float32(if glm { 1_000_000.0 } else { 10_000.0 }));
+    metadata.insert(
+        "deepseek2.rope.freq_base".into(),
+        V::Float32(if glm { 1_000_000.0 } else { 10_000.0 }),
+    );
     if !glm {
-        metadata.insert("deepseek2.rope.scaling.original_context_length".into(), V::Uint32(16));
+        metadata.insert(
+            "deepseek2.rope.scaling.original_context_length".into(),
+            V::Uint32(16),
+        );
         metadata.insert(
             "deepseek2.rope.scaling.type".into(),
             V::String("yarn".into()),
@@ -496,7 +520,10 @@ fn mla_moe_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
             V::Float32(0.1),
         );
     }
-    metadata.insert("deepseek2.expert_weights_scale".into(), V::Float32(if glm { 1.8 } else { 2.5 }));
+    metadata.insert(
+        "deepseek2.expert_weights_scale".into(),
+        V::Float32(if glm { 1.8 } else { 2.5 }),
+    );
     metadata.insert("deepseek2.expert_weights_norm".into(), V::Bool(true));
     let args = deepseek::parse_mla_moe_gguf(&names, &metadata.clone().into_iter().collect())?;
     let mut schema = deepseek::mla_moe_gguf_plan(&args).map_err(anyhow::Error::msg)?;
@@ -1293,6 +1320,7 @@ fn deepseek_v3_config() -> serde_json::Value {
         "n_routed_experts": 4, "n_shared_experts": 1, "num_experts_per_tok": 2,
         "n_group": 2, "topk_group": 1, "topk_method": "noaux_tc", "scoring_func": "sigmoid",
         "num_nextn_predict_layers": 1, "bos_token_id": 1, "eos_token_id": 2,
+        "norm_topk_prob": true, "routed_scaling_factor": 1.0,
         "quantization_config": {
             "quant_method": "fp8", "fmt": "e4m3", "activation_scheme": "dynamic",
             "weight_block_size": [128, 128]
@@ -1325,7 +1353,9 @@ pub(super) fn glm_47_flash(root: &Path) -> Result<Fixture> {
 }
 
 pub(super) fn glm_47_flash_mlx(root: &Path, recipe: &str) -> Result<Fixture> {
-    use oi_kit_inference_architectures::deepseek::{mla_moe_safetensors_plan, parse_mla_moe_config};
+    use oi_kit_inference_architectures::deepseek::{
+        mla_moe_safetensors_plan, parse_mla_moe_config,
+    };
     use oi_kit_inference_checkpoint::WeightQuantization;
     use serde_json::json;
 
@@ -1341,7 +1371,12 @@ pub(super) fn glm_47_flash_mlx(root: &Path, recipe: &str) -> Result<Fixture> {
         _ => anyhow::bail!("unknown GLM MLX recipe {recipe}"),
     };
     let mut config = glm_47_flash_config();
-    for key in ["q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "moe_intermediate_size"] {
+    for key in [
+        "q_lora_rank",
+        "kv_lora_rank",
+        "qk_nope_head_dim",
+        "moe_intermediate_size",
+    ] {
         config[key] = 64.into();
     }
     let storage = if bits != 0 {
@@ -1422,8 +1457,15 @@ pub(super) fn glm_47_flash_compressed(root: &Path, nvfp4: bool) -> Result<Fixtur
         }
     });
     let schema = glm_compressed_safetensors_plan(&config, nvfp4).map_err(anyhow::Error::msg)?;
-    let tensors = schema.common_tensors.iter()
-        .chain(schema.layout_groups.iter().flat_map(|group| &group.variants[0].tensors))
+    let tensors = schema
+        .common_tensors
+        .iter()
+        .chain(
+            schema
+                .layout_groups
+                .iter()
+                .flat_map(|group| &group.variants[0].tensors),
+        )
         .enumerate()
         .map(|(index, tensor)| {
             let count = tensor.shape.iter().product();
@@ -1447,15 +1489,25 @@ pub(super) fn glm_47_flash_compressed(root: &Path, nvfp4: bool) -> Result<Fixtur
             } else if tensor.key.ends_with("_global_scale") {
                 (Dtype::F32, 4.0f32.to_le_bytes().repeat(count))
             } else if tensor.key.ends_with(".weight_scale") {
-                (Dtype::BF16, bf16::from_f32(0.125).to_le_bytes().repeat(count))
+                (
+                    Dtype::BF16,
+                    bf16::from_f32(0.125).to_le_bytes().repeat(count),
+                )
             } else {
                 let values = dense_values(&tensor.key, &tensor.shape, 64, index);
                 if tensor.key.ends_with(".e_score_correction_bias") {
-                    (Dtype::F32, values.into_iter().flat_map(f32::to_le_bytes).collect())
+                    (
+                        Dtype::F32,
+                        values.into_iter().flat_map(f32::to_le_bytes).collect(),
+                    )
                 } else {
-                    (Dtype::BF16, values.into_iter()
-                        .flat_map(|value| bf16::from_f32(value).to_le_bytes())
-                        .collect())
+                    (
+                        Dtype::BF16,
+                        values
+                            .into_iter()
+                            .flat_map(|value| bf16::from_f32(value).to_le_bytes())
+                            .collect(),
+                    )
                 }
             };
             SafeTensor {
@@ -1495,7 +1547,11 @@ fn mla_mlx_fixture_weights(
 ) -> Vec<SafeTensor> {
     plan.common_tensors
         .iter()
-        .chain(plan.layout_groups.iter().flat_map(|group| &group.variants[0].tensors))
+        .chain(
+            plan.layout_groups
+                .iter()
+                .flat_map(|group| &group.variants[0].tensors),
+        )
         .enumerate()
         .map(|(index, tensor)| {
             let (dtype, bytes) = format
@@ -1503,11 +1559,17 @@ fn mla_mlx_fixture_weights(
                 .unwrap_or_else(|| {
                     let values = dense_values(&tensor.key, &tensor.shape, 64, index);
                     if tensor.key.ends_with(".e_score_correction_bias") {
-                        (Dtype::F32, values.into_iter().flat_map(f32::to_le_bytes).collect())
+                        (
+                            Dtype::F32,
+                            values.into_iter().flat_map(f32::to_le_bytes).collect(),
+                        )
                     } else {
                         (
                             Dtype::BF16,
-                            values.into_iter().flat_map(|x| bf16::from_f32(x).to_le_bytes()).collect(),
+                            values
+                                .into_iter()
+                                .flat_map(|x| bf16::from_f32(x).to_le_bytes())
+                                .collect(),
                         )
                     }
                 });

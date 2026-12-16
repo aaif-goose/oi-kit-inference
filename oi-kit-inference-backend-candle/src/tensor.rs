@@ -148,18 +148,51 @@ fn ordinary_float(dtype: DType) -> bool {
     matches!(dtype, DType::F16 | DType::BF16 | DType::F32 | DType::F64)
 }
 
+fn common_float(left: DType, right: DType) -> Option<DType> {
+    if !ordinary_float(left) || !ordinary_float(right) {
+        None
+    } else if left == right {
+        Some(left)
+    } else if left == DType::F64 || right == DType::F64 {
+        Some(DType::F64)
+    } else {
+        Some(DType::F32)
+    }
+}
+
+/// A media prefix and a text suffix can have different floating precision,
+/// both in the input sequence and in the resulting cache. Candle requires a
+/// single dtype for cat. Widen mixed floats without rounding either span.
+pub(crate) fn concatenate_native(
+    values: &[&NativeTensor],
+    axis: usize,
+) -> candle_core::Result<NativeTensor> {
+    let promoted = values.first().and_then(|first| {
+        let dtype = first.dtype();
+        if values.iter().all(|value| value.dtype() == dtype) {
+            return None;
+        }
+        values
+            .iter()
+            .try_fold(dtype, |dtype, value| common_float(dtype, value.dtype()))
+    });
+    if let Some(dtype) = promoted {
+        let tensors = values
+            .iter()
+            .map(|value| value.to_dtype(dtype))
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        return NativeTensor::cat(&tensors, axis);
+    }
+    NativeTensor::cat(values, axis)
+}
+
 fn floating_operands(
     lhs: &NativeTensor,
     rhs: &NativeTensor,
 ) -> candle_core::Result<(NativeTensor, NativeTensor)> {
     let (left, right) = (lhs.dtype(), rhs.dtype());
-    if left == right || !ordinary_float(left) || !ordinary_float(right) {
+    let Some(promoted) = common_float(left, right).filter(|_| left != right) else {
         return Ok((lhs.clone(), rhs.clone()));
-    }
-    let promoted = if left == DType::F64 || right == DType::F64 {
-        DType::F64
-    } else {
-        DType::F32
     };
     Ok((lhs.to_dtype(promoted)?, rhs.to_dtype(promoted)?))
 }
@@ -495,6 +528,62 @@ impl Tensor for CandleTensor {
         Self::wrap(self.value.tanh())
     }
 
+    fn round_to_i32(&self, context: &Self::Context) -> Result<Self, Error> {
+        context.validate_tensor_device(self).map_err(Error::from)?;
+        // Validate on the host before importing any results, including the
+        // upper I32 endpoint which is not exactly representable in F32.
+        let checked = |value: f64| {
+            let rounded = value.round_ties_even();
+            if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
+                return Err(Error::backend("rounded value is outside I32"));
+            }
+            Ok(rounded as i32)
+        };
+        let values = match self.value.dtype() {
+            DType::F16 | DType::BF16 | DType::F32 => self
+                .to_f32_vec(context)?
+                .into_iter()
+                .map(f64::from)
+                .map(checked)
+                .collect::<Result<Vec<_>, _>>()?,
+            DType::F64 => self
+                .value
+                .flatten_all()
+                .and_then(|v| v.to_vec1::<f64>())
+                .map_err(Error::other_source)?
+                .into_iter()
+                .map(checked)
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err(Error::backend("round_to_i32 requires floating input")),
+        };
+        Self::from_i32_slice(&values, self.shape(), context)
+    }
+
+    fn log1p(&self, _: &Self::Context) -> Result<Self, Error> {
+        let dtype = self.value.dtype();
+        if !ordinary_float(dtype) {
+            return Err(Error::backend("log1p requires floating input"));
+        }
+        // Compensate for rounding in the sum, returning x itself when
+        // 1+x rounds to 1. Keep all intermediate tensors on the device.
+        Self::wrap((|| {
+            let x = self.value.to_dtype(if dtype == DType::F64 {
+                dtype
+            } else {
+                DType::F32
+            })?;
+            let sum = x.affine(1.0, 1.0)?;
+            let rounded = sum.affine(1.0, -1.0)?;
+            let correction = x.div(&rounded)?;
+            let log = sum.log()?;
+            let corrected = log.mul(&correction)?;
+            let result = sum.eq(1.0)?.where_cond(&x, &corrected)?;
+            sum.eq(f64::INFINITY)?
+                .where_cond(&x, &result)?
+                .to_dtype(dtype)
+        })())
+    }
+
     fn maximum_scalar(&self, rhs: f32, _: &Self::Context) -> Result<Self, Error> {
         if !ordinary_float(self.value.dtype()) {
             return Err(Error::backend("maximum_scalar requires floating input"));
@@ -575,6 +664,18 @@ impl Tensor for CandleTensor {
     }
 
     fn reshape(&self, shape: &[i32], _: &Self::Context) -> Result<Self, Error> {
+        // Candle's Metal reshape cannot copy a strided I32 view. Use
+        // the same device-side integer copy as compact before reshaping.
+        let copy;
+        let source = if self.value.device().is_metal()
+            && self.value.dtype() == DType::I32
+            && !self.value.is_contiguous()
+        {
+            copy = self.independent_copy()?;
+            &copy
+        } else {
+            self
+        };
         if let Some(hole) = shape.iter().position(|&dim| dim == -1) {
             let mut resolved = shape.to_vec();
             resolved[hole] = 1;
@@ -588,9 +689,9 @@ impl Tensor for CandleTensor {
                 return Err(Error::backend("reshape changes the number of elements"));
             }
             resolved[hole] = i32::try_from(self.value.elem_count() / known).map_err(Error::from)?;
-            return self.wrap_view(self.value.reshape(dimensions(&resolved)?));
+            return source.wrap_view(source.value.reshape(dimensions(&resolved)?));
         }
-        self.wrap_view(self.value.reshape(dimensions(shape)?))
+        source.wrap_view(source.value.reshape(dimensions(shape)?))
     }
 
     fn broadcast_to(&self, shape: &[i32], _: &Self::Context) -> Result<Self, Error> {
@@ -800,7 +901,7 @@ impl Tensor for CandleTensor {
             .first()
             .ok_or_else(|| Error::backend("concatenate requires tensors"))?;
         let axis = first.axis(dim)?;
-        apply_to_integer_views(values, |tensors| NativeTensor::cat(tensors, axis))
+        apply_to_integer_views(values, |tensors| concatenate_native(tensors, axis))
     }
 
     fn require_finite(&self, context: &CandleContext) -> Result<(), Error> {
@@ -934,11 +1035,19 @@ impl Tensor for CandleTensor {
 
     fn sum_axis(value: &Self, dim: i32, keep_dims: bool, _: &Self::Context) -> Result<Self, Error> {
         let dim = value.axis(dim)?;
-        Self::wrap(if keep_dims {
-            value.value.sum_keepdim(dim)
-        } else {
-            value.value.sum(dim)
-        })
+        let sum = |input: &NativeTensor| {
+            if keep_dims {
+                input.sum_keepdim(dim)
+            } else {
+                input.sum(dim)
+            }
+        };
+        // Candle's accelerator reduction kernels support I64 but lack
+        // I32. Widen on device and return the input element type.
+        if value.value.dtype() == DType::I32 && !value.value.device().is_cpu() {
+            return Self::wrap((|| narrow_i64(&sum(&widen_i32(&value.value)?)?))());
+        }
+        Self::wrap(sum(&value.value))
     }
 
     fn argmin_axis(
@@ -1858,15 +1967,26 @@ pub(crate) fn attention(
         }
         let keys = expand_attention_heads(&keys.value, heads)?;
         let values = expand_attention_heads(&values.value, heads)?;
-        let dtype = queries.value.dtype();
-        if !ordinary_float(dtype) || keys.dtype() != dtype || values.dtype() != dtype {
-            candle_core::bail!("attention requires matching floating tensor dtypes");
+        // A floating cache can be wider than the current query. Fused and
+        // FP32 attention return the promoted type. InputScores has explicit
+        // query-precision rounding boundaries and requires matching inputs.
+        let query_type = queries.value.dtype();
+        let Some(dtype) = common_float(query_type, keys.dtype())
+            .and_then(|dtype| common_float(dtype, values.dtype()))
+        else {
+            candle_core::bail!("attention requires floating tensors");
+        };
+        if arithmetic == oi_kit_inference_nn::AttentionArithmetic::InputScores
+            && (keys.dtype() != query_type || values.dtype() != query_type)
+        {
+            candle_core::bail!("input-score attention requires matching floating tensor dtypes");
         }
+        let queries = queries.value.to_dtype(dtype)?;
         // A dot product or softmax can change reduction order with the key
         // axis. In row-wise mode, reduce exactly the visible keys in cache order.
         let visible_ranges = if query_len > 1
             && query_len <= key_len
-            && (!queries.value.device().is_cpu() || dtype == DType::F32)
+            && (!queries.device().is_cpu() || dtype == DType::F32)
             && crate::matmul::scalar_projections()
             && adjustments
                 .sinks
@@ -1880,7 +2000,7 @@ pub(crate) fn attention(
             let mut output = Vec::with_capacity(query_len);
             for (row, range) in ranges.into_iter().enumerate() {
                 output.push(attend_expanded(
-                    &queries.value.narrow(2, row, 1)?,
+                    &queries.narrow(2, row, 1)?,
                     &keys.narrow(2, range.start, range.len())?,
                     &values.narrow(2, range.start, range.len())?,
                     scale,
@@ -1895,7 +2015,7 @@ pub(crate) fn attention(
             return NativeTensor::cat(&output, 2);
         }
         attend_expanded(
-            &queries.value,
+            &queries,
             &keys,
             &values,
             scale,

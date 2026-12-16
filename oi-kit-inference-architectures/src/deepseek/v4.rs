@@ -2914,6 +2914,12 @@ where
 }
 
 impl<B: HyperNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DsparkStatic<B> {
+    /// Auxiliary score for the concatenated pre-normalization hidden state
+    /// and Markov embedding. This projection is independent of the logits.
+    pub fn confidence_projection_mut(&mut self) -> &mut B::Linear {
+        &mut self.confidence_head
+    }
+
     fn new(args: &V4Args, context: &<B::Tensor as Tensor>::Context) -> Result<Self, Error> {
         let spec = super::v4_specs::dspark_spec(args)?;
         Ok(Self {

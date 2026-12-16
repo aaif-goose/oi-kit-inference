@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
 """Run every planned case on the available runner with bounded concurrency."""
+
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
+import math
 import os
-from pathlib import Path
+import re
 import subprocess
+import sys
 import time
 import uuid
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+from pathlib import Path
 
+import reference_worker
 from outputs import check_outputs
 from plan import ROOT, parse_document, select
 from supervision import Supervisor
-
 
 TERMINAL_FAILURE = b"\nGENERATED_CHECKPOINT_FAILED\n"
 RING_TOPOLOGY = "2x1x1"
 
 
-def await_case(supervisor: Supervisor, process: subprocess.Popen, log: Path,
-               deadline: float, timeout: int, ring: bool) -> str | None:
+def await_case(
+    supervisor: Supervisor, process: subprocess.Popen, log: Path, deadline: float, timeout: int, ring: bool
+) -> str | None:
     while True:
         remaining = deadline - time.monotonic()
         try:
@@ -39,51 +46,440 @@ def await_case(supervisor: Supervisor, process: subprocess.Popen, log: Path,
             reader.seek(max(0, end - 1024))
             failed = TERMINAL_FAILURE in reader.read()
         if failed:
-            return "case reported failure and did not exit"
+            # Give a backend finishing teardown after an ordinary mismatch
+            # time to exit. Bound cleanup independently of the recipe budget.
+            try:
+                status = supervisor.wait(process, min(deadline - time.monotonic(), 2))
+            except subprocess.TimeoutExpired:
+                return "case reported failure and did not exit"
+            return f"exit status {status}"
 
 
-def run_case(executable: Path, placement: list[str], case: dict, directory: Path, timeout: int,
-             *, supervisor: Supervisor, ring: bool = False) -> dict:
+def reference_environment():
+    env = dict(os.environ)
+    env.pop("OI_REFERENCE_FD", None)
+    env.setdefault("MLX_ENABLE_TF32", "0")
+    env["OI_REFERENCE_PYTHON"] = sys.executable
+    env["HF_HUB_OFFLINE"] = "1"
+    for variable in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        env[variable] = "1"
+    return env
+
+
+def run_case(
+    executable: Path,
+    placement: list[str],
+    case: dict,
+    directory: Path,
+    timeout: int,
+    *,
+    supervisor: Supervisor,
+    ring: bool = False,
+    reference_fd: int | None = None,
+) -> dict:
     supervisor.check()
     started = time.monotonic()
     log = directory / (case["id"] + (".ring.log" if ring else ".log"))
     if ring:
         placement = [*placement, "--ring", RING_TOPOLOGY]
-    env = dict(os.environ)
-    env.setdefault("MLX_ENABLE_TF32", "0")
+    env = reference_environment()
+    if reference_fd is not None:
+        env["OI_REFERENCE_FD"] = str(reference_fd)
     if not case.get("exclusive", False):
         env["RAYON_NUM_THREADS"] = "1"
     error = None
     with log.open("wb") as stream:
         try:
             with supervisor.launch(
-                [executable, case["recipe"], "--family", case["family"],
-                 "--format", case["format"], "--quantization", case["quantization"],
-                 "--workload", case["workload"],
-                 "--gguf-target", str("gguf-target" in case["tags"]).lower(),
-                 "--ring-eligible", str("ring-loopback" in case["tags"]).lower(), *placement],
-                cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, env=env,
+                [
+                    executable,
+                    case["recipe"],
+                    "--family",
+                    case["family"],
+                    "--format",
+                    case["format"],
+                    "--quantization",
+                    case["quantization"],
+                    "--workload",
+                    case["workload"],
+                    "--gguf-target",
+                    str("gguf-target" in case["tags"]).lower(),
+                    "--ring-eligible",
+                    str("ring-loopback" in case["tags"]).lower(),
+                    *placement,
+                ],
+                cwd=ROOT,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                env=env,
+                pass_fds=(reference_fd,) if reference_fd is not None else (),
             ) as process:
                 error = await_case(supervisor, process, log, started + timeout, timeout, ring)
         except OSError as exc:
             error = str(exc)
-    return {
-        "id": case["id"], "workload": case["workload"],
+    result = {
+        "id": case["id"],
+        "workload": case["workload"],
+        "family": case["family"],
+        "format": case["format"],
+        "quantization": case["quantization"],
+        "recipe": case["recipe"],
+        "profile": case["profile"],
         **({"ring": RING_TOPOLOGY} if ring else {}),
-        "passed": error is None,
-        "error": error, "seconds": round(time.monotonic() - started, 3), "log": log.name,
+        "seconds": round(time.monotonic() - started, 3),
+        "log": log.name,
+    }
+    if ring:
+        return {**result, "passed": error is None, "checks": [], "error": error}
+    return {**result, **assess(log, case["reference_inputs"], error)}
+
+
+def compact_batch(cases, executable, placement, directory, timeout, supervisor, fresh):
+    results = []
+    with ExitStack() as stack:
+        channel = None
+        for case in cases:
+            supervisor.check()
+            reuse = not fresh and case["family"] != "nanbeige"
+            if reuse and channel is None:
+                channel = stack.enter_context(reference_worker.worker(supervisor, reference_environment()))
+            result = run_case(
+                executable,
+                placement,
+                case,
+                directory,
+                timeout,
+                supervisor=supervisor,
+                reference_fd=channel if reuse else None,
+            )
+            results.append(result)
+            if not result["native_complete"] or result["publisher"] not in COMPARED:
+                # A timeout, partial exchange or exception invalidates this interpreter.
+                stack.close()
+                channel = None
+    return results
+
+
+CAUSAL = {"text", "image", "video", "audio", "voicechat", "target", "target-accept"}
+ACTIVATIONS = {
+    "confidence",
+    "speech",
+    "codec",
+    "feedback",
+    "tts",
+    "frontend",
+    "codec-control",
+    "codec-encode",
+    "vision-image",
+    "vision-video",
+}
+# Fixed probe schedules have to survive a partial exchange just as the
+# causal prefill and decode sequence does. Draft lengths depend on EOS and
+# acceptance, and the categorical stream count comes from the artifact.
+FIXED_ROWS = {
+    **dict.fromkeys(CAUSAL, 5),
+    **dict.fromkeys(("diffusion", "diffusion-image", "diffusion-video"), 8),
+    "masked": 4,
+    "confidence": 1,
+    "speech": 2,
+    "vision-image": 2,
+    "vision-video": 2,
+    "depth": 36,
+    "feedback": 1,
+    "codec": 1,
+    "codec-control": 2,
+    "codec-encode": 2,
+    "frontend": 1,
+    "function": 2,
+    "rnnt": 4,
+    "tts": 17,
+}
+EXACT_ROWS = {"codec-control": 0, "codec-encode": 1, "tts": 16}
+COMPARED = {"numerical_failure", "passed"}
+
+
+def verify_calls(role: str, modules: dict[str, int]) -> None:
+    """Check that the pinned implementation executed the subject of this probe.
+
+    A language model can produce a correctly shaped vocabulary row even if it
+    never received its media, or if its assistant was bypassed. Require calls
+    to the publisher entry points in addition to validating the returned data.
+    """
+
+    def count(*names):
+        return sum(n for name, n in modules.items() if name.endswith(names))
+
+    def require(*names):
+        if not count(*names):
+            raise ValueError(f"{role}: no publisher call to {' or '.join(names)}")
+
+    # The standalone NeMo readout and Liquid feedback lookup each call
+    # one primitive. A language forward can contain both of those primitives.
+    single = {"function": "Linear", "feedback": "Embedding", "frontend": "FilterbankFeatures"}
+    if role in single and modules != {single[role]: 1}:
+        raise ValueError(f"{role}: expected a standalone {single[role]} call")
+    if role in CAUSAL:
+        # Nemotron-Labs exposes its causal pass through the encoder directly.
+        if count("ForCausalLM", "ForConditionalGeneration", "Ministral3Model") != FIXED_ROWS[role]:
+            raise ValueError(f"{role}: incomplete publisher prefill and decode")
+    if "image" in role or "video" in role:
+        require("VisionModel", "VisionEmbedder")
+        # Inkling's vision model includes its projection in the pooled output.
+        require(
+            "VisionPatchMerger",
+            "VisionMerger",
+            "MultimodalEmbedder",
+            "MultiModalProjector",
+            "VisionAdapter",
+            "InklingVisionModel",
+        )
+    if role.startswith("draft"):
+        # A separate target probe cannot supply the context for this pass.
+        target = ("ForCausalLM", "ForConditionalGeneration", "TextModel")
+        if not any(name.endswith(target) and not name.endswith("AssistantForCausalLM") for name in modules):
+            raise ValueError(f"{role}: no publisher target context")
+    if role == "draft-cache":
+        require("MtpModel", "MTPBlock")
+    elif role.startswith("draft"):
+        require(
+            "MtpModel",
+            "MTPBlock",
+            "DSparkBlock",
+            "DraftModel",
+            "DFlashDecoderLayer",
+            "AssistantModel",
+            "AssistantForCausalLM",
+        )
+    if role.startswith("diffusion"):
+        require("DiffusionGemmaEncoderModel")
+        require("DiffusionGemmaDecoderModel")
+        require("DiffusionGemmaSelfConditioning")
+    if role == "audio" and count("Gemma4AudioModel"):
+        require("Gemma4MultimodalEmbedder")
+    if role == "speech":
+        require("ConformerEncoder", "Lfm3AudioEncoder")
+    if role == "rnnt":
+        # NeMo exposes joint() separately from RNNTJoint.forward().
+        require("Linear")
+    if role == "tts":
+        require("T5GemmaEncoder")
+        require("Gemma3TextModel")
+        require("CharAwareSubwordEncoder")
+        require("RVQEARTTSModel")
+
+    components = {
+        "audio": ("AudioModel", "UnifiedMultimodalEmbedder"),
+        "speech": ("AudioPerceptionModule", "Lfm3AudioProjector"),
+        "depth": ("Lfm3AudioDepthDecoder",),
+        "confidence": ("DSparkConfidenceHead",),
+        "codec": ("Latent2Wav", "LiquidCodecDecoder"),
+        "codec-control": ("Latent2Wav",),
+        "codec-encode": ("Wav2Latent", "LiquidCodecFrontEnd"),
+        "rnnt": ("LSTMDropout",),
+        "masked": ("Ministral3Model",),
+        "categorical": ("MoshiDepthDecoder", "StreamingTransformer"),
+    }
+    if role in components:
+        require(*components[role])
+
+
+def measurement(data: dict, row: dict) -> dict:
+    total, failed, scores = data["rows"], data["failed_rows"], data["scores"]
+    role = row["input"]
+    execution = data["execution"]
+    modules = execution["modules"]
+    if (
+        not isinstance(modules, dict)
+        or not modules
+        or any(not name or type(count) is not int or count < 1 for name, count in modules.items())
+        or any(not isinstance(execution[k], str) or not execution[k] for k in ("torch", "transformers"))
+    ):
+        raise ValueError("invalid publisher execution evidence")
+    verify_calls(role, modules)
+    replay = execution["replay"]
+    if not isinstance(replay, dict) or not re.fullmatch(r"[a-f0-9]{64}", replay["sha256"]):
+        raise ValueError("invalid publisher input digest")
+    for field in ("prompt", "continuation", "positions"):
+        ids = replay.get(field, [])
+        if not isinstance(ids, list) or any(type(i) is not int or i < 0 for i in ids):
+            raise ValueError(f"{role}: invalid replay {field}")
+    if role in CAUSAL and (not replay.get("prompt") or len(replay.get("continuation", [])) != 4):
+        raise ValueError(f"{role}: missing prefill or cached decode IDs")
+    if role.startswith("draft") and (
+        not replay.get("prompt")
+        or not replay.get("continuation")
+        or len(replay.get("positions", [])) != total
+    ):
+        raise ValueError(f"{role}: missing draft replay IDs or positions")
+    if (
+        role != data["input"]
+        or type(total) is not int
+        or total < 1
+        or type(failed) is not int
+        or not 0 <= failed <= total
+        or not isinstance(scores, list)
+        or len(scores) != total
+        or any(type(score["passed"]) is not bool for score in scores)
+        or sum(not score["passed"] for score in scores) != failed
+        or row["status"] != ("numerical_failure" if failed else "passed")
+    ):
+        raise ValueError("invalid publisher measurements")
+    if role in FIXED_ROWS and total != FIXED_ROWS[role]:
+        raise ValueError(f"{role} requires {FIXED_ROWS[role]} observations")
+    if role in CAUSAL and len({score["width"] for score in scores}) != 1:
+        raise ValueError("prefill and cached vocabulary widths differ")
+    for index, score in enumerate(scores):
+        width, metrics = score["width"], score["metrics"]
+        if type(width) is not int or width < 1 or metrics["finite"] is not True:
+            raise ValueError("invalid publisher observation")
+        for name in ("relative_l2", "cosine_similarity", "max_absolute_error", "mean_absolute_error"):
+            if type(metrics[name]) not in (float, int) or not math.isfinite(metrics[name]):
+                raise ValueError("invalid numerical metrics")
+        if role in ACTIVATIONS:
+            if score["exact"] is not (index == EXACT_ROWS.get(role)):
+                raise ValueError("incorrect tensor comparison policy")
+            if score["exact"] and not score["passed"]:
+                change = score["code_difference"]
+                if (
+                    type(change["count"]) is not int
+                    or not 1 <= change["count"] <= width
+                    or type(change["index"]) is not int
+                    or not 0 <= change["index"] <= width - change["count"]
+                    or change["native"] == change["publisher"]
+                    or any(
+                        type(change[k]) not in (int, float) or not math.isfinite(change[k])
+                        for k in ("native", "publisher")
+                    )
+                ):
+                    raise ValueError("invalid code mismatch")
+        elif (
+            any(type(score[k]) is not int or not 0 <= score[k] < width for k in ("native_id", "publisher_id"))
+            or type(score["support_matches"]) is not bool
+            or type(score["compared"]) is not int
+            or not 0 < score["compared"] <= width
+            or type(score["top_k_overlap"]) is not int
+            or not 0 <= score["top_k_overlap"] <= min(5, score["compared"])
+            or not role.startswith("draft")
+            and (score["compared"] != width or not score["support_matches"])
+            or score["passed"]
+            and (score["native_id"] != score["publisher_id"] or not score["support_matches"])
+        ):
+            raise ValueError("missing or inconsistent vocabulary comparison")
+        elif not score["support_matches"]:
+            left, right = score["native_only"], score["publisher_only"]
+            if (
+                not isinstance(left, list)
+                or not isinstance(right, list)
+                or not left
+                or len(left) != len(right)
+                or any(type(x) is not int or not 0 <= x < width for x in left + right)
+                or len(set(left + right)) != len(left) + len(right)
+                or len(left + right) > score["compared"]
+            ):
+                raise ValueError("invalid selector difference")
+    return {"rows": total, "failed_rows": failed, "scores": scores, "execution": execution}
+
+
+def assess(log: Path, required: list[str], error: str | None) -> dict:
+    """Keep observation, publisher and native conformance outcomes independent."""
+    checks, problems = [], []
+    complete, active, measured = False, None, None
+    malformed = False
+    observed = set()
+    with log.open("rb") as stream:
+        for line in stream:
+            try:
+                if line.rstrip() == b"NATIVE_CHECKS_COMPLETE":
+                    if complete or active is not None:
+                        raise ValueError("invalid completion marker")
+                    complete = True
+                elif line.startswith(b"PUBLISHER_FP32_START "):
+                    if complete or active is not None:
+                        raise ValueError("invalid publisher start")
+                    active = line.split()[1].decode("ascii")
+                elif line.startswith(b"PUBLISHER_FP32_MEASURED "):
+                    if measured is not None or not active:
+                        raise ValueError("unclaimed measurement")
+                    measured = parse_document(line.split(b" ", 1)[1], "measurement")
+                elif line.startswith(b"CHECK "):
+                    row = parse_document(line[6:], "check")
+                    role, status = row["input"], row["status"]
+                    if (
+                        complete
+                        or not isinstance(role, str)
+                        or not isinstance(row["name"], str)
+                        or type(row["passed"]) is not bool
+                        or row["passed"] != (status == "passed")
+                    ):
+                        raise ValueError("invalid check fields")
+                    if row["name"] == "publisher_fp32":
+                        if role in observed or role not in required or active not in {None, role}:
+                            raise ValueError(f"duplicate or unexpected publisher input {role}")
+                        # The probe ended even if its measurement is invalid.
+                        # Keep subsequent probes and native completion observable.
+                        observed.add(role)
+                        payload = measured
+                        active, measured = None, None
+                        row["measured"] = payload is not None
+                        if payload is not None:
+                            row.update(measurement(payload, row))
+                        elif status not in {"native_error", "reference_error", "missing_reference"}:
+                            raise ValueError("missing publisher measurement")
+                    elif active is not None or status not in {"passed", "conformance_failure"}:
+                        raise ValueError("invalid conformance outcome")
+                    checks.append(row)
+            except (KeyError, IndexError, TypeError, ValueError, OverflowError) as exc:
+                malformed = True
+                problems.append(f"invalid report: {exc}")
+
+    publishers = [row for row in checks if row["name"] == "publisher_fp32"]
+    missing = sorted(set(required) - observed)
+    if not complete:
+        problems.append("native execution did not complete")
+    if active is not None:
+        problems.append(f"publisher interrupted during {active}")
+    if missing:
+        problems.append("missing publisher inputs " + ", ".join(missing))
+    for row in checks:
+        if not row["passed"]:
+            problems.append(f"{row['input']} {row['name']} {row['status']}")
+    if error:
+        problems.append(error)
+
+    states = {row["status"] for row in publishers}
+    if malformed or active is not None or "reference_error" in states:
+        status = "reference_error"
+    elif "native_error" in states or (missing and error and not complete):
+        status = "native_error"
+    elif not required or missing or "missing_reference" in states:
+        status = "missing_reference"
+    else:
+        status = "numerical_failure" if "numerical_failure" in states else "passed"
+    return {
+        "passed": not problems and status == "passed",
+        "checks": checks,
+        "error": ", ".join(problems) or None,
+        "publisher": status,
+        "reference_inputs": required,
+        "missing_inputs": missing,
+        "native_complete": complete,
+        "conformance_failures": [row["name"] for row in checks if row["status"] == "conformance_failure"],
     }
 
 
-def verify_plan(raw: bytes) -> dict:
+def verify_plan(raw: bytes, *, worktree: bool = False) -> dict:
     plan = parse_document(raw, "checkpoint plan")
     selection = plan.get("selection") if isinstance(plan, dict) else None
-    if (not isinstance(selection, dict)
-            or selection.keys() != {"base", "previous", "full"}
-            or type(selection["full"]) is not bool
-            or (selection["base"] and selection["previous"])
-            or any(selection[key] is not None and not isinstance(selection[key], str)
-                   for key in ("base", "previous"))):
+    if (
+        not isinstance(selection, dict)
+        or selection.keys() != {"base", "previous", "full", "worktree"}
+        or selection["worktree"] is not worktree
+        or type(selection["full"]) is not bool
+        or (selection["base"] and selection["previous"])
+        or any(
+            selection[key] is not None and not isinstance(selection[key], str) for key in ("base", "previous")
+        )
+    ):
         raise ValueError("invalid selection inputs, regenerate the checkpoint plan")
     expected = select(argparse.Namespace(head="HEAD", **selection))
     # Compare JSON types too. Python equality equates true and 1.
@@ -95,19 +491,33 @@ def verify_plan(raw: bytes) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--case", action="append", default=[],
-                        help="run only this planned ID (repeat for an explicit subset)")
+    parser.add_argument("--worktree", action="store_true", help="verify a local --worktree plan")
+    parser.add_argument(
+        "--case", action="append", default=[], help="run only this planned ID (repeat for an explicit subset)"
+    )
     parser.add_argument("--executable", type=Path)
     parser.add_argument("--results", type=Path, required=True)
+    parser.add_argument(
+        "--fresh-references",
+        action="store_true",
+        help="start a fresh Python interpreter for every publisher input",
+    )
+    parser.add_argument("--verbose", action="store_true", help="print full per-case failure logs")
     parser.add_argument("--backend", default="candle")
     parser.add_argument("--device", default="cpu:0")
-    parser.add_argument("--ring-loopback", action="store_true",
-                        help="also run selected Ring fixtures on two local MLX CPU ranks")
+    parser.add_argument(
+        "--ring-loopback",
+        action="store_true",
+        help="also run selected Ring fixtures on two local MLX CPU ranks",
+    )
     # Defer missing numeric values until the input and result paths are known.
     parser.add_argument("--jobs", nargs="?", const="", default=2)
     parser.add_argument("--timeout", nargs="?", const="", default=120)
     parser.add_argument(
-        "--exclusive-timeout", nargs="?", const="", default=900,
+        "--exclusive-timeout",
+        nargs="?",
+        const="",
+        default=900,
         help="seconds allowed per exclusive case, including full-geometry checkpoint preparation",
     )
     args = parser.parse_args()
@@ -120,7 +530,7 @@ def main() -> int:
         parser.error(str(exc))
     try:
         raw = args.plan.read_bytes()
-        plan = verify_plan(raw)
+        plan = verify_plan(raw, worktree=args.worktree)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         output.unlink(missing_ok=True)
         parser.error(str(error))
@@ -133,8 +543,9 @@ def main() -> int:
             parser.error("--case requires distinct IDs present in the plan")
     logs = [args.results / (case["id"] + ".log") for case in cases]
     if args.ring_loopback:
-        logs.extend(args.results / (case["id"] + ".ring.log") for case in cases
-                    if "ring-loopback" in case["tags"])
+        logs.extend(
+            args.results / (case["id"] + ".ring.log") for case in cases if "ring-loopback" in case["tags"]
+        )
     try:
         check_outputs(inputs, [output, *logs])
     except (ValueError, OSError) as exc:
@@ -180,7 +591,9 @@ def main() -> int:
         missing_families = sorted(registered_families - catalog_families)
         missing_execution_families = sorted(registered_families - set(plan["execution_families"]))
         if missing_execution_families and plan["inventory_complete"]:
-            parser.error("complete inventory lacks execution cases for: " + ", ".join(missing_execution_families))
+            parser.error(
+                "complete inventory lacks execution cases for: " + ", ".join(missing_execution_families)
+            )
 
         def report(result: dict) -> None:
             label = ""
@@ -189,50 +602,114 @@ def main() -> int:
                 label = f" Ring {result['ring']}"
             else:
                 results.append(result)
+                label = f" publisher={result['publisher']}"
             status = "PASS" if result["passed"] else "FAIL"
             print(f"{status} {result['id']}{label} ({result['seconds']}s)", flush=True)
             if not result["passed"]:
                 print(result["error"], flush=True)
-                print((args.results / result["log"]).read_text(errors="replace"), flush=True)
+                if (
+                    args.verbose
+                    or result.get("publisher") not in COMPARED
+                    or not result.get("native_complete")
+                ):
+                    print((args.results / result["log"]).read_text(errors="replace"), flush=True)
 
         with supervisor.listen():
             workers = ThreadPoolExecutor(max_workers=args.jobs)
             try:
-                futures = []
-                for case in cases:
-                    supervisor.check()
-                    if not case.get("exclusive", False):
-                        futures.append(workers.submit(
-                            run_case, executable, placement, case, args.results, args.timeout,
-                            supervisor=supervisor,
-                        ))
+                compact = [case for case in cases if not case.get("exclusive", False)]
+                # Recycle imports after at most sixteen cases. Never overlap
+                # workers with the full-geometry exclusive recipes.
+                size = 1 if args.fresh_references else max(1, min(16, math.ceil(len(compact) / args.jobs)))
+                futures = [
+                    workers.submit(
+                        compact_batch,
+                        compact[start : start + size],
+                        executable,
+                        placement,
+                        args.results,
+                        args.timeout,
+                        supervisor,
+                        args.fresh_references,
+                    )
+                    for start in range(0, len(compact), size)
+                ]
                 for future in as_completed(futures):
-                    report(future.result())
+                    for result in future.result():
+                        report(result)
             finally:
                 workers.shutdown(wait=True, cancel_futures=True)
             for case in cases:
                 if case.get("exclusive", False):
-                    report(run_case(executable, placement, case, args.results,
-                                    args.exclusive_timeout, supervisor=supervisor))
+                    report(
+                        run_case(
+                            executable,
+                            placement,
+                            case,
+                            args.results,
+                            args.exclusive_timeout,
+                            supervisor=supervisor,
+                        )
+                    )
             if args.ring_loopback:
                 for case in cases:
                     if "ring-loopback" in case["tags"]:
-                        report(run_case(executable, placement, case, args.results,
-                                        args.exclusive_timeout, supervisor=supervisor, ring=True))
+                        report(
+                            run_case(
+                                executable,
+                                placement,
+                                case,
+                                args.results,
+                                args.exclusive_timeout,
+                                supervisor=supervisor,
+                                ring=True,
+                            )
+                        )
 
     order = {case["id"]: index for index, case in enumerate(cases)}
     results.sort(key=lambda result: order[result["id"]])
+    for ring in ring_cases:
+        if not ring["passed"]:
+            ordinary = results[order[ring["id"]]]
+            ordinary["passed"] = False
+            ordinary["conformance_failures"].append("ring")
+            ordinary["error"] = ", ".join(filter(None, (ordinary["error"], f"Ring {ring['error']}")))
+    summary = Counter(row["publisher"] for row in results)
+    conformance = Counter(
+        row["name"]
+        for result in results
+        for row in result["checks"]
+        if row["status"] == "conformance_failure"
+    )
+    conformance["ring"] = sum(not result["passed"] for result in ring_cases)
+    print("Publisher FP32", dict(summary), flush=True)
+    print("Conformance failures", dict(conformance), flush=True)
     temporary = output.with_suffix(f".{run_id}.tmp")
-    temporary.write_text(json.dumps({
-        "run_id": run_id, "plan_sha256": hashlib.sha256(raw).hexdigest(),
-        "mode": "subset" if args.case else plan["mode"],
-        "base": plan["base"],
-        "head": plan["head"], "inventory_complete": plan["inventory_complete"],
-        "execution": {"backend": args.backend, "device": args.device},
-        "missing_registry_families": missing_families,
-        "missing_execution_families": missing_execution_families,
-        "coverage_gaps": plan["coverage_gaps"], "cases": results, "ring_cases": ring_cases,
-    }, indent=2) + "\n")
+    temporary.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "plan_sha256": hashlib.sha256(raw).hexdigest(),
+                "fresh_references": args.fresh_references,
+                "worktree": args.worktree,
+                "mode": "subset" if args.case else plan["mode"],
+                "base": plan["base"],
+                "numerical_reference": plan["numerical_reference"],
+                "publisher_summary": dict(summary),
+                "conformance_failures": dict(conformance),
+                "head": plan["head"],
+                "inventory_complete": plan["inventory_complete"],
+                "execution": {"backend": args.backend, "device": args.device},
+                "missing_registry_families": missing_families,
+                "missing_execution_families": missing_execution_families,
+                "coverage_gaps": plan["coverage_gaps"],
+                "cases": results,
+                "ring_cases": ring_cases,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
     temporary.replace(output)
     if github_output := os.environ.get("GITHUB_OUTPUT"):
         with open(github_output, "a") as stream:

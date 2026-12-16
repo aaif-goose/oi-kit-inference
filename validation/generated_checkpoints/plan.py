@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Select generated checkpoint cases against a rebase-and-fast-forward history."""
+
 from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import re
 import subprocess
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DIRECTORY = "validation/generated_checkpoints"
@@ -16,6 +17,39 @@ ID = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
 FAMILY = re.compile(r"[a-z0-9][a-z0-9_]*\Z")
 REVISION = re.compile(r"[a-f0-9]{40}\Z")
 PLACEMENT = re.compile(r"(?:candle|mlx)-(?:cpu|metal|cuda)")
+REFERENCE_INPUTS = {
+    "target",
+    "target-accept",
+    "draft-accept",
+    "draft-cache",
+    "draft-image",
+    "draft-image-accept",
+    "draft-video",
+    "text",
+    "image",
+    "video",
+    "audio",
+    "draft",
+    "categorical",
+    "confidence",
+    "diffusion",
+    "diffusion-image",
+    "diffusion-video",
+    "masked",
+    "voicechat",
+    "speech",
+    "depth",
+    "codec",
+    "feedback",
+    "function",
+    "rnnt",
+    "frontend",
+    "tts",
+    "codec-control",
+    "codec-encode",
+    "vision-image",
+    "vision-video",
+}
 PUBLISHERS = {"official", "ggml-org", "unsloth", "mlx-community"}
 
 
@@ -24,8 +58,9 @@ def git(*args: str) -> bytes:
 
 
 def document(path: str, revision: str, *, baseline_catalog: bool = False) -> dict:
-    return parse_document(git("show", f"{revision}:{path}"), f"{path} at {revision}",
-                          baseline_catalog=baseline_catalog)
+    return parse_document(
+        git("show", f"{revision}:{path}"), f"{path} at {revision}", baseline_catalog=baseline_catalog
+    )
 
 
 def parse_document(raw: bytes, source: str, *, baseline_catalog: bool = False) -> dict:
@@ -42,15 +77,21 @@ def parse_document(raw: bytes, source: str, *, baseline_catalog: bool = False) -
 
 
 def valid_path(value: str) -> bool:
-    return (isinstance(value, str) and value.strip() == value
-            and "\\" not in value and "\0" not in value
-            and all(part not in {"", ".", ".."} for part in value.split("/")))
+    return (
+        isinstance(value, str)
+        and value.strip() == value
+        and "\\" not in value
+        and "\0" not in value
+        and all(part not in {"", ".", ".."} for part in value.split("/"))
+    )
 
 
 def valid_tags(tags: list[str]) -> bool:
-    return (isinstance(tags, list)
-            and all(isinstance(tag, str) and ID.fullmatch(tag) for tag in tags)
-            and len(set(tags)) == len(tags))
+    return (
+        isinstance(tags, list)
+        and all(isinstance(tag, str) and ID.fullmatch(tag) for tag in tags)
+        and len(set(tags)) == len(tags)
+    )
 
 
 def validate_sources(case_id: str, sources: list[dict]) -> None:
@@ -63,21 +104,32 @@ def validate_sources(case_id: str, sources: list[dict]) -> None:
         repository = source.get("repository")
         revision = source.get("revision")
         files = source.get("files")
-        if (not isinstance(publisher, str) or publisher not in PUBLISHERS
-                or not valid_path(repository) or repository.count("/") != 1
-                or any(char.isspace() for char in repository)
-                or (publisher != "official" and repository.split("/")[0] != publisher)
-                or not isinstance(revision, str) or not REVISION.fullmatch(revision)
-                or not isinstance(files, list) or not files
-                or not all(map(valid_path, files)) or len(set(files)) != len(files)):
+        if (
+            not isinstance(publisher, str)
+            or publisher not in PUBLISHERS
+            or not valid_path(repository)
+            or repository.count("/") != 1
+            or any(char.isspace() for char in repository)
+            or (publisher != "official" and repository.split("/")[0] != publisher)
+            or not isinstance(revision, str)
+            or not REVISION.fullmatch(revision)
+            or not isinstance(files, list)
+            or not files
+            or not all(map(valid_path, files))
+            or len(set(files)) != len(files)
+        ):
             raise ValueError(f"{case_id} has invalid publication evidence")
 
 
 def catalog_ids(data: dict) -> set[str]:
     # Baseline checks only need unambiguous case IDs.
-    if (not isinstance(data, dict) or type(data.get("schema")) is not int
-            or data["schema"] != 1 or not isinstance(data.get("cases"), list)
-            or not data["cases"]):
+    if (
+        not isinstance(data, dict)
+        or type(data.get("schema")) is not int
+        or data["schema"] != 1
+        or not isinstance(data.get("cases"), list)
+        or not data["cases"]
+    ):
         raise ValueError("invalid or empty coverage catalog")
     ids = set()
     for case in data["cases"]:
@@ -90,10 +142,14 @@ def catalog_ids(data: dict) -> set[str]:
 
 def read_catalog(data: dict) -> dict:
     ids = catalog_ids(data)
+    if data.get("numerical_reference") != "publisher-fp32-same-artifact":
+        raise ValueError("generated catalog requires independent publisher FP32 acceptance")
     recipes = set()
-    if (type(data.get("inventory_complete")) is not bool
-            or not isinstance(data.get("retired"), dict)
-            or not isinstance(data.get("gaps", []), list)):
+    if (
+        type(data.get("inventory_complete")) is not bool
+        or not isinstance(data.get("retired"), dict)
+        or not isinstance(data.get("gaps", []), list)
+    ):
         raise ValueError("invalid inventory status, retirements or gaps")
     for case in data["cases"]:
         case_id = case["id"]
@@ -111,23 +167,95 @@ def read_catalog(data: dict) -> dict:
             raise ValueError(f"{case_id} has invalid workload")
         if type(case.get("exclusive", False)) is not bool:
             raise ValueError(f"{case_id} has invalid exclusive resource policy")
-        if (not isinstance(case.get("quantization"), str) or not case["quantization"].strip()
-                or not case.get("sources")):
+        if (
+            not isinstance(case.get("quantization"), str)
+            or not case["quantization"].strip()
+            or not case.get("sources")
+        ):
             raise ValueError(f"{case_id} needs a quantization label and publication evidence")
         if not case.get("tags") or not valid_tags(case["tags"]):
             raise ValueError(f"{case_id} needs valid dependency tags")
+        inputs = case.get("reference_inputs")
+        if not inputs or not valid_tags(inputs) or set(inputs) - REFERENCE_INPUTS:
+            raise ValueError(f"{case_id} requires explicit publisher reference inputs")
+        if (
+            ("draft" in inputs) != ("target" in inputs)
+            or ("draft-accept" in inputs) != ("target-accept" in inputs)
+            or any(name.startswith("draft-") and "draft" not in inputs for name in inputs)
+            or any(
+                name.startswith("draft-" + role) and role not in inputs
+                for name in inputs
+                for role in ("image", "video")
+            )
+        ):
+            raise ValueError(f"{case_id} needs both a target and its draft probes")
+        # Component-bearing cases must execute their own publisher equations.
+        # Prediction metadata alone is not evidence of stored prediction weights.
+        tags = set(case["tags"])
+        required = tags & {"image", "video", "audio"}
+        if tags & {"embedded-prediction", "gemma4-assistant", "speculative", "deepseek-v4-gguf-draft"}:
+            required.add("draft")
+        if "cached-mtp" in tags:
+            required.add("draft-cache")
+        if case["family"] == "deepseek_v4" and "draft" in inputs and "cached-mtp" not in tags:
+            required.add("confidence")
+        if "dflash2-text-commit-rollback" in tags:
+            required.add("draft-accept")
+            if "image" in tags:
+                required.update({"draft-image", "draft-image-accept", "draft-video"})
+        if case["family"] == "inkling2_loop":
+            required.add("image")
+        if case["family"] == "muse_glimmer" and case["format"] == "safetensors":
+            required.update({"image", "video"})
+        if "qwen-vision" in tags or (
+            "image" in inputs
+            and (
+                case["family"] in {"gemma4", "lfm3_vl"}
+                or case["family"] in {"muse_glimmer", "muse_spark"}
+                and case["format"] == "safetensors"
+            )
+        ):
+            required.update({"image", "video"})
+        if case["family"] == "nemotron_voicechat":
+            required.update({"voicechat", "speech", "rnnt", "function", "tts", "codec"})
+            if case.get("exclusive"):
+                required.update({"frontend", "codec-control", "codec-encode"})
+        if case["family"] == "lfm3_audio":
+            required.update({"text", "speech", "depth", "feedback", "codec"})
+            if case["format"] == "safetensors":
+                required.add("codec-encode")
+            if "lfm3-omni" in tags:
+                required.update({"vision-image", "vision-video"})
+        if case["family"] == "moshi":
+            required.add("categorical")
+        if case["family"] == "diffusion_gemma":
+            required.add("diffusion")
+            if case["format"] == "safetensors":
+                required.update({"diffusion-image", "diffusion-video"})
+        if case["family"] == "nemotron_labs_diffusion":
+            required.update({"text", "masked"})
+        if "image-video" in tags and not set(inputs) & {"image", "vision-image", "diffusion-image"}:
+            raise ValueError(f"{case_id} requires independent vision coverage")
+        if missing := required - set(inputs):
+            raise ValueError(f"{case_id} lacks required publisher inputs {sorted(missing)}")
         validate_sources(case_id, case["sources"])
     for case_id, reason in data["retired"].items():
-        if (case_id in ids or not ID.fullmatch(case_id)
-                or not isinstance(reason, str) or not reason.strip()):
+        if case_id in ids or not ID.fullmatch(case_id) or not isinstance(reason, str) or not reason.strip():
             raise ValueError(f"invalid retirement for {case_id}")
     gaps = data.get("gaps", [])
     gap_ids = set()
     for gap in gaps:
-        if (not isinstance(gap, dict) or not isinstance(gap.get("id"), str)
-                or not ID.fullmatch(gap["id"]) or gap["id"] in gap_ids or gap["id"] in ids
-                or not isinstance(gap.get("family"), str) or not FAMILY.fullmatch(gap["family"])
-                or not isinstance(gap.get("reason"), str) or not gap["reason"].strip()):
+        if (
+            not isinstance(gap, dict)
+            or not isinstance(gap.get("id"), str)
+            or not ID.fullmatch(gap["id"])
+            or gap["id"] in gap_ids
+            or gap["id"] in ids
+            or not isinstance(gap.get("family"), str)
+            or not FAMILY.fullmatch(gap["family"])
+            or not isinstance(gap.get("reason"), str)
+            or not gap["reason"].strip()
+        ):
             raise ValueError(f"invalid generated coverage gap: {gap}")
         gap_ids.add(gap["id"])
         validate_sources(gap["id"], gap.get("sources", []))
@@ -160,8 +288,11 @@ def read_rules(data: dict) -> list:
         if "path" in rule:
             if not valid_path(rule["path"]):
                 raise ValueError(f"invalid dependency path: {rule}")
-        elif (not isinstance(rule["prefix"], str) or not rule["prefix"].endswith("/")
-              or not valid_path(rule["prefix"][:-1])):
+        elif (
+            not isinstance(rule["prefix"], str)
+            or not rule["prefix"].endswith("/")
+            or not valid_path(rule["prefix"][:-1])
+        ):
             raise ValueError(f"invalid dependency directory prefix: {rule}")
     return rules
 
@@ -184,8 +315,15 @@ def check_retirements(catalog: dict, previous_ids: set[str]) -> None:
 
 def select(args: argparse.Namespace) -> dict:
     head = resolve(args.head)
-    catalog = read_catalog(document(CATALOG, head))
-    rules = read_rules(document(DEPENDENCIES, head))
+    worktree = getattr(args, "worktree", False)
+
+    def candidate(path):
+        if worktree:
+            return parse_document((ROOT / path).read_bytes(), path)
+        return document(path, head)
+
+    catalog = read_catalog(candidate(CATALOG))
+    rules = read_rules(candidate(DEPENDENCIES))
     cases = catalog["cases"]
     # Validate the entire candidate map, including rules outside this diff.
     for rule in rules:
@@ -195,7 +333,7 @@ def select(args: argparse.Namespace) -> dict:
 
     base = None
     paths = []
-    full_reason = "full mode requested" if args.full else None
+    full_reason = "working tree" if worktree else "full mode requested" if args.full else None
 
     if args.base or args.previous:
         try:
@@ -223,13 +361,10 @@ def select(args: argparse.Namespace) -> dict:
             raise ValueError(f"cannot read comparison catalog at {base}: {error}") from error
         check_retirements(catalog, baseline_ids)
 
-    dependencies = {
-        case["id"]: {*case["tags"], case["profile"], case["format"]}
-        for case in cases
-    }
+    dependencies = {case["id"]: {*case["tags"], case["profile"], case["format"]} for case in cases}
     known_tags = set().union(*dependencies.values())
     # A full selection would otherwise hide typos in newly submitted policy.
-    if args.full or not base or policy_changed:
+    if worktree or args.full or not base or policy_changed:
         for rule in rules:
             if unknown := set(rule.get("tags", ())) - known_tags:
                 raise ValueError(f"unresolved dependency tags {sorted(unknown)} in {rule}")
@@ -250,34 +385,56 @@ def select(args: argparse.Namespace) -> dict:
                 reasons[case_id].append(path)
 
     selected = [
-        {**{field: case[field] for field in ("id", "recipe", "family", "format", "quantization")},
-         "workload": case.get("workload", "execution"),
-         "exclusive": case.get("exclusive", False),
-         "tags": case["tags"],
-         "reasons": [full_reason] if full_reason else reasons[case["id"]]}
+        {
+            **{
+                field: case[field]
+                for field in ("id", "recipe", "family", "profile", "format", "quantization")
+            },
+            "workload": case.get("workload", "execution"),
+            "exclusive": case.get("exclusive", False),
+            "tags": case["tags"],
+            "reference_inputs": case["reference_inputs"],
+            "reasons": [full_reason] if full_reason else reasons[case["id"]],
+        }
         for case in sorted(cases, key=lambda case: case["id"])
         if full_reason or reasons[case["id"]]
     ]
-    return {"head": head, "base": base, "mode": "all" if full_reason else "affected",
-            "selection": {"base": args.base, "previous": args.previous, "full": args.full},
-            "full_reason": full_reason, "changed_paths": paths,
-            "inventory_complete": catalog["inventory_complete"],
-            "catalog_families": sorted({case["family"] for case in cases}),
-            "execution_families": sorted({case["family"] for case in cases
-                                          if case.get("workload", "execution") == "execution"}),
-            "coverage_gaps": catalog.get("gaps", []), "cases": selected}
+    return {
+        "head": head,
+        "base": base,
+        "mode": "all" if full_reason else "affected",
+        "selection": {"base": args.base, "previous": args.previous, "full": args.full, "worktree": worktree},
+        "full_reason": full_reason,
+        "changed_paths": paths,
+        "numerical_reference": catalog["numerical_reference"],
+        "inventory_complete": catalog["inventory_complete"],
+        "catalog_families": sorted({case["family"] for case in cases}),
+        "execution_families": sorted(
+            {case["family"] for case in cases if case.get("workload", "execution") == "execution"}
+        ),
+        "coverage_gaps": catalog.get("gaps", []),
+        "cases": selected,
+    }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--head", default="HEAD")
+    parser.add_argument(
+        "--worktree",
+        action="store_true",
+        help="include uncommitted catalog and policy changes in a full local run",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--base", help="target branch tip for a PR merge-base diff")
     group.add_argument("--previous", help="verified ancestor for a fast-forward push")
-    parser.add_argument("--full", action="store_true",
-                        help="run every case, checking removals against any supplied baseline")
+    parser.add_argument(
+        "--full", action="store_true", help="run every case, checking removals against any supplied baseline"
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.worktree and args.head != "HEAD":
+        parser.error("--worktree uses the current checkout")
     args.output.write_text(json.dumps(select(args), indent=2) + "\n")
 
 

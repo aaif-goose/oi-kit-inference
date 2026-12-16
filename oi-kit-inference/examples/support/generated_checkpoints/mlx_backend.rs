@@ -20,7 +20,8 @@ pub(super) use oi_kit_inference_backend_mlx::{
 };
 pub(super) use safemlx::Stream as Context;
 
-type TextBackend = <Factory as ExecutionPlanBackendFactory<ArtifactArchitecturePlan>>::Backend;
+pub(super) type TextBackend =
+    <Factory as ExecutionPlanBackendFactory<ArtifactArchitecturePlan>>::Backend;
 pub(super) type DeviceTensor = safemlx::Array;
 pub(super) type TextDriver = PreparedTextDriver<TextBackend, MlxSessionMechanisms>;
 pub(super) type Runtime = ModelRuntime<TextBackend, TextDriver>;
@@ -42,7 +43,7 @@ pub(super) fn open_context() -> Result<Context> {
     Ok(execution.stream().clone())
 }
 
-fn context(runtime: &Runtime) -> &Context {
+pub(super) fn context(runtime: &Runtime) -> &Context {
     <MlxSessionMechanisms as TextSessionNative<TextBackend>>::context(runtime.backend())
 }
 
@@ -195,4 +196,13 @@ pub(super) fn bind_ranked_voicechat(
         coordinator,
         transport,
     )?)
+}
+
+#[cfg(feature = "audio")]
+pub(super) fn component_binder(
+    context: &Context,
+) -> Result<oi_kit_inference_backend_mlx::native::MlxComponentBinder> {
+    let (_, factory) = selection()?;
+    let weights = factory.open_realtime_host()?;
+    Ok(oi_kit_inference_backend_mlx::native::MlxComponentBinder::new(weights.stream(), context))
 }

@@ -1,3 +1,7 @@
+#[path = "liquid.rs"]
+mod observations;
+
+use super::backend;
 use super::fixtures::{dense_values, write_safetensors, SafeTensor};
 use anyhow::{anyhow, ensure, Result};
 use half::bf16;
@@ -6,7 +10,6 @@ use oi_kit_inference::api::{
     realtime::{prepare_realtime_model, PreparedRealtimeArtifact, RealtimeArtifactRequest},
 };
 use oi_kit_inference_architectures::lfm3;
-use super::backend;
 use oi_kit_inference_checkpoint::schema::{SafetensorsTensorConstraint, TensorRequirement};
 use oi_kit_inference_codec::liquid;
 use oi_kit_inference_core::DevicePlan;
@@ -91,6 +94,19 @@ pub(super) fn lfm3(root: &Path) -> Result<()> {
     }
     write_safetensors(&path, &config, 1, false, &weights)?;
 
+    // Expose the exact stored language tensors to the ordinary cached text
+    // driver. The publisher reads them independently from the audio artifact.
+    let backbone = root.join("language");
+    let language_weights = weights
+        .into_iter()
+        .filter_map(|mut tensor| {
+            tensor.name = tensor.name.strip_prefix("lfm.")?.to_owned();
+            Some(tensor)
+        })
+        .collect::<Vec<_>>();
+    write_safetensors(&backbone, &config["lfm"], 1, false, &language_weights)?;
+    language_probe(backbone, &path, super::Encoding::Bf16)?;
+
     let tokenizer_path = path.join("tokenizer.json");
     let mut tokenizer: serde_json::Value = serde_json::from_slice(&fs::read(&tokenizer_path)?)?;
     let vocabulary = tokenizer["model"]["vocab"]
@@ -150,32 +166,67 @@ pub(super) fn lfm3(root: &Path) -> Result<()> {
 
     let artifact = prepare_realtime_model(&RealtimeArtifactRequest::safetensors(&path))?;
     let (device, factory) = backend::selection()?;
-    let speak = || -> Result<Vec<f32>> {
-        let task =
-            PreparedAudioTask::new(&artifact, AudioTask::Speak { text: "A" }, 2, 17, &factory)
-                .map_err(|error| anyhow!(error))?;
-        ensure!(
-            task.output_sample_rate() == Some(24000),
-            "unexpected speech rate"
-        );
-        let mut session = task.load(&device).map_err(|error| anyhow!(error))?;
-        let mut pcm = Vec::new();
-        while let Some(output) = session.next_output().map_err(|error| anyhow!(error))? {
-            if let AudioTaskOutput::Pcm(samples) = output {
-                pcm.extend(samples);
-            }
-        }
-        Ok(pcm)
+    let PreparedRealtimeArtifact::Lfm3Audio(model) = &artifact else {
+        anyhow::bail!("missing speech components");
     };
-    let pcm = speak()?;
-    ensure!(
-        !pcm.is_empty() && pcm.iter().all(|sample| sample.is_finite()),
-        "speech fixture did not produce finite PCM"
-    );
-    ensure!(pcm == speak()?, "seeded speech decode differs on replay");
-    println!("compared {} generated PCM samples", pcm.len());
+    observations::speech(&path, model);
+    let speak = || synthesize(&artifact, &device, &factory);
+    super::conformance("realtime_conformance", "speech", || {
+        let pcm = speak()?;
+        ensure!(
+            !pcm.is_empty() && pcm.iter().all(|sample| sample.is_finite()),
+            "speech fixture did not produce finite PCM"
+        );
+        ensure!(pcm == speak()?, "seeded speech decode differs on replay");
+        println!("compared {} generated PCM samples", pcm.len());
 
-    compare_text_tasks(&artifact, &device, &factory)
+        compare_text_tasks(&artifact, &device, &factory)
+    })
+}
+
+fn synthesize(
+    artifact: &PreparedRealtimeArtifact,
+    device: &DevicePlan,
+    factory: &backend::Factory,
+) -> Result<Vec<f32>> {
+    let task = PreparedAudioTask::new(artifact, AudioTask::Speak { text: "A" }, 2, 17, factory)
+        .map_err(|error| anyhow!(error))?;
+    ensure!(
+        task.output_sample_rate() == Some(24000),
+        "unexpected speech rate"
+    );
+    let mut session = task.load(device).map_err(|error| anyhow!(error))?;
+    let mut pcm = Vec::new();
+    while let Some(output) = session.next_output().map_err(|error| anyhow!(error))? {
+        if let AudioTaskOutput::Pcm(samples) = output {
+            pcm.extend(samples);
+        }
+    }
+    Ok(pcm)
+}
+
+fn language_probe(
+    checkpoint: std::path::PathBuf,
+    artifact: &Path,
+    encoding: super::Encoding,
+) -> Result<()> {
+    let gguf = checkpoint.is_file();
+    super::causal_probe(
+        super::Fixture {
+            reference_checkpoint: checkpoint.clone(),
+            checkpoint,
+            format: if gguf {
+                super::ArtifactFormat::Gguf
+            } else {
+                super::ArtifactFormat::SafeTensors
+            },
+            encoding,
+            family: "lfm3",
+            vocabulary: if gguf { 128_000 } else { 64 },
+            shards: 1,
+        },
+        Some(artifact),
+    )
 }
 
 fn compare_text_tasks(
@@ -300,6 +351,7 @@ pub(super) fn lfm3_gguf(root: &Path, encoding: super::Encoding, omni: bool) -> R
     use oi_kit_inference_gguf::{Checkpoint, MetadataArray, MetadataValue as V};
     use std::collections::{BTreeMap, BTreeSet};
 
+    let storage = encoding;
     let (encoding, file_type) = match encoding {
         super::Encoding::GgufBf16 => (AudioGgufEncoding::Bf16, 32),
         super::Encoding::GgufF16 => (AudioGgufEncoding::F16, 1),
@@ -577,6 +629,7 @@ pub(super) fn lfm3_gguf(root: &Path, encoding: super::Encoding, omni: bool) -> R
         [&backbone, &projector],
         omni,
         encoding == AudioGgufEncoding::F16,
+        storage,
     )
 }
 
@@ -670,53 +723,58 @@ fn execute_omni_gguf(
         cache,
     )?;
     let (device, factory) = backend::selection()?;
-    let image = |salt: usize| {
-        RgbImage::new(
-            (0..32 * 32 * 3)
-                .map(|i| ((i * 13 + salt * 31) % 256) as u8)
-                .collect(),
-            32,
-            32,
-        )
-    };
-    let video = Video::new(
-        vec![image(1)?, image(2)?],
-        Some(2.0),
-        VideoSampling::FrameCount(2),
-    )?;
-    let audio = Audio::new(
-        (0..3600).map(|i| (i as f32 * 0.11).sin() * 0.15).collect(),
-        16_000,
-    )?;
-    let input = MultimodalRequest::new(vec![
-        MultimodalSegment::Text("A".into()),
-        MultimodalSegment::Media(Media::Image(image(0)?)),
-        MultimodalSegment::Media(Media::Video(video)),
-        MultimodalSegment::Media(Media::Audio(audio)),
-    ])?;
-    let task =
-        PreparedMultimodalAudioTask::new(&artifact, &input, AudioMode::Speech, 2, 17, &factory)
-            .map_err(|error| anyhow!(error))?;
-    ensure!(task.input_sample_rate() == 16_000 && task.output_sample_rate() == 24_000);
-    let mut session = task.load(&device).map_err(|error| anyhow!(error))?;
-    let mut pcm = Vec::new();
-    while let Some(output) = session.next_output().map_err(|error| anyhow!(error))? {
-        if let AudioTaskOutput::Pcm(samples) = output {
-            pcm.extend(samples);
+    let projector = root.join(&headers[1].member);
+    observations::speech(&projector, artifact.speech());
+    observations::vision(&projector, &artifact);
+    super::conformance("realtime_conformance", "omni", || {
+        let image = |salt: usize| {
+            RgbImage::new(
+                (0..32 * 32 * 3)
+                    .map(|i| ((i * 13 + salt * 31) % 256) as u8)
+                    .collect(),
+                32,
+                32,
+            )
+        };
+        let video = Video::new(
+            vec![image(1)?, image(2)?],
+            Some(2.0),
+            VideoSampling::FrameCount(2),
+        )?;
+        let audio = Audio::new(
+            (0..3600).map(|i| (i as f32 * 0.11).sin() * 0.15).collect(),
+            16_000,
+        )?;
+        let input = MultimodalRequest::new(vec![
+            MultimodalSegment::Text("A".into()),
+            MultimodalSegment::Media(Media::Image(image(0)?)),
+            MultimodalSegment::Media(Media::Video(video)),
+            MultimodalSegment::Media(Media::Audio(audio)),
+        ])?;
+        let task =
+            PreparedMultimodalAudioTask::new(&artifact, &input, AudioMode::Speech, 2, 17, &factory)
+                .map_err(|error| anyhow!(error))?;
+        ensure!(task.input_sample_rate() == 16_000 && task.output_sample_rate() == 24_000);
+        let mut session = task.load(&device).map_err(|error| anyhow!(error))?;
+        let mut pcm = Vec::new();
+        while let Some(output) = session.next_output().map_err(|error| anyhow!(error))? {
+            if let AudioTaskOutput::Pcm(samples) = output {
+                pcm.extend(samples);
+            }
         }
-    }
-    ensure!(
-        pcm.len() == 3840
-            && pcm.iter().all(|sample| sample.is_finite())
-            && pcm.iter().any(|sample| sample.abs() > 1e-6),
-        "invalid Omni speech output ({} samples)",
-        pcm.len()
-    );
-    println!(
-        "processed image, video and PCM and generated {} Omni speech samples",
-        pcm.len()
-    );
-    Ok(())
+        ensure!(
+            pcm.len() == 3840
+                && pcm.iter().all(|sample| sample.is_finite())
+                && pcm.iter().any(|sample| sample.abs() > 1e-6),
+            "invalid Omni speech output ({} samples)",
+            pcm.len()
+        );
+        println!(
+            "processed image, video and PCM and generated {} Omni speech samples",
+            pcm.len()
+        );
+        Ok(())
+    })
 }
 
 fn audio_gguf_codec_config() -> serde_json::Value {
@@ -736,6 +794,7 @@ fn execute_audio_gguf(
     headers: [&oi_kit_inference_gguf::CheckpointHeader; 2],
     omni: bool,
     compare_text: bool,
+    storage: super::Encoding,
 ) -> Result<()> {
     use oi_kit_inference_gguf::{Checkpoint, GgmlType};
     use std::io::{Seek, SeekFrom, Write};
@@ -794,7 +853,12 @@ fn execute_audio_gguf(
         file.write_all(&header.bytes)?;
         file.set_len(header.file_len)?;
         let catalog = Checkpoint::from_headers(std::slice::from_ref(header), Default::default())?;
-        for tensor in catalog.tensors().map(|tensor| tensor.descriptor()) {
+        for (salt, tensor) in catalog
+            .tensors()
+            .map(|tensor| tensor.descriptor())
+            .enumerate()
+        {
+            let mut runs = Vec::new();
             let values = match tensor.name.as_str() {
                 "a.gen.wav.quant.first.codebook.weight" => (0..2016)
                     .flat_map(|mut code| {
@@ -820,6 +884,7 @@ fn execute_audio_gguf(
                     let mut values = vec![0.0; 2048 * 63];
                     // Audio projects onto the first coordinate and selects x.
                     // The generated x embedding then selects the text-end marker.
+                    values[2048 + 48] = 0.03125;
                     values[0] = 3.0 / 256.0;
                     values[32] = 3.0 / 256.0;
                     values[2048 * 60] = 0.25;
@@ -838,47 +903,131 @@ fn execute_audio_gguf(
                         }
                     })
                     .collect(),
+                "a.gen.code.head_norm.weight" => vec![1.0; 12 * 1024],
+                "a.gen.code.mask_embd" => dense_values("mask", &[1, 1024], 64, salt),
                 name if tensor.dimensions.len() == 1
                     && (name.contains("norm.weight")
+                        || matches!(name, "mm.a.mlp.0.weight" | "a.post_ln.weight")
                         || name.ends_with("ln1.weight")
                         || name.ends_with("ln2.weight")) =>
                 {
                     vec![1.0; tensor.dimensions[0] as usize]
                 }
+                name if tensor.dimensions.len() >= 2 && !name.ends_with(".bias") => {
+                    // Fill the leading rows of each logical bank, including every
+                    // codebook, temporal patch, gated projection and recurrent
+                    // convolution. Leave the other rows sparse on disk.
+                    let elements = tensor.dimensions.iter().product::<u64>() as usize;
+                    let width = tensor.dimensions[0] as usize;
+                    let (banks, rows) = match name {
+                        // Every ordinary speech ID needs a competing logit and feedback
+                        // embedding. The last row in each bank is the distinct EOS.
+                        "a.gen.code.embd.weight" | "a.gen.code.out_embd.weight" => (12, 2016),
+                        "a.gen.code.proj_in.weight" => (12, 16),
+                        "a.gen.wav.tfm.out_proj.weight" => (2, 32),
+                        _ if name.ends_with("conv_pw1.weight")
+                            || name.ends_with("conv2d_in_proj.weight")
+                            || name.ends_with("shortconv.in_proj.weight") =>
+                        {
+                            (3, 16)
+                        }
+                        _ if tensor.dimensions.len() > 2 || width < 32 => (1, elements / width),
+                        _ => (1, 16),
+                    };
+                    let stride = elements / banks;
+                    let count = (rows * width).min(stride);
+                    for bank in 0..banks {
+                        // Coordinates 0 and 32 carry the speech protocol's
+                        // existing start/end markers through residual blocks.
+                        let first = if name == "mm.a.mlp.3.weight"
+                            || (name.starts_with("blk.")
+                                && [
+                                    "ffn_down.weight",
+                                    "shortconv.out_proj.weight",
+                                    "attn_output.weight",
+                                ]
+                                .iter()
+                                .any(|suffix| name.ends_with(suffix)))
+                        {
+                            width
+                        } else {
+                            0
+                        };
+                        runs.push((
+                            bank * stride + first,
+                            dense_values(name, &[1, count - first], 128, salt + 331 * bank),
+                        ));
+                        if name == "a.gen.code.out_embd.weight" || name == "a.gen.code.embd.weight"
+                        {
+                            runs.push((
+                                (bank + 1) * stride - width,
+                                dense_values(name, &[1, width], 128, salt + 337 * bank + 1),
+                            ));
+                        }
+                    }
+                    Vec::new()
+                }
                 _ => continue,
             };
-            file.seek(SeekFrom::Start(tensor.data_offset))?;
-            let bytes: Vec<_> = match tensor.ggml_type {
-                GgmlType::F32 => values.into_iter().flat_map(f32::to_le_bytes).collect(),
-                GgmlType::F16 => values
-                    .into_iter()
-                    .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
-                    .collect(),
-                GgmlType::Bf16 => values
-                    .into_iter()
-                    .flat_map(|v| bf16::from_f32(v).to_le_bytes())
-                    .collect(),
-                GgmlType::Q8_0 => {
-                    super::fixtures::pack(&values, tensor.ggml_type, super::fixtures::q8_block).1
-                }
-                GgmlType::Q6K => {
-                    super::fixtures::pack(&values, tensor.ggml_type, super::fixtures::q6k_block).1
-                }
-                GgmlType::Q4K => {
-                    super::fixtures::pack(
-                        &values,
-                        tensor.ggml_type,
-                        |values, index, packed, dense| {
-                            super::fixtures::affine_k_block(values, index, packed, dense, false)
-                        },
-                    )
-                    .1
-                }
-                dtype => anyhow::bail!("unsupported speech execution fixture encoding {dtype:?}"),
-            };
-            file.write_all(&bytes)?;
+            if !values.is_empty() {
+                runs.push((0, values));
+            }
+            for (offset, values) in runs {
+                let (block, bytes) = tensor.ggml_type.block_and_bytes()?;
+                ensure!(
+                    offset % block as usize == 0 && values.len() % block as usize == 0,
+                    "unaligned sparse run in {}",
+                    tensor.name
+                );
+                file.seek(SeekFrom::Start(
+                    tensor.data_offset + offset as u64 / block * bytes,
+                ))?;
+                let bytes: Vec<_> = match tensor.ggml_type {
+                    GgmlType::F32 => values.into_iter().flat_map(f32::to_le_bytes).collect(),
+                    GgmlType::F16 => values
+                        .into_iter()
+                        .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
+                        .collect(),
+                    GgmlType::Bf16 => values
+                        .into_iter()
+                        .flat_map(|v| bf16::from_f32(v).to_le_bytes())
+                        .collect(),
+                    GgmlType::Q4_0 => {
+                        super::fixtures::pack(
+                            &values,
+                            tensor.ggml_type,
+                            super::fixtures::q4_zero_block,
+                        )
+                        .1
+                    }
+                    GgmlType::Q8_0 => {
+                        super::fixtures::pack(&values, tensor.ggml_type, super::fixtures::q8_block)
+                            .1
+                    }
+                    GgmlType::Q6K => {
+                        super::fixtures::pack(&values, tensor.ggml_type, super::fixtures::q6k_block)
+                            .1
+                    }
+                    GgmlType::Q4K => {
+                        super::fixtures::pack(
+                            &values,
+                            tensor.ggml_type,
+                            |values, index, packed, dense| {
+                                super::fixtures::affine_k_block(values, index, packed, dense, false)
+                            },
+                        )
+                        .1
+                    }
+                    dtype => {
+                        anyhow::bail!("unsupported speech execution fixture encoding {dtype:?}")
+                    }
+                };
+                file.write_all(&bytes)?;
+            }
         }
     }
+    let language = root.join(&headers[0].member);
+    language_probe(language.clone(), &language, storage)?;
     let mut request = RealtimeArtifactRequest::audio_gguf(
         root.join(&headers[0].member),
         root.join(&headers[1].member),
@@ -897,47 +1046,69 @@ fn execute_audio_gguf(
         return execute_omni_gguf(root, headers, request.prepared_checkpoint_cache.as_ref());
     }
     let artifact = prepare_realtime_model(&request)?;
-    let (device, factory) = backend::selection()?;
-    let task = PreparedAudioTask::new(
-        &artifact,
-        AudioTask::Respond { instruction: "" },
-        3,
-        17,
-        &factory,
-    )
-    .map_err(|error| anyhow!(error))?;
-    ensure!(task.input_sample_rate() == Some(16_000) && task.output_sample_rate() == Some(24_000));
-    let mut session = task.load(&device).map_err(|error| anyhow!(error))?;
-    let input = (0..3600)
-        .map(|index| 0.125 * (std::f32::consts::TAU * 440.0 * index as f32 / 16_000.0).sin())
-        .collect::<Vec<_>>();
-    for samples in input.chunks(277) {
-        session.push(samples).map_err(|error| anyhow!(error))?;
-    }
-    session.finish_input().map_err(|error| anyhow!(error))?;
-    let mut pcm = Vec::new();
-    while let Some(output) = session.next_output().map_err(|error| anyhow!(error))? {
-        if let AudioTaskOutput::Pcm(samples) = output {
-            pcm.extend(samples);
+    let PreparedRealtimeArtifact::Lfm3Audio(model) = &artifact else {
+        anyhow::bail!("missing GGUF speech components");
+    };
+    observations::speech(&root.join(&headers[1].member), model);
+    // Exercise synthesis independently of the text decision that switches
+    // an interleaved reply into speech. Both paths must emit real samples.
+    super::conformance("realtime_conformance", "synthesis", || {
+        let (device, factory) = backend::selection()?;
+        let pcm = synthesize(&artifact, &device, &factory)?;
+        ensure!(
+            pcm.len() == 2 * 1920
+                && pcm.iter().all(|sample| sample.is_finite())
+                && pcm.iter().any(|sample| sample.abs() > 1e-6),
+            "GGUF synthesis produced invalid PCM ({} samples)",
+            pcm.len()
+        );
+        Ok(())
+    })?;
+    super::conformance("realtime_conformance", "speech", || {
+        let (device, factory) = backend::selection()?;
+        let task = PreparedAudioTask::new(
+            &artifact,
+            AudioTask::Respond { instruction: "" },
+            3,
+            17,
+            &factory,
+        )
+        .map_err(|error| anyhow!(error))?;
+        ensure!(
+            task.input_sample_rate() == Some(16_000) && task.output_sample_rate() == Some(24_000)
+        );
+        let mut session = task.load(&device).map_err(|error| anyhow!(error))?;
+        let input = (0..3600)
+            .map(|index| 0.125 * (std::f32::consts::TAU * 440.0 * index as f32 / 16_000.0).sin())
+            .collect::<Vec<_>>();
+        for samples in input.chunks(277) {
+            session.push(samples).map_err(|error| anyhow!(error))?;
         }
-    }
-    ensure!(
-        pcm.len() == 2 * 1920
-            && pcm.iter().all(|sample| sample.is_finite())
-            && pcm.iter().any(|sample| sample.abs() > 1e-6),
-        "GGUF speech produced invalid PCM ({} samples)",
-        pcm.len()
-    );
-    println!(
-        "processed {} input samples and generated {} output samples through the GGUF speech facade",
-        input.len(),
-        pcm.len(),
-    );
-    drop(session);
-    if compare_text {
-        compare_text_tasks(&artifact, &device, &factory)?;
-    }
-    Ok(())
+        session.finish_input().map_err(|error| anyhow!(error))?;
+        let mut pcm = Vec::new();
+        while let Some(output) = session.next_output().map_err(|error| anyhow!(error))? {
+            if let AudioTaskOutput::Pcm(samples) = output {
+                pcm.extend(samples);
+            }
+        }
+        ensure!(
+            pcm.len() == 2 * 1920
+                && pcm.iter().all(|sample| sample.is_finite())
+                && pcm.iter().any(|sample| sample.abs() > 1e-6),
+            "GGUF speech produced invalid PCM ({} samples)",
+            pcm.len()
+        );
+        println!(
+            "processed {} input samples and generated {} output samples through the GGUF speech facade",
+            input.len(),
+            pcm.len(),
+        );
+        drop(session);
+        if compare_text {
+            compare_text_tasks(&artifact, &device, &factory)?;
+        }
+        Ok(())
+    })
 }
 
 fn audio_gguf_header(

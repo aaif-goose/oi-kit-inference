@@ -55,8 +55,6 @@ pub(super) fn small_safetensors_media(root: &Path, encoding: Encoding) -> Result
         let quantization = json!({"group_size": 32, "bits": 4, "mode": "mxfp4"});
         config_fields.insert("quantization".into(), quantization.clone());
         config_fields.insert("quantization_config".into(), quantization);
-    } else {
-        config_fields.remove("mtp_config");
     }
     config_fields.insert("image_bos_token_id".into(), 60.into());
     config_fields.insert("audio_bos_token_id".into(), 61.into());
@@ -105,6 +103,10 @@ pub(super) fn small_safetensors_media(root: &Path, encoding: Encoding) -> Result
         .with_context(|| format!("no released fixture layout for {}", group.id))?;
         tensors.extend(&variant.tensors);
     }
+    // Released BF16 and NVFP4 shards also contain a dense prediction tail.
+    // Append it after the decoder and both media towers so the seed index
+    // of each target parameter is independent of the predictor.
+    tensors.sort_by_key(|entry| entry.key.starts_with("model.mtp."));
     let weights = tensors
         .into_iter()
         .filter(|entry| entry.requirement == TensorRequirement::Required)

@@ -69,29 +69,184 @@ or artifact.
 
 ## Generated checkpoint coverage
 
-The [catalog](generated_checkpoints/catalog.json) records the generated cases
-and their pinned end-user publication evidence. CI generates
-the fixtures offline and reports this coverage separately from released-payload
-acceptance. The causal workload compares prefill and cached decode scores and
-greedy IDs against full-prefix inference. It uses exact widened or decoded F32
-weights where the case admits that comparison. Precision-sensitive recurrent
-and native packed cases use full-prefix inference at source precision. Published
-packed text fixtures also exercise batched prefill. Their cache comparison
-requests the same single-token reduction order for the full-prefix prefill and
-cached decode when the backend supports it. In
-particular, Qwen3 Q4_K_M, Q5_K_M and Q6_K compare encoded full-prefix and cached
-execution because Candle also quantizes the activations in those packed paths.
-Qwen3 also exercises ggml-org GGUF with an independent output matrix, including
+The [catalog](generated_checkpoints/catalog.json) identifies each generated
+case, the pinned end-user publications that determine its layout and the
+required `reference_inputs`. CI generates weights locally. These results
+describe the generated artifacts. Released-payload acceptance uses separate
+fixtures and measurements. The [generated CPU results](generated-checkpoint-results.md)
+give measured coverage by family and storage format.
+
+### Independent acceptance
+
+Each input runs the publisher model or its Transformers implementation on
+CPU with FP32 weights and activations, in evaluation mode with eager
+operators. [Package pins](generated_checkpoints/requirements.txt) and
+[verified source revisions](generated_checkpoints/publisher_sources.py)
+identify the implementations. Nanbeige uses an isolated Transformers 4.48.3
+installation. Other Transformers adapters use 5.27.0. Setup stages publisher
+files outside the checkout. The adapters check their SHA-256 digests before
+executing the verified source bytes. Strict loading checks named parameters
+against the supplied tensors, including aliases. When Transformers handles
+layout conversion, its loading report must be clean. Each probe tracks
+verified parameters through module calls and streamed layer replacement.
+Forward hooks reject unverified parameters and check for dense CPU FP32 tensors,
+evaluation mode and eager attention. For each input the runner checks the
+observed publisher modules. Drafts require target context and prediction
+calls in the same probe. Speech requires the encoder and its projection or
+perception wrapper. TTS requires the character, subword and language models.
+A language forward alone cannot satisfy a media, speech or draft probe.
+The runner also rejects incomplete, malformed or nonfinite rows.
+
+The native process supplies the artifact paths and probe inputs. It keeps
+observed scores private. It checks the SHA-256 of the request bytes read
+by the publisher, including the temporary paths, and verifies the returned
+replay IDs before comparing results. The reference loads the generated shards and
+companions, including per-module scales and biases. It decodes packed weights
+from those bytes, reverses converter transforms, and checks parameter bindings
+against the publisher model. GGUF uses the [shared FP32 decoder](../oi-kit-inference-evaluation/scripts/gguf_fp32_reference.py)
+and independent decoding for additional formats. Prepared host pixels,
+spectral inputs, masks, positions and token IDs can be shared. Learned
+towers, projections, hidden states and caches are computed separately.
+
+- Causal inputs compare the last full-vocabulary prefill row and four
+  teacher-forced cached decode rows. The publisher runs the same continuation
+  IDs even after a greedy disagreement. The adapter checks the publisher
+  cache length after prefill and each decode step. PyTorch selects the publisher
+  greedy ID from each FP32 row. Each row requires exact greedy ID agreement
+  and the checkpoint parity policy, including relative L2 at most
+  0.02, cosine similarity at least 0.999 and at least four shared top-five IDs.
+  Ordinary text and VoiceChat use prompt `[1, 17, 7, 4, 17]`. DeepSeek V4
+  text uses 129 IDs, each position from 1 to 129 modulo 64, to activate
+  both compression ratios. Speculative target probes append
+  `[5, 6, 8, 41, 12, 31, 33, 14]` to the ordinary prompt. These probes
+  and media generation use continuation `[21, 12, 31, 4]`. LFM3 Audio
+  and Omni text use prompt `[1, 0, 62, 61, 60]` and continuation
+  `[0, 61, 62, 60]`.
+- Media probes include the tower and projector in the publisher forward.
+  Liquid Omni compares vision and projected outputs for image and video
+  separately from speech and language. Companion-only draft cases also run
+  a target prefill and cached decode. Single-token predictors advance the
+  publisher target and prediction caches along the committed tokens, comparing
+  each observed proposal position. The additional `draft-cache` input uses
+  controlled choices to exercise accepted proposals and bonus tokens even
+  when ordinary generation reaches EOS early. The observation contains the
+  full scores before token selection. The reference receives the committed
+  prefix at each verified position. Block assistants compare the first
+  tentative block with identical anchors and teacher-forced predecessors.
+  DFlash2 includes both acceptance and rejection probes. Candidate masks
+  must agree exactly before a sparse vocabulary comparison can pass.
+- Transformers supplies the MTP layers and caches for the single-token
+  predictors other than DeepSeek V4. The DeepSeek publisher supplies its
+  V4 MTP and DSpark blocks, with dense eager attention and hyper-connections
+  from Transformers. Greedy drafting consumes the vocabulary scores. The
+  separate `confidence` input drives DeepSeek's auxiliary projection with
+  eight pairs of hidden states and Markov embeddings. Inkling 2 uses the
+  SGLang draft implementation co-authored by Thinking Machines and evaluates
+  the published kernel bodies with eager CPU tensor operations. Its
+  Markov sampler uses SGLang's PyTorch implementation. DFlash
+  uses the Transformers Glimmer assistant or the pinned Z Lab implementation
+  with the applicable publisher capture convention.
+- Prediction layers use the target embedding and readout only when the
+  artifact shares them. Transformers' default MTP loader reties both after
+  loading. The adapter binds a separately stored prediction vocabulary to
+  the MTP module without changing the target. For example, the GLM-4.7-Flash
+  NVFP4 conversion stores an FP8 target head and a BF16 prediction head.
+  The generated DeepSeek V3 cases share the target embedding and exercise a
+  separate head. The synthetic block-FP8 schema encodes this head with its
+  own inverse scales. The published DeepSeek V3 checkpoint retains a BF16
+  copy of the head and a redundant embedding. Generated acceptance measures
+  the encoded fixture, including its distinct prediction weights.
+- DiffusionGemma compares raw refinement rows on a fixed canvas and advances
+  a second pass with a fixed conditioning distribution. Its SafeTensors
+  cases also exercise vision on a single image and a video. Both sides
+  process the sampled frames as timestamped images with the same token IDs.
+  Nemotron-Labs Diffusion compares a transient masked block against the same
+  committed prefix.
+- Moshi and PersonaPlex compare text and depth logits on each categorical
+  frame. Transformers Moshi includes the current frame in its window in
+  addition to the MLX checkpoint's count of past frames. PersonaPlex uses
+  NVIDIA's streaming model, initial symbols and delay alignment for the raw
+  user channels. Compilation is disabled. PyTorch attention uses only its
+  FP32 math implementation.
+- LFM3 Audio compares speech encoder and projection outputs, depth logits,
+  feedback embeddings and decoded PCM with LiquidAI's implementation.
+  The compact artifact also includes the codec encoder. VoiceChat compares
+  Nemotron-H vocabulary rows, NeMo speech features, RNNT and function logits,
+  TTS states and decisions, and EAR decoder PCM. Both TTS runs use the same
+  mixture draws and noise. They compare the logits before sampling and
+  require all 31 final code IDs to match. The full geometries include
+  frontend and codec encoder observations, even for admission workloads.
+  Their separate `codec-control` probe sends three frames through the
+  publisher's control-code replacement and the waveform decoder. All 93
+  codes must match exactly, and the 5,292 PCM samples must pass the waveform
+  comparison. Tensor comparisons retain the relative and cosine bounds.
+  Waveform error is also bounded by 0.05 per sample. Discrete codec IDs require equality.
+
+### Reading results
+
+`results.json` retains per-input measurements, including row widths, metrics,
+greedy IDs and failed-row counts. Each measurement records the PyTorch
+and Transformers versions and the number of forward calls for each module
+class observed during the publisher probe. A case counts as independently
+compared only when all its declared inputs have measurements. `publisher` has the
+following values.
+
+| Value | Meaning |
+|---|---|
+| `passed` | All required publisher comparisons pass. |
+| `numerical_failure` | All required comparisons execute and one or more rows differ. |
+| `missing_reference` | A route or required probe is absent. |
+| `reference_error` | Loading, conversion, execution or report validation fails. |
+| `native_error` | The native side cannot supply the required observation. |
+
+`cache_conformance` compares cached native execution with native full-prefix
+recomputation using the same arithmetic where supported. `storage_equivalence`
+compares native execution on equivalent encodings. Controlled sessions,
+speculation, residency, realtime and Ring checks have their own outcomes.
+A case fails on any unsuccessful check or incomplete run. The catalog
+inventory flag records family coverage only. The runner exits nonzero on
+numerical discrepancies as well as infrastructure failures. The TSV lists
+incomplete comparisons first, then changed decisions, changed selector
+support, other score differences and passing cases. Its `missing_inputs`
+column includes every required input lacking a valid measurement, including
+any rejected by report validation. Row indices are zero-based
+within each input. The component TSV has one record per required input,
+including any missing observations. The `replay` field records the prompt
+and continuation IDs received by the publisher, plus draft positions,
+capacity and selector size when present. Its SHA-256 covers the request
+fields excluding artifact paths and null fields, encoded as compact JSON
+with sorted keys. It includes the prepared media or component inputs.
+Compare this field before attributing differences across placements.
+For a numerical failure, the component TSV gives the
+first row at the highest priority, the compared IDs where applicable and
+the most extreme metrics across the entire input. For exact code arrays it
+also gives the total mismatch count, the first differing flattened index and
+both code values. Selector differences list the native-only and publisher-only
+token IDs for every affected row. These rows count under `support_rows` even
+when the greedy ID differs too. Numeric metrics use the union of candidates
+with a zero in an absent slot. The exact support check still fails for each
+unmatched slot.
+
+### Generated layouts
+
+Qwen3 exercises ggml-org GGUF with an independent output matrix, including
 the routed model's separate gate, up and down expert banks.
 Qwen3 MoE MLX loads separate packed gate, up and down expert banks and
 executes packed routers, including the publication with 8-bit routers and 4-bit
 expert banks. The mixed 3-bit and 4-bit case retains different attention and
 expert widths across layers. Kimi Linear MLX cases preserve each release’s 3-,
 4-, 5-, 6-, or 8-bit expert banks and its 8-bit router. They exercise MLA,
-short-convolution storage and both published KDA transition tensor shapes. The
-Qwen3-Next MLX cases split group-major QKVZ and BA projections with their
-affine companions, load the transposed short convolution and separate expert
-banks, and preserve the 8-bit router and shared-expert gate. The Qwen3.5 dense
+short-convolution storage and both published KDA transition tensor shapes.
+
+The official Qwen3-Next BF16 index includes a full-attention MTP layer.
+The generated target and its predictor share the lexical weights. Ordinary
+and cached draft probes compare the layer with Transformers MTP. The four
+Qwen3-Next MLX releases store only the target. Their fixtures split
+group-major QKVZ and BA projections with their affine companions, load the
+transposed short convolution and separate expert banks, and preserve the
+8-bit router and shared-expert gate.
+
+The Qwen3.5 dense
 MLX cases exercise uniform 4- and 8-bit storage and all seven layer encoding
 patterns in the OptiQ release. Each uses the BF16 vision tower and compares
 controlled and uninterrupted generation with both image and video inputs. The routed
@@ -101,7 +256,13 @@ and retains the original affine scales and offsets. The 50
 Qwen3.5 GGUF cases load all pinned ggml-org and Unsloth backbone variants
 with their BF16, F16, F32 or Q8_0 projectors. They preserve the published
 layer encoding mixtures, fused and split recurrent inputs, and any admitted
-prediction tail. The workload compares media generation on the target. The two Qwen3 VL Q8_0 pairs exercise split temporal
+prediction tail. Media generation runs on the encoded target. The GGUF
+loader retains Qwen3.5 prediction tails as opaque tensors. For these cases
+the native MTP probe uses an FP32 SafeTensors view decoded by the native
+GGUF reader. The publisher separately decodes the original GGUF target and
+tail. This covers the stored predictor and its equations. Direct execution
+of an attached Qwen3.5 GGUF tail remains outside that measurement.
+The two Qwen3 VL Q8_0 pairs exercise split temporal
 patch weights, three DeepStack mergers, and image and video generation. The MoE
 pair also uses its independent output head and F16 vision down projections.
 The Unsloth Qwen3 GGUF cases preserve the distinct tensor encoding patterns
@@ -113,8 +274,9 @@ The gpt-oss GGUF
 cases retain their MXFP4 expert banks while varying the attention, vocabulary
 and output encodings. Unsloth's gpt-oss exports use the published post-attention
 norm alias. Phi-4's Unsloth GGUF exports exercise the Llama-style layout and
-independently stored output matrix. The
-Unsloth LFM2-350M and LFM2-8B-A1B fixtures retain every distinct layer encoding
+independently stored output matrix. The adapter restores rotary pair order
+and fuses the split projections for Transformers’ Phi-4 model.
+The Unsloth LFM2-350M and LFM2-8B-A1B fixtures retain every distinct layer encoding
 mix in each pinned file. The routed LFM2 cases decode the split gate and up
 banks before fusion and retain the published down-bank encoding. The LFM2 MoE
 MLX cases exercise grouped affine experts, an explicitly packed 8-bit router
@@ -136,8 +298,11 @@ ratio-four sparse selection path. The Flash 2-bit DQ case compares its mixed
 gate/up group widths against a checkpoint with the same codes and pre-expanded
 scales and biases. The SafeTensors cases also compare
 controlled MTP or DSpark generation with greedy target generation and require
-nonempty draft proposals. LFM3 NVFP4 retains its separate FFN weight
-multipliers.
+nonempty draft proposals. The six MLX publications tagged `prediction-metadata`
+declare prediction settings without storing the prediction weights in the
+published target index. Their required comparison covers the target.
+LFM3 NVFP4 retains its separate FFN weight multipliers.
+
 The categorical workload compares text and audio decision logits over ordered
 frames, including delay-aligned audio. PersonaPlex uses the same BF16 artifact
 for resident and host-layerwise execution, with generated voice conditioning
@@ -145,7 +310,9 @@ codes and a text prompt. The Llama 3.2 GGUF cases include the published
 per-pair rotary divisor tensor. The multimodal workload checks image, video,
 and audio position accounting and compares controlled and uninterrupted greedy
 generation. Gemma 4 E2B and E4B exercise their SafeTensors vision and audio
-towers and the ordered-embedding assistants. The E2B cases also exercise GGUF
+towers and the ordered-embedding assistants. Google's SafeTensors cases
+store channel-first audio convolutions and the output projection bias.
+MLX Community uses channel-last kernels. The E2B cases also exercise GGUF
 projectors. The 31B and 26B-A4B cases exercise vision, tied K/V in global attention,
 and assistant proposals against the targets' local attention histories.
 The 26B-A4B fixtures use the publisher's fused expert tensor names.
@@ -156,8 +323,8 @@ The ggml-org BF16, Q4_0 and Q8_0 cases cover the E2B, E4B, 12B, 26B-A4B and
 31B text backbones. The community Q4_0 files use Q8_0 token embeddings.
 The BF16 and Q8_0 text cases also represent the base releases that share the
 same tensor catalogs and architecture metadata.
-The BF16, F16, F32 and Q8_0 tower projector cases cover image generation on
-E2B, E4B, 26B-A4B and 31B, with PCM on E2B and E4B. The F16 files also
+The BF16, F16, F32 and Q8_0 tower projector cases cover image and video
+generation on E2B, E4B, 26B-A4B and 31B, with PCM on E2B and E4B. The F16 files also
 store the patch input weights in F16. Published projection admission gets
 clipping and standardization from the tensor catalog when flags are absent.
 The audio tower reads its intermediate output width from its own projection
@@ -165,16 +332,18 @@ matrix before projecting to the separate decoder width.
 The five 12B unified GGUF cases load the official QAT, ggml-org and Unsloth
 projectors with BF16, Q8_0, F16 and F32 projection weights. They apply three
 learned LayerNorm stages to raw RGB patches and project zero-padded 640-sample
-waveform frames without an encoder tower. Each case checks image and PCM
-position counts and compares controlled and uninterrupted greedy generation.
+waveform frames without an encoder tower. Each case checks image, video
+and PCM position counts and compares controlled and uninterrupted greedy generation.
 The official 12B BF16 SafeTensors case uses interleaved RGB patches and the
 position-major embedding table. It exercises the published affine patch
 normalizations and raw PCM projection through the same facade.
 The Unsloth text cases sample layer patterns and tensor encodings from the
 pinned GGUF headers. Each compact checkpoint represents the sampled attention
 schedule, shared KV ownership, and precision of the published tensor slots,
-including the mixed MXFP4 routed bank and split BF16 checkpoints. The runner
-compares cached decode with full-prefix execution on those encoded weights.
+including the mixed MXFP4 routed bank and split BF16 checkpoints. The compact
+schedule ends with a full-attention layer as required by the publisher. A
+sampled layer moves together with its complete tensor encoding pattern.
+The runner compares cached decode with full-prefix execution on those encoded weights.
 Both paths use Candle CPU's row-wise reductions. Local attention reduces the
 same visible key ranges, so the comparison exercises cache behavior with fixed
 activation quantization arithmetic.
@@ -230,6 +399,11 @@ and one full-attention block, and verify proposals against the target. The test
 compares committed token IDs and finish reasons with target-only generation.
 Inkling-Small exercises its hMLP and dMel projectors with the released
 decoder width, a compact text stack, and generated image and PCM inputs.
+The official BF16 and NVFP4 media fixtures include a compact prediction
+depth with the dense, interleaved layout of the first published MTP layer.
+Both cases compare target, draft and cached draft scores. The MLX MXFP4
+index contains no prediction tensors despite the depth in its configuration.
+The vision policies for Inkling-Small and Inkling-2 Mini accept still images.
 The Unsloth quantized GGUF cases use the F16 projector and compare cached
 decoding after loading split experts. Their compact layouts sample the published
 combinations of expert gate, up and down projections and attention encodings.
@@ -243,6 +417,12 @@ the identity expert corrections. It compares cached and full-prefix text
 decoding and checks controlled image and PCM generation.
 Inkling-2 Mini exercises the looped GGUF target with its image projector and
 the BF16 DSpark assistant with both SafeTensors and IQ4_NL GGUF targets.
+For the mixed GGUF and SafeTensors pair the draft uses the BF16 readout
+indexed alongside `mtp.safetensors`. The GGUF target supplies its hidden
+states, token embeddings and the anchor. Its vocabulary projection scores
+the target rows.
+Every Inkling-2 target, including the draft and readout cases, exercises
+its own image projector with a full prefill and cached decode comparison.
 The shared BF16 draft from three MLX publications exercises the four-target-tap
 DSpark layout, including draft queries wider than the target hidden state.
 The generated draft verifies proposals against a generated SafeTensors target.
@@ -263,17 +443,17 @@ The four Unsloth GGUF DSpark companions run through external drafting against
 the generated GGUF target. The legacy layout shares the target vocabulary
 projection. Mainline reads its own Markov correction, per-layer context
 coefficients, position-specific mask rows, and anchor normalization gain.
-The NVFP4 GGUF case compares cached decoding with full-prefix execution on a
-generated reference with the per-expert multipliers folded into dense weights.
+The NVFP4 GGUF case compares cached decoding with cached execution on a
+storage variant with the per-expert multipliers folded into dense weights.
 The ten current Unsloth Inkling-2 Mini GGUF cases sample the published tensor
 encodings in prelude, repeated core and epilogue layers, including banks that
 retain per-expert scales after requantization. They exercise the F16 projector
-with image input and compare cached scores and greedy IDs against full-prefix
+with image input and compare cached scores and greedy IDs against cached
 execution with the same encoded values and the expert scales folded into the
-generated reference. The smallest profiles also exercise Q2_0 blocks.
+alternate storage layout. The smallest profiles also exercise Q2_0 blocks.
 Ten legacy Unsloth cases use the same encoded weights with legacy logical-visit
 metadata, fused global residual query tables, and an F16 projector. They
-exercise image input and compare cached legacy decoding with full-prefix
+exercise image input and compare cached legacy decoding with cached
 mainline decoding.
 Muse Spark exercises image, video, and PCM with the BF16 checkpoint and with
 independently selected BF16 media sources paired to the NVFP4 expert-bank target.
@@ -283,10 +463,14 @@ Its twelve GGUF text cases exercise sliding and full attention, compressed
 expert routing, and the publishers' mixtures of tensor encodings.
 The three combined GGUF projectors exercise image patches and mono waveform
 inputs in BF16, F16, and Q8_0, with controlled and uninterrupted generation.
+Both Muse families use a still-image input policy for their GGUF projectors.
+The SafeTensors vision paths also accept video.
 The four MLX Muse Spark cases load fused text QKVG and vision QKV, recover
 the projection row order, and use stored residual coefficients. They exercise
 BF16 and affine attention and the published affine and NVFP4 expert-bank
 combinations with image, video, and cached text generation.
+The Muse Glimmer BF16 SafeTensors case exercises its vision tower, adapter
+and projection on image and video inputs alongside cached text generation.
 Muse Glimmer's 18 GGUF text cases cover the ggml-org and Unsloth encoding
 mixtures and both representations of the sliding-attention schedule. Five
 GGUF projector cases compare controlled and uninterrupted image generation.
@@ -297,7 +481,7 @@ mixed affine widths and the separate BF16 OptiQ vision shard.
 The diffusion workload compares controlled and uninterrupted
 generation across two blocks, including the official DiffusionGemma vision
 tower and the five Unsloth GGUF text layouts. DiffusionGemma's generated MLX
-cases run both text and image prompts through the shared diffusion stack.
+cases run text, image and two-frame video probes through the shared diffusion stack.
 They retain the published fused gate/up expert banks and per-module
 affine, MXFP4, MXFP8, and block-only NVFP4 encodings. The OptiQ case loads the
 BF16 vision shard declared by the publishing manifest outside the text index.
@@ -330,6 +514,9 @@ and 8-bit tables, cover both MLX tensor namespaces, and compare cached decoding
 with a dense table containing the same values. They also load the published
 channels-last depthwise kernels and `vision_tower` patch kernel, and compare
 image and video generation with a generated canonical-layout artifact.
+Each lexical fixture exercises the generated decoder's own MTP layer.
+The lexical release determines the table layout. Only the complete MLX
+fixtures use its inventory to select the presence of a prediction tail.
 Six packed Flash Next MLX cases exercise vocabulary lookup, routed affine
 expert banks, shared projections, the recurrent and sparse attention stack,
 and bounded lexical rows. OptiQ loads its indexed vision sidecar. The three
@@ -390,7 +577,9 @@ vision convolution layouts with image and video prompts.
 The five official LFM3 Audio GGUF cases open sparse generated backbones and
 projectors at released geometry through the realtime facade. They consume
 chunked PCM and check finite, nonzero output through the speech encoder, depth
-decoder and LiquidCodec. The F16 case also compares translation and LiveASR
+decoder and LiquidCodec. A direct speech request also exercises synthesis
+when the response turn produces only text. The generated decoder supplies
+all ordinary speech codebook rows and the end marker. The F16 case also compares translation and LiveASR
 outputs across PCM chunk boundaries, including the final transcription drain.
 The five official LFM3 Omni GGUF cases load the combined projector and produce
 spoken PCM from one turn with image, video and audio. The runner schedules each
@@ -398,8 +587,9 @@ released-geometry case by itself and runs compact cases in parallel.
 
 VoiceChat admission cases generate complete SafeTensors headers for the official
 F32 and MLX-community affine Q4 and Q8 layouts and build component plans from
-sparse local artifacts. The coupled execution cases use compact learned weights
-at the published cadence. The affine cases bind packed Mamba and attention
+sparse local artifacts. Each also executes the entire set of component
+comparisons, including the frontend and codec encoder. The coupled
+execution cases use compact learned weights at the published cadence. The affine cases bind packed Mamba and attention
 projections and the function head from generated SafeTensors. The cases prefill
 the Nemotron-H and speech states, advance both from generated PCM through the
 shared realtime executor, and drain the waveform codec. Changing input chunk
@@ -417,7 +607,11 @@ fixtures use the admitted
 complete and component schemas and exercise the same facade driver. The GGUF
 cases cite the official VoiceChat source geometry in the catalog. Their physical
 layouts follow the [retained conversion metadata](../oi-kit-inference-architectures/tests/fixtures/voicechat/provenance.json).
-Publisher acceptance uses the independent references above.
+The split tables preserve the character IDs of every generated subword and
+the NeMo tokenizer flags. Runtime control tokens use the speech overrides.
+The publisher checks the stored tables against the generated vocabulary and
+base-model token definitions. It reads the stored control codes and silence
+tokens for all 31 codebooks, including those in the split speech component.
 
 [The dependency map](generated_checkpoints/dependencies.json) maps reviewed
 paths to case tags or explicitly selects the full catalog for shared changes.
@@ -456,18 +650,33 @@ Use `--full` with `--base` or `--previous` to check removals while running every
 case. Without a baseline the planner validates the current catalog and
 dependency map and skips the removal check.
 
-Run from the root of the candidate checkout after committing catalog and dependency
-map changes. The planner reads both files from the candidate commit. Select a PR scope with
-`--base origin/main` in place of `--full`.
+Run from the root of the checkout. By default the planner and runner read the
+catalog and dependency map at HEAD. Select a PR scope with `--base origin/main`
+in place of `--full`. To include local edits in a full run, add `--worktree` to
+both the planning and running commands.
 
 ```sh
 scores=$(mktemp -d)
+python3.12 -m venv "$scores/reference"
+. "$scores/reference/bin/activate"
+bash validation/generated_checkpoints/setup.sh
 python3 validation/generated_checkpoints/plan.py --full --output "$scores/plan.json"
 cargo build --locked --profile conformance -p oi-kit-inference \
-  --no-default-features --features candle,image,audio --example generated_checkpoint
+  --no-default-features --features candle,image,audio,tensor-capture --example generated_checkpoint
+status=0
 python3 validation/generated_checkpoints/run.py --plan "$scores/plan.json" \
-  --executable target/conformance/examples/generated_checkpoint --results "$scores/results"
+  --executable target/conformance/examples/generated_checkpoint --results "$scores/results" || status=$?
+python3 validation/generated_checkpoints/report.py "$scores/results/results.json"
+python3 validation/generated_checkpoints/report.py "$scores/results/results.json" --tsv > "$scores/inventory.tsv"
+python3 validation/generated_checkpoints/report.py "$scores/results/results.json" --components > "$scores/components.tsv"
+test "$status" -eq 0
 ```
+
+CI uses Python 3.12. Setup downloads the pinned CPU packages and
+hash-checked publisher modules into the virtual environment. The reference
+checks package versions before model execution. Case execution uses local files. When running the
+example directly, set `OI_REFERENCE_PYTHON` to the environment's Python
+executable or activate the environment first.
 
 The runner repeats selection at HEAD and checks the entire plan, including
 inventory, selected IDs and case metadata. Regenerate the plan if a comparison
@@ -477,14 +686,23 @@ invalidates earlier results before preflight and publishes the completed report
 atomically. CI checks the invocation ID, plan digest and placement before
 summarizing it.
 
-The runner uses one executable with bounded parallel case processes. It keeps
-both representations in a case-local scratch directory and writes a log and
-result for each case. Exclusive cases allow 900 seconds by default, including
-full-geometry tensor preparation. Backend and device selection apply to the
-entire plan. The runner defaults MLX to full FP32 precision for operations
+The runner defaults to two concurrent native cases. Set `--jobs` according to
+available CPU and memory. Each worker uses one CPU thread for the reference,
+amortizes imports over at most sixteen compact cases and constructs a new
+publisher model and cache for every input. `--fresh-references` isolates
+every probe in its own interpreter. The runner uses case-local scratch
+directories and records a log for each case. Exclusive cases run alone in
+fresh interpreters and allow 900 seconds by default, including
+full-geometry tensor preparation. Large sparse LFM3 Audio and Omni backbones
+decode the complete GGUF payload in bounded chunks. Between operations, the
+reference retains nonzero rows and restores each matrix in dense FP32 for the
+publisher module. VoiceChat reads only the needed component or layer from
+each shard and streams the full Nemotron-H backbone one block at a time.
+Backend and device selection apply to the entire plan. The runner defaults
+MLX to full FP32 precision for operations
 that would otherwise use TF32.
 Use `--backend mlx --device metal:0` with an executable built with
-`--features mlx,metal,image,audio`. MLX CPU uses `--device cpu:0`. MLX CUDA
+`--features mlx,metal,image,audio,tensor-capture`. MLX CPU uses `--device cpu:0`. MLX CUDA
 uses the `cuda` feature in place of `metal` and `--device cuda:0`.
 For Candle accelerators, build with `candle-metal` or `candle-cuda`
 and select the corresponding device.
@@ -500,13 +718,14 @@ catalog on both backends when its Linux GPU input is selected.
 Each catalog case names a distinct recipe. The executable checks the planned
 family, format, quantization, workload, Ring eligibility and cross-format
 `gguf-target` dependency against its dispatch even on ordinary runs.
-Admission-only recipes cannot certify execution.
+The admission workload checks the full component set for numerical parity.
+It records admission separately from end-to-end session execution.
 
 Generated-checkpoint CI runs every selected case on a single device.
 The `ring-loopback` tag marks cases that also support an optional local
 two-rank run. These include three Flash Next DFlash2 GGUF cases and six
 VoiceChat facade cases. To run them, build the example with
-`--features mlx,distributed,image,audio` and pass
+`--features mlx,distributed,image,audio,tensor-capture` and pass
 `--backend mlx --device cpu:0 --ring-loopback` to `run.py`.
 After the ordinary cases, the runner executes the selected tagged cases
 serially on two local processes and reports them in `ring_cases`.

@@ -84,6 +84,8 @@ impl CandleNeuralBackend {
             .union(NeuralOperatorCapabilities::MASKED_SCATTER)
             .union(NeuralOperatorCapabilities::MASKED_OUTPUT_PROJECTION)
             .union(NeuralOperatorCapabilities::SIGMOID)
+            .union(NeuralOperatorCapabilities::LOG1P)
+            .union(NeuralOperatorCapabilities::ROUND_TO_I32)
             .union(NeuralOperatorCapabilities::EXP)
             .union(NeuralOperatorCapabilities::OUTPUT_GATED_GROUP_RMS_NORM)
             .union(NeuralOperatorCapabilities::RMS_NORM_WITHOUT_WEIGHT)

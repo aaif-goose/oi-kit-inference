@@ -25,29 +25,31 @@ pub(super) fn mini(root: &Path) -> Result<Fixture> {
     mini_with_draft(root, None)
 }
 
+fn compare_dspark(target: &Fixture, draft: &Path) -> Result<()> {
+    #[cfg(feature = "image")]
+    super::multimodal::compare_media(&target.checkpoint, target.family, false)?;
+    super::speculative::compare_assistant(&target.checkpoint, draft)
+}
+
 pub(super) fn mini_dspark(root: &Path, converted_target: Option<&Path>) -> Result<()> {
     let official = mini_with_draft(root, Some(DsparkLayout::Official))?;
-    super::speculative::compare_assistant(
-        converted_target.unwrap_or(&official.checkpoint),
-        &official.checkpoint.join("mtp.safetensors"),
-    )
+    let draft = official.checkpoint.join("mtp.safetensors");
+    match converted_target {
+        // The ordinary GGUF target case runs its own projector probe.
+        Some(target) => super::speculative::compare_assistant(target, &draft),
+        None => compare_dspark(&official, &draft),
+    }
 }
 
 pub(super) fn mini_dspark_mlx_sidecar(root: &Path) -> Result<()> {
     let fixture = mini_with_draft(root, Some(DsparkLayout::MlxSidecar))?;
-    super::speculative::compare_assistant(
-        &fixture.checkpoint,
-        &fixture.checkpoint.join("mtp.safetensors"),
-    )
+    compare_dspark(&fixture, &fixture.checkpoint.join("mtp.safetensors"))
 }
 
 pub(super) fn mini_dspark_mlx_packed_readout(root: &Path, bits: i32) -> Result<()> {
     let target = mini_gguf(root, Encoding::GgufBf16, GgmlType::F16)?;
     let assistant = mini_with_draft(root, Some(DsparkLayout::MlxPackedReadout(bits)))?;
-    super::speculative::compare_assistant(
-        &target.checkpoint,
-        &assistant.checkpoint.join("mtp.safetensors"),
-    )
+    compare_dspark(&target, &assistant.checkpoint.join("mtp.safetensors"))
 }
 
 pub(super) fn mini_dspark_mlx_packed_vocabulary(
@@ -68,10 +70,7 @@ pub(super) fn mini_dspark_mlx_packed_vocabulary(
             },
         }),
     )?;
-    super::speculative::compare_assistant(
-        &fixture.checkpoint,
-        &fixture.checkpoint.join("mtp.safetensors"),
-    )
+    compare_dspark(&fixture, &fixture.checkpoint.join("mtp.safetensors"))
 }
 
 #[derive(Clone, Copy)]
@@ -82,12 +81,7 @@ pub(super) enum MlxLayout {
 
 pub(super) fn mini_dspark_mlx_target(root: &Path, layout: MlxLayout) -> Result<()> {
     let fixture = mini_with_draft(root, Some(DsparkLayout::MlxTarget(layout)))?;
-    #[cfg(feature = "image")]
-    super::multimodal::compare_media(&fixture.checkpoint, fixture.family, false)?;
-    super::speculative::compare_assistant(
-        &fixture.checkpoint,
-        &fixture.checkpoint.join("mtp.safetensors"),
-    )?;
+    compare_dspark(&fixture, &fixture.checkpoint.join("mtp.safetensors"))?;
     super::causal(fixture)
 }
 
@@ -271,7 +265,7 @@ pub(super) fn mini_dspark_gguf(root: &Path, encoding: GgmlType, mainline: bool) 
         GgufTypeConstraint::Exact(dtype) => dtype,
         _ => unreachable!("fixture physical type"),
     })?;
-    super::speculative::compare_assistant(&target.checkpoint, &draft)
+    compare_dspark(&target, &draft)
 }
 
 fn pack_vocabulary(
@@ -350,13 +344,14 @@ fn mini_with_draft(root: &Path, draft: Option<DsparkLayout>) -> Result<Fixture> 
         "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"}
     });
     if let Some(layout) = draft {
+        // The last tap is the final normalized state after all ten logical visits.
         config["mtp_config"] = json!({
             "hidden_size": 64, "num_hidden_layers": 3, "num_attention_heads": 4,
             "num_key_value_heads": 2, "head_dim": 16, "intermediate_size": 64,
             "q_bias": false, "o_bias": false, "block_size": 8, "rms_norm_eps": 1e-6,
             "rope_theta": 10000.0, "max_position_embeddings": 128,
             "local_layer_ids": [1], "sliding_window_size": 8, "markov_rank": 16,
-            "markov_head_type": "rnn_hidden", "target_layer_ids": [2, 4, 6]
+            "markov_head_type": "rnn_hidden", "target_layer_ids": [2, 4, 10]
         });
         if matches!(
             layout,
@@ -369,7 +364,7 @@ fn mini_with_draft(root: &Path, draft: Option<DsparkLayout>) -> Result<Fixture> 
             // a query projection wider than the target's hidden state.
             config["mtp_config"]["head_dim"] = 32.into();
             config["mtp_config"]["local_layer_ids"] = json!([0, 2]);
-            config["mtp_config"]["target_layer_ids"] = json!([1, 3, 5, 8]);
+            config["mtp_config"]["target_layer_ids"] = json!([1, 3, 5, 10]);
         }
     }
     let bank_names = |layers: std::ops::Range<usize>| {

@@ -7381,7 +7381,9 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
         ))
     }
 
-    /// Concatenates tensors along an axis.
+    /// Concatenates tensors along an axis. Mixed floating inputs use a common
+    /// precision that preserves each input value, including F32 when joining
+    /// BF16 embeddings with F32 features.
     fn concatenate(values: &[Self], axis: i32, context: &Self::Context) -> Result<Self, Error>;
     /// Stacks tensors along a new axis.
     fn stack(values: &[Self], axis: i32, context: &Self::Context) -> Result<Self, Error>;

@@ -14,6 +14,7 @@ const RESIDUAL_WIDTH: usize = WIDTH * 4;
 const EXPERTS: usize = 4;
 const VOCABULARY: usize = 64;
 const HEAD_WIDTH: usize = 64;
+pub(super) const SELECTOR_TOP_K: u32 = 16;
 
 #[derive(Deserialize)]
 struct Layouts {
@@ -448,9 +449,7 @@ pub(super) fn dflash2(root: &Path, encoding: GgmlType) -> Result<()> {
     #[cfg(not(all(feature = "mlx", feature = "distributed")))]
     write_dflash2(root, encoding, &assistant)?;
 
-    let (accepted, drafted) =
-        super::speculative::compare_assistant_request(&target, &assistant, None)?;
-    anyhow::ensure!(accepted < drafted, "text fixture did not reject a draft token");
+    super::speculative::compare_selector_request(&target, &assistant, None, "draft")?;
 
     let accept_root = root.join("accept");
     std::fs::create_dir_all(&accept_root)?;
@@ -460,8 +459,7 @@ pub(super) fn dflash2(root: &Path, encoding: GgmlType) -> Result<()> {
     #[cfg(not(all(feature = "mlx", feature = "distributed")))]
     generate()?;
     let target = accept_root.join("flash-next-00001-of-00002.gguf");
-    let (accepted, _) = super::speculative::compare_assistant_request(&target, &assistant, None)?;
-    anyhow::ensure!(accepted > 0, "text fixture did not commit a draft token");
+    super::speculative::compare_selector_request(&target, &assistant, None, "draft-accept")?;
     #[cfg(feature = "image")]
     if encoding == GgmlType::Q8_0 {
         let media_root = root.join("vision");
@@ -479,12 +477,20 @@ pub(super) fn dflash2(root: &Path, encoding: GgmlType) -> Result<()> {
         #[cfg(not(all(feature = "mlx", feature = "distributed")))]
         generate()?;
         let target = media_root.join("flash-next-00001-of-00002.gguf");
-        let mut requests = super::multimodal::vision_inputs(8, true)?.into_iter();
-        let image = requests.next().context("missing Flash Next image fixture")?;
-        let (accepted, drafted) =
-            super::speculative::compare_assistant_request(&target, &assistant, Some(&image))?;
         if crate::selected_ring_rank().is_none() {
-            anyhow::ensure!(accepted < drafted, "image fixture did not reject a draft token");
+            super::multimodal::compare_media(&target, "qwen4_exp", true)?;
+        }
+        let mut requests = super::multimodal::vision_inputs(8, true)?.into_iter();
+        let image = requests
+            .next()
+            .context("missing Flash Next image fixture")?;
+        super::speculative::compare_selector_request(
+            &target,
+            &assistant,
+            Some(&image),
+            "draft-image",
+        )?;
+        if crate::selected_ring_rank().is_none() {
             let accept_root = root.join("accept-image");
             std::fs::create_dir_all(&accept_root)?;
             let fixture = write_dflash_accepting_target(&accept_root)?;
@@ -493,15 +499,20 @@ pub(super) fn dflash2(root: &Path, encoding: GgmlType) -> Result<()> {
                 accept_root.join("chat_template.jinja"),
                 "{{ messages[0].content }}",
             )?;
-            let (accepted, _) = super::speculative::compare_assistant_request(
+            super::speculative::compare_selector_request(
                 &fixture.checkpoint,
                 &assistant,
                 Some(&image),
+                "draft-image-accept",
             )?;
-            anyhow::ensure!(accepted > 0, "image fixture did not commit a draft token");
         }
         for media in requests {
-            super::speculative::compare_assistant_request(&target, &assistant, Some(&media))?;
+            super::speculative::compare_selector_request(
+                &target,
+                &assistant,
+                Some(&media),
+                "draft-video",
+            )?;
         }
     }
     Ok(())
@@ -573,7 +584,7 @@ fn write_dflash2(root: &Path, encoding: GgmlType, assistant: &Path) -> Result<()
         ("conv_kernel_size", 2),
         ("conv_group_size", 16),
         ("selector_rank", 32),
-        ("selector_top_k", 16),
+        ("selector_top_k", SELECTOR_TOP_K),
     ] {
         metadata.insert(format!("dflash.{field}"), V::Uint32(value));
     }

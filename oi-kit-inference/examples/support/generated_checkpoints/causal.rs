@@ -91,7 +91,12 @@ fn weights(width: usize, tied: bool, qkv_bias: bool, qk_norm: bool) -> Vec<Weigh
     weights
 }
 
-pub(super) fn dense_values(name: &str, shape: &[usize], width: usize, tensor_index: usize) -> Vec<f32> {
+pub(super) fn dense_values(
+    name: &str,
+    shape: &[usize],
+    width: usize,
+    tensor_index: usize,
+) -> Vec<f32> {
     iter_dense_values(name, shape, width, tensor_index).collect()
 }
 
@@ -1096,7 +1101,6 @@ pub(super) fn lfm3_text_config(width: usize) -> serde_json::Value {
 }
 
 #[cfg(feature = "image")]
-
 pub(super) fn lfm3_projector_gguf(
     path: &Path,
     config: &serde_json::Value,
@@ -1197,7 +1201,12 @@ pub(super) fn lfm3_projector_gguf(
     Ok(())
 }
 
-fn q4_zero_block(block: &[f32], index: usize, packed: &mut Vec<u8>, dense: &mut Vec<u8>) {
+pub(super) fn q4_zero_block(
+    block: &[f32],
+    index: usize,
+    packed: &mut Vec<u8>,
+    dense: &mut Vec<u8>,
+) {
     let scale = f16::from_f32((1 + index % 3) as f32 / 96.0);
     let mut codes = [0; 16];
     for (offset, &value) in block.iter().enumerate() {
@@ -1589,6 +1598,7 @@ fn gemma4_publisher_gguf_layers(
     let mut metadata = gemma4_gguf_metadata(VOCAB, "gemma4", file_type);
     for (role, id) in [
         ("image", 60),
+        ("video", 56),
         ("boi", 61),
         ("eoi", 62),
         ("audio", 57),
@@ -1600,7 +1610,7 @@ fn gemma4_publisher_gguf_layers(
     for (key, value) in [
         ("vocab_size", VOCAB as u32),
         ("block_count", layers),
-        ("context_length", 128),
+        ("context_length", 160),
         ("embedding_length", 256),
         (
             "embedding_length_per_layer_input",
@@ -1696,6 +1706,7 @@ fn gemma4_gguf_with_vocabulary(root: &Path, encoding: Encoding, vocab: usize) ->
     let mut metadata = gemma4_gguf_metadata(vocab, "gemma4", file_type);
     for (role, id) in [
         ("image", 60),
+        ("video", 56),
         ("boi", 61),
         ("eoi", 62),
         ("audio", 57),
@@ -1717,7 +1728,7 @@ fn gemma4_gguf_with_vocabulary(root: &Path, encoding: Encoding, vocab: usize) ->
     for (name, value) in [
         ("vocab_size", vocab as u32),
         ("block_count", 4),
-        ("context_length", 128),
+        ("context_length", 160),
         ("embedding_length", width),
         ("embedding_length_per_layer_input", 32),
         ("feed_forward_length", 2 * width),
@@ -2038,7 +2049,7 @@ pub(super) fn gemma4_unified_projector(
     super::multimodal::compare_media_positions(
         &text.checkpoint,
         "gemma4",
-        false,
+        true,
         true,
         Default::default(),
         Some(7),
@@ -2103,7 +2114,7 @@ fn gemma4_projector_for(
             ),
             (
                 "clip.audio.subsampling_conv_channels".into(),
-                V::Array(MetadataArray::Int32([8, 8].into())),
+                V::Array(MetadataArray::Int32([128, 8].into())),
             ),
             (
                 "clip.audio.attention.invalid_logits_value".into(),
@@ -2161,7 +2172,7 @@ fn gemma4_projector_for(
     super::multimodal::compare_media_parts(
         &text.checkpoint,
         "gemma4",
-        false,
+        true,
         audio,
         Default::default(),
     )
@@ -3026,4 +3037,39 @@ fn iq_fixture_bytes(dtype: GgmlType, elements: usize, salt: usize) -> Result<Vec
         }
     }
     Ok(output)
+}
+
+/// Decode a generated GGUF tensor for a native parameter view.
+pub(super) fn decode_gguf_tensor(
+    materializer: &mut oi_kit_inference_gguf::TensorMaterializer,
+    name: &str,
+) -> Result<Vec<f32>> {
+    use oi_kit_inference_gguf::{BlockDecoder, Endian, GgmlType};
+
+    let payload = materializer.raw_tensor(name)?;
+    let bytes = payload.data();
+    let endian = payload.endian();
+    let dtype = payload.descriptor().ggml_type;
+    Ok(match (dtype, endian) {
+        (GgmlType::F32, Endian::Little) => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect(),
+        (GgmlType::Bf16, Endian::Little) => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(|word| half::bf16::from_le_bytes(word).to_f32())
+            .collect(),
+        _ => {
+            let decoder = BlockDecoder::new(dtype, endian)?;
+            let mut values = vec![0.0; decoder.output_len(bytes.len())?];
+            decoder.decode_into(bytes, &mut values)?;
+            values
+        }
+    })
 }

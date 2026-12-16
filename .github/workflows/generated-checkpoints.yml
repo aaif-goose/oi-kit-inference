@@ -24,8 +24,8 @@ jobs:
       matrix:
         placement: ${{ fromJSON(inputs.placement == 'candle-metal' && '["candle-metal"]' || inputs.placement == 'mlx-metal' && '["mlx-metal"]' || '["candle-cpu","mlx-cpu","candle-metal","mlx-metal"]') }}
     runs-on: ${{ endsWith(matrix.placement, '-metal') && (vars.GENERATED_CHECKPOINT_METAL_RUNNER || 'macos-26-xlarge') || (vars.GENERATED_CHECKPOINT_CPU_RUNNER || 'ubuntu-22.04') }}
-    # MLX CPU includes full-geometry audio fixtures.
-    timeout-minutes: ${{ endsWith(matrix.placement, '-metal') && 120 || matrix.placement == 'mlx-cpu' && 90 || 60 }}
+    # Each placement includes independent CPU inference and full-geometry audio.
+    timeout-minutes: 240
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -122,12 +122,19 @@ jobs:
             mlx-metal) features=mlx,metal,accelerate ;;
             *) exit 1 ;;
           esac
-          cargo build --locked --profile conformance -p oi-kit-inference --no-default-features --features "$features,image,audio" --example generated_checkpoint
+          cargo build --locked --profile conformance -p oi-kit-inference --no-default-features --features "$features,image,audio,tensor-capture" --example generated_checkpoint
       - uses: ./.github/actions/save-native-cache
         if: steps.plan.outputs.count != '0' && startsWith(matrix.placement, 'mlx-')
         with:
           key: ${{ steps.cache.outputs.native-key }}
           hit: ${{ steps.cache.outputs.native-hit }}
+      - name: Install CPU publisher references
+        if: steps.plan.outputs.count != '0'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/generated-reference"
+          source "$RUNNER_TEMP/generated-reference/bin/activate"
+          bash validation/generated_checkpoints/setup.sh
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
       - name: Run planned cases
         id: run_cases
         run: |
@@ -150,11 +157,9 @@ jobs:
             jq -e '.run_id == env.RUN_ID and .plan_sha256 == env.PLAN_SHA256 and
                    .execution == {backend: env.BACKEND, device: env.DEVICE} and
                    .mode != "subset"' "$results" > /dev/null
-            jq -r '"Generated cases passed: \([.cases[] | select(.passed)] | length)/\(.cases | length)" +
-              (if .missing_registry_families == null then "" else
-                "\nRegistered families without generated cases: \(.missing_registry_families | length)" +
-                "\nRegistered families without generated execution: \(.missing_execution_families | length)"
-               end) + "\nKnown generated coverage gaps: \(.coverage_gaps | length)"' "$results" >> "$GITHUB_STEP_SUMMARY"
+            python3 validation/generated_checkpoints/report.py "$results" >> "$GITHUB_STEP_SUMMARY"
+            python3 validation/generated_checkpoints/report.py "$results" --tsv > "$RESULT_DIR/inventory.tsv"
+            python3 validation/generated_checkpoints/report.py "$results" --components > "$RESULT_DIR/components.tsv"
           else
             echo 'Generated checkpoint results unavailable for this run.' >> "$GITHUB_STEP_SUMMARY"
           fi
