@@ -254,6 +254,12 @@ impl PreparedOmni {
         &self.speech
     }
 
+    /// Vision declaration and restricted projector bindings for component execution.
+    #[cfg(feature = "audio")]
+    pub fn vision_components(&self) -> (&Declaration, &BindingSource) {
+        (&self.vision, &self.vision_weights)
+    }
+
     /// Image and video token identities from the admitted tokenizer.
     #[cfg(feature = "audio")]
     pub(in crate::lfm3) fn media_tokens(&self) -> MediaTokens {

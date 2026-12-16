@@ -1,3 +1,4 @@
+use super::backend;
 use super::fixtures::{dense_values, write_safetensors, SafeTensor};
 use anyhow::{ensure, Context, Result};
 use half::bf16;
@@ -7,7 +8,6 @@ use oi_kit_inference::api::realtime::{
     RealtimeSampling, RealtimeSession, RequestId, SchedulerLimits,
 };
 use oi_kit_inference_architectures::moshi::{parameter_contract, safetensors_plan, MoshiConfig};
-use super::backend;
 use oi_kit_inference_checkpoint::StoredDtype;
 use oi_kit_inference_evaluation::compare_checkpoint_logit_rows;
 use oi_kit_inference_runtime::{NormalizedLoadRequest, WeightResidency};
@@ -41,7 +41,7 @@ fn frames(
     root: &Path,
     personaplex: bool,
     residency: WeightResidency,
-) -> Result<Vec<RealtimeOutputFrame>> {
+) -> Result<(Vec<RealtimeOutputFrame>, Vec<Vec<i32>>)> {
     let model = open(root, residency)?;
     let mut session = model.start(
         RequestId::new(1),
@@ -79,6 +79,10 @@ fn frames(
                 .collect(),
         )
     };
+    let user_audio = inputs
+        .iter()
+        .map(|frame| frame.input_audio_tokens().to_vec())
+        .collect();
     let mut emitted = Vec::new();
     let mut previous_audio = None;
     for (index, input) in inputs.into_iter().enumerate() {
@@ -105,7 +109,10 @@ fn frames(
                 ensure!(id == work, "realtime work committed out of order");
                 break output?;
             }
-            ensure!(Instant::now() < deadline, "realtime frame {index} did not complete");
+            ensure!(
+                Instant::now() < deadline,
+                "realtime frame {index} did not complete"
+            );
             thread::sleep(Duration::from_millis(1));
         };
         if personaplex && index == 0 {
@@ -149,7 +156,7 @@ fn frames(
         emitted.push(frame);
     }
     session.finish()?;
-    Ok(emitted)
+    Ok((emitted, user_audio))
 }
 
 pub(super) fn moshi(root: &Path, personaplex: bool) -> Result<()> {
@@ -217,50 +224,78 @@ pub(super) fn moshi(root: &Path, personaplex: bool) -> Result<()> {
         write_safetensors(directory, &config_value, 1, false, &tensors)?;
     }
 
-    let depth = if personaplex { 16 } else { 1 };
-    let observed = frames(&source, personaplex, WeightResidency::fully_resident())?;
-    let reference = if personaplex {
-        frames(
-            &source,
-            true,
-            WeightResidency::layerwise_host(Default::default()),
-        )?
-    } else {
-        frames(&dense, false, WeightResidency::fully_resident())?
-    };
-    ensure!(
-        !observed.is_empty() && observed.len() == reference.len(),
-        "categorical frame counts differ"
-    );
-    for (index, (actual, expected)) in observed.iter().zip(&reference).enumerate() {
-        ensure!(
-            actual.text_tokens() == expected.text_tokens()
-                && actual.decision_audio_tokens() == expected.decision_audio_tokens()
-                && actual.sampled_audio_tokens() == expected.sampled_audio_tokens()
-                && actual.output_audio_tokens() == expected.output_audio_tokens(),
-            "delay-aligned audio differs at frame {index}"
-        );
-        ensure!(
-            actual.diagnostics().len() == depth + 1 && expected.diagnostics().len() == depth + 1,
-            "expected text and depth decisions"
-        );
-        for (one, other) in actual.diagnostics().iter().zip(expected.diagnostics()) {
-            ensure!(
-                one.prediction() == other.prediction() && one.shape() == other.shape(),
-                "decision geometry differs"
-            );
-            let report = compare_checkpoint_logit_rows(
-                one.logits().to_vec(),
-                other.logits().to_vec(),
-                1,
-                one.logits().len(),
-            )?;
-            ensure!(
-                report.passed,
-                "realtime parity failed at frame {index}: {report:?}"
-            );
+    let depth = config.frame_schedule().depth_audio_codebooks();
+    let generated = config.frame_schedule().generated_audio_codebooks();
+    let (observed, user_audio) = frames(&source, personaplex, WeightResidency::fully_resident())?;
+    super::check("publisher_fp32", "categorical", || {
+        let rows = observed
+            .iter()
+            .flat_map(|frame| frame.diagnostics().iter().map(|d| d.logits().to_vec()))
+            .collect::<Vec<_>>();
+        let mut decisions = Vec::new();
+        for frame in &observed {
+            decisions.extend_from_slice(frame.text_tokens());
+            decisions.extend_from_slice(&frame.decision_audio_tokens()[..generated]);
         }
-    }
+        super::publisher_request(
+            &source,
+            "moshi",
+            "categorical",
+            &rows,
+            serde_json::json!({"user_audio":user_audio, "continuation":decisions}),
+        )
+    });
+    let check = if personaplex {
+        "residency_conformance"
+    } else {
+        "storage_equivalence"
+    };
+    super::check(check, "categorical", || {
+        let (reference, _) = if personaplex {
+            frames(
+                &source,
+                true,
+                WeightResidency::layerwise_host(Default::default()),
+            )?
+        } else {
+            frames(&dense, false, WeightResidency::fully_resident())?
+        };
+        ensure!(
+            !observed.is_empty() && observed.len() == reference.len(),
+            "categorical frame counts differ"
+        );
+        for (index, (actual, expected)) in observed.iter().zip(&reference).enumerate() {
+            ensure!(
+                actual.text_tokens() == expected.text_tokens()
+                    && actual.decision_audio_tokens() == expected.decision_audio_tokens()
+                    && actual.sampled_audio_tokens() == expected.sampled_audio_tokens()
+                    && actual.output_audio_tokens() == expected.output_audio_tokens(),
+                "delay-aligned audio differs at frame {index}"
+            );
+            ensure!(
+                actual.diagnostics().len() == depth + 1
+                    && expected.diagnostics().len() == depth + 1,
+                "expected text and depth decisions"
+            );
+            for (one, other) in actual.diagnostics().iter().zip(expected.diagnostics()) {
+                ensure!(
+                    one.prediction() == other.prediction() && one.shape() == other.shape(),
+                    "decision geometry differs"
+                );
+                let report = compare_checkpoint_logit_rows(
+                    one.logits().to_vec(),
+                    other.logits().to_vec(),
+                    1,
+                    one.logits().len(),
+                )?;
+                ensure!(
+                    report.passed,
+                    "realtime parity failed at frame {index}: {report:?}"
+                );
+            }
+        }
+        Ok(())
+    });
     println!("compared {} categorical frames", observed.len());
     Ok(())
 }

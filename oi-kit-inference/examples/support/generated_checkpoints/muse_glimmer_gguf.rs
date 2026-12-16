@@ -142,12 +142,13 @@ pub(super) fn text(root: &Path, recipe: &str, minimum_layers: usize) -> Result<F
     } else {
         (root.join("muse-glimmer.gguf"), None)
     };
-    fixtures::write_schema_gguf_shards(
+    fixtures::write_schema_gguf_with_values(
         &checkpoint,
         second.as_deref(),
         &metadata,
         &plan,
         |tensor| GgmlType::from_code(encodings[&tensor.key]),
+        super::muse_gguf::publisher_coefficients,
     )?;
     Ok(Fixture {
         reference_checkpoint: checkpoint.clone(),

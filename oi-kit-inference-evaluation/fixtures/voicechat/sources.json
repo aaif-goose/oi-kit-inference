@@ -31,6 +31,12 @@
     "nemo/collections/speechlm2/parts/fusion.py": "fc8ed0fcd0c31364df93e6bda37bda4d6fea320fc124b044c2ffd97adbe8ea37",
     "nemo/collections/speechlm2/models/duplex_stt_model.py": "415e1e01584bab96d9c059d5b0fe9162adaf19677ef43e565c3afad6e073e74b"
   },
+  "generated_components": {
+    "nemo/collections/speechlm2/modules/ear_tts_vae_codec.py": "840906c66696fb38966645e11a768229d2c53059bb2a823cb09f8f2460a810ce",
+    "nemo/collections/speechlm2/modules/perception.py": "51ae8f3009e486a8729948d37d434eba914b67a1bb08b6566babdd1434ab41a5",
+    "nemo/collections/asr/parts/utils/regularization_utils.py": "c0fb9529eeeb4ad23f0f84c8c8ea95d12c18882849b8886b47d8dd43aacd7c69",
+    "nemo/collections/asr/models/configs/asr_models_config.py": "d7dec64fcb0d645ec63a575a93fb90890cae889f70dce42f45e51d4e45c600ea"
+  },
   "community_affine8": {
     "repository": "mlx-community/NemotronLabs-VoiceChat-11B-8bit",
     "revision": "446fc83f6cde720e7fd9ad7e29d7acb3adbb8967",

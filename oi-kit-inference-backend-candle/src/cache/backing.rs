@@ -79,7 +79,7 @@ impl CandleValue {
     }
 
     pub(crate) fn concatenate(values: &[&Tensor], axis: usize) -> Result<Self> {
-        let native = Tensor::cat(values, axis)?;
+        let native = crate::tensor::concatenate_native(values, axis)?;
         if values.len() == 1 || !native.device().is_cpu() {
             return Ok(native.into());
         }

@@ -8,8 +8,8 @@ pub(super) fn exercise_deepseek_gguf_draft(
     dspark: bool,
     precision: oi_kit_inference_architectures::deepseek::checkpoint::V4GgufDraftPrecision,
 ) -> Result<()> {
+    use super::backend::{Cache, NativeTensor, Neural};
     use oi_kit_inference_architectures::deepseek::{parse_v4_config, v4};
-    use super::backend::{Cache, Neural, NativeTensor};
     use oi_kit_inference_gguf::Checkpoint;
     use oi_kit_inference_nn::Tensor;
     use oi_kit_inference_runtime::state::PoolingAttentionState;
@@ -76,9 +76,8 @@ pub(super) fn exercise_deepseek_gguf_draft(
     let definition = Arc::new(v4::component_definition(&args, None)?);
     let target_layers = args.num_hidden_layers as usize;
     let layout = v4::state_layout(&args)?.slice(target_layers..target_layers + depth)?;
-    let mut model =
-        v4::V4Kernel::<Neural>::from_definition(args.clone(), definition, &context)?;
-    bind_draft_parameters(model.static_modules_mut(), &context, |name, shape| {
+    let mut model = v4::V4Kernel::<Neural>::from_definition(args.clone(), definition, &context)?;
+    super::reference::bind_parameters(model.static_modules_mut(), &context, |name, shape| {
         if dspark && !name.starts_with("mtp.") {
             let physical = match name {
                 "embed.weight" => "token_embd.weight",
@@ -89,28 +88,41 @@ pub(super) fn exercise_deepseek_gguf_draft(
                 "hc_head_scale" => "output_hc_scale.weight",
                 other => anyhow::bail!("unexpected V4 target static {other}"),
             };
-            let values = decode_draft_tensor(&mut primary, physical)?;
+            let values = super::fixtures::decode_gguf_tensor(&mut primary, physical)?;
             return Ok(NativeTensor::from_f32_slice(&values, shape, &context)?);
         }
         let recipe = draft
             .static_recipe(&args, name)
             .map_err(anyhow::Error::msg)?;
-        Ok(super::backend::materialize_recipe(&recipe, draft.source().as_ref(), &context)?)
+        super::backend::materialize_recipe(&recipe, draft.source().as_ref(), &context)
     })?;
+    if dspark && crate::selected_ring_rank().is_none() {
+        super::check("publisher_fp32", "confidence", || {
+            confidence(
+                &base.checkpoint,
+                &args,
+                model
+                    .static_modules_mut()
+                    .dspark
+                    .as_mut()
+                    .context("missing DSpark heads")?,
+                &context,
+            )
+        });
+    }
     let mut units = (0..depth)
         .map(|local| {
             let mut unit = model.construct_unit(local + 1, 0, &context)?;
-            bind_draft_parameters(&mut unit, &context, |name, _| {
+            super::reference::bind_parameters(&mut unit, &context, |name, _| {
                 let recipe = draft
                     .unit_recipe(&args, local, name)
                     .map_err(anyhow::Error::msg)?;
-                Ok(super::backend::materialize_recipe(&recipe, draft.source().as_ref(), &context)?)
+                super::backend::materialize_recipe(&recipe, draft.source().as_ref(), &context)
             })?;
             Ok(unit)
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut caches =
-        PoolingAttentionState::<Neural, Cache>::device(layout)?;
+    let mut caches = PoolingAttentionState::<Neural, Cache>::device(layout)?;
     let mut proposals = Vec::new();
     let logits = if dspark {
         let mut units = units.into_iter().map(Box::new).collect::<Vec<_>>();
@@ -177,79 +189,76 @@ pub(super) fn exercise_deepseek_gguf_draft(
     Ok(())
 }
 
-fn bind_draft_parameters(
-    component: &mut impl oi_kit_inference_nn::Parameterized<
-        super::backend::NativeTensor,
-    >,
+/// Confidence has its own learned projection. Ordinary greedy drafting
+/// consumes the proposal scores only, so drive the auxiliary head directly.
+fn confidence(
+    checkpoint: &Path,
+    args: &oi_kit_inference_architectures::deepseek::V4Args,
+    heads: &mut oi_kit_inference_architectures::deepseek::v4::DsparkStatic<super::backend::Neural>,
     context: &super::backend::Context,
-    mut load: impl FnMut(&str, &[i32]) -> Result<super::backend::NativeTensor>,
 ) -> Result<()> {
     use super::backend::NativeTensor;
-    use oi_kit_inference_nn::{
-        publish_parameter_replacements, ParameterMetadata, ParameterVisitor, Tensor,
-    };
-    use std::collections::BTreeMap;
+    use oi_kit_inference_nn::{LinearOperator, Tensor};
 
-    #[derive(Default)]
-    struct Layout(BTreeMap<String, Vec<i32>>);
-    impl<'a> ParameterVisitor<'a, NativeTensor> for Layout {
-        fn visit(&mut self, parameter: ParameterMetadata, tensor: &'a NativeTensor) {
-            self.0
-                .insert(parameter.id.to_string(), tensor.shape().to_vec());
-        }
-    }
-    let mut layout = Layout::default();
-    component.visit_parameters(&mut layout);
-    let replacements = layout
-        .0
-        .into_iter()
-        .map(|(name, shape)| {
-            let value = load(&name, &shape)?;
-            ensure!(
-                value.shape() == shape
-                    && (value.element_type() != Some(oi_kit_inference_nn::TensorElementType::F32)
-                        || value.to_f32_vec(context)?.iter().all(|v| v.is_finite())),
-                "invalid draft parameter {name}"
-            );
-            Ok((name, value))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    publish_parameter_replacements(component, &replacements);
-    Ok(())
+    let rank = args
+        .dspark
+        .as_ref()
+        .context("missing DSpark configuration")?
+        .markov_rank;
+    let input = |width: i32, phase: f32| -> Result<_> {
+        let values = (0..8 * width)
+            .map(|i| (i as f32 * 0.13 + phase).sin() + (i as f32 * 0.37 - phase).cos())
+            .collect::<Vec<_>>();
+        let tensor = NativeTensor::from_f32_slice(&values, &[1, 8, width], context)?;
+        Ok((tensor, values))
+    };
+    let (hidden, hidden_values) = input(args.hidden_size, 0.3)?;
+    let (markov, markov_values) = input(rank, 1.7)?;
+    let features = NativeTensor::concatenate(&[hidden, markov], 2, context)?;
+    let scores = heads
+        .confidence_projection_mut()
+        .forward(&features, context)?;
+    super::publisher_request(
+        checkpoint,
+        "deepseek_v4",
+        "confidence",
+        &[scores.to_f32_vec(context)?],
+        serde_json::json!({"measurement": "tensor", "hidden": hidden_values, "markov": markov_values}),
+    )
 }
 
-fn decode_draft_tensor(
-    materializer: &mut oi_kit_inference_gguf::TensorMaterializer,
-    name: &str,
-) -> Result<Vec<f32>> {
-    use oi_kit_inference_gguf::{BlockDecoder, Endian, GgmlType};
-
-    let payload = materializer.raw_tensor(name)?;
-    let bytes = payload.data();
-    let endian = payload.endian();
-    let dtype = payload.descriptor().ggml_type;
-    Ok(match (dtype, endian) {
-        (GgmlType::F32, Endian::Little) => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect(),
-        (GgmlType::Bf16, Endian::Little) => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(|word| half::bf16::from_le_bytes(word).to_f32())
-            .collect(),
-        _ => {
-            let decoder = BlockDecoder::new(dtype, endian)?;
-            let mut values = vec![0.0; decoder.output_len(bytes.len())?];
-            decoder.decode_into(bytes, &mut values)?;
-            values
-        }
-    })
+pub(super) fn safetensors_confidence(path: &Path) -> Result<()> {
+    use super::backend::{self, Neural};
+    use oi_kit_inference_architectures::{configuration::SafetensorsModelConfig, deepseek::v4};
+    use oi_kit_inference_checkpoint::{
+        recipe::DerivedWeightRecipe,
+        store::{SafetensorsWeightStore, TensorSelection},
+    };
+    let artifact =
+        oi_kit_inference::api::inspect_artifact(&oi_kit_inference::api::ArtifactSource::new(path))?;
+    let (_, extension) = artifact
+        .architecture_plan()
+        .prediction_target_projection()?
+        .context("missing DSpark prediction extension")?;
+    let SafetensorsModelConfig::DeepSeekV4(args) = extension.model() else {
+        anyhow::bail!("unexpected DSpark family")
+    };
+    let context = backend::open_context()?;
+    let definition = v4::component_definition(args, None)?;
+    let mut heads = v4::V4UnitFactory::from_definition(args.clone(), definition.into(), None)?
+        .construct_dspark::<Neural>(&context)?
+        .context("missing DSpark heads")?;
+    let source = SafetensorsWeightStore::open(path)?;
+    super::reference::bind_parameters(heads.confidence_projection_mut(), &context, |name, _| {
+        // The publisher's block FP8 checkpoints store inverse scales
+        // under the admitted .scale alias. MLX keeps its own companions.
+        let physical = name
+            .strip_suffix(".weight_scale_inv")
+            .map_or_else(|| name.to_owned(), |module| format!("{module}.scale"));
+        let recipe = DerivedWeightRecipe::source(physical, TensorSelection::Full);
+        super::reference::component_parameter(recipe, &source, &context)
+    })?;
+    confidence(path, args, &mut heads, &context)
 }
 
 fn greedy_last_token(
@@ -288,10 +297,10 @@ fn deepseek_target_capture(
     complete: &oi_kit_inference_architectures::deepseek::V4Args,
     context: &super::backend::Context,
 ) -> Result<(super::backend::NativeTensor, super::backend::NativeTensor)> {
+    use super::backend::{Cache, NativeTensor, Neural};
     use oi_kit_inference_architectures::deepseek::{
         mtp::EmbeddedInput, translate_v4_gguf_weight_name, v4,
     };
-    use super::backend::{Cache, Neural, NativeTensor};
     use oi_kit_inference_gguf::{Endian, GgmlType};
     use oi_kit_inference_nn::Tensor;
     use oi_kit_inference_runtime::{state::PoolingAttentionState, ResidentRuntime};
@@ -299,8 +308,7 @@ fn deepseek_target_capture(
 
     let args = complete.prediction_target()?;
     let definition = Arc::new(v4::component_definition(&args, None)?);
-    let mut kernel =
-        v4::V4Kernel::<Neural>::from_definition(args.clone(), definition, context)?;
+    let mut kernel = v4::V4Kernel::<Neural>::from_definition(args.clone(), definition, context)?;
     let names = checkpoint
         .tensors()
         .map(|tensor| {
@@ -318,8 +326,8 @@ fn deepseek_target_capture(
                     .with_context(|| format!("missing {layer} expert tensor {suffix}"))
             };
             if slot.starts_with("gate_up_proj") {
-                let gate = decode_draft_tensor(&mut source, physical("w1")?)?;
-                let up = decode_draft_tensor(&mut source, physical("w3")?)?;
+                let gate = super::fixtures::decode_gguf_tensor(&mut source, physical("w1")?)?;
+                let up = super::fixtures::decode_gguf_tensor(&mut source, physical("w3")?)?;
                 let values = fuse_draft_experts(&gate, &up, &args);
                 return Ok(NativeTensor::from_f32_slice(&values, shape, context)?);
             }
@@ -327,7 +335,7 @@ fn deepseek_target_capture(
                 slot.starts_with("down_proj"),
                 "unknown routed binding {name}"
             );
-            let values = decode_draft_tensor(&mut source, physical("w2")?)?;
+            let values = super::fixtures::decode_gguf_tensor(&mut source, physical("w2")?)?;
             return Ok(NativeTensor::from_f32_slice(&values, shape, context)?);
         }
         let physical = names
@@ -348,17 +356,16 @@ fn deepseek_target_capture(
                 .collect::<Vec<_>>();
             return Ok(NativeTensor::from_i32_slice(&values, shape, context)?);
         }
-        let values = decode_draft_tensor(&mut source, physical)?;
+        let values = super::fixtures::decode_gguf_tensor(&mut source, physical)?;
         Ok(NativeTensor::from_f32_slice(&values, shape, context)?)
     };
-    bind_draft_parameters(kernel.static_modules_mut(), context, &mut load)?;
-    let mut model = ResidentRuntime::<
-        _,
-        Neural,
-        PoolingAttentionState<Neural, Cache>,
-    >::new(kernel.into_model()?, context)?;
+    super::reference::bind_parameters(kernel.static_modules_mut(), context, &mut load)?;
+    let mut model = ResidentRuntime::<_, Neural, PoolingAttentionState<Neural, Cache>>::new(
+        kernel.into_model()?,
+        context,
+    )?;
     for unit in model.units_mut().iter_mut().flatten() {
-        bind_draft_parameters(unit, context, &mut load)?;
+        super::reference::bind_parameters(unit, context, &mut load)?;
     }
     let mut state = PoolingAttentionState::device(v4::state_layout(&args)?)?;
     let ids = NativeTensor::from_i32_slice(&TARGET_PROMPT, &[1, 5], context)?;

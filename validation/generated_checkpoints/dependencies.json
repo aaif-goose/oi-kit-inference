@@ -1,6 +1,22 @@
 {
   "rules": [
     {
+      "path": "validation/reference_runner.py",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-evaluation/fixtures/voicechat/sources.json",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-evaluation/scripts/voicechat_split_gguf.py",
+      "tags": ["voicechat-checkpoint"]
+    },
+    {
+      "path": "oi-kit-inference-evaluation/scripts/gguf_fp32_reference.py",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-architectures/src/routed_text.rs",
       "all": true
     },
@@ -382,6 +398,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/reference.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/liquid.rs",
+      "tags": ["lfm3-audio", "lfm3-omni", "liquidcodec"]
+    },
+    {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/suite.rs",
       "all": true
     },
@@ -748,7 +772,8 @@
       "path": "oi-kit-inference-architectures/src/deepseek/draft_safetensors.rs",
       "tags": [
         "deepseek-v4-checkpoint",
-        "embedded-prediction"
+        "embedded-prediction",
+        "prediction-metadata"
       ]
     },
     {
@@ -921,6 +946,14 @@
       ]
     },
     {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/voice_sparse.rs",
+      "tags": ["voicechat-checkpoint"]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/voice_observations.rs",
+      "tags": ["voicechat-checkpoint"]
+    },
+    {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/voicechat.rs",
       "tags": [
         "voicechat-checkpoint"
@@ -929,10 +962,12 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/multimodal.rs",
       "tags": [
+        "muse-checkpoint",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
         "qwen4-exp-checkpoint",
+        "diffusion-gemma-checkpoint",
         "image-video",
         "image",
         "video",
@@ -1028,7 +1063,7 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/deepseek_draft.rs",
       "tags": [
-        "deepseek-v4-gguf-draft"
+        "deepseek-v4-checkpoint"
       ]
     },
     {
@@ -1092,13 +1127,15 @@
     {
       "path": "oi-kit-inference-architectures/src/prediction_extension.rs",
       "tags": [
-        "embedded-prediction"
+        "embedded-prediction",
+        "prediction-metadata"
       ]
     },
     {
       "path": "oi-kit-inference-architectures/src/prediction_extension/resources.rs",
       "tags": [
-        "embedded-prediction"
+        "embedded-prediction",
+        "prediction-metadata"
       ]
     },
     {

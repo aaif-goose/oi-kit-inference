@@ -14,6 +14,7 @@ pub(super) use oi_kit_inference_backend_candle::{
     CandleNeuralBackend as Neural, CandleTensor as NativeTensor,
 };
 
+pub(super) type TextBackend = Context;
 pub(super) type DeviceTensor = NativeTensor;
 pub(super) type TextDriver = PreparedTextDriver<Context, Context>;
 pub(super) type Runtime = ModelRuntime<Context, TextDriver>;
@@ -25,6 +26,10 @@ pub(super) fn selection() -> Result<(DevicePlan, Factory)> {
 
 pub(super) fn open_context() -> Result<Context> {
     Ok(Context::open(super::selected_device()?)?)
+}
+
+pub(super) fn context(runtime: &Runtime) -> &Context {
+    runtime.backend()
 }
 
 pub(super) fn tokens(runtime: &Runtime, ids: &[i32]) -> Result<DeviceTensor> {
@@ -76,4 +81,9 @@ pub(super) fn materialize_recipe(
 
 pub(super) fn logits(output: Option<NativeTensor>) -> Option<NativeTensor> {
     output
+}
+
+#[cfg(feature = "audio")]
+pub(super) fn component_binder(context: &Context) -> Result<Context> {
+    Ok(context.clone())
 }

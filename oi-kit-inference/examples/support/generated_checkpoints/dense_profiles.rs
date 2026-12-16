@@ -551,6 +551,8 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
     }
 
     if cfg!(feature = "image") && recipe == "diffusion-gemma-text-bf16" {
+        // The encoded prefix includes both frames and their timestamp delimiters.
+        config["text_config"]["max_position_embeddings"] = 192.into();
         config["image_token_id"] = 60.into();
         config["boi_token_id"] = 61.into();
         config["eoi_token_id"] = 62.into();
@@ -774,6 +776,11 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         });
     }
 
+    if recipe == "qwen3-next-bf16" {
+        // The official index has a single full-attention MTP layer. The
+        // MLX publications above contain only the target blocks.
+        config["mtp_num_hidden_layers"] = 1.into();
+    }
     let resolved = resolve_model_config(&config)?;
     let plan = resolved.architecture.checkpoint();
     let mut tensors: Vec<_> = plan.common_tensors.iter().collect();
@@ -794,6 +801,10 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         tensors.extend(&variant.tensors);
     }
     tensors.retain(|entry| entry.requirement == TensorRequirement::Required);
+    if recipe == "qwen3-next-bf16" {
+        // Assign target seeds independently of any prediction parameters.
+        tensors.sort_by_key(|entry| entry.key.starts_with("mtp."));
+    }
     for signature in signatures {
         ensure!(
             tensors.iter().any(|entry| entry.key == *signature),
@@ -886,8 +897,12 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
     if recipe == "inkling-small-text-bf16" {
         fixture.vocabulary = 63;
     }
-    if recipe == "muse-spark-media-bf16" {
-        write_muse_media_metadata(&fixture.checkpoint, true)?;
+    #[cfg(feature = "image")]
+    if recipe == "diffusion-gemma-text-bf16" {
+        super::multimodal::write_gemma_video_processor(&fixture.checkpoint, &config)?;
+    }
+    if matches!(recipe, "muse-glimmer-text-bf16" | "muse-spark-media-bf16") {
+        write_muse_media_metadata(&fixture.checkpoint, family == ModelKind::MuseSpark)?;
     }
     Ok(fixture)
 }
@@ -1377,10 +1392,11 @@ fn muse_spark_mlx(root: &Path, mut config: Value, profile: &'static str) -> Resu
             } else if let Some(affine) = fixtures::mlx_fixture_bytes(tensor, format, index) {
                 affine
             } else if name.ends_with("_alpha") || name.ends_with("_beta") {
+                // Both coefficients derive from the same zero publisher gate.
                 let value = if name.ends_with("_alpha") {
-                    0.875f32
+                    0.75f32.sqrt()
                 } else {
-                    0.25f32
+                    0.5f32
                 };
                 (
                     Dtype::BF16,

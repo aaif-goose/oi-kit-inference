@@ -453,7 +453,7 @@ pub(super) fn qwen(root: &Path, model_type: &str, fp8: bool, mlx: Option<QwenMlx
     }
     let family = if hybrid { "qwen3_5" } else { model_type };
     compare_media(&path, family, true)?;
-    if fp8 {
+    if hybrid && mlx.is_none() {
         super::speculative::compare_embedded(&path, 1)?;
     }
     Ok(())
@@ -885,7 +885,7 @@ pub(super) fn gemma4_safetensors(
     let mut config = json!({
         "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
         "bos_token_id": 1, "eos_token_id": 2, "tie_word_embeddings": true,
-        "image_token_id": 60, "boi_token_id": 61, "eoi_token_id": 62,
+        "image_token_id": 60, "boi_token_id": 61, "eoi_token_id": 62, "video_token_id": 56,
         "vision_soft_tokens_per_image": 70,
         "text_config": {
             "model_type": "gemma4_text", "hidden_size": 64, "intermediate_size": 128,
@@ -982,7 +982,7 @@ pub(super) fn gemma4_safetensors(
             "attention_chunk_size": 12, "attention_context_left": 13,
             "attention_context_right": 0, "attention_invalid_logits_value": -1e9,
             "attention_logit_cap": 50.0, "residual_weight": 0.5,
-            "rms_norm_eps": 1e-6, "subsampling_conv_channels": [8, 8]
+            "rms_norm_eps": 1e-6, "subsampling_conv_channels": [128, 8]
         });
     }
     if unified {
@@ -1008,6 +1008,14 @@ pub(super) fn gemma4_safetensors(
     if unified && mlx {
         config["vision_config"]["model_patch_size"] = 48.into();
         config["vision_config"]["patch_size"] = 16.into();
+    }
+    // Two 64-position frames plus their delimiters and the cached continuation.
+    if config["text_config"]["max_position_embeddings"]
+        .as_u64()
+        .unwrap_or(0)
+        < 160
+    {
+        config["text_config"]["max_position_embeddings"] = 160.into();
     }
     let (storage, base) = match profile {
         Gemma4MediaProfile::UnifiedMlx { storage, base }
@@ -1201,6 +1209,12 @@ pub(super) fn gemma4_safetensors(
             .with_context(|| format!("no matching expert storage in {}", group.id))?;
         tensors.extend(&variant.tensors);
     }
+    let google_audio = has_audio && !unified && !mlx;
+    let audio_bias = "model.audio_tower.output_proj.bias";
+    if google_audio {
+        // Keep the optional bias independent of the seeds of all required tensors.
+        tensors.sort_by_key(|tensor| tensor.key == audio_bias);
+    }
     let mut weights = tensors
         .into_iter()
         .filter(|tensor| {
@@ -1213,7 +1227,7 @@ pub(super) fn gemma4_safetensors(
                     )
                 });
             (tensor.requirement == TensorRequirement::Required
-                || (small_mlx && tensor.key == "model.audio_tower.output_proj.bias"))
+                || ((small_mlx || google_audio) && tensor.key == audio_bias))
                 && !dense_companion
                 && !(small_base
                     && (tensor.key.ends_with(".per_layer_model_projection.scales")
@@ -1222,11 +1236,32 @@ pub(super) fn gemma4_safetensors(
         .enumerate()
         .map(|(index, tensor)| {
             let count = tensor.shape.iter().product();
+            // The logical kernel is OHWI (or OKI). Google stores OIHW and
+            // OIK, while MLX Community publishes the channels-last layout.
+            let channel_first = google_audio
+                && tensor.key.starts_with("model.audio_tower.")
+                && (tensor.key.ends_with(".conv.weight")
+                    || tensor.key.ends_with(".depthwise_conv1d.weight"));
+            let mut shape = tensor.shape.clone();
+            if channel_first {
+                shape[1..].rotate_right(1);
+            }
             let values = || {
                 if tensor.key.ends_with("_min") {
                     vec![-4.0; count]
                 } else if tensor.key.ends_with("_max") {
                     vec![4.0; count]
+                } else if channel_first {
+                    let channels = shape[1];
+                    let kernel = shape[2..].iter().product::<usize>();
+                    let logical = dense_values(&tensor.key, &tensor.shape, 64, index);
+                    let mut physical = Vec::with_capacity(count);
+                    for block in logical.chunks_exact(channels * kernel) {
+                        for i in 0..channels {
+                            physical.extend(block.iter().skip(i).step_by(channels).copied());
+                        }
+                    }
+                    physical
                 } else {
                     dense_values(&tensor.key, &tensor.shape, 64, index)
                 }
@@ -1239,7 +1274,6 @@ pub(super) fn gemma4_safetensors(
                 let format = overrides.get(primary).copied().unwrap_or(storage);
                 mlx_fixture_bytes(tensor, format, index)
             });
-            let mut shape = tensor.shape.clone();
             let dense_shape = match tensor.key.as_str() {
                 "model.embed_vision.embedding_projection.weight" if dense_projectors => {
                     config["vision_config"]["hidden_size"].as_u64()
@@ -1483,10 +1517,11 @@ pub(super) fn gemma4_safetensors(
         }
     }
     write_safetensors(&path, &config, if mlx { 2 } else { 1 }, mlx, &weights)?;
+    write_gemma_video_processor(&path, &config)?;
     compare_media_positions(
         &path,
         "gemma4",
-        compressed,
+        true,
         has_audio,
         Default::default(),
         unified.then_some(7),
@@ -1549,16 +1584,45 @@ pub(super) fn compare_media_positions(
         include_audio,
         companions,
         expected_audio_positions,
+        true,
     )?;
     Ok(())
 }
 
 pub(super) fn compare_media_layouts(path: &Path, reference: &Path, family: &str) -> Result<()> {
-    let run = |path| media_outputs(path, family, true, false, Default::default(), None);
-    ensure!(
-        run(path)? == run(reference)?,
-        "media output differs from the canonical layout"
-    );
+    let primary = path;
+    let run = |path| {
+        media_outputs(
+            path,
+            family,
+            true,
+            false,
+            Default::default(),
+            None,
+            path == primary,
+        )
+    };
+    let actual = run(path)?;
+    super::check("storage_equivalence", "image", || {
+        ensure!(
+            actual == run(reference)?,
+            "media output differs from the canonical layout"
+        );
+        Ok(())
+    });
+    Ok(())
+}
+
+pub(super) fn write_gemma_video_processor(path: &Path, config: &serde_json::Value) -> Result<()> {
+    fs::write(
+        path.join("video_preprocessor_config.json"),
+        serde_json::to_vec(&json!({
+            "patch_size": config["vision_config"]["patch_size"],
+            "pooling_kernel_size": config["vision_config"]["pooling_kernel_size"],
+            "max_soft_tokens": config["vision_soft_tokens_per_image"],
+            "num_frames": 2
+        }))?,
+    )?;
     Ok(())
 }
 
@@ -1587,6 +1651,7 @@ fn media_outputs(
     include_audio: bool,
     companions: MediaCompanionSources,
     expected_audio_positions: Option<u64>,
+    probe: bool,
 ) -> Result<Vec<(Vec<u32>, FinishReason)>> {
     fs::write(
         if path.is_file() {
@@ -1604,7 +1669,7 @@ fn media_outputs(
         "unexpected multimodal family"
     );
     let (device, factory) = backend::selection()?;
-    let plan = ExecutionPlan::fully_resident(device).with_media_companions(companions);
+    let plan = ExecutionPlan::fully_resident(device).with_media_companions(companions.clone());
     let mut session = PreparedTextModel::from_artifact(artifact, Default::default())?
         .select_execution_plan(&factory, &plan, Default::default())?
         .load()?;
@@ -1635,227 +1700,296 @@ fn media_outputs(
     }
     let mut previous_media = None;
     let mut outputs = Vec::with_capacity(media.len());
-    for part in media {
-        let input = || ChatInputRequest {
-            messages: vec![ChatMessage::User(vec![
-                ChatPart::Text("A".into()),
-                part.clone(),
-                ChatPart::Text("B".into()),
-            ])],
-            ..Default::default()
-        };
-        let settings = PreparedChatGenerationSettings {
-            overrides: GenerationConfigOverrides {
-                temperature: Some(0.0),
-                max_new_tokens: Some(4),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let prepared = session.model_mut().prepare_chat_input(input())?;
-        let count = prepared.count();
-        let media_positions = match &part {
-            ChatPart::Audio(_) if family == "muse_spark" => Some(3),
-            ChatPart::Audio(_) => expected_audio_positions,
-            ChatPart::Video(_) if family == "gemma4" => Some(if path.is_file() { 98 } else { 128 }),
-            _ if matches!(family, "muse_spark" | "muse_glimmer") && path.is_file() => Some(1),
-            _ if family == "gemma4" => Some(if path.is_file() { 49 } else { 64 }),
-            _ if family == "inkling" => Some(1),
-            _ => Some(4),
-        };
-        ensure!(
-            media_positions.map_or(count.media_positions > 0, |expected| count.media_positions
-                == expected)
-                && count.model_positions == count.text_tokens + count.media_positions,
-            "unexpected accounting for the media fixture: {count:?}"
-        );
-        let (chat, payload) = prepared.into_parts();
-        let request = GenerationRequest {
-            input: payload.into_input(session.model(), &chat)?,
-            output_mode: OutputMode::Text,
-            settings,
-            caller_stop_sequences: &[],
-            cancellation: Default::default(),
-            control_handle: None,
-            on_event: |_| {},
-        };
-        let ordinary = session.generate(request)?;
-        {
-            use oi_kit_inference::api::{DraftPrefillLimits, DraftStatus};
-            let mut draft = session.model().begin_managed_draft(2.try_into()?);
-            let limits = DraftPrefillLimits {
-                retained_bytes: 64 << 20,
-                chunk: 2.try_into()?,
-                tail: 1.try_into()?,
+    for (index, part) in media.into_iter().enumerate() {
+        // The second image exercises attachment replacement with the same geometry.
+        if probe && index != 1 && crate::selected_ring_rank().is_none() {
+            use oi_kit_inference_core::{
+                Media, ModelCapabilitySession, MultimodalPreparationSession, MultimodalRequest,
+                MultimodalSegment as Segment,
             };
-            if outputs.is_empty() {
-                // A media-capable execution can also receive plain token IDs.
-                // Successive renders append tokens and then replace the tail.
-                let mut text = session.model().begin_managed_draft(limits.chunk);
-                let request = |ids| GenerationRequest {
-                    input: oi_kit_inference::api::PreparedChatInput::token_ids(&chat, ids),
-                    output_mode: OutputMode::Text,
+            let (input, media, source) = match &part {
+                ChatPart::Image(image) => {
+                    ("image", Media::Image(image.clone()), companions.vision())
+                }
+                ChatPart::Video(video) => {
+                    ("video", Media::Video(video.clone()), companions.vision())
+                }
+                #[cfg(feature = "audio")]
+                ChatPart::Audio(audio) => {
+                    ("audio", Media::Audio(audio.clone()), companions.audio())
+                }
+                _ => anyhow::bail!("expected a media input"),
+            };
+            super::check("publisher_fp32", input, || {
+                let request = MultimodalRequest::new(vec![
+                    Segment::TokenIds(vec![3]),
+                    Segment::Media(media),
+                    Segment::TokenIds(vec![4]),
+                ])?;
+                let mut encode = |text: &str| session.model().encode(text, false);
+                let tokenized = request.tokenize(&mut encode)?;
+                let inspected = inspect_artifact(&ArtifactSource::new(path))?;
+                let prepared = PreparedTextModel::from_artifact(inspected, Default::default())?;
+                let selected = oi_kit_inference_core::select_execution_plan_target(
+                    &factory,
+                    &plan,
+                    prepared.artifact().clone(),
+                    None,
+                )?;
+                let mut runtime = oi_kit_inference_core::realize_execution_plan_target(
+                    &factory, &plan, selected,
+                )?
+                .install::<super::TextDriver>()?;
+                let prompt = <super::TextDriver as MultimodalPreparationSession<
+                    super::backend::TextBackend,
+                >>::prepare_multimodal_input(
+                    runtime.session(), &tokenized, &mut encode
+                )
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                let ids = super::TextDriver::prepared_input_token_ids(&runtime, &prompt)?;
+                let parts = prepared_features(&runtime, &prompt)?;
+                let continuation = [21, 12, 31, 4];
+                let scores = backend::logits(runtime.prefill(prompt)?.wait()?)
+                    .context("missing image prefill scores")?;
+                let rows = super::cached_rows(&mut runtime, scores, &continuation)?;
+                super::publisher_request(
+                    path,
+                    family,
+                    input,
+                    &rows,
+                    serde_json::json!({
+                        "prompt": ids, "continuation": continuation, "media": parts, "companion": source
+                    }),
+                )
+            });
+        }
+        let mut run = || -> Result<()> {
+            let input = || ChatInputRequest {
+                messages: vec![ChatMessage::User(vec![
+                    ChatPart::Text("A".into()),
+                    part.clone(),
+                    ChatPart::Text("B".into()),
+                ])],
+                ..Default::default()
+            };
+            let settings = PreparedChatGenerationSettings {
+                overrides: GenerationConfigOverrides {
+                    temperature: Some(0.0),
+                    max_new_tokens: Some(4),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let prepared = session.model_mut().prepare_chat_input(input())?;
+            let count = prepared.count();
+            let media_positions = match &part {
+                ChatPart::Audio(_) if family == "muse_spark" => Some(3),
+                ChatPart::Audio(_) => expected_audio_positions,
+                ChatPart::Video(_) if family == "gemma4" => Some(128),
+                _ if matches!(family, "muse_spark" | "muse_glimmer") && path.is_file() => Some(1),
+                _ if family == "gemma4" => Some(if path.is_file() { 49 } else { 64 }),
+                _ if family == "inkling" => Some(1),
+                _ => Some(4),
+            };
+            ensure!(
+                media_positions.map_or(count.media_positions > 0, |expected| count.media_positions
+                    == expected)
+                    && count.model_positions == count.text_tokens + count.media_positions,
+                "unexpected accounting for the media fixture: {count:?}"
+            );
+            let (chat, payload) = prepared.into_parts();
+            let request = GenerationRequest {
+                input: payload.into_input(session.model(), &chat)?,
+                output_mode: OutputMode::Text,
+                settings,
+                caller_stop_sequences: &[],
+                cancellation: Default::default(),
+                control_handle: None,
+                on_event: |_| {},
+            };
+            let ordinary = session.generate(request)?;
+            {
+                use oi_kit_inference::api::{DraftPrefillLimits, DraftStatus};
+                let mut draft = session.model().begin_managed_draft(2.try_into()?);
+                let limits = DraftPrefillLimits {
+                    retained_bytes: 64 << 20,
+                    chunk: 2.try_into()?,
+                    tail: 1.try_into()?,
+                };
+                if outputs.is_empty() {
+                    // A media-capable execution can also receive plain token IDs.
+                    // Successive renders append tokens and then replace the tail.
+                    let mut text = session.model().begin_managed_draft(limits.chunk);
+                    let request = |ids| GenerationRequest {
+                        input: oi_kit_inference::api::PreparedChatInput::token_ids(&chat, ids),
+                        output_mode: OutputMode::Text,
+                        settings,
+                        caller_stop_sequences: &[],
+                        cancellation: Default::default(),
+                        control_handle: None,
+                        on_event: |_| {},
+                    };
+                    let split = session.model().prefill_chunking_support().is_ok();
+                    for length in [3, 5, 7] {
+                        let step = session.advance_draft(
+                            &mut text,
+                            request(vec![4; length]).input,
+                            settings,
+                            limits,
+                            &Default::default(),
+                        )?;
+                        if !split {
+                            ensure!(
+                                step.status == DraftStatus::Unavailable && text.positions() == 0,
+                                "indivisible execution retained a partial prefix: {step:?}"
+                            );
+                            continue;
+                        }
+                        ensure!(
+                            (step.reused, step.computed) == (length - 3, 2),
+                            "plain text stopped advancing: {step:?}"
+                        );
+                    }
+                    let ids = vec![4, 4, 4, 4, 5, 5, 5];
+                    let expected = session.generate(request(ids.clone()))?;
+                    if split {
+                        // Exercise both the first and subsequent suffix spans after
+                        // restoring four positions from a longer draft.
+                        let branch = session
+                            .model()
+                            .fork_draft(&text, limits.retained_bytes)?
+                            .context("plain text draft fork")?;
+                        let mut bounded = request(ids.clone());
+                        bounded.settings.prefill =
+                            oi_kit_inference::api::PrefillChunkPolicy::Bounded(limits.chunk);
+                        let controlled = session.with_controlled_with_draft(
+                            bounded,
+                            branch,
+                            Default::default(),
+                            |control| control.run(),
+                        )?;
+                        ensure!(
+                            controlled.stats().draft_prefix_tokens == 4
+                                && controlled.token_ids() == expected.token_ids()
+                                && controlled.finish_reason() == expected.finish_reason(),
+                            "controlled text continuation differs from ordinary generation"
+                        );
+                    }
+                    let positions = ids.len() + expected.token_ids().len() - 1;
+                    let (resumed, handoff) = session.generate_retaining_draft(
+                        request(ids),
+                        text,
+                        limits.retained_bytes,
+                    )?;
+                    ensure!(
+                        handoff.positions() == if split { positions } else { 0 },
+                        "plain text handoff retained {} positions with status {:?}",
+                        handoff.positions(),
+                        handoff.status()
+                    );
+                    ensure!(
+                        resumed.stats().draft_prefix_tokens == if split { 4 } else { 0 }
+                            && resumed.token_ids() == expected.token_ids()
+                            && resumed.finish_reason() == expected.finish_reason(),
+                        "plain text rewind differs from ordinary generation"
+                    );
+                }
+                // One sample leaves the complete media prompt settled. Extend
+                // only its literal trailing text, then compare with full prefill.
+                use oi_kit_inference::api::PreparedChatInput;
+                use oi_kit_inference_core::{
+                    Media, MultimodalRequest, MultimodalSegment as Segment,
+                };
+                let media = match &part {
+                    ChatPart::Image(image) => Media::Image(image.clone()),
+                    ChatPart::Video(video) => Media::Video(video.clone()),
+                    ChatPart::Audio(audio) => Media::Audio(audio.clone()),
+                    ChatPart::Text(_) => unreachable!(),
+                };
+                // Explicit IDs also work with the single-word fixture tokenizer.
+                let prompt = |n| {
+                    MultimodalRequest::new(vec![
+                        Segment::TokenIds(vec![3]),
+                        Segment::Media(media.clone()),
+                        Segment::TokenIds(vec![4; n]),
+                    ])
+                };
+                let request = |prompt, settings| GenerationRequest {
+                    input: PreparedChatInput::prepared_input(&chat, prompt),
                     settings,
-                    caller_stop_sequences: &[],
-                    cancellation: Default::default(),
+                    output_mode: OutputMode::Text,
                     control_handle: None,
+                    cancellation: Default::default(),
+                    caller_stop_sequences: &[],
                     on_event: |_| {},
                 };
-                let split = session.model().prefill_chunking_support().is_ok();
-                for length in [3, 5, 7] {
+                let mut first = settings;
+                first.overrides.max_new_tokens = Some(1);
+                let full = session.model().prepare_multimodal_input(&prompt(7)?)?;
+                // Match per-row arithmetic across the full prompt and shorter
+                // suffixes when the backend can scope it on this thread.
+                let rows = session.model().count_prepared_input(&full)?.model_positions;
+                let projections = backend::scope_thread_projections(rows.try_into()?);
+                let expected = session.generate(request(full, settings))?;
+                for controlled in [false, true] {
+                    let initial = session.model().prepare_multimodal_input(&prompt(1)?)?;
+                    let positions = session
+                        .model()
+                        .count_prepared_input(&initial)?
+                        .model_positions;
+                    let empty = session.model().begin_draft();
+                    let (_, saved) = if controlled {
+                        session.with_controlled_retaining_draft(
+                            request(initial, first),
+                            empty,
+                            limits.retained_bytes,
+                            Default::default(),
+                            |advance| advance.run(),
+                        )?
+                    } else {
+                        session.generate_retaining_draft(
+                            request(initial, first),
+                            empty,
+                            limits.retained_bytes,
+                        )?
+                    };
+                    ensure!(
+                        saved.positions() as u64 == positions,
+                        "incomplete terminal media draft {:?} at {} of {positions}",
+                        saved.status(),
+                        saved.positions()
+                    );
+                    let mut saved = saved.into_draft();
+                    let extended = session.model().prepare_multimodal_input(&prompt(7)?)?;
                     let step = session.advance_draft(
-                        &mut text,
-                        request(vec![4; length]).input,
+                        &mut saved,
+                        PreparedChatInput::prepared_input(&chat, extended),
                         settings,
                         limits,
                         &Default::default(),
                     )?;
-                    if !split {
-                        ensure!(
-                            step.status == DraftStatus::Unavailable && text.positions() == 0,
-                            "indivisible execution retained a partial prefix: {step:?}"
-                        );
-                        continue;
-                    }
                     ensure!(
-                        (step.reused, step.computed) == (length - 3, 2),
-                        "plain text stopped advancing: {step:?}"
+                        step.reused as u64 == positions && step.computed == 2,
+                        "expected an incremental text suffix after media, got {step:?}"
                     );
-                }
-                let ids = vec![4, 4, 4, 4, 5, 5, 5];
-                let expected = session.generate(request(ids.clone()))?;
-                if split {
-                    // Exercise both the first and subsequent suffix spans after
-                    // restoring four positions from a longer draft.
-                    let branch = session
-                        .model()
-                        .fork_draft(&text, limits.retained_bytes)?
-                        .context("plain text draft fork")?;
-                    let mut bounded = request(ids.clone());
-                    bounded.settings.prefill =
-                        oi_kit_inference::api::PrefillChunkPolicy::Bounded(limits.chunk);
-                    let controlled = session.with_controlled_with_draft(
-                        bounded,
-                        branch,
-                        Default::default(),
-                        |control| control.run(),
-                    )?;
+                    let resumed = saved.positions();
+                    let full = session.model().prepare_multimodal_input(&prompt(7)?)?;
+                    let reply = if controlled {
+                        session.with_controlled_with_draft(
+                            request(full, settings),
+                            saved,
+                            Default::default(),
+                            |advance| advance.run(),
+                        )?
+                    } else {
+                        session.generate_with_draft(request(full, settings), saved)?
+                    };
                     ensure!(
-                        controlled.stats().draft_prefix_tokens == 4
-                            && controlled.token_ids() == expected.token_ids()
-                            && controlled.finish_reason() == expected.finish_reason(),
-                        "controlled text continuation differs from ordinary generation"
-                    );
-                }
-                let positions = ids.len() + expected.token_ids().len() - 1;
-                let (resumed, handoff) =
-                    session.generate_retaining_draft(request(ids), text, limits.retained_bytes)?;
-                ensure!(
-                    handoff.positions() == if split { positions } else { 0 },
-                    "plain text handoff retained {} positions with status {:?}",
-                    handoff.positions(), handoff.status()
-                );
-                ensure!(
-                    resumed.stats().draft_prefix_tokens == if split { 4 } else { 0 }
-                        && resumed.token_ids() == expected.token_ids()
-                        && resumed.finish_reason() == expected.finish_reason(),
-                    "plain text rewind differs from ordinary generation"
-                );
-            }
-            // One sample leaves the complete media prompt settled. Extend
-            // only its literal trailing text, then compare with full prefill.
-            use oi_kit_inference::api::PreparedChatInput;
-            use oi_kit_inference_core::{Media, MultimodalRequest, MultimodalSegment as Segment};
-            let media = match &part {
-                ChatPart::Image(image) => Media::Image(image.clone()),
-                ChatPart::Video(video) => Media::Video(video.clone()),
-                ChatPart::Audio(audio) => Media::Audio(audio.clone()),
-                ChatPart::Text(_) => unreachable!(),
-            };
-            // Explicit IDs also work with the single-word fixture tokenizer.
-            let prompt = |n| {
-                MultimodalRequest::new(vec![
-                    Segment::TokenIds(vec![3]),
-                    Segment::Media(media.clone()),
-                    Segment::TokenIds(vec![4; n]),
-                ])
-            };
-            let request = |prompt, settings| GenerationRequest {
-                input: PreparedChatInput::prepared_input(&chat, prompt),
-                settings,
-                output_mode: OutputMode::Text,
-                control_handle: None,
-                cancellation: Default::default(),
-                caller_stop_sequences: &[],
-                on_event: |_| {},
-            };
-            let mut first = settings;
-            first.overrides.max_new_tokens = Some(1);
-            let full = session.model().prepare_multimodal_input(&prompt(7)?)?;
-            // Match per-row arithmetic across the full prompt and shorter
-            // suffixes when the backend can scope it on this thread.
-            let rows = session.model().count_prepared_input(&full)?.model_positions;
-            let projections = backend::scope_thread_projections(rows.try_into()?);
-            let expected = session.generate(request(full, settings))?;
-            for controlled in [false, true] {
-                let initial = session.model().prepare_multimodal_input(&prompt(1)?)?;
-                let positions = session
-                    .model()
-                    .count_prepared_input(&initial)?
-                    .model_positions;
-                let empty = session.model().begin_draft();
-                let (_, saved) = if controlled {
-                    session.with_controlled_retaining_draft(
-                        request(initial, first),
-                        empty,
-                        limits.retained_bytes,
-                        Default::default(),
-                        |advance| advance.run(),
-                    )?
-                } else {
-                    session.generate_retaining_draft(
-                        request(initial, first),
-                        empty,
-                        limits.retained_bytes,
-                    )?
-                };
-                ensure!(
-                    saved.positions() as u64 == positions,
-                    "incomplete terminal media draft {:?} at {} of {positions}",
-                    saved.status(),
-                    saved.positions()
-                );
-                let mut saved = saved.into_draft();
-                let extended = session.model().prepare_multimodal_input(&prompt(7)?)?;
-                let step = session.advance_draft(
-                    &mut saved,
-                    PreparedChatInput::prepared_input(&chat, extended),
-                    settings,
-                    limits,
-                    &Default::default(),
-                )?;
-                ensure!(
-                    step.reused as u64 == positions && step.computed == 2,
-                    "expected an incremental text suffix after media, got {step:?}"
-                );
-                let resumed = saved.positions();
-                let full = session.model().prepare_multimodal_input(&prompt(7)?)?;
-                let reply = if controlled {
-                    session.with_controlled_with_draft(
-                        request(full, settings),
-                        saved,
-                        Default::default(),
-                        |advance| advance.run(),
-                    )?
-                } else {
-                    session.generate_with_draft(request(full, settings), saved)?
-                };
-                ensure!(
                     reply.stats().draft_prefix_tokens == resumed,
                     "media extension reused {} of {resumed} positions (controlled={controlled})",
                     reply.stats().draft_prefix_tokens,
                 );
-                ensure!(
+                    ensure!(
                     reply.token_ids == expected.token_ids
                         && reply.finish_reason == expected.finish_reason,
                     "media extension differs from full prefill (controlled={controlled}): got {:?} ({:?}), expected {:?} ({:?})",
@@ -1864,122 +1998,184 @@ fn media_outputs(
                     expected.token_ids,
                     expected.finish_reason,
                 );
-            }
-            drop(projections);
-
-            for _ in 0..count.model_positions + 8 {
-                let (chat, payload) = session
-                    .model_mut()
-                    .prepare_chat_input(input())?
-                    .into_parts();
-                let input = payload.into_input(session.model(), &chat)?;
-                let progress = if matches!(
-                    family,
-                    "lfm3_vl" | "muse_spark" | "muse_glimmer" | "qwen4_exp"
-                ) {
-                    session.advance_draft(
-                        &mut draft,
-                        input,
-                        settings,
-                        limits,
-                        &Default::default(),
-                    )?
-                } else {
-                    session.model_mut().prefill_exact_draft(
-                        &mut draft,
-                        input,
-                        settings,
-                        usize::try_from(count.model_positions)?.try_into()?,
-                        limits.retained_bytes,
-                        &Default::default(),
-                    )?
-                };
-                if progress.status == DraftStatus::Ready {
-                    break;
                 }
-                ensure!(
-                    progress.status == DraftStatus::Pending,
-                    "media draft did not advance: {progress:?}"
-                );
-            }
-            let positions = draft.positions();
-            ensure!(positions > 0, "media draft did not retain any positions");
-            let sibling = session
-                .model()
-                .fork_draft(&draft, limits.retained_bytes)?
-                .context("draft fork")?;
-            let stale = previous_media.replace(
-                session
+                drop(projections);
+
+                for _ in 0..count.model_positions + 8 {
+                    let (chat, payload) = session
+                        .model_mut()
+                        .prepare_chat_input(input())?
+                        .into_parts();
+                    let input = payload.into_input(session.model(), &chat)?;
+                    let progress = if matches!(
+                        family,
+                        "lfm3_vl" | "muse_spark" | "muse_glimmer" | "qwen4_exp"
+                    ) {
+                        session.advance_draft(
+                            &mut draft,
+                            input,
+                            settings,
+                            limits,
+                            &Default::default(),
+                        )?
+                    } else {
+                        session.model_mut().prefill_exact_draft(
+                            &mut draft,
+                            input,
+                            settings,
+                            usize::try_from(count.model_positions)?.try_into()?,
+                            limits.retained_bytes,
+                            &Default::default(),
+                        )?
+                    };
+                    if progress.status == DraftStatus::Ready {
+                        break;
+                    }
+                    ensure!(
+                        progress.status == DraftStatus::Pending,
+                        "media draft did not advance: {progress:?}"
+                    );
+                }
+                let positions = draft.positions();
+                ensure!(positions > 0, "media draft did not retain any positions");
+                let sibling = session
                     .model()
                     .fork_draft(&draft, limits.retained_bytes)?
-                    .context("media draft for replacement check")?,
-            );
-            let cases = [(draft, false, positions), (sibling, true, positions)]
-                .into_iter()
-                .chain(stale.map(|old| (old, false, 0)));
-            for (branch, controlled, expected_reuse) in cases {
-                let (chat, payload) = session
-                    .model_mut()
-                    .prepare_chat_input(input())?
-                    .into_parts();
-                let request = GenerationRequest {
-                    input: payload.into_input(session.model(), &chat)?,
-                    settings,
-                    output_mode: OutputMode::Text,
-                    control_handle: None,
-                    cancellation: Default::default(),
-                    caller_stop_sequences: &[],
-                    on_event: |_| {},
-                };
-                let output = if controlled {
-                    session.with_controlled_with_draft(
-                        request,
-                        branch,
-                        Default::default(),
-                        |advance| advance.run(),
-                    )?
-                } else {
-                    session.generate_with_draft(request, branch)?
-                };
-                ensure!(
-                    output.stats().draft_prefix_tokens == expected_reuse
-                        && output.token_ids == ordinary.token_ids
-                        && output.finish_reason == ordinary.finish_reason,
-                    "media draft handoff differs from ordinary generation"
+                    .context("draft fork")?;
+                let stale = previous_media.replace(
+                    session
+                        .model()
+                        .fork_draft(&draft, limits.retained_bytes)?
+                        .context("media draft for replacement check")?,
                 );
+                let cases = [(draft, false, positions), (sibling, true, positions)]
+                    .into_iter()
+                    .chain(stale.map(|old| (old, false, 0)));
+                for (branch, controlled, expected_reuse) in cases {
+                    let (chat, payload) = session
+                        .model_mut()
+                        .prepare_chat_input(input())?
+                        .into_parts();
+                    let request = GenerationRequest {
+                        input: payload.into_input(session.model(), &chat)?,
+                        settings,
+                        output_mode: OutputMode::Text,
+                        control_handle: None,
+                        cancellation: Default::default(),
+                        caller_stop_sequences: &[],
+                        on_event: |_| {},
+                    };
+                    let output = if controlled {
+                        session.with_controlled_with_draft(
+                            request,
+                            branch,
+                            Default::default(),
+                            |advance| advance.run(),
+                        )?
+                    } else {
+                        session.generate_with_draft(request, branch)?
+                    };
+                    ensure!(
+                        output.stats().draft_prefix_tokens == expected_reuse
+                            && output.token_ids == ordinary.token_ids
+                            && output.finish_reason == ordinary.finish_reason,
+                        "media draft handoff differs from ordinary generation"
+                    );
+                }
             }
-        }
-        let prepared = session.model_mut().prepare_chat_input(input())?;
-        ensure!(
-            prepared.count() == count,
-            "controlled media position count differs"
-        );
-        let (chat, payload) = prepared.into_parts();
-        let request = GenerationRequest {
-            input: payload.into_input(session.model(), &chat)?,
-            output_mode: OutputMode::Text,
-            settings,
-            caller_stop_sequences: &[],
-            cancellation: Default::default(),
-            control_handle: None,
-            on_event: |_| {},
+            let prepared = session.model_mut().prepare_chat_input(input())?;
+            ensure!(
+                prepared.count() == count,
+                "controlled media position count differs"
+            );
+            let (chat, payload) = prepared.into_parts();
+            let request = GenerationRequest {
+                input: payload.into_input(session.model(), &chat)?,
+                output_mode: OutputMode::Text,
+                settings,
+                caller_stop_sequences: &[],
+                cancellation: Default::default(),
+                control_handle: None,
+                on_event: |_| {},
+            };
+            let controlled =
+                session.with_controlled(request, Default::default(), |advance| advance.run())?;
+            ensure!(
+                !ordinary.token_ids.is_empty(),
+                "multimodal generation emitted no IDs"
+            );
+            ensure!(
+                ordinary.token_ids == controlled.token_ids
+                    && ordinary.finish_reason == controlled.finish_reason,
+                "multimodal controlled output differs from uninterrupted generation"
+            );
+            println!(
+                "{} media positions, token IDs {:?}",
+                count.media_positions, ordinary.token_ids
+            );
+            outputs.push((ordinary.token_ids, ordinary.finish_reason));
+            Ok(())
         };
-        let controlled =
-            session.with_controlled(request, Default::default(), |advance| advance.run())?;
-        ensure!(
-            !ordinary.token_ids.is_empty(),
-            "multimodal generation emitted no IDs"
-        );
-        ensure!(
-            ordinary.token_ids == controlled.token_ids
-                && ordinary.finish_reason == controlled.finish_reason,
-            "multimodal controlled output differs from uninterrupted generation"
-        );
-        println!(
-            "{} media positions, token IDs {:?}",
-            count.media_positions, ordinary.token_ids
-        );
-        outputs.push((ordinary.token_ids, ordinary.finish_reason));
+        if probe {
+            let input = match &part {
+                ChatPart::Image(_) if index == 1 => "image-replacement",
+                ChatPart::Image(_) => "image",
+                ChatPart::Video(_) => "video",
+                ChatPart::Audio(_) => "audio",
+                _ => anyhow::bail!("expected a media input"),
+            };
+            super::conformance("controlled_session", input, run)?;
+        } else {
+            run()?;
+        }
     }
     Ok(outputs)
+}
+
+/// Export processor inputs at the neural-model boundary. The publisher runs
+/// the encoder and projector itself, including all learned preprocessing.
+pub(super) fn prepared_features(
+    runtime: &backend::Runtime,
+    prompt: &super::PreparedTextPrompt<backend::DeviceTensor>,
+) -> Result<serde_json::Value> {
+    use oi_kit_inference_core::PreparedInputPayload;
+    use oi_kit_inference_nn::{Tensor, TensorElementType};
+    use serde_json::json;
+
+    fn export(
+        runtime: &backend::Runtime,
+        x: &(impl Clone + Into<backend::NativeTensor>),
+    ) -> Result<serde_json::Value> {
+        let tensor: backend::NativeTensor = x.clone().into();
+        let shape = tensor.shape().to_vec();
+        if tensor.element_type() == Some(TensorElementType::I32) {
+            let values = tensor.to_i32_vec(backend::context(runtime))?;
+            return Ok(json!({"shape": shape, "values": values}));
+        }
+        let values = backend::scores(runtime, tensor)?;
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "nonfinite processor input"
+        );
+        Ok(json!({"shape": shape, "values": values}))
+    }
+    prompt.with_borrowed(|view| {
+        let mut features = Vec::new();
+        for part in view.parts {
+            let value = match part.payload() {
+                PreparedInputPayload::TokenIds(_) => continue,
+                PreparedInputPayload::Embeddings(_) => {
+                    anyhow::bail!("publisher requires unprojected inputs")
+                }
+                PreparedInputPayload::Tensor(tensor) => export(runtime, tensor)?,
+            };
+            let mut metadata = serde_json::Map::new();
+            for (key, tensor) in part.metadata() {
+                metadata.insert(format!("{key:?}"), export(runtime, tensor)?);
+            }
+            features.push(json!({"value": value, "metadata": metadata, "extents": part.extents()}));
+        }
+        ensure!(!features.is_empty(), "missing processor inputs");
+        Ok(json!(features))
+    })
 }

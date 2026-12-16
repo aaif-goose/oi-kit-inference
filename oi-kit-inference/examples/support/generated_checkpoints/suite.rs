@@ -498,6 +498,22 @@ impl Encoding {
                 ("blk.0.ffn_down.weight", GgmlType::Q5K),
                 ("blk.1.ffn_down.weight", GgmlType::Q4K),
             ],
+            Self::Q4Km if family == "lfm3" && inspection.gguf_checkpoint().is_some_and(|gguf|
+                matches!(gguf.metadata().get("general.basename"), Some(oi_kit_inference_gguf::MetadataValue::String(name)) if matches!(name.as_str(), "LFM3-Omni" | "LFM3-Audio"))
+            ) => &[
+                (projection, GgmlType::Q6K),
+                ("blk.15.shortconv.in_proj.weight", GgmlType::Q4K),
+            ],
+            Self::Q4Km if family == "diffusion_gemma" => &[
+                (projection, GgmlType::Q4K),
+                ("blk.0.ffn_down.weight", GgmlType::Q8_0),
+                ("self_cond_down.weight", GgmlType::Q5_0),
+            ],
+            Self::Q5Km if family == "diffusion_gemma" => &[
+                (projection, GgmlType::Q5K),
+                ("blk.0.ffn_down.weight", GgmlType::Q8_0),
+                ("self_cond_down.weight", GgmlType::Q5_1),
+            ],
             Self::Q4Km => &[
                 (projection, GgmlType::Q4K),
                 ("blk.0.ffn_down.weight", GgmlType::Q6K),
@@ -1241,10 +1257,29 @@ fn prefill(runtime: &mut Runtime, ids: &[i32]) -> Result<NativeTensor> {
     backend::logits(runtime.prefill(input)?.wait()?).context("missing prefill scores")
 }
 
+/// Retain the last full-vocabulary prefill row and replay the supplied token
+/// IDs through the same session cache, independently of sampled output.
+fn cached_rows(
+    runtime: &mut Runtime,
+    scores: NativeTensor,
+    continuation: &[i32],
+) -> Result<Vec<Vec<f32>>> {
+    use oi_kit_inference_nn::Tensor;
+    let vocabulary = usize::try_from(*scores.shape().last().context("missing vocabulary")?)?;
+    let mut rows = vec![row(runtime, scores, vocabulary)?];
+    for &id in continuation {
+        let token = backend::tokens(runtime, &[id])?;
+        let scores =
+            backend::logits(runtime.decode(token)?.wait()?).context("missing decode scores")?;
+        rows.push(row(runtime, scores, vocabulary)?);
+    }
+    Ok(rows)
+}
+
 fn row(runtime: &Runtime, scores: NativeTensor, vocabulary: usize) -> Result<Vec<f32>> {
     let scores = backend::scores(runtime, scores)?;
     ensure!(
-        scores.len() >= vocabulary && scores.len() % vocabulary == 0,
+        vocabulary > 0 && scores.len() >= vocabulary && scores.len() % vocabulary == 0,
         "unexpected vocabulary axis"
     );
     let row = &scores[scores.len() - vocabulary..];
@@ -1265,6 +1300,10 @@ fn greedy(scores: &[f32]) -> usize {
 }
 
 fn causal(fixture: Fixture) -> Result<()> {
+    causal_probe(fixture, None)
+}
+
+fn causal_probe(fixture: Fixture, audio: Option<&Path>) -> Result<()> {
     let mut actual = load(&fixture.checkpoint, &fixture, true)?;
     // Compare cache state with the same per-row arithmetic when the backend
     // can retain it across a batch.
@@ -1272,60 +1311,104 @@ fn causal(fixture: Fixture) -> Result<()> {
         let _projections = backend::scope_scalar_projections(runtime, ids.len() as i32);
         prefill(runtime, ids)
     };
-    let mut prefix = if fixture.family == "deepseek_v4" {
+    let prefix = if audio.is_some() {
+        vec![1, 0, 62, 61, 60]
+    } else if fixture.family == "deepseek_v4" {
         // Complete a ratio-128 block and select from multiple ratio-four blocks.
         (1..=129).map(|id| id % 64).collect()
     } else {
         vec![1, 17, 7, 4, 17]
     };
-    let continuation = [21, 12, 31, 4];
+    let continuation = if audio.is_some() {
+        [0, 61, 62, 60]
+    } else {
+        [21, 12, 31, 4]
+    };
     let decode_scores = |runtime: &mut Runtime, next| {
         let token = backend::tokens(runtime, &[next])?;
         backend::logits(runtime.decode(token)?.wait()?).context("missing decode scores")
     };
-    let separate_batch = backend::scope_scalar_projections(&actual, prefix.len() as i32).is_some();
-    if separate_batch {
-        // Also exercise the ordinary prefill and any separately scoped decode.
-        let scores = prefill(&mut actual, &prefix)?;
-        row(&actual, scores, fixture.vocabulary)?;
-        if backend::scope_scalar_projections(&actual, 1).is_some() {
-            let scores = decode_scores(&mut actual, continuation[0])?;
-            row(&actual, scores, fixture.vocabulary)?;
+    let collect = |runtime: &mut Runtime, scalar: bool| -> Result<Vec<Vec<f32>>> {
+        let scores = if scalar {
+            causal_prefill(runtime, &prefix)?
+        } else {
+            prefill(runtime, &prefix)?
+        };
+        let mut rows = vec![row(runtime, scores, fixture.vocabulary)?];
+        for next in continuation {
+            let _projections = scalar.then(|| backend::scope_scalar_projections(runtime, 1));
+            let scores = decode_scores(runtime, next)?;
+            rows.push(row(runtime, scores, fixture.vocabulary)?);
         }
-        actual.reset()?;
-    }
-    let mut rows = Vec::new();
-    let prefill_scores = causal_prefill(&mut actual, &prefix)?;
-    rows.push(row(&actual, prefill_scores, fixture.vocabulary)?);
-    for next in continuation {
-        let _projections = backend::scope_scalar_projections(&actual, 1);
-        let scores = decode_scores(&mut actual, next)?;
-        rows.push(row(&actual, scores, fixture.vocabulary)?);
-    }
-    let mut reference = if fixture.checkpoint == fixture.reference_checkpoint {
-        actual
-    } else {
-        drop(actual);
-        load(&fixture.reference_checkpoint, &fixture, false)?
+        Ok(rows)
     };
-    for (step, observed) in rows.into_iter().enumerate() {
-        reference.reset()?;
-        let reference_scores = causal_prefill(&mut reference, &prefix)?;
-        let expected = row(&reference, reference_scores, fixture.vocabulary)?;
-        let id = greedy(&observed);
-        let expected_id = greedy(&expected);
-        // Equal reference logits are interchangeable for this teacher-forced check.
-        let matches_greedy = expected[id] == expected[expected_id];
-        let report = compare_checkpoint_logit_rows(observed, expected, 1, fixture.vocabulary)?;
-        ensure!(
-            report.passed && matches_greedy,
-            "score parity failed at step {step}, greedy {id} versus {expected_id}: {report:?}"
-        );
-        println!("step {step}: greedy {id}");
-        if let Some(&next) = continuation.get(step) {
-            prefix.push(next);
+    let observed = collect(&mut actual, false)?;
+    let separate_batch = backend::scope_scalar_projections(&actual, prefix.len() as i32).is_some();
+    let cache_rows = if separate_batch {
+        actual.reset()?;
+        collect(&mut actual, true)?
+    } else {
+        observed.clone()
+    };
+    check("cache_conformance", "text", || {
+        let mut history = prefix.clone();
+        for (step, cached) in cache_rows.iter().enumerate() {
+            actual.reset()?;
+            let scores = causal_prefill(&mut actual, &history)?;
+            let expected = row(&actual, scores, fixture.vocabulary)?;
+            compare_row("cache conformance", step, cached, expected)?;
+            if let Some(next) = continuation.get(step) {
+                history.push(*next);
+            }
         }
+        Ok(())
+    });
+    drop(actual);
+    if fixture.checkpoint != fixture.reference_checkpoint {
+        check("storage_equivalence", "text", || {
+            let mut storage = load(&fixture.reference_checkpoint, &fixture, false)?;
+            let alternate = collect(&mut storage, true)?;
+            for (step, expected) in alternate.into_iter().enumerate() {
+                compare_row("storage equivalence", step, &cache_rows[step], expected)?;
+            }
+            Ok(())
+        });
     }
+    check("publisher_fp32", "text", || {
+        publisher(
+            audio.unwrap_or(&fixture.checkpoint),
+            fixture.family,
+            &prefix,
+            &continuation,
+            &observed,
+            "text",
+        )
+    });
+    Ok(())
+}
+
+#[path = "reference.rs"]
+mod reference;
+use reference::{check, conformance, publisher, publisher_request};
+
+fn compare_row(check: &str, step: usize, actual: &[f32], expected: Vec<f32>) -> Result<()> {
+    ensure!(
+        !actual.is_empty()
+            && expected.len() == actual.len()
+            && expected.iter().chain(actual).all(|v| v.is_finite()),
+        "{check}: invalid reference row at step {step}"
+    );
+    let id = greedy(actual);
+    let expected_id = greedy(&expected);
+    // Native conformance accepts a tie at the maximum. Publisher acceptance
+    // compares the exact greedy IDs separately.
+    let matches_greedy = expected[id] == expected[expected_id];
+    let report = compare_checkpoint_logit_rows(actual.to_vec(), expected, 1, actual.len())?;
+    ensure!(
+        report.passed && matches_greedy,
+        "{check} failed at step {step}, greedy {id} versus {expected_id}: {report:?}"
+    );
+    println!("{check} step {step}: greedy {id}");
     Ok(())
 }
 
@@ -1338,6 +1421,18 @@ fn affine_bits(width: &str) -> Result<i32> {
 }
 
 pub(super) fn run(args: &crate::Args) -> Result<()> {
+    exercise(args)?;
+    if crate::selected_ring_rank().is_none() {
+        reference::finish(
+            args.recipe
+                .as_deref()
+                .context("missing checkpoint recipe")?,
+        )?;
+    }
+    Ok(())
+}
+
+fn exercise(args: &crate::Args) -> Result<()> {
     let arguments = CaseArguments(args);
     let scratch = tempfile::tempdir()?;
     let recipe = args
@@ -1351,8 +1446,15 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         _ => None,
     };
     if let Some(planned) = args.workload.as_deref() {
-        let actual = if admission.is_some() { "admission" } else { "execution" };
-        ensure!(planned == actual, "catalog workload {planned} differs from recipe {actual}");
+        let actual = if admission.is_some() {
+            "admission"
+        } else {
+            "execution"
+        };
+        ensure!(
+            planned == actual,
+            "catalog workload {planned} differs from recipe {actual}"
+        );
     }
     if let Some((bits, encoding)) = admission {
         arguments.validate_case("nemotron_voicechat", "safetensors", encoding)?;
@@ -1943,8 +2045,12 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         "deepseek-v3-unsloth-bf16" => packed_profiles::deepseek_v3(scratch.path(), true)?,
         "deepseek-v3-fp8" => packed_profiles::deepseek_v3(scratch.path(), false)?,
         "glm-47-flash-safetensors-bf16" => packed_profiles::glm_47_flash(scratch.path())?,
-        "glm-47-flash-unsloth-fp8-dynamic" => packed_profiles::glm_47_flash_compressed(scratch.path(), false)?,
-        "glm-47-flash-unsloth-nvfp4" => packed_profiles::glm_47_flash_compressed(scratch.path(), true)?,
+        "glm-47-flash-unsloth-fp8-dynamic" => {
+            packed_profiles::glm_47_flash_compressed(scratch.path(), false)?
+        }
+        "glm-47-flash-unsloth-nvfp4" => {
+            packed_profiles::glm_47_flash_compressed(scratch.path(), true)?
+        }
         recipe if recipe.starts_with("glm-47-flash-mlx-") => {
             packed_profiles::glm_47_flash_mlx(scratch.path(), recipe)?
         }
@@ -2172,7 +2278,10 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         }
     }
     #[cfg(feature = "image")]
-    if recipe.starts_with("muse-spark-mlx-") || recipe.starts_with("muse-glimmer-mlx-") {
+    if recipe.starts_with("muse-spark-mlx-")
+        || recipe.starts_with("muse-glimmer-mlx-")
+        || recipe == "muse-glimmer-text-bf16"
+    {
         multimodal::compare_media_parts(
             &fixture.checkpoint,
             fixture.family,
@@ -2202,29 +2311,48 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         fixture.family,
         "diffusion_gemma" | "nemotron_labs_diffusion"
     ) {
-        diffusion::compare_generation(&fixture.checkpoint, None)?;
+        conformance("controlled_session", "diffusion", || {
+            diffusion::compare_generation(&fixture.checkpoint, None)
+        })?;
         #[cfg(feature = "image")]
         if recipe == "diffusion-gemma-text-bf16" || recipe.starts_with("diffusion-gemma-mlx-") {
             let pixels = (0..12 * 12 * 3)
                 .map(|offset| ((offset * 13) % 256) as u8)
                 .collect();
             let image = oi_kit_inference_core::RgbImage::new(pixels, 12, 12)?;
-            diffusion::compare_generation(
-                &fixture.checkpoint,
-                Some(oi_kit_inference::api::ChatPart::Image(image)),
-            )?;
+            conformance("controlled_session", "diffusion-image", || {
+                diffusion::compare_generation(
+                    &fixture.checkpoint,
+                    Some(oi_kit_inference::api::ChatPart::Image(image)),
+                )
+            })?;
         }
     }
     if fixture.family == "diffusion_gemma" {
+        check("publisher_fp32", "diffusion", || {
+            diffusion::publisher_scores(&fixture, "diffusion")
+        });
+        #[cfg(feature = "image")]
+        if fixture.format == ArtifactFormat::SafeTensors {
+            for input in ["diffusion-image", "diffusion-video"] {
+                check("publisher_fp32", input, || {
+                    diffusion::publisher_scores(&fixture, input)
+                });
+            }
+        }
         return Ok(());
     }
-    let flash_next_mtp =
-        matches!(fixture.encoding, Encoding::FlashNextMlx(edition) if edition.mtp())
-            || matches!(recipe, "flash-next-bf16" | "flash-next-fp8");
+    if fixture.family == "nemotron_labs_diffusion" {
+        check("publisher_fp32", "masked", || {
+            diffusion::publisher_scores(&fixture, "masked")
+        });
+    }
+    let flash_next_mtp = matches!(fixture.encoding, Encoding::FlashNextMlx(edition) if edition.mtp())
+        || matches!(fixture.encoding, Encoding::FlashNextAffineTable(..))
+        || matches!(recipe, "flash-next-bf16" | "flash-next-fp8");
     if flash_next_mtp {
-        let inspection = oi_kit_inference_architectures::configuration::inspect_artifact(
-            &fixture.checkpoint,
-        )?;
+        let inspection =
+            oi_kit_inference_architectures::configuration::inspect_artifact(&fixture.checkpoint)?;
         ensure!(
             oi_kit_inference_architectures::model_inspection::artifact_embedded_prediction_capacity(
                 &inspection
@@ -2233,39 +2361,41 @@ pub(super) fn run(args: &crate::Args) -> Result<()> {
         );
         speculative::compare_embedded(&fixture.checkpoint, 1)?;
     }
-    if matches!(
+    if matches!(recipe, "deepseek-v4-flash-0731" | "deepseek-v4-pro-0813")
+        || matches!(
+            fixture.encoding,
+            Encoding::V4Mlx("mixed-2bit" | "optiq-2bit")
+        )
+    {
+        if crate::selected_ring_rank().is_none() {
+            check("publisher_fp32", "confidence", || {
+                deepseek_draft::safetensors_confidence(&fixture.checkpoint)
+            });
+        }
+        speculative::compare_embedded(&fixture.checkpoint, 4)?;
+    } else if matches!(
         recipe,
-        "deepseek-v3-unsloth-bf16"
+        "qwen3-next-bf16"
+            | "deepseek-v3-unsloth-bf16"
+            | "deepseek-v3-fp8"
             | "glm-47-flash-safetensors-bf16"
             | "glm-47-flash-unsloth-nvfp4"
             | "deepseek-v4-flash"
             | "deepseek-v4-flash-base"
-            | "deepseek-v4-flash-0731"
             | "deepseek-v4-pro"
             | "deepseek-v4-pro-unsloth"
             | "deepseek-v4-pro-base"
-            | "deepseek-v4-pro-0813"
             | "inkling-small-text-bf16"
+            | "inkling-small-media-safetensors-bf16"
+            | "inkling-small-media-safetensors-nvfp4"
     ) {
-        let max_draft_tokens =
-            if matches!(recipe, "deepseek-v4-flash-0731" | "deepseek-v4-pro-0813") {
-                4
-            } else {
-                1
-            };
-        speculative::compare_embedded(&fixture.checkpoint, max_draft_tokens)?;
+        speculative::compare_embedded(&fixture.checkpoint, 1)?;
     }
     if recipe == "deepseek-v4-mlx-standalone-mtp" {
         speculative::compare_standalone_mtp(
             &fixture.checkpoint,
             &scratch.path().join("DeepSeek-V4-Flash-MTP-bf16"),
         )?;
-    }
-    if matches!(
-        fixture.encoding,
-        Encoding::V4Mlx("mixed-2bit" | "optiq-2bit")
-    ) {
-        speculative::compare_embedded(&fixture.checkpoint, 4)?;
     }
     causal(fixture)
 }

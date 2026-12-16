@@ -1,5 +1,5 @@
 use super::{
-    fixtures::{vocabulary, write_schema_gguf_shards},
+    fixtures::{vocabulary, write_schema_gguf_with_values},
     Encoding, Fixture,
 };
 use anyhow::{anyhow, Result};
@@ -49,6 +49,27 @@ impl SparkGguf {
             latent,
         })
     }
+}
+
+// A publisher Q/K scale is scalar. Spark residual alpha and beta are both
+// derived from a single gate. Generate points in the converter's image so
+// the exact GGUF coefficients can be inverted for the publisher model.
+pub(super) fn publisher_coefficients(
+    tensor: &oi_kit_inference_checkpoint::schema::GgufTensorConstraint,
+) -> Option<Vec<f32>> {
+    let name = tensor.key.as_str();
+    let value = if name.ends_with("attn_q_norm.weight") {
+        3.87
+    } else if name.ends_with("attn_k_norm.weight") {
+        1.0
+    } else if name.ends_with("_resid_alpha.weight") {
+        0.75_f32.sqrt()
+    } else if name.ends_with("_resid_beta.weight") {
+        0.5
+    } else {
+        return None;
+    };
+    Some(vec![value; tensor.shape.iter().product()])
 }
 
 pub(super) fn spark(root: &Path, profile: SparkGguf) -> Result<Fixture> {
@@ -116,7 +137,7 @@ pub(super) fn spark(root: &Path, profile: SparkGguf) -> Result<Fixture> {
     let plan = gguf_plan(&args).map_err(|error| anyhow!(error))?;
     let checkpoint = root.join("muse-spark-00001-of-00002.gguf");
     let second_shard = root.join("muse-spark-00002-of-00002.gguf");
-    write_schema_gguf_shards(
+    write_schema_gguf_with_values(
         &checkpoint,
         Some(&second_shard),
         &metadata,
@@ -146,6 +167,7 @@ pub(super) fn spark(root: &Path, profile: SparkGguf) -> Result<Fixture> {
                 GgmlType::F32
             }
         },
+        publisher_coefficients,
     )?;
     Ok(Fixture {
         checkpoint: checkpoint.clone(),

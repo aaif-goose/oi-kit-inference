@@ -1,3 +1,9 @@
+#[cfg(feature = "audio")]
+#[path = "voice_observations.rs"]
+mod observations;
+#[path = "voice_sparse.rs"]
+mod sparse;
+
 use anyhow::{ensure, Context, Result};
 use oi_kit_inference_architectures::{
     configuration::{resolve_model_config, MODEL_CONFIGURATIONS},
@@ -90,11 +96,8 @@ fn sparse_artifact(root: &Path, bits: Option<u32>, facade: Option<bool>) -> Resu
     let mut index = BTreeMap::new();
     let mut headers = Vec::with_capacity(shards);
     let mut patches = BTreeMap::new();
-    let controls = if facade.is_some() {
-        generated_controls(voicechat.tts.codebook_size as i64)
-    } else {
-        BTreeMap::new()
-    };
+    let controls = generated_controls(voicechat.tts.codebook_size as i64);
+    let mut weights = BTreeMap::new();
     for shard in 0..shards {
         let name = if shards == 1 {
             "model.safetensors".to_owned()
@@ -129,6 +132,11 @@ fn sparse_artifact(root: &Path, bits: Option<u32>, facade: Option<bool>) -> Resu
                     .entry(name.clone())
                     .or_insert_with(Vec::new)
                     .push((offset, bytes));
+            } else {
+                weights
+                    .entry(name.clone())
+                    .or_insert_with(Vec::new)
+                    .push((offset, tensor, dtype));
             }
             offset = end;
         }
@@ -154,6 +162,17 @@ fn sparse_artifact(root: &Path, bits: Option<u32>, facade: Option<bool>) -> Resu
         let mut file = fs::File::create(root.join(&header.member))?;
         file.write_all(&header.bytes)?;
         file.set_len(header.file_len)?;
+        for &(offset, tensor, dtype) in weights.get(&header.member).into_iter().flatten() {
+            sparse::write(
+                &mut file,
+                header.bytes.len() as u64 + offset,
+                &tensor.key,
+                &tensor.shape,
+                dtype,
+                bits,
+                false,
+            )?;
+        }
         for &(offset, bytes) in patches.get(&header.member).into_iter().flatten() {
             file.seek(SeekFrom::Start(header.bytes.len() as u64 + offset))?;
             file.write_all(bytes)?;
@@ -166,7 +185,7 @@ fn sparse_artifact(root: &Path, bits: Option<u32>, facade: Option<bool>) -> Resu
             &config,
             &config_bytes,
             &controls,
-            host_layerwise,
+            Some(host_layerwise),
             None,
         );
     }
@@ -196,7 +215,7 @@ fn sparse_artifact(root: &Path, bits: Option<u32>, facade: Option<bool>) -> Resu
             revision: "fixture".into(),
         },
         checkpoint: CheckpointMetadata::SafeTensors {
-            config: config_bytes,
+            config: config_bytes.clone(),
             index: index_bytes,
             headers,
         },
@@ -214,7 +233,15 @@ fn sparse_artifact(root: &Path, bits: Option<u32>, facade: Option<bool>) -> Resu
         "admitted {} VoiceChat tensor descriptors, including {packed} affine weights",
         tensors.len()
     );
-    Ok(())
+    exercise_facade_artifact(
+        root,
+        oi_kit_inference::api::realtime::RealtimeArtifactRequest::safetensors(root),
+        &config,
+        &config_bytes,
+        &controls,
+        None,
+        None,
+    )
 }
 
 pub(super) fn facade_gguf(root: &Path, split: bool) -> Result<()> {
@@ -298,7 +325,7 @@ pub(super) fn facade_gguf(root: &Path, split: bool) -> Result<()> {
         &config,
         &config_bytes,
         &controls,
-        false,
+        Some(false),
         split_digests,
     )
 }
@@ -373,8 +400,14 @@ fn sparse_gguf(
         .collect::<Vec<_>>();
     let params = parameter_sources(config, Some(layout)).map_err(anyhow::Error::msg)?;
     let mut patches = BTreeMap::new();
+    let mut sources = BTreeMap::new();
     for (canonical, declaration) in &params {
         if let [key] = declaration.recipe.source_keys().as_slice() {
+            let shifted = matches!(
+                declaration.recipe,
+                oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe::SubtractOne { .. }
+            );
+            sources.insert((*key).to_owned(), (canonical.as_str(), shifted));
             if let Some(bytes) = controls.get(canonical.as_str()) {
                 patches.insert((*key).to_owned(), bytes.as_slice());
             }
@@ -384,6 +417,11 @@ fn sparse_gguf(
     let mut file = fs::File::create(path)?;
     let len = Writer::default().write_header(&mut file, &metadata, &tensors)?;
     file.set_len(len)?;
+    let shapes = plan
+        .common_tensors
+        .iter()
+        .map(|t| (t.key.as_str(), &t.shape))
+        .collect::<BTreeMap<_, _>>();
     for tensor in Checkpoint::open(path)?.tensors() {
         let descriptor = tensor.descriptor();
         let name = descriptor.name.as_str();
@@ -408,6 +446,19 @@ fn sparse_gguf(
             for _ in 0..descriptor.element_count()? {
                 file.write_all(&(-1.0f32).to_le_bytes())?;
             }
+        } else {
+            let &(key, shifted) = sources
+                .get(name)
+                .with_context(|| format!("no VoiceChat source for {name}"))?;
+            sparse::write(
+                &mut file,
+                descriptor.data_offset,
+                key,
+                shapes[name],
+                &format!("{:?}", descriptor.ggml_type),
+                None,
+                shifted,
+            )?;
         }
     }
     Ok(())
@@ -484,15 +535,26 @@ fn tokenizer_digests(metadata: &GgufMetadata) -> [String; 4] {
 fn split_character_tables() -> [(&'static str, Vec<u8>); 2] {
     use oi_kit_inference_architectures::voicechat::controls::VOICECHAT_SPLIT_CHARACTER_BUFFERS;
     let [ids, offsets] = VOICECHAT_SPLIT_CHARACTER_BUFFERS;
-    let entries = offsets.values - 1;
-    let width = ids.values / entries;
-    let extra = ids.values % entries;
-    let offsets_bytes = (0..=entries)
-        .flat_map(|id| ((id * width + id.min(extra)) as i64).to_le_bytes())
-        .collect();
-    let ids_bytes = (0..ids.values)
-        .flat_map(|id| ((id % 254) as i64).to_le_bytes())
-        .collect();
+    let tokens = generated_vocabulary();
+    let alphabet = tokens
+        .iter()
+        .filter_map(|s| {
+            let mut chars = s.chars();
+            let first = chars.next()?;
+            chars.next().is_none().then_some(first)
+        })
+        .enumerate()
+        .map(|(id, ch)| (ch, id as i64))
+        .collect::<BTreeMap<_, _>>();
+    let mut ids_bytes = Vec::with_capacity(ids.values * 8);
+    let mut offsets_bytes = Vec::with_capacity(offsets.values * 8);
+    offsets_bytes.extend_from_slice(&0i64.to_le_bytes());
+    for token in tokens {
+        for ch in token.chars() {
+            ids_bytes.extend_from_slice(&alphabet[&ch].to_le_bytes());
+        }
+        offsets_bytes.extend_from_slice(&((ids_bytes.len() / 8) as i64).to_le_bytes());
+    }
     [(ids.key, ids_bytes), (offsets.key, offsets_bytes)]
 }
 
@@ -509,7 +571,14 @@ fn generated_controls(cardinality: i64) -> BTreeMap<&'static str, Vec<u8>> {
     let vocab = VOICECHAT_INTEGER_BUFFERS[3].values;
     let mut special = vec![0; vocab];
     special[1] = 1;
+    // The base vocabulary uses EOS 12. The live text channel overrides
+    // EOS to 2 without rewriting the saved TTS conditioning buffers.
     special[12] = 2;
+    let continuation = generated_vocabulary()
+        .iter()
+        .map(|token| i64::from(!token.starts_with(['Ġ', '▁', '<'])))
+        .chain([0])
+        .collect();
     VOICECHAT_INTEGER_BUFFERS
         .into_iter()
         .zip([
@@ -517,7 +586,7 @@ fn generated_controls(cardinality: i64) -> BTreeMap<&'static str, Vec<u8>> {
             vec![0; 31],
             vec![vocab as i64 - 1],
             special,
-            vec![0; vocab + 1],
+            continuation,
             vec![vocab as i64],
         ])
         .map(|(entry, values)| {
@@ -531,12 +600,14 @@ fn generated_controls(cardinality: i64) -> BTreeMap<&'static str, Vec<u8>> {
 
 fn generated_vocabulary() -> Vec<String> {
     let mut vocabulary = (0..131072)
-        .map(|id| format!("<generated_{id}>"))
+        .map(|id| format!("g{id:05}"))
         .collect::<Vec<_>>();
     for (id, token) in [
         (0, "<unk>"),
         (1, "<s>"),
         (2, "</s>"),
+        (286, "ge"),
+        (300, "<generated_300>"),
         (1094, "^"),
         (1036, "$"),
     ] {
@@ -552,6 +623,19 @@ fn generated_vocabulary() -> Vec<String> {
     for (id, ch) in (32..).zip(characters) {
         vocabulary[id] = ch.to_string();
     }
+    // Keep the published split table geometry. Every generated character
+    // appears in the single-character alphabet, including the suffix.
+    let target =
+        oi_kit_inference_architectures::voicechat::controls::VOICECHAT_SPLIT_CHARACTER_BUFFERS[0]
+            .values;
+    let count = vocabulary.iter().map(|s| s.chars().count()).sum::<usize>();
+    for token in vocabulary
+        .iter_mut()
+        .filter(|s| s.starts_with('g') && s.len() > 2)
+        .take(target - count)
+    {
+        token.push('x');
+    }
     vocabulary
 }
 
@@ -561,7 +645,7 @@ fn exercise_facade_artifact(
     config: &Value,
     config_bytes: &[u8],
     controls: &BTreeMap<&'static str, Vec<u8>>,
-    host_layerwise: bool,
+    host_layerwise: Option<bool>,
     split: Option<SplitDigests>,
 ) -> Result<()> {
     use oi_kit_inference::api::realtime::{
@@ -699,7 +783,16 @@ fn exercise_facade_artifact(
         "prepared complete VoiceChat artifact with {} retained control bytes",
         retained.retained_integer_bytes()
     );
-    bind_facade_artifact(&prepared, &construction, host_layerwise)
+    #[cfg(feature = "audio")]
+    if crate::selected_ring_rank().is_none() {
+        observations::full(root, retained, &construction)?;
+    }
+    if let Some(host) = host_layerwise {
+        super::conformance("realtime_conformance", "voicechat", || {
+            bind_facade_artifact(&prepared, &construction, host)
+        })?;
+    }
+    Ok(())
 }
 
 fn protobuf_bytes(output: &mut Vec<u8>, field: u8, bytes: &[u8]) {
@@ -1197,6 +1290,7 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
     type Backend = Neural;
     type Sampling = HostTensorSampling<NativeTensor>;
 
+    fs::write(root.join("config.json"), OFFICIAL_CONFIG)?;
     let mut profile = released_configuration()?;
     // Keep the release's wire domains and cadence, including the fixed-Aria
     // prompt length. Only learned parameter dimensions are reduced.
@@ -1287,6 +1381,39 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
         bound == affine.len(),
         "expected every affine backbone matrix to bind"
     );
+    super::check("publisher_fp32", "voicechat", || {
+        let mut config = backbone_config;
+        if let Some(bits) = affine_bits {
+            config["quantization"] = json!({"bits": bits, "group_size": 64});
+        }
+        fs::write(root.join("backbone.json"), serde_json::to_vec(&config)?)?;
+        let prefix = [1, 17, 7, 4, 17];
+        let continuation = [21, 12, 31, 4];
+        let mut state = HybridState::device(backbone_layout.clone(), &[])?;
+        let mut rows = Vec::new();
+        for ids in
+            std::iter::once(prefix.as_slice()).chain(continuation.iter().map(std::slice::from_ref))
+        {
+            let tokens = NativeTensor::from_i32_slice(ids, &[1, ids.len().try_into()?], &context)?;
+            let scores = backbone
+                .forward(
+                    nemotron_h::EmbeddedInput::target(&tokens, None),
+                    &mut state,
+                    &context,
+                )?
+                .to_f32_vec(&context)?;
+            ensure!(scores.len() >= vocabulary && scores.len() % vocabulary == 0);
+            rows.push(scores[scores.len() - vocabulary..].to_vec());
+        }
+        super::publisher(
+            root,
+            "nemotron_h",
+            &prefix,
+            &continuation,
+            &rows,
+            "voicechat",
+        )
+    });
     let head_format = if let Some(bits) = affine_bits {
         use oi_kit_inference_checkpoint::{AffineQuantization, LinearFormat};
         use oi_kit_inference_nn::{LinearFormatSpec, ParameterSpec};
@@ -1355,6 +1482,13 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
         &context,
     )?;
     bind_generated(&mut decoder, &root.join("voicechat-codec"), &context)?;
+    let (mut encoder, mut rnnt) = input.into_parts();
+    let probe = observations::VoiceProbe::new(root, &context, true);
+    probe.perception(&mut encoder);
+    probe.rnnt(&mut rnnt);
+    probe.function(&mut function, width as i32);
+    probe.codec(&mut decoder);
+    let mut input = PerceptionRnnt::from_parts(encoder, rnnt)?;
     let controls = FeedbackControls::new(
         profile.codec.codebook_size as i32,
         oi_kit_inference_architectures::voicechat::channels::TEXT_EOS_ID,
@@ -1379,225 +1513,235 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
             })
             .collect(),
         CharacterFlags {
-            continuation: vec![0; vocabulary + 1],
+            continuation: (0..=vocabulary)
+                .map(|i| i32::from(i < vocabulary))
+                .collect(),
             continuation_pad: vocabulary as i32,
             special: vec![0; vocabulary],
             special_pad: vocabulary as i32 - 1,
         },
     )?;
-    let fusion = ChannelFusion::from_config(&profile.channels)?;
-    let prompt = NativeTensor::from_i32_slice(
-        &vec![0; prompt_frames as usize * 31],
-        &[1, prompt_frames, 31],
-        &context,
-    )?;
-    let prompt_layout = PromptLayout::new(1, prompt_frames, &vec![true; prompt_frames as usize])?;
-    let prefill = Invocation::Prefill {
-        prompt: Some((
-            &[3, 4],
-            PromptPolicy {
-                repeat: 1,
-                max_tokens: 8,
-            },
-        )),
-        codes: &prompt,
-        layout: &prompt_layout,
-        conditioning: PromptConditioning::Encoded(None),
-    };
-    let output_policy = OutputPolicy {
-        force_silence_on_eos: true,
-        silence_on_pad: &[false],
-        waveform: WaveformSilence::PreserveGenerated,
-    };
-    let live = Invocation::Live {
-        decisions: ChannelDecisionPolicy::Main {
-            agent_feedback: None,
-            function_feedback: None,
-            spoken_text: None,
-        }
-        .into(),
-        output: output_policy,
-    };
-    let mut components = Components {
-        input: &mut input,
-        backbone: OrdinaryBackbone::new(&mut backbone),
-        function: &mut function,
-        fusion: &fusion,
-        speech: SpeechComponents::new(&mut generator, &controls, &mut decoder)?,
-        characters: &characters,
-        max_character_cells: 128,
-        input_limits: PerceptionRnntLimits {
-            frame_capacity: 3,
-            rnnt: RnntLimits {
-                max_symbols_per_frame: 2,
-                hypothesis_capacity: 6,
-            },
-        },
-        vocabulary: TokenDomain::new(vocabulary),
-    };
-    let samples = (0..3 * INPUT_FRAME_SAMPLES)
-        .map(|index| {
-            (index as f32 * std::f32::consts::TAU * 440.0 / INPUT_SAMPLE_RATE as f32).sin() * 0.1
-        })
-        .collect::<Vec<_>>();
-    let mut run = |chunk| -> Result<_> {
-        let neural = JointRealtimeState::new(
-            HybridState::device(backbone_layout.clone(), &[])?,
-            KeyValueState::device(tts_layout.clone())?,
-            context.clone(),
-            RealtimeCopyLimits {
-                max_branch_bytes: 8 * 1024 * 1024,
-                max_total_copy_bytes: 32 * 1024 * 1024,
-            },
+    probe.tts(&mut generator, &characters, prompt_frames, &tts_layout);
+    super::conformance("controlled_session", "voicechat", || {
+        let fusion = ChannelFusion::from_config(&profile.channels)?;
+        let prompt = NativeTensor::from_i32_slice(
+            &vec![0; prompt_frames as usize * 31],
+            &[1, prompt_frames, 31],
+            &context,
         )?;
-        let initial = State::new(
-            InputState::new(&profile.perception.preprocessor, FrontendOptions::default())?,
-            neural,
-            FeedbackTokens::new(12, 12)?,
-        );
-        let mut state = RealtimeGenerationState::<
-            _,
-            _,
-            _,
-            _,
-            _,
-            EagerCompletion<oi_kit_inference_core::BackendFailure>,
-        >::new(
-            initial,
-            schedule.generation_contract(),
-            ScheduleState::new(schedule.clone()),
-            (),
-            vec![AgentSampler::new(AgentSamplingPolicy::streaming_defaults(
-                8,
-            )?)],
-            Some(HostRandomState::with_seed(73)),
-        )?;
-        let mut branch = state.branch()?;
-        let startup =
-            components.execute::<Sampling, _, _, _>(&prefill, &mut branch, None, &context)?;
-        ensure!(startup.prompt_hidden.is_some());
-        branch.attach_submission_completion(EagerCompletion::completed())?;
-        state.commit_branch(branch)?;
-        let mut decisions = Vec::new();
-        let mut perception = Vec::new();
-        let mut samples_out = Vec::new();
-        for index in 0..3 {
-            let mut branch = state.branch()?;
-            if index == 0 {
-                for pcm in samples.chunks(chunk) {
-                    branch
-                        .model_state_mut()
-                        .input
-                        .submit(pcm, INPUT_SAMPLE_RATE)?;
-                }
+        let prompt_layout =
+            PromptLayout::new(1, prompt_frames, &vec![true; prompt_frames as usize])?;
+        let prefill = Invocation::Prefill {
+            prompt: Some((
+                &[3, 4],
+                PromptPolicy {
+                    repeat: 1,
+                    max_tokens: 8,
+                },
+            )),
+            codes: &prompt,
+            layout: &prompt_layout,
+            conditioning: PromptConditioning::Encoded(None),
+        };
+        let output_policy = OutputPolicy {
+            force_silence_on_eos: true,
+            silence_on_pad: &[false],
+            waveform: WaveformSilence::PreserveGenerated,
+        };
+        let live = Invocation::Live {
+            decisions: ChannelDecisionPolicy::Main {
+                agent_feedback: None,
+                function_feedback: None,
+                spoken_text: None,
             }
-            let candidate =
-                components.execute::<Sampling, _, _, _>(&live, &mut branch, None, &context)?;
-            let frame = candidate
-                .input
-                .context("missing VoiceChat perception output")?;
-            let projected = frame.projected.to_f32_vec(&context)?;
-            ensure!(!frame.emitted.is_empty() && projected.iter().all(|value| value.is_finite()));
-            perception.push((frame.start_sample, projected, frame.emitted));
-            let decision = candidate
-                .decisions
-                .context("missing VoiceChat channel decisions")?;
-            ensure!(decision.spoken_text == decision.raw_agent_id);
-            let audio = candidate
-                .speech
-                .context("missing VoiceChat speech output")?;
-            let pcm = audio.pcm.to_f32_vec(&context)?;
-            ensure!(pcm.len() == schedule.output_samples_per_frame() as usize);
-            samples_out.extend(pcm);
-            decisions.push((
-                decision.raw_agent_id,
-                decision.raw_function_id,
-                audio.generated.to_i32_vec(&context)?,
-            ));
+            .into(),
+            output: output_policy,
+        };
+        let mut components = Components {
+            input: &mut input,
+            backbone: OrdinaryBackbone::new(&mut backbone),
+            function: &mut function,
+            fusion: &fusion,
+            speech: SpeechComponents::new(&mut generator, &controls, &mut decoder)?,
+            characters: &characters,
+            max_character_cells: 128,
+            input_limits: PerceptionRnntLimits {
+                frame_capacity: 3,
+                rnnt: RnntLimits {
+                    max_symbols_per_frame: 2,
+                    hypothesis_capacity: 6,
+                },
+            },
+            vocabulary: TokenDomain::new(vocabulary),
+        };
+        let samples = (0..3 * INPUT_FRAME_SAMPLES)
+            .map(|index| {
+                (index as f32 * std::f32::consts::TAU * 440.0 / INPUT_SAMPLE_RATE as f32).sin()
+                    * 0.1
+            })
+            .collect::<Vec<_>>();
+        let mut run = |chunk| -> Result<_> {
+            let neural = JointRealtimeState::new(
+                HybridState::device(backbone_layout.clone(), &[])?,
+                KeyValueState::device(tts_layout.clone())?,
+                context.clone(),
+                RealtimeCopyLimits {
+                    max_branch_bytes: 8 * 1024 * 1024,
+                    max_total_copy_bytes: 32 * 1024 * 1024,
+                },
+            )?;
+            let initial = State::new(
+                InputState::new(&profile.perception.preprocessor, FrontendOptions::default())?,
+                neural,
+                FeedbackTokens::new(12, 12)?,
+            );
+            let mut state = RealtimeGenerationState::<
+                _,
+                _,
+                _,
+                _,
+                _,
+                EagerCompletion<oi_kit_inference_core::BackendFailure>,
+            >::new(
+                initial,
+                schedule.generation_contract(),
+                ScheduleState::new(schedule.clone()),
+                (),
+                vec![AgentSampler::new(AgentSamplingPolicy::streaming_defaults(
+                    8,
+                )?)],
+                Some(HostRandomState::with_seed(73)),
+            )?;
+            let mut branch = state.branch()?;
+            let startup =
+                components.execute::<Sampling, _, _, _>(&prefill, &mut branch, None, &context)?;
+            ensure!(startup.prompt_hidden.is_some());
             branch.attach_submission_completion(EagerCompletion::completed())?;
             state.commit_branch(branch)?;
-        }
-        let mut branch = state.branch()?;
-        let tail = components
-            .execute::<Sampling, _, _, _>(&Invocation::Drain, &mut branch, None, &context)?
-            .tail
-            .context("missing VoiceChat waveform tail")?
-            .to_f32_vec(&context)?;
-        ensure!(tail.len() == schedule.output_delay_samples() as usize);
-        samples_out.extend(tail);
-        branch.attach_submission_completion(EagerCompletion::completed())?;
-        state.commit_branch(branch)?;
-        let progress = state.schedule_state().progress();
+            let mut decisions = Vec::new();
+            let mut perception = Vec::new();
+            let mut samples_out = Vec::new();
+            for index in 0..3 {
+                let mut branch = state.branch()?;
+                if index == 0 {
+                    for pcm in samples.chunks(chunk) {
+                        branch
+                            .model_state_mut()
+                            .input
+                            .submit(pcm, INPUT_SAMPLE_RATE)?;
+                    }
+                }
+                let candidate =
+                    components.execute::<Sampling, _, _, _>(&live, &mut branch, None, &context)?;
+                let frame = candidate
+                    .input
+                    .context("missing VoiceChat perception output")?;
+                let projected = frame.projected.to_f32_vec(&context)?;
+                ensure!(
+                    !frame.emitted.is_empty() && projected.iter().all(|value| value.is_finite())
+                );
+                perception.push((frame.start_sample, projected, frame.emitted));
+                let decision = candidate
+                    .decisions
+                    .context("missing VoiceChat channel decisions")?;
+                ensure!(decision.spoken_text == decision.raw_agent_id);
+                let audio = candidate
+                    .speech
+                    .context("missing VoiceChat speech output")?;
+                let pcm = audio.pcm.to_f32_vec(&context)?;
+                ensure!(pcm.len() == schedule.output_samples_per_frame() as usize);
+                samples_out.extend(pcm);
+                decisions.push((
+                    decision.raw_agent_id,
+                    decision.raw_function_id,
+                    audio.generated.to_i32_vec(&context)?,
+                ));
+                branch.attach_submission_completion(EagerCompletion::completed())?;
+                state.commit_branch(branch)?;
+            }
+            let mut branch = state.branch()?;
+            let tail = components
+                .execute::<Sampling, _, _, _>(&Invocation::Drain, &mut branch, None, &context)?
+                .tail
+                .context("missing VoiceChat waveform tail")?
+                .to_f32_vec(&context)?;
+            ensure!(tail.len() == schedule.output_delay_samples() as usize);
+            samples_out.extend(tail);
+            branch.attach_submission_completion(EagerCompletion::completed())?;
+            state.commit_branch(branch)?;
+            let progress = state.schedule_state().progress();
+            ensure!(
+                progress.backbone_positions == 3 + 4
+                    && progress.codec_frames == 3
+                    && progress.codec_finished
+            );
+            ensure!(
+                samples_out.iter().all(|value| value.is_finite())
+                    && samples_out.iter().any(|value| value.abs() > 1e-6)
+            );
+            Ok((decisions, samples_out, perception))
+        };
+        let baseline = run(samples.len())?;
         ensure!(
-            progress.backbone_positions == 3 + 4
-                && progress.codec_frames == 3
-                && progress.codec_finished
-        );
-        ensure!(
-            samples_out.iter().all(|value| value.is_finite())
-                && samples_out.iter().any(|value| value.abs() > 1e-6)
-        );
-        Ok((decisions, samples_out, perception))
-    };
-    let baseline = run(samples.len())?;
-    ensure!(
         baseline == run(379)?,
         "PCM chunking changed coupled VoiceChat channel decisions, codec IDs or synthesized PCM"
     );
-    // Refinement may also advance one slot at a time from the same
-    // unpublished speech frame, without another causal invocation.
-    use oi_kit_inference_architectures::voicechat::{
-        tts_ingress::SpeakerPrompt, tts_mog::TtsError,
-    };
-    let mut caches = KeyValueState::<Cache>::device(tts_layout)?;
-    let speech = &mut components.speech;
-    let state = speech.prefill(
-        &prompt,
-        &prompt_layout,
-        SpeakerPrompt::Aria,
-        None,
-        caches.as_mut(),
-        &context,
-    )?;
-    let frame = speech.begin_text_frame(
-        &state,
-        &[i32::try_from(baseline.0[0].0)?],
-        &characters,
-        128,
-        output_policy,
-        caches.as_mut(),
-        &context,
-    )?;
-    let draw = |slot: usize, logits: &NativeTensor, _: f64| -> Result<_, TtsError> {
-        let scores = logits.to_f32_vec(&context)?;
-        let mixture = scores
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .ok_or(TtsError::Shape("missing mixture scores"))?
-            .0 as i32;
-        Ok((
-            NativeTensor::from_i32_slice(&[mixture], &[1, 1], &context)?,
-            NativeTensor::from_f32_slice(&[0.1 * (slot + 1) as f32; 8], &[1, 1, 8], &context)?,
-        ))
-    };
-    let uninterrupted = speech.generate_frame(&frame, draw, &context)?;
-    let mut controlled = frame;
-    while controlled.tts().refinement().next_slot().is_some() {
-        controlled = speech.advance_frame(&controlled, draw, &context)?;
-    }
-    let uninterrupted = speech.render(&uninterrupted, &context)?;
-    let controlled = speech.render(&controlled, &context)?;
-    ensure!(
-        uninterrupted.generated.to_i32_vec(&context)?
-            == controlled.generated.to_i32_vec(&context)?
-            && uninterrupted.pcm.to_f32_vec(&context)? == controlled.pcm.to_f32_vec(&context)?,
-        "controlled refinement changed VoiceChat codec IDs or PCM"
-    );
-    println!(
-        "compared {} coupled VoiceChat frames and {} synthesized PCM samples",
-        baseline.0.len(),
-        baseline.1.len()
-    );
-    Ok(())
+        // Refinement may also advance one slot at a time from the same
+        // unpublished speech frame, without another causal invocation.
+        use oi_kit_inference_architectures::voicechat::{
+            tts_ingress::SpeakerPrompt, tts_mog::TtsError,
+        };
+        let mut caches = KeyValueState::<Cache>::device(tts_layout)?;
+        let speech = &mut components.speech;
+        let state = speech.prefill(
+            &prompt,
+            &prompt_layout,
+            SpeakerPrompt::Aria,
+            None,
+            caches.as_mut(),
+            &context,
+        )?;
+        let frame = speech.begin_text_frame(
+            &state,
+            &[i32::try_from(baseline.0[0].0)?],
+            &characters,
+            128,
+            output_policy,
+            caches.as_mut(),
+            &context,
+        )?;
+        let draw = |slot: usize, logits: &NativeTensor, _: f64| -> Result<_, TtsError> {
+            let scores = logits.to_f32_vec(&context)?;
+            let mixture = scores
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .ok_or(TtsError::Shape("missing mixture scores"))?
+                .0 as i32;
+            Ok((
+                NativeTensor::from_i32_slice(&[mixture], &[1, 1], &context)?,
+                NativeTensor::from_f32_slice(&[0.1 * (slot + 1) as f32; 8], &[1, 1, 8], &context)?,
+            ))
+        };
+        let uninterrupted = speech.generate_frame(&frame, draw, &context)?;
+        let mut controlled = frame;
+        while controlled.tts().refinement().next_slot().is_some() {
+            controlled = speech.advance_frame(&controlled, draw, &context)?;
+        }
+        let uninterrupted = speech.render(&uninterrupted, &context)?;
+        let controlled = speech.render(&controlled, &context)?;
+        ensure!(
+            uninterrupted.generated.to_i32_vec(&context)?
+                == controlled.generated.to_i32_vec(&context)?
+                && uninterrupted.pcm.to_f32_vec(&context)?
+                    == controlled.pcm.to_f32_vec(&context)?,
+            "controlled refinement changed VoiceChat codec IDs or PCM"
+        );
+        println!(
+            "compared {} coupled VoiceChat frames and {} synthesized PCM samples",
+            baseline.0.len(),
+            baseline.1.len()
+        );
+        Ok(())
+    })
 }
