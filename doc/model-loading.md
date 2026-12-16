@@ -46,6 +46,74 @@ Realtime preparation checks required capabilities against the selected factory
 before checkpoint payload materialization. A bound protocol retains the admitted
 state and execution resources.
 
+## Restricting automatic weight residency
+
+`AutomaticPlannerPolicy::allowed_weight_residencies` accepts any nonempty subset
+of `FullyResident`, `LayerwiseHost`, and `DenseDiskStream`. The planner tries
+ordinary weights in that order. `allow_independent_expert_cache` controls
+whether routed experts can use a separate cache with any permitted strategy.
+The default policy allows all three strategies and independent caching.
+
+This example uses the `mlx` and `metal` features and a checkpoint with paged
+state and prompt-cache support. It keeps ordinary weights on the device.
+The planner prefers to keep all experts there too. If the full model exceeds
+the budget, the planner can size a cache and scratch space from the remaining
+headroom and check the resulting plan against the same inspection. Cache misses
+can read routed experts from checkpoint storage without streaming ordinary layers.
+
+```rust
+use oi_kit_inference::{api::LoadedModel, backends::MlxBackendFactory};
+use oi_kit_inference_core::{
+    AutomaticMemoryWorkload, AutomaticPlanRequest, AutomaticPlanner, AutomaticPlannerPolicy,
+    DevicePlan, InputTokenCount, PagedStatePlan, WeightResidencyStrategy,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut policy = AutomaticPlannerPolicy::default();
+    policy.allowed_weight_residencies = [WeightResidencyStrategy::FullyResident].into();
+    policy.allow_independent_expert_cache = true;
+    let planner = AutomaticPlanner::new(policy);
+
+    let factory = MlxBackendFactory::default();
+    let device = DevicePlan::new("mlx", "metal:0")?;
+    let request = AutomaticPlanRequest::new("/path/to/model", device).with_memory_workload(
+        AutomaticMemoryWorkload {
+            input: InputTokenCount::text(2048),
+            output_tokens: 256,
+            batch_size: 1,
+        },
+    );
+    let pages = PagedStatePlan::new(128, 512 << 20, 0)?;
+    let retained = planner.plan_retained_with_overrides(&factory, &request, |plan, _| {
+        Ok(plan.clone()
+            .with_paged_state(pages.clone())
+            .with_prompt_cache_persistence(true))
+    })?;
+    let (report, inspection) = retained.into_parts();
+    println!("{}", report.explanation.summary);
+    let _planned = LoadedModel::load_inspected_execution_plan(
+        &factory, inspection, &report.plan, None,
+    )?;
+    Ok(())
+}
+```
+
+For strict full residency, set `allow_independent_expert_cache = false` with
+the same resident-only set. State paging, prompt-cache storage and weight
+transformations remain independent. The example requests import and export
+support. Attach a [prompt-cache store](execution-control.md#automatic-prompt-cache-reuse)
+separately for automatic reuse.
+
+Use the policy to restrict placement. An override that rewrites all three
+unrestricted candidates to `ResidencyPlan::FullyResident` suppresses automatic
+resident expert-cache sizing. Overrides must preserve the policy, including
+external draft placement. Ineligible historical plans are ignored before ranking.
+An empty set or a conflicting override yields `AutomaticPlanningError::Invalid`.
+If no permitted candidate fits, `ResourceExhausted` reports the policy and
+memory evidence. `Unsupported` reports capability rejections. Automatic cache
+sizing requires a forecast that identifies resident expert bytes and enough
+headroom, plus admission and a fitting forecast for the cached plan.
+
 ## Automatic residency for native decisions
 
 Applications discover a native decision artifact with
