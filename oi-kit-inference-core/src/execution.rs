@@ -111,7 +111,8 @@ impl DevicePlan {
 #[serde(tag = "mode", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ResidencyPlan {
-    /// Retain all selected weights on the execution device.
+    /// Retain ordinary weights on the execution device. Routed experts also
+    /// remain resident unless [`ExecutionPlan::expert_cache`] selects a separate cache.
     #[default]
     FullyResident,
     /// Retain repeated groups on the host and promote a bounded device window.

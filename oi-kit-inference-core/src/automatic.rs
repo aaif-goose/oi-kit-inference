@@ -19,6 +19,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -417,18 +418,57 @@ pub struct ExecutionPlanReport {
     pub explanation: PlanExplanation,
 }
 
+/// Ordinary weight placement eligible for automatic planning. The planner
+/// supplies the budgets and window sizes of the corresponding [`ResidencyPlan`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WeightResidencyStrategy {
+    /// Keep ordinary weights on the execution device.
+    FullyResident,
+    /// Stage a bounded device window from host memory.
+    LayerwiseHost,
+    /// Stream ordinary weights from checkpoint storage.
+    DenseDiskStream,
+}
+
+impl WeightResidencyStrategy {
+    const ALL: [Self; 3] = [
+        Self::FullyResident,
+        Self::LayerwiseHost,
+        Self::DenseDiskStream,
+    ];
+
+    fn of(plan: &ResidencyPlan) -> Self {
+        match plan {
+            ResidencyPlan::FullyResident => Self::FullyResident,
+            ResidencyPlan::LayerwiseHost { .. } => Self::LayerwiseHost,
+            ResidencyPlan::DenseDiskStream { .. } => Self::DenseDiskStream,
+        }
+    }
+}
+
 /// Tunable, serializable automatic-planning policy.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct AutomaticPlannerPolicy {
+    /// Nonempty set of permitted ordinary weight placements, including for
+    /// external drafts. The planner tries resident, host, then disk in that
+    /// order. All are eligible by default.
+    pub allowed_weight_residencies: BTreeSet<WeightResidencyStrategy>,
+    /// Permit independent routed-expert caching alongside any allowed placement
+    /// (default true). Set false with resident-only weights to require all
+    /// experts to remain resident too.
+    pub allow_independent_expert_cache: bool,
     /// Device budget used when current device availability is unavailable.
     pub device_memory_fallback_bytes: u64,
     /// Host budget used when current host availability is unavailable.
     pub host_memory_fallback_bytes: u64,
     /// Percentage of observed free memory reserved for runtime state and drift.
     pub memory_headroom_percent: u8,
-    /// Percentage of bounded residency budgets assigned to routed experts.
+    /// Percentage of layerwise or disk streaming budgets assigned to routed experts.
+    /// With resident ordinary weights the cache uses forecast headroom instead.
     pub expert_cache_share_percent: u8,
     /// Repeated execution groups retained in the layerwise device window.
     pub device_layer_window: usize,
@@ -443,6 +483,8 @@ pub struct AutomaticPlannerPolicy {
 impl Default for AutomaticPlannerPolicy {
     fn default() -> Self {
         Self {
+            allowed_weight_residencies: WeightResidencyStrategy::ALL.into(),
+            allow_independent_expert_cache: true,
             device_memory_fallback_bytes: 4 << 30,
             host_memory_fallback_bytes: 16 << 30,
             memory_headroom_percent: 10,
@@ -452,6 +494,47 @@ impl Default for AutomaticPlannerPolicy {
             embedded_mtp_draft_tokens: 3,
             minimum_feedback_tokens: 1,
         }
+    }
+}
+
+impl AutomaticPlannerPolicy {
+    fn restricts_ordinary_weights(&self) -> bool {
+        self.allowed_weight_residencies.len() != WeightResidencyStrategy::ALL.len()
+    }
+
+    fn validate_residency(&self, plan: &ExecutionPlan) -> Result<(), AutomaticPlanningError> {
+        let check = |role: &str, residency: &ResidencyPlan| {
+            let strategy = WeightResidencyStrategy::of(residency);
+            if !self.allowed_weight_residencies.contains(&strategy) {
+                return Err(AutomaticPlanningError::Invalid(format!(
+                    "{role} weight strategy {strategy:?} is prohibited; {}",
+                    self.residency_limits()
+                )));
+            }
+            Ok(())
+        };
+        check("target", plan.residency())?;
+        if let DraftingPlan::External { residency, .. } = plan.drafting() {
+            check("draft", residency)?;
+        }
+        if !self.allow_independent_expert_cache && plan.expert_cache().is_some() {
+            return Err(AutomaticPlanningError::Invalid(
+                "automatic weight policy prohibits an independent expert cache".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn residency_limits(&self) -> String {
+        format!(
+            "permitted ordinary weight strategies: {:?}; independent expert cache: {}",
+            self.allowed_weight_residencies,
+            if self.allow_independent_expert_cache {
+                "allowed"
+            } else {
+                "prohibited"
+            },
+        )
     }
 }
 
@@ -2149,7 +2232,11 @@ impl AutomaticPlanner {
     ///
     /// The override function must be deterministic and idempotent. It receives the retained
     /// architecture observations and must preserve the request's device and single-device
-    /// topology. Feedback is eligible only when its measured plan already satisfies overrides.
+    /// topology. Overrides must respect the weight policy, including for external drafts.
+    /// Feedback is eligible only when its measured plan already satisfies both constraints.
+    /// With unrestricted placement, overriding every candidate to fully resident
+    /// suppresses automatic expert-cache sizing. To keep sizing, restrict ordinary
+    /// weights through [`AutomaticPlannerPolicy::allowed_weight_residencies`] instead.
     pub fn plan_retained_with_overrides<B: AutomaticPlanningBackend<P>, P>(
         &self,
         backend: &B,
@@ -2236,19 +2323,20 @@ impl AutomaticPlanner {
             },
             None => DraftingPlan::Disabled,
         };
-        let mut candidates = base_candidates(
+        let candidates = base_candidates(
             request.device.clone(),
             device_budget,
             host_budget,
             &self.policy,
-        );
-        for candidate in &mut candidates {
-            candidate.drafting = drafting.clone();
-            *candidate = overrides(candidate, &resources)?;
-        }
-        let forced_full_residency = candidates
-            .iter()
-            .all(|candidate| matches!(candidate.residency(), ResidencyPlan::FullyResident));
+        )
+        .map(|candidate| overrides(&candidate.with_drafting(drafting.clone()), &resources))
+        .collect::<Result<Vec<_>, _>>()?;
+        // Preserve the implicit opt-out for callers that rewrite all three
+        // placements to resident. A restricted set has explicit expert policy.
+        let resident_override = !self.policy.restricts_ordinary_weights()
+            && candidates
+                .iter()
+                .all(|candidate| matches!(candidate.residency(), ResidencyPlan::FullyResident));
         let mut entries = vec![PlanExplanationEntry {
             level: PlanExplanationLevel::Decision,
             code: "single_device_scope".into(),
@@ -2267,6 +2355,13 @@ impl AutomaticPlanner {
                 host_budget,
             ),
         });
+        if self.policy.restricts_ordinary_weights() || !self.policy.allow_independent_expert_cache {
+            entries.push(PlanExplanationEntry {
+                level: PlanExplanationLevel::Decision,
+                code: "weight_residency_policy".into(),
+                detail: self.policy.residency_limits(),
+            });
+        }
         let default_weights = observed_u64(&resources.materialized_parameter_bytes);
         let resident_evidence = |peaks: Option<CandidateMemoryPeaks>| {
             peaks.unwrap_or(CandidateMemoryPeaks {
@@ -2285,7 +2380,7 @@ impl AutomaticPlanner {
                        minima: &mut Vec<u64>,
                        resources: &mut ModelResourceProfile|
          -> Result<Option<(ExecutionPlan, bool)>, AutomaticPlanningError> {
-            validate_candidate(&candidate, request)?;
+            validate_candidate(&candidate, request, &self.policy)?;
             let mut admission = backend.admit_candidate(&inspection, &candidate)?;
             let peaks = admission
                 .supported
@@ -2344,36 +2439,54 @@ impl AutomaticPlanner {
                     ),
                 });
             }
-            if !fits
-                && admission.supported
-                && !forced_full_residency
-                && candidate.expert_cache().is_none()
-                && matches!(candidate.residency(), ResidencyPlan::FullyResident)
-            {
-                if let Some(cache) = peaks.and_then(|p| {
+            let cache = peaks
+                .filter(|_| {
+                    resident
+                        && !fits
+                        && !resident_override
+                        && self.policy.allow_independent_expert_cache
+                        && candidate.expert_cache().is_none()
+                })
+                .and_then(|p| {
                     p.bounded_experts(
                         device_budget,
                         host_budget,
                         hardware.physical_memory_semantics,
                     )
-                }) {
-                    let bounded =
-                        overrides(&candidate.clone().with_expert_cache(Some(cache)), resources)?;
-                    validate_candidate(&bounded, request)?;
-                    if bounded.expert_cache().is_some()
-                        && backend.admit_candidate(&inspection, &bounded)?.supported
-                        && backend
+                });
+            if let Some(cache) = cache {
+                let bounded =
+                    overrides(&candidate.clone().with_expert_cache(Some(cache)), resources)?;
+                validate_candidate(&bounded, request, &self.policy)?;
+                if bounded.expert_cache().is_some() {
+                    let expert = backend.admit_candidate(&inspection, &bounded)?;
+                    let reason = if expert.supported {
+                        let forecast = backend
                             .memory_peaks(&inspection, &bounded, &hardware, request.memory_workload)
-                            .and_then(|p| p.fits(device_budget, host_budget))
-                            == Some(true)
-                    {
-                        entries.push(PlanExplanationEntry {
-                            level: PlanExplanationLevel::Decision,
-                            code: "expert_cache_selected".into(),
-                            detail: "ordinary weights fit, with remaining headroom assigned to an independent expert cache".into(),
-                        });
-                        return Ok(Some((bounded, false)));
-                    }
+                            .unwrap_or_default();
+                        if forecast.fits(device_budget, host_budget) == Some(true) {
+                            entries.push(PlanExplanationEntry {
+                                level: PlanExplanationLevel::Decision,
+                                code: "expert_cache_selected".into(),
+                                detail: "ordinary weights fit, with remaining headroom assigned to an independent expert cache".into(),
+                            });
+                            return Ok(Some((bounded, false)));
+                        }
+                        // The full model's minimum need not apply to a cached plan.
+                        let pool = forecast.execution;
+                        minima.push(pool.loading.lower_bytes.max(pool.generation.lower_bytes));
+                        format!(
+                            "forecast does not establish a fit (loading {}, generation {}, budget {device_budget} bytes)",
+                            pool.loading, pool.generation,
+                        )
+                    } else {
+                        rejection(&expert).to_owned()
+                    };
+                    entries.push(PlanExplanationEntry {
+                        level: PlanExplanationLevel::Rejection,
+                        code: "expert_cache_not_admitted".into(),
+                        detail: format!("independent expert cache: {reason}"),
+                    });
                 }
             }
             if !fits && admission.supported {
@@ -2523,7 +2636,7 @@ impl AutomaticPlanner {
         let (mut plan, provisional_resident) = selected.ok_or_else(|| {
             let details = entries
                 .iter()
-                .filter(|entry| entry.level == PlanExplanationLevel::Rejection)
+                .filter(|entry| entry.level == PlanExplanationLevel::Rejection || entry.code == "weight_residency_policy")
                 .map(|entry| entry.detail.as_str())
                 .collect::<Vec<_>>()
                 .join("; ");
@@ -2563,12 +2676,13 @@ impl AutomaticPlanner {
         }
         .to_string();
 
-        if !matches!(plan.residency(), ResidencyPlan::FullyResident)
+        if self.policy.allow_independent_expert_cache
+            && !matches!(plan.residency(), ResidencyPlan::FullyResident)
             && plan.expert_cache().is_none()
         {
             let expert_plan =
                 overrides(&with_expert_cache(plan.clone(), &self.policy), &resources)?;
-            validate_candidate(&expert_plan, request)?;
+            validate_candidate(&expert_plan, request, &self.policy)?;
             let mut expert = backend.admit_candidate(&inspection, &expert_plan)?;
             probe_candidate(
                 backend,
@@ -2608,7 +2722,7 @@ impl AutomaticPlanner {
                     return Ok(None);
                 };
                 let candidate = plan.clone().with_drafting(sidecar.drafting);
-                validate_candidate(&candidate, request).map_err(|error| error.to_string())?;
+                validate_candidate(&candidate, request, &self.policy).map_err(|error| error.to_string())?;
                 if !matches!(candidate.drafting(), DraftingPlan::External {
                     placement: crate::DraftPlacementPlan::Target,
                     residency: ResidencyPlan::FullyResident,
@@ -2698,6 +2812,7 @@ impl AutomaticPlanner {
             });
         }
 
+        validate_candidate(&plan, request, &self.policy)?;
         let final_admission = backend.admit_candidate(&inspection, &plan)?;
         if !final_admission.supported {
             return Err(AutomaticPlanningError::Unsupported {
@@ -2742,6 +2857,11 @@ fn validate_request(
     request: &AutomaticPlanRequest,
     policy: &AutomaticPlannerPolicy,
 ) -> Result<(), AutomaticPlanningError> {
+    if policy.allowed_weight_residencies.is_empty() {
+        return Err(AutomaticPlanningError::Invalid(
+            "automatic planning requires at least one permitted ordinary weight strategy".into(),
+        ));
+    }
     if request.schema_version != AUTOMATIC_SCHEMA_VERSION {
         return Err(AutomaticPlanningError::Invalid(format!(
             "automatic request schema {} does not match supported schema {}",
@@ -2823,28 +2943,35 @@ fn base_candidates(
     device_budget: u64,
     host_budget: u64,
     policy: &AutomaticPlannerPolicy,
-) -> [ExecutionPlan; 3] {
-    let mut resident = ExecutionPlan::fully_resident(device);
-    resident.max_cached_shards = policy.max_cached_shards;
-    let mut layerwise = resident.clone();
-    layerwise.residency = ResidencyPlan::LayerwiseHost {
-        device_layer_window: policy.device_layer_window,
-        device_budget_bytes: Some(device_budget),
-        host_budget_bytes: Some(host_budget),
-    };
-    let mut disk = resident.clone();
-    disk.residency = ResidencyPlan::DenseDiskStream {
-        device_budget_bytes: device_budget,
-        host_budget_bytes: host_budget,
-        host_lookahead: usize::from(host_budget > 0) * 2,
-        background_queue: usize::from(host_budget > 0) * 2,
-    };
-    [resident, layerwise, disk]
+) -> impl Iterator<Item = ExecutionPlan> + '_ {
+    WeightResidencyStrategy::ALL
+        .into_iter()
+        .filter(|strategy| policy.allowed_weight_residencies.contains(strategy))
+        .map(move |strategy| {
+            let residency = match strategy {
+                WeightResidencyStrategy::FullyResident => ResidencyPlan::FullyResident,
+                WeightResidencyStrategy::LayerwiseHost => ResidencyPlan::LayerwiseHost {
+                    device_layer_window: policy.device_layer_window,
+                    device_budget_bytes: Some(device_budget),
+                    host_budget_bytes: Some(host_budget),
+                },
+                WeightResidencyStrategy::DenseDiskStream => ResidencyPlan::DenseDiskStream {
+                    device_budget_bytes: device_budget,
+                    host_budget_bytes: host_budget,
+                    host_lookahead: usize::from(host_budget > 0) * 2,
+                    background_queue: usize::from(host_budget > 0) * 2,
+                },
+            };
+            ExecutionPlan::fully_resident(device.clone())
+                .with_max_cached_shards(policy.max_cached_shards)
+                .with_residency(residency)
+        })
 }
 
 fn validate_candidate(
     plan: &ExecutionPlan,
     request: &AutomaticPlanRequest,
+    policy: &AutomaticPlannerPolicy,
 ) -> Result<(), AutomaticPlanningError> {
     plan.validate_structure()
         .map_err(|error| AutomaticPlanningError::Invalid(error.to_string()))?;
@@ -2856,7 +2983,7 @@ fn validate_candidate(
             "automatic overrides must preserve the selected device and singleton topology".into(),
         ));
     }
-    Ok(())
+    policy.validate_residency(plan)
 }
 
 fn probe_candidate<B: AutomaticPlanningBackend<P>, P>(
@@ -2986,6 +3113,7 @@ fn select_feedback_plan<B: AutomaticPlanningBackend<P>, P>(
             || prior_resources.model_family != resources.model_family
             || prior_hardware.operating_system != hardware.operating_system
             || prior_hardware.architecture != hardware.architecture
+            || validate_candidate(plan, request, policy).is_err()
             || (matches!(plan.drafting, DraftingPlan::External { .. }) && plan != selected)
             || overrides(plan, resources)? != *plan
             || matches!(plan.drafting, DraftingPlan::Embedded { max_draft_tokens, .. }
@@ -3010,9 +3138,7 @@ fn select_feedback_plan<B: AutomaticPlanningBackend<P>, P>(
     }
     let mut accepted = Vec::new();
     for (plan, mut rates) in groups {
-        if validate_candidate(&plan, request).is_err()
-            || !backend.admit_candidate(inspection, &plan)?.supported
-        {
+        if !backend.admit_candidate(inspection, &plan)?.supported {
             continue;
         }
         rates.sort_by(f64::total_cmp);

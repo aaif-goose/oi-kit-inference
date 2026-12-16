@@ -122,7 +122,7 @@ pub use automatic::{
     RetainedAutomaticPlan, SelectedExecutionPlanDrafting, SelectedExecutionPlanTarget,
     SelectedExecutionPlanTargetFor, SelectedRankResourceProfile, SpeculativeDecodingTelemetry,
     TimingTelemetry, TokenizerCompatibilityError, TokenizerCompatibilityProof, TransferTelemetry,
-    AUTOMATIC_SCHEMA_VERSION,
+    WeightResidencyStrategy, AUTOMATIC_SCHEMA_VERSION,
 };
 pub use backend::{
     load_model, prepare_inspected_model, AutomaticPromptCacheSession, BackendDescriptor,

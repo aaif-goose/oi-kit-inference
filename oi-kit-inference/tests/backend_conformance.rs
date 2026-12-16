@@ -74,6 +74,8 @@ mod decoding_modes;
 #[path = "backend_conformance/iterative.rs"]
 mod iterative;
 
+#[path = "backend_conformance/automatic_planning.rs"]
+mod automatic_planning;
 #[path = "backend_conformance/chat_input.rs"]
 mod chat_input;
 #[path = "backend_conformance/checkpoint_recipe.rs"]
@@ -2759,6 +2761,24 @@ fn assert_automatic_planning_conformance() {
     );
 
     let request = AutomaticPlanRequest::new(artifact.path(), report.plan.device().clone());
+    // This dense model only fits with a bounded ordinary weight window.
+    use oi_kit_inference_core::WeightResidencyStrategy;
+    let mut resident = oi_kit_inference_core::AutomaticPlannerPolicy::default();
+    resident.allowed_weight_residencies = [WeightResidencyStrategy::FullyResident].into();
+    let error = AutomaticPlanner::new(resident.clone())
+        .plan(&backend, &request)
+        .unwrap_err();
+    assert!(
+        matches!(error, AutomaticPlanningError::ResourceExhausted { reason }
+        if reason.contains("FullyResident") && reason.contains("device minimum 16384 bytes")
+            && reason.contains("permitted ordinary weight strategies"))
+    );
+    resident.allowed_weight_residencies.clear();
+    assert!(matches!(
+        AutomaticPlanner::new(resident).plan(&backend, &request),
+        Err(AutomaticPlanningError::Invalid(_))
+    ));
+
     let mut policy = oi_kit_inference_core::AutomaticPlannerPolicy::default();
     policy.memory_headroom_percent = 70;
     let planner = AutomaticPlanner::new(policy);
