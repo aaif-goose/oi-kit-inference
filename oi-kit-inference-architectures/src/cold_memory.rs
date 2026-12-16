@@ -330,7 +330,12 @@ impl ColdParameterMemory {
         }
         let independent_cache_unmodeled =
             cache.is_none() && !execution.bounded_residency_exclusions().is_empty();
-        if let (Some(cache), Some(experts)) = (cache, cached_experts) {
+        // The resident driver initializes ordinary units synchronously.
+        // Independent entries start on disk and are admitted only on demand.
+        let bounded = execution.resident_with_expert_cache();
+        // A shared on-demand pool is part of generation staging in both cold
+        // and loaded forecasts. Other residency policies can overlap loading.
+        if let (Some(cache), Some(experts)) = (cache.filter(|_| !bounded), cached_experts) {
             let device_maximum = cache
                 .offload()
                 .device_budget_bytes()
@@ -384,12 +389,23 @@ impl ColdParameterMemory {
                 .materialization_workspace
                 .value()
                 .is_some_and(|workspace| workspace.conversion_workspace_bytes == 0);
-        let sources = if lease_only {
+        // Standard file-backed stores retain handles and weak entries. GGUF
+        // conversion and prepared-file publication use bounded tiles. Neither
+        // the shard length nor disk cache capacity is a live allocation.
+        let sources = if lease_only || bounded {
             MemoryBytes::exact(0)
         } else {
             observed_bytes(&resources.stored_tensor_bytes)
         };
         let scratch = match &execution.materialization_workspace {
+            Observed::Available { value, .. } if bounded => MemoryBytes::estimated(
+                0,
+                value
+                    .ordinary_native_peak_bytes
+                    .max(value.ordinary_recipe_peak_bytes)
+                    .max(value.conversion_workspace_bytes),
+                "ordinary resident reads, materialization and conversion",
+            ),
             Observed::Available { value, .. } => MemoryBytes::estimated(
                 0,
                 value
@@ -599,7 +615,11 @@ fn generation_request_for_selection(
         execution_topology,
         input_score_attention_mechanism: geometry.input_score_attention_mechanism,
         attention: options.attention.clone(),
-        workspace_overlap: options.workspace_overlap.clone(),
+        workspace_overlap: if execution.resident_with_expert_cache() {
+            WorkspaceOverlap::single_layer()
+        } else {
+            options.workspace_overlap.clone()
+        },
         cache_update: options.cache_update,
         logits: options.logits,
     };

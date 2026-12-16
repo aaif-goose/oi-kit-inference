@@ -30,6 +30,8 @@ pub struct DirectRecipeRead {
     _prepared_source: Option<oi_kit_inference_checkpoint::store::SharedCheckpointSource>,
 }
 
+pub(crate) const TRANSPOSE_WORKSPACE_BYTES: u64 = 64 * 1024 * 1024;
+
 impl DirectRecipeRead {
     pub(crate) fn for_binding(
         source: &dyn CheckpointSource,
@@ -93,7 +95,7 @@ impl DirectRecipeRead {
                         source,
                         recipe,
                         policy,
-                        64 * 1024 * 1024,
+                        TRANSPOSE_WORKSPACE_BYTES,
                     )?
                 {
                     let storage = DerivedWeightRecipe::source(

@@ -801,6 +801,19 @@ impl SelectedExecution {
         (bank_targets, excluded)
     }
 
+    /// The replicated resident driver waits for all live unit roots when
+    /// independently addressable parameters are installed.
+    pub(crate) fn resident_with_expert_cache(&self) -> bool {
+        self.parallel_topology().is_none()
+            && self.text_realization().residency().is_fully_resident()
+            && self.routed_realization().is_some_and(|routed| {
+                matches!(
+                    routed.bank_residency(),
+                    ParameterBankResidency::IndependentCache(_)
+                ) && !routed.banks().is_empty()
+            })
+    }
+
     pub(crate) fn materializes_during_generation(&self) -> bool {
         !self.text_realization().residency().is_fully_resident()
             || self.routed_realization().is_some_and(|routed| {
@@ -876,9 +889,11 @@ impl SelectedExecution {
         let mut conversion_source_peak = 0u64;
         #[derive(PartialEq, Eq)]
         enum WorkspaceOwner {
+            Pinned,
             Primary(oi_kit_inference_runtime::ReplicatedTextParameterOwner),
             Auxiliary(oi_kit_inference_runtime::AuxiliaryModuleResidency),
         }
+        let bounded = self.resident_with_expert_cache();
         let mut ordinary_groups = Vec::<(WorkspaceOwner, u64)>::new();
         let mut record_group =
             |task: &oi_kit_inference_runtime::ReplicatedTextMaterializationTask,
@@ -886,6 +901,14 @@ impl SelectedExecution {
              -> Result<(), String> {
                 let owner = match task.auxiliary_residency() {
                     Some(owner) => WorkspaceOwner::Auxiliary(owner.clone()),
+                    None if bounded
+                        && !matches!(
+                            task.owner(),
+                            oi_kit_inference_runtime::ReplicatedTextParameterOwner::ExecutionUnit { .. }
+                        ) =>
+                    {
+                        WorkspaceOwner::Pinned
+                    }
                     None => WorkspaceOwner::Primary(task.owner().clone()),
                 };
                 if let Some((_, total)) = ordinary_groups
@@ -939,7 +962,11 @@ impl SelectedExecution {
                 task_layout,
                 false,
             )?;
-            let native_peak = mechanisms.recipe_materialization_workspace(&recipe, source)?;
+            let native_peak = if bounded && !task.lowering().transforms_payload() {
+                mechanisms.resident_recipe_staging(&recipe, source)?
+            } else {
+                mechanisms.recipe_materialization_workspace(&recipe, source)?
+            };
             record_group(task, native_peak)?;
             if task.lowering().transforms_payload() {
                 let output = recipe.infer(source).map_err(|error| error.to_string())?;
@@ -995,7 +1022,7 @@ impl SelectedExecution {
                                 .flat_map(|group| group.units()),
                         )
                     });
-                    let mut units = std::collections::BTreeMap::<usize, u64>::new();
+                    let mut units = std::collections::BTreeMap::<usize, Vec<(u64, u64)>>::new();
                     for member in bank.addressable_members() {
                         if local_banks
                             .as_ref()
@@ -1040,6 +1067,12 @@ impl SelectedExecution {
                                 )
                                 .map_err(|error| error.to_string())?;
                             if task.lowering().transforms_payload() {
+                                // Addressable conversion publishes a prepared file before
+                                // any acquisition. Its tile window uses the hard scratch
+                                // budget independently of the prefill target.
+                                result.conversion_workspace_bytes = result
+                                    .conversion_workspace_bytes
+                                    .max(options.compact_bank_scratch_bytes());
                                 native_retained = native_retained
                                     .checked_add(selected_bytes)
                                     .ok_or("expert conversion workspace overflow")?;
@@ -1051,17 +1084,60 @@ impl SelectedExecution {
                                 .checked_add(selected_bytes)
                                 .ok_or("expert selected bytes overflow")?;
                         }
-                        result.expert_member_native_peak_bytes =
-                            result.expert_member_native_peak_bytes.max(native_retained);
-                        let unit = units.entry(member.key().unit()).or_default();
-                        *unit = unit.checked_add(bytes).ok_or("bank unit size overflow")?;
+                        units
+                            .entry(member.key().unit())
+                            .or_default()
+                            .push((bytes, native_retained));
                     }
-                    let compact = units
-                        .values()
-                        .copied()
-                        .max()
-                        .unwrap_or(0)
-                        .min(options.compact_bank_scratch_bytes());
+                    // One transfer retains every miss in the chunk until the compact
+                    // bank is ready. Bound distinct misses by the same per-row split
+                    // as execution, allowing the mandatory first row even for a
+                    // smaller soft target. Rank-local placement can change the split.
+                    let mut compact = 0;
+                    for (unit, mut members) in units {
+                        let routes = *bank
+                            .routes_by_unit()
+                            .get(&unit)
+                            .ok_or("missing route cardinality")?;
+                        let largest = members.iter().map(|m| m.0).max().unwrap_or(0);
+                        let limit = if layout.is_some() {
+                            members.len()
+                        } else {
+                            crate::routed_text::acquisition_rows(
+                                options.acquisition_target_bytes(),
+                                largest,
+                                routes,
+                            )
+                            .checked_mul(routes)
+                            .ok_or("expert route count overflow")?
+                        };
+                        members.sort_unstable_by_key(|m| std::cmp::Reverse(m.1));
+                        let native = members
+                            .iter()
+                            .take(limit)
+                            .try_fold(0u64, |sum, m| sum.checked_add(m.1))
+                            .ok_or("expert transfer workspace overflow")?;
+                        // In addition to router logits and selected activations,
+                        // discovery and remapping can retain an i32 histogram,
+                        // host/device lookup tables, demands and mappings. Allow
+                        // 16 i32 lanes per route for validation and gather copies.
+                        let span = members.len() as u64;
+                        let movement = span
+                            .checked_mul(4 * 4 + 3 * 16)
+                            .and_then(|n| n.checked_add((limit as u64).checked_mul(16 * 4)?))
+                            .ok_or("expert routing workspace overflow")?;
+                        result.expert_member_native_peak_bytes =
+                            result.expert_member_native_peak_bytes.max(
+                                native
+                                    .checked_add(movement)
+                                    .ok_or("expert acquisition workspace overflow")?,
+                            );
+                        let total = members
+                            .iter()
+                            .try_fold(0u64, |sum, m| sum.checked_add(m.0))
+                            .ok_or("bank unit size overflow")?;
+                        compact = compact.max(total.min(options.compact_bank_scratch_bytes()));
+                    }
                     result.compact_bank_bytes = result
                         .compact_bank_bytes
                         .checked_add(compact)
@@ -1069,10 +1145,22 @@ impl SelectedExecution {
                 }
             }
         }
+        if bounded {
+            let tiles = mechanisms.checkpoint_tile_workspace();
+            for peak in [
+                &mut result.ordinary_native_peak_bytes,
+                &mut result.expert_member_native_peak_bytes,
+            ] {
+                *peak = peak
+                    .checked_add(tiles)
+                    .ok_or("checkpoint tile workspace overflow")?;
+            }
+        }
         if conversion_outputs > 0 {
-            result.conversion_workspace_bytes = conversion_outputs
+            let ordinary = conversion_outputs
                 .checked_add(conversion_source_peak)
                 .ok_or("conversion workspace overflow")?;
+            result.conversion_workspace_bytes = result.conversion_workspace_bytes.max(ordinary);
         }
         Ok(result)
     }

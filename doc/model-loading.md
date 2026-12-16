@@ -247,6 +247,27 @@ Registered MoE families can combine any supported non-expert policy with a
 separate routed-expert cache. The cache has its own device, host, scratch, and
 prefill-bank budgets and deterministic eviction policy.
 
+On a single device, automatic planning first tries to keep all weights
+resident. For an oversized routed model it tests `FullyResident` ordinary
+weights with an independent `expert_cache()` before host-layerwise and dense
+disk streaming. Inspect both fields to distinguish the two resident plans.
+The planner sizes the first candidate for the largest distinct set of selected
+members required by one token in any bank, including quantization companions.
+A shared lookup table can increase the minimum pool or scratch requirement.
+The planner tests that exact selection against both loading and generation
+peaks. It can expand the cache with remaining capacity and checks the expanded
+plan again. An unknown upper bound cannot establish a fit for this strategy.
+
+On physical arm64 iOS devices with the Metal feature, MLX discovery probes the
+native runtime for `metal:0`. The simulator uses CPU discovery. The shared
+budget uses current app allocation headroom from `os_proc_available_memory()`
+with the planner's reserve applied once. Installed memory alone cannot predict
+whether the model fits. Supply the intended prompt and output lengths through
+`AutomaticMemoryWorkload`. A full-pass prefill can cost substantially more than
+chunked prefill, even for the same parameter cache. See
+[generation memory](generation-memory.md#independently-cached-experts) for
+the allocation model and its limits.
+
 The portable runtime reads routing demand, selects the exact expert members,
 and acquires missing members as a residency batch. MLX reads a compact
 device-computed histogram. Candle CPU and Metal read selected indices for host
@@ -254,7 +275,9 @@ counting and remapping. Both retain each acquisition through compact-bank
 execution and exact completion.
 
 The scratch limit is a hard bound for one compact bank. Multi-token prefill may
-be split to stay within the configured prefill-bank target and scratch bound.
+be split to stay within both device capacity and the configured prefill-bank
+target. One row can exceed the soft target. Admission requires that row to fit
+both hard limits, even if all its routes select distinct experts.
 Decode remains one routed bank. Exact routing never substitutes a different
 expert when the requested one is unavailable.
 

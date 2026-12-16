@@ -1,11 +1,31 @@
 {
   "rules": [
     {
+      "path": "oi-kit-inference-architectures/src/routed_text.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-core/src/automatic.rs",
       "all": true
     },
     {
       "path": "oi-kit-inference-core/src/lib.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/preparation.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-checkpoint/src/gguf_store.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/runtime/checkpoint/recipe.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/composition/mlx/automatic.rs",
       "all": true
     },
     {

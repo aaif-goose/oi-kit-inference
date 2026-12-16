@@ -1,10 +1,10 @@
 //! Automatic planning against independently addressable routed banks.
 use super::*;
 use oi_kit_inference_core::{
-    backend::AdmissionFacts, AutomaticMemoryWorkload, AutomaticModelPlanning,
-    AutomaticPlannerPolicy, BackendHardware, CandidateMemoryPeaks, ExecutionTelemetry,
-    PagedStatePlan, PlanningMemoryRange, PlanningPoolPeaks, TimingTelemetry,
-    WeightResidencyStrategy::*, WeightTransformationPlan,
+    backend::AdmissionFacts, residency::CacheEvictionPolicy, AutomaticMemoryWorkload,
+    AutomaticModelPlanning, AutomaticPlannerPolicy, BackendHardware, CandidateMemoryPeaks,
+    ExecutionTelemetry, ExpertCachePlan, PagedStatePlan, PlanningMemoryRange, PlanningPoolPeaks,
+    TimingTelemetry, WeightResidencyStrategy::*, WeightTransformationPlan,
 };
 use std::{cell::RefCell, time::Duration};
 
@@ -70,6 +70,18 @@ impl AutomaticModelPlanning<()> for &RoutedModel {
             supported,
             rejection: (!supported).then(|| "routed bank layout unsupported".into()),
         })
+    }
+
+    fn minimum_expert_cache(self, _: &(), _: &ExecutionPlan) -> Option<ExpertCachePlan> {
+        // One routed row selects two of sixteen equal-sized experts.
+        let row = 2 * (EXPERTS / 16);
+        Some(ExpertCachePlan::new(
+            Some(row),
+            Some(0),
+            row,
+            row,
+            CacheEvictionPolicy::LeastRecentlyUsed,
+        ))
     }
 
     fn memory_peaks(

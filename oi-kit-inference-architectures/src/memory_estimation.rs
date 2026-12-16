@@ -15,10 +15,13 @@ pub fn selected_generation_memory_geometry(
     let execution = preparation.execution();
     let text = execution.text_realization();
     let mut execution_topology = text.requirements().execution_topology().cloned();
-    let workspace = plan
+    let mut workspace = plan
         .inkling2_decoder_geometry()
         .map(|(text, _)| text.workspace_geometry())
         .transpose()?;
+    if let Some(routing) = workspace.as_mut().and_then(|g| g.relative_routing.as_mut()) {
+        routing.eager_layer_workspace = execution.resident_with_expert_cache();
+    }
     let state = text.state().layout();
     let capability = match preparation.qwen4_construction() {
         Some(target) => std::borrow::Cow::Borrowed(target.capability_estimate()),
@@ -68,6 +71,7 @@ pub fn selected_generation_memory_geometry(
         };
         topology.visit_projections_mut(update);
         apply_workspace_mechanisms(topology, preparation.admission().mechanisms());
+        topology.eager_layer_workspace |= execution.resident_with_expert_cache();
         if let Some(flow) = &mut topology.token_attention {
             flow.element = if preparation
                 .admission()
@@ -102,10 +106,12 @@ pub fn selected_generation_memory_geometry(
             )
         });
         if nominal.is_some_and(|width| width < 4) && wider {
+            let (independent, compact) = compact_promotions(execution)?;
             let bytes = text
                 .materialization_tasks()
                 .iter()
-                .try_fold(0u64, |total, task| {
+                .filter(|task| !independent.contains(task.name()))
+                .try_fold(compact, |total, task| {
                     let cast = task.logical_shape().iter().try_fold(4u64, |bytes, &dim| {
                         bytes
                             .checked_mul(dim as u64)
@@ -153,6 +159,78 @@ pub fn selected_generation_memory_geometry(
             assumptions: selected_memory_assumptions(plan, preparation),
         },
     )
+}
+
+/// Promotions of independently acquired parameters apply to compact members
+/// only. They are transient and cannot receive resident conversion credits.
+fn compact_promotions(
+    execution: &crate::SelectedExecution,
+) -> Result<(std::collections::BTreeSet<&str>, u64), CapabilityError> {
+    let mut names = std::collections::BTreeSet::new();
+    if !execution.resident_with_expert_cache() {
+        return Ok((names, 0));
+    }
+    let routed = execution
+        .routed_realization()
+        .expect("independent selection");
+    let oi_kit_inference_runtime::ParameterBankResidency::IndependentCache(options) =
+        routed.bank_residency()
+    else {
+        unreachable!()
+    };
+    let overflow = || CapabilityError::ArithmeticOverflow {
+        operation: "compact parameter promotions",
+    };
+    let mut maximum = 0;
+    for bank in routed.banks().values() {
+        let mut units = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for member in bank.addressable_members() {
+            units.entry(member.key().unit()).or_default().push(member);
+        }
+        for (unit, members) in units {
+            let routes = bank.routes_by_unit()[&unit];
+            let largest = members
+                .iter()
+                .map(|m| m.selected_bytes())
+                .max()
+                .unwrap_or(0);
+            let limit = crate::routed_text::acquisition_rows(
+                options.acquisition_target_bytes(),
+                largest,
+                routes,
+            )
+            .checked_mul(routes)
+            .ok_or_else(overflow)?;
+            let mut casts = Vec::new();
+            for member in &members {
+                let mut bytes = 0u64;
+                for parameter in member.parameters() {
+                    let task = parameter.task();
+                    names.insert(task.name());
+                    // A stacked projection has one leading expert axis. Keep
+                    // the full logical shape when the axis is not established.
+                    let shape = match task.logical_shape() {
+                        [count, rest @ ..] if *count == members.len() && rest.len() >= 2 => rest,
+                        shape => shape,
+                    };
+                    let fp32 = shape
+                        .iter()
+                        .try_fold(4u64, |n, &d| n.checked_mul(d as u64))
+                        .ok_or_else(overflow)?;
+                    bytes = bytes.checked_add(fp32).ok_or_else(overflow)?;
+                }
+                casts.push(bytes);
+            }
+            casts.sort_unstable_by(|a, b| b.cmp(a));
+            let peak = casts
+                .into_iter()
+                .take(limit)
+                .try_fold(0u64, u64::checked_add)
+                .ok_or_else(overflow)?;
+            maximum = maximum.max(peak);
+        }
+    }
+    Ok((names, maximum))
 }
 
 /// A stored F32 companion already has the widest supported arithmetic type.
@@ -241,6 +319,9 @@ pub fn selected_memory_assumptions(
         assumptions.push(
             "the selected state and parameter residency are rank-local; invocation workspace can include unpartitioned module dimensions".into(),
         );
+    }
+    if execution.resident_with_expert_cache() {
+        assumptions.push("Resident ordinary parameters, a shared on-demand expert and row pool, and one completed unit at a time. The pool allowance includes possible growth from cold or partially populated storage.".into());
     }
     if !matches!(
         text.state().policy(),
@@ -427,11 +508,67 @@ fn generation_staging(
         ),
         shared_allowance: MemoryBytes::exact(0),
     };
+    let bounded = execution.resident_with_expert_cache();
+    if bounded {
+        let routed = execution
+            .routed_realization()
+            .expect("independent routed selection");
+        let oi_kit_inference_runtime::ParameterBankResidency::IndependentCache(options) =
+            routed.bank_residency()
+        else {
+            unreachable!()
+        };
+        // One pool serves all independently addressable members and lookup
+        // rows. A warm session can still grow up to the configured limits.
+        let row_bytes = routed
+            .row_lookups()
+            .map_or(0, |r| r.requirements().rows.source_bytes);
+        let payload = routed
+            .banks()
+            .values()
+            .flat_map(|b| b.addressable_members())
+            .try_fold(row_bytes, |total, member| {
+                total.checked_add(member.selected_bytes())
+            })
+            .ok_or(CapabilityError::ArithmeticOverflow {
+                operation: "addressable pool payload",
+            })?;
+        let pool = options.offload();
+        result.execution = result.execution.add(&MemoryBytes::estimated(
+            0,
+            pool.device_budget_bytes().unwrap_or(payload).min(payload),
+            "shared device expert and row pool",
+        ))?;
+        result.host = result.host.add(&match pool.host_budget_bytes() {
+            Some(bytes) => MemoryBytes::estimated(0, bytes, "shared host expert and row pool"),
+            None => MemoryBytes::unknown("unlimited host pool has no physical capacity bound"),
+        })?;
+        if let oi_kit_inference_runtime::CacheResidencyPolicy::Paged(options) =
+            text.state().policy()
+        {
+            // Logical state and the append copy remain in the workload model.
+            // Sealed blocks can coexist with both, including retained history.
+            result.host = result.host.add(&MemoryBytes::estimated(
+                0,
+                options.host_budget_bytes(),
+                "paged state host storage",
+            ))?;
+            result.execution = result.execution.add(&MemoryBytes::estimated(
+                0,
+                options.device_budget_bytes(),
+                "paged state device storage",
+            ))?;
+        }
+    }
     if execution.materializes_during_generation() {
         result.shared_allowance = match &execution.materialization_workspace {
             Observed::Available { value, .. } => MemoryBytes::estimated(
                 0,
-                value.concurrent_workspace_bytes()?,
+                if bounded {
+                    value.expert_workspace_bytes()?
+                } else {
+                    value.concurrent_workspace_bytes()?
+                },
                 "overlapping materialization and transfer buffers",
             ),
             Observed::Unavailable { reason } | Observed::Unsupported { reason } => {
@@ -443,6 +580,11 @@ fn generation_staging(
         let req = rows.requirements();
         let cache = rows.options().offload();
         let capacity = |budget: Option<u64>| {
+            // The resident independent forecast already charges the single
+            // pool shared by grouped banks and row lookups.
+            if bounded {
+                return 0;
+            }
             budget
                 .unwrap_or(req.rows.source_bytes)
                 .min(req.rows.source_bytes)

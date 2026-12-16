@@ -146,6 +146,11 @@ impl ForecastCalibration {
                     .execution_topology
                     .as_ref()
                     .is_some_and(|t| t.eager_layer_workspace)
+                    || execution
+                        .workspace
+                        .as_ref()
+                        .and_then(|g| g.relative_routing.as_ref())
+                        .is_some_and(|r| r.eager_layer_workspace)
                 {
                     WorkspaceOverlap::single_layer()
                 } else {

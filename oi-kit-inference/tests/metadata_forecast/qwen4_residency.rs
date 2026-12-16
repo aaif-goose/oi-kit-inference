@@ -139,5 +139,8 @@ fn released_q4_k_m_resident_plan() {
     // A 24.3 GB budget fits the weights but falls below the phase peaks.
     backend.free = 27_000_000_000;
     let constrained = planner.plan(&backend, &request).unwrap();
-    assert_ne!(constrained.plan.residency(), &ResidencyPlan::FullyResident);
+    assert!(
+        constrained.plan.residency() != &ResidencyPlan::FullyResident
+            || constrained.plan.expert_cache().is_some()
+    );
 }

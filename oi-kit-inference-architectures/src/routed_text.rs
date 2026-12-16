@@ -2153,9 +2153,6 @@ impl RoutedBankRequirements {
     pub const fn routes_by_unit(&self) -> &BTreeMap<usize, usize> {
         &self.routes_by_unit
     }
-    fn routes_for_unit(&self, unit: usize) -> Option<usize> {
-        self.routes_by_unit.get(&unit).copied()
-    }
 }
 
 /// Exact architecture and artifact requirements for replicated routed text.
@@ -2595,8 +2592,19 @@ impl RoutedTextSelectionError {
     }
 }
 
-fn maximum_selected_compact_bytes(
-    requirements: &RoutedBankRequirements,
+/// One token is indivisible. Selection separately validates its exact worst
+/// distinct demand against both hard limits. Additional rows use the largest
+/// possible member for every slot, even if routes repeat.
+pub(crate) fn acquisition_rows(target: u64, largest: u64, routes: usize) -> usize {
+    let rows = target / largest.max(1) / (routes as u64).max(1);
+    usize::try_from(rows.max(1)).unwrap_or(usize::MAX)
+}
+
+/// Maximum distinct demand that one token can pin, including the selected
+/// quantization companions and all distribution roles in each physical unit.
+pub(crate) fn maximum_selected_compact_bytes(
+    catalog: &ExpertResidencyCatalog,
+    routes_by_unit: &BTreeMap<usize, usize>,
     selected: &oi_kit_inference_runtime::SelectedReplicatedTextRealization,
 ) -> Result<u64, String> {
     let tasks = oi_kit_inference_runtime::MaterializationTaskIndex::new(
@@ -2607,7 +2615,7 @@ fn maximum_selected_compact_bytes(
     )
     .map_err(|error| error.to_string())?;
     let mut by_unit = BTreeMap::<(String, usize), Vec<u64>>::new();
-    for unit in requirements.catalog().units() {
+    for unit in catalog.units() {
         let selected_bytes = selected_member_geometry(unit, &tasks)
             .map_err(|error| error.to_string())?
             .selected_bytes();
@@ -2621,7 +2629,7 @@ fn maximum_selected_compact_bytes(
     }
     let mut maximum = 0u64;
     for ((group, unit), mut members) in by_unit {
-        let routes = requirements.routes_for_unit(unit).ok_or_else(|| {
+        let routes = routes_by_unit.get(&unit).copied().ok_or_else(|| {
             format!("routed unit {group:?}/{unit} has no admitted route cardinality")
         })?;
         if members.len() < routes {
@@ -2713,11 +2721,13 @@ pub fn select_routed_text_realization(
         }
         if let Ok(selected_text) = &text {
             for (id, bank) in &requirements.banks {
-                match maximum_selected_compact_bytes(bank, selected_text) {
+                match maximum_selected_compact_bytes(bank.catalog(), bank.routes_by_unit(), selected_text) {
                     Ok(bytes) if bytes > options.compact_bank_scratch_bytes() => issues.push(format!(
                         "routed bank {id:?} requires {bytes} selected compact-bank bytes for {} routes, exceeding limit {}",
                         bank.routes_per_token(), options.compact_bank_scratch_bytes()
                     )),
+                    Ok(bytes) if options.offload().device_budget_bytes().is_some_and(|budget| bytes > budget) =>
+                        issues.push(format!("routed bank {id:?} requires {bytes} device cache bytes for one token, exceeding the selected budget")),
                     Ok(_) => {}
                     Err(issue) => issues.push(format!("routed bank {id:?}: {issue}")),
                 }
@@ -4947,7 +4957,7 @@ where
             bank,
             movement,
             compact_bank_scratch_bytes: options.compact_bank_scratch_bytes(),
-            bulk_compact_bank_target_bytes: options.prefill_compact_bank_target_bytes(),
+            bulk_compact_bank_target_bytes: options.acquisition_target_bytes(),
             routes_by_unit,
             operation: PhantomData,
         })
@@ -5004,7 +5014,7 @@ where
             bank,
             movement,
             compact_bank_scratch_bytes: options.compact_bank_scratch_bytes(),
-            bulk_compact_bank_target_bytes: options.prefill_compact_bank_target_bytes(),
+            bulk_compact_bank_target_bytes: options.acquisition_target_bytes(),
             routes_by_unit,
             operation: PhantomData,
         })
@@ -5274,22 +5284,11 @@ where
                         request.layer
                     ))
                 })?;
-            let per_row = max_member_bytes
-                .checked_mul(u64::try_from(selections_per_row).map_err(|_| {
-                    RoutedTextExecutionError::Contract("selection cardinality exceeds u64".into())
-                })?)
-                .ok_or_else(|| {
-                    RoutedTextExecutionError::Contract(
-                        "per-row compact-bank byte geometry overflowed".into(),
-                    )
-                })?;
-            usize::try_from(
-                self.bulk_compact_bank_target_bytes
-                    .checked_div(per_row.max(1))
-                    .unwrap_or(0)
-                    .max(1),
+            acquisition_rows(
+                self.bulk_compact_bank_target_bytes,
+                max_member_bytes,
+                selections_per_row as usize,
             )
-            .unwrap_or(usize::MAX)
         } else {
             1
         };
@@ -5576,22 +5575,11 @@ where
                         request.layer
                     ))
                 })?;
-            let per_row = max_member_bytes
-                .checked_mul(u64::try_from(selections_per_row).map_err(|_| {
-                    RoutedTextExecutionError::Contract("selection cardinality exceeds u64".into())
-                })?)
-                .ok_or_else(|| {
-                    RoutedTextExecutionError::Contract(
-                        "per-row compact-bank byte geometry overflowed".into(),
-                    )
-                })?;
-            usize::try_from(
-                self.bulk_compact_bank_target_bytes
-                    .checked_div(per_row.max(1))
-                    .unwrap_or(0)
-                    .max(1),
+            acquisition_rows(
+                self.bulk_compact_bank_target_bytes,
+                max_member_bytes,
+                selections_per_row as usize,
             )
-            .unwrap_or(usize::MAX)
         } else {
             1
         };

@@ -2518,11 +2518,12 @@ where
                 install_resident_policy::<A, B, M>(storage, units, context).map_err(|error| {
                     ReplicatedTextSessionError::Mechanism(M::parameter_storage_error(error))
                 })?;
+            let mut runtime = LayerwiseRuntime::new(architecture, policy);
+            if !addressable_parameters.is_empty() {
+                runtime.settle_units();
+            }
             ReplicatedTextRuntime {
-                kind: ReplicatedTextRuntimeKind::Resident(Box::new(LayerwiseRuntime::new(
-                    architecture,
-                    policy,
-                ))),
+                kind: ReplicatedTextRuntimeKind::Resident(Box::new(runtime)),
             }
         }
         LayerWeightResidency::LayerwiseHost(_) | LayerWeightResidency::DenseDiskStream(_) => {

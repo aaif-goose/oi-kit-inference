@@ -82,6 +82,36 @@ impl oi_kit_inference_core::preparation::NativePreparation for MlxPreparationMec
         )
     }
 
+    fn resident_recipe_staging<C: oi_kit_inference_checkpoint::recipe::RecipeCatalog + ?Sized>(
+        &self,
+        recipe: &oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe,
+        source: &C,
+    ) -> Result<u64, String> {
+        // A whole, unmodified file input fills an MLX array directly or
+        // transfers ownership of a GGUF host buffer. The destination is
+        // already charged. CUDA and derived inputs retain the general bound.
+        if !cfg!(feature = "cuda")
+            && matches!(
+                recipe,
+                oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe::Source {
+                    selection: oi_kit_inference_checkpoint::store::TensorSelection::Full,
+                    ..
+                }
+            )
+        {
+            return Ok(recipe
+                .infer(source)
+                .map_err(|error| error.to_string())?
+                .byte_len());
+        }
+        self.recipe_materialization_workspace(recipe, source)
+    }
+
+    /// Additional serial checkpoint preparation scratch (e.g. tiled layout conversion).
+    fn checkpoint_tile_workspace(&self) -> u64 {
+        crate::backend::runtime::checkpoint::recipe::TRANSPOSE_WORKSPACE_BYTES
+    }
+
     fn observation_mechanisms(&self) -> oi_kit_inference_core::ObservationMechanisms {
         oi_kit_inference_core::ObservationMechanisms {
             activation_tensors: cfg!(feature = "tensor-capture"),

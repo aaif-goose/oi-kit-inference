@@ -70,6 +70,21 @@ pub trait PreparationMechanismProvider {
         Err("backend did not report native recipe workspace".into())
     }
 
+    /// Staging additional to a resident destination for a file-backed recipe.
+    /// Without a specialized bound, retain the entire recipe allowance.
+    fn resident_recipe_staging<C: oi_kit_inference_checkpoint::recipe::RecipeCatalog + ?Sized>(
+        &self,
+        recipe: &oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe,
+        source: &C,
+    ) -> Result<u64, String> {
+        self.recipe_materialization_workspace(recipe, source)
+    }
+
+    /// Additional serial checkpoint preparation scratch (e.g. tiled layout conversion).
+    fn checkpoint_tile_workspace(&self) -> u64 {
+        0
+    }
+
     /// Host observation collector facts, independent of model family and devices.
     fn observation_mechanisms(&self) -> oi_kit_inference_core::ObservationMechanisms {
         oi_kit_inference_core::ObservationMechanisms::default()
@@ -201,6 +216,21 @@ impl<N: NativePreparation> PreparationMechanismProvider for N {
         source: &C,
     ) -> Result<u64, String> {
         NativePreparation::recipe_materialization_workspace(self, recipe, source)
+    }
+
+    /// Staging additional to a resident destination for a file-backed recipe.
+    /// Without a specialized bound, retain the entire recipe allowance.
+    fn resident_recipe_staging<C: oi_kit_inference_checkpoint::recipe::RecipeCatalog + ?Sized>(
+        &self,
+        recipe: &oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe,
+        source: &C,
+    ) -> Result<u64, String> {
+        NativePreparation::resident_recipe_staging(self, recipe, source)
+    }
+
+    /// Additional serial checkpoint preparation scratch (e.g. tiled layout conversion).
+    fn checkpoint_tile_workspace(&self) -> u64 {
+        NativePreparation::checkpoint_tile_workspace(self)
     }
 
     fn observation_mechanisms(&self) -> oi_kit_inference_core::ObservationMechanisms {
