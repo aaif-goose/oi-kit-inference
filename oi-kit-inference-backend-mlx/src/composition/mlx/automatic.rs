@@ -172,9 +172,17 @@ pub fn discover_hardware() -> HardwareProfile {
     #[allow(unused_mut)] // Native-device probe diagnostics are target and feature gated.
     let mut details: Vec<String> = Vec::new();
 
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    // Simulator builds use CPU execution. On device, probe the same MLX
+    // runtime as realization and report the app's shared allocation headroom.
+    #[cfg(all(
+        feature = "metal",
+        any(
+            target_os = "macos",
+            all(target_os = "ios", target_arch = "aarch64", target_abi = "")
+        )
+    ))]
     {
-        let (available, detail) = match safemlx::metal::is_available() {
+        let (available, detail) = match MlxAcceleratorFamily::Metal.is_available() {
             Ok(available) => (available, None),
             Err(error) => (false, Some(error.to_string())),
         };
