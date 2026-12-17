@@ -232,7 +232,7 @@ pub(crate) fn projected_rows(
     context: &RocmContext,
 ) -> Result<Option<Vec<RocmTensor>>, Error> {
     let dtype = input.dtype();
-    let gemm = context.gemm();
+    let gemm = context.projection_gemm(dtype);
     if !gemm.takes_row(input.array()) {
         return Ok(None);
     }

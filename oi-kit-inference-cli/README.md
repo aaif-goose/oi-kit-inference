@@ -333,6 +333,13 @@ ROCM_PATH=/opt/rocm cargo run --release -p oi-kit-inference-cli \
   --backend rocm --device gpu:0 --model /path/to/model.gguf "Tell me about the ocean."
 ```
 
+`--rocm-summation-order matrix-instruction` runs F16 and BF16 projections
+in the device's matrix instruction order where it has one: faster prompts,
+with results fixed per processor instead of host-reproducible (see the
+backend README). The default, `matrix-vector`, keeps them
+host-reproducible. The option applies to every context of the command and
+requires `--backend rocm`.
+
 ROCm runs autoregressive text models only: audio subcommands, `serve`, image
 and video inputs, speculative drafting and block-refinement (diffusion)
 decoding, including `--decisions` on such models, are rejected as unsupported.

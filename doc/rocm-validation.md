@@ -9,7 +9,9 @@ which pins the SmolLM2 and Qwen3 artifacts used here.
 
 Every result below was measured with the code of the commit that adds
 this document (the chunk-boundary results and every BF16 result with the
-commit that adds the chunk-boundary test), on two AMD Radeon AI PRO R9700 cards (gfx1201, wavefront
+commit that adds the chunk-boundary test, the 300-token chunk-boundary
+results and every result of the matrix instruction order with the commit
+that adds that order), on two AMD Radeon AI PRO R9700 cards (gfx1201, wavefront
 size 32) under Linux 7.3.4 (Debian's 7.3.4-1~bpo13+1 source and
 configuration, built with `CONFIG_HSA_AMD_P2P` enabled), once with each
 of the ROCm SDK releases 10.2.0 and 7.14.0. Both cards are the same
@@ -28,6 +30,8 @@ architecture.
 | Qwen3-0.6B Q4_K_M | `bartowski/Qwen_Qwen3-0.6B-GGUF` `7bcae0bc7b0606f1e948f8cdb31b98a2c10635db` | `Qwen_Qwen3-0.6B-Q4_K_M.gguf` | `9acfc1e001311f34b4252001b626f2e466d592a42065f66571bff3790d4e1b14` |
 | MiniCPM5-1B BF16 | `openbmb/MiniCPM5-1B` `ac83f813ba7da263c51a9f3ec37c2072597e54af` | `model-00000-of-00001.safetensors` | `7ab8fd86563125929be78aeec8cb3969c7ed2ead3be1ab9d3ec0a9fa69c8660d` |
 | MiniCPM5-1B F32 | widened exactly as for SmolLM2 | `model.safetensors` | `f592c54eef27d135c03e3ba369b11eb3f1e16cd5c3ffecd68ccf80f4672d7ac5` |
+| MiniCPM5-2B BF16 | `openbmb/MiniCPM5-2B` `42433e90dad95123ab87729fd7011e7110629556` | `model-00000-of-00001.safetensors` | `14fb8e7f0a18d53d1f239773758bf581cee7e456a4523a54622c3a245b64402c` |
+| Yi-1.5-6B-Chat BF16 | `01-ai/Yi-1.5-6B-Chat` `771924d1c83d67527d665913415d7086f11ea9c0` | `model-00001-of-00003.safetensors`, `-00002-`, `-00003-` | `06a0be87eecc260b09e73f5afff1f050792baa706956c13931078c9ff0169abb`, `3c6d2c5eb6283ee9ce45bbd3f28a7a235a3465f7c4d499d75aa0eeec1cdba8cb`, `1f4dc74469af0b834e4ccdecd71419c411fc36eacbf9be3dd37ebfd05e28bfa0` |
 
 The SmolLM2 prompts are the chat-templated user messages "What is the
 capital of France?" (37 tokens) and "Write one short sentence about the
@@ -179,7 +183,8 @@ under different prompt chunkings, and `PrefillChunkPolicy::Automatic`
 chooses the chunk from free memory, so a caller who leaves the setting
 alone is exposed to the difference too. BF16 and F16 prompt rows instead
 take the one-token path's order (see the backend README): projections of
-several rows fold every row as the matrix-vector kernel folds it alone,
+several rows run in the context's summation order for every row count
+(by default each row folded as the matrix-vector kernel folds it alone),
 and causal attention gives every query row the decode attention kernel's
 result over its own keys, so their scores do not depend on the chunking
 by construction.
@@ -195,10 +200,19 @@ then forced through every schedule's cache. Every schedule thus yields
 `model.logits` rows for the same 43 positions, and the test asserts the
 row count of every invocation from the capture geometry. All five
 schedules are compared pairwise, position by position, over the complete
-vocabulary. Separately, 16 free-running greedy tokens are generated after
-each schedule's prefix; greedy agreement, argmax agreement at the 43
-positions and the top-two margins wherever the winner differs are
-printed, not asserted.
+vocabulary. A second, longer passage gives a 300-token prefix, scored in
+one prompt pass, in chunks of 129 (129, 129, 42 rows) and as a 296-token
+prompt pass followed by four cached one-token steps (303 positions), so
+prompt products span more than one 128-row tile. Both prefixes run under
+both summation orders of the context (`RocmSummationOrder::MatrixVector`,
+the default, and `MatrixInstruction`, which runs only where the device has
+a matrix instruction order and is skipped elsewhere). Where it runs, the
+context must report that order (`RocmContext::matrix_order`), the one-pass
+BF16 rows of the two orders must differ, and those of F32 and packed GGUF
+files must be bit-identical. Separately,
+16 free-running greedy tokens are generated after each schedule's prefix;
+greedy agreement, argmax agreement and the top-two margins wherever the
+winner differs are printed, not asserted.
 
 Limits per row, for any two schedules on one card with one SDK, fixed in
 the test before the first measurement:
@@ -206,7 +220,7 @@ the test before the first measurement:
 | Class | Limit | Derivation |
 | --- | --- | --- |
 | F32 SafeTensors | maximum absolute difference `5e-4` | Only the order of F32 sums differs. Reordering a sum of `K` terms changes it by about `sqrt(K) * 2^-24` times the sum of the terms' magnitudes (`K` at most 4,608 here, about `4e-6` relative) and errors propagate through the layers, so no finite worst case applies; the repository's F32 tolerance for implementations that differ in summation order is used. |
-| BF16 SafeTensors | relative L2 `0.02`, cosine `0.999`, top-five overlap 4 (the repository's BF16 limits) | Every operation rounds to BF16 (one step is `2^-8` = 0.4% relative); a changed order moves a result by one step where it lies near a rounding boundary, and the residual stream carries such a step through the layers until two orders differ about as much as two independent BF16 computations, which is at these limits. They can therefore be met only by computing every row in one order, which the backend does for BF16 prompt rows (above). |
+| BF16 SafeTensors | every score bit-identical | Every row is computed in one order for every row count (above), in both summation orders, so a differing bit is a defect. A changed order instead moves a result by one BF16 step (`2^-8` = 0.4% relative) where it lies near a rounding boundary, and the residual stream carries such a step through the layers until two orders differ about as much as two independent BF16 computations: the repository's BF16 limits (relative L2 `0.02`, cosine `0.999`, top-five overlap 4) do not separate one order from two (below). |
 | Packed GGUF | maximum absolute difference `5e-4` | Every packed weight is decoded exactly to F32 and multiplied with F32 activations, so the arithmetic is F32 and only the order differs, as for F32. |
 
 The limits are for the backend's one arithmetic; the test takes the
@@ -237,7 +251,42 @@ Argmax and greedy columns give the smallest count over the pairs. Every
 file meets its limit with every argmax and every greedy token equal, and
 the BF16 rows of all five schedules are bit-identical; the F32 and packed
 GGUF rows are byte for byte those measured before BF16 prompt rows took
-the one-token order.
+the one-token order. The table gives the 40-token prefix in the default
+summation order.
+
+The 300-token prefix (three pairs of schedules, 303 positions) and the
+matrix instruction order, card 1:
+
+| Checkpoint | SDK | Order | Prefix | Max abs | Max rel L2 | Row pairs beyond limit | Argmax equal | Greedy tokens equal |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SmolLM2-135M F32 | 10.2.0 / 7.14.0 | both | 300 | 9.68e-05 / 8.44e-05 | 8.75e-06 / 1.04e-05 | 0/909 | 303/303 | 16/16 |
+| MiniCPM5-1B F32 | 10.2.0 / 7.14.0 | both | 300 | 1.07e-04 / 1.84e-04 | 7.15e-06 / 1.35e-05 | 0/909 | 303/303 | 16/16 |
+| SmolLM2-135M Q8_0 | 10.2.0 / 7.14.0 | both | 300 | 1.11e-04 / 1.14e-04 | 1.09e-05 / 9.34e-06 | 0/909 | 303/303 | 16/16 |
+| SmolLM2-135M Q4_K_M | 10.2.0 / 7.14.0 | both | 300 | 9.73e-05 / 9.56e-05 | 1.01e-05 / 8.46e-06 | 0/909 | 303/303 | 16/16 |
+| Qwen3-0.6B Q4_K_M | 10.2.0 / 7.14.0 | both | 300 | 1.65e-04 / 1.49e-04 | 1.80e-05 / 1.12e-05 | 0/909 | 303/303 | 16/16 |
+| SmolLM2-135M BF16 | 10.2.0 / 7.14.0 | matrix-vector | 300 | 0 | 0 | 0/909 | 303/303 | 16/16 |
+| MiniCPM5-1B BF16 | 10.2.0 / 7.14.0 | matrix-vector | 300 | 0 | 0 | 0/909 | 303/303 | 16/16 |
+| SmolLM2-135M BF16 | 10.2.0 / 7.14.0 | matrix instruction | 40 and 300 | 0 | 0 | 0/430, 0/909 | 43/43, 303/303 | 16/16 |
+| MiniCPM5-1B BF16 | 10.2.0 / 7.14.0 | matrix instruction | 40 and 300 | 0 | 0 | 0/430, 0/909 | 43/43, 303/303 | 16/16 |
+
+F32 and packed GGUF rows are bit-identical between the two orders. The
+BF16 rows are bit-identical across every schedule in both orders; on
+card 0 the BF16 runs printed the same lines as on card 1 with both SDKs,
+and with SDK 10.2.0 they printed the same lines as with 7.14.0. The two
+orders give different BF16 rows (every position differs).
+
+The identity limit fails where the orders are mixed. With the decode
+rows' projections left on the matrix-vector order while prompt rows use
+the matrix instruction order, 189 (SmolLM2-135M) and 193 (MiniCPM5-1B)
+of 430 row pairs of the 40-token prefix differ, up to relative L2
+`0.058` and `0.037`; with prompt products of 2 to 8 rows left on the
+matrix-vector order, 193 row pairs differ in both checkpoints, up to
+relative L2 `0.081` and `0.028`. With the factory dropping the requested
+order, or the context running the matrix-vector order while it is
+requested, the test fails because the context does not report the
+device's order; with a context that reports the order but runs the
+matrix-vector one, it fails because the BF16 rows of the two orders are
+equal.
 
 Before BF16 prompt rows took the one-token order, BF16 files did not
 meet these limits (same test, fixtures, cards and SDKs): up to relative
@@ -267,6 +316,114 @@ one prompt pass, 128 greedy tokens after it):
 | MiniCPM5-1B BF16 | 2,048 | 106.1 ms | 560.9 ms | 19% | 144 tokens/s | 144 tokens/s |
 | Yi-1.5-6B-Chat BF16 | 512 | 84.0 ms | 706.2 ms | 12% | 41.1 tokens/s | 41.0 tokens/s |
 | Yi-1.5-6B-Chat BF16 | 2,048 | 391.5 ms | 3,611 ms | 11% | 38.7 tokens/s | 38.6 tokens/s |
+
+## Matrix instruction order
+
+`RocmSummationOrder::MatrixInstruction` (see the backend README) runs
+F16 and BF16 projections, of prompt rows, decode rows, grouped decode
+projections and the tied readout alike, in `saferocm`'s 16-bit WMMA order
+on gfx1201; F32 and packed GGUF results do not change, nor does anything
+in the default order (every result above). The same BF16 checkpoints
+give different scores in the two orders, so both are compared with an
+independent FP32 reference.
+
+The reference runs Transformers 5.25.1 (PyTorch 2.13.0, CPU) on each
+BF16 checkpoint loaded as FP32, which widens every weight exactly, in
+evaluation mode with eager attention, with no missing or unexpected
+parameters. Prompts are the first 40 and 300 tokens of the two passages
+of the chunk-boundary test, without a template. The reference's own five
+greedy tokens are fed through its cache by `run_sequence` of the
+[reference driver](../validation/reference_runner.py), giving the last
+prompt row and four decode rows; one full forward gives every prompt
+row. ROCm scores the same prompt ids and is forced along the same five
+tokens, so every prompt row and four cached decode rows are compared on
+the reference's context in both orders. Separately, ROCm generates five
+greedy tokens freely, which are compared with the reference's. Limits,
+declared before measuring:
+
+- the per-row BF16 limits of [Criteria](#criteria) are reported for both
+  orders, as against Candle;
+- the matrix instruction order's mean relative L2 against the reference
+  is at most 1.10 times the matrix-vector order's over the same rows;
+- every row whose two best reference scores are more than two BF16 steps
+  apart has the reference's argmax.
+
+Both SDKs gave identical rows in each order. Matrix-vector / matrix
+instruction order, the same rows for both:
+
+| Model | Prompt tokens | Rows (prompt + decode) | Mean rel L2, matrix-vector | Mean rel L2, matrix instruction | Ratio | Max rel L2 | Rows within BF16 limits | Argmax equal | Argmax equal where margin > two BF16 steps | Free-running greedy tokens equal |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SmolLM2-135M | 40 | 44 | 0.0225 | 0.0234 | 1.04 | 0.0733 / 0.0700 | 26/44 / 22/44 | 44/44 / 43/44 | 34/34 / 34/34 | 5/5 / 5/5 |
+| SmolLM2-135M | 300 | 304 | 0.0177 | 0.0175 | 0.99 | 0.0702 / 0.0670 | 209/304 / 208/304 | 292/304 / 298/304 | 250/250 / 250/250 | 5/5 / 5/5 |
+| MiniCPM5-1B | 40 | 44 | 0.0080 | 0.0088 | 1.099 | 0.0158 / 0.0244 | 44/44 / 42/44 | 44/44 / 41/44 | 38/38 / 38/38 | 5/5 / 0/5 |
+| MiniCPM5-1B | 300 | 304 | 0.0083 | 0.0084 | 1.00 | 0.0365 / 0.0452 | 292/304 / 297/304 | 296/304 / 297/304 | 274/274 / 274/274 | 5/5 / 5/5 |
+| MiniCPM5-2B | 40 | 44 | 0.0141 | 0.0143 | 1.02 | 0.0341 / 0.0332 | 40/44 / 40/44 | 44/44 / 43/44 | 41/41 / 41/41 | 5/5 / 5/5 |
+| MiniCPM5-2B | 300 | 304 | 0.0136 | 0.0136 | 1.00 | 0.0614 / 0.0661 | 281/304 / 275/304 | 297/304 / 300/304 | 268/269 / 268/269 | 5/5 / 5/5 |
+| Yi-1.5-6B-Chat | 40 | 44 | 0.0122 | 0.0117 | 0.96 | 0.0215 / 0.0186 | 43/44 / 44/44 | 43/44 / 44/44 | 34/34 / 34/34 | 5/5 / 5/5 |
+| Yi-1.5-6B-Chat | 300 | 304 | 0.0109 | 0.0108 | 0.99 | 0.0432 / 0.0478 | 301/304 / 300/304 | 302/304 / 300/304 | 273/273 / 273/273 | 5/5 / 5/5 |
+
+The ratio limit holds for every prompt; its largest value, 1.099
+(MiniCPM5-1B, 40 tokens), is close to it. The argmax limit fails in both
+orders at the same row: MiniCPM5-2B's second position of the 300-token
+prompt, where the reference's two best scores are 7.087 and 6.789 and
+both orders pick the second (7.000 / 7.156 and 7.063 / 7.188). After the
+40-token MiniCPM5-1B prompt the reference's two best scores are 8.190
+and 8.137, less than two BF16 steps (0.125) apart; the matrix instruction
+order scores both 8.125 and, generating freely, picks the other token,
+so its free-running continuation differs from the first token. Neither
+order meets the fixed BF16 limits on every row, as against Candle.
+
+Teacher-forced negative log-likelihood (NLL, nats per token) of real
+text: 32 passages of 512 and 32 of 2,048 tokens per model, cut from
+licence texts, package documentation, manual pages, project READMEs and
+source files, each scored from one prompt pass in chunks of 512 rows (row
+`r` predicts token `r + 1`; the first 64 tokens are context, not scored).
+The limit, declared before measuring: the per-token difference between
+the orders has a 95% interval (clustered by passage) that contains 0, or
+a mean within 0.002. SDK 10.2.0, card 1; SmolLM2-135M and MiniCPM5-1B at
+512 tokens gave byte-identical results with 7.14.0:
+
+| Model | Tokens per passage | Scored tokens | NLL, matrix-vector | NLL, matrix instruction | Difference (95% interval) | Top-1, matrix-vector / matrix instruction |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| SmolLM2-135M | 512 | 14,336 | 2.49973 | 2.50000 | +0.00027 (-0.00073, +0.00127) | 0.5059 / 0.5054 |
+| SmolLM2-135M | 2,048 | 63,488 | 2.30037 | 2.30060 | +0.00023 (-0.00026, +0.00072) | 0.5365 / 0.5365 |
+| MiniCPM5-1B | 512 | 14,336 | 2.44323 | 2.44294 | -0.00028 (-0.00101, +0.00044) | 0.5104 / 0.5106 |
+| MiniCPM5-1B | 2,048 | 63,488 | 2.23127 | 2.23145 | +0.00017 (-0.00017, +0.00052) | 0.5409 / 0.5403 |
+| MiniCPM5-2B | 512 | 14,336 | 1.83117 | 1.83132 | +0.00015 (-0.00102, +0.00132) | 0.6036 / 0.6029 |
+| MiniCPM5-2B | 2,048 | 63,488 | 1.60681 | 1.60666 | -0.00014 (-0.00056, +0.00027) | 0.6504 / 0.6503 |
+| Yi-1.5-6B-Chat | 512 | 14,336 | 1.49545 | 1.49614 | +0.00069 (-0.00027, +0.00165) | 0.6762 / 0.6768 |
+| Yi-1.5-6B-Chat | 2,048 | 63,488 | 1.25475 | 1.25465 | -0.00010 (-0.00054, +0.00033) | 0.7174 / 0.7179 |
+
+Every interval contains 0. The FP32 reference (as above, one full
+forward per passage) scores the 512-token passages of SmolLM2-135M at
+2.49886 and of MiniCPM5-1B at 2.44296: the matrix-vector order is
++0.00087 (+0.00006, +0.00168) and +0.00027 (-0.00037, +0.00092) above
+it, the matrix instruction order +0.00114 (+0.00017, +0.00211) and
+-0.00001 (-0.00063, +0.00061).
+
+Execution control under the matrix instruction order (SDK 10.2.0, card
+1, SmolLM2-135M and MiniCPM5-1B BF16, the 40-token prompt): ordinary,
+fresh, stepped and paused, snapshot-restored, cancelled and post-cancel
+generations agree (greedy and four seeded sampling cases), 20 random
+snapshot/restore trials and 20 random cancellations reproduce the
+uninterrupted run, and greedy ids observed with a logits capture equal
+the ordinary ones, as in the default order. Launches and host waits per
+decode token are the default order's (SmolLM2-135M 285.6 launches and
+1.06 host waits, MiniCPM5-1B 230.1 and 1.06, over 32 greedy tokens).
+
+Captures and activation interventions inside real decoder layers run
+under the matrix instruction order too: layers 0, 15 and 29 of
+SmolLM2-135M BF16 (and its widened F32 file), 8 prompt rows and one
+decode step, with captures at the 24 observation points of a layer,
+including the attention and feed-forward projection outputs, and 122
+interventions at 10 of them. Every capture equals Candle CPU's collector
+on the same values, every intervened value is bit-equal to a host
+reference, no forward waits on the host, and the layer outputs stay
+within the BF16 limits against Candle CPU (worst relative L2 `1.9e-3`,
+cosine `0.9999983`), with BF16 values that differ from the default
+order's. The ROCm backend has no parameter access (discovery, queries,
+projections or overlays of parameters), in either order, so parameter
+interventions are not covered.
 
 ## Execution control
 
@@ -353,16 +510,25 @@ loading admits, on both cards with both SDKs.
   exercised with a kernel spinning past a one-second bound, not with a
   real stall.
 - Chunk boundaries: one 40-token prefix per checkpoint and chunks of 1, 8,
-  9 and the whole prompt; the schedules are compared with each other, and
+  9 and the whole prompt, and one 300-token prefix with chunks of 129 and
+  the whole prompt; the schedules are compared with each other, and
   only the whole-prompt schedule with Candle (above).
-- BF16 schedule invariance of whole models is measured on the 40-token
-  prefixes above. Longer prompts rest on the construction of the two
+- BF16 schedule invariance of whole models is measured on the 40- and
+  300-token prefixes above. Longer prompts rest on the construction of the two
   kernels (rows of up to 2,048 and keys of up to 8,300 were compared bit
   for bit with the one-row kernels outside the test). It holds only where
   the backend uses those kernels: F16 or BF16 projections and causal
   attention; other masks, the paged cache's attention and products other
   than projections keep the row-count-dependent paths. No F16 checkpoint
   was run.
+- Matrix instruction order: only gfx1201 is listed and measured; its
+  bits are fixed per processor, so the results above hold for that
+  processor only. Parameter interventions are not covered (the backend
+  has no parameter access in either order), and the ROCm backend does not
+  serve chat completions, so serving is not covered either.
+- Projection biases: none of the four BF16 checkpoints has biased
+  projections, and no F16 checkpoint was run, so biased and F16
+  projections in either order rest on `saferocm`'s operator checks.
 - Performance is not part of this acceptance.
 
 ## Reproduce
@@ -381,6 +547,23 @@ after the prompt IDs above (one token for MiniCPM5-1B), and observe
 decode step. Compare the generated IDs and every captured row with the
 limits above; for BF16 checkpoints repeat the Candle run on the widened
 checkpoint and compare both BF16 runs with it.
+
+For the matrix instruction order, build the factory with
+`oi_kit_inference::backends::RocmBackendFactory::for_device(...)` and
+`.with_summation_order(oi_kit_inference::backends::RocmSummationOrder::MatrixInstruction)`,
+or pass `--rocm-summation-order matrix-instruction` to the CLI. The FP32
+reference loads each BF16 checkpoint with Transformers'
+`AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32,
+attn_implementation="eager")`, generates five greedy tokens after the
+prompt ids, replays them with `run_sequence` from
+[`validation/reference_runner.py`](../validation/reference_runner.py) and
+runs one full forward for every prompt row. On ROCm, prepare the prompt
+ids with `prepare_observed_token_ids` and a `FullTensor` capture of
+`model.logits`, start a controlled session and force the reference's five
+tokens with `force_next_token`, as the chunk-boundary test does with its
+continuation. For the NLL, capture every prompt row of each passage with
+`PrefillChunkPolicy::Bounded(512)` and score row `r` against token
+`r + 1` with a log-softmax in F64.
 
 The chunk-boundary measurement is the ignored test above; each variable
 names one checkpoint of its class (a directory for SafeTensors, the file

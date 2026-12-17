@@ -14,7 +14,7 @@ use oi_kit_inference_core::{
 };
 
 use crate::error::runtime_failure;
-use crate::{RocmContext, RocmPlacement, RocmPreparation};
+use crate::{RocmContext, RocmPlacement, RocmPreparation, RocmSummationOrder};
 
 /// Opens the exact configured ROCm device (`rocm` backend, device `gpu:N`)
 /// for a portable execution plan.
@@ -26,6 +26,7 @@ use crate::{RocmContext, RocmPlacement, RocmPreparation};
 pub struct RocmBackendFactory {
     placement: RocmPlacement,
     diagnostics: ResidencyDiagnostics,
+    summation_order: RocmSummationOrder,
 }
 
 impl Default for RocmBackendFactory {
@@ -34,6 +35,7 @@ impl Default for RocmBackendFactory {
         Self {
             placement: RocmPlacement::gpu(0),
             diagnostics: ResidencyDiagnostics::default(),
+            summation_order: RocmSummationOrder::default(),
         }
     }
 }
@@ -44,12 +46,19 @@ impl RocmBackendFactory {
         Ok(Self {
             placement: RocmPlacement::from_plan(device)?,
             diagnostics: ResidencyDiagnostics::default(),
+            summation_order: RocmSummationOrder::default(),
         })
     }
 
     /// Enables device and current-process observations for bounded residency.
     pub const fn with_residency_diagnostics(mut self, backend: bool, process: bool) -> Self {
         self.diagnostics = ResidencyDiagnostics::new(backend, process);
+        self
+    }
+
+    /// Opens contexts whose F16 and BF16 projections run in `order`.
+    pub const fn with_summation_order(mut self, order: RocmSummationOrder) -> Self {
+        self.summation_order = order;
         self
     }
 
@@ -60,7 +69,7 @@ impl RocmBackendFactory {
 
     /// Opens a new execution timeline on the configured device.
     pub fn open(self) -> Result<RocmContext, BackendFailure> {
-        RocmContext::open_placement(self.placement)
+        RocmContext::open_placement_ordered(self.placement, self.summation_order)
     }
 
     /// Checks, without opening a device, that the configured device can be

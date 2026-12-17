@@ -84,11 +84,44 @@ tensor, pipeline or expert parallel placement.
 
 ## Reproducibility
 
-The crate's own kernels (matrix-vector products, reductions,
+Where the operators below are used, a score row is a function of the
+model file, the token prefix, the context's summation order and the
+device's processor (`gcnArchName`), never of how many rows share a
+launch, the prompt chunking, the batch or the card, with one SDK (last
+limit below). Each operator documents its operands, rounding points and summation order as
+functions of shapes, dtypes and formats, in one of two classes:
+
+- *Host-reproducible*: fused multiply-adds in `float` or `double` in a
+  documented order, and exact integer sums. A host evaluation of the
+  documented order gives the same bits on every device.
+- *Fixed per processor*: steps of a matrix instruction in a documented
+  order. AMD does not specify the instruction's internal summation in a
+  form a host can reproduce, so these bits are fixed per processor. A
+  reference kernel that executes the documented order step by step
+  defines them; rows are checked identical to it for 1 to 2,048 rows, and
+  its hashes are recorded per processor (`saferocm` README, GEMM).
+
+The context's summation order (`RocmSummationOrder`, set with
+`RocmBackendFactory::with_summation_order` or the CLI's
+`--rocm-summation-order`, per context, never per request) selects the
+order of the operators that have a matrix instruction form; today these
+are the F16 and BF16 projections. The set may grow, and each addition is
+a stated one-time change of the opt-in's results. The default,
+`MatrixVector`, is host-reproducible on every device.
+`MatrixInstruction` runs them on the 16-bit WMMA instruction where
+`saferocm` gives the device a matrix order (`MatrixOrder`; `gfx1201` with
+enough shared memory per block), fixed per processor and several times
+faster for prompts, and in the matrix-vector order on every other device;
+`RocmContext::matrix_order` reports which one runs. F32 and packed GGUF
+products do not depend on the order. Results of contexts with different
+orders differ, also on one card. State made under one order (a snapshot,
+a cache transfer or a persisted prompt cache) carries no order: restored
+or reused under the other, it keeps its producer's bits, and the rows
+continued from it belong to neither order.
+
+The crate's other kernels (matrix-vector products, reductions,
 normalization, decode attention, packed products and the tiled GEMM
-fallback) sum in orders fixed by shapes, dtypes and formats, so with one
-SDK a row's result does not depend on the device or on how many rows
-share a launch. The limits:
+fallback) are host-reproducible. The limits:
 
 - Products with more than one row and more than one column run in
   hipBLASLt, whose summation order is not documented and depends on the
@@ -102,22 +135,24 @@ share a launch. The limits:
   therefore not bit-equal to the same position's scores from a decode
   step.
 - F16 and BF16 models are the exception: their prompt rows take the
-  one-token path's order. Projections of several rows run in `saferocm`'s
-  row-tiled kernel, which folds every row as the matrix-vector kernel
-  folds it alone, and causal attention of several query rows runs
-  `Array::prompt_attention`, which gives every row the decode attention
-  kernel's result over its own keys. A position's scores are therefore
-  bit-equal under every prompt chunking and as a one-token step. Neither
-  kernel uses matrix cores, so these prompts run several times slower
-  than through hipBLASLt; decode steps are unchanged.
+  one-token path's order. Projections of several rows run in the
+  summation order's kernel for every row count (in the matrix-vector
+  order `saferocm`'s row-tiled kernel, which folds every row as the
+  matrix-vector kernel folds it alone), and causal attention of several
+  query rows runs `Array::prompt_attention`, which gives every row the
+  decode attention kernel's result over its own keys. A position's scores
+  are therefore bit-equal under every prompt chunking and as a one-token
+  step. In the matrix-vector order neither kernel uses matrix cores, so
+  these prompts run several times slower than through hipBLASLt.
 - The default prefill chunk (`PrefillChunkPolicy::Automatic`) is chosen
   from the free device and host memory, so prompt results can change
   with the memory available; `PrefillChunkPolicy::Bounded` fixes the
   chunking. How far a prefix's scores move between chunkings is measured
   per class of model file in
   [ROCm acceptance](../doc/rocm-validation.md#chunk-boundaries).
-- `exp`, `tanh`, `log` and `erf` come from the SDK's device math library,
-  so results can change with the SDK.
+- `exp`, `tanh`, `log` and `erf` (including the gated activation of the
+  projection epilogue) come from the SDK's device math library, so
+  results can change with the SDK.
 
 ## Limitations
 

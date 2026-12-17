@@ -384,10 +384,11 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
             )
         }};
     }
-    match planning
+    let backend = planning
         .backend
-        .unwrap_or_else(CliBackend::default_available)
-    {
+        .unwrap_or_else(CliBackend::default_available);
+    planning.check_backend_options(backend)?;
+    match backend {
         #[cfg(feature = "mlx")]
         CliBackend::Mlx => {
             load_and_serve!(oi_kit_inference::backends::MlxBackendFactory::default())
