@@ -272,7 +272,12 @@ def gemma_audio(meta, params, out):
             names["ffn_" + field + suffix] = f"feed_forward{idx}." + role
     for i in range(meta["block_count"]):
         src, dst = f"a.blk.{i}.", base + f"layers.{i}."
-        out[dst + "self_attn.per_dim_scale"] = params.pop(src + "per_dim_scale.weight")
+        # ggml-org conversion/gemma.py (53b9ff20f9a869f04674c1466262959a17570999)
+        # stores softplus(per_dim_scale). Transformers applies softplus in attention.
+        scale = params.pop(src + "per_dim_scale.weight")
+        if not (torch.isfinite(scale) & (scale > 0)).all():
+            raise ValueError(f"{src}per_dim_scale.weight must be finite and positive")
+        out[dst + "self_attn.per_dim_scale"] = scale + (-torch.expm1(-scale)).log()
         for key, name in names.items():
             value = params.pop(src + key + ".weight")
             out[dst + name + ".weight"] = value[:, None] if key == "conv_dw" else value

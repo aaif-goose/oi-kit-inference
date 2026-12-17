@@ -189,7 +189,10 @@ jobs:
       - name: Install the repository Rust toolchain
         run: rustup toolchain install
       - name: Check the GPU host toolkit
-        run: nvcc --version | grep -F 'V13.2.86'
+        run: |
+          nvcc --version | grep -F 'V13.2.86'
+          # LiquidCodec uses PyTorch's non-MKL CPU transform on x86-64.
+          clang++ --version
       - name: Run CUDA device smoke test
         run: cargo run --release -p safemlx --no-default-features --features cuda --example cuda_smoke
       - name: Run oi-kit-inference facade tests with CUDA enabled

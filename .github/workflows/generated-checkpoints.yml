@@ -131,6 +131,10 @@ jobs:
       - name: Install CPU publisher references
         if: steps.plan.outputs.count != '0'
         run: |
+          if [[ $(uname -sm) == 'Linux x86_64' ]] && ! command -v clang++ >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
           python3 -m venv "$RUNNER_TEMP/generated-reference"
           source "$RUNNER_TEMP/generated-reference/bin/activate"
           bash validation/generated_checkpoints/setup.sh

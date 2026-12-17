@@ -77,7 +77,7 @@ def build(publisher, path, family, prompt, modality, media, companion):
     else:
         weights = publisher.convert_weights(raw, text, quant)
     if family.startswith("muse_"):
-        publisher.muse_weights(text, weights)
+        residuals = publisher.muse_weights(text, weights)
     if family == "inkling2_loop" and not path.is_file():
         weights = publisher.inkling2_mlx(weights, text)
     state = {}
@@ -182,6 +182,8 @@ def build(publisher, path, family, prompt, modality, media, companion):
                     state[name] = state[name].transpose(1, 2)
     bindings.load(model, state)
     model.float().eval()
+    if family.startswith("muse_"):
+        publisher.muse_residual_inputs(model.model.language_model, residuals)
     return model, inputs(model, family, prompt, modality, media)
 
 

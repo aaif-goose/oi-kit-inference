@@ -211,8 +211,16 @@ def construct(scope, config, state, embedding, readout):
         head._fold_weight = state.pop("fold.weight").float()
         head._fold_bias = state.pop("fold.bias").float()
         model._fuse_alpha = state.pop("mix").float()
-        # The mainline converter stores the anchor's gain, the individual
-        # mask vectors, normalized mixing coefficients and folded readout.
+        # Mainline stores post-softmax coefficients and one replicated
+        # mask embedding. Check the physical rows before reversing the export.
+        mixture = model._fuse_alpha
+        if (
+            mixture.ndim != 2
+            or not torch.isfinite(mixture).all()
+            or (mixture < 0).any()
+            or (mixture.sum(-1) - 1).abs().max() > mixture.size(-1) * torch.finfo(torch.float32).eps
+        ):
+            raise ValueError("invalid mainline DSpark fusion probabilities")
         anchor = type(embedding)(embedding.weight.size(0), cfg.hidden_size, None, cfg.rms_norm_eps)
         bindings.load(
             anchor, {"weight": embedding.weight, "embed_norm.weight": state.pop("anchor_norm.weight")}
@@ -220,8 +228,10 @@ def construct(scope, config, state, embedding, readout):
         embedding = anchor
         if model.mask_embed.shape != (cfg.block_size - 1, cfg.hidden_size):
             raise ValueError("invalid mask bank")
-        # forward_embed overwrites the first slot with the anchor.
-        model.mask_embed = torch.cat((model.mask_embed[:1], model.mask_embed))
+        mask = model.mask_embed[0]
+        if not torch.equal(model.mask_embed, mask.expand_as(model.mask_embed)):
+            raise ValueError("mainline DSpark mask copies disagree")
+        model.mask_embed = mask
     else:
         model._fuse_alpha = torch.softmax(state.pop("fuse_weight").float(), dim=-1)
     if model._fuse_alpha.shape != (cfg.num_hidden_layers + 1, model.num_context_features):

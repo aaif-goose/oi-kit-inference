@@ -2,7 +2,7 @@
 
 import publisher_weights as bindings
 import torch
-from transformers.cache_utils import MtpCache
+from transformers.cache_utils import DynamicCache, MtpCache
 from transformers.modeling_layers import MtpModel
 
 
@@ -173,7 +173,12 @@ def reference(p, path, source, family, request):
         state["shared_head.weight"] = target.lm_head.weight
     bindings.load(drafter, state)
     drafter.float().eval()
-    cache = MtpCache(config=drafter.config)
+    # QSA compresses physical K/V slots. MtpCache also shifts the query
+    # offset by the prediction depth, making a group complete one token
+    # early and exposing the next key during batched prefill. The predictor
+    # already receives its shifted rotary positions explicitly below.
+    cache_type = DynamicCache if family == "qwen4_exp" else MtpCache
+    cache = cache_type(config=drafter.config)
     cache.activate_past_recording(recurrent_states_to_keep=1)
     rows = []
     for start, ids, hidden, observed in verified_prefixes(

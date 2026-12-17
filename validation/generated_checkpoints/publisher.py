@@ -732,6 +732,7 @@ def converted_model(config, weights):
 
 
 def muse_weights(text_config, weights):
+    residuals = {}
     fused = any(k.endswith(".self_attn.qkvg_proj.weight") for k in weights)
     for key in list(weights):
         if (
@@ -767,12 +768,36 @@ def muse_weights(text_config, weights):
         if key.endswith((".add_attn_alpha", ".add_ffn_alpha")):
             alpha = weights.pop(key)
             beta = weights.pop(key.removesuffix("alpha") + "beta").float()
-            if not torch.equal((1 - beta.square()).sqrt().to(alpha.dtype), alpha):
-                raise ValueError(f"{key}: inconsistent residual coefficients")
             field = "attention" if "add_attn" in key else "feedforward"
-            weights[key.rsplit(".", 1)[0] + f".post_{field}_residual_gate.gate"] = (
-                torch.logit(beta) * text_config["residual_gate_temperature"]
-            )
+            name = key.rsplit(".", 1)[0] + f".post_{field}_residual_gate"
+            if not name.startswith("model.layers.") or name + ".gate" in weights:
+                raise ValueError(f"{name}: ambiguous Muse gate")
+            weights[name + ".gate"] = torch.logit(beta) * text_config["residual_gate_temperature"]
+            residuals[name.removeprefix("model.")] = (alpha, beta)
+    return residuals
+
+
+def muse_residual_inputs(language_model, residuals):
+    """Preserve both stored MLX coefficients in the publisher's one-gate parameterization."""
+    for name, (alpha, beta) in residuals.items():
+        gate = language_model.get_submodule(name)
+        # Measure the two gains with basis inputs to the bound Transformers gate.
+        # The converter rounds alpha separately. Inverting beta alone loses that
+        # rounding even for a zero gate. Fold only the ratio into the skip input.
+        ones, zeros = torch.ones_like(beta), torch.zeros_like(beta)
+        skip, branch = gate(torch.stack((ones, zeros)), torch.stack((zeros, ones))).unbind()
+        if (
+            not torch.equal(branch, beta)
+            or not torch.equal(skip.to(alpha.dtype), alpha)
+            or not torch.all(torch.isfinite(skip) & (skip > 0))
+        ):
+            raise ValueError(f"{name}: inconsistent residual coefficients")
+
+        def scale_skip(module, args, ratio=alpha.float() / skip):
+            residual, hidden = args
+            return residual * ratio, hidden
+
+        gate.register_forward_pre_hook(scale_skip)
 
 
 def muse(config, weights):
@@ -781,7 +806,7 @@ def muse(config, weights):
     # The causal probe never invokes vision/audio. Construct those towers on meta.
     config = dict(config)
     kind = config.pop("model_type")
-    muse_weights(config["text_config"], weights)
+    residuals = muse_weights(config["text_config"], weights)
     if kind == "muse_spark":
         config["audio_config"] = {"out_hidden_size": config["text_config"]["hidden_size"]}
     cfg = AutoConfig.for_model(kind, **config)
@@ -801,6 +826,7 @@ def muse(config, weights):
             if k.startswith("model.") and not k.startswith(("model.vision", "model.audio"))
         },
     )
+    muse_residual_inputs(text.eval(), residuals)
     model.model.language_model = text
     head = torch.nn.Linear(cfg.text_config.hidden_size, cfg.text_config.vocab_size, bias=False)
     bindings.load(head, {"weight": weights["lm_head.weight"]})
@@ -1155,7 +1181,13 @@ def checked_reference(request):
         executed[name] += 1
 
     with torch.nn.modules.module.register_module_forward_hook(validate, with_kwargs=True):
-        rows = reference(request)
+        if request["family"] == "deepseek_v4":
+            import deepseek_prediction
+
+            with deepseek_prediction.deterministic_indexer():
+                rows = reference(request)
+        else:
+            rows = reference(request)
     if not executed:
         raise ValueError("publisher did not execute a model")
     # Select independently in PyTorch. Sparse selector slots use JSON null

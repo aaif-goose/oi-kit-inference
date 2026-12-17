@@ -580,7 +580,8 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/inkling2.rs",
       "tags": [
-        "inkling2-checkpoint"
+        "inkling2-checkpoint",
+        "inkling2-dspark-mainline"
       ]
     },
     {
@@ -874,6 +875,10 @@
     {
       "prefix": "oi-kit-inference-backend-candle/",
       "all": true
+    },
+    {
+      "path": "validation/VALIDATION.md",
+      "tags": []
     },
     {
       "prefix": "doc/",
