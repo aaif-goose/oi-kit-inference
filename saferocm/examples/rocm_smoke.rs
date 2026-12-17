@@ -1040,7 +1040,8 @@ fn report(failures: &mut Vec<String>, ok: bool, line: String, failure: String) {
 
 /// F16 and BF16 products in the device's matrix instruction order: the
 /// product's F32 accumulators against the reference kernel for row counts
-/// that select different tiles, NaN and infinity confined to their rows,
+/// that select different kernels and tiles and for a strided, misaligned
+/// input, NaN and infinity confined to their rows,
 /// the 16-bit result against the reference rounded by a cast, and the
 /// recorded hashes.
 fn matrix_order(device: &Device, stream: &Stream) -> Result<(), Failure> {
@@ -1078,7 +1079,32 @@ fn matrix_order(device: &Device, stream: &Stream) -> Result<(), Failure> {
             let want_rounded = want.cast(stream, dtype)?.to_bytes(stream)?;
             let wd = w.array(stream)?;
             let xd = x.array(stream)?;
-            for m in [1, 5, 16, 17, 129] {
+            let wide = Bits::random(dtype, 129, k + 3, 1.0, &mut rng);
+            let mut strided = x.clone();
+            for r in 0..129 {
+                strided.data[r * k..(r + 1) * k]
+                    .copy_from_slice(&wide.data[r * (k + 3) + 1..r * (k + 3) + 1 + k]);
+            }
+            let want_strided = f32_bits(
+                &reference
+                    .accumulators(stream, &strided, &w)?
+                    .to_bytes(stream)?,
+            );
+            let strided_view = wide.array(stream)?.narrow(1, 1, k)?;
+            for m in [5, 129] {
+                let (acc, _) = product(stream, &gemm, &strided_view.narrow(0, 0, m)?, &wd)?;
+                let rows = differing_rows(&f32_bits(&acc.to_bytes(stream)?), &want_strided, n);
+                report(
+                    &mut failures,
+                    rows.is_empty(),
+                    format!(
+                        "identity_strided dtype={dtype} m={m} n={n} k={k} differing_rows={}",
+                        rows.len()
+                    ),
+                    format!("strided identity {dtype} m={m} n={n} k={k}"),
+                );
+            }
+            for m in [1, 2, 5, 8, 15, 16, 17, 33, 129] {
                 let (acc, result) = product(stream, &gemm, &xd.narrow(0, 0, m)?, &wd)?;
                 let rows = differing_rows(&f32_bits(&acc.to_bytes(stream)?), &want_bits, n);
                 let rounded = result.to_bytes(stream)? == want_rounded[..m * n * 2];
