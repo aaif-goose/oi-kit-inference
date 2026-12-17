@@ -207,7 +207,7 @@ fn confidence(
         .markov_rank;
     let input = |width: i32, phase: f32| -> Result<_> {
         let values = (0..8 * width)
-            .map(|i| (i as f32 * 0.13 + phase).sin() + (i as f32 * 0.37 - phase).cos())
+            .map(|i| libm::sinf(i as f32 * 0.13 + phase) + libm::cosf(i as f32 * 0.37 - phase))
             .collect::<Vec<_>>();
         let tensor = NativeTensor::from_f32_slice(&values, &[1, 8, width], context)?;
         Ok((tensor, values))

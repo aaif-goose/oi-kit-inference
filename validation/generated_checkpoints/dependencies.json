@@ -65,6 +65,18 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-media/Cargo.toml",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-media/src/audio.rs",
+      "tags": ["audio", "lfm3-audio", "voicechat-checkpoint"]
+    },
+    {
+      "path": "oi-kit-inference-media/src/audio/power_mel.rs",
+      "tags": ["lfm3-audio"]
+    },
+    {
       "path": "oi-kit-inference-architectures/src/processor_execution.rs",
       "all": true
     },
@@ -325,6 +337,10 @@
     },
     {
       "path": "oi-kit-inference/Cargo.toml",
+      "all": true
+    },
+    {
+      "path": "Cargo.lock",
       "all": true
     },
     {

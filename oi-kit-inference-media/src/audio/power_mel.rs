@@ -2,7 +2,7 @@
 
 use super::{mel_filters::MelFilters, slaney_mel_filters, AudioWaveform, LogMelFeatures};
 use crate::MediaError;
-use rustfft::{num_complex::Complex32, Fft, FftPlanner};
+use rustfft::{num_complex::Complex32, Fft, FftPlannerScalar};
 use std::{borrow::Cow, sync::Arc};
 
 /// Host processing geometry for uncentered Slaney power-mel features.
@@ -59,6 +59,7 @@ impl std::fmt::Debug for PowerMel {
 
 impl PowerMel {
     /// Precomputes the window, mel filter bank and host FFT plan.
+    /// Use the same scalar FFT order on every host, including streamed calls.
     pub fn new(config: PowerMelConfig) -> Result<Self, MediaError> {
         let bins = config.fft_length / 2 + 1;
         if config.sample_rate == 0
@@ -80,7 +81,7 @@ impl PowerMel {
         }
         let step = (std::f64::consts::TAU / config.fft_length as f64) as f32;
         let window = (0..config.fft_length)
-            .map(|index| 0.5 - 0.5 * (index as f32 * step).cos())
+            .map(|index| 0.5 - 0.5 * libm::cosf(index as f32 * step))
             .collect();
         let filters = slaney_mel_filters(
             config.sample_rate,
@@ -89,7 +90,7 @@ impl PowerMel {
             0.0,
             config.sample_rate as f32 / 2.0,
         );
-        let fft = FftPlanner::new().plan_fft_forward(config.fft_length);
+        let fft = FftPlannerScalar::new().plan_fft_forward(config.fft_length);
         Ok(Self {
             config,
             window,
@@ -242,7 +243,7 @@ impl PowerMel {
                     *energy = bin.norm_sqr();
                 }
                 for energy in transform.filters.energies(&power) {
-                    let value = (energy.log10().max(config.log_floor)
+                    let value = (libm::log10f(energy).max(config.log_floor)
                         + config.normalization_offset)
                         / config.normalization_divisor;
                     if !energy.is_finite() || !value.is_finite() {

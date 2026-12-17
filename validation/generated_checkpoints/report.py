@@ -3,10 +3,28 @@
 
 import argparse
 import csv
+import hashlib
 import json
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
+
+
+def input_digest(cases):
+    """Identify the measured inputs independently of case and worker order."""
+    records = []
+    for case in cases:
+        probes = [check for check in case["checks"] if check["name"] == "publisher_fp32"]
+        if not probes or Counter(p["input"] for p in probes) != Counter(case["reference_inputs"]):
+            raise ValueError(f"{case['id']}: incomplete publisher input evidence")
+        for probe in probes:
+            digest = probe.get("execution", {}).get("replay", {}).get("sha256", "")
+            if not probe["measured"] or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise ValueError(f"{case['id']} {probe['input']}: missing or invalid input digest")
+            records.append((case["id"], probe["input"], digest))
+    encoded = json.dumps(sorted(records), separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def impact(row):
@@ -278,11 +296,16 @@ if __name__ == "__main__":
     formats.add_argument(
         "--components", action="store_true", help="print a TSV with execution evidence per input"
     )
+    formats.add_argument(
+        "--input-digest", action="store_true", help="hash the case IDs, probe names and replay digests"
+    )
     args = parser.parse_args()
     data = json.loads(args.results.read_text())
     if args.tsv:
         inventory(data["cases"])
     elif args.components:
         components(data["cases"])
+    elif args.input_digest:
+        print(input_digest(data["cases"]))
     else:
         summarize(data)

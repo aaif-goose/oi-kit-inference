@@ -77,9 +77,7 @@ pub(super) fn write(
             return (3. - peak.abs_diff(bin) as f32).max(0.) / 256.;
         }
         if name.ends_with("featurizer.window") {
-            return (std::f32::consts::PI * row as f32 / (rows - 1) as f32)
-                .sin()
-                .powi(2);
+            return libm::sinf(std::f32::consts::PI * row as f32 / (rows - 1) as f32).powi(2);
         }
         if split_offset {
             return 1. + sample(seed, row, col) / 128.;

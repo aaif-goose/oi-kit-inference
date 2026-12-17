@@ -16,7 +16,7 @@ pub mod system;
 pub mod wav;
 
 #[cfg(feature = "audio")]
-use rustfft::{num_complex::Complex32, FftPlanner};
+use rustfft::{num_complex::Complex32, FftPlannerScalar};
 
 use crate::{MediaError, ProcessedMediaDtype};
 
@@ -212,6 +212,10 @@ pub enum AudioFeatureRequest {
 }
 
 /// Executes a log-mel request on a validated mono waveform.
+///
+/// The FFT operation order and elementary functions are independent of
+/// host SIMD dispatch. Quiet bins can cross a discrete feature boundary
+/// when the same PCM is processed with different FFT factorizations.
 pub fn extract_audio_features(
     waveform: AudioWaveform<'_>,
     request: &AudioFeatureRequest,
@@ -314,12 +318,11 @@ fn extract_log_mel_enabled(
         (0..config.fft_length / 2)
             .map(|bin| {
                 let angle = (std::f64::consts::TAU * bin as f64 / config.fft_length as f64) as f32;
-                Complex32::new(angle.cos(), -angle.sin())
+                Complex32::new(libm::cosf(angle), -libm::sinf(angle))
             })
             .collect::<Vec<_>>()
     });
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(config.fft_length);
+    let fft = FftPlannerScalar::<f32>::new().plan_fft_forward(config.fft_length);
     let mut spectrum = vec![Complex32::default(); config.fft_length];
     let mut scratch = if clamped {
         Vec::new()
@@ -349,7 +352,7 @@ fn extract_log_mel_enabled(
             if clamped {
                 value.re.mul_add(value.re, value.im * value.im).sqrt()
             } else {
-                value.norm()
+                libm::hypotf(value.re, value.im)
             }
         }));
         let row = &mut values[frame * config.mel_bins..(frame + 1) * config.mel_bins];
@@ -358,11 +361,11 @@ fn extract_log_mel_enabled(
                 .iter_mut()
                 .zip(mel_filters.grouped_energies(&magnitudes))
             {
-                *value = total.max(f64::from(config.mel_floor)).ln() as f32;
+                *value = libm::log(total.max(f64::from(config.mel_floor))) as f32;
             }
         } else {
             for (value, energy) in row.iter_mut().zip(mel_filters.energies(&magnitudes)) {
-                *value = (energy + config.mel_floor).ln();
+                *value = libm::logf(energy + config.mel_floor);
             }
         }
         let endpoint = start + frame_span - 1;
@@ -454,8 +457,7 @@ fn extract_leading_slaney_log_mel_enabled(
     );
     let frequency_bins = config.fft_length / 2 + 1;
     let filters = mel_filters::MelFilters::from_dense(filters, frequency_bins);
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(config.fft_length);
+    let fft = FftPlannerScalar::<f32>::new().plan_fft_forward(config.fft_length);
     let mut spectrum = vec![Complex32::default(); config.fft_length];
     let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
     let window = periodic_hann(config.fft_length);
@@ -472,10 +474,10 @@ fn extract_leading_slaney_log_mel_enabled(
         );
         fft.process_with_scratch(&mut spectrum, &mut scratch);
         for (magnitude, bin) in magnitudes.iter_mut().zip(&spectrum) {
-            *magnitude = bin.norm();
+            *magnitude = libm::hypotf(bin.re, bin.im);
         }
         for (mel, energy) in filters.energies(&magnitudes).enumerate() {
-            values[frame * config.mel_bins + mel] = energy.max(config.energy_floor).log10();
+            values[frame * config.mel_bins + mel] = libm::log10f(energy.max(config.energy_floor));
         }
     }
     Ok(LogMelFeatures {
@@ -513,7 +515,9 @@ fn window_pcm_frame(
 #[cfg(feature = "audio")]
 fn periodic_hann(length: usize) -> Vec<f32> {
     (0..length)
-        .map(|index| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * index as f32 / length as f32).cos())
+        .map(|index| {
+            0.5 - 0.5 * libm::cosf(2.0 * std::f32::consts::PI * index as f32 / length as f32)
+        })
         .collect()
 }
 
@@ -551,14 +555,14 @@ fn radix2_fft(spectrum: &mut [Complex32], twiddles: &[Complex32]) {
 #[cfg(feature = "audio")]
 fn htk_mel_filters(config: &LogMelConfig, clamped: bool) -> Vec<f32> {
     if clamped {
-        let hertz_to_mel = |hertz: f64| 2595.0 * (1.0 + hertz / 700.0).log10();
+        let hertz_to_mel = |hertz: f64| 2595.0 * libm::log10(1.0 + hertz / 700.0);
         let mel_low = hertz_to_mel(f64::from(config.min_frequency));
         let mel_high = hertz_to_mel(f64::from(config.max_frequency));
         let centers = (0..config.mel_bins + 2)
             .map(|bin| {
                 let position = bin as f64 / (config.mel_bins + 1) as f64;
                 let mel = mel_low + (mel_high - mel_low) * position;
-                700.0 * (10.0f64.powf(mel / 2595.0) - 1.0)
+                700.0 * (libm::pow(10.0, mel / 2595.0) - 1.0)
             })
             .collect::<Vec<_>>();
         let step = f64::from(config.sample_rate) / config.fft_length as f64;
@@ -575,8 +579,8 @@ fn htk_mel_filters(config: &LogMelConfig, clamped: bool) -> Vec<f32> {
             .collect();
     }
     let frequency_bins = config.fft_length / 2 + 1;
-    let hertz_to_mel = |frequency: f32| 2595.0 * (1.0 + frequency / 700.0).log10();
-    let mel_to_hertz = |mel: f32| 700.0 * (10.0f32.powf(mel / 2595.0) - 1.0);
+    let hertz_to_mel = |frequency: f32| 2595.0 * libm::log10f(1.0 + frequency / 700.0);
+    let mel_to_hertz = |mel: f32| 700.0 * (libm::powf(10.0, mel / 2595.0) - 1.0);
     let mel_min = hertz_to_mel(config.min_frequency);
     let mel_max = hertz_to_mel(config.max_frequency);
     let centers = (0..config.mel_bins + 2)
@@ -609,18 +613,19 @@ fn slaney_mel_filters(
     min_frequency: f32,
     max_frequency: f32,
 ) -> Vec<f32> {
+    let log_step = libm::log(6.4) / 27.0;
     let hz_to_mel = |hz: f64| {
         if hz < 1_000.0 {
             hz / (200.0 / 3.0)
         } else {
-            15.0 + (hz / 1_000.0).ln() / (6.4f64.ln() / 27.0)
+            15.0 + libm::log(hz / 1_000.0) / log_step
         }
     };
     let mel_to_hz = |mel: f64| {
         if mel < 15.0 {
             mel * (200.0 / 3.0)
         } else {
-            1_000.0 * ((mel - 15.0) * (6.4f64.ln() / 27.0)).exp()
+            1_000.0 * libm::exp((mel - 15.0) * log_step)
         }
     };
     let mel_min = hz_to_mel(min_frequency as f64);

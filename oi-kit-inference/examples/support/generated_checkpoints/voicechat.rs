@@ -996,7 +996,7 @@ fn bind_facade_artifact(
         "VoiceChat prefill ended in {:?}",
         session.status()
     );
-    let pcm: Vec<f32> = (0..1280).map(|i| (i as f32 * 0.11).sin() * 0.15).collect();
+    let pcm: Vec<f32> = (0..1280).map(super::audio_sample).collect();
     session.input().submit(&pcm, 16_000)?;
     if host_layerwise || crate::selected_ring_rank().is_some() {
         use oi_kit_inference_core::execution_control::SnapshotLimits;
@@ -1576,7 +1576,7 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
         };
         let samples = (0..3 * INPUT_FRAME_SAMPLES)
             .map(|index| {
-                (index as f32 * std::f32::consts::TAU * 440.0 / INPUT_SAMPLE_RATE as f32).sin()
+                libm::sinf(index as f32 * std::f32::consts::TAU * 440.0 / INPUT_SAMPLE_RATE as f32)
                     * 0.1
             })
             .collect::<Vec<_>>();

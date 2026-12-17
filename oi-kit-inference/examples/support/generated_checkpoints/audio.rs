@@ -229,14 +229,18 @@ fn language_probe(
     )
 }
 
+fn tone(hertz: f32, samples: usize) -> Vec<f32> {
+    (0..samples)
+        .map(|i| 0.125 * libm::sinf(std::f32::consts::TAU * hertz * i as f32 / 16_000.0))
+        .collect()
+}
+
 fn compare_text_tasks(
     artifact: &PreparedRealtimeArtifact,
     device: &DevicePlan,
     factory: &backend::Factory,
 ) -> Result<()> {
-    let input = (0..3600)
-        .map(|index| 0.125 * (std::f32::consts::TAU * 440.0 * index as f32 / 16000.0).sin())
-        .collect::<Vec<_>>();
+    let input = tone(440.0, 3600);
     let translate = |chunk: usize| -> Result<String> {
         let task = PreparedAudioTask::new(
             artifact,
@@ -273,9 +277,7 @@ fn compare_text_tasks(
         "text translation output differs across input chunk boundaries"
     );
     println!("compared text translation across PCM chunk boundaries");
-    let speech = (0..20_001)
-        .map(|index| 0.125 * (std::f32::consts::TAU * 220.0 * index as f32 / 16000.0).sin())
-        .collect::<Vec<_>>();
+    let speech = tone(220.0, 20_001);
     let transcribe = |chunk: usize| -> Result<(String, String)> {
         let task = PreparedAudioTask::new(artifact, AudioTask::Transcribe, 128, 17, factory)
             .map_err(|error| anyhow!(error))?;
@@ -327,7 +329,7 @@ fn floating(
     let (dtype, bytes) = if tensor.key == "decoder.istft.window" {
         let length = shape[0];
         let window = (0..length)
-            .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / length as f32).cos());
+            .map(|i| 0.5 - 0.5 * libm::cosf(std::f32::consts::TAU * i as f32 / length as f32));
         (Dtype::F32, window.flat_map(f32::to_le_bytes).collect())
     } else {
         let bytes = dense_values(&tensor.key, &shape, 64, salt)
@@ -741,10 +743,7 @@ fn execute_omni_gguf(
             Some(2.0),
             VideoSampling::FrameCount(2),
         )?;
-        let audio = Audio::new(
-            (0..3600).map(|i| (i as f32 * 0.11).sin() * 0.15).collect(),
-            16_000,
-        )?;
+        let audio = Audio::new((0..3600).map(super::audio_sample).collect(), 16_000)?;
         let input = MultimodalRequest::new(vec![
             MultimodalSegment::Text("A".into()),
             MultimodalSegment::Media(Media::Image(image(0)?)),
@@ -1078,9 +1077,7 @@ fn execute_audio_gguf(
             task.input_sample_rate() == Some(16_000) && task.output_sample_rate() == Some(24_000)
         );
         let mut session = task.load(&device).map_err(|error| anyhow!(error))?;
-        let input = (0..3600)
-            .map(|index| 0.125 * (std::f32::consts::TAU * 440.0 * index as f32 / 16_000.0).sin())
-            .collect::<Vec<_>>();
+        let input = tone(440.0, 3600);
         for samples in input.chunks(277) {
             session.push(samples).map_err(|error| anyhow!(error))?;
         }

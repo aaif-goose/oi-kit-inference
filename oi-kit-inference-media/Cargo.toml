@@ -14,7 +14,7 @@ readme = "README.md"
 [features]
 default = []
 image = ["dep:image"]
-audio = ["dep:rustfft"]
+audio = ["dep:libm", "dep:rustfft"]
 system-audio = ["audio", "audio-processing", "dep:cpal", "dep:rtrb", "dep:rubato"]
 audio-processing = ["audio", "dep:webrtc-audio-processing"]
 
@@ -25,6 +25,7 @@ workspace = true
 oi-kit-inference-core.workspace = true
 thiserror.workspace = true
 image = { version = "0.25.10", default-features = false, optional = true }
+libm = { version = "0.2", optional = true }
 rustfft = { version = "6", optional = true }
 cpal = { version = "0.18.2", optional = true }
 rtrb = { version = "0.4", optional = true }
