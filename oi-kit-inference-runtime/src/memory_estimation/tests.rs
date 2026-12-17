@@ -705,6 +705,7 @@ fn explicit_score_attention_retains_tiled_projection_copies_and_unknown_native_f
     e.workspace_overlap.upper_live_copies = Some(3);
     let plain = e.clone();
     let facts = InputScoreAttentionMechanism {
+        fused: None,
         score_tile_elements: 16,
         max_query_rows: 4,
         key_value_copies: 4,
@@ -783,6 +784,7 @@ fn full_key_attention_bounds_shared_layouts_live_scores_and_completed_outputs() 
         evaluates_input_dependencies: false,
     };
     let facts = InputScoreAttentionMechanism {
+        fused: None,
         score_tile_elements: 32,
         max_query_rows: 4,
         key_value_copies: 4,
@@ -1166,6 +1168,7 @@ fn generic_explicit_attention_uses_native_tile_contract_without_score_matrix_fal
     assert_eq!(unknown.domains[0].phases[0].workspace.upper_bytes, None);
     r.domains[0].executions[0].input_score_attention_mechanism =
         Some(InputScoreAttentionMechanism {
+            fused: None,
             score_tile_elements: 16,
             max_query_rows: 2,
             key_value_copies: 4,
@@ -1521,6 +1524,7 @@ fn archived_aggregate_mechanism_bounds_remain_exact_after_lifetime_lowering() {
                     Some(InputScoreAttentionWorkspace {
                         layers: 1,
                         mechanism: Some(InputScoreAttentionMechanism {
+                            fused: None,
                             score_tile_elements: 32,
                             max_query_rows: 4,
                             key_value_copies: 4,
@@ -1622,6 +1626,7 @@ fn native_attention_frontiers_release_only_completed_transient_workspaces() {
     let e = &mut r.domains[0].executions[0];
     e.execution_topology = Some(topology);
     e.input_score_attention_mechanism = Some(InputScoreAttentionMechanism {
+        fused: None,
         score_tile_elements: 64,
         max_query_rows: 4,
         key_value_copies: 4,

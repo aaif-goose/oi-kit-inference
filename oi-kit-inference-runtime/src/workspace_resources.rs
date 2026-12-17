@@ -822,11 +822,12 @@ fn describe_topology_workspace(
                     }
                 } else {
                     let scratch = attention_scratch_bytes(
-                        &execution.attention,
+                        execution,
                         request.batch_size,
                         *query_heads,
                         query,
                         positions,
+                        *value_width,
                     )?;
                     attention_scratch = attention_scratch.maximum(&scratch);
                 }
@@ -916,11 +917,12 @@ fn describe_topology_workspace(
                     schedule.allocation("explicit-attention", bytes.total, hold.clone())?;
                 } else {
                     let scratch = attention_scratch_bytes(
-                        &execution.attention,
+                        execution,
                         request.batch_size,
                         *heads,
                         query,
                         positions,
+                        attended_channels,
                     )?;
                     attention_scratch = attention_scratch.maximum(&scratch);
                 }
@@ -1641,14 +1643,33 @@ fn workspace_peak(plan: &ResourceLifetimePlan) -> Result<MemoryBytes, Capability
 /// Shared calibration for materialized or fused score arithmetic. Selection
 /// determines whether the score matrix is a real payload or only an upper bound.
 fn attention_scratch_bytes(
-    selected: &AttentionWorkspace,
+    execution: &ExecutionMemoryPlan,
     batch: u64,
     heads: u64,
     queries: u64,
     keys: u64,
+    value_width: u64,
 ) -> Result<MemoryBytes, CapabilityError> {
-    Ok(match selected {
-        AttentionWorkspace::Materialized | AttentionWorkspace::ScoreMatrixUpperBound => {
+    let selected = &execution.attention;
+    let fused = execution
+        .input_score_attention_mechanism
+        .and_then(|m| m.fused);
+    Ok(match (selected, fused) {
+        (AttentionWorkspace::ScoreMatrixUpperBound, Some(facts)) => {
+            let scores = product(&[queries, keys, facts.score_bytes])?;
+            let partitions = keys.div_ceil(u64::from(facts.keys_per_partition.get()));
+            let partial = add(
+                facts.partition_bytes,
+                mul(value_width, facts.value_element_bytes)?,
+            )?;
+            let per_head = add(scores, mul(partitions, partial)?)?;
+            MemoryBytes::estimated(
+                0,
+                product(&[batch, heads, per_head])?,
+                "native fused attention scores and partition reductions",
+            )
+        }
+        (AttentionWorkspace::Materialized | AttentionWorkspace::ScoreMatrixUpperBound, _) => {
             let upper = product(&[batch, heads, queries, keys, 8])?;
             MemoryBytes::estimated(
                 if matches!(selected, AttentionWorkspace::Materialized) {
@@ -1660,8 +1681,8 @@ fn attention_scratch_bytes(
                 "calibrated float32 score/probability upper envelope for selected attention",
             )
         }
-        AttentionWorkspace::Fused { scratch } => scratch.clone(),
-        AttentionWorkspace::Unknown => {
+        (AttentionWorkspace::Fused { scratch }, _) => scratch.clone(),
+        (AttentionWorkspace::Unknown, _) => {
             MemoryBytes::unknown("attention kernel workspace unavailable")
         }
     })

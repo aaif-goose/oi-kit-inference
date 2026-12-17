@@ -172,11 +172,14 @@ fn aggregate_envelope(
         MemoryBytes::exact(0)
     } else {
         attention_scratch_bytes(
-            &execution.attention,
+            execution,
             request.batch_size,
             g.query_heads,
             query,
             positions,
+            // Aggregate records give the full projection width, an upper
+            // bound on the width of one value head.
+            g.key_value_width,
         )?
     };
     bytes = bytes.add(&attention)?;

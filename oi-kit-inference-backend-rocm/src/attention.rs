@@ -61,6 +61,18 @@ use crate::{
 pub(crate) const INPUT_SCORE_WORKSPACE:
     oi_kit_inference_core::attention::InputScoreAttentionMechanism =
     oi_kit_inference_core::attention::InputScoreAttentionMechanism {
+        // Prompt tiles pad at most one axis: when heads are tiled each
+        // tile has one position, otherwise all heads fit. Two F32 slots
+        // per score cover that padding. Decode also keeps two statistics
+        // and a partial value vector per key range. Longer contexts can
+        // only increase the range width, so the minimum bounds their count.
+        fused: Some(oi_kit_inference_core::attention::FusedAttentionWorkspace {
+            score_bytes: 8,
+            keys_per_partition: std::num::NonZeroU32::new(saferocm::array::KEY_CHUNK as u32)
+                .unwrap(),
+            partition_bytes: 8,
+            value_element_bytes: 4,
+        }),
         score_tile_elements: u64::MAX,
         max_query_rows: u64::MAX,
         key_value_copies: 5,

@@ -343,7 +343,7 @@ pub trait NativePreparation {
         None
     }
 
-    /// Native temporary geometry for explicit input-score attention. No family
+    /// Native temporary geometry for explicit scores and fused attention. No family
     /// identity, tensor, stream or device is consulted.
     fn input_score_attention_workspace(
         &self,

@@ -423,6 +423,7 @@ const WIDE_SCORE_TILE_ELEMENTS: u64 = 32768;
 pub(crate) const INPUT_SCORE_WORKSPACE:
     oi_kit_inference_core::attention::InputScoreAttentionMechanism =
     oi_kit_inference_core::attention::InputScoreAttentionMechanism {
+        fused: None,
         score_tile_elements: INPUT_SCORE_TILE_ELEMENTS,
         max_query_rows: 32,
         key_value_copies: 4,

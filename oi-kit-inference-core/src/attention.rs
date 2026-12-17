@@ -224,10 +224,29 @@ mod tests {
     }
 }
 
-/// Side-effect-free native facts for tiled explicit input-score attention.
+/// Conservative fused attention scratch per batch item and query head.
+/// The score allowance covers all query rows. Partition storage bounds
+/// additional simultaneously live reductions across the entire invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FusedAttentionWorkspace {
+    /// Bytes per query/key pair, including any padding of score tiles.
+    pub score_bytes: u64,
+    /// At most ceil(keys / keys_per_partition) partial reductions per head.
+    pub keys_per_partition: NonZeroU32,
+    /// Fixed bytes per partial reduction.
+    pub partition_bytes: u64,
+    /// Additional bytes per value channel in each partial reduction.
+    pub value_element_bytes: u64,
+}
+
+/// Side-effect-free native facts for explicit scores and optional fused attention.
 /// Copies and score bytes are conservative live-buffer allowances, not payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputScoreAttentionMechanism {
+    /// Native fused scratch bound. Absent for backends using the shared
+    /// score-matrix estimate and for previously serialized plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fused: Option<FusedAttentionWorkspace>,
     /// Query-by-key elements per head before query tiling.
     pub score_tile_elements: u64,
     /// Maximum query rows for complete-key score tiling.

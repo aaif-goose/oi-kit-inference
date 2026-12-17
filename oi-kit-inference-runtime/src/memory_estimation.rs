@@ -196,8 +196,8 @@ pub use oi_kit_inference_core::attention::{
 pub enum AttentionWorkspace {
     /// Score and probability matrices materialized in float32.
     Materialized,
-    /// Conservative score-matrix upper estimate when a fused kernel's scratch
-    /// has not been calibrated. Its lower end is zero, so this fallback alone
+    /// Native fused scratch bound when supplied, otherwise a conservative
+    /// score-matrix estimate. Its lower end is zero, so this fallback alone
     /// cannot establish a likely shortfall.
     ScoreMatrixUpperBound,
     /// Fused attention with supplied peak scratch for the request's geometry.
@@ -322,7 +322,7 @@ pub struct ExecutionMemoryPlan {
     /// geometry even when its mechanism coverage is incomplete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_topology: Option<crate::execution_topology::TextExecutionTopology>,
-    /// Native explicit-score attention calibration, independent of module topology.
+    /// Native attention calibration, independent of module topology.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_score_attention_mechanism: Option<InputScoreAttentionMechanism>,
     /// Selected attention implementation.
@@ -1185,7 +1185,13 @@ pub(crate) fn memory_uncertainties(
                 AttentionWorkspace::Unknown if fused_attention => {
                     uncertainties.push(format!("{prefix}: attention kernel workspace unavailable"))
                 }
-                AttentionWorkspace::ScoreMatrixUpperBound if fused_attention => {
+                AttentionWorkspace::ScoreMatrixUpperBound
+                    if fused_attention
+                        && execution
+                            .input_score_attention_mechanism
+                            .and_then(|m| m.fused)
+                            .is_none() =>
+                {
                     uncertainties.push(format!(
                         "{prefix}: uncalibrated fused attention uses score-matrix upper estimate"
                     ))
