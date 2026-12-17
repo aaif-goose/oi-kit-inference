@@ -28,10 +28,13 @@ the fixed F32 synthesis window.
 
 Analysis zero-pads the final PCM frame before reflecting 480 samples at each
 spectral endpoint. F32 Hann coefficients use explicit range reduction and fused
-polynomial arithmetic. Analysis selects the neutral host-F32 FFT mechanism;
-on Metal this transfers windowed frames to the CPU and Cartesian results back
-to the device. These transfers and temporary host arrays are real execution
-costs. Synthesis uses the checkpoint's F32 window and native inverse FFT.
+polynomial arithmetic. Analysis selects the neutral host F32 FFT. Candle
+and MLX use the same radix-four stages with explicit fused products.
+This keeps phase features in quiet frequency bins independent of compiler
+contraction settings. The host transform reads the windowed frames and
+returns the Cartesian results to the execution device. The read synchronizes
+the input, and both transfers and temporary host arrays carry a cost.
+Synthesis uses the checkpoint's F32 window and native inverse FFT.
 Overlap-add sums four shifted 320-sample blocks per spectral frame for both
 the waveform and its normalization envelope. Streaming retains a 960-sample
 tail for both sums, consumes the initial 480-sample trim once, and flushes

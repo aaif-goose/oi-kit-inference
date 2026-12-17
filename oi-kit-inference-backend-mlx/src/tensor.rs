@@ -1311,19 +1311,10 @@ impl Tensor for MlxTensor {
         axis: i32,
         context: &Self::Context,
     ) -> Result<(Self, Self), Error> {
-        if backend(backend(context.get_device())?.get_type())? == safemlx::DeviceType::Cpu {
-            return self.rfft(length, axis, context);
-        }
-        let host = backend(Stream::try_new_with_device(&safemlx::Device::new(
-            safemlx::DeviceType::Cpu,
-            0,
-        )))?;
-        let input = tensor(self.0.copy(&host))?;
-        let (real, imaginary) = input.rfft(length, axis, &host)?;
-        Ok((
-            tensor(real.0.copy(context))?,
-            tensor(imaginary.0.copy(context))?,
-        ))
+        // Moving the native FFT to a CPU stream still leaves contraction
+        // of the rotation products up to the MLX build. The host transform
+        // specifies fused products explicitly for phase-sensitive analysis.
+        oi_kit_inference_nn::host_fft::rfft(self, length, axis, context)
     }
 
     fn irfft(
