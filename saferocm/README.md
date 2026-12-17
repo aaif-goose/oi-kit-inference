@@ -1081,7 +1081,10 @@ result is `alpha * (+0)` and the epilogue.
 
 The kernels choose only which wavefront computes an output and how the
 operands reach its registers; none changes the steps or their order.
-Products of many rows run a tiled kernel that stages `k` through shared
+Products of up to 16 rows run a rows kernel that puts the rows on operand
+A's lanes and keeps several steps of weight loads in flight; a single row
+comes by uniform loads, which run as scalar loads beside the weight loads.
+Products of more rows run a tiled kernel that stages `k` through shared
 memory. Operands are read through their own signed row, column and batch
 strides. Under `MatrixInstructionOrder` an F16 or BF16 product may also
 write an F32 result (`array_matmul_into`, `Gemm::linear_into`), the

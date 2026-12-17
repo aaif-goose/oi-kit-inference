@@ -12,9 +12,11 @@
 //! The kernels only decide which wavefront computes an output and how the
 //! operands reach its registers; none splits `k` or merges partial sums.
 //! The tiled kernel stages `k` 32 values at a time through shared memory
-//! for many rows. Operands are read through their own signed strides, 16
-//! bytes at a time where the `k` stride is 1 and row starts are 16-byte
-//! aligned, element by element otherwise.
+//! for many rows; the rows kernel takes up to 16 rows in one instruction
+//! tile per wavefront and keeps several steps of loads in flight. Operands
+//! are read through their own signed strides, 16 bytes at a time where the
+//! `k` stride is 1 and row starts are 16-byte aligned, element by element
+//! otherwise.
 
 use std::sync::OnceLock;
 
@@ -88,6 +90,97 @@ __device__ inline saferocm_v8 saferocm_load8(const T* p, long long stride, long 
     }
     return r;
 }
+typedef unsigned saferocm_u4w __attribute__((ext_vector_type(4)));
+typedef unsigned saferocm_u8w __attribute__((ext_vector_type(8), aligned(16)));
+/* Eight values `k0 ..` of an operand row, all before `k`. */
+__device__ inline saferocm_v8 saferocm_full8(const T* p, long long stride, long long k0)
+{
+#if VEC
+    return *(const saferocm_v8*)(p + k0);
+#else
+    saferocm_v8 r;
+    _Pragma("unroll") for (int i = 0; i < 8; ++i) {
+        r[i] = SAFEROCM_ELEMENT(p[(k0 + i) * stride]);
+    }
+    return r;
+#endif
+}
+/* Operand A of complete step `s` for a single activation row `x` (stride
+   `stride`): lane row 0 holds the row (`live`), the other lanes zero. With
+   VEC the step is one uniform 32-byte load, which the compiler issues as a
+   scalar load, so the activation never waits behind the weight loads. */
+__device__ inline saferocm_v8 saferocm_act_full(
+    const T* __restrict__ x, long long stride, long long s, bool live, int half)
+{
+#if VEC
+    const saferocm_u8w v = *(const saferocm_u8w*)(x + 16 * s);
+    saferocm_u4w r;
+    r.x = live ? (half != 0 ? v.s4 : v.s0) : 0u;
+    r.y = live ? (half != 0 ? v.s5 : v.s1) : 0u;
+    r.z = live ? (half != 0 ? v.s6 : v.s2) : 0u;
+    r.w = live ? (half != 0 ? v.s7 : v.s3) : 0u;
+    return __builtin_bit_cast(saferocm_v8, r);
+#else
+    const saferocm_v8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+    return live ? saferocm_full8(x, stride, 16 * s + half) : zero;
+#endif
+}
+#ifdef U
+/* Steps `s ..` of one activation row of `k` values against the weight
+   rows of a lane (`wp`, `k` stride `w_k`; zero where `col_live` is false,
+   `all_live` when no lane of the wavefront is), `U` complete steps of
+   weight loads at a time, each lane loading its own chunks; the steps
+   after the last complete batch, including a final partial step, one at
+   a time with zero past `k`. */
+__device__ inline saferocm_f8 saferocm_chain1(
+    saferocm_f8 acc, const T* __restrict__ wp, long long w_k, bool col_live, bool all_live,
+    const T* __restrict__ x, long long x_stride, long long k, long long s, bool live, int half)
+{
+    const saferocm_v8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+    const long long complete = k / 16;
+    const long long steps = (k + 15) / 16;
+    if (all_live) {
+        for (; s + U <= complete; s += U) {
+            saferocm_v8 vb[U];
+            saferocm_v8 va[U];
+            _Pragma("unroll") for (int u = 0; u < U; ++u) {
+                vb[u] = saferocm_full8(wp, w_k, (s + u) * 16 + half);
+            }
+            _Pragma("unroll") for (int u = 0; u < U; ++u) {
+                va[u] = saferocm_act_full(x, x_stride, s + u, live, half);
+            }
+            /* Keeps the batch's loads issued together, ahead of its steps,
+               instead of each next to its step. */
+            __builtin_amdgcn_sched_barrier(0);
+            _Pragma("unroll") for (int u = 0; u < U; ++u) {
+                acc = SAFEROCM_WMMA(va[u], vb[u], acc);
+            }
+        }
+    } else {
+        for (; s + U <= complete; s += U) {
+            saferocm_v8 vb[U];
+            saferocm_v8 va[U];
+            _Pragma("unroll") for (int u = 0; u < U; ++u) {
+                vb[u] = col_live ? saferocm_full8(wp, w_k, (s + u) * 16 + half) : zero;
+            }
+            _Pragma("unroll") for (int u = 0; u < U; ++u) {
+                va[u] = saferocm_act_full(x, x_stride, s + u, live, half);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            _Pragma("unroll") for (int u = 0; u < U; ++u) {
+                acc = SAFEROCM_WMMA(va[u], vb[u], acc);
+            }
+        }
+    }
+    for (; s < steps; ++s) {
+        const saferocm_v8 vb = col_live ? saferocm_load8(wp, w_k, s * 16 + half, k) : zero;
+        const saferocm_v8 va = s < complete ? saferocm_act_full(x, x_stride, s, live, half)
+                                            : (live ? saferocm_load8(x, x_stride, s * 16 + half, k) : zero);
+        acc = SAFEROCM_WMMA(va, vb, acc);
+    }
+    return acc;
+}
+#endif
 /* The epilogue of output `(r, j)` of batch item `y`. */
 __device__ inline void saferocm_wmma_store(
     OUT* y, const T* bias, const saferocm_wmma& g, long long r, long long j, float acc)
@@ -205,6 +298,79 @@ extern "C" __global__ void __launch_bounds__(THREADS) ENTRY(
 }
 "#;
 
+/// Up to 16 rows: each wavefront takes 16 outputs of every row (the rows
+/// on the lanes of operand A, rows past `m` zero) and loads `U` steps of
+/// the weight (with more than one row, also of the rows) before it runs
+/// them; with one row (`ONE`) the activation comes by uniform loads.
+/// Blocks of `WPB` wavefronts, batch items over the grid's second
+/// dimension.
+const ROWS_ENTRY: &str = r#"
+extern "C" __global__ void __launch_bounds__(WPB * 32) ENTRY(
+    OUT* y, const T* __restrict__ a, const T* __restrict__ w, const T* __restrict__ bias,
+    saferocm_wmma g)
+{
+    const int lane = threadIdx.x & 31;
+    const long long o0 = ((long long)blockIdx.x * WPB + (threadIdx.x >> 5)) * 16;
+    if (o0 >= g.n) {
+        return;
+    }
+    const int l16 = lane & 15;
+    const int half = (lane >> 4) * 8;
+    const long long steps = (g.k + 15) / 16;
+    const bool row_live = l16 < g.m;
+    const bool col_live = o0 + l16 < g.n;
+    const saferocm_v8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (long long z = blockIdx.y; z < g.batch; z += gridDim.y) {
+        const T* ap = a + z * g.a_batch + (row_live ? l16 * g.a_row : 0);
+        const T* wp = w + z * g.w_batch + (col_live ? (o0 + l16) * g.w_out : 0);
+        saferocm_f8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#if ONE
+        acc = saferocm_chain1(acc, wp, g.w_k, col_live, o0 + 16 <= g.n, a + z * g.a_batch, g.a_col,
+                              g.k, 0, l16 == 0, half);
+#else
+        long long s = 0;
+        for (; s + U <= steps; s += U) {
+            saferocm_v8 va[U];
+            saferocm_v8 vb[U];
+            _Pragma("unroll") for (int u = 0; u < U; ++u) {
+                vb[u] = col_live ? saferocm_load8(wp, g.w_k, (s + u) * 16 + half, g.k) : zero;
+            }
+            _Pragma("unroll") for (int u = 0; u < U; ++u) {
+                va[u] = row_live ? saferocm_load8(ap, g.a_col, (s + u) * 16 + half, g.k) : zero;
+            }
+            _Pragma("unroll") for (int u = 0; u < U; ++u) {
+                acc = SAFEROCM_WMMA(va[u], vb[u], acc);
+            }
+        }
+        for (; s < steps; ++s) {
+            const saferocm_v8 vb = col_live ? saferocm_load8(wp, g.w_k, s * 16 + half, g.k) : zero;
+            const saferocm_v8 va = row_live ? saferocm_load8(ap, g.a_col, s * 16 + half, g.k) : zero;
+            acc = SAFEROCM_WMMA(va, vb, acc);
+        }
+#endif
+        OUT* yb = y + z * g.c_batch;
+        _Pragma("unroll") for (int v = 0; v < 8; ++v) {
+            if (half + v < g.m && col_live) {
+                saferocm_wmma_store(yb, bias, g, half + v, o0 + l16, acc[v]);
+            }
+        }
+    }
+}
+"#;
+
+/// The most rows the rows kernel takes: one instruction tile.
+const ROWS_LIMIT: usize = 16;
+
+/// Steps of loads the rows kernel keeps in flight per wavefront. It never
+/// reaches the bits. Bounded by the register file (4 registers per operand
+/// and step of 256) and chosen by measurement on gfx1201: 16 is as fast as
+/// 8 and faster with plain weights, 32 spills.
+const ROWS_STEPS: i64 = 16;
+
+/// Wavefronts per block of the rows kernel, chosen by measurement on
+/// gfx1201.
+const ROWS_WAVES: u32 = 4;
+
 /// Threads of a tiled block: eight 32-lane wavefronts, the layout of its
 /// wavefronts over the tile.
 const TILED_THREADS: u32 = 256;
@@ -295,6 +461,34 @@ pub(crate) fn tiled_source(
     )
 }
 
+/// The rows kernel for `dtype` operands and an `out` result, with 16-byte
+/// loads when `vector` and uniform activation loads for one row (`one`).
+pub(crate) fn rows_source(
+    dtype: DType,
+    out: DType,
+    vector: bool,
+    one: bool,
+) -> Result<&'static KernelSource> {
+    check_dtypes(dtype, out)?;
+    static TEXT: OnceLock<String> = OnceLock::new();
+    static TABLE: OnceLock<SourceTable> = OnceLock::new();
+    let [t, o, f, v] = base_params(dtype, out, vector);
+    instantiated(
+        &TABLE,
+        TEXT.get_or_init(|| format!("{WMMA_HEAD}{ROWS_ENTRY}")),
+        "saferocm_wmma_rows",
+        &[
+            t,
+            o,
+            f,
+            v,
+            ("U", TemplateArg::Int(ROWS_STEPS)),
+            ("WPB", TemplateArg::Int(i64::from(ROWS_WAVES))),
+            ("ONE", TemplateArg::Int(i64::from(one))),
+        ],
+    )
+}
+
 /// Every matrix instruction kernel of `order`, for ahead-of-time
 /// compilation for the processors that have it.
 pub(crate) fn sources(order: MatrixOrder) -> Result<Vec<&'static KernelSource>> {
@@ -304,6 +498,9 @@ pub(crate) fn sources(order: MatrixOrder) -> Result<Vec<&'static KernelSource>> 
         for out in [dtype, DType::F32] {
             for vector in [false, true] {
                 sources.push(tiled_source(dtype, out, vector)?);
+                for one in [false, true] {
+                    sources.push(rows_source(dtype, out, vector, one)?);
+                }
             }
         }
     }
@@ -368,8 +565,11 @@ pub(crate) fn launch(
         && b.row == 1
         && aligned(a, size, &[(problem.m, a.row), (problem.batch, a.batch)])?
         && aligned(b, size, &[(problem.n, b.col), (problem.batch, b.batch)])?;
-    check_shared(device, TILED_SHARED_BYTES)?;
-    let tile = TILE;
+    let rows = problem.m <= ROWS_LIMIT;
+    if !rows {
+        check_shared(device, TILED_SHARED_BYTES)?;
+    }
+    let tile = if rows { ROWS_LIMIT } else { TILE };
     let row_tiles = problem.m.div_ceil(tile);
     let col_tiles = problem.n.div_ceil(tile);
     let tiles = mul(
@@ -397,8 +597,12 @@ pub(crate) fn launch(
         alpha: problem.alpha,
         beta: problem.beta,
     };
-    let (function, _) =
-        device.load_kernel(tiled_source(dtype, out, vector)?, &KernelCompiler::global())?;
+    let source = if rows {
+        rows_source(dtype, out, vector, problem.m == 1)?
+    } else {
+        tiled_source(dtype, out, vector)?
+    };
+    let (function, _) = device.load_kernel(source, &KernelCompiler::global())?;
     let mut args = KernelArgs::new();
     args.buffer_at(c.buffer, mul(c.offset, out.size(), "operand offset")?)?
         .input_at(a.buffer, mul(a.offset, size, "operand offset")?)?
@@ -408,13 +612,35 @@ pub(crate) fn launch(
         None => args.value(0u64),
     };
     args.value(geometry);
-    let blocks = u32::try_from(tiles)
-        .unwrap_or(u32::MAX)
-        .clamp(1, device.info().limits.max_grid[0].max(1));
-    let config = LaunchConfig {
-        grid: [blocks, 1, 1],
-        block: [TILED_THREADS, 1, 1],
-        shared_memory_bytes: 0,
+    let limits = device.info().limits;
+    let config = if rows {
+        let blocks = u32::try_from(col_tiles.div_ceil(ROWS_WAVES as usize))
+            .ok()
+            .filter(|&blocks| blocks <= limits.max_grid[0])
+            .ok_or(Error::Overflow("matrix instruction grid"))?;
+        LaunchConfig {
+            grid: [
+                blocks.max(1),
+                u32::try_from(problem.batch)
+                    .unwrap_or(u32::MAX)
+                    .clamp(1, limits.max_grid[1].max(1)),
+                1,
+            ],
+            block: [ROWS_WAVES * 32, 1, 1],
+            shared_memory_bytes: 0,
+        }
+    } else {
+        LaunchConfig {
+            grid: [
+                u32::try_from(tiles)
+                    .unwrap_or(u32::MAX)
+                    .clamp(1, limits.max_grid[0].max(1)),
+                1,
+                1,
+            ],
+            block: [TILED_THREADS, 1, 1],
+            shared_memory_bytes: 0,
+        }
     };
     // SAFETY: the kernel takes (y, a, w, bias, geometry). For `z < batch`,
     // `i < m`, `j < n` and `p < k` it reads `A` at `z * a.batch + i * a.row
@@ -424,8 +650,9 @@ pub(crate) fn launch(
     // within its buffer, and `C` addresses each element once without
     // overlapping the inputs. Rows and columns past `m`, `n` and `k` are
     // not read. 16-byte loads are used only where every row start is
-    // 16-byte aligned and the `k` stride is 1. The kernel's static shared
-    // memory fits the device's limit (checked above).
+    // 16-byte aligned and the `k` stride is 1. The tiled kernel's static
+    // shared memory fits the device's limit (checked above); the rows
+    // kernel has none.
     let completion = unsafe { function.launch(stream, config, &args)? };
     Ok((completion, order))
 }
