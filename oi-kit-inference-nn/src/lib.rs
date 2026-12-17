@@ -79,7 +79,7 @@ pub use grouped_units::{GroupedUnitBatch, GroupedUnitError, GroupedUnitObserver}
 pub use linear_rows::LinearRowLayout;
 /// Portable additive attention masks.
 pub mod attention_mask;
-/// Host F32 real FFT for tensor backends without a native transform.
+/// Host F32 real FFT for explicit host arithmetic or as a native FFT fallback.
 #[cfg(feature = "host-fft")]
 pub mod host_fft;
 /// Separate low-rank projection deltas over an immutable base projection.
@@ -7596,8 +7596,9 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
     /// The same unnormalized one-sided F32 real FFT, explicitly executed using
     /// host F32 arithmetic. Inputs and Cartesian outputs may cross devices;
     /// backends retain transfers and host work through native completion.
-    /// This is a distinct mechanism, not a claim that accelerator FFT rounding
-    /// matches the host implementation.
+    /// Phase-sensitive callers rely on reproducible rounding of the rotations.
+    /// The shared host transform uses explicit fused products for radix-four
+    /// stages. Native FFT rounding can differ even on a CPU stream.
     fn host_rfft(
         &self,
         length: i32,

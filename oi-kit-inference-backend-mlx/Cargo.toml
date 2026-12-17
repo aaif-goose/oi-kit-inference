@@ -50,7 +50,7 @@ workspace = true
 [dependencies]
 oi-kit-inference-core.workspace = true
 oi-kit-inference-checkpoint.workspace = true
-oi-kit-inference-nn.workspace = true
+oi-kit-inference-nn = { workspace = true, features = ["host-fft"] }
 oi-kit-inference-gguf.workspace = true
 safemlx = { workspace = true, default-features = false, features = ["safetensors"] }
 oi-kit-inference-backend-mlx-macros.workspace = true

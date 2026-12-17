@@ -585,6 +585,14 @@
       ]
     },
     {
+      "path": "oi-kit-inference-codec/src/spectral.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-codec/src/spectral/",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference-codec/src/liquid/",
       "tags": [
         "liquidcodec"
