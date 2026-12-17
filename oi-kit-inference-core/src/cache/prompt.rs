@@ -17,9 +17,10 @@ use super::{
 
 /// Current reusable prompt-cache schema version.
 ///
-/// Version 10 records independent named-stream frontiers and combined state
-/// declarations. Earlier schemas cannot describe or validate those components.
-pub const PROMPT_CACHE_SCHEMA_VERSION: u32 = 10;
+/// Version 11 requires state computed under the explicit activation and
+/// weight-only projection policies. Identical tensor shapes and checkpoint
+/// digests cannot establish that a cached prefix used those policies.
+pub const PROMPT_CACHE_SCHEMA_VERSION: u32 = 11;
 
 /// One named contiguous state range in a portable prompt-cache identity.
 #[derive(Debug, Clone, Eq, Hash, PartialEq, Serialize, Deserialize)]

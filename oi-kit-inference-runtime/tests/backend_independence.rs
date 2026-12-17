@@ -275,6 +275,7 @@ fn fake_parameter_metadata(id: &str) -> oi_kit_inference_nn::ParameterMetadata {
         linear_companion: None,
         linear_companion_of: None,
         linear_row_layout: oi_kit_inference_nn::LinearRowLayout::Contiguous,
+        linear_arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
         nvfp4_outer_factor: false,
         storage_layout: oi_kit_inference_nn::ParameterStorageLayout::Canonical,
     }

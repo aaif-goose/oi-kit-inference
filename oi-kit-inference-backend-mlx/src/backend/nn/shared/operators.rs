@@ -40,6 +40,12 @@ impl LinearOperator<MlxTensor> for MlxLinear {
         )?
         .with_compute_element(element)?
         .arithmetic();
+        self.module.arithmetic = self.arithmetic;
+        for (name, weight) in &mut self.topology {
+            if matches!(name.as_str(), "weight" | "inner.weight") {
+                weight.linear_arithmetic = self.arithmetic;
+            }
+        }
         Ok(())
     }
     fn fixed_shape_replay_weight(&self, input: &MlxTensor, context: &Stream) -> Option<&MlxTensor> {

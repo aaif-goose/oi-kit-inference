@@ -15,10 +15,10 @@ uint il0 = tid & 1u;
 uint lr0 = min(tid >> 1u, nr0 - 1u);
 uint lr1 = min(tid >> 2u, nr1 - 1u);
 uint iy = 8u * (tid & 3u);
-threadgroup half sa[2048];
-alignas(8) threadgroup half sb[1024];
-simdgroup_half8x8 ma[4];
-simdgroup_half8x8 mb[2];
+threadgroup float sa[2048];
+alignas(16) threadgroup float sb[1024];
+simdgroup_float8x8 ma[4];
+simdgroup_float8x8 mb[2];
 simdgroup_float8x8 mc[8];
 
 #pragma unroll
@@ -29,7 +29,7 @@ for (uint i = 0u; i < 8u; ++i) {
 
 uint row_base = (r0 + lr0) * blocks * QK_BLOCK_BYTES;
 for (uint loop_k = 0u; loop_k < WIDTH; loop_k += NK) {
-    half values[16];
+    float values[16];
     qk_dequantize_16(weight, row_base, (loop_k >> 4u) + il0, values);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
@@ -49,13 +49,13 @@ for (uint loop_k = 0u; loop_k < WIDTH; loop_k += NK) {
     // Contiguous input views need only float alignment.
     device const packed_float4* src =
         reinterpret_cast<device const packed_float4*>(input + input_base);
-    threadgroup half4* dest = reinterpret_cast<threadgroup half4*>(sb + 64u * ib + 8u * ly);
-    dest[0] = half4(float4(src[0]));
-    dest[1] = half4(float4(src[1]));
+    threadgroup float4* dest = reinterpret_cast<threadgroup float4*>(sb + 64u * ib + 8u * ly);
+    dest[0] = float4(src[0]);
+    dest[1] = float4(src[1]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup const half* lsma = sa + 4u * 64u * (simd & 1u);
-    threadgroup const half* lsmb = sb + 2u * 64u * (simd >> 1u);
+    threadgroup const float* lsma = sa + 4u * 64u * (simd & 1u);
+    threadgroup const float* lsmb = sb + 2u * 64u * (simd >> 1u);
     // The staging barrier makes both tiles visible. Every lane in each SIMD
     // group then executes the same matrix loads and multiply-accumulates.
     #pragma unroll

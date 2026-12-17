@@ -549,6 +549,8 @@ impl PhysicalLinear {
                 self.weight.as_ref(),
                 scale,
                 [format.block_rows, format.block_columns],
+                self.arithmetic.compute_element()
+                    == Some(oi_kit_inference_nn::TensorElementType::F32),
                 stream,
                 observer,
             )?

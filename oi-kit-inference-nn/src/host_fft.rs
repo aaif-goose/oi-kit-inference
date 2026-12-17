@@ -4,6 +4,8 @@
 //! [`Tensor::from_f32_slice`], so the caller's tensor backend owns placement
 //! and completion. Each lane along the selected axis transforms independently.
 
+mod real;
+
 use rustfft::{num_complex::Complex32, FftPlanner};
 
 use crate::{
@@ -25,18 +27,28 @@ pub fn rfft<T: Tensor>(
     let input = f32_lanes(input, axis, last, context)?;
     let length = length as usize;
     let bins = length / 2 + 1;
-    let plan = FftPlanner::new().plan_fft_forward(length);
-    let mut scratch = vec![Complex32::default(); plan.get_inplace_scratch_len()];
     let mut lane = vec![Complex32::default(); length];
     let count = input.len() / length * bins;
     let (mut real, mut imaginary) = (Vec::with_capacity(count), Vec::with_capacity(count));
-    for row in input.chunks_exact(length) {
-        for (value, &sample) in lane.iter_mut().zip(row) {
-            *value = Complex32::new(sample, 0.0);
-        }
-        plan.process_with_scratch(&mut lane, &mut scratch);
+    let mut save = |lane: &[Complex32]| {
         real.extend(lane[..bins].iter().map(|value| value.re));
         imaginary.extend(lane[..bins].iter().map(|value| value.im));
+    };
+    if let Some(mut plan) = real::RadixFour::plan(length) {
+        for row in input.chunks_exact(length) {
+            plan.transform(row, &mut lane);
+            save(&lane);
+        }
+    } else {
+        let plan = FftPlanner::new().plan_fft_forward(length);
+        let mut scratch = vec![Complex32::default(); plan.get_inplace_scratch_len()];
+        for row in input.chunks_exact(length) {
+            for (value, &sample) in lane.iter_mut().zip(row) {
+                *value = Complex32::new(sample, 0.0);
+            }
+            plan.process_with_scratch(&mut lane, &mut scratch);
+            save(&lane);
+        }
     }
     Ok((
         restore_axis(&real, shape, axis, last, bins as i32, context)?,

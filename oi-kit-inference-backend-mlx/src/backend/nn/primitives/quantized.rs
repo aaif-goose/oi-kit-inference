@@ -240,6 +240,19 @@ impl Module<&Array> for QuantizedEmbedding {
             .map(|biases| biases.try_index_device(&x, stream))
             .transpose()?;
 
+        // Affine dequantization inherits its scales' precision. Widen
+        // just the selected companions before multiplying the integer
+        // codes so that the promised FP32 rows incur no extra rounding.
+        let (scales, biases) = if self.mode == QuantizationMode::Affine {
+            (
+                scales.as_dtype(Dtype::Float32, stream)?,
+                biases
+                    .map(|bias| bias.as_dtype(Dtype::Float32, stream))
+                    .transpose()?,
+            )
+        } else {
+            (scales, biases)
+        };
         let out = dequantize_with_mode(
             &w,
             &scales,

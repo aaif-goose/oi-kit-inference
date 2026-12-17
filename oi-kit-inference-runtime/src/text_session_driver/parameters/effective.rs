@@ -114,6 +114,7 @@ impl Catalog {
             )
         });
         layout.physical.row_layout = metadata.linear_row_layout;
+        layout.physical.arithmetic = metadata.linear_arithmetic;
         layout.physical.nvfp4_outer_factor = metadata.nvfp4_outer_factor;
         self.slots.push(LoadedParameter {
             shared_id: metadata

@@ -534,22 +534,3 @@ pub(crate) fn depthwise_convolution(
         ],
     )
 }
-
-pub(crate) fn top_indices(scores: &Tensor, count: usize) -> Result<Tensor> {
-    let mut shape = scores.dims().to_vec();
-    let width = shape.last_mut().expect("top indices have a feature axis");
-    let rows = scores.elem_count() / *width;
-    let geometry = [u32::try_from(*width)?, u32::try_from(count)?];
-    *width = count;
-    if rows == 0 {
-        return Tensor::zeros(shape, DType::U32, scores.device());
-    }
-    Launch {
-        kernel: "f32_top_indices",
-        shape: &shape.into(),
-        dtype: DType::U32,
-        grid: size(rows),
-        group: 32,
-    }
-    .unary(scores, geometry)
-}

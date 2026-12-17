@@ -488,6 +488,8 @@ impl GroupSelectionOperator<CandleTensor> for CandleSelector {
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "CandleTensor")]
 struct GroupedProjection {
+    #[parameter(skip)]
+    preserve_fp32: bool,
     weight: Parameter<CandleTensor>,
     bias: Option<Parameter<CandleTensor>>,
     #[parameter(skip)]
@@ -504,10 +506,14 @@ impl GroupedProjection {
         columns: i32,
         context: &CandleContext,
     ) -> Result<Self, Error> {
-        if spec.format().arithmetic() != oi_kit_inference_nn::LinearArithmetic::Native {
-            return Err(Error::backend(
-                "grouped projection requires native arithmetic",
-            ));
+        let fp32 = spec.format().compute_element()
+            == Some(oi_kit_inference_nn::TensorElementType::F32)
+            && matches!(
+                spec.format().encoding(),
+                oi_kit_inference_checkpoint::LinearFormat::E4M3BlockFp8(_)
+            );
+        if !fp32 && spec.format().arithmetic() != oi_kit_inference_nn::LinearArithmetic::Native {
+            return Err(Error::backend("unsupported grouped projection arithmetic"));
         }
         let (matrix, packed) = quantized::matrix_slot(spec.format(), rows, columns, context)?;
         let words = crate::word_projection::WordProjection::new(
@@ -545,7 +551,11 @@ impl GroupedProjection {
             })
             .transpose()?;
         Ok(Self {
-            weight: Parameter::new(spec.weight().clone(), slot),
+            preserve_fp32: fp32,
+            weight: Parameter::new(
+                spec.weight().clone().with_linear_format(spec.format()),
+                slot,
+            ),
             bias,
             packed,
             words,
@@ -572,7 +582,11 @@ impl GroupedProjection {
             .map(|value| slice(value.as_ref()))
             .transpose()?;
         if let Some(block) = &self.block {
-            let activation = block.input(input, context)?;
+            let activation = if self.preserve_fp32 {
+                Some(input.cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?)
+            } else {
+                block.input(input, context)?
+            };
             return block.project(
                 input,
                 activation.as_ref(),

@@ -439,32 +439,11 @@ kernel void f32_depthwise_convolution(
     output[size_t(index.y) * grid.x + index.x] = sum;
 }
 
-// One ordered selection per row avoids the threadgroup-width limit of
-// a bitonic sort. Each pass resumes just below its preceding result.
 kernel void f32_top_indices(
     device const float* scores [[buffer(0)]],
     device uint* output [[buffer(1)]],
-    constant uint2& geometry [[buffer(2)]],
+    constant uint* args [[buffer(2)]],
     uint row [[thread_position_in_grid]])
 {
-    scores += size_t(row) * geometry.x;
-    output += size_t(row) * geometry.y;
-    float upper = INFINITY;
-    uint preceding = 0;
-    for (uint slot = 0; slot < geometry.y; ++slot) {
-        uint best = 0xffffffff;
-        float peak = -INFINITY;
-        for (uint index = 0; index < geometry.x; ++index) {
-            const float score = isnan(scores[index]) ? -INFINITY : scores[index];
-            if (slot == 0 || score < upper || (score == upper && index > preceding)) {
-                if (best == 0xffffffff || score > peak) {
-                    peak = score;
-                    best = index;
-                }
-            }
-        }
-        upper = peak;
-        preceding = best;
-        output[slot] = best;
-    }
+    top_positions(scores + size_t(row) * args[0], output + size_t(row) * args[1], args[0], args[1]);
 }

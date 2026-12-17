@@ -268,31 +268,39 @@ pub(super) fn record(
                 .push("GGUF device selection is unknown (direct Metal or host contraction)".into()),
         },
         LinearFormat::E4M3BlockFp8(format) => {
-            result.storage.push(allocation(
-                "fp8_activations",
-                bytes(&[rows, input], 1)?,
-                MechanismStorageRole::Scratch,
-                StorageRetention::Evaluation,
-            ));
-            result.storage.push(allocation(
-                "fp8_activation_scales",
-                bytes(&[rows, input.div_ceil(format.block_columns as u64)], 4)?,
-                MechanismStorageRole::Scratch,
-                StorageRetention::Evaluation,
-            ));
+            let fp32 = arithmetic.compute_element() == Some(TensorElementType::F32);
+            let block_cols = format.block_columns as u64;
+            let block_rows = format.block_rows as u64;
+            let scale_rows = output.div_ceil(block_rows);
+            let scale_cols = input.div_ceil(block_cols);
+            let mut scratch = |name, size| {
+                result.storage.push(allocation(
+                    name,
+                    size,
+                    MechanismStorageRole::Scratch,
+                    StorageRetention::Evaluation,
+                ));
+            };
+            if !fp32 {
+                scratch("fp8_activations", bytes(&[rows, input], 1)?);
+                scratch("fp8_activation_scales", bytes(&[rows, scale_cols], 4)?);
+            }
             if device == Some(safemlx::DeviceType::Cpu) {
-                result.storage.push(allocation(
-                    "dequantized_weight",
-                    bytes(&[output, input], 4)?,
-                    MechanismStorageRole::Scratch,
-                    StorageRetention::Evaluation,
-                ));
-                result.storage.push(allocation(
-                    "dequantized_activations",
-                    bytes(&[rows, input], 4)?,
-                    MechanismStorageRole::Scratch,
-                    StorageRetention::Evaluation,
-                ));
+                // dequantize_blocks decodes the E4M3 values before applying
+                // the scales. Partial blocks require padded scale expansion.
+                scratch("decoded_fp8_weight", bytes(&[output, input], 4)?);
+                scratch("dequantized_weight", bytes(&[output, input], 4)?);
+                if (output > block_rows && output % block_rows != 0)
+                    || (input > block_cols && input % block_cols != 0)
+                {
+                    scratch(
+                        "expanded_fp8_scales",
+                        bytes(&[scale_rows, block_rows, scale_cols, block_cols], 4)?,
+                    );
+                }
+                if !fp32 {
+                    scratch("dequantized_activations", bytes(&[rows, input], 4)?);
+                }
             } else if device.is_none() {
                 result.missing.push(
                     "FP8 CPU fallback dequantized weight/input depends on selected device".into(),

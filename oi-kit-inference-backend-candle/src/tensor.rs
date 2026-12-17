@@ -56,6 +56,24 @@ impl Clone for CandleTensor {
     }
 }
 
+/// Descending score order with source position as the tiebreaker. Candle's
+/// CPU sort is stable. Its accelerator sorts can permute equal scores.
+pub(crate) fn top_indices(
+    scores: &NativeTensor,
+    count: usize,
+) -> candle_core::Result<NativeTensor> {
+    let scores = scores.contiguous()?;
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    if !scores.device().is_cpu() {
+        let (batch, tokens, width) = scores.dims3()?;
+        let rows = scores
+            .to_dtype(DType::F32)?
+            .reshape((batch * tokens, width))?;
+        return crate::row_kernels::top_indices(&rows, count)?.reshape((batch, tokens, count));
+    }
+    scores.arg_sort_last_dim(false)?.narrow(2, 0, count)
+}
+
 pub(crate) fn checked_gather_indices(
     indices: &NativeTensor,
     extent: i64,
@@ -1153,13 +1171,9 @@ impl Tensor for CandleTensor {
             }
             let (input, weight, dtype) = product_operands(&input.value, &weight.value)?;
             let input = input.transpose(1, 2)?;
-            let weight = weight.transpose(1, 2)?;
-            // Candle 0.11.1's CPU conv1d reads kernel storage in contiguous order.
-            let weight = if input.device().is_cpu() {
-                weight.contiguous()?
-            } else {
-                weight
-            };
+            // Candle 0.11.1's im2col path multiplies by the original kernel
+            // storage with a contiguous [out, in, time] layout.
+            let weight = weight.transpose(1, 2)?.contiguous()?;
             input
                 .conv1d(&weight, padding, stride, dilation, groups)?
                 .transpose(1, 2)?
@@ -1197,7 +1211,9 @@ impl Tensor for CandleTensor {
             }
             let (input, weight, dtype) = product_operands(&input.value, &weight.value)?;
             let input = input.permute((0, 3, 1, 2))?;
-            let weight = weight.permute((0, 3, 1, 2))?;
+            // As in conv1d, the Metal im2col path reads the original storage
+            // as contiguous [out, in, height, width]. Materialize that order.
+            let weight = weight.permute((0, 3, 1, 2))?.contiguous()?;
             if stride[0] == stride[1] && padding[0] == padding[1] && dilation[0] == dilation[1] {
                 return input
                     .conv2d(&weight, padding[0], stride[0], dilation[0], groups)?
@@ -1645,18 +1661,11 @@ impl Tensor for CandleTensor {
         let selected = input.top_centroids * per_centroid;
         let top = Self::wrap((|| {
             let logits = &input.centroid_logits.value;
-            let count = input.top_centroids as usize;
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let top = top_indices(logits, input.top_centroids as usize)?;
             if logits.device().is_metal() {
-                let top = crate::metal_f32::top_indices(&logits.to_dtype(DType::F32)?, count)?;
                 crate::CandleContext::synchronize_device(logits.device())?;
-                return top.flatten_all();
             }
-            logits
-                .contiguous()?
-                .arg_sort_last_dim(false)?
-                .narrow(2, 0, count)?
-                .flatten_all()
+            top.flatten_all()
         })())?;
         let ordering = input
             .token_ordering

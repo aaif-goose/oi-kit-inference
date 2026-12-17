@@ -29,6 +29,9 @@ extern "C" __global__ void router_bfloat16(const float* x, unsigned short* out, 
 extern "C" __global__ void router_softmax(const float* x, float* out, PARAMS) {
     ROW; route_softmax(x + size_t(row)*width, out + size_t(row)*stride, width);
 }
+extern "C" __global__ void f32_top_indices(const float* x, unsigned* ids, PARAMS) {
+    ROW; top_positions(x + size_t(row)*width, ids + size_t(row)*stride, width, stride);
+}
 extern "C" __global__ void router_rank(const float* x, unsigned* ids, PARAMS) {
     ROW; route_rank(x + size_t(row)*width, ids + size_t(row)*stride, width, a, b, c, d != 0);
 }
@@ -81,6 +84,7 @@ impl Rows {
                     oi_kit_inference_nn::arithmetic::STABLE_EXP_SOURCE,
                     oi_kit_inference_nn::routing_selection::PARTITION_SOURCE,
                     oi_kit_inference_nn::routing_selection::F32_ROUTING_SOURCE,
+                    include_str!("top_indices.h"),
                     ENTRY_POINTS,
                 ]
                 .join("\n");
@@ -137,6 +141,7 @@ impl CustomOp1 for Rows {
             Stage::Softmax | Stage::Normalize => self.launch_cuda::<f32, f32>(storage, layout),
             Stage::Bfloat16 => self.launch_cuda::<f32, half::bf16>(storage, layout),
             Stage::Rank => self.launch_cuda::<f32, i32>(storage, layout),
+            Stage::TopIndices => self.launch_cuda::<f32, u32>(storage, layout),
             Stage::Narrow => self.launch_cuda::<i64, i32>(storage, layout),
             Stage::Widen => self.launch_cuda::<i32, i64>(storage, layout),
         }

@@ -166,7 +166,14 @@ impl MlxGroupedLinear {
                 compute_tensor(safemlx::ops::zeros_dtype(shape, dtype, context))?,
             ))
         };
-        let weight = unloaded(projection.weight().clone(), &shape, weight_dtype)?;
+        let weight = unloaded(
+            projection
+                .weight()
+                .clone()
+                .with_linear_format(projection.format()),
+            &shape,
+            weight_dtype,
+        )?;
         let scale = projection
             .format()
             .scale()
@@ -272,6 +279,8 @@ impl GroupedLinearOperator<MlxTensor> for MlxGroupedLinear {
                 None,
                 oi_kit_inference_nn::LinearRowLayout::Contiguous,
                 [fp8.block_rows, fp8.block_columns],
+                self.spec.projection().format().compute_element()
+                    == Some(oi_kit_inference_nn::TensorElementType::F32),
                 context,
             ))?,
             LinearFormat::GgufIQuant { .. } => {

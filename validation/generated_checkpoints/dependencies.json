@@ -25,6 +25,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-core/src/cache/prompt.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/parameters/native.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-core/src/lib.rs",
       "all": true
     },
@@ -326,6 +334,10 @@
     {
       "path": ".github/workflows/linux.yml",
       "all": true
+    },
+    {
+      "path": "oi-kit-inference-runtime/tests/backend_independence.rs",
+      "tags": []
     },
     {
       "prefix": "oi-kit-inference-runtime/src/",

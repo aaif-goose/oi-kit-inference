@@ -88,8 +88,6 @@ thread_local! {
     static Q8_0_LINEAR_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q8_0_BATCH_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q8_0_EMBEDDING_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
-    static NVFP4_DOT_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
-    static NVFP4_ACTIVATION_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static IQ_LINEAR_KERNEL: RefCell<HashMap<(NativeQuantizationFormat, bool), MetalKernel>> =
         RefCell::new(HashMap::new());
     static IQ_NON_TRANSPOSED_KERNEL: RefCell<HashMap<(NativeQuantizationFormat, bool), MetalKernel>> =
@@ -153,14 +151,11 @@ mod packed_metal;
 mod storage;
 
 pub(crate) use dispatch::{
-    grouped_k_encoding, native_grouped_linear_from_array, packed_routed_encoding,
-    try_packed_grouped_projection,
-};
-pub(crate) use packed_metal::{
-    dense_q8_matrix_tile, fused_q5_decode, q5_prefill_pair, ProjectionActivation,
+    grouped_tile_encoding, native_grouped_linear_from_array, try_indexed_grouped_projection,
 };
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
-pub(crate) use packed_metal::{routed_decode_projection, RoutedDecodeActivation};
+pub(crate) use dispatch::{packed_routed_encoding, routed_decode_projection};
+pub(crate) use packed_metal::{dense_q8_matrix_tile, fused_q5_decode, q5_prefill_pair};
 pub(crate) use scalar_window::cuda_scalar_projections;
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 pub(crate) use scalar_window::has_scalar_projection_scope;

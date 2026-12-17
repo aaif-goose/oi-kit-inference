@@ -153,71 +153,45 @@ pub(super) fn native_grouped_linear_cpu(
     let ids = evaluated_ids.as_slice::<i32>();
     let evaluated_storage = weight.storage.bytes.evaluated()?;
     let raw = evaluated_storage.as_slice::<u8>();
-    if matches!(
-        weight.format(),
-        NativeQuantizationFormat::GgufIQ4NL | NativeQuantizationFormat::GgufQ8_0
-    ) && weight.storage.endian == GgufEndian::Little
-    {
-        let width = weight.columns as usize;
-        let encoding = weight.format().ggml_type().expect("native GGUF encoding");
-        let activations = oi_kit_inference_gguf::packed_dot::PackedDotActivations::new(
-            encoding,
-            width,
-            input_values,
-        )
-        .map_err(block_decode_error)?;
-        let (block, bytes) = weight.format().block_geometry();
-        let row_bytes = width / block as usize * bytes as usize;
-        let mut output = vec![0.0f32; ids.len() * weight.rows as usize];
-        output
-            .par_chunks_mut(weight.rows as usize)
-            .enumerate()
-            .try_for_each(|(route, out)| {
-                let first = weight.physical_row(ids[route], 0)? * row_bytes;
-                for (row, value) in out.iter_mut().enumerate() {
-                    let start = first + row * row_bytes;
-                    *value = activations
-                        .dot(route, &raw[start..start + row_bytes], false)
-                        .map_err(block_decode_error)?;
-                }
-                Ok::<_, Exception>(())
-            })?;
-        return Array::from_slice(&output, &[input.dim(0), weight.rows]).copy(stream);
-    }
+    // The expert encoding describes the weights. Quantizing the activation
+    // as well changes both the gate and the input to the down projection.
     let packed = weight.packed_rows(raw)?;
     let columns = weight.columns as usize;
     let rows = weight.rows as usize;
-    let mut scratch = [0.0; oi_kit_inference_gguf::BlockDecoder::MAX_BLOCK_VALUES];
     let mut output = vec![0.0f32; ids.len() * rows];
-    let mut start = 0;
-    for run in ids.chunk_by(|a, b| a == b) {
-        let group = run[0];
-        if group < 0 || group >= weight.matrix_count {
-            return Err(Exception::custom(format!(
-                "native group {group} is outside 0..{}",
-                weight.matrix_count
-            )));
-        }
-        let end = start + run.len();
-        let inputs = &input_values[start * columns..end * columns];
-        let outputs = &mut output[start * rows..end * rows];
-        for output_row in 0..weight.rows {
-            let physical = weight.physical_row(group, output_row)?;
-            packed
-                .visit_row_blocks(physical, &mut scratch, |column, block| {
-                    project_decoded_block(
-                        inputs,
-                        columns,
-                        column,
-                        block,
-                        outputs,
-                        rows,
-                        output_row as usize,
-                    );
-                })
-                .map_err(block_decode_error)?;
-        }
-        start = end;
-    }
+    // Keep sorted runs together inside each worker to reuse a decoded
+    // block across tokens. No expert matrix needs to be expanded.
+    let chunk = ids.len().div_ceil(rayon::current_num_threads()).max(1);
+    ids.par_chunks(chunk)
+        .zip(input_values.par_chunks(chunk * columns))
+        .zip(output.par_chunks_mut(chunk * rows))
+        .try_for_each(|((ids, inputs), outputs)| {
+            let mut scratch = [0.0; oi_kit_inference_gguf::BlockDecoder::MAX_BLOCK_VALUES];
+            let mut start = 0;
+            for run in ids.chunk_by(|a, b| a == b) {
+                let group = run[0];
+                let end = start + run.len();
+                let inputs = &inputs[start * columns..end * columns];
+                let outputs = &mut outputs[start * rows..end * rows];
+                for output_row in 0..weight.rows {
+                    let physical = weight.physical_row(group, output_row)?;
+                    packed
+                        .visit_row_blocks(physical, &mut scratch, |column, block| {
+                            project_decoded_block(
+                                inputs,
+                                columns,
+                                column,
+                                block,
+                                outputs,
+                                rows,
+                                output_row as usize,
+                            );
+                        })
+                        .map_err(block_decode_error)?;
+                }
+                start = end;
+            }
+            Ok::<_, Exception>(())
+        })?;
     Array::from_slice(&output, &[input.dim(0), weight.rows]).copy(stream)
 }

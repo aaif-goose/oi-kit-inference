@@ -596,11 +596,7 @@ pub(crate) fn select_pooled_positions(
                 .broadcast_as(scores.shape())?
                 .where_cond(&scores, &negative_infinity)?;
         }
-        scores.contiguous()?.arg_sort_last_dim(false)?.narrow(
-            2,
-            0,
-            pooled.min(input.top_k as usize),
-        )
+        crate::tensor::top_indices(&scores, pooled.min(input.top_k as usize))
     })())
 }
 

@@ -2,7 +2,7 @@
 
 use super::super::super::{gated_arithmetic, matrix};
 use super::*;
-use crate::native_quantization::{routed_decode_projection, RoutedDecodeActivation};
+use crate::native_quantization::{packed_routed_encoding, routed_decode_projection};
 use oi_kit_inference_checkpoint::GgmlType;
 use oi_kit_inference_nn::LinearRowLayout;
 use safemlx::{transforms::graph_replay::ReplayGraph, DeviceType};
@@ -78,7 +78,7 @@ impl PreparedDecode {
 }
 
 impl PackedGatedProductGroups {
-    /// Projects the expert slots in token order, batching short blocks with packed integer weights.
+    /// Projects the expert slots in token order, batching short blocks with packed weights and floating activations.
     pub(super) fn try_prepared_rows(
         &mut self,
         hidden: &Array,
@@ -143,19 +143,25 @@ impl PackedGatedProductGroups {
                         gate_shape,
                         gate,
                         &groups,
-                        RoutedDecodeActivation::Shared,
+                        true,
                         stream,
                     )?;
+                    let width = down_shape[2];
+                    let activated = gated_arithmetic::ordered_softcapped_silu(
+                        &gate_up.try_index_device((.., ..width), stream)?,
+                        &gate_up.try_index_device((.., width..), stream)?,
+                        gate_cap,
+                        up_cap,
+                        stream,
+                    )?
+                    .ok_or_else(|| Exception::custom("invalid packed expert activation"))?;
                     routed_decode_projection(
-                        &gate_up,
+                        &activated,
                         down_weights,
                         down_shape,
                         down,
                         &groups,
-                        RoutedDecodeActivation::Softcapped {
-                            gate: gate_cap,
-                            up: up_cap,
-                        },
+                        false,
                         stream,
                     )
                 },

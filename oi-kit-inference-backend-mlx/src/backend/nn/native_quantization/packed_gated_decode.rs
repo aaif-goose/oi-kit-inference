@@ -78,7 +78,11 @@ pub(crate) fn try_packed_gated_decode(
                     include_str!("q4k_decode_dot.metal"),
                     include_str!("q4k_decode_gated_pair.metal"),
                 ),
-                super::super::ordered_f32::packed_gated_silu_header(),
+                format!(
+                    "{}\n{}",
+                    include_str!("qk_vector_block.metal"),
+                    super::super::ordered_f32::packed_gated_silu_header()
+                ),
                 true,
                 false,
             )?);

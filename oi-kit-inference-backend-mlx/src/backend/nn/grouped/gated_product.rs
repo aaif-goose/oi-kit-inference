@@ -1,8 +1,7 @@
 use super::super::grouping::GROUPED_PREFILL_WORK_BYTES;
 use super::*;
 use crate::native_quantization::{
-    grouped_k_encoding, packed_routed_encoding, try_packed_grouped_projection,
-    ProjectionActivation, Q4K_GROUPED_DECODE_MAX_ROUTES,
+    grouped_tile_encoding, try_indexed_grouped_projection, Q4K_GROUPED_DECODE_MAX_ROUTES,
 };
 use oi_kit_inference_checkpoint::BlockFp8Format;
 
@@ -135,6 +134,8 @@ pub struct PackedGatedProductGroups {
     pub down_iquant: Option<WeightQuantization>,
     /// Whether projections use checkpoint-native block FP8.
     pub native_fp8: Option<[BlockFp8Format; 2]>,
+    /// Retain the FP32 activation on each block-FP8 projection when requested.
+    pub(crate) preserve_fp32: [bool; 2],
     /// Architecture-declared independent block origins of the gate/up rows.
     pub gate_up_row_layout: oi_kit_inference_nn::LinearRowLayout,
     #[param]
@@ -323,6 +324,7 @@ impl PackedGatedProductGroups {
             gate_up_iquant,
             down_iquant,
             native_fp8: None,
+            preserve_fp32: [false; 2],
             gate_up_row_layout: if gate_up_affine == Some(WeightQuantization::NvFp4) {
                 oi_kit_inference_nn::LinearRowLayout::equal_partitions(2)
                     .map_err(|error| Exception::custom(error.to_string()))?
@@ -460,13 +462,13 @@ impl PackedGatedProductGroups {
         packed_rows.funded_panel = window.funded_panel;
         let mut indexed_gate_up = None;
         if let Some(encoding) = self.gate_up_iquant.filter(|_| self.native_fp8.is_none()) {
-            indexed_gate_up = try_packed_grouped_projection(
+            indexed_gate_up = try_indexed_grouped_projection(
                 hidden_states,
                 self.gate_up_proj.as_ref(),
                 [self.group_count, 2 * self.intermediate_dim, self.hidden_dim],
                 encoding,
                 &mut packed_rows,
-                ProjectionActivation::Indexed(&plan.token_indices),
+                &plan.token_indices,
                 stream,
             )?;
         }
@@ -524,6 +526,7 @@ impl PackedGatedProductGroups {
                 Some(&plan.token_indices),
                 self.gate_up_row_layout,
                 [format.block_rows, format.block_columns],
+                self.preserve_fp32[0],
                 stream,
             )?
         } else {
@@ -568,28 +571,7 @@ impl PackedGatedProductGroups {
             }
             None => gate_up,
         };
-        let mut packed_down = None;
-        if let (Some(encoding), Some((gate, up))) =
-            (self.down_iquant, self.ordered_projection_softcaps())
-        {
-            if projection_activation.is_none() && observer.is_none() {
-                packed_down = try_packed_grouped_projection(
-                    &gate_up,
-                    self.down_proj.as_ref(),
-                    [self.group_count, self.hidden_dim, self.intermediate_dim],
-                    encoding,
-                    &mut packed_rows,
-                    ProjectionActivation::Softcapped { gate, up },
-                    stream,
-                )?;
-            }
-        }
-        let output = if let Some(output) = packed_down {
-            // Large packed activations have completed. Release the paired
-            // projections before submitting the down projection and token sum.
-            drop(gate_up);
-            output
-        } else {
+        let output = {
             let activated = if projection_activation.is_some() {
                 gate_up
             } else {
@@ -636,6 +618,7 @@ impl PackedGatedProductGroups {
                     None,
                     oi_kit_inference_nn::LinearRowLayout::Contiguous,
                     [format.block_rows, format.block_columns],
+                    self.preserve_fp32[1],
                     stream,
                 )?
             } else if let Some(iquant) = self.down_iquant {
@@ -787,6 +770,7 @@ impl PackedGatedProductGroups {
         super::selection::sum_slots_by_group(outputs, top_k_index, top_k_weights, stream)
     }
 
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
     fn ordered_projection_softcaps(&self) -> Option<(f32, f32)> {
         let (gate, up) = self.policy.softcaps()?;
         (self.native_fp8.is_none()
@@ -839,15 +823,11 @@ impl PackedGatedProductGroups {
         let packed_weights = self.gate_up_proj.as_ref().dtype() == Dtype::Uint8
             && self.down_proj.as_ref().dtype() == Dtype::Uint8;
         let formats = [self.gate_up_iquant, self.down_iquant];
-        let packed_routed = packed_weights
+        let tiled_weights = packed_weights
             && formats
                 .into_iter()
-                .all(|q| q.and_then(packed_routed_encoding).is_some());
-        let grouped_k = packed_weights
-            && formats
-                .into_iter()
-                .all(|q| q.and_then(grouped_k_encoding).is_some());
-        if !(grouped_k || packed_routed || (cfg!(feature = "metal") && routed_bf16))
+                .all(|q| q.and_then(grouped_tile_encoding).is_some());
+        if !(tiled_weights || (cfg!(feature = "metal") && routed_bf16))
             || !crate::native_quantization::uses_metal_device(stream.get_device()?.get_type()?)
         {
             return Ok(PrefillWindow::full(GROUPED_PROJECTION_CHUNK_TOKENS));
@@ -882,7 +862,7 @@ impl PackedGatedProductGroups {
         } else {
             fitting.clamp(GROUPED_PROJECTION_CHUNK_TOKENS as usize, 512) as i32
         };
-        if grouped_k {
+        if tiled_weights {
             // Merge whole projection windows. A short final window can select
             // the Q4_K vector dot, whose reduction order differs from batched dots.
             let tail = hidden_states.dim(0) % GROUPED_PROJECTION_CHUNK_TOKENS;
@@ -915,7 +895,7 @@ impl PackedGatedProductGroups {
         let selections = ordinary.saturating_mul(slots);
         let route_metadata = size_of::<[i32; 8]>();
         let token_sum = hidden * size_of::<f32>();
-        let (bytes, limit) = if compact && self.fuses_expert_panels(selections) {
+        if compact && self.fuses_expert_panels(selections) {
             let packed_width = |width: usize| width.div_ceil(256) * 256;
             let columns = ((hidden.div_ceil(4)).div_ceil(16) * 16).min(hidden);
             // Column strips consume the same sorted activation pairs. Size the
@@ -963,30 +943,8 @@ impl PackedGatedProductGroups {
                 funded_panel: budget > GROUPED_PREFILL_WORK_BYTES,
                 ..PrefillWindow::full(full_panel_tokens.min(max_tokens) as i32)
             });
-        } else if packed_routed
-            && hidden_states.dtype() == Dtype::Float32
-            && self.gate_up_proj_bias.as_ref().is_none()
-            && self.down_proj_bias.as_ref().is_none()
-            && self.ordered_projection_softcaps().is_some()
-        {
-            // Each packed activation has 32 codes, an FP32 scale and an i32 sum.
-            let q8_bytes =
-                |width: usize| width.div_ceil(32) * (32 + size_of::<f32>() + size_of::<i32>());
-            let settles = (selections as usize).saturating_mul(middle * size_of::<f32>())
-                > super::super::gated_arithmetic::MAX_LAZY_EXPERT_ACTIVATION_BYTES;
-            let live_fp32 = if settles {
-                (2 * middle).max(hidden)
-            } else {
-                2 * middle + hidden
-            };
-            let route = live_fp32 * size_of::<f32>() + q8_bytes(middle) + route_metadata;
-            (q8_bytes(hidden) + slots as usize * route + token_sum, 512)
-        } else {
-            return Ok(PrefillWindow::full(ordinary));
-        };
-        Ok(PrefillWindow::full(ordinary.max(
-            (GROUPED_PREFILL_WORK_BYTES / bytes).min(limit) as i32,
-        )))
+        }
+        Ok(PrefillWindow::full(ordinary))
     }
 
     fn forward_mode(

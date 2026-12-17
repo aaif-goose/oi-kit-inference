@@ -297,9 +297,9 @@ complete F32 copy of that affected matrix or bank, with no requantization; other
 retain their original encoding. This choice is reported by loaded discovery and
 requires reserving the full conversion/copy cost before work. It can change
 matmul reduction rounding compared with the original packed kernel, even for a
-numerically zero edit. For block-FP8 on both CPU and GPU, the affected projection
-also switches to dense input arithmetic, removing its dynamic activation
-quantization. That numerical change applies to the complete affected projection.
+numerically zero edit. For a projection with dynamic block-FP8 inputs, a dense replacement
+also removes activation quantization across the complete projection.
+A projection that already uses F32 inputs keeps them.
 Public native CPU tests verify this zero-edit transition against an independently
 decoded F32 reference in resident, host-layerwise and disk-streamed execution.
 F32 replacements can also promote BF16/F16 activations, later projections and
@@ -411,15 +411,17 @@ validation gaps. Exact device-specific cases are recorded in the evidence.
 ## Numerical conventions for packed parameters
 
 FP8 validation includes native CPU models with inexact activations, several
-feature blocks and a partial final-head input block. Both CPU and GPU block-FP8 projections dynamically quantize their input activations;
-the CPU fallback also dequantizes the weights. Effective weight columns alone
-therefore do not establish an exact additive decomposition using pre-quantization
-captures. `LoadedParameter::input_transform` reports `Identity`,
-`BlockFp8E4m3 { block_width, floor, magnitude }`, or `Unspecified`. The latter is
-also the default for older serialized discovery; it never implies identity.
-Current MLX FP8 uses feature blocks of 128, `max(amax, 1e-4) / 448` scales and
-nearest E4M3 rounding with ties to even. An active F32 overlay reports `Identity`
-for its affected matrices; restoration returns the original selected fact.
+feature blocks and a partial final-head input block. The activation policy is part of the linear declaration.
+Block-FP8 projections with explicit F32 compute retain floating inputs
+on both CPU and GPU. With dynamic activation quantization the effective
+columns alone cannot reconstruct a projection from its raw inputs.
+
+`LoadedParameter::input_transform` reports `Identity`,
+`BlockFp8E4m3 { block_width, floor, magnitude }` or `Unspecified`. Older
+serialized discovery defaults to `Unspecified`. MLX uses feature blocks of
+128, scales of `max(amax, 1e-4) / 448` and nearest E4M3 rounding with ties
+to even on the dynamic path. An active F32 overlay reports `Identity`
+for its affected matrices. Restoration returns the original selected fact.
 `ComponentGroup::write_input` supplies actual multiplication values for use with
 effective columns. `ComponentReadoutEquation::projection_input` identifies the final
 head's actual input. Its difference from `readout.normalized.effective` gives a

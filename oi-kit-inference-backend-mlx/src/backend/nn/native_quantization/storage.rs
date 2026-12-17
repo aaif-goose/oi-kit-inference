@@ -285,9 +285,6 @@ impl NativeQuantizedTensor {
         {
             let little_endian = self.storage.endian == GgufEndian::Little;
             match self.format() {
-                NativeQuantizationFormat::GgufNvFp4 => {
-                    return nvfp4_linear_metal(input, self, stream)
-                }
                 NativeQuantizationFormat::GgufQ4K if little_endian => {
                     return q4k_linear_metal(input, self, stream)
                 }
@@ -325,11 +322,8 @@ impl NativeQuantizedTensor {
                 .linear_with_arithmetic(&input.copy(&cpu)?, transpose, arithmetic, &cpu)?
                 .copy(stream);
         }
-        // Retain original activation values unless projected arithmetic selects
-        // packed activation dots or the encoding's native projection uses them.
-        let packed_activations = integer_kernel
-            || q8_reduction.is_some()
-            || self.format() == NativeQuantizationFormat::GgufQ5_0;
+        // Only the explicit block-dot contracts quantize the activations.
+        let packed_activations = integer_kernel || q8_reduction.is_some();
         if let Some(encoding) = self.format().ggml_type().filter(|ty| {
             transpose
                 && packed_activations

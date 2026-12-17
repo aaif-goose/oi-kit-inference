@@ -98,7 +98,7 @@ impl CandleLinear {
             })
             .transpose()?;
         Ok(Self {
-            weight: Parameter::new(spec.weight, weight),
+            weight: Parameter::new(spec.weight.with_linear_format(&spec.format), weight),
             bias,
             packed,
             words,
@@ -178,6 +178,7 @@ impl LinearOperator<CandleTensor> for CandleLinear {
         )?
         .with_compute_element(element)?
         .arithmetic();
+        self.weight.set_linear_arithmetic(self.arithmetic);
         Ok(())
     }
 
@@ -219,9 +220,12 @@ impl LinearOperator<CandleTensor> for CandleLinear {
             .map(|element| input.cast_float(element, context))
             .transpose()?;
         let source = compute.as_ref().unwrap_or(input);
+        // A block-FP8 weight with explicit F32 compute consumes the same
+        // unrounded source that is exposed to the projection observer.
         let activation = self
             .block
             .as_ref()
+            .filter(|_| arithmetic.compute_element() != Some(TensorElementType::F32))
             .map(|block| block.input(source, context))
             .transpose()?
             .flatten();
@@ -287,7 +291,6 @@ pub struct CandleEmbedding {
 
 impl CandleEmbedding {
     pub(crate) fn new(spec: EmbeddingSpec, context: &CandleContext) -> Result<Self, Error> {
-        // The native packed readout already uses GGML activation blocks.
         if !matches!(
             spec.format.arithmetic(),
             LinearArithmetic::Native | LinearArithmetic::GgmlBlockDot
@@ -313,7 +316,7 @@ impl CandleEmbedding {
         )?;
         Ok(Self {
             f32_lookup: spec.f32_lookup,
-            weight: Parameter::new(spec.weight, value),
+            weight: Parameter::new(spec.weight.with_linear_format(&spec.format), value),
             packed,
             words,
             block,

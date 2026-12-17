@@ -9,6 +9,7 @@ use safemlx::{
     DeviceType, Dtype,
 };
 
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
 pub(super) fn ordered_softcap_header() -> String {
     [
         super::arithmetic::ordered_sigmoid_header(),
@@ -18,6 +19,7 @@ pub(super) fn ordered_softcap_header() -> String {
     .concat()
 }
 
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
 pub(crate) const MAX_LAZY_EXPERT_ACTIVATION_BYTES: usize = 256 * 1024;
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]

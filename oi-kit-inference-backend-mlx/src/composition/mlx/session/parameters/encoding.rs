@@ -8,7 +8,10 @@ pub(super) fn input_transform(
     layout: &EffectiveParameterLayout,
     actual_dtype: Dtype,
 ) -> ProjectionInputTransform {
-    if matches!(layout.format, LinearFormat::E4M3BlockFp8(_)) && actual_dtype == Dtype::Uint8 {
+    if matches!(layout.format, LinearFormat::E4M3BlockFp8(_))
+        && layout.arithmetic.compute_element() != Some(oi_kit_inference_nn::TensorElementType::F32)
+        && actual_dtype == Dtype::Uint8
+    {
         ProjectionInputTransform::BlockFp8E4m3 {
             block_width: 128,
             floor: oi_kit_inference_core::component::ComponentScalar::new(1.0e-4),
