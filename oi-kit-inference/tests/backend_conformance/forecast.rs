@@ -528,6 +528,118 @@ fn budgets_and_specialized_requests_do_not_hide_uncertainty() {
     assert!(forecast.request.domains[0].staging.upper_bytes.is_none());
 }
 
+fn loaded_request(
+    profile: LoadedMemoryProfile,
+    prompt: u64,
+    output: u64,
+    options: &GenerationForecastOptions,
+) -> oi_kit_inference::api::GenerationMemoryRequest {
+    use oi_kit_inference_runtime::memory_forecast::{
+        loaded_generation_request, PrefillInputRetention,
+    };
+
+    loaded_generation_request(
+        profile,
+        InputTokenCount::text(prompt),
+        output,
+        oi_kit_inference_core::PrefillChunkPolicy::Unchunked,
+        ForecastExecutionContract {
+            input_retention: PrefillInputRetention::TokenIds,
+            full_pass_reason: None,
+            logits: LogitsWorkspace::FinalPosition,
+        },
+        options,
+    )
+    .unwrap()
+    .0
+}
+
+#[test]
+fn loaded_forecast_uses_reported_fused_attention_bounds() {
+    use oi_kit_inference::api::{estimate_generation_memory, AttentionWorkspace, MemoryPhase};
+    use oi_kit_inference_core::attention::{FusedAttentionWorkspace, InputScoreAttentionMechanism};
+    use oi_kit_inference_runtime::execution_topology::TokenMixerTopology;
+
+    let module = embedded::topology().execution_topology.unwrap();
+    let latent = |absorbed| {
+        let mut topology = module.clone();
+        let mixer = &mut topology.layers[0].mixer;
+        let TokenMixerTopology::Attention { projections, .. } = mixer else {
+            unreachable!()
+        };
+        *mixer = TokenMixerTopology::LatentAttention {
+            heads: 4,
+            query_rank: None,
+            latent: 16,
+            non_rotary: 8,
+            rotary: 4,
+            value: 8,
+            input_scores: false,
+            absorbed,
+            projections: std::mem::take(projections),
+        };
+        topology
+    };
+    let bound = FusedAttentionWorkspace {
+        score_bytes: 4,
+        keys_per_partition: std::num::NonZeroU32::new(128).unwrap(),
+        partition_bytes: 8,
+        value_element_bytes: 4,
+    };
+    // At 129 keys each of four heads needs 516 score bytes and two partial
+    // reductions of 40 bytes (72 when attending over the absorbed latent).
+    for (name, topology, scratch) in [
+        ("aggregate", None, 2384),
+        ("module", Some(module.clone()), 2384),
+        ("latent", Some(latent(false)), 2384),
+        ("absorbed", Some(latent(true)), 2640),
+    ] {
+        let forecast = |attention, fused| {
+            let mut profile = fixture_profile();
+            profile.geometry.execution_topology = topology.clone();
+            profile.geometry.input_score_attention_mechanism = Some(InputScoreAttentionMechanism {
+                fused,
+                score_tile_elements: 16,
+                max_query_rows: 4,
+                key_value_copies: 4,
+                score_bytes: 16,
+                full_key_tiles: None,
+            });
+            let mut options = GenerationForecastOptions::default();
+            options.calibration.attention = attention;
+            let request = loaded_request(profile, 128, 1, &options);
+            let estimate = estimate_generation_memory(&request).unwrap();
+            let decode = estimate.domains[0]
+                .phases
+                .iter()
+                .find(|p| p.phase == MemoryPhase::Decode)
+                .unwrap();
+            let uncalibrated = estimate
+                .uncertainties
+                .iter()
+                .any(|detail| detail.contains("uncalibrated fused attention"));
+            (decode.workspace.upper_bytes, uncalibrated)
+        };
+        let (fallback, uncalibrated) = forecast(AttentionWorkspace::ScoreMatrixUpperBound, None);
+        assert!(uncalibrated, "{name}");
+        let explicit = AttentionWorkspace::Fused {
+            scratch: MemoryBytes::estimated(0, scratch, "decode scratch"),
+        };
+        let expected = forecast(explicit, None).0.unwrap();
+        assert!(expected < fallback.unwrap(), "{name}");
+        assert_eq!(
+            forecast(AttentionWorkspace::ScoreMatrixUpperBound, Some(bound)),
+            (Some(expected), false),
+            "{name}"
+        );
+        assert_eq!(
+            forecast(AttentionWorkspace::Unknown, Some(bound)).0,
+            None,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn loaded_forecast_keeps_host_and_accelerator_headroom_separate() {
     let mut profile = fixture_profile();
@@ -543,29 +655,14 @@ fn loaded_forecast_keeps_host_and_accelerator_headroom_separate() {
         total_bytes: Observed::exact(1 << 29, "accelerator capacity"),
         available_bytes: Observed::exact(0, "accelerator is full"),
     });
-    let request_for = |profile| {
-        oi_kit_inference_runtime::memory_forecast::loaded_generation_request(
-            profile,
-            InputTokenCount::text(17),
-            4,
-            oi_kit_inference_core::PrefillChunkPolicy::Unchunked,
-            ForecastExecutionContract {
-                input_retention:
-                    oi_kit_inference_runtime::memory_forecast::PrefillInputRetention::TokenIds,
-                full_pass_reason: None,
-                logits: LogitsWorkspace::FinalPosition,
-            },
-            &GenerationForecastOptions {
-                host_budget: oi_kit_inference_runtime::memory_estimation::MemoryBudget {
-                    application_limit_bytes: Some(pinned),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .0
+    let options = GenerationForecastOptions {
+        host_budget: oi_kit_inference_runtime::memory_estimation::MemoryBudget {
+            application_limit_bytes: Some(pinned),
+            ..Default::default()
+        },
+        ..Default::default()
     };
+    let request_for = |profile| loaded_request(profile, 17, 4, &options);
     let request = request_for(profile.clone());
     let [host, accelerator] = request.domains.as_slice() else {
         panic!("expected separate host and accelerator budgets");
