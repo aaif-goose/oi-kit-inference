@@ -3,8 +3,11 @@
 //! On a device it checks transfers, kernel caches, deferred retirement,
 //! cross-stream waits, the submission timeline under many tiny launches,
 //! retention until an aggregated completion, argument packing with a
-//! by-value struct and f16/bf16 scalars, and GEMM on both paths. `--compile-only` compiles every shipped
-//! kernel and the smoke kernels for the given architectures.
+//! by-value struct and f16/bf16 scalars, GEMM on both paths, and on a device
+//! with a matrix instruction order, 16-bit products in that order against
+//! its reference kernel and the recorded hashes. `--compile-only` compiles
+//! every shipped kernel and the smoke kernels for the given architectures,
+//! and the matrix instruction kernels for the processors that have them.
 //!
 //! ```text
 //! cargo run -p saferocm --example rocm_smoke                       # device checks
@@ -24,7 +27,7 @@ use half::{bf16, f16};
 use saferocm::{
     kernels, sys, Array, CacheOutcome, Completion, DType, Device, DeviceBuffer, Gemm, GemmPath,
     GemmPolicy, KernelArgs, KernelCompiler, KernelSource, KernelTemplate, KernelValue,
-    LaunchConfig, Layout, PinnedBuffer, Stream, TemplateArg,
+    LaunchConfig, Layout, MatrixOrder, PinnedBuffer, Stream, TemplateArg,
 };
 
 type Failure = Box<dyn std::error::Error>;
@@ -104,9 +107,18 @@ fn compile_only(archs: &[String]) -> Result<ExitCode, Failure> {
         let arch = saferocm::target_arch(arch);
         let first = KernelCompiler::new(dir.clone());
         let second = KernelCompiler::new(dir.clone());
-        let sources = kernels::shipped_sources()?;
+        let mut sources = kernels::shipped_sources()?;
         let (axpy, packing) = (axpy_source()?, packing_source()?);
-        for source in sources.into_iter().chain([&axpy, &packing]) {
+        let mut references = Vec::new();
+        if let Some(order) = MatrixOrder::for_target(&arch) {
+            sources.extend(kernels::matrix_order_sources(order)?);
+            references = reference_sources();
+        }
+        for source in sources
+            .into_iter()
+            .chain([&axpy, &packing])
+            .chain(references.iter().map(|(_, source)| source))
+        {
             let (object, outcome) = first.compile(source, &arch)?;
             let (_, again) = first.compile(source, &arch)?;
             let (_, fresh) = second.compile(source, &arch)?;
@@ -179,6 +191,8 @@ fn check_device(device: &Device) -> Result<(), Failure> {
     argument_packing(device, &stream)?;
     step(device, "gemms");
     gemms(device, &stream)?;
+    step(device, "matrix_order");
+    matrix_order(device, &stream)?;
     if let Some(failure) = device.failure() {
         return Err(format!("device reported a failure: {failure}").into());
     }
@@ -692,6 +706,7 @@ fn gemms(device: &Device, stream: &Stream) -> Result<(), Failure> {
                             GemmPath::HipBlasLt => "hipblaslt".to_owned(),
                             GemmPath::Fallback(reason) => format!("fallback({reason})"),
                             GemmPath::MatrixVector { lanes } => format!("matrix_vector({lanes})"),
+                            GemmPath::MatrixInstruction { order } => format!("{order:?}"),
                         };
                         (path, ok, worst)
                     }
@@ -709,6 +724,429 @@ fn gemms(device: &Device, stream: &Stream) -> Result<(), Failure> {
     }
     if failures > 0 {
         return Err(format!("{failures} GEMM cases failed").into());
+    }
+    Ok(())
+}
+
+/// The reference kernel of the matrix instruction order, a literal
+/// transcription of the order: one wavefront per 16x16 output tile, element loads,
+/// one instruction step per 16 values of `k` in ascending order. It has no
+/// bounds checks on columns or `k`, so it runs on zero-padded contiguous
+/// copies (`[rows, in]` and `[out, in]`, `out` and `in` multiples of 16)
+/// and writes an F32 `[rows, out]` result.
+const REFERENCE_KERNEL: &str = r#"
+extern "C" __global__ void saferocm_smoke_wmma_reference(const unsigned short* x, const unsigned short* w, float* y, int rows, int out, int in)
+{
+    const int lane = threadIdx.x;
+    const int r0 = blockIdx.y * 16;
+    const int o0 = blockIdx.x * 16;
+    const int arow = r0 + lane % 16;
+    const int bcol = o0 + lane % 16;
+    const int half = (lane / 16) * 8;
+    f8v acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k0 = 0; k0 < in; k0 += 16) {
+        s8v a;
+        s8v b;
+        for (int i = 0; i < 8; ++i) {
+            const int k = k0 + half + i;
+            a[i] = arow < rows ? (short)(x[(long long)arow * in + k]) : (short)0;
+            b[i] = (short)(w[(long long)bcol * in + k]);
+        }
+        acc = WMMA(a, b, acc);
+    }
+    for (int i = 0; i < 8; ++i) {
+        const int r = r0 + half + i;
+        if (r < rows) {
+            y[(long long)r * out + bcol] = acc[i];
+        }
+    }
+}
+"#;
+
+/// The reference kernel's instruction for each dtype: BF16 operands as
+/// stored, F16 operands reinterpreted from their bits.
+const REFERENCE_HEADS: [(DType, &str); 2] = [
+    (
+        DType::BF16,
+        r#"
+typedef short s8v __attribute__((ext_vector_type(8)));
+typedef float f8v __attribute__((ext_vector_type(8)));
+#define WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c)
+"#,
+    ),
+    (
+        DType::F16,
+        r#"
+typedef short s8v __attribute__((ext_vector_type(8)));
+typedef _Float16 h8v __attribute__((ext_vector_type(8)));
+typedef float f8v __attribute__((ext_vector_type(8)));
+#define WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12( \
+    __builtin_bit_cast(h8v, a), __builtin_bit_cast(h8v, b), c)
+"#,
+    ),
+];
+
+/// The reference kernel for each dtype.
+fn reference_sources() -> Vec<(DType, KernelSource)> {
+    REFERENCE_HEADS
+        .iter()
+        .map(|&(dtype, head)| {
+            (
+                dtype,
+                KernelSource::new(
+                    "saferocm_smoke_wmma_reference",
+                    format!("{head}{REFERENCE_KERNEL}"),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// A logical 16-bit matrix on the host: `rows x cols` element bits.
+#[derive(Clone)]
+struct Bits {
+    dtype: DType,
+    rows: usize,
+    cols: usize,
+    data: Vec<u16>,
+}
+
+impl Bits {
+    fn random(dtype: DType, rows: usize, cols: usize, scale: f32, rng: &mut Rng) -> Self {
+        let data = (0..rows * cols)
+            .map(|_| to_bits(dtype, rng.next() * scale))
+            .collect();
+        Self {
+            dtype,
+            rows,
+            cols,
+            data,
+        }
+    }
+
+    fn set(&mut self, row: usize, col: usize, value: f32) {
+        self.data[row * self.cols + col] = to_bits(self.dtype, value);
+    }
+
+    fn top(&self, rows: usize) -> Self {
+        Self {
+            rows,
+            data: self.data[..rows * self.cols].to_vec(),
+            ..self.clone()
+        }
+    }
+
+    /// A zero-padded contiguous copy with `rows` and `cols` rounded up to
+    /// multiples of 16.
+    fn padded(&self) -> (usize, usize, Vec<u16>) {
+        let (rows, cols) = (
+            self.rows.next_multiple_of(16),
+            self.cols.next_multiple_of(16),
+        );
+        let mut data = vec![0u16; rows * cols];
+        for r in 0..self.rows {
+            data[r * cols..r * cols + self.cols]
+                .copy_from_slice(&self.data[r * self.cols..(r + 1) * self.cols]);
+        }
+        (rows, cols, data)
+    }
+
+    fn array(&self, stream: &Stream) -> Result<Array, Failure> {
+        Ok(Array::from_bytes(
+            stream,
+            self.dtype,
+            &[self.rows, self.cols],
+            &u16_bytes(&self.data),
+        )?)
+    }
+}
+
+fn to_bits(dtype: DType, value: f32) -> u16 {
+    if dtype == DType::F16 {
+        f16::from_f32(value).to_bits()
+    } else {
+        bf16::from_f32(value).to_bits()
+    }
+}
+
+fn u16_bytes(values: &[u16]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn f32_bits(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect()
+}
+
+/// FNV-1a (64 bit) of `bytes`.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The reference kernels, by dtype.
+struct Reference {
+    kernels: Vec<(DType, saferocm::Function)>,
+}
+
+impl Reference {
+    fn new(device: &Device) -> Result<Self, Failure> {
+        let kernels = reference_sources()
+            .into_iter()
+            .map(|(dtype, source)| {
+                Ok((
+                    dtype,
+                    device.load_kernel(&source, &KernelCompiler::global())?.0,
+                ))
+            })
+            .collect::<Result<_, Failure>>()?;
+        Ok(Self { kernels })
+    }
+
+    /// The order's F32 accumulators of `x` (`[m, k]`) times `wᵀ` (`w`
+    /// `[n, k]`) as an `[m, n]` array, from zero-padded copies.
+    fn accumulators(&self, stream: &Stream, x: &Bits, w: &Bits) -> Result<Array, Failure> {
+        let function = &self
+            .kernels
+            .iter()
+            .find(|(dtype, _)| *dtype == x.dtype)
+            .ok_or("no reference kernel for the dtype")?
+            .1;
+        let (rows, inner, xp) = x.padded();
+        let (out, inner_w, wp) = w.padded();
+        if inner != inner_w || x.cols != w.cols {
+            return Err("reference operands differ in k".into());
+        }
+        let xd = Array::from_bytes(stream, x.dtype, &[rows, inner], &u16_bytes(&xp))?;
+        let wd = Array::from_bytes(stream, w.dtype, &[out, inner], &u16_bytes(&wp))?;
+        let y = Array::zeros(stream, DType::F32, &[x.rows, out])?;
+        let mut args = KernelArgs::new();
+        args.input_at(xd.buffer(), 0)?
+            .input_at(wd.buffer(), 0)?
+            .buffer_at(y.buffer(), 0)?;
+        args.value(i32::try_from(x.rows)?)
+            .value(i32::try_from(out)?)
+            .value(i32::try_from(inner)?);
+        let config = LaunchConfig {
+            grid: [u32::try_from(out / 16)?, u32::try_from(rows / 16)?, 1],
+            block: [32, 1, 1],
+            shared_memory_bytes: 0,
+        };
+        // SAFETY: x is a contiguous [rows, inner] array with rows >= x.rows,
+        // w a contiguous [out, inner] array, y a contiguous [x.rows, out]
+        // F32 array; out and inner are multiples of 16 and the kernel reads
+        // rows below x.rows of x, every row of w and writes rows below
+        // x.rows of y.
+        unsafe { function.launch(stream, config, &args)? };
+        Ok(y.narrow(1, 0, w.rows)?.contiguous(stream)?)
+    }
+}
+
+/// The product under test of `x` and `w`: its F32 accumulators (the
+/// accumulator form) and its 16-bit result.
+fn product(stream: &Stream, gemm: &Gemm, x: &Array, w: &Array) -> Result<(Array, Array), Failure> {
+    let rows = x.shape()[0];
+    let mut accumulators = Array::empty_on(stream, DType::F32, &[rows, w.shape()[0]])?;
+    let (_, path) = gemm.linear_into(stream, x, w, None, &mut accumulators)?;
+    if !matches!(path, GemmPath::MatrixInstruction { .. }) {
+        return Err(format!("the product ran on {path:?}").into());
+    }
+    let (result, _) = gemm.linear(stream, x, w, None)?;
+    Ok((accumulators, result))
+}
+
+/// Rows of `got` whose accumulators differ from `want`'s first rows.
+fn differing_rows(got: &[u32], want: &[u32], n: usize) -> Vec<usize> {
+    got.chunks(n)
+        .zip(want.chunks(n))
+        .enumerate()
+        .filter(|(_, (g, w))| g != w)
+        .map(|(row, _)| row)
+        .collect()
+}
+
+/// Recorded FNV-1a hashes of the order's F32 accumulators (see
+/// [`hash_cases`]), from the reference kernel.
+const GFX12_WMMA16_HASHES: &[(&str, u64)] = &[
+    ("bf16 m=1 n=2048 k=2048", 0xb42d229bca7f0d82),
+    ("bf16 m=17 n=2048 k=2048", 0x5a99509da27aec2a),
+    ("bf16 m=2048 n=2048 k=2048", 0xe068ffc5c646dee6),
+    ("bf16 m=1 n=130 k=1000", 0x8e87f0e8a3164515),
+    ("bf16 m=17 n=130 k=1000", 0x9a6be98a8c37ca76),
+    ("bf16 m=2048 n=130 k=1000", 0x3fc0142960fab4bd),
+    ("bf16 special m=17 n=130 k=40", 0x36ce2a850ec28266),
+    ("f16 m=1 n=2048 k=2048", 0x9292b7ad4be2b207),
+    ("f16 m=17 n=2048 k=2048", 0xd5858b8f1e75e540),
+    ("f16 m=2048 n=2048 k=2048", 0x2ed125c4ca27ba91),
+    ("f16 m=1 n=130 k=1000", 0x5764c7c0b57247d3),
+    ("f16 m=17 n=130 k=1000", 0x763b7249cff13abd),
+    ("f16 m=2048 n=130 k=1000", 0x386d63570a74a273),
+    ("f16 special m=17 n=130 k=40", 0xc2ec6a0ac664cb57),
+];
+
+fn recorded_hashes(order: MatrixOrder) -> &'static [(&'static str, u64)] {
+    match order {
+        MatrixOrder::Gfx12Wmma16 => GFX12_WMMA16_HASHES,
+        _ => &[],
+    }
+}
+
+/// The recorded cases: seeded operands of two shapes at 1, 17 and 2,048
+/// rows, and one case of special values, for each dtype.
+fn hash_cases(dtype: DType) -> Vec<(String, Bits, Bits)> {
+    let mut cases = Vec::new();
+    for (n, k) in [(2048, 2048), (130, 1000)] {
+        let mut rng = Rng(0x5eed_0000 + (n * 10_000 + k) as u64);
+        let w = Bits::random(dtype, n, k, 1.0 / (k as f32).sqrt(), &mut rng);
+        let x = Bits::random(dtype, 2048, k, 1.0, &mut rng);
+        for m in [1, 17, 2048] {
+            cases.push((format!("{dtype} m={m} n={n} k={k}"), x.top(m), w.clone()));
+        }
+    }
+    let (m, n, k) = (17, 130, 40);
+    let mut rng = Rng(0x5eed_5bec);
+    let mut x = Bits::random(dtype, m, k, 1.0, &mut rng);
+    let mut w = Bits::random(dtype, n, k, 1.0 / (k as f32).sqrt(), &mut rng);
+    let (largest, subnormal) = if dtype == DType::F16 {
+        (65504.0, 3.0e-6)
+    } else {
+        (3.0e38, 2.0e-39)
+    };
+    x.set(0, 3, f32::NAN);
+    x.set(1, 5, f32::INFINITY);
+    x.set(1, 6, f32::NEG_INFINITY);
+    for p in 0..k {
+        x.set(2, p, -0.0);
+        x.set(3, p, largest);
+        x.set(4, p, subnormal);
+        w.set(7, p, subnormal);
+    }
+    cases.push((format!("{dtype} special m={m} n={n} k={k}"), x, w));
+    cases
+}
+
+/// Prints a `matrix_order` summary line and records `failure` unless `ok`.
+fn report(failures: &mut Vec<String>, ok: bool, line: String, failure: String) {
+    println!("SUMMARY matrix_order {line}");
+    if !ok {
+        failures.push(failure);
+    }
+}
+
+/// F16 and BF16 products in the device's matrix instruction order: the
+/// product's F32 accumulators against the reference kernel for row counts
+/// that select different tiles, NaN and infinity confined to their rows,
+/// the 16-bit result against the reference rounded by a cast, and the
+/// recorded hashes.
+fn matrix_order(device: &Device, stream: &Stream) -> Result<(), Failure> {
+    let info = device.info();
+    let shared = info.limits.max_shared_memory_per_block as usize;
+    let Some(order) = device.matrix_order() else {
+        println!(
+            "SUMMARY matrix_order none processor={} wave={} shared_memory_per_block={shared} \
+             needed={}",
+            info.gcn_arch_name,
+            info.warp_size,
+            MatrixOrder::SHARED_MEMORY_PER_BLOCK
+        );
+        return Ok(());
+    };
+    let reference = Reference::new(device)?;
+    let gemm = Gemm::new(device).with_policy(GemmPolicy::MatrixInstructionOrder);
+    let mut failures = Vec::new();
+    report(
+        &mut failures,
+        shared >= MatrixOrder::SHARED_MEMORY_PER_BLOCK,
+        format!(
+            "shared memory per block {shared}, needed {}",
+            MatrixOrder::SHARED_MEMORY_PER_BLOCK
+        ),
+        "a device with a matrix order lacks the kernels' shared memory".into(),
+    );
+    for dtype in [DType::BF16, DType::F16] {
+        for (n, k) in [(130, 1000), (17, 48)] {
+            let mut rng = Rng(0x0dde_0000 + (n * 10_000 + k) as u64);
+            let w = Bits::random(dtype, n, k, 1.0 / (k as f32).sqrt(), &mut rng);
+            let x = Bits::random(dtype, 129, k, 1.0, &mut rng);
+            let want = reference.accumulators(stream, &x, &w)?;
+            let want_bits = f32_bits(&want.to_bytes(stream)?);
+            let want_rounded = want.cast(stream, dtype)?.to_bytes(stream)?;
+            let wd = w.array(stream)?;
+            let xd = x.array(stream)?;
+            for m in [1, 5, 16, 17, 129] {
+                let (acc, result) = product(stream, &gemm, &xd.narrow(0, 0, m)?, &wd)?;
+                let rows = differing_rows(&f32_bits(&acc.to_bytes(stream)?), &want_bits, n);
+                let rounded = result.to_bytes(stream)? == want_rounded[..m * n * 2];
+                report(
+                    &mut failures,
+                    rows.is_empty() && rounded,
+                    format!(
+                        "identity dtype={dtype} m={m} n={n} k={k} differing_rows={} \
+                         result_equal={rounded}",
+                        rows.len()
+                    ),
+                    format!("identity {dtype} m={m} n={n} k={k}"),
+                );
+            }
+            let mut special = x.top(17);
+            special.set(3, 5, f32::NAN);
+            special.set(9, 7, f32::INFINITY);
+            let want_special = f32_bits(
+                &reference
+                    .accumulators(stream, &special, &w)?
+                    .to_bytes(stream)?,
+            );
+            let (acc, _) = product(stream, &gemm, &special.array(stream)?, &wd)?;
+            let got = f32_bits(&acc.to_bytes(stream)?);
+            let others: Vec<usize> = differing_rows(&got, &want_bits, n)
+                .into_iter()
+                .filter(|&row| row != 3 && row != 9)
+                .collect();
+            let row3_nan = got[3 * n..4 * n]
+                .iter()
+                .all(|&v| f32::from_bits(v).is_nan());
+            let equal = got == want_special;
+            report(
+                &mut failures,
+                equal && others.is_empty() && row3_nan,
+                format!(
+                    "nan_isolation dtype={dtype} n={n} k={k} equal={equal} \
+                     other_rows_changed={} nan_row_all_nan={row3_nan}",
+                    others.len()
+                ),
+                format!("nan isolation {dtype} n={n} k={k}"),
+            );
+        }
+        for (label, x, w) in hash_cases(dtype) {
+            let want = fnv1a(&reference.accumulators(stream, &x, &w)?.to_bytes(stream)?);
+            let (acc, _) = product(stream, &gemm, &x.array(stream)?, &w.array(stream)?)?;
+            let got = fnv1a(&acc.to_bytes(stream)?);
+            let recorded = recorded_hashes(order)
+                .iter()
+                .find(|(l, _)| *l == label)
+                .map(|&(_, hash)| hash);
+            report(
+                &mut failures,
+                want == got && recorded == Some(want),
+                format!(
+                    "hash case=\"{label}\" reference={want:016x} product={got:016x} recorded={}",
+                    recorded.map_or("none".into(), |h| format!("{h:016x}"))
+                ),
+                format!("hash {label}"),
+            );
+        }
+    }
+    println!(
+        "SUMMARY matrix_order order={order:?} failures={}",
+        failures.len()
+    );
+    if !failures.is_empty() {
+        return Err(format!("matrix order checks failed: {}", failures.join(", ")).into());
     }
     Ok(())
 }

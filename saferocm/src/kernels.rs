@@ -183,6 +183,13 @@ pub fn shipped_sources() -> Result<Vec<&'static KernelSource>> {
     Ok(sources)
 }
 
+/// The matrix instruction kernels of `order` (see [`crate::MatrixOrder`]),
+/// for ahead-of-time compilation checks on the processors of that order
+/// only: other processors may not have the instruction.
+pub fn matrix_order_sources(order: crate::MatrixOrder) -> Result<Vec<&'static KernelSource>> {
+    crate::wmma::sources(order)
+}
+
 /// Operand geometry for [`launch_gemm_fallback`]: each operand is a buffer,
 /// a byte offset and its row, column and batch strides in elements.
 pub(crate) struct FallbackGemm<'a> {

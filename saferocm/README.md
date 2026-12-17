@@ -927,7 +927,12 @@ count exceeds hipBLASLt's `i32` batch; `HipBlasLtOnly`
 returns those cases as errors; `FallbackOnly` always uses the tiled kernel;
 `MatrixVectorOnly` uses the matrix-vector kernel and rejects other products
 with `InvalidArgument`; `MatrixVectorOrder` runs every product in the
-matrix-vector kernel's order (below). The
+matrix-vector kernel's order (below); `MatrixInstructionOrder` runs F16 and
+BF16 products in the device's matrix instruction order (below) and other
+products as `MatrixVectorOrder`, and fails with `InvalidArgument` on a
+16-bit product where the device has no such order.
+`GemmPolicy::row_invariant(&device)` is `MatrixInstructionOrder` where the
+device has a matrix instruction order and `MatrixVectorOrder` elsewhere. The
 kernel accepts arbitrary signed row, column and batch strides for every
 operand, accumulates F32, F16 and BF16 in `float` and F64 in `double`
 (hipBLASLt has no F64 GEMM, so F64 always uses it), folding each
@@ -1023,6 +1028,78 @@ instead of twice. Every product is a fused multiply-add in `float`
 (`double` for F64), without matrix cores, so it is several times slower
 than hipBLASLt on many rows.
 
+**Matrix instruction order.** `Device::matrix_order()` names the order of
+F16 and BF16 products on the device's matrix instruction, from an exact
+table of processors (`MatrixOrder::for_target`), not a family prefix:
+`gfx1201` with 32-lane wavefronts has `MatrixOrder::Gfx12Wmma16`; every
+other processor has none. Under `GemmPolicy::row_invariant` such a device
+keeps the matrix-vector order, so no model needs the instruction; an
+explicit `MatrixInstructionOrder` fails there. `gfx1200` has the same
+instruction but no recorded hashes, and `gfx1250`, `gfx1251` and `gfx1100`
+cannot compile it with ROCm 7.14 or 10.2. A processor joins a variant only
+when it reproduces that variant's recorded hashes (otherwise it needs a
+variant of its own) and when its kernels' launch shapes have been timed on
+it. A device with less shared memory per block than the kernels use
+(`MatrixOrder::SHARED_MEMORY_PER_BLOCK`, 40 KiB) has no matrix order either,
+so a model on it keeps the matrix-vector order rather than failing at a
+launch.
+
+For `C = alpha * A B + beta * C (+ bias)` with F16 or BF16 `A` (the
+activation rows, `m x k`) and `B` (the weight, `k x n`, stored as `[n, k]`
+by `linear`), every output `(r, j)` is:
+
+```text
+c = +0.0f                                       # one F32 accumulator
+for s in 0 .. ceil(k / 16):                     # ascending, in every kernel
+    a[t] = A[r][16s + t] if 16s + t < k else 0  # t = 0..15, in the dtype
+    b[t] = B[16s + t][j] if 16s + t < k else 0
+    c = v_wmma_f32_16x16x16_{bf16,f16}(a, b, c) # the instruction's own
+                                                # internal order and rounding
+v = alpha * c; if beta != 0: v = v + beta * C[r][j]; if bias: v = v + bias[j]
+C[r][j] = v rounded once to the dtype           # each step above in float
+```
+
+`A` is always the instruction's operand A and `B` operand B; there is no
+split of `k` and no merge of partial sums, and rows and columns past `m`
+and `n` are zero and never stored, so a single column is padded rather
+than transposed. `C[r][j]` depends on row `r` of `A` and column `j` of
+`B` only, so a row has the same bits however many rows, chunks or batch
+items share the product. On `gfx1201` a step whose operands are all zero
+leaves every accumulator the order produces unchanged (the accumulator
+starts at `+0`, the instruction returns no `-0`, and NaN results have one
+fixed pattern), so trailing all-zero steps are equivalent to the
+`ceil(k / 16)` steps above and no check can tell them apart. AMD does not
+specify the instruction's internal summation in a form a host can
+reproduce, so the bits are fixed per processor rather than
+host-reproducible. A reference kernel that executes the order step by
+step (one wavefront per 16x16 tile, element loads, one instruction per
+step) defines them; `examples/rocm_smoke.rs` runs it on zero-padded
+contiguous copies, compares the product's F32 accumulators with it bit
+for bit and records its hashes below. Compared with the matrix-vector
+order, the accumulator starts at `+0` instead of `-0`; with `k == 0` the
+result is `alpha * (+0)` and the epilogue.
+
+The kernels choose only which wavefront computes an output and how the
+operands reach its registers; none changes the steps or their order.
+Products of many rows run a tiled kernel that stages `k` through shared
+memory. Operands are read through their own signed row, column and batch
+strides. Under `MatrixInstructionOrder` an F16 or BF16 product may also
+write an F32 result (`array_matmul_into`, `Gemm::linear_into`), the
+accumulator form: `v` above stored without the rounding to the dtype. It
+exists on processors with a matrix instruction order only; other policies
+refuse an F32 result for 16-bit operands. `Gemm::linear_rows` does not
+take F16 and BF16 rows under `MatrixInstructionOrder`.
+
+The smoke example's recorded FNV-1a (64 bit) hashes of the F32
+accumulators (seeded operands; 1, 17 and 2,048 rows of two shapes, and 17
+rows with NaN, infinities, `-0`, values that overflow F32 and subnormal
+operands) are equal for the reference kernel and the product on these
+devices and SDKs:
+
+| order | processor | devices | ROCm |
+|---|---|---|---|
+| `Gfx12Wmma16` | `gfx1201` | 2 x Radeon AI PRO R9700 | 7.14, 10.2 |
+
 **Numerics.** Inputs are read in their dtype and accumulated in F32 (F64
 for the kernels' F64); the result `alpha * acc + beta * C + bias` is
 rounded once to the output dtype. The three implementations sum in
@@ -1086,9 +1163,16 @@ recorded events, retention until an aggregated completion, argument
 packing with a by-value struct and f16/bf16 scalars, and GEMM on arrays
 (plain and transposed views) for every GEMM dtype under `Auto`
 (hipBLASLt, and the matrix-vector kernel for the single-row shapes) and
-the fallback kernel against a host reference. With
+the fallback kernel against a host reference. On a device with a matrix
+instruction order it compares 16-bit products under
+`MatrixInstructionOrder` with the order's reference kernel (F32
+accumulators bit for bit at row counts that select different kernels and
+tiles, the 16-bit results against the reference rounded by a cast, NaN
+and infinity confined to their rows) and with the recorded hashes. With
 `--compile-only <arch>...` it compiles every shipped kernel and the smoke
-kernels without a device. It exits with 3 when no device is present.
+kernels without a device, and the matrix instruction kernels and the
+reference kernel for the processors of a matrix instruction order only.
+It exits with 3 when no device is present.
 `scripts/rocm-gpu-check.sh <rocm-prefix>` builds and runs it against one
 ROCm installation and prints a summary with the kernel version and device
 count. Each step is killed after `SAFEROCM_STEP_TIMEOUT` whole seconds
