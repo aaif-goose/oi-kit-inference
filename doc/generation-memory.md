@@ -815,8 +815,13 @@ covers its gathered input and a packed input padded to 256 elements.
 
 The selected logits contract distinguishes final-row projection from every-row
 projection, including capture and speculative verification requirements.
-Fused attention retains the configurable float32 score
-matrix fallback. Explicit input-score attention instead consumes its selected
+For fused attention, the default calibration uses a float32 score-matrix
+estimate when the backend supplies no scratch bound. A reported bound
+replaces that estimate for module attention, latent attention and aggregate
+geometry, even when the bound is smaller. The forecast charges the reported
+bytes per score and the fixed and per-channel storage for each partial
+reduction over a key partition. It then omits the uncalibrated fused
+attention warning. Explicit input-score attention consumes its selected
 native tile/retention facts directly, without adding a second whole-score-matrix
 fallback. A whole extra state payload covers cache replacement by default.
 Unknown scratch or retention remains unbounded. Mechanism coverage is shared
