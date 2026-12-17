@@ -158,6 +158,15 @@ def codec(lib, directory, request, weights):
     path = directory / "audio_tokenizer"
     config = lib.LiquidCodecConfig(**json.loads((path / "config.json").read_text()))
     config._attn_implementation = "eager"
+    if request["input"] == "codec-encode" and publisher_sources.LINUX_X86_64:
+        import pytorch_spectral
+
+        with pytorch_spectral.analysis(config.stft_n_fft):
+            return run_codec(lib, config, path, request, weights)
+    return run_codec(lib, config, path, request, weights)
+
+
+def run_codec(lib, config, path, request, weights):
     model = lib.LiquidCodecModel(config).float().eval()
     if weights is None:
         loaded(model, load_file(path / "model.safetensors"))

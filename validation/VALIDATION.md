@@ -73,7 +73,7 @@ The [catalog](generated_checkpoints/catalog.json) identifies each generated
 case, the pinned end-user publications that determine its layout and the
 required `reference_inputs`. CI generates weights locally. These results
 describe the generated artifacts. Released-payload acceptance uses separate
-fixtures and measurements. The [generated CPU results](generated-checkpoint-results.md)
+fixtures and measurements. The [generated results](generated-checkpoint-results.md)
 give measured coverage by family and storage format.
 
 ### Independent acceptance
@@ -136,9 +136,14 @@ towers, projections, hidden states and caches are computed separately.
   DFlash2 includes both acceptance and rejection probes. Candidate masks
   must agree exactly before a sparse vocabulary comparison can pass.
 - Transformers supplies the MTP layers and caches for the single-token
-  predictors other than DeepSeek V4. The DeepSeek publisher supplies its
-  V4 MTP and DSpark blocks, with dense eager attention and hyper-connections
-  from Transformers. Greedy drafting consumes the vocabulary scores. The
+  predictors other than DeepSeek V4. Qwen3.8-Flash-Next uses per-stream
+  hidden normalization and a zero-based cache for physical QSA compression
+  slots with the predictor's shifted rotary positions. The DeepSeek publisher
+  supplies its V4 MTP and DSpark blocks, with dense eager attention and
+  hyper-connections from Transformers. The pinned Transformers V4 indexer
+  uses its deterministic top-k option so tied keys keep their source order
+  across prefill and incremental execution. The DSpark Markov head consumes
+  the anchor followed by the actual sampled predecessors. The
   separate `confidence` input drives DeepSeek's auxiliary projection with
   eight pairs of hidden states and Markov embeddings. Inkling 2 uses the
   SGLang draft implementation co-authored by Thinking Machines and evaluates
@@ -170,7 +175,17 @@ towers, projections, hidden states and caches are computed separately.
   FP32 math implementation.
 - LFM3 Audio compares speech encoder and projection outputs, depth logits,
   feedback embeddings and decoded PCM with LiquidAI's implementation.
-  The compact artifact also includes the codec encoder. VoiceChat compares
+  The compact artifact also includes the codec encoder. Its phase
+  normalization amplifies differences in nearly silent frequency bins.
+  The reference uses PyTorch's non-MKL FP32 operator choices for this
+  analysis. On Linux x86-64 the CPU wheel selects MKL by default. A
+  [scoped CPU registration](generated_checkpoints/pytorch_spectral.py)
+  supplies the wheel's SLEEF cosine and the [pinned PocketFFT transform](https://github.com/pytorch/pytorch/blob/d0f2af8b66b20da4baa50644c0cd3f887a2eae2e/aten/src/ATen/native/mkl/SpectralOps.cpp#L276-L302)
+  for that request. PyTorch constructs the window and STFT frames.
+  LiquidAI runs the full encoder and code selection on the original PCM.
+  The reference checks the PyTorch revision, source digest, operator
+  arguments and execution of both kernels.
+- VoiceChat compares
   Nemotron-H vocabulary rows, NeMo speech features, RNNT and function logits,
   TTS states and decisions, and EAR decoder PCM. Both TTS runs use the same
   mixture draws and noise. They compare the logits before sampling and
@@ -328,7 +343,10 @@ generation on E2B, E4B, 26B-A4B and 31B, with PCM on E2B and E4B. The F16 files 
 store the patch input weights in F16. Published projection admission gets
 clipping and standardization from the tensor catalog when flags are absent.
 The audio tower reads its intermediate output width from its own projection
-matrix before projecting to the separate decoder width.
+matrix before projecting to the separate decoder width. The GGUF conversion
+stores the positive result of softplus for each attention scale. The reference
+checks positivity and restores the parameter expected by the publisher
+before applying the publisher's attention module.
 The five 12B unified GGUF cases load the official QAT, ggml-org and Unsloth
 projectors with BF16, Q8_0, F16 and F32 projection weights. They apply three
 learned LayerNorm stages to raw RGB patches and project zero-padded 640-sample
@@ -441,8 +459,13 @@ a generated compatible BF16 draft. The three oQ cases exercise their bundled
 draft layout.
 The four Unsloth GGUF DSpark companions run through external drafting against
 the generated GGUF target. The legacy layout shares the target vocabulary
-projection. Mainline reads its own Markov correction, per-layer context
-coefficients, position-specific mask rows, and anchor normalization gain.
+projection. Mainline stores the anchor's normalization gain, a normalized
+mixture for each context projection, repeated copies of one mask embedding
+and the Markov output folded with the unpadded target readout in FP64.
+The publisher adapter verifies the probability sums and mask copies.
+For the dynamic key and value convolutions, the GGUF adapter transposes
+the static taps and restores their time order. Tap zero in Transformers
+weights the current token.
 The NVFP4 GGUF case compares cached decoding with cached execution on a
 storage variant with the per-expert multipliers folded into dense weights.
 The ten current Unsloth Inkling-2 Mini GGUF cases sample the published tensor
@@ -466,7 +489,10 @@ inputs in BF16, F16, and Q8_0, with controlled and uninterrupted generation.
 Both Muse families use a still-image input policy for their GGUF projectors.
 The SafeTensors vision paths also accept video.
 The four MLX Muse Spark cases load fused text QKVG and vision QKV, recover
-the projection row order, and use stored residual coefficients. They exercise
+the projection row order, and use stored residual coefficients. The
+publisher adapter checks both coefficients against the bound residual gate
+on basis inputs. It rescales only the skip input to retain the separate
+rounding of the stored gain. The fixtures exercise
 BF16 and affine attention and the published affine and NVFP4 expert-bank
 combinations with image, video, and cached text generation.
 The Muse Glimmer BF16 SafeTensors case exercises its vision tower, adapter
@@ -613,6 +639,8 @@ The publisher checks the stored tables against the generated vocabulary and
 base-model token definitions. It reads the stored control codes and silence
 tokens for all 31 codebooks, including those in the split speech component.
 
+### Selecting cases
+
 [The dependency map](generated_checkpoints/dependencies.json) maps reviewed
 paths to case tags or explicitly selects the full catalog for shared changes.
 Each changed path contributes every matching exact and prefix rule. A case
@@ -650,6 +678,8 @@ Use `--full` with `--base` or `--previous` to check removals while running every
 case. Without a baseline the planner validates the current catalog and
 dependency map and skips the removal check.
 
+### Running the generated catalog
+
 Run from the root of the checkout. By default the planner and runner read the
 catalog and dependency map at HEAD. Select a PR scope with `--base origin/main`
 in place of `--full`. To include local edits in a full run, add `--worktree` to
@@ -672,8 +702,9 @@ python3 validation/generated_checkpoints/report.py "$scores/results/results.json
 test "$status" -eq 0
 ```
 
-CI uses Python 3.12. Setup downloads the pinned CPU packages and
-hash-checked publisher modules into the virtual environment. The reference
+CI uses Python 3.12. Linux x86-64 codec analysis requires AVX2, FMA and
+`clang++` with C++17 support. Setup downloads the pinned CPU packages and
+hash-checked publisher sources into the virtual environment. The reference
 checks package versions before model execution. Case execution uses local files. When running the
 example directly, set `OI_REFERENCE_PYTHON` to the environment's Python
 executable or activate the environment first.

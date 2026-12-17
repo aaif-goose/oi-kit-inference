@@ -136,7 +136,9 @@ def translate(reader, tensors, family):
             for axis in "kv":
                 value = get("attn_" + axis + "_conv")
                 if src + "attn_" + axis + "_conv_proj.weight" in tensors:
-                    attn(axis + "_proj.sconv.static_weight", value.T)
+                    # The converter stores dynamic base taps in chronological
+                    # order by channel. Transformers indexes backward from now.
+                    attn(axis + "_proj.sconv.static_weight", value.T.flip(0))
                     attn(axis + "_proj.sconv.weight_proj.weight", get("attn_" + axis + "_conv_proj"))
                 else:
                     attn(axis + "_proj.sconv.conv1d.weight", value[:, None])

@@ -5,6 +5,7 @@ import __future__
 import ast
 import hashlib
 import json
+import platform
 import sys
 import types
 from pathlib import Path
@@ -67,6 +68,15 @@ FILES = {
         "91708e18c67f1c0e8f6c19cfbe7cc9f59ff257c05d61bb30b407ae4c36354169",
     ),
 }
+
+# Non-MKL ATen fallback pinned by PyTorch d0f2af8b66b20da4baa50644c0cd3f887a2eae2e.
+LINUX_X86_64 = sys.platform == "linux" and platform.machine() == "x86_64"
+if LINUX_X86_64:
+    FILES["pocketfft_hdronly.h"] = (
+        "https://raw.githubusercontent.com/mreineck/pocketfft/"
+        "0fa0ef591e38c2758e3184c6c23e497b9f732ffa/pocketfft_hdronly.h",
+        "b15ca29cf47025e76c966d0c5a061e9b56e3e2b312cb05e993ee696f8d9812e5",
+    )
 
 # Thinking Machines' co-authored SGLang release for Inkling 2 Mini.
 SGLANG = "https://raw.githubusercontent.com/sgl-project/sglang/48177212585eeaabca4db7e434c00a9c8a7ae604/python/sglang/"

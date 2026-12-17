@@ -261,10 +261,74 @@ pub(super) fn mini_dspark_gguf(root: &Path, encoding: GgmlType, mainline: bool) 
     } else {
         "dspark-Inkling-2-Mini.gguf"
     });
-    write_schema_gguf(&draft, &metadata, &plan, |tensor| match tensor.encoding {
-        GgufTypeConstraint::Exact(dtype) => dtype,
-        _ => unreachable!("fixture physical type"),
-    })?;
+    let mut converted = BTreeMap::new();
+    if mainline {
+        // Mainline exports the target embedding norm, the post-softmax
+        // coefficients, identical copies of the mask, and a folded head.
+        let mut reader = source.materializer();
+        let mut read = |key| -> Result<Vec<f32>> {
+            let raw = reader.raw_tensor(key)?;
+            ensure!(raw.descriptor().ggml_type == GgmlType::Bf16);
+            Ok(raw
+                .data()
+                .chunks_exact(2)
+                .map(|pair| bf16::from_le_bytes([pair[0], pair[1]]).to_f32())
+                .collect())
+        };
+        let norm = read("token_embd_norm.weight")?;
+        let head = read("output.weight")?;
+        for (index, tensor) in plan.common_tensors.iter().enumerate() {
+            let name = tensor.key.as_str();
+            let generated = |shape: &[usize]| dense_values(name, shape, 64, index);
+            let values = match name {
+                "token_embd_norm.weight" => norm.clone(),
+                "mask_embd.weight" => generated(&[1, 64]).repeat(7),
+                "markov_w2.weight" | "markov_w2.bias" => {
+                    // The publisher folds hidden_out into the target's
+                    // unembedding in FP64, excluding padded vocabulary rows.
+                    let columns = tensor.shape.get(1).copied().unwrap_or(1);
+                    let basis = generated(&[64, columns]);
+                    let mut folded = Vec::with_capacity(63 * columns);
+                    for row in head.chunks_exact(64).take(63) {
+                        for column in 0..columns {
+                            let dot = row
+                                .iter()
+                                .zip(basis[column..].iter().step_by(columns))
+                                .map(|(&x, &y)| f64::from(x) * f64::from(y))
+                                .sum::<f64>();
+                            folded.push(dot as f32);
+                        }
+                    }
+                    folded
+                }
+                _ if name.ends_with("ctx_mix.weight") => {
+                    let mut logits = generated(&tensor.shape);
+                    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    for v in &mut logits {
+                        *v = (*v - max).exp();
+                    }
+                    let sum: f32 = logits.iter().sum();
+                    for v in &mut logits {
+                        *v /= sum;
+                    }
+                    logits
+                }
+                _ => continue,
+            };
+            converted.insert(name, values);
+        }
+    }
+    write_schema_gguf_with_values(
+        &draft,
+        None,
+        &metadata,
+        &plan,
+        |tensor| match tensor.encoding {
+            GgufTypeConstraint::Exact(dtype) => dtype,
+            _ => unreachable!("fixture physical type"),
+        },
+        |tensor| converted.get(tensor.key.as_str()).cloned(),
+    )?;
     compare_dspark(&target, &draft)
 }
 
