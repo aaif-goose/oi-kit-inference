@@ -159,7 +159,7 @@ impl VisionConfig {
                 mul(self.num_position_embeddings as u64, 4)?,
                 mul(patches, 16)?,
             )?
-        } else if self.mode == VisionMode::DeepStack {
+        } else {
             // Four-corner samples and ID/weight arrays for one frame per grid.
             let interpolation = mul(spatial_patches, 64)?;
             if patches == spatial_patches {
@@ -168,8 +168,6 @@ impl VisionConfig {
                 // Compact spatial grids and the gather expanding frame positions.
                 add(interpolation, add(mul(grid_count, 12)?, mul(patches, 4)?)?)?
             }
-        } else {
-            mul(patches, 4)?
         };
         // Both schedules retain the merge-group order. Only windowed execution
         // constructs an inverse and separate chunk lengths. Totals span phases.

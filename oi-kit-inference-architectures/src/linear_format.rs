@@ -100,6 +100,16 @@ pub(crate) fn fp32_block_arithmetic(
     }
 }
 
+/// Select arithmetic from the newly projected storage, including when a
+/// previously block-scaled slot is selected for ordinary dense execution.
+pub(crate) fn fp32_block_format(format: LinearFormatSpec) -> Result<LinearFormatSpec, Error> {
+    let arithmetic = fp32_block_arithmetic(
+        format.encoding(),
+        oi_kit_inference_nn::LinearArithmetic::Native,
+    );
+    format.with_arithmetic(arithmetic)
+}
+
 /// Projects ordinary matrix storage while preserving retained operator arithmetic.
 pub(crate) fn project_matrix_format(
     weight: &ParameterSpec,

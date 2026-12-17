@@ -1074,7 +1074,9 @@ fn gguf_rope_scaling(
                     &format!("{architecture}.rope.scaling.original_context_length"),
                 )? as f32),
             ),
-            ("truncate".into(), RopeValue::Bool(false)),
+            // The converted Qwen3 YaRN config omits truncate. The publisher
+            // rounds the two correction bounds outwards in that case.
+            ("truncate".into(), RopeValue::Bool(true)),
         ]))),
         other => Err(invalid(format!(
             "unsupported Qwen GGUF RoPE scaling {other:?}"

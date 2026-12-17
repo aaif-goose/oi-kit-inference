@@ -2940,7 +2940,7 @@ impl EligibleConfig<'_> {
         &self,
         topology: oi_kit_inference_core::ParallelRankTopology,
     ) -> Result<oi_kit_inference_runtime::BoundaryWireSchema, String> {
-        use oi_kit_inference_runtime::{ArchitectureBoundary, BoundaryTensorDimension as Dim};
+        use oi_kit_inference_runtime::ArchitectureBoundary;
 
         let standard = |hidden| {
             oi_kit_inference_runtime::NoAuxiliaryBoundarySchema::new(hidden)
@@ -3039,25 +3039,10 @@ impl EligibleConfig<'_> {
                     .map_err(|error| error.to_string())
             }
             Self::QwenCompositeHybrid(args) => {
-                let deepstack = args
-                    .vision
-                    .as_ref()
-                    .ok_or_else(|| "conditional Qwen composite omitted vision geometry".to_owned())?
-                    .deepstack_layer_count();
-                oi_kit_inference_runtime::BoundaryWireSchema::new(
-                    "qwen_conditional.decoder",
-                    oi_kit_inference_runtime::BoundaryTensorSpec::primary_activation(
-                        args.text.hidden_size,
-                    ),
-                    (0..deepstack).map(|index| {
-                        oi_kit_inference_runtime::BoundaryTensorSpec::new(
-                            format!("deepstack.{index}"),
-                            [Dim::Batch, Dim::Sequence, Dim::Fixed(args.text.hidden_size)],
-                            oi_kit_inference_core::communication::BoundaryTensorDtype::Activation,
-                        )
-                    }),
-                )
-                .map_err(|error| error.to_string())
+                crate::qwen::hybrid::ConditionalPipelineBoundarySchema::for_config(args)
+                    .map_err(|error| error.to_string())?
+                    .wire_schema()
+                    .map_err(|error| error.to_string())
             }
         }
     }

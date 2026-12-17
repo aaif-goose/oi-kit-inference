@@ -60,7 +60,6 @@ pub enum GgufMediaProjectorConfig {
 #[derive(Debug, Clone)]
 pub struct GgufMediaProjectorPlan {
     model: GgufMediaProjectorConfig,
-    qwen_text: Option<std::sync::Arc<crate::qwen::Declaration>>,
     qwen_vision: Option<std::sync::Arc<crate::qwen::vision::Declaration>>,
     checkpoint: GgufCheckpointPlan,
     primary_tensor_mapping: Vec<oi_kit_inference_gguf::TranslatedTensorLayout>,
@@ -80,11 +79,7 @@ impl GgufMediaProjectorPlan {
     ) -> Option<&std::sync::Arc<crate::qwen::vision::Declaration>> {
         self.qwen_vision.as_ref()
     }
-    pub(crate) fn qwen_text_declaration(
-        &self,
-    ) -> Option<&std::sync::Arc<crate::qwen::Declaration>> {
-        self.qwen_text.as_ref()
-    }
+
     pub(crate) fn replace_muse_execution_config(&mut self, config: crate::muse::DecoderConfig) {
         match &mut self.model {
             GgufMediaProjectorConfig::Muse(current) => *current = config,
@@ -250,7 +245,6 @@ pub(crate) fn resolve_lfm3_vl_projector(
             .translated_outputs(str::to_owned)
             .map_err(|error| error.to_string())?,
         checkpoint,
-        qwen_text: None,
         qwen_vision: None,
         model: GgufMediaProjectorConfig::Lfm3Vl {
             declaration: std::sync::Arc::new(declaration),
@@ -272,7 +266,6 @@ pub(crate) fn resolve_media_projector(
         )
         .map_err(|error| error.to_string())?;
         return Ok(GgufMediaProjectorPlan {
-            qwen_text: None,
             qwen_vision: None,
             checkpoint: vision.checkpoint().clone(),
             primary_tensor_mapping: text.mapping().to_vec(),
@@ -427,21 +420,8 @@ pub(crate) fn resolve_media_projector(
     } else {
         canonical_projector_mapping(projector, &model)?
     };
-    let qwen_text = match &model {
-        GgufMediaProjectorConfig::Qwen3Vl(args) => {
-            Some(crate::qwen::Declaration::new(args.text.clone()))
-        }
-        GgufMediaProjectorConfig::Qwen3VlPending(args) => {
-            Some(crate::qwen::Declaration::new(args.text.clone()))
-        }
-        _ => None,
-    }
-    .transpose()
-    .map_err(|e| e.to_string())?
-    .map(std::sync::Arc::new);
     Ok(GgufMediaProjectorPlan {
         model,
-        qwen_text,
         qwen_vision,
         checkpoint,
         primary_tensor_mapping,

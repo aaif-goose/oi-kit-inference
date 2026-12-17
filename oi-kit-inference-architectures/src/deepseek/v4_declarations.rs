@@ -57,8 +57,10 @@ impl Parameters {
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
+        let mut statics = super::v4::declare_text_static_spec(args).construction_specs()?;
+        statics.set_f32_lookup();
         let p = Self {
-            statics: super::v4::declare_text_static_spec(args).construction_specs()?,
+            statics,
             head: v4_specs::declare_hyper_head_spec(args, "hc_head")?,
             dspark: args
                 .dspark
@@ -68,9 +70,7 @@ impl Parameters {
             blocks,
             target_count,
         };
-        oi_kit_inference_nn::validate_logical_parameter_topology(&p.logical_parameters()?)
-            .map_err(Error::from)?;
-        Ok(p)
+        p.into_formats(args)
     }
     pub fn block(&self, root: &str) -> Result<&Block, Error> {
         self.blocks
@@ -112,13 +112,18 @@ impl Parameters {
         p
     }
     pub fn with_formats(&self, args: &V4Args) -> Result<Self, Error> {
-        let mut p = self.clone();
+        self.clone().into_formats(args)
+    }
+
+    fn into_formats(self, args: &V4Args) -> Result<Self, Error> {
+        let mut p = self;
+        use crate::linear_format::fp32_block_format;
         let project = |s: &mut LinearSpec| -> Result<(), Error> {
-            s.format = crate::linear_format::project_matrix_format(
+            s.format = fp32_block_format(crate::linear_format::project_matrix_format(
                 &s.weight,
                 &s.format,
                 args.linear_format_for(s.weight.id.as_str()),
-            )?;
+            )?)?;
             Ok(())
         };
         let embedding = |s: &mut EmbeddingSpec| -> Result<(), Error> {
@@ -183,7 +188,11 @@ impl Parameters {
             r.parameters.experts = crate::linear_format::project_packed_gated_formats(
                 &r.parameters.experts,
                 |name| args.linear_format_for(name),
-            )?;
+            )?
+            .map_projections(|p| {
+                p.clone()
+                    .with_format(fp32_block_format(p.format().clone())?)
+            })?;
             for s in [&mut r.shared.gate, &mut r.shared.up, &mut r.shared.down] {
                 project(s)?;
             }

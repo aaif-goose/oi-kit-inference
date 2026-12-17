@@ -1820,11 +1820,13 @@ and capture accounting remain cumulative. Additional encoding and family accepta
 `doc/component-analysis.md`.
 
 
-Internal speculative activation plans use schema 3. The admitted scope binds
-phase applicability: `PredictionContext` runs only during prediction prefill and
-replay, `FusedProposal` only during fused proposal execution, and sequential
-`Prediction { depth }` only during its own proposal depth or prediction
-prefill/replay. A predictor that drafts more steps than it declares units
+Internal speculative activation plans use schema 4. The admitted scope binds
+each point to its physical invocation. `PredictionContext` runs during
+prediction prefill and replay. `FusedProposal` runs once per proposal block.
+`FusedReadout { row }` records each invocation of the DeepSeek V4 DSpark
+Markov head after the anchor or preceding sampled token is known.
+Sequential `Prediction { depth }` applies to its own proposal depth and
+prediction prefill or replay. A predictor that drafts more steps than it declares units
 (Qwen4's one-layer head drafts up to three) reuses its units; the prediction
 executor names the unit each step invokes, and the step runs and is observed as
 that unit's proposal depth, so the unit's captures and edits apply at every

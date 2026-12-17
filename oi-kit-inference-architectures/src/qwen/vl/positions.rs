@@ -190,7 +190,7 @@ pub fn mrope_spec(
 ) -> Result<MultiAxisRotarySpec, Error> {
     if head_dim <= 0
         || head_dim % 2 != 0
-        || sections.iter().any(|section| *section <= 0)
+        || sections.iter().any(|section| *section < 0)
         || sections
             .iter()
             .map(|section| i64::from(*section))

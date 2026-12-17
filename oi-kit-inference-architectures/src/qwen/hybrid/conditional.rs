@@ -18,7 +18,7 @@ use oi_kit_inference_runtime::{ComponentEquations as _, ParallelComponentKernel 
 use crate::decoder::{DecoderStaticResources, PartitionStaticModules};
 use crate::qwen::ingress::{prepare_input, prepared_semantic_tokens, ProjectedTokenPolicy};
 use crate::qwen::vision::{VisionBlock, VisionInput, VisionMode, VisionState, VisionStatic};
-use crate::qwen::vl::InputPart;
+use crate::qwen::vl::{multimodal_position_ids, position_ids_tensor, InputPart, PositionPart};
 use crate::{composite_execution::PreparedCompositeInput, media_plan::QwenInputPartPlan};
 
 use super::{Block, ConditionalLocalGeometry, ForwardMode, ParsedHybridConfig, PredictionUnit};
@@ -372,8 +372,9 @@ where
                     .as_ref()
                     .ok_or_else(|| "conditional Qwen continuation has no vision config".to_owned())?
                     .hidden_size;
+                // Vision layers operate on a flat patch sequence across media items.
                 Ok(Some(CompositeContinuationGeometry::Uniform(vec![
-                    1, patches, width,
+                    patches, width,
                 ])))
             })()?
         } else {
@@ -500,9 +501,17 @@ where
         groups: &[crate::composite_execution::CompositeGroupInvocation],
         continuation: Option<(i32, i32)>,
     ) -> Result<Option<oi_kit_inference_runtime::ResolvedBoundaryWireSchema>, Self::Error> {
-        let vision_edge = source_group == 0 && matches!(destination_group, 0 | 1);
-        let decoder_continuation = source_group == 1 && destination_group == 1;
-        if !vision_edge && !decoder_continuation {
+        if source_group == 1 && destination_group == 1 {
+            let schema = oi_kit_inference_runtime::ArchitectureBoundary::wire_schema(
+                &self.pipeline_boundary_schema(),
+            )
+            .map_err(Error::invalid_input_source)?;
+            return schema
+                .resolve(batch, source_sequence)
+                .map(Some)
+                .map_err(Error::invalid_input_source);
+        }
+        if source_group != 0 || !matches!(destination_group, 0 | 1) {
             return Ok(None);
         }
         use oi_kit_inference_core::communication::BoundaryTensorDtype as Dtype;
@@ -533,8 +542,6 @@ where
         let schema = oi_kit_inference_runtime::BoundaryWireSchema::new(
             if vision_continuation {
                 "qwen_conditional.vision_continuation"
-            } else if decoder_continuation {
-                "qwen_conditional.decoder"
             } else {
                 "qwen_conditional.vision_to_decoder"
             },
@@ -567,12 +574,8 @@ where
             .ok_or_else(|| {
                 Error::backend("conditional Qwen boundary has no vision sequence geometry")
             })?;
-        // Vision edges carry compact media features. Decoder continuations
-        // carry contributions expanded to the declared decoder extent; receiving
-        // owners do not need the original visual mask or input embeddings.
-        let deepstack_sequence = if decoder_continuation {
-            source_sequence
-        } else if vision_sequence > 0 {
+        // Vision edges carry compact media features.
+        let deepstack_sequence = if vision_sequence > 0 {
             vision_sequence
         } else {
             source_sequence
@@ -662,6 +665,8 @@ where
                 values.collect(),
             )
             .map_err(|error| Error::backend(error.to_string()))?;
+            forward.positions = Some(boundary.positions);
+            forward.rotary = None;
             forward.deepstack = boundary.deepstack;
             return Ok(Some(hidden));
         }
@@ -698,6 +703,8 @@ where
 
 /// Request-local conditional execution values.
 pub struct ConditionalForwardContext<T> {
+    positions: Option<T>,
+    rotary: Option<(T, T)>,
     tokens: T,
     embedded: T,
     mask: Option<T>,
@@ -711,8 +718,115 @@ pub struct ConditionalForwardContext<T> {
     target_hidden: Option<T>,
 }
 
+impl<T: Tensor> ConditionalForwardContext<T> {
+    fn attention_inputs(
+        &mut self,
+        text: &super::HybridConfig,
+        context: &T::Context,
+    ) -> Result<
+        (
+            Option<&T>,
+            Option<oi_kit_inference_nn::RotaryPosition<'_, T>>,
+        ),
+        Error,
+    > {
+        if self.rotary.is_none() {
+            let positions = self
+                .positions
+                .as_ref()
+                .ok_or_else(|| Error::backend("conditional Qwen target has no position IDs"))?;
+            let spec = text
+                .media_rotary
+                .as_ref()
+                .ok_or_else(|| Error::backend("missing conditional Qwen rotary policy"))?;
+            self.rotary = Some(
+                oi_kit_inference_nn::multimodal::multi_axis_rotary_embeddings(
+                    positions, spec, context,
+                )?,
+            );
+        }
+        let (cosine, sine) = self
+            .rotary
+            .as_ref()
+            .expect("prepared decoder rotary positions");
+        Ok((
+            self.mask.as_ref(),
+            Some(oi_kit_inference_nn::RotaryPosition::Embeddings { cosine, sine }),
+        ))
+    }
+}
+
+fn decoder_positions<T: Tensor>(
+    parts: &[InputPart<'_, T>],
+    merge: i32,
+    offset: i32,
+    context: &T::Context,
+) -> Result<(T, i32), Error> {
+    let mut length = 0i32;
+    let mut parts_by_axis = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (tokens, source) = match part {
+            InputPart::Text(tokens) | InputPart::Projected { tokens, .. } => {
+                (tokens, PositionPart::Text(tokens.dim(1)))
+            }
+            InputPart::Image { tokens, grid } | InputPart::Video { tokens, grid } => {
+                (tokens, PositionPart::Media(grid))
+            }
+        };
+        length = length
+            .checked_add(tokens.dim(1))
+            .ok_or_else(|| Error::backend("conditional Qwen sequence overflow"))?;
+        parts_by_axis.push(source);
+    }
+    let (mut positions, delta) =
+        multimodal_position_ids(&parts_by_axis, merge, length).map_err(Error::backend)?;
+    for item in positions.iter_mut().flatten() {
+        *item = item
+            .checked_add(offset)
+            .ok_or_else(|| Error::backend("conditional Qwen position overflow"))?;
+    }
+    Ok((position_ids_tensor::<T>(&positions, context)?, delta))
+}
+
+// The first text state owns the offset. Downstream decoder stages receive
+// the resolved position IDs together with the corresponding activation.
+fn continue_positions<B: GroupedNeuralBackend, S>(
+    state: &mut S,
+    positions: &mut B::Tensor,
+    offset: i32,
+    delta: i32,
+    context: &<B::Tensor as Tensor>::Context,
+) -> Result<(), Error>
+where
+    S: LayerRuntimeState<B>,
+    S::LayerState: RuntimeStateComponents<B>,
+{
+    use oi_kit_inference_core::cache::StateTensorRole;
+    if state.layout().layer(0).is_some_and(|p| {
+        p.fixed_state()
+            .iter()
+            .any(|t| t.role == StateTensorRole::PositionDelta)
+    }) {
+        let stored = state
+            .layer(0)
+            .map_err(Error::backend)?
+            .fixed_component(StateTensorRole::PositionDelta)
+            .map_err(Error::backend)?;
+        if offset == 0 {
+            *stored = Some(B::Tensor::full_i32(delta, &[1], context)?);
+        } else {
+            let delta = stored
+                .as_ref()
+                .ok_or_else(|| Error::backend("conditional Qwen cache lost its position delta"))?;
+            *positions = positions.add(delta, context)?;
+        }
+    }
+    Ok(())
+}
+
 /// Request state transported while placed owners execute conditional vision.
 pub struct ConditionalPipelineVisionState<T> {
+    positions: T,
     /// Current shared-vision activation, or a decoder-width placeholder for text-only input.
     pub hidden: T,
     parts: Vec<PreparedPart<T>>,
@@ -724,6 +838,8 @@ pub struct ConditionalPipelineVisionState<T> {
 
 /// Decoder-facing conditional values after the placed vision group completes.
 pub struct ConditionalPipelinePrepared<T> {
+    /// Interleaved time, height and width position IDs shaped [sequence, 3].
+    pub positions: T,
     /// Assembled decoder-width activation.
     pub hidden: T,
     /// Optional explicit or causal decoder mask.
@@ -738,6 +854,8 @@ impl<T: Clone> ConditionalPipelinePrepared<T> {
         LayeredForwardState {
             hidden: self.hidden.clone(),
             context: ConditionalForwardContext {
+                positions: Some(self.positions),
+                rotary: None,
                 tokens: self.hidden.clone(),
                 embedded: self.hidden,
                 mask: self.mask,
@@ -760,6 +878,10 @@ impl<T: Clone> ConditionalPipelinePrepared<T> {
         (
             forward.hidden,
             ConditionalPipelineBoundary {
+                positions: forward
+                    .context
+                    .positions
+                    .expect("conditional target position IDs"),
                 deepstack: forward.context.deepstack,
             },
         )
@@ -810,15 +932,19 @@ impl oi_kit_inference_runtime::ArchitectureBoundary for ConditionalPipelineBound
     fn auxiliary_tensor_specs(&self) -> Vec<oi_kit_inference_runtime::BoundaryTensorSpec> {
         use oi_kit_inference_core::communication::BoundaryTensorDtype as Dtype;
         use oi_kit_inference_runtime::BoundaryTensorDimension as Dim;
-        (0..self.deepstack_count)
-            .map(|index| {
-                oi_kit_inference_runtime::BoundaryTensorSpec::new(
-                    format!("deepstack.{index}"),
-                    [Dim::Batch, Dim::Sequence, Dim::Fixed(self.hidden_size)],
-                    Dtype::Activation,
-                )
-            })
-            .collect()
+        std::iter::once(oi_kit_inference_runtime::BoundaryTensorSpec::new(
+            "position_ids",
+            [Dim::Sequence, Dim::Fixed(3)],
+            Dtype::Int32,
+        ))
+        .chain((0..self.deepstack_count).map(|index| {
+            oi_kit_inference_runtime::BoundaryTensorSpec::new(
+                format!("deepstack.{index}"),
+                [Dim::Batch, Dim::Sequence, Dim::Fixed(self.hidden_size)],
+                Dtype::Activation,
+            )
+        }))
+        .collect()
     }
 
     fn decode<T>(
@@ -826,7 +952,11 @@ impl oi_kit_inference_runtime::ArchitectureBoundary for ConditionalPipelineBound
         tensors: Vec<T>,
     ) -> Result<Self::Boundary<T>, oi_kit_inference_runtime::ArchitectureBoundaryError> {
         oi_kit_inference_runtime::validate_boundary_tensor_count(self, &tensors)?;
-        Ok(ConditionalPipelineBoundary { deepstack: tensors })
+        let mut tensors = tensors.into_iter();
+        Ok(ConditionalPipelineBoundary {
+            positions: tensors.next().expect("validated position IDs"),
+            deepstack: tensors.collect(),
+        })
     }
 
     /// Encodes typed conditional decoder context after validating cardinality.
@@ -841,27 +971,35 @@ impl oi_kit_inference_runtime::ArchitectureBoundary for ConditionalPipelineBound
             return Err(
                 oi_kit_inference_runtime::ArchitectureBoundaryError::TensorCount {
                     boundary: "qwen_conditional.decoder",
-                    expected: self.deepstack_count,
-                    actual: boundary.deepstack.len(),
+                    expected: 1 + self.deepstack_count,
+                    actual: 1 + boundary.deepstack.len(),
                 },
             );
         }
-        boundary
-            .deepstack
-            .into_iter()
-            .enumerate()
-            .map(|(index, tensor)| {
-                oi_kit_inference_runtime::ArchitectureBoundaryValue::new(
-                    format!("deepstack.{index}"),
-                    tensor,
-                )
-            })
-            .collect()
+        std::iter::once(oi_kit_inference_runtime::ArchitectureBoundaryValue::new(
+            "position_ids",
+            boundary.positions,
+        ))
+        .chain(
+            boundary
+                .deepstack
+                .into_iter()
+                .enumerate()
+                .map(|(index, tensor)| {
+                    oi_kit_inference_runtime::ArchitectureBoundaryValue::new(
+                        format!("deepstack.{index}"),
+                        tensor,
+                    )
+                }),
+        )
+        .collect()
     }
 }
 
 /// Typed immutable decoder context transported between conditional partitions.
 pub struct ConditionalPipelineBoundary<T> {
+    /// Interleaved time, height and width position IDs shaped [sequence, 3].
+    pub positions: T,
     /// Per-layer DeepStack additions.
     pub deepstack: Vec<T>,
 }
@@ -872,6 +1010,7 @@ impl<T> ConditionalPipelineBoundary<T> {
         (
             prepared.hidden,
             Self {
+                positions: prepared.positions,
                 deepstack: prepared.deepstack,
             },
         )
@@ -882,6 +1021,7 @@ impl<T> ConditionalPipelineBoundary<T> {
         ConditionalPipelinePrepared {
             hidden,
             mask: None,
+            positions: self.positions,
             deepstack: self.deepstack,
         }
     }
@@ -1012,6 +1152,10 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend>
         _address: oi_kit_inference_runtime::ExecutionUnitAddress,
     ) -> Self::RetainedContextValues<'a> {
         let mut values = vec![&forward.tokens, &forward.embedded];
+        values.extend(forward.positions.iter());
+        if let Some((cosine, sine)) = &forward.rotary {
+            values.extend([cosine, sine]);
+        }
         for part in &forward.parts {
             match part {
                 PreparedPart::Text {
@@ -1190,14 +1334,8 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
         )
     }
 
-    pub(crate) fn project_prediction_instrumented(
-        &mut self,
-        hidden: &B::Tensor,
-        parallel: Option<&B::ParallelContext>,
-        context: &<B::Tensor as Tensor>::Context,
-        instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
-    ) -> Result<B::Tensor, Error> {
-        self.finish_readout(hidden, false, parallel, context, instrumentation)
+    pub(crate) fn prediction_readout(&mut self) -> crate::decoder::DecoderResourcesMut<'_, B> {
+        self.static_modules.text.decoder_resources_mut()
     }
 
     /// Projects an already-normalized prediction hidden value through the selected TP head.
@@ -1611,6 +1749,8 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
                 Ok(LayeredForwardState {
                     hidden: hidden.clone(),
                     context: ConditionalForwardContext {
+                        positions: None,
+                        rotary: None,
                         tokens: tokens.clone(),
                         embedded,
                         mask,
@@ -1643,6 +1783,17 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
                         "conditional Qwen3.5 media cannot append to populated state",
                     ));
                 }
+                let (mut positions, delta) = decoder_positions::<B::Tensor>(
+                    parts,
+                    self.parsed
+                        .vision
+                        .as_ref()
+                        .expect("validated vision")
+                        .spatial_merge_size,
+                    offset,
+                    context,
+                )?;
+                continue_positions::<B, S>(state, &mut positions, offset, delta, context)?;
                 let (vision_initial, vision_state) = match pixels {
                     Some(pixels) => {
                         let (hidden, state) =
@@ -1703,6 +1854,8 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
                 Ok(LayeredForwardState {
                     hidden,
                     context: ConditionalForwardContext {
+                        positions: Some(positions),
+                        rotary: None,
                         tokens: tokens.unwrap_or_else(|| hidden_token_placeholder(&prepared)),
                         embedded,
                         mask: decoder_mask,
@@ -1968,6 +2121,16 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
         parallel: Option<&B::ParallelContext>,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<ConditionalPipelineVisionState<B::Tensor>, Error> {
+        let (positions, _) = decoder_positions::<B::Tensor>(
+            parts,
+            self.parsed
+                .vision
+                .as_ref()
+                .expect("validated vision")
+                .spatial_merge_size,
+            offset,
+            context,
+        )?;
         let (parts, grids) = self.prepare_parts(parts, parallel, context)?;
         let has_media = !grids.is_empty();
         if has_media != pixels.is_some() {
@@ -2004,6 +2167,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
             None => assembled?.embeddings,
         };
         Ok(ConditionalPipelineVisionState {
+            positions,
             hidden,
             parts,
             mask,
@@ -2022,7 +2186,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
     pub fn pipeline_retained_values(
         state: &ConditionalPipelineVisionState<B::Tensor>,
     ) -> Vec<B::Tensor> {
-        let mut values = vec![state.hidden.clone()];
+        let mut values = vec![state.hidden.clone(), state.positions.clone()];
         values.extend(state.mask.iter().cloned());
         for part in &state.parts {
             match part {
@@ -2054,6 +2218,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
         }
         let mut values = values.into_iter();
         state.hidden = values.next().expect("validated hidden");
+        state.positions = values.next().expect("validated positions");
         if state.mask.is_some() {
             state.mask = Some(values.next().expect("validated mask"));
         }
@@ -2198,6 +2363,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
         };
         Ok(ConditionalPipelinePrepared {
             hidden: assembled.embeddings,
+            positions: state.positions,
             mask: state.mask,
             deepstack,
         })
@@ -2255,13 +2421,17 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
     {
         let state_index = self.state_index(group, index)?;
         let output = match unit {
-            ConditionalUnit::Target(block) if group == 1 => block.forward_with_provider(
-                hidden,
-                forward.mask.as_ref(),
-                state.layer(state_index).map_err(Error::backend)?,
-                context,
-                provider,
-            )?,
+            ConditionalUnit::Target(block) if group == 1 => {
+                let (mask, rotary) = forward.attention_inputs(&self.parsed.text, context)?;
+                block.forward_with_provider_positioned(
+                    hidden,
+                    mask,
+                    rotary,
+                    state.layer(state_index).map_err(Error::backend)?,
+                    context,
+                    provider,
+                )?
+            }
             ConditionalUnit::Prediction(unit) if group >= 2 => unit.forward_with_provider(
                 self.static_modules
                     .prediction
@@ -2346,14 +2516,18 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
     {
         let state_index = self.state_index(group, index)?;
         let output = match unit {
-            ConditionalUnit::Target(block) if group == 1 => block.forward_parallel(
-                hidden,
-                forward.mask.as_ref(),
-                state.layer(state_index).map_err(Error::backend)?,
-                parallel,
-                context,
-                provider,
-            )?,
+            ConditionalUnit::Target(block) if group == 1 => {
+                let (mask, rotary) = forward.attention_inputs(&self.parsed.text, context)?;
+                block.forward_parallel_positioned(
+                    hidden,
+                    mask,
+                    rotary,
+                    state.layer(state_index).map_err(Error::backend)?,
+                    parallel,
+                    context,
+                    provider,
+                )?
+            }
             ConditionalUnit::Prediction(unit) if group >= 2 => unit.forward_parallel(
                 self.static_modules
                     .prediction
@@ -2553,7 +2727,20 @@ where
             }
         }
         if group == 1 || matches!(forward.mode, ForwardMode::Draft(depth) if group == depth + 2) {
-            forward.target_hidden = Some(hidden.clone());
+            forward.target_hidden = Some(
+                if group == 1
+                    && self.prediction_steps > 0
+                    && self.static_modules.text.norm.is_some()
+                {
+                    super::model::prediction_input::<B>(
+                        &mut self.static_modules.text,
+                        hidden,
+                        context,
+                    )?
+                } else {
+                    hidden.clone()
+                },
+            );
         }
         Ok(hidden.clone())
     }
@@ -2728,7 +2915,20 @@ where
             }
         }
         if group == 1 || matches!(forward.mode, ForwardMode::Draft(depth) if group == depth + 2) {
-            forward.target_hidden = Some(hidden.clone());
+            forward.target_hidden = Some(
+                if group == 1
+                    && self.prediction_steps > 0
+                    && self.static_modules.text.norm.is_some()
+                {
+                    super::model::prediction_input::<B>(
+                        &mut self.static_modules.text,
+                        hidden,
+                        context,
+                    )?
+                } else {
+                    hidden.clone()
+                },
+            );
         }
         Ok(hidden.clone())
     }
@@ -2834,7 +3034,7 @@ where
             }
         };
         let offset = state.layer(0).map_err(Error::backend)?.position();
-        self.begin_routed_target_partition(
+        let mut forward = self.begin_routed_target_partition(
             input,
             mask,
             batch,
@@ -2842,7 +3042,21 @@ where
             offset,
             selected.parallel,
             selected.native,
-        )
+        )?;
+        if selected.first_state_ordinal == 0 {
+            continue_positions::<B, S>(
+                state,
+                forward
+                    .context
+                    .positions
+                    .as_mut()
+                    .expect("conditional target positions"),
+                offset,
+                0,
+                selected.native,
+            )?;
+        }
+        Ok(forward)
     }
 
     fn enter_partition_group(
@@ -2884,6 +3098,13 @@ where
             Ok(LayeredPartitionOutput::Boundary {
                 hidden: hidden.clone(),
                 auxiliary: ConditionalPipelineBoundary {
+                    positions: forward
+                        .positions
+                        .as_ref()
+                        .ok_or_else(|| {
+                            Error::backend("missing conditional Qwen decoder positions")
+                        })?
+                        .clone(),
                     deepstack: forward
                         .deepstack
                         .iter()

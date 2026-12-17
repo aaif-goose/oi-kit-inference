@@ -396,32 +396,15 @@ impl ConditionalPartitionLocalFoundation {
             ));
         }
         let boundary = partition.boundary_schema();
-        let expected_auxiliary = (0..geometry.deepstack_layers.len())
-            .map(|index| {
-                oi_kit_inference_runtime::BoundaryTensorSpec::new(
-                    format!("deepstack.{index}"),
-                    [
-                        oi_kit_inference_runtime::BoundaryTensorDimension::Batch,
-                        oi_kit_inference_runtime::BoundaryTensorDimension::Sequence,
-                        oi_kit_inference_runtime::BoundaryTensorDimension::Fixed(
-                            parsed.text.hidden_size,
-                        ),
-                    ],
-                    oi_kit_inference_core::communication::BoundaryTensorDtype::Activation,
-                )
-            })
-            .collect::<Vec<_>>();
+        let expected = super::ConditionalPipelineBoundarySchema::for_config(parsed)
+            .map_err(|e| invalid(e.to_string()))?;
         if boundary.deepstack_count() != geometry.deepstack_layers.len()
-            || oi_kit_inference_runtime::ArchitectureBoundary::primary_tensor_spec(boundary)
-                != oi_kit_inference_runtime::BoundaryTensorSpec::primary_activation(
-                    parsed.text.hidden_size,
-                )
-            || oi_kit_inference_runtime::ArchitectureBoundary::auxiliary_tensor_specs(boundary)
-                != expected_auxiliary
+            || oi_kit_inference_runtime::ArchitectureBoundary::wire_schema(boundary)
+                .map_err(|e| invalid(e.to_string()))?
+                != oi_kit_inference_runtime::ArchitectureBoundary::wire_schema(&expected)
+                    .map_err(|e| invalid(e.to_string()))?
         {
-            return Err(invalid(
-                "conditional Qwen partition boundary differs from DeepStack geometry",
-            ));
+            return Err(invalid("conditional Qwen partition boundary differs from the declared positions or DeepStack geometry"));
         }
         let parameter_targets = partition
             .parameter_bindings()

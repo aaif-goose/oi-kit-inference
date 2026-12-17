@@ -8,13 +8,9 @@ pub(in crate::discovery) fn declare(g: &mut Builder, args: &crate::inkling::Mode
     let backbone = &args.text_config;
     let vocabulary = backbone.unpadded_vocab_size.unwrap_or(backbone.vocab_size) as usize;
     let prediction = args.prediction();
-    let source_norm_spec = &args.pinned().embedding_norm;
     let statics = &args.pinned().ordinary;
     let embedding_weight = statics.embedding_spec().weight.id.to_string();
     let readout_weight = statics.output_projection_spec().weight.id.to_string();
-    let source_gain = super::super::declared_normalization(source_norm_spec)
-        .gain
-        .expect("declared embedding normalization");
     let chain_prefix = prediction.chain_norm.as_ref().map(|spec| {
         super::super::declared_normalization(spec)
             .gain
@@ -51,9 +47,7 @@ pub(in crate::discovery) fn declare(g: &mut Builder, args: &crate::inkling::Mode
         let block = format!("{root}.decoder");
         let block_path = format!("{path}.transformer_block");
         let embedding = format!("{root}.embedding");
-        let source_norm = format!("{embedding}.source_norm");
         let embedding_norm = format!("{embedding}.norm");
-        let hidden_first = format!("{root}.hidden.first_norm");
         let hidden_norm = format!("{root}.hidden.norm");
         let fusion = format!("{root}.fusion");
         let head_norm = format!("{root}.head.norm");
@@ -72,19 +66,9 @@ pub(in crate::discovery) fn declare(g: &mut Builder, args: &crate::inkling::Mode
                 embedding_weight.trim_end_matches(".weight").to_owned(),
             ),
             (
-                &source_norm,
-                ArchitectureNodeKind::Normalization,
-                source_gain.trim_end_matches(".weight").to_owned(),
-            ),
-            (
                 &embedding_norm,
                 ArchitectureNodeKind::Normalization,
                 embedding_gain.trim_end_matches(".weight").to_owned(),
-            ),
-            (
-                &hidden_first,
-                ArchitectureNodeKind::Normalization,
-                hidden_gain.trim_end_matches(".weight").to_owned(),
             ),
             (
                 &hidden_norm,
@@ -133,10 +117,8 @@ pub(in crate::discovery) fn declare(g: &mut Builder, args: &crate::inkling::Mode
         // The prepared parameter graph currently retains these as the static
         // "mtp" role. Do not invent a pageable physical decoder group here.
         for (from, to) in [
-            (&embedding, &source_norm),
-            (&source_norm, &embedding_norm),
-            (&root, &hidden_first),
-            (&hidden_first, &hidden_norm),
+            (&embedding, &embedding_norm),
+            (&root, &hidden_norm),
             (&hidden_norm, &fusion),
             (&embedding_norm, &fusion),
             (&fusion, &block),
@@ -201,26 +183,21 @@ pub(in crate::discovery) fn declare(g: &mut Builder, args: &crate::inkling::Mode
             (
                 &root,
                 "hidden",
-                "Actual supplied hidden state before its repeated normalization",
+                "Final target hidden state or the preceding prediction",
             ),
             (
-                &source_norm,
+                &embedding,
                 "embedding",
-                "Token embedding after target embedding normalization",
+                "Raw token embedding from the shared table",
             ),
         ] {
             g.read_only_observation(node, format!("{hooks}.{suffix}"), meaning, axes(width));
         }
         for (node, suffix, meaning) in [
             (
-                &hidden_first,
-                "hidden.first_normalized",
-                "First application of the shared hidden norm",
-            ),
-            (
                 &hidden_norm,
                 "hidden.normalized",
-                "Second application of the same hidden norm",
+                "Prediction-normalized hidden state",
             ),
             (
                 &embedding_norm,
@@ -263,20 +240,6 @@ pub(in crate::discovery) fn declare(g: &mut Builder, args: &crate::inkling::Mode
         g.descriptor
             .component_transforms
             .push(ComponentTensorTransform {
-                id: hidden_first.clone(),
-                node_id: hidden_first,
-                input: format!("{hooks}.hidden"),
-                output: format!("{hooks}.hidden.first_normalized"),
-                effective_output: Some(format!("{hooks}.hidden.first_normalized.effective")),
-                equation: ComponentTensorTransformEquation::Normalization {
-                    normalization: super::super::declared_normalization(
-                        &parameters.fusion.hidden_norm,
-                    ),
-                },
-            });
-        g.descriptor
-            .component_transforms
-            .push(ComponentTensorTransform {
                 id: format!("{head}.scale"),
                 node_id: head,
                 input: format!("{hooks}.readout.normalized.effective"),
@@ -293,7 +256,7 @@ pub(in crate::discovery) fn declare(g: &mut Builder, args: &crate::inkling::Mode
             execution_groups: Vec::new(),
             static_parameter_roles: vec![
                 "embedding".into(),
-                "embedding_norm".into(),
+                "norm".into(),
                 "mtp".into(),
                 "output".into(),
             ],
@@ -304,7 +267,7 @@ pub(in crate::discovery) fn declare(g: &mut Builder, args: &crate::inkling::Mode
                 inputs: vec![
                     ComponentFusionInput {
                         source: ComponentFusionSource::Observation {
-                            path: format!("{hooks}.hidden.first_normalized.effective"),
+                            path: format!("{hooks}.hidden"),
                         },
                         normalization: super::super::declared_normalization(
                             &parameters.fusion.hidden_norm,
@@ -321,9 +284,7 @@ pub(in crate::discovery) fn declare(g: &mut Builder, args: &crate::inkling::Mode
                                 embedding_weight.trim_end_matches(".weight")
                             ),
                             scale: ComponentScalar::new(1.0),
-                            normalization: Some(super::super::declared_normalization(
-                                source_norm_spec,
-                            )),
+                            normalization: None,
                         },
                         normalization: super::super::declared_normalization(
                             &parameters.fusion.embedding_norm,

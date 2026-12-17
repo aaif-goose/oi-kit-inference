@@ -625,10 +625,17 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> In
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<LayeredForwardState<B::Tensor, ForwardContext<B::Tensor>>, Error> {
         let hidden = match input {
-            TextPartitionInput::Tokens(tokens) => match parallel {
-                Some(parallel) => self.mtp_token_embeddings_parallel(tokens, parallel, context)?,
-                None => self.mtp_token_embeddings(tokens, context)?,
-            },
+            TextPartitionInput::Tokens(tokens) => {
+                let embeddings = match parallel {
+                    Some(parallel) => {
+                        self.mtp_token_embeddings_parallel(tokens, parallel, context)?
+                    }
+                    None => self.mtp_token_embeddings(tokens, context)?,
+                };
+                self.static_modules
+                    .embedding_norm_mut()?
+                    .forward(&embeddings, context)?
+            }
             TextPartitionInput::Hidden(hidden) => hidden,
         };
         Ok(self.resume_partition_text(hidden))
@@ -1112,22 +1119,18 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> In
             .and_then(|mtp| mtp.policy(depth))
     }
 
-    /// Embeds predictor token identities through the ordinary shared ingress.
+    /// Looks up raw shared embeddings. MTP applies its own embedding norm.
     pub fn mtp_token_embeddings(
         &mut self,
         tokens: &B::Tensor,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
-        let embeddings = self
-            .static_modules
-            .embeddings_mut()?
-            .forward(tokens, context)?;
         self.static_modules
-            .embedding_norm_mut()?
-            .forward(&embeddings, context)
+            .embeddings_mut()?
+            .forward(tokens, context)
     }
 
-    /// Embeds predictor token identities through the rank-local shared ingress.
+    /// Looks up raw rank-local shared embeddings for the predictor.
     pub fn mtp_token_embeddings_parallel(
         &mut self,
         tokens: &B::Tensor,
@@ -1139,16 +1142,24 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> In
                 "Inkling model was not built with local geometry",
             ));
         }
-        let embeddings = B::vocabulary_parallel_lookup(
+        B::vocabulary_parallel_lookup(
             self.static_modules.embeddings_mut()?,
             tokens,
             EmbeddingLookupPolicy::Strict,
             parallel,
             context,
-        )?;
+        )
+    }
+
+    /// The predictor consumes the target's final hidden state before muP scaling.
+    pub(crate) fn prediction_target_hidden(
+        &mut self,
+        residual: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error> {
         self.static_modules
-            .embedding_norm_mut()?
-            .forward(&embeddings, context)
+            .final_norm_mut()?
+            .forward(residual, context)
     }
 
     /// Applies the target muP scale before the sharded MTP output projection.
@@ -1177,6 +1188,13 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> In
         S: oi_kit_inference_nn::AttentionCache<B::Tensor>
             + oi_kit_inference_nn::AuxiliaryConvolutionState<B::Tensor>,
     {
+        let normalized;
+        let hidden = if depth == 0 {
+            normalized = self.prediction_target_hidden(hidden, context)?;
+            &normalized
+        } else {
+            hidden
+        };
         self.static_modules
             .mtp
             .as_mut()
@@ -1439,7 +1457,11 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> In
                 }
                 PreparedPart::Text {
                     embeddings: value, ..
-                } => embeddings.push(value.clone()),
+                } => embeddings.push(
+                    self.static_modules
+                        .embedding_norm_mut()?
+                        .forward(value, context)?,
+                ),
                 PreparedPart::Image { tokens } => {
                     let length = tokens.dim(1);
                     embeddings.push(slice_component(
@@ -1506,10 +1528,8 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> In
                 }
             }
         }
-        let hidden = B::Tensor::concatenate(&embeddings, 1, context)?;
-        self.static_modules
-            .embedding_norm_mut()?
-            .forward(&hidden, context)
+        // The text embedding norm precedes replacement by tower features.
+        B::Tensor::concatenate(&embeddings, 1, context)
     }
 }
 

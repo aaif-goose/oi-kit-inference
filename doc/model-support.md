@@ -872,9 +872,11 @@ it without omitting physical shard tensors. The same validation applies to
 checkpoint conversion and quantization.
 
 Recognized stored formats include dense F32/F16/BF16, packed affine and MXFP4
-layouts, family-specific packed experts, and native dynamic E4M3 block-FP8 for
-the supported DeepSeek and Qwen hybrid paths. A stored packed format is kept in
-its native representation; it is not silently requantized.
+layouts, family-specific packed experts and E4M3 block-FP8. The projection
+specifies activation arithmetic separately. For example, the DeepSeek V3/V4,
+Gemma 4 and Qwen4 Exp block-FP8 projections retain F32 inputs. Qwen hybrid
+layers also support dynamic activation quantization. The original packed
+weight representation remains the source of the decoded values.
 
 ### GGUF
 
@@ -1019,10 +1021,11 @@ encoding. Source inspection retains the actual format of each expert bank.
 MLX uses packed matrix and expert kernels on Metal. Q2_K, Q3_K and Q4_1
 decode directly from their original blocks. On 32 published embedding blocks
 per encoding, all 17,408 decoded values agree exactly with llama.cpp b13045.
-Scalar matrix contraction streams the original GGML blocks through a 1 KiB stack buffer
-local to each contraction. Candle CPU applies GGML Q8_K activation
-quantization when contracting decoded K and IQ blocks that use this operand.
-IQ4_NL uses a packed integer dot with Q8_0 activations.
+Candle CPU streams the original GGML blocks through a bounded FP32
+buffer per worker and reuses a decoded block across input rows.
+Ordinary dense and expert projections consume floating-point inputs,
+including K and IQ4_NL weights. A block-quantized input requires an
+explicit arithmetic policy in the projection declaration.
 Chat preparation uses the released template, GLM byte-level tokenizer and
 the three published termination IDs, 154820, 154827 and 154829. Both formats
 match the official tokenizer on all 174 prompt IDs for multilingual tool

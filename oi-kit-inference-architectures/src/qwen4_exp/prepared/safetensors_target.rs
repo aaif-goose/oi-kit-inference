@@ -384,10 +384,8 @@ impl SafetensorsTargetPlan {
             .as_ref()?
             .recipes
             .get("model.embed_tokens.weight")?;
-        if let DerivedWeightRecipe::Cast { input, .. } = recipe {
-            if let DerivedWeightRecipe::DecodeAffine { operands, .. } = input.as_ref() {
-                return operands[1].source_keys().into_iter().next();
-            }
+        if let DerivedWeightRecipe::DecodeAffine { operands, .. } = recipe {
+            return operands[1].source_keys().into_iter().next();
         }
         recipe.source_keys().into_iter().next()
     }

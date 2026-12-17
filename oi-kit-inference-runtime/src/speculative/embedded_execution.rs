@@ -485,6 +485,20 @@ pub trait EmbeddedPredictionStrategy<M: SpeculativeTensorMechanisms + 'static> {
         Ok(None)
     }
 
+    /// Produces a sampleable row after the scheduler knows its actual predecessor.
+    fn fused_proposal_row<'a>(
+        &mut self,
+        scores: &M::Tensor,
+        row: usize,
+        last_token: u32,
+        _cache: &mut Self::PredictionCache,
+        context: M::Context<'a>,
+        _observer: Option<&mut dyn SpeculativeActivationObserver<M::Tensor, M::Error>>,
+    ) -> Result<M::Logits, M::Error> {
+        let logits = M::fused_logits_row(scores, row, context)?;
+        self.adjust_fused_logits(logits, last_token, context)
+    }
+
     /// Applies an architecture-declared token-conditioned fused adjustment.
     fn adjust_fused_logits<'a>(
         &mut self,
@@ -1063,10 +1077,14 @@ where
             }
             let row = state.fused_cursor;
             state.fused_cursor += 1;
-            let logits = M::fused_logits_row(logits, row, context)?;
-            let logits = self
-                .strategy
-                .adjust_fused_logits(logits, last_token, context)?;
+            let logits = self.strategy.fused_proposal_row(
+                logits,
+                row,
+                last_token,
+                state.prediction_cache.draft_mut(),
+                context,
+                self.observers.internal(),
+            )?;
             return self
                 .observers
                 .logits(&logits)

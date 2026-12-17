@@ -672,10 +672,9 @@ fn resolve_family(
             Ok((GgufModelConfig::Qwen(args), plan, None))
         }
         GgufArchitecture::Qwen35 | GgufArchitecture::Qwen35Moe | GgufArchitecture::Qwen3Next => {
-            let (mut parsed, prediction_blocks) =
+            let (parsed, prediction_blocks) =
                 crate::qwen::hybrid::gguf_config_and_prediction_blocks(checkpoint, &metadata)
                     .map_err(|error| error.to_string())?;
-            parsed.text = parsed.text.with_gguf_lookup();
             let mut plan = crate::qwen::hybrid::gguf_plan(&parsed.text)?;
             // Only the declared physical prediction tail is opaque to target execution.
             for tensor in checkpoint.tensors() {

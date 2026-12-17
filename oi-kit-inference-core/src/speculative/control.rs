@@ -755,6 +755,11 @@ pub enum SpeculativeActivationPhase {
     },
     /// A tentative fused prediction block.
     FusedProposal,
+    /// The causal readout of one row from a tentative fused block.
+    FusedReadout {
+        /// Zero-based row within the fused block.
+        row: usize,
+    },
     /// One adapter-disabled complete-canvas refinement forward.
     Refinement {
         /// Zero-based numerical refinement iteration.

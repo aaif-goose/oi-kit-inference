@@ -514,6 +514,42 @@ impl<
         })
     }
 
+    fn project_kv(
+        &mut self,
+        input: &B::Tensor,
+        offset: i32,
+        context: &<B::Tensor as Tensor>::Context,
+        instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
+    ) -> Result<B::Tensor, Error> {
+        let kv = self
+            .kv_norm
+            .forward(&self.wkv.forward(input, context)?, context)?;
+        let kv = instrumentation.apply("key_value.latent", kv)?;
+        let kv = self
+            .rope
+            .apply(&kv.expand_dims(1, context)?, offset, false, context)?;
+        kv.squeeze_axes(&[1], context)
+    }
+
+    /// The DSpark encoder supplies one normalized context vector per target
+    /// position. Only the local K/V projection participates in this phase.
+    pub(in crate::deepseek) fn append_context<C: PoolingAttentionCache<B::Tensor>>(
+        &mut self,
+        input: &B::Tensor,
+        cache: &mut C,
+        context: &<B::Tensor as Tensor>::Context,
+        instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
+    ) -> Result<(), Error> {
+        if !matches!(self.policy, V4AttentionPolicy::Local) || input.shape().len() != 3 {
+            return Err(Error::backend(
+                "DSpark context requires local attention and [batch, time, hidden]",
+            ));
+        }
+        let kv = self.project_kv(input, cache.offset(), context, instrumentation)?;
+        cache.append_local(kv, context)?;
+        Ok(())
+    }
+
     /// Executes the scheduled V4 attention policy over one neutral cache.
     pub fn forward<C: PoolingAttentionCache<B::Tensor>>(
         &mut self,
@@ -583,14 +619,7 @@ impl<
         let query = B::rms_norm_without_weight(&query, self.normalization_epsilon, context)?
             .transpose_axes(&[0, 2, 1, 3], context)?;
         let query = self.rope.apply(&query, offset, false, context)?;
-        let kv = self
-            .kv_norm
-            .forward(&self.wkv.forward(input, context)?, context)?;
-        let kv = instrumentation.apply("key_value.latent", kv)?;
-        let kv = self
-            .rope
-            .apply(&kv.expand_dims(1, context)?, offset, false, context)?;
-        let kv = kv.squeeze_axes(&[1], context)?;
+        let kv = self.project_kv(input, offset, context, instrumentation)?;
 
         let mut output = match cache {
             None => {

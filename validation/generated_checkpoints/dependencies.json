@@ -77,6 +77,10 @@
       "all": true
     },
     {
+      "prefix": "oi-kit-inference-core/src/speculative/",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-core/src/speculative/erasure.rs",
       "all": true
     },
@@ -375,6 +379,10 @@
     },
     {
       "prefix": "oi-kit-inference-backend-candle/src/",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/replicated_model.rs",
       "all": true
     },
     {
@@ -712,10 +720,43 @@
       ]
     },
     {
+      "path": "oi-kit-inference-architectures/src/qwen/config.rs",
+      "tags": [
+        "qwen-checkpoint",
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/mtp.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen4_exp/static_parameters.rs",
+      "tags": [
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
       "path": "oi-kit-inference-architectures/src/qwen/checkpoint.rs",
       "tags": [
         "qwen-checkpoint",
         "qwen-vision"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/qwen/vision/",
+      "tags": [
+        "qwen-vision",
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/qwen/hybrid/",
+      "tags": [
+        "qwen-hybrid",
+        "qwen4-exp-checkpoint"
       ]
     },
     {
@@ -749,6 +790,49 @@
       "prefix": "oi-kit-inference-architectures/src/discovery/components/deepseek_v4/",
       "tags": [
         "deepseek-v4-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/block.rs",
+      "tags": [
+        "deepseek-v3-checkpoint",
+        "deepseek-v4-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/mla_moe.rs",
+      "tags": [
+        "deepseek-v3-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/mla_moe_declarations.rs",
+      "tags": [
+        "deepseek-v3-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/mla_moe_specs.rs",
+      "tags": [
+        "deepseek-v3-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/v4_declarations.rs",
+      "tags": [
+        "deepseek-v4-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/deepseek/v4_specs.rs",
+      "tags": [
+        "deepseek-v4-checkpoint"
+      ]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/discovery/components/inkling/",
+      "tags": [
+        "inkling-checkpoint"
       ]
     },
     {
@@ -1113,6 +1197,10 @@
       "tags": [
         "muse-checkpoint"
       ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/gguf_companion.rs",
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/gguf_admission.rs",

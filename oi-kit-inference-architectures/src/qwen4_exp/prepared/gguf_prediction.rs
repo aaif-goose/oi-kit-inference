@@ -126,7 +126,7 @@ pub(crate) fn prepare_flash_gguf_prediction(
         let parameter = |name| ParameterSpec::trainable(name).map_err(fail);
         parameters.shared.vocabulary = Some((
             EmbeddingSpec {
-                f32_lookup: false,
+                f32_lookup: true,
                 vocabulary: config.vocabulary,
                 dimensions: config.hidden_size,
                 weight: parameter("mtp.embed_tokens.weight")?,

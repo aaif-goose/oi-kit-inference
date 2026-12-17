@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 mod tests;
 
 /// Wire version for internal speculative capture plans and discovery.
-pub const SPECULATIVE_ACTIVATION_SCHEMA_VERSION: u32 = 3;
+pub const SPECULATIVE_ACTIVATION_SCHEMA_VERSION: u32 = 4;
 
 /// Architecture-supplied applicability of an observation or intervention node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +25,8 @@ pub enum SpeculativeCaptureScope {
     /// One fused proposal invocation, potentially spanning several physical
     /// decoder blocks. Proposal row count is independent of block count.
     FusedProposal,
+    /// Per-token score correction using the predecessor chosen by the sampler.
+    FusedReadout,
 }
 impl SpeculativeCaptureScope {
     /// Whether the declared node participates in this physical phase.
@@ -43,6 +45,7 @@ impl SpeculativeCaptureScope {
             (Self::Prediction { .. }, P::PredictionPrefill | P::PredictionReplay) => true,
             (Self::PredictionContext, P::PredictionPrefill | P::PredictionReplay) => true,
             (Self::FusedProposal, P::FusedProposal) => true,
+            (Self::FusedReadout, P::FusedReadout { .. }) => true,
             _ => false,
         }
     }

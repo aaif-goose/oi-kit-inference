@@ -749,13 +749,15 @@ snapshots and sibling exchange reproduce the same captured values while copy and
 capture budgets remain cumulative. Failed publication/removal preserves the prior
 version, and successful removal restores baseline captures and generated tokens.
 
-Speculative activation schema 2 binds context-cache inputs and fused proposal
-values to separate invocation scopes. `PredictionContext` selects prediction
-prefill/replay only; `FusedProposal` selects fused proposal execution only.
-Sequential depth selections do not participate in a fused proposal. A point
-outside its declared phase remains `NotInvoked`, never measured zero. Both scopes
-use the existing shared capture ledger, exact physical tensor axes, transaction
-epochs and final delivery; replay does not reset consumed allowances.
+Speculative activation schema 4 binds each point to the forward pass that
+produces it. `PredictionContext` selects prediction prefill and replay.
+`FusedProposal` selects the block computation, including its raw vocabulary
+projection. For DeepSeek V4 DSpark, `FusedReadout` selects the Markov correction
+and corrected logits for one row at a time. Row zero uses the target anchor.
+Each later row uses the preceding sampled proposal. Sequential depth selections
+remain separate. Points outside their phase report `NotInvoked`. All phases
+share the capture ledger, transaction epochs and final delivery. Replay
+preserves consumed allowances.
 
 Prepared Qwen prediction captures include raw hidden/embedding inputs, both sides
 of fusion normalization, fused residuals, attention channels, dense/shared/routed

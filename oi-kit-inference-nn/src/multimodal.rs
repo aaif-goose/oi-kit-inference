@@ -369,7 +369,8 @@ pub enum MultiAxisRotaryLayout {
 /// One explicit position axis in a multi-axis rotary layout.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct RotaryAxisSpec {
-    /// Feature dimensions assigned to this axis.
+    /// Feature dimensions assigned to this axis. An interleaved layout
+    /// keeps the position lane even when no frequency uses that lane.
     pub dimensions: i32,
     /// Constant added to caller-provided positions before clamping.
     pub position_offset: i32,
@@ -411,17 +412,31 @@ impl MultiAxisRotarySpec {
                 "multi-axis rotary requires axes and a finite positive base, got {self:?}"
             )));
         }
-        self.axes.iter().try_fold(0_i32, |total, axis| {
-            if axis.dimensions <= 0 || axis.dimensions % 2 != 0 {
+        let interleaved = matches!(
+            self.layout,
+            MultiAxisRotaryLayout::RoundRobinSections
+                | MultiAxisRotaryLayout::RoundRobinSectionsWithZeroOverflow
+        );
+        let width = self.axes.iter().try_fold(0_i32, |total, axis| {
+            if axis.dimensions < 0
+                || (!interleaved && axis.dimensions == 0)
+                || axis.dimensions % 2 != 0
+            {
                 return Err(Error::backend(format!(
-                    "rotary axis dimensions must be positive and even, got {}",
+                    "invalid rotary axis width {} for this layout",
                     axis.dimensions
                 )));
             }
             total
                 .checked_add(axis.dimensions)
                 .ok_or_else(|| Error::backend("multi-axis rotary dimensions overflowed i32"))
-        })
+        })?;
+        if width == 0 {
+            return Err(Error::backend(
+                "multi-axis rotary requires a positive rotated width",
+            ));
+        }
+        Ok(width)
     }
 }
 

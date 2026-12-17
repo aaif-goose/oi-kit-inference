@@ -72,7 +72,7 @@ impl ArtifactArchitecturePlan {
                 &mut graph,
                 projector.model(),
                 primary.model(),
-                projector.qwen_text_declaration().map(|d| d.as_ref()),
+                primary.qwen.as_deref(),
             );
             return graph;
         }

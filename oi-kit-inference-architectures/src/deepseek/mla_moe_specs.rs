@@ -313,7 +313,7 @@ pub(super) fn declare_prediction_spec(
     let token_embedding = if args.layout == super::config::MlaLayout::GlmSafeTensors {
         let name = format!("{root}.embed_tokens.weight");
         Some(oi_kit_inference_nn::EmbeddingSpec {
-            f32_lookup: false,
+            f32_lookup: true,
             vocabulary: args.vocab_size,
             dimensions: args.hidden_size,
             weight: ParameterSpec::trainable(&name).map_err(Error::backend)?,

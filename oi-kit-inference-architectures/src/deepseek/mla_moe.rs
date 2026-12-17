@@ -1972,20 +1972,14 @@ where
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Self::Error> {
         if group == 0 && matches!(forward.mode, ForwardMode::Target) {
-            forward.target_capture = match self.args().layout {
-                super::config::MlaLayout::GlmSafeTensors
-                | super::config::MlaLayout::GlmGguf
-                | super::config::MlaLayout::GlmMlx => {
-                    // The GLM predictor consumes the same normalized target features as its
-                    // vocabulary head. Only the output owner has the learned gain.
-                    self.static_modules
-                        .norm
-                        .as_mut()
-                        .map(|norm| norm.forward(hidden, context))
-                        .transpose()?
-                }
-                super::config::MlaLayout::DeepSeekV3 => Some(hidden.clone()),
-            };
+            // The predictor consumes the same normalized target features as
+            // the vocabulary head. Only the output owner has the learned gain.
+            forward.target_capture = self
+                .static_modules
+                .norm
+                .as_mut()
+                .map(|norm| norm.forward(hidden, context))
+                .transpose()?;
         } else if matches!(forward.mode, ForwardMode::Draft(_)) {
             forward.draft_hidden = Some(hidden.clone());
         }

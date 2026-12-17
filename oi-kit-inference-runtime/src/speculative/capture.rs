@@ -67,7 +67,9 @@ impl SpeculativeActivationExecution {
             SpeculativeCaptureScope::Prediction { depth } => {
                 self.strategy == Some(Strategy::EmbeddedSequential) && depth < self.depth
             }
-            SpeculativeCaptureScope::PredictionContext | SpeculativeCaptureScope::FusedProposal => {
+            SpeculativeCaptureScope::PredictionContext
+            | SpeculativeCaptureScope::FusedProposal
+            | SpeculativeCaptureScope::FusedReadout => {
                 self.strategy == Some(Strategy::EmbeddedFused)
             }
         };

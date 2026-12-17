@@ -71,15 +71,9 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Co
         let lane = state
             .layer(self.state_index(group, index)?)
             .map_err(Error::backend)?;
+        let (mask, rotary) = forward.attention_inputs(&self.parsed.text, context)?;
         let output = block.forward_components_with_provider(
-            &path,
-            points,
-            hidden,
-            forward.mask.as_ref(),
-            lane,
-            context,
-            provider,
-            observer,
+            &path, points, hidden, mask, rotary, lane, context, provider, observer,
         )?;
         let mut borrowed = oi_kit_inference_runtime::BorrowedActivationObserver(observer);
         self.add_deepstack(
@@ -160,16 +154,9 @@ impl<
         let lane = state
             .layer(self.state_index(group, index)?)
             .map_err(Error::backend)?;
+        let (mask, rotary) = forward.attention_inputs(&self.parsed.text, context)?;
         let output = block.forward_components_parallel_with_provider(
-            &path,
-            points,
-            hidden,
-            forward.mask.as_ref(),
-            lane,
-            parallel,
-            context,
-            provider,
-            observer,
+            &path, points, hidden, mask, rotary, lane, parallel, context, provider, observer,
         )?;
         let mut borrowed = oi_kit_inference_runtime::BorrowedActivationObserver(observer);
         self.add_deepstack(

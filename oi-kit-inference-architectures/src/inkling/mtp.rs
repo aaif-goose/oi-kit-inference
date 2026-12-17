@@ -203,8 +203,6 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Mt
         instrumentation.observe("prediction.hidden", hidden)?;
         instrumentation.observe("prediction.embedding", embeddings)?;
         let hidden = self.hidden_norm.forward(hidden, context)?;
-        let hidden = instrumentation.apply("prediction.hidden.first_normalized", hidden)?;
-        let hidden = self.hidden_norm.forward(&hidden, context)?;
         let hidden = instrumentation.apply("prediction.hidden.normalized", hidden)?;
         let embeddings = self.embedding_norm.forward(embeddings, context)?;
         let embeddings = instrumentation.apply("prediction.embedding.normalized", embeddings)?;

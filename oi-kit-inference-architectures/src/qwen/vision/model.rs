@@ -461,8 +461,6 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Merger<B>
         let postshuffle = index > 0;
         let activation = if declaration.config().fp16_gelu {
             oi_kit_inference_nn::UnaryActivation::GeluApproximateF16
-        } else if index == 0 && declaration.config().mode == VisionMode::WindowScheduled {
-            oi_kit_inference_nn::UnaryActivation::GeluApproximate
         } else {
             oi_kit_inference_nn::UnaryActivation::Gelu
         };
@@ -723,23 +721,18 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> VisionSta
                 B::Tensor::concatenate(&chunks, 0, context)?
             }
         };
-        let positions = match self.config.mode {
-            VisionMode::DeepStack if self.config.antialias_positions => {
-                antialiased_positions::<B>(position, input.grid, &self.config, context)?
-            }
-            VisionMode::DeepStack => interpolated_positions::<B>(
+        // Both Qwen towers consume patches grouped by spatial merger.
+        // Window scheduling acts on those groups after position addition.
+        let positions = if self.config.antialias_positions {
+            antialiased_positions::<B>(position, input.grid, &self.config, context)?
+        } else {
+            interpolated_positions::<B>(
                 position,
                 input.grid,
                 self.config.num_position_embeddings,
                 self.config.spatial_merge_size,
                 context,
-            )?,
-            VisionMode::WindowScheduled => gathered_positions::<B>(
-                position,
-                input.grid,
-                self.config.num_position_embeddings,
-                context,
-            )?,
+            )?
         };
         hidden = hidden.add(&positions, context)?;
         let state = self.prepare_state(input.grid, context)?;
@@ -969,35 +962,6 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> VisionTow
         }
         self.static_modules.finish(&hidden, &mut state, context)
     }
-}
-
-fn gathered_positions<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend>(
-    embedding: &mut B::Embedding,
-    grid: &[(i32, i32, i32)],
-    count: i32,
-    context: &<B::Tensor as Tensor>::Context,
-) -> Result<B::Tensor, Error> {
-    let side = (count as f64).sqrt() as i32;
-    if side * side != count {
-        return Err(Error::backend("vision position table is not square"));
-    }
-    let mut ids = Vec::new();
-    for &(time, height, width) in grid {
-        if height > side || width > side {
-            return Err(Error::backend("vision grid exceeds position table"));
-        }
-        for _ in 0..time {
-            for y in 0..height {
-                for x in 0..width {
-                    ids.push(y * side + x);
-                }
-            }
-        }
-    }
-    embedding.forward(
-        &B::Tensor::from_i32_slice(&ids, &[ids.len() as i32], context)?,
-        context,
-    )
 }
 
 fn antialiased_positions<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend>(

@@ -43,7 +43,7 @@ impl StaticParameters {
             Ok(parameter)
         };
         let embedding = EmbeddingSpec {
-            f32_lookup: false,
+            f32_lookup: true,
             vocabulary: config.vocabulary,
             dimensions: config.hidden_size,
             weight: parameter("model.embed_tokens.weight", "model.embed_tokens")?,
