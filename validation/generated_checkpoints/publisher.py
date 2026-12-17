@@ -5,8 +5,11 @@ import json
 import os
 import sys
 from collections import Counter
+from contextlib import nullcontext
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
+from unittest.mock import patch
 
 import reference_worker
 
@@ -47,8 +50,11 @@ def safetensors(path, *, index_only=False):
         locations = None
         files = ["model.safetensors"]
     weights = {}
+    # A sparse full-geometry shard can exceed the host's virtual memory
+    # commit limit. Reading its index never needs a mapping of the payload.
+    backend = "pread" if index_only else "mmap"
     for file in files:
-        with safe_open(path / file, framework="pt", device="cpu") as source:
+        with safe_open(path / file, framework="pt", device="cpu", backend=backend) as source:
             for name in source.keys():
                 if name in weights or (locations is not None and locations.get(name) != file):
                     raise ValueError(f"duplicate or misindexed tensor {name}")
@@ -1142,6 +1148,23 @@ def replay_inputs(request):
     return {"sha256": hashlib.sha256(encoded).hexdigest(), **{k: fields[k] for k in keys if k in fields}}
 
 
+def deterministic_indexer(family):
+    """Select the pinned Transformers indexer's stable order for equal keys.
+
+    Both models expose deterministic selection on the indexer but omit
+    the flag in select_compression_indices. ReLU can leave several valid
+    groups at exactly zero. The default topk breaks these ties differently
+    across CPU libraries and even across widths of the masked prefix.
+    """
+    if family == "deepseek_v4":
+        from transformers.models.deepseek_v4 import modeling_deepseek_v4 as hf
+    elif family == "qwen4_exp":
+        from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
+    else:
+        return nullcontext()
+    return patch.object(hf, "select_topk_indices", partial(hf.select_topk_indices, deterministic=True))
+
+
 def checked_reference(request):
     """Enforce the execution contract for every component, including lazy layers."""
     if (
@@ -1180,14 +1203,11 @@ def checked_reference(request):
                 )
         executed[name] += 1
 
-    with torch.nn.modules.module.register_module_forward_hook(validate, with_kwargs=True):
-        if request["family"] == "deepseek_v4":
-            import deepseek_prediction
-
-            with deepseek_prediction.deterministic_indexer():
-                rows = reference(request)
-        else:
-            rows = reference(request)
+    with (
+        torch.nn.modules.module.register_module_forward_hook(validate, with_kwargs=True),
+        deterministic_indexer(request["family"]),
+    ):
+        rows = reference(request)
     if not executed:
         raise ValueError("publisher did not execute a model")
     # Select independently in PyTorch. Sparse selector slots use JSON null

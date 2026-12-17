@@ -6,7 +6,6 @@ use the dense upstream path. The other CPU operators come from Transformers.
 """
 
 import sys
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,19 +13,6 @@ import publisher_sources
 import publisher_weights as bindings
 import torch
 from transformers.models.deepseek_v4 import modeling_deepseek_v4 as hf
-
-
-def deterministic_indexer():
-    """Use the publisher's stable top-k option for the compressed-key index.
-
-    Transformers 5.27 exposes this on the selector but does not forward the
-    argument through select_compression_indices. A score of exactly zero is
-    common after ReLU. The default torch.topk can change which equal score
-    wins when padding or a future masked key changes the allocated width.
-    """
-    return patch.object(
-        hf, "select_topk_indices", partial(hf.select_topk_indices, deterministic=True)
-    )
 
 
 def sparse_attention(q, kv, sink, indices, scale):

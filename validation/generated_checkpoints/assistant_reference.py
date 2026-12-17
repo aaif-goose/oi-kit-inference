@@ -281,6 +281,20 @@ def selected_rows(model, hidden, head, tokens):
 
     class ObserveGreedy(torch.overrides.TorchFunctionMode):
         def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.topk:
+                # DFlash2 requests unsorted top-k. Keep the publisher's exact
+                # values in their original slots, resolving only equal logits
+                # in vocabulary order before the publisher scores transitions.
+                logits, k = args
+                if kwargs != {"dim": -1, "sorted": False} or k != model.candidate_selector.top_k:
+                    raise ValueError("unexpected DFlash2 candidate selection")
+                values, indices = func(*args, **kwargs)
+                order = values.argsort(dim=-1, descending=True, stable=True)
+                stable = logits.argsort(dim=-1, descending=True, stable=True)[..., :k]
+                ids = torch.empty_like(indices).scatter_(-1, order, stable)
+                if not torch.equal(logits.gather(-1, ids), values):
+                    raise ValueError("DFlash2 tie ordering changed candidate scores")
+                return values, ids
             if func is torch.argmax:
                 scores.append(args[0])
             return func(*args, **(kwargs or {}))

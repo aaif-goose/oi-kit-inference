@@ -1,6 +1,10 @@
 {
   "rules": [
     {
+      "prefix": "validation/generated_checkpoints/",
+      "all": true
+    },
+    {
       "path": "validation/reference_runner.py",
       "all": true
     },
@@ -313,10 +317,6 @@
     },
     {
       "prefix": "oi-kit-inference/src/api/realtime/",
-      "all": true
-    },
-    {
-      "prefix": "validation/generated_checkpoints/",
       "all": true
     },
     {
