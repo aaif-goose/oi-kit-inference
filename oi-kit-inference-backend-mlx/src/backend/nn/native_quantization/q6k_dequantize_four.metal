@@ -16,7 +16,7 @@ device const packed_uchar4* high = reinterpret_cast<device const packed_uchar4*>
 for (uint v = 0u; v < 4u; ++v) {
     uint4 ql = (uint4(uchar4(low[v])) >> low_shift) & 15u;
     uint4 qh = (uint4(uchar4(high[v])) >> high_shift) & 3u;
-    half4 decoded = half4(scale_factor * float4(int4(ql | (qh << 4u)) - 32));
+    float4 decoded = scale_factor * float4(int4(ql | (qh << 4u)) - 32);
     #pragma unroll
     for (uint j = 0u; j < 4u; ++j) {
         values[v * 4u + j] = decoded[j];

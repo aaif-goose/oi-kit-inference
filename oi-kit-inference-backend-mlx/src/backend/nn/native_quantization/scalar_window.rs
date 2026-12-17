@@ -98,7 +98,11 @@ pub(super) fn project(
                 ["input", "weight"],
                 ["out"],
                 source,
-                "",
+                if view.format() == NativeQuantizationFormat::GgufQ4K {
+                    include_str!("qk_vector_block.metal")
+                } else {
+                    ""
+                },
                 true,
                 false,
             )?);

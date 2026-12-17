@@ -1112,9 +1112,11 @@ impl NeuralBackend for MlxNeuralBackend {
             ))?;
         }
         let top_k = input.top_k.min(pooled_shape[1]);
-        let indices = compute(argpartition_axis(&scores, -top_k, -1, context))?;
-        let start = indices.dim(-1) - top_k;
-        compute_tensor(indices.try_index_device((.., .., start..), context))
+        // Stable descending order keeps earlier positions on a tie. A
+        // partition can change the cutoff winner when masked keys are added.
+        let descending = compute(scores.negative(context))?;
+        let indices = compute(safemlx::ops::argsort_axis(&descending, -1, context))?;
+        compute_tensor(indices.try_index_device((.., .., ..top_k), context))
     }
 
     fn gather_pooled_mask(

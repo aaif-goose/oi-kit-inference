@@ -1,11 +1,10 @@
 //! Architecture-neutral block-scaled FP8 projections.
 //!
 //! Checkpoints store E4M3 bytes together with one inverse scale per declared
-//! weight block. Projections dynamically quantize each activation block to
-//! E4M3 using the same column geometry. Grouped banks use 128x128 blocks. GPU operations consume both
-//! packed representations directly, including rank-3 grouped banks, without
-//! expanding a complete weight bank. CPU execution uses a deliberately slow
-//! dequantized reference path for correctness tests and functional fallback.
+//! weight block. Native arithmetic quantizes each activation block to E4M3.
+//! Explicit F32 arithmetic keeps the projection inputs in FP32. Both GPU
+//! paths decode weights as they accumulate, including routed group banks.
+//! The CPU fallback expands the selected matrices.
 
 use std::cell::RefCell;
 
@@ -107,11 +106,12 @@ fn grouped_tiled_config(
     scale_out: i32,
     scale_cols: i32,
     row_width: i32,
+    block: [i32; 2],
 ) -> CustomKernelConfig {
-    linear_tiled_config(routes, in_dim, out_dim, scale_cols, STANDARD_BLOCK)
+    linear_tiled_config(routes, in_dim, out_dim, scale_cols, block)
         .with_template_arg_int("SCALE_OUT", scale_out)
         .with_template_arg_int("ROW_WIDTH", row_width)
-        .with_template_arg_int("ROW_SCALES", ceil_div(row_width, SCALE_BLOCK))
+        .with_template_arg_int("ROW_SCALES", ceil_div(row_width, block[0]))
 }
 
 fn activation_dtype(input: &Array) -> Result<Dtype, Exception> {
@@ -211,18 +211,33 @@ fn segmented_reference(
     concatenate_axis(&refs, 0, stream)
 }
 
-struct QuantizedActivations {
+struct ProjectionRows {
     values: Array,
-    scales: Array,
+    scales: Option<Array>,
 }
 
-fn quantize_activations(
+impl ProjectionRows {
+    fn kernel_scales(&self) -> &Array {
+        // The F32 specialization never reads this argument. Alias an existing
+        // buffer to keep one kernel signature without allocating unit scales.
+        self.scales.as_ref().unwrap_or(&self.values)
+    }
+}
+
+fn projection_rows(
     input: &Array,
     rows: i32,
     in_dim: i32,
     block_width: i32,
+    preserve_fp32: bool,
     stream: &Stream,
-) -> Result<QuantizedActivations, Exception> {
+) -> Result<ProjectionRows, Exception> {
+    if preserve_fp32 {
+        return Ok(ProjectionRows {
+            values: input.as_dtype(Dtype::Float32, stream)?,
+            scales: None,
+        });
+    }
     let scale_cols = ceil_div(in_dim, block_width);
     let tiled = (block_width as u32).is_power_of_two() && block_width <= SCALE_BLOCK;
     if !tiled || is_cpu_stream(stream)? {
@@ -243,9 +258,9 @@ fn quantize_activations(
             values.push(block.divide(&scale, stream)?.to_fp8(stream)?);
             scales.push(scale);
         }
-        return Ok(QuantizedActivations {
+        return Ok(ProjectionRows {
             values: concatenate_axis(&values, 1, stream)?,
-            scales: concatenate_axis(&scales, 1, stream)?,
+            scales: Some(concatenate_axis(&scales, 1, stream)?),
         });
     }
     let config = CustomKernelConfig::new()
@@ -287,7 +302,10 @@ fn quantize_activations(
     }
     let scales = outputs.pop().expect("activation scale output");
     let values = outputs.pop().expect("quantized activation output");
-    Ok(QuantizedActivations { values, scales })
+    Ok(ProjectionRows {
+        values,
+        scales: Some(scales),
+    })
 }
 
 fn activation_reference(
@@ -297,12 +315,12 @@ fn activation_reference(
     block_width: i32,
     stream: &Stream,
 ) -> Result<Array, Exception> {
-    let quantized = quantize_activations(input, rows, in_dim, block_width, stream)?;
+    let quantized = projection_rows(input, rows, in_dim, block_width, false, stream)?;
     dequantize_activations(&quantized, input.shape(), block_width, stream)
 }
 
 fn dequantize_activations(
-    quantized: &QuantizedActivations,
+    quantized: &ProjectionRows,
     shape: &[i32],
     block_width: i32,
     stream: &Stream,
@@ -312,7 +330,11 @@ fn dequantize_activations(
         .ok_or_else(|| Exception::custom("activation input has no feature axis"))?;
     let columns = Array::arange::<_, i32>(None, in_dim, None, stream)?;
     let blocks = columns.floor_divide(Array::from_int(block_width), stream)?;
-    let scales = quantized.scales.take_axis(&blocks, 1, stream)?;
+    let scales = quantized
+        .scales
+        .as_ref()
+        .ok_or_else(|| Exception::custom("expected scaled FP8 rows"))?
+        .take_axis(&blocks, 1, stream)?;
     quantized
         .values
         .from_fp8(Dtype::Float32, stream)?
@@ -492,7 +514,7 @@ pub fn linear(
     scale: &Array,
     stream: &Stream,
 ) -> Result<Array, Exception> {
-    linear_with_input_observer(input, weight, scale, STANDARD_BLOCK, stream, None)
+    linear_with_input_observer(input, weight, scale, STANDARD_BLOCK, false, stream, None)
 }
 
 pub(crate) fn linear_with_input_observer(
@@ -500,6 +522,7 @@ pub(crate) fn linear_with_input_observer(
     weight: &Array,
     scale: &Array,
     block: [i32; 2],
+    preserve_fp32: bool,
     stream: &Stream,
     observer: Option<&mut dyn super::linear::NativeProjectionInputObserver>,
 ) -> Result<Array, Exception> {
@@ -524,9 +547,15 @@ pub(crate) fn linear_with_input_observer(
         ));
     }
     let rows = (input.size() as i32) / in_dim;
+    // Explicit F32 selects weight-only decoding, independent of the device.
+    // Native block-FP8 arithmetic also quantizes the activation rows.
     if is_cpu_stream(stream)? {
         let weight = dequantize_blocks(weight, &scale, block, stream)?;
-        let input = activation_reference(input, rows, in_dim, block[1], stream)?;
+        let input = if preserve_fp32 {
+            input.as_dtype(Dtype::Float32, stream)?
+        } else {
+            activation_reference(input, rows, in_dim, block[1], stream)?
+        };
         if let Some(observer) = observer {
             observer.observe(&input)?;
         }
@@ -535,24 +564,29 @@ pub(crate) fn linear_with_input_observer(
     }
     let prototype = input;
     let input = input.reshape(&[rows, in_dim], stream)?;
-    let input = quantize_activations(&input, rows, in_dim, block[1], stream)?;
+    let input = projection_rows(&input, rows, in_dim, block[1], preserve_fp32, stream)?;
     if let Some(observer) = observer {
-        let creation_bytes =
-            projection_input_capture_storage(prototype.size() as u64, in_dim as u64)
-                .ok_or_else(|| Exception::custom("projection-input capture storage overflow"))?;
-        let source = oi_kit_inference_nn::GeneratedTensorSource {
-            creation_bytes,
-            element_type: Some(oi_kit_inference_nn::TensorElementType::F32),
-        };
-        observer.observe_generated(prototype, &source, &mut || {
-            dequantize_activations(&input, input_shape, block[1], stream)
-        })?;
+        if preserve_fp32 {
+            observer.observe(&input.values.reshape(input_shape, stream)?)?;
+        } else {
+            let creation_bytes =
+                projection_input_capture_storage(prototype.size() as u64, in_dim as u64)
+                    .ok_or_else(|| {
+                        Exception::custom("projection-input capture storage overflow")
+                    })?;
+            let source = oi_kit_inference_nn::GeneratedTensorSource {
+                creation_bytes,
+                element_type: Some(oi_kit_inference_nn::TensorElementType::F32),
+            };
+            observer.observe_generated(prototype, &source, &mut || {
+                dequantize_activations(&input, input_shape, block[1], stream)
+            })?;
+        }
     }
     #[cfg(feature = "cuda")]
     let out = restore_activation_dtype(
         linear_tiled_cuda(
-            &input.values,
-            &input.scales,
+            &input,
             weight,
             &scale,
             rows,
@@ -585,8 +619,7 @@ pub(crate) fn projection_input_capture_storage(elements: u64, width: u64) -> Opt
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "cuda")]
 fn linear_tiled_cuda(
-    input: &Array,
-    input_scale: &Array,
+    input: &ProjectionRows,
     weight: &Array,
     scale: &Array,
     rows: i32,
@@ -601,12 +634,43 @@ fn linear_tiled_cuda(
             *cell.borrow_mut() = Some(linear_kernel_cuda()?);
         }
         let config = linear_tiled_config(rows, in_dim, out_dim, scale_cols, block)
+            .with_template_arg_bool("WEIGHT_ONLY", input.scales.is_none())
             .with_output_arg([rows, out_dim], Dtype::Float32);
         cell.borrow()
             .as_ref()
             .expect("CUDA FP8 linear kernel initialized")
-            .apply_one_device([input, input_scale, weight, scale], &config, stream)
+            .apply_one_device(
+                [&input.values, input.kernel_scales(), weight, scale],
+                &config,
+                stream,
+            )
     })
+}
+
+// Shared by the tiled and scalar, dense and routed kernels. Compile out
+// input-scale reads for F32 and apply the weight scale before accumulation.
+macro_rules! accumulate_fp8 {
+    ($input:literal, $weight:literal, $xs:literal, $ws:literal) => {
+        concat!(
+            "auto x = input[",
+            $input,
+            "];",
+            "float w = fp8_e4m3_to_float(weight[",
+            $weight,
+            "]);",
+            "float ws = float(scale[",
+            $ws,
+            "]);",
+            "if constexpr (WEIGHT_ONLY) {",
+            " acc += float(x) * (w * ws);",
+            "} else {",
+            " float xs = float(input_scale[",
+            $xs,
+            "]);",
+            " acc += fp8_e4m3_to_float(x) * w * xs * ws;",
+            "}",
+        )
+    };
 }
 
 #[cfg(feature = "cuda")]
@@ -623,12 +687,8 @@ fn linear_kernel_cuda() -> Result<CudaKernel, Exception> {
             "float acc = 0.0f;",
             "if (out_col < OUT_DIM) {",
             " for (uint32_t k = lane_k; k < IN_DIM; k += REDUCTION_TILE) {",
-            "  uint8_t raw = weight[out_col * IN_DIM + k];",
-            "  float x = fp8_e4m3_to_float(input[row * IN_DIM + k]);",
-            "  uint32_t scale_col = k / SCALE_BLOCK;",
-            "  float xs = float(input_scale[row * SCALE_COLS + scale_col]);",
-            "  float ws = float(scale[(out_col / SCALE_BLOCK_ROWS) * SCALE_COLS + scale_col]);",
-            "  acc += x * fp8_e4m3_to_float(raw) * xs * ws;",
+            accumulate_fp8!("row * IN_DIM + k", "size_t(out_col) * IN_DIM + k",
+                 "row * SCALE_COLS + k / SCALE_BLOCK", "(out_col / SCALE_BLOCK_ROWS) * SCALE_COLS + k / SCALE_BLOCK"),
             " }",
             "}",
             "partial[threadIdx.y][threadIdx.x] = acc;",
@@ -647,7 +707,7 @@ fn linear_kernel_cuda() -> Result<CudaKernel, Exception> {
 
 #[cfg(not(feature = "cuda"))]
 fn linear_metal(
-    input: &QuantizedActivations,
+    input: &ProjectionRows,
     weight: &Array,
     scale: &Array,
     block: [i32; 2],
@@ -679,6 +739,7 @@ fn linear_metal(
     };
     let config = config
         .with_template_arg_dtype("OutT", output_dtype)
+        .with_template_arg_bool("WEIGHT_ONLY", input.scales.is_none())
         .with_output_arg([rows, out_dim], output_dtype);
     kernel.with(|cell| {
         if cell.borrow().is_none() {
@@ -692,7 +753,7 @@ fn linear_metal(
             .as_ref()
             .expect("FP8 linear kernel initialized")
             .apply_one_device(
-                [&input.values, &input.scales, weight, scale],
+                [&input.values, input.kernel_scales(), weight, scale],
                 &config,
                 stream,
             )
@@ -715,12 +776,12 @@ fn linear_kernel() -> Result<MetalKernel, Exception> {
             "float acc = 0.0f;",
             "if (out_col < OUT_DIM) {",
             " for (uint k = lane_k; k < IN_DIM; k += REDUCTION_TILE) {",
-            "  uint8_t raw = weight[out_col * IN_DIM + k];",
-            "  float x = fp8_e4m3_to_float(input[input_base + k]);",
-            "  uint scale_col = k / SCALE_BLOCK;",
-            "  float xs = float(input_scale[row * SCALE_COLS + scale_col]);",
-            "  float ws = float(scale[(out_col / SCALE_BLOCK_ROWS) * SCALE_COLS + scale_col]);",
-            "  acc += x * fp8_e4m3_to_float(raw) * xs * ws;",
+            accumulate_fp8!(
+                "input_base + k",
+                "size_t(out_col) * IN_DIM + k",
+                "row * SCALE_COLS + k / SCALE_BLOCK",
+                "(out_col / SCALE_BLOCK_ROWS) * SCALE_COLS + k / SCALE_BLOCK"
+            ),
             " }",
             "}",
             "partial[lane_k][local_col] = acc;",
@@ -748,15 +809,16 @@ fn linear_scalar_kernel() -> Result<MetalKernel, Exception> {
             "uint out_col = elem % OUT_DIM;",
             "uint row = elem / OUT_DIM;",
             "float acc = 0.0f;",
-            "uint weight_base = out_col * IN_DIM;",
+            "size_t weight_base = size_t(out_col) * IN_DIM;",
             "uint input_base = row * IN_DIM;",
             "uint scale_row = out_col / SCALE_BLOCK_ROWS;",
             "for (uint k = 0; k < IN_DIM; ++k) {",
-            " float w = fp8_e4m3_to_float(weight[weight_base + k]);",
-            " uint scale_col = k / SCALE_BLOCK;",
-            " float xs = float(input_scale[row * SCALE_COLS + scale_col]);",
-            " float ws = float(scale[scale_row * SCALE_COLS + scale_col]);",
-            " acc += fp8_e4m3_to_float(input[input_base + k]) * w * xs * ws;",
+            accumulate_fp8!(
+                "input_base + k",
+                "weight_base + k",
+                "row * SCALE_COLS + k / SCALE_BLOCK",
+                "scale_row * SCALE_COLS + k / SCALE_BLOCK"
+            ),
             "}",
             "out[elem] = OutT(acc);"
         ),
@@ -801,6 +863,7 @@ pub fn grouped_linear_with_row_layout(
         None,
         layout,
         STANDARD_BLOCK,
+        false,
         stream,
     )
 }
@@ -816,6 +879,7 @@ pub(super) fn grouped_projection(
     token_indices: Option<&Array>,
     layout: oi_kit_inference_nn::LinearRowLayout,
     block: [i32; 2],
+    preserve_fp32: bool,
     stream: &Stream,
 ) -> Result<Array, Exception> {
     if input.ndim() != 2 || weight.ndim() != 3 || scale.ndim() != 3 || group_ids.ndim() != 1 {
@@ -855,7 +919,7 @@ pub(super) fn grouped_projection(
         Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16
     );
     let cpu = is_cpu_stream(stream)?;
-    let tiled = !cpu && block == STANDARD_BLOCK;
+    let tiled = !cpu && (preserve_fp32 || block == STANDARD_BLOCK);
     let share_tokens = !cfg!(feature = "cuda") && tiled && !floating_bank && input.dim(0) < routes;
     let gathered;
     let input = match token_indices {
@@ -877,17 +941,25 @@ pub(super) fn grouped_projection(
         );
     }
     if !tiled {
-        let output = grouped_reference(input, weight, scale, group_ids, layout, block, stream)?;
+        let output = grouped_reference(
+            input,
+            weight,
+            scale,
+            group_ids,
+            layout,
+            block,
+            preserve_fp32,
+            stream,
+        )?;
         return restore_activation_dtype(output, output_dtype, stream);
     }
     let scale = decode_scale(scale, stream)?;
-    let input = quantize_activations(input, input.dim(0), in_dim, SCALE_BLOCK, stream)?;
+    let input = projection_rows(input, input.dim(0), in_dim, block[1], preserve_fp32, stream)?;
 
     #[cfg(feature = "cuda")]
     let out = restore_activation_dtype(
         grouped_linear_tiled_cuda(
-            &input.values,
-            &input.scales,
+            &input,
             weight,
             &scale,
             group_ids,
@@ -896,6 +968,7 @@ pub(super) fn grouped_projection(
             out_dim,
             scale.dim(2),
             row_width,
+            block,
             stream,
         )?,
         output_dtype,
@@ -910,6 +983,7 @@ pub(super) fn grouped_projection(
         group_ids,
         token_indices.filter(|_| share_tokens),
         row_width,
+        block,
         output_dtype,
         stream,
     )?;
@@ -917,6 +991,7 @@ pub(super) fn grouped_projection(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grouped_reference(
     input: &Array,
     weight: &Array,
@@ -924,6 +999,7 @@ fn grouped_reference(
     group_ids: &Array,
     layout: oi_kit_inference_nn::LinearRowLayout,
     block: [i32; 2],
+    preserve_fp32: bool,
     stream: &Stream,
 ) -> Result<Array, Exception> {
     let routes = input.dim(0);
@@ -947,7 +1023,11 @@ fn grouped_reference(
         (weight.clone(), scale.clone(), group_ids.clone())
     };
     let weight = dequantize_with_block_geometry(&weight, &scale, layout, block, stream)?;
-    let input = activation_reference(input, routes, input.dim(1), block[1], stream)?;
+    let input = if preserve_fp32 {
+        input.as_dtype(Dtype::Float32, stream)?
+    } else {
+        activation_reference(input, routes, input.dim(1), block[1], stream)?
+    };
     grouped_matmul(
         &input,
         &weight.swap_axes(-1, -2, stream)?,
@@ -960,8 +1040,7 @@ fn grouped_reference(
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "cuda")]
 fn grouped_linear_tiled_cuda(
-    input: &Array,
-    input_scale: &Array,
+    input: &ProjectionRows,
     weight: &Array,
     scale: &Array,
     group_ids: &Array,
@@ -970,20 +1049,35 @@ fn grouped_linear_tiled_cuda(
     out_dim: i32,
     scale_cols: i32,
     row_width: i32,
+    block: [i32; 2],
     stream: &Stream,
 ) -> Result<Array, Exception> {
     GROUPED_LINEAR_KERNEL.with(|cell| -> Result<_, Exception> {
         if cell.borrow().is_none() {
             *cell.borrow_mut() = Some(grouped_linear_kernel_cuda()?);
         }
-        let config =
-            grouped_tiled_config(routes, in_dim, out_dim, scale.dim(1), scale_cols, row_width)
-                .with_output_arg([routes, out_dim], Dtype::Float32);
+        let config = grouped_tiled_config(
+            routes,
+            in_dim,
+            out_dim,
+            scale.dim(1),
+            scale_cols,
+            row_width,
+            block,
+        )
+        .with_template_arg_bool("WEIGHT_ONLY", input.scales.is_none())
+        .with_output_arg([routes, out_dim], Dtype::Float32);
         cell.borrow()
             .as_ref()
             .expect("CUDA grouped FP8 linear kernel initialized")
             .apply_one_device(
-                [input, input_scale, weight, scale, group_ids],
+                [
+                    &input.values,
+                    input.kernel_scales(),
+                    weight,
+                    scale,
+                    group_ids,
+                ],
                 &config,
                 stream,
             )
@@ -1005,10 +1099,9 @@ fn grouped_linear_kernel_cuda() -> Result<CudaKernel, Exception> {
             "float acc = 0.0f;",
             "if (out_col < OUT_DIM) {",
             " for (uint32_t k = lane_k; k < IN_DIM; k += REDUCTION_TILE) {",
-            "  uint32_t wi = (group * OUT_DIM + out_col) * IN_DIM + k;",
-            "  uint32_t si = (group * SCALE_OUT + (out_col / ROW_WIDTH) * ROW_SCALES + (out_col % ROW_WIDTH) / SCALE_BLOCK) * SCALE_COLS + k / SCALE_BLOCK;",
-            "  float xs = float(input_scale[route * SCALE_COLS + k / SCALE_BLOCK]);",
-            "  acc += fp8_e4m3_to_float(input[route * IN_DIM + k]) * fp8_e4m3_to_float(weight[wi]) * xs * float(scale[si]);",
+            "  size_t wi = (size_t(group) * OUT_DIM + out_col) * IN_DIM + k;",
+            "  uint32_t si = (group * SCALE_OUT + (out_col / ROW_WIDTH) * ROW_SCALES + (out_col % ROW_WIDTH) / SCALE_BLOCK_ROWS) * SCALE_COLS + k / SCALE_BLOCK;",
+            accumulate_fp8!("route * IN_DIM + k", "wi", "route * SCALE_COLS + k / SCALE_BLOCK", "si"),
             " }",
             "}",
             "partial[threadIdx.y][threadIdx.x] = acc;",
@@ -1028,12 +1121,13 @@ fn grouped_linear_kernel_cuda() -> Result<CudaKernel, Exception> {
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(feature = "cuda"))]
 fn grouped_linear_metal(
-    input: &QuantizedActivations,
+    input: &ProjectionRows,
     weight: &Array,
     scale: &Array,
     group_ids: &Array,
     token_indices: Option<&Array>,
     row_width: i32,
+    block: [i32; 2],
     output_dtype: Dtype,
     stream: &Stream,
 ) -> Result<Array, Exception> {
@@ -1051,6 +1145,7 @@ fn grouped_linear_metal(
                 scale.dim(1),
                 scale.dim(2),
                 row_width,
+                block,
             ),
         )
     } else {
@@ -1061,8 +1156,9 @@ fn grouped_linear_metal(
                 .with_template_arg_int("OUT_DIM", out_dim)
                 .with_template_arg_int("SCALE_OUT", scale.dim(1))
                 .with_template_arg_int("ROW_WIDTH", row_width)
-                .with_template_arg_int("ROW_SCALES", ceil_div(row_width, SCALE_BLOCK))
-                .with_template_arg_int("SCALE_BLOCK", SCALE_BLOCK)
+                .with_template_arg_int("ROW_SCALES", ceil_div(row_width, block[0]))
+                .with_template_arg_int("SCALE_BLOCK_ROWS", block[0])
+                .with_template_arg_int("SCALE_BLOCK", block[1])
                 .with_template_arg_int("SCALE_COLS", scale.dim(2))
                 .with_grid([routes * out_dim, 1, 1])
                 .with_thread_group([256, 1, 1]),
@@ -1071,6 +1167,7 @@ fn grouped_linear_metal(
     let config = config
         .with_template_arg_bool("INDEXED_INPUT", token_indices.is_some())
         .with_template_arg_dtype("OutT", output_dtype)
+        .with_template_arg_bool("WEIGHT_ONLY", input.scales.is_none())
         .with_output_arg([routes, out_dim], output_dtype);
     kernel.with(|cell| {
         if cell.borrow().is_none() {
@@ -1086,7 +1183,7 @@ fn grouped_linear_metal(
             .apply_one_device(
                 [
                     &input.values,
-                    &input.scales,
+                    input.kernel_scales(),
                     weight,
                     scale,
                     group_ids,
@@ -1116,10 +1213,9 @@ fn grouped_linear_kernel() -> Result<MetalKernel, Exception> {
             "float acc = 0.0f;",
             "if (out_col < OUT_DIM) {",
             " for (uint k = lane_k; k < IN_DIM; k += REDUCTION_TILE) {",
-            "  uint wi = (group * OUT_DIM + out_col) * IN_DIM + k;",
-            "  uint si = (group * SCALE_OUT + (out_col / ROW_WIDTH) * ROW_SCALES + (out_col % ROW_WIDTH) / SCALE_BLOCK) * SCALE_COLS + k / SCALE_BLOCK;",
-            "  float xs = float(input_scale[input_row * SCALE_COLS + k / SCALE_BLOCK]);",
-            "  acc += fp8_e4m3_to_float(input[input_base + k]) * fp8_e4m3_to_float(weight[wi]) * xs * float(scale[si]);",
+            "  size_t wi = (size_t(group) * OUT_DIM + out_col) * IN_DIM + k;",
+            "  uint si = (group * SCALE_OUT + (out_col / ROW_WIDTH) * ROW_SCALES + (out_col % ROW_WIDTH) / SCALE_BLOCK_ROWS) * SCALE_COLS + k / SCALE_BLOCK;",
+            accumulate_fp8!("input_base + k", "wi", "input_row * SCALE_COLS + k / SCALE_BLOCK", "si"),
             " }",
             "}",
             "partial[lane_k][local_col] = acc;",
@@ -1148,16 +1244,12 @@ fn grouped_linear_scalar_kernel() -> Result<MetalKernel, Exception> {
             "uint route = elem / OUT_DIM;",
             "uint group = uint(group_ids[route]);",
             "float acc = 0.0f;",
-            "uint weight_base = (group * OUT_DIM + out_col) * IN_DIM;",
+            "size_t weight_base = (size_t(group) * OUT_DIM + out_col) * IN_DIM;",
             "uint input_row = INDEXED_INPUT ? uint(token_indices[route]) : route;",
             "uint input_base = input_row * IN_DIM;",
-            "uint scale_base = (group * SCALE_OUT + (out_col / ROW_WIDTH) * ROW_SCALES + (out_col % ROW_WIDTH) / SCALE_BLOCK) * SCALE_COLS;",
+            "uint scale_base = (group * SCALE_OUT + (out_col / ROW_WIDTH) * ROW_SCALES + (out_col % ROW_WIDTH) / SCALE_BLOCK_ROWS) * SCALE_COLS;",
             "for (uint k = 0; k < IN_DIM; ++k) {",
-            " float w = fp8_e4m3_to_float(weight[weight_base + k]);",
-            " uint scale_col = k / SCALE_BLOCK;",
-            " float xs = float(input_scale[input_row * SCALE_COLS + scale_col]);",
-            " float ws = float(scale[scale_base + scale_col]);",
-            " acc += fp8_e4m3_to_float(input[input_base + k]) * w * xs * ws;",
+            accumulate_fp8!("input_base + k", "weight_base + k", "input_row * SCALE_COLS + k / SCALE_BLOCK", "scale_base + k / SCALE_BLOCK"),
             "}",
             "out[elem] = OutT(acc);"
         ),
@@ -1462,6 +1554,8 @@ const METAL_HEADER: &str = concat!(
 
 #[cfg(feature = "cuda")]
 const CUDA_HEADER: &str = concat!(
+    "#include <cuda/std/cstddef>\n",
+    "using cuda::std::size_t;\n",
     "#include <cooperative_groups.h>\n",
     "#include <cuda_fp16.h>\n",
     "#include <cuda/std/cstdint>\n",

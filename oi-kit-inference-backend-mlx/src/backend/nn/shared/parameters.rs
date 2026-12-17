@@ -80,12 +80,11 @@ impl BlockwiseAttentionBackend for MlxNeuralBackend {
 
 pub(super) fn parameter_topology(
     module: &impl PhysicalParameters,
-    mut weight: ParameterSpec,
+    weight: ParameterSpec,
     bias: Option<ParameterSpec>,
     format: &LinearFormatSpec,
 ) -> Result<BTreeMap<String, ParameterSpec>, ComputeError> {
-    weight.linear_row_layout = format.row_layout();
-    weight.nvfp4_outer_factor = format.nvfp4_outer_factor();
+    let weight = weight.with_linear_format(format);
     format.validate_for_weight(&weight)?;
     module
         .parameters()

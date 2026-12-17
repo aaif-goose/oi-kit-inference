@@ -408,7 +408,7 @@ ordinary prefill also advances prediction state to its architecture-declared
 prefix-relative frontier. Callers do not need to enter speculative generation
 before saving a complete prompt cache.
 
-Schema version 10 records the following.
+Schema version 11 records the following.
 
 - model family, effective type, checkpoint identity, and an architecture
   fingerprint;
@@ -419,8 +419,11 @@ Schema version 10 records the following.
 - block ranges, shapes, dtypes, and payload digests; and
 - exact prefix token identity plus the caller's processed-prefix fingerprint.
 
-Load requires schema version 10 and preserves the admitted source precision
-for affine companions. Model family, architecture fingerprint,
+Load requires schema version 11. Recompute prefixes saved under earlier
+schemas. Equal shapes and tensor dtypes can conceal different activation
+precision, attention selection or rounding of inputs to packed projections.
+The loader preserves the admitted source precision for affine companions.
+Model family, architecture fingerprint,
 prefix identity, layer ownership, topology, state representation, tensor
 geometry, and payload digests must match before arrays become live. Multimodal
 applications should include media bytes and processor settings in the

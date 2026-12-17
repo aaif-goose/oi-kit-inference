@@ -26,6 +26,8 @@ pub struct EffectiveParameterLayout {
     pub shape: Vec<u64>,
     /// Placement of logical rows within the encoded storage.
     pub row_layout: oi_kit_inference_nn::LinearRowLayout,
+    /// Selected arithmetic of the operator that consumes this parameter.
+    pub arithmetic: oi_kit_inference_nn::LinearArithmetic,
     /// Apply the outer factor after decoding the E2M1 block value.
     pub nvfp4_outer_factor: bool,
     scale: Option<String>,
@@ -39,6 +41,7 @@ impl EffectiveParameterLayout {
             format,
             shape,
             row_layout: oi_kit_inference_nn::LinearRowLayout::Contiguous,
+            arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
             nvfp4_outer_factor: false,
             scale: None,
             affine_bias: None,

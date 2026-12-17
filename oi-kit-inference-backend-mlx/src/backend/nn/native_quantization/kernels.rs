@@ -1,66 +1,5 @@
 use super::*;
 
-pub(super) fn nvfp4_activation_kernel() -> Result<MetalKernel, Exception> {
-    MetalKernel::new(
-        "native_nvfp4_q8_0_activation",
-        ["input"],
-        ["quants", "scales"],
-        r#"
-        uint col = thread_position_in_grid.x;
-        uint row = thread_position_in_grid.y;
-        uint i = row * IN_DIM + col;
-        float value = float(input[i]);
-        float scale = metal::precise::divide(simd_max(abs(value)), 127.0f);
-        // Round with the F32 reciprocal before narrowing the stored scale.
-        float inverse = scale == 0.0f ? 0.0f : metal::precise::divide(1.0f, scale);
-        quants[i] = char(rint(value * inverse));
-        if (col % 32 == 0) scales[i / 32] = half(scale);
-        "#,
-        "",
-        true,
-        false,
-    )
-}
-
-pub(super) fn nvfp4_dot_kernel() -> Result<MetalKernel, Exception> {
-    MetalKernel::new(
-        "native_nvfp4_q8_0_dot",
-        ["quants", "scales", "weight"],
-        ["out"],
-        r#"
-        const int codes[16] = {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
-        uint lane = thread_position_in_grid.x;
-        uint col = thread_position_in_grid.y;
-        uint row = thread_position_in_grid.z;
-        // Eight lanes form each 16-value integer dot. Keep four separate
-        // F32 accumulators across superblocks before the final reduction.
-        uint group = lane / 8;
-        uint pair = lane % 8;
-        uint w = (ROW_START + col) * BLOCKS * 36;
-        uint x = row * BLOCKS * 64;
-        float acc = 0.0f;
-        for (uint block = 0; block < BLOCKS; ++block) {
-            uint base = w + block * 36;
-            uint packed = weight[base + 4 + group * 8 + pair];
-            uint i = x + block * 64 + group * 16 + pair;
-            int dot = int(quants[i]) * codes[packed & 15] + int(quants[i + 8]) * codes[packed >> 4];
-            dot += simd_shuffle_xor(dot, 4);
-            dot += simd_shuffle_xor(dot, 2);
-            dot += simd_shuffle_xor(dot, 1);
-            uint s = weight[base + group];
-            float d = s < 8 ? float(s) / 1024.0f : ldexp(1.0f + float(s & 7) / 8.0f, int(s >> 3) - 8);
-            acc = fma(float(dot), (s < 127 ? d : NAN) * float(scales[i / 32]), acc);
-        }
-        float sum = acc + simd_shuffle_xor(acc, 8);
-        sum += simd_shuffle_xor(sum, 16);
-        if (lane == 0) out[row * OUT_DIM + col] = T(sum);
-        "#,
-        "",
-        true,
-        false,
-    )
-}
-
 pub(super) fn iq_linear_kernel(
     format: NativeQuantizationFormat,
     big_endian: bool,
@@ -179,23 +118,25 @@ pub(super) fn iq_grouped_kernel(
 ) -> Result<MetalKernel, Exception> {
     MetalKernel::new(
         format!("native_{format:?}_grouped_be_{big_endian}").to_lowercase(),
-        ["input", "weight", "group_ids"],
+        ["input", "weight", "group_ids", "indices"],
         ["out"],
-        concat!(
-            "uint lane = thread_position_in_grid.x;",
-            "uint item = thread_position_in_grid.y;",
-            "uint row = item / OUT_DIM;",
-            "uint out_col = item % OUT_DIM;",
-            "uint group = uint(group_ids[row]);",
-            "uint physical_row = group * PHYSICAL_ROWS + ROW_START + out_col;",
-            "uint row_base = physical_row * BLOCKS * BLOCK_BYTES;",
-            "float acc = 0.0f;",
-            "for (uint col = lane; col < IN_DIM; col += 32) {",
-            " acc += float(input[row * IN_DIM + col]) * iq_value(weight, row_base, col);",
-            "}",
-            "float total = simd_sum(acc);",
-            "if (lane == 0) out[row * OUT_DIM + out_col] = T(total);"
-        ),
+        r#"
+        uint lane = thread_position_in_grid.x;
+        uint column = thread_position_in_grid.y;
+        uint row = thread_position_in_grid.z;
+        uint source = INDEXED ? uint(indices[row]) : row / SLOTS;
+        uint group = uint(group_ids[row]);
+        float acc = 0.0f;
+        if (group < MATRIX_COUNT && source < uint(input_shape[0])) {
+            size_t physical_row = size_t(group) * PHYSICAL_ROWS + ROW_START + column;
+            device const uchar* packed = weight + physical_row * BLOCKS * BLOCK_BYTES;
+            for (uint col = lane; col < IN_DIM; col += 32) {
+                acc += float(input[size_t(source) * IN_DIM + col]) * iq_value(packed, 0, col);
+            }
+        }
+        float total = simd_sum(acc);
+        if (lane == 0) out[size_t(row) * OUT_DIM + column] = T(total);
+        "#,
         iq_metal_header(format, big_endian),
         true,
         false,
@@ -244,88 +185,34 @@ fn q4k_vector_kernel(grouped: bool) -> Result<MetalKernel, Exception> {
         },
         ["out"],
         source,
-        Q4K_METAL_HEADER,
+        include_str!("qk_vector_block.metal"),
         true,
         false,
     )
 }
 
 pub(super) fn q5k_linear_kernel() -> Result<MetalKernel, Exception> {
-    // Port of llama.cpp's MIT-licensed Q5_K Metal matrix-vector lane layout,
-    // adapted to MLX custom-kernel arguments and output dtypes.
     MetalKernel::new(
         "native_q5k_decode",
         ["input", "weight"],
         ["out"],
-        concat!(
-            "uint lane = thread_position_in_grid.x;",
-            "uint out_col = thread_position_in_grid.y;",
-            "uint tid = lane / 4u;",
-            "uint ix = lane % 4u;",
-            "uint iq = tid / 4u;",
-            "uint ir = tid % 4u;",
-            "uint l0 = 8u * ir;",
-            "uint q_offset = 32u * iq + l0;",
-            "uint input_offset = 64u * iq + l0;",
-            "uint hm1 = 1u << (2u * iq);",
-            "uint hm2 = hm1 << 1u;",
-            "uint hm3 = hm1 << 4u;",
-            "uint hm4 = hm2 << 4u;",
-            "float sum = 0.0f;",
-            "if (out_col < OUT_DIM) {",
-            " uint physical_row = ROW_START + out_col;",
-            " uint row_base = physical_row * BLOCKS * 176u;",
-            " for (uint block = ix; block < BLOCKS; block += 4u) {",
-            "  uint base = row_base + block * 176u;",
-            "  const device uchar* q1 = weight + base + 48u + q_offset;",
-            "  const device uchar* q2 = q1 + 64u;",
-            "  const device uchar* qh = weight + base + 16u + l0;",
-            "  const device ushort* scales = (const device ushort*)(weight + base + 4u) + iq;",
-            "  ushort sc16[4];",
-            "  thread uchar* sc8 = (thread uchar*)sc16;",
-            "  sc16[0] = scales[0] & 0x3f3fu;",
-            "  sc16[1] = scales[2] & 0x3f3fu;",
-            "  sc16[2] = ((scales[4] >> 0u) & 0x0f0fu) | ((scales[0] & 0xc0c0u) >> 2u);",
-            "  sc16[3] = ((scales[4] >> 4u) & 0x0f0fu) | ((scales[2] & 0xc0c0u) >> 2u);",
-            "  uint input_base = block * 256u + input_offset;",
-            "  float yl[16];",
-            "  float yh[16];",
-            "  float4 sumy = float4(0.0f);",
-            "  for (uint i = 0; i < 8u; ++i) {",
-            "   yl[i] = float(input[input_base + i]);",
-            "   yl[i + 8u] = float(input[input_base + 32u + i]);",
-            "   yh[i] = float(input[input_base + 128u + i]);",
-            "   yh[i + 8u] = float(input[input_base + 160u + i]);",
-            "   sumy[0] += yl[i]; sumy[1] += yl[i + 8u];",
-            "   sumy[2] += yh[i]; sumy[3] += yh[i + 8u];",
-            "  }",
-            "  float4 acc1 = float4(0.0f);",
-            "  float4 acc2 = float4(0.0f);",
-            "  for (uint i = 0; i < 8u; ++i) {",
-            "   uint h = uint(qh[i]);",
-            "   acc1[0] += yl[i] * float(q1[i] & 0x0fu);",
-            "   acc1[1] += yl[i + 8u] * float(q1[i] & 0xf0u);",
-            "   acc1[2] += yh[i] * float(q2[i] & 0x0fu);",
-            "   acc1[3] += yh[i + 8u] * float(q2[i] & 0xf0u);",
-            "   acc2[0] += (h & hm1) != 0u ? yl[i] : 0.0f;",
-            "   acc2[1] += (h & hm2) != 0u ? yl[i + 8u] : 0.0f;",
-            "   acc2[2] += (h & hm3) != 0u ? yh[i] : 0.0f;",
-            "   acc2[3] += (h & hm4) != 0u ? yh[i + 8u] : 0.0f;",
-            "  }",
-            "  float d = float(*(const device half*)(weight + base));",
-            "  float dm = float(*(const device half*)(weight + base + 2u));",
-            "  sum += d * (float(sc8[0]) * (acc1[0] + 16.0f * acc2[0]) +",
-            "              float(sc8[1]) * (acc1[1] / 16.0f + 16.0f * acc2[1]) +",
-            "              float(sc8[4]) * (acc1[2] + 16.0f * acc2[2]) +",
-            "              float(sc8[5]) * (acc1[3] / 16.0f + 16.0f * acc2[3])) -",
-            "         dm * (sumy[0] * float(sc8[2]) + sumy[1] * float(sc8[3]) +",
-            "               sumy[2] * float(sc8[6]) + sumy[3] * float(sc8[7]));",
-            " }",
-            "}",
-            "float total = simd_sum(sum);",
-            "if (lane == 0u && out_col < OUT_DIM) out[out_col] = T(total);"
-        ),
-        "",
+        r#"
+        uint lane = thread_position_in_grid.x;
+        uint out_col = thread_position_in_grid.y;
+        float sum = 0.0f;
+        if (out_col < OUT_DIM) {
+            size_t physical_row = ROW_START + out_col;
+            uint part = lane / 4u;
+            for (uint block = lane % 4u; block < BLOCKS; block += 4u) {
+                float4 values[8];
+                qk_vector_block<true>(weight + (physical_row * BLOCKS + block) * 176u, part, values);
+                sum += qk_vector_dot(input + block * 256u, part, values);
+            }
+        }
+        float total = simd_sum(sum);
+        if (lane == 0u && out_col < OUT_DIM) out[out_col] = T(total);
+        "#,
+        include_str!("qk_vector_block.metal"),
         true,
         false,
     )
@@ -550,10 +437,7 @@ pub(super) fn qk_f32_matmul_kernel(
     )
 }
 
-fn qk_matmul_header(
-    format: NativeQuantizationFormat,
-    vectorized: bool,
-) -> Result<String, Exception> {
+fn qk_matmul_header(format: NativeQuantizationFormat, fp32: bool) -> Result<String, Exception> {
     let (block_bytes, body) = match format {
         NativeQuantizationFormat::GgufQ4K => (
             Q4_K_BLOCK_BYTES,
@@ -572,7 +456,7 @@ fn qk_matmul_header(
                 " uint i = (chunk_in_block * 16u + j) & 31u;",
                 " uint packed = uint(weight[base + 16u + (group >> 1u) * 32u + i]);",
                 " uint q = (group & 1u) == 0u ? (packed & 15u) : (packed >> 4u);",
-                " values[j] = half(d * float(scale) * float(q) - dm * float(minv));",
+                " values[j] = qk_element(d * float(scale) * float(q) - dm * float(minv));",
                 "}"
             ),
         ),
@@ -580,7 +464,7 @@ fn qk_matmul_header(
             Q5_K_BLOCK_BYTES,
             include_str!("q5k_dequantize.metal"),
         ),
-        NativeQuantizationFormat::GgufQ6K if vectorized => (
+        NativeQuantizationFormat::GgufQ6K if fp32 => (
             Q6_K_BLOCK_BYTES,
             include_str!("q6k_dequantize_four.metal"),
         ),
@@ -600,7 +484,7 @@ fn qk_matmul_header(
                 " else if (quarter == 1u) q = (uint(weight[ql + 32u + i]) & 15u) | (((high >> 2u) & 3u) << 4u);",
                 " else if (quarter == 2u) q = (uint(weight[ql + i]) >> 4u) | (((high >> 4u) & 3u) << 4u);",
                 " else q = (uint(weight[ql + 32u + i]) >> 4u) | (((high >> 6u) & 3u) << 4u);",
-                " values[j] = half(d * float(scale) * float(int(q) - 32));",
+                " values[j] = qk_element(d * float(scale) * float(int(q) - 32));",
                 "}"
             ),
         ),
@@ -613,18 +497,21 @@ fn qk_matmul_header(
     Ok(format!(
         concat!(
             "#include <metal_simdgroup_matrix>\n",
+            "using qk_element = {element};\n",
+            "using qk_element4 = {element}4;\n",
             "constant uint QK_BLOCK_BYTES = {block_bytes}u;\n",
             "float qk_half(const device uint8_t* weight, size_t offset) {{",
             " uint bits = uint(weight[offset]) | (uint(weight[offset + 1u]) << 8u);",
             " return float(as_type<half>(ushort(bits)));",
             "}}\n",
-            "void qk_dequantize_16(const device uint8_t* weight, uint row_base, uint chunk, thread half* values) {{",
+            "void qk_dequantize_16(const device uint8_t* weight, uint row_base, uint chunk, thread qk_element* values) {{",
             " uint block = chunk >> 4u; uint chunk_in_block = chunk & 15u;",
             " uint base = row_base + block * QK_BLOCK_BYTES;",
             " {body}",
             "}}\n"
         ),
         block_bytes = block_bytes,
+        element = if fp32 { "float" } else { "half" },
         body = body,
     ))
 }

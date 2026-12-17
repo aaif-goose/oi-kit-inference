@@ -57,9 +57,10 @@ pub(crate) fn project(
     format: GgmlType,
     columns: usize,
     outputs: usize,
+    packed_activations: bool,
     matrix_tiles: bool,
 ) -> Result<Tensor> {
-    let (format_id, block_width, _) = format_geometry(format)?;
+    let (format_id, block_width, block_bytes) = format_geometry(format)?;
     let activation_bytes = if block_width == 32 { 36 } else { 292 };
     let mut shape = input.dims().to_vec();
     let width = shape.last_mut().ok_or_else(|| {
@@ -72,6 +73,31 @@ pub(crate) fn project(
     *width = outputs;
     if rows == 0 {
         return Tensor::zeros(shape, DType::F32, input.device());
+    }
+    if !packed_activations {
+        // Keep one group of 32 lanes on each output. Each lane unpacks one
+        // weight at a time and shares it across up to four input rows.
+        return Launch {
+            kernel: "packed_weight_matmul",
+            shape: &shape.into(),
+            dtype: DType::F32,
+            grid: MTLSize {
+                width: 32,
+                height: outputs,
+                depth: rows.div_ceil(4),
+            },
+            group: 32,
+        }
+        .binary(
+            input,
+            weight,
+            [
+                u32::try_from(columns)?,
+                format_id,
+                u32::try_from(block_bytes)?,
+                u32::try_from(rows)?,
+            ],
+        );
     }
     let blocks = columns / block_width;
     let blocks_total = input.elem_count() / block_width;

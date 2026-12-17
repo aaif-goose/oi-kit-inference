@@ -42,37 +42,33 @@ pub(crate) fn packed_routed_encoding(quantization: WeightQuantization) -> Option
     }
 }
 
-/// K-block formats with little-endian native Metal grouped projections.
-pub(crate) fn grouped_k_encoding(quantization: WeightQuantization) -> Option<GgmlType> {
+/// Packed weights that reuse decoded values across sorted F32 activations.
+pub(crate) fn grouped_tile_encoding(quantization: WeightQuantization) -> Option<GgmlType> {
     match quantization.gguf_iquant() {
         Some((ty @ (GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K), GgufEndian::Little)) => {
             Some(ty)
         }
-        _ => None,
+        _ => packed_routed_encoding(quantization),
     }
 }
 
-/// Tries the packed Metal route using original token rows or fused gate/up activation.
-pub(crate) fn try_packed_grouped_projection(
+/// Gather the source token in the projection kernel. The input stays in F32
+/// even for IQ4_NL and Q8_0 expert banks.
+pub(crate) fn try_indexed_grouped_projection(
     input: &Array,
     weight: &Array,
     shape: [i32; 3],
     quantization: WeightQuantization,
     groups: &mut GroupedProjectionRows<'_>,
-    activation: super::packed_metal::ProjectionActivation<'_>,
+    indices: &Array,
     stream: &Stream,
 ) -> Result<Option<Array>, Exception> {
-    use super::packed_metal::ProjectionActivation;
-    let indexed_tile = match activation {
-        ProjectionActivation::Indexed(ids) if use_grouped_k_tiles(groups.ids.dim(0), shape[0]) => {
-            grouped_k_encoding(quantization).map(|encoding| (encoding, ids))
-        }
-        _ => None,
-    };
-    let Some(encoding) = indexed_tile
-        .map(|(ty, _)| ty)
-        .or_else(|| packed_routed_encoding(quantization))
-    else {
+    let tiled = use_grouped_k_tiles(groups.ids.dim(0), shape[0]);
+    let Some(encoding) = (if tiled {
+        grouped_tile_encoding(quantization)
+    } else {
+        packed_routed_encoding(quantization)
+    }) else {
         return Ok(None);
     };
     if weight.dtype() != Dtype::Uint8
@@ -81,32 +77,80 @@ pub(crate) fn try_packed_grouped_projection(
     {
         return Ok(None);
     }
-    let fits = input.ndim() == 2
-        && (input.dim(0) > 0 || groups.ids.size() == 0)
-        && match activation {
-            ProjectionActivation::Indexed(rows) => {
-                input.dim(1) == shape[2]
-                    && rows.ndim() == 1
-                    && rows.dtype() == Dtype::Int32
-                    && rows.shape() == groups.ids.shape()
-            }
-            ProjectionActivation::Softcapped { .. } => {
-                shape[2].checked_mul(2) == Some(input.dim(1)) && input.dim(0) == groups.ids.dim(0)
-            }
-            _ => false,
-        };
-    if !fits {
+    if input.ndim() != 2
+        || input.dim(1) != shape[2]
+        || (input.dim(0) == 0 && groups.ids.size() != 0)
+        || indices.ndim() != 1
+        || indices.dtype() != Dtype::Int32
+        || indices.shape() != groups.ids.shape()
+    {
         return Err(Exception::custom(
-            "packed grouped projection geometry mismatch",
+            "indexed grouped projection geometry mismatch",
         ));
     }
     let view =
         NativeQuantizedTensor::from_iq_array(weight.clone(), &shape, encoding, GgufEndian::Little)?;
-    if let Some((_, ids)) = indexed_tile {
+    if tiled {
         let tiles = groups.tiles(shape[0], GROUPED_K_TILE_ROWS, stream)?;
-        return grouped_k_tiles(input, &view, &tiles, Some(ids), stream).map(Some);
+        return grouped_k_tiles(input, &view, &tiles, Some(indices), stream).map(Some);
     }
-    super::packed_metal::grouped(input, &view, encoding, groups, activation, stream).map(Some)
+    iq_grouped_metal(
+        input,
+        &view,
+        groups.ids,
+        BankInputs::Indexed(indices),
+        stream,
+    )
+    .map(Some)
+}
+
+/// Projects selected experts in token order. Gate/up shares the original
+/// input across slots. Down consumes one activated row per selected slot.
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+pub(crate) fn routed_decode_projection(
+    input: &Array,
+    weights: &Array,
+    shape: [i32; 3],
+    encoding: GgmlType,
+    group_ids: &Array,
+    shared: bool,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    if !matches!(encoding, GgmlType::IQ4NL | GgmlType::Q8_0)
+        || input.ndim() != 2
+        || input.dim(1) != shape[2]
+        || group_ids.ndim() != 2
+        || group_ids.dtype() != Dtype::Int32
+        || group_ids.dim(1) <= 0
+        || input.dim(0) as usize
+            != if shared {
+                group_ids.dim(0) as usize
+            } else {
+                group_ids.size()
+            }
+    {
+        return Err(Exception::custom(
+            "packed routed decode projection geometry mismatch",
+        ));
+    }
+    let view = NativeQuantizedTensor::from_iq_array(
+        weights.clone(),
+        &shape,
+        encoding,
+        GgufEndian::Little,
+    )?;
+    let layout = if shared {
+        BankInputs::Slots(group_ids.dim(1))
+    } else {
+        BankInputs::Rows
+    };
+    iq_grouped_metal(
+        input,
+        &view,
+        &group_ids.reshape(&[-1], stream)?,
+        layout,
+        stream,
+    )
 }
 
 /// Applies a group-major native quantized matrix bank.
@@ -135,6 +179,8 @@ fn native_grouped_linear(
             NativeQuantizationFormat::GgufQ4K
                 | NativeQuantizationFormat::GgufQ5K
                 | NativeQuantizationFormat::GgufQ6K
+                | NativeQuantizationFormat::GgufIQ4NL
+                | NativeQuantizationFormat::GgufQ8_0
         ) && weight.storage.endian == GgufEndian::Little
             && use_grouped_k_tiles(input.dim(0), weight.matrix_count)
         {
@@ -148,20 +194,7 @@ fn native_grouped_linear(
             NativeQuantizationFormat::GgufQ5_1 if weight.storage.endian == GgufEndian::Little => {
                 q5_1_grouped_metal(input, weight, group_ids, stream)
             }
-            format @ (NativeQuantizationFormat::GgufIQ4NL | NativeQuantizationFormat::GgufQ8_0)
-                if weight.storage.endian == GgufEndian::Little =>
-            {
-                let encoding = format.ggml_type().expect("packed group encoding");
-                super::packed_metal::grouped(
-                    input,
-                    weight,
-                    encoding,
-                    groups,
-                    super::packed_metal::ProjectionActivation::Rows,
-                    stream,
-                )
-            }
-            _ => iq_grouped_metal(input, weight, group_ids, stream),
+            _ => iq_grouped_metal(input, weight, group_ids, BankInputs::Rows, stream),
         };
     }
     native_grouped_linear_cpu(input, weight, group_ids, stream)
@@ -708,62 +741,6 @@ pub(super) fn q5_1_config(
         .with_output_arg([output_rows, output_cols], dtype)
 }
 
-// A Q8_0 activation block shares one half-precision scale across 32 values.
-pub(super) fn nvfp4_linear_metal(
-    input: &Array,
-    view: &NativeQuantizedTensor,
-    stream: &Stream,
-) -> Result<Array, Exception> {
-    let dtype = validate_activation_dtype(input)?;
-    if input.dim(-1) != view.columns {
-        return Err(Exception::custom(
-            "NVFP4 activation width differs from packed weight columns",
-        ));
-    }
-    let rows = input.size() as i32 / view.columns;
-    let flat = input.reshape(&[rows, view.columns], stream)?;
-    let activation_config = CustomKernelConfig::new()
-        .with_template_arg_int("IN_DIM", view.columns)
-        .with_grid([view.columns, rows, 1])
-        .with_thread_group([32, 1, 1])
-        .with_output_arg(flat.shape(), Dtype::Int8)
-        .with_output_arg([rows, view.columns / 32], Dtype::Float16);
-    let activations = NVFP4_ACTIVATION_KERNEL.with(|cell| {
-        let mut kernel = cell.borrow_mut();
-        if kernel.is_none() {
-            *kernel = Some(nvfp4_activation_kernel()?);
-        }
-        kernel
-            .as_ref()
-            .expect("NVFP4 activation kernel initialized")
-            .apply_device([&flat], &activation_config, stream)
-    })?;
-    let [quants, scales]: [Array; 2] = activations
-        .try_into()
-        .map_err(|_| Exception::custom("NVFP4 activation kernel output count mismatch"))?;
-    let config = CustomKernelConfig::new()
-        .with_template_arg_dtype("T", dtype)
-        .with_template_arg_int("OUT_DIM", view.rows)
-        .with_template_arg_int("BLOCKS", view.columns / 64)
-        .with_template_arg_int("ROW_START", view.row_start)
-        .with_grid([32, view.rows, rows])
-        .with_thread_group([32, 1, 1])
-        .with_output_arg([rows, view.rows], dtype);
-    let output = NVFP4_DOT_KERNEL.with(|cell| {
-        let mut kernel = cell.borrow_mut();
-        if kernel.is_none() {
-            *kernel = Some(nvfp4_dot_kernel()?);
-        }
-        kernel
-            .as_ref()
-            .expect("NVFP4 dot kernel initialized")
-            .apply_one_device([&quants, &scales, view.storage.bytes()], &config, stream)
-    })?;
-    let mut shape = input.shape()[..input.ndim() - 1].to_vec();
-    shape.push(view.rows);
-    output.reshape(&shape, stream)
-}
-
 pub(super) fn iq_linear_metal(
     input: &Array,
     view: &NativeQuantizedTensor,
@@ -904,14 +881,31 @@ pub(super) fn iq_embedding_metal(
     output.reshape(&shape, stream)
 }
 
-pub(super) fn iq_grouped_metal(
+enum BankInputs<'a> {
+    Rows,
+    Indexed(&'a Array),
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    Slots(i32),
+}
+
+fn iq_grouped_metal(
     input: &Array,
     view: &NativeQuantizedTensor,
     group_ids: &Array,
+    layout: BankInputs<'_>,
     stream: &Stream,
 ) -> Result<Array, Exception> {
     let dtype = validate_activation_dtype(input)?;
-    let rows = input.dim(0);
+    let rows = group_ids.dim(0);
+    if rows == 0 {
+        return safemlx::ops::zeros_dtype(&[0, view.rows], dtype, stream);
+    }
+    let (indices, slots) = match layout {
+        BankInputs::Rows => (None, 1),
+        BankInputs::Indexed(ids) => (Some(ids), 1),
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        BankInputs::Slots(slots) => (None, slots),
+    };
     let big_endian = view.storage.endian == GgufEndian::Big;
     let kernel_key = (view.format(), big_endian);
     let (block_values, block_bytes) = view.format().block_geometry();
@@ -923,7 +917,10 @@ pub(super) fn iq_grouped_metal(
         .with_template_arg_int("BLOCK_BYTES", block_bytes)
         .with_template_arg_int("PHYSICAL_ROWS", view.physical_rows)
         .with_template_arg_int("ROW_START", view.row_start)
-        .with_grid([32, rows * view.rows, 1])
+        .with_template_arg_bool("INDEXED", indices.is_some())
+        .with_template_arg_int("SLOTS", slots)
+        .with_template_arg_int("MATRIX_COUNT", view.matrix_count)
+        .with_grid([32, view.rows, rows])
         .with_thread_group([32, 1, 1])
         .with_output_arg([rows, view.rows], dtype);
     IQ_GROUPED_KERNEL.with(|cell| -> Result<_, Exception> {
@@ -934,7 +931,16 @@ pub(super) fn iq_grouped_metal(
         kernels
             .get(&kernel_key)
             .expect("IQ grouped kernel initialized")
-            .apply_one_device([input, view.storage.bytes(), group_ids], &config, stream)
+            .apply_one_device(
+                [
+                    input,
+                    view.storage.bytes(),
+                    group_ids,
+                    indices.unwrap_or(group_ids),
+                ],
+                &config,
+                stream,
+            )
     })
 }
 

@@ -19,7 +19,7 @@ auto high = reinterpret_cast<device const packed_uchar4*>(weight + base + 16 + o
 for (uint i = 0; i < 4; ++i) {
     uint4 nibble = (uint4(uchar4(low[i])) >> (4 * (group % 2))) & 15u;
     uint4 fifth = (uint4(uchar4(high[i])) >> group) & 1u;
-    half4 decoded = half4(d * float4(nibble | (fifth << 4)) - m);
+    qk_element4 decoded = qk_element4(d * float4(nibble | (fifth << 4)) - m);
     #pragma unroll
     for (uint j = 0; j < 4; ++j) values[i * 4 + j] = decoded[j];
 }

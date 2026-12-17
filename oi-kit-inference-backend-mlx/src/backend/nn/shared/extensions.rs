@@ -203,10 +203,22 @@ impl GroupedNeuralBackend for MlxNeuralBackend {
         if let Some(format) = native_fp8 {
             module =
                 compute(module.with_native_fp8(format, gate_up.format().row_layout(), context))?;
+            module.preserve_fp32 = [gate_up.format(), down.format()].map(|format| {
+                format.compute_element() == Some(oi_kit_inference_nn::TensorElementType::F32)
+            });
         }
         let mut topology = vec![
-            ("gate_up_proj", gate_up.weight().clone()),
-            ("down_proj", down.weight().clone()),
+            (
+                "gate_up_proj",
+                gate_up
+                    .weight()
+                    .clone()
+                    .with_linear_format(gate_up.format()),
+            ),
+            (
+                "down_proj",
+                down.weight().clone().with_linear_format(down.format()),
+            ),
         ];
         if let Some(bias) = gate_up.bias() {
             topology.push(("gate_up_proj_bias", bias.clone()));

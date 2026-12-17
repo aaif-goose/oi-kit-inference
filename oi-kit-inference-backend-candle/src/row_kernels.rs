@@ -8,6 +8,7 @@ mod cuda;
 enum Stage {
     Softmax,
     Rank,
+    TopIndices,
     Normalize,
     Bfloat16,
     #[cfg(feature = "cuda")]
@@ -21,6 +22,7 @@ impl Stage {
         match self {
             Self::Softmax => "router_softmax",
             Self::Rank => "router_rank",
+            Self::TopIndices => "f32_top_indices",
             Self::Normalize => "router_normalize",
             Self::Bfloat16 => "router_bfloat16",
             #[cfg(feature = "cuda")]
@@ -32,6 +34,7 @@ impl Stage {
     fn dtype(self) -> DType {
         match self {
             Self::Rank => DType::I32,
+            Self::TopIndices => DType::U32,
             Self::Bfloat16 => DType::BF16,
             #[cfg(feature = "cuda")]
             Self::Widen => DType::I64,
@@ -150,6 +153,18 @@ pub(crate) fn cast_indices(
 
 pub(crate) fn softmax(input: &NativeTensor) -> candle_core::Result<NativeTensor> {
     Rows::new(input, Stage::Softmax)?.apply(input)
+}
+
+pub(crate) fn top_indices(
+    scores: &NativeTensor,
+    count: usize,
+) -> candle_core::Result<NativeTensor> {
+    let mut op = Rows::new(scores, Stage::TopIndices)?;
+    op.stride = u32::try_from(count)?;
+    if op.stride == 0 || op.stride > op.width {
+        candle_core::bail!("invalid top position count");
+    }
+    op.apply(scores)
 }
 
 pub(crate) fn rank(

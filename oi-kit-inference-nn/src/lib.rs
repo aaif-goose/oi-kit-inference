@@ -694,6 +694,9 @@ pub struct ParameterSpec {
     pub linear_companion_of: Option<ParameterId>,
     /// Exact independent row-block origins of this primary linear weight.
     pub linear_row_layout: LinearRowLayout,
+    /// Arithmetic of the bound linear operator. A weight encoding alone
+    /// does not specify whether the projection quantizes its inputs.
+    pub linear_arithmetic: LinearArithmetic,
     /// The NVFP4 outer factor multiplies the decoded block value.
     pub nvfp4_outer_factor: bool,
     /// Backend-selected immutable storage preference; never changes logical values.
@@ -701,6 +704,14 @@ pub struct ParameterSpec {
 }
 
 impl ParameterSpec {
+    /// Retains the selected projection policy when materializing a weight slot.
+    pub fn with_linear_format(mut self, format: &LinearFormatSpec) -> Self {
+        self.linear_row_layout = format.row_layout();
+        self.linear_arithmetic = format.arithmetic();
+        self.nvfp4_outer_factor = format.nvfp4_outer_factor();
+        self
+    }
+
     /// Declares an ordinary trainable parameter.
     pub fn trainable(id: impl Into<String>) -> Result<Self, ParameterTopologyError> {
         Ok(Self {
@@ -711,6 +722,7 @@ impl ParameterSpec {
             linear_companion: None,
             linear_companion_of: None,
             linear_row_layout: LinearRowLayout::Contiguous,
+            linear_arithmetic: LinearArithmetic::Native,
             nvfp4_outer_factor: false,
             storage_layout: ParameterStorageLayout::Canonical,
         })
@@ -745,6 +757,9 @@ pub struct ParameterMetadata {
     pub linear_companion_of: Option<ParameterId>,
     /// Exact independent row-block origins retained from construction.
     pub linear_row_layout: LinearRowLayout,
+    /// Arithmetic of the bound linear operator. A weight encoding alone
+    /// does not specify whether the projection quantizes its inputs.
+    pub linear_arithmetic: LinearArithmetic,
     /// The NVFP4 outer factor multiplies the decoded block value.
     pub nvfp4_outer_factor: bool,
     /// Backend-selected immutable storage preference; never changes logical values.
@@ -762,6 +777,7 @@ impl ParameterMetadata {
             linear_companion: spec.linear_companion,
             linear_companion_of: spec.linear_companion_of.clone(),
             linear_row_layout: spec.linear_row_layout,
+            linear_arithmetic: spec.linear_arithmetic,
             nvfp4_outer_factor: spec.nvfp4_outer_factor,
             storage_layout: spec.storage_layout,
         }
@@ -983,11 +999,14 @@ pub enum Q8BlockReduction {
 /// Floating affine arithmetic retained independently of physical weight encoding.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
 pub enum LinearArithmetic {
-    /// Ordinary backend projection and bias arithmetic.
+    /// Ordinary backend projection and bias arithmetic. GGUF weight storage
+    /// does not by itself request a packed activation dot.
     #[default]
     Native,
     /// Convert projection inputs to this precision; native reduction and bias
     /// arithmetic apply before restoring the caller's floating precision.
+    /// Explicit F32 retains the unquantized projection input for block-FP8
+    /// weights, including in projection input observations.
     Compute(TensorElementType),
     /// Complete FP32 affine arithmetic with the stored-row BF16 reduction tree
     /// and bias before one output cast. Other encodings use FP32 projection.
@@ -5777,7 +5796,9 @@ pub trait NeuralBackend: Sized + 'static {
             "pooled attention is not implemented by this backend",
         ))
     }
-    /// Selects pooled positions for indexed attention.
+    /// Selects pooled positions for indexed attention, in descending score
+    /// order with earlier positions first on equal scores. Masked future
+    /// positions must not change the winners among visible entries.
     fn select_pooled_positions(
         input: PooledPositionInput<'_, Self::Tensor>,
         context: &<Self::Tensor as Tensor>::Context,
@@ -7909,6 +7930,10 @@ impl<T> Parameter<T> {
     pub const fn as_ref(&self) -> &T {
         &self.value
     }
+    /// Keeps traversal in sync with a dynamically selected linear precision.
+    pub fn set_linear_arithmetic(&mut self, arithmetic: LinearArithmetic) {
+        self.spec.linear_arithmetic = arithmetic;
+    }
     /// Replaces the backend tensor.
     pub fn replace(&mut self, value: T) {
         self.value = value;
@@ -8849,6 +8874,7 @@ mod parameter_topology_tests {
                 linear_companion: None,
                 linear_companion_of: None,
                 linear_row_layout: LinearRowLayout::Contiguous,
+                linear_arithmetic: LinearArithmetic::Native,
                 nvfp4_outer_factor: false,
                 storage_layout: ParameterStorageLayout::Canonical,
             },

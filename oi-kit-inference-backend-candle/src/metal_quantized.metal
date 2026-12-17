@@ -234,19 +234,9 @@ kernel void packed_matmul256(
 }
 
 
-kernel void packed_embedding(
-    device const uchar* weights [[buffer(0)]],
-    device const uint* ids [[buffer(1)]],
-    device float* output [[buffer(2)]],
-    constant uint4& spec [[buffer(3)]],
-    uint2 index [[thread_position_in_grid]],
-    uint2 grid [[threads_per_grid]])
-{
-    device const uchar* block = weights + size_t(ids[index.y]) * spec.x
-        + (index.x / spec.z) * spec.w;
-    const uint column = index.x % spec.z;
+inline float packed_weight(device const uchar* block, uint column, uint format) {
     float value;
-    switch (spec.y) {
+    switch (format) {
     case Q5_0: {
         const uint high = (block[2 + column / 8] >> (column % 8)) & 1;
         const uint code = ((block[6 + column % 16] >> (4 * (column / 16))) & 15)
@@ -269,7 +259,7 @@ kernel void packed_embedding(
         break;
     }
     default: {
-        const bool q5 = spec.y == Q5_K;
+        const bool q5 = format == Q5_K;
         const uint group = column / 32;
         const uint lane = column % 32;
         device const uchar* scales = block + 4;
@@ -285,5 +275,46 @@ kernel void packed_embedding(
         break;
     }
     }
-    output[size_t(index.y) * grid.x + index.x] = value;
+    return value;
+}
+
+// Only the weights are quantized. Explicit integer-dot projections use
+// packed_matmul32 or packed_matmul256 with separate activation blocks.
+kernel void packed_weight_matmul(
+    device const float* input [[buffer(0)]],
+    device const uchar* weights [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint4& spec [[buffer(3)]],
+    uint3 index [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]])
+{
+    const uint columns = spec.x, format = spec.y, bytes = spec.z;
+    const uint width = format == Q5_0 || format == Q8_0 ? 32 : 256;
+    const uint first = index.z * 4;
+    const uint count = min(4u, spec.w - first);
+    const device uchar* row = weights + size_t(index.y) * (columns / width) * bytes;
+    float sums[4] = {};
+    for (uint col = index.x; col < columns; col += 32) {
+        const float w = packed_weight(row + (col / width) * bytes, col % width, format);
+        for (uint r = 0; r < count; ++r)
+            sums[r] += input[size_t(first + r) * columns + col] * w;
+    }
+    for (uint r = 0; r < count; ++r) {
+        const float total = simd_sum(sums[r]);
+        if (index.x == 0) output[size_t(first + r) * grid.y + index.y] = total;
+    }
+}
+
+kernel void packed_embedding(
+    device const uchar* weights [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint4& spec [[buffer(3)]],
+    uint2 index [[thread_position_in_grid]],
+    uint2 grid [[threads_per_grid]])
+{
+    device const uchar* block = weights + size_t(ids[index.y]) * spec.x
+        + (index.x / spec.z) * spec.w;
+    const uint column = index.x % spec.z;
+    output[size_t(index.y) * grid.x + index.x] = packed_weight(block, column, spec.y);
 }
