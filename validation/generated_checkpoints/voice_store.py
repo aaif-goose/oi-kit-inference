@@ -100,7 +100,7 @@ class Store:
             raise ValueError(f"wrong VoiceChat GGUF keys {self.gguf.keys() ^ self.shapes.keys()}")
 
     def read(self, keys):
-        """Keep file-backed pages live for at most one component or layer."""
+        """Read only the tensors for one component or layer, even on an unsharded file."""
         keys = tuple(keys)
         raw = {}
         if not self.gguf:
@@ -110,7 +110,7 @@ class Store:
                 if base in self.quant:
                     required.update([base + ".scales", base + ".biases"])
             for path in {self.safe[key] for key in required}:
-                with safe_open(path, framework="pt", device="cpu") as source:
+                with safe_open(path, framework="pt", device="cpu", backend="pread") as source:
                     for key in required:
                         if self.safe[key] == path:
                             raw[key] = source.get_tensor(key)

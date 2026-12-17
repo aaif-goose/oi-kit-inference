@@ -134,23 +134,28 @@ towers, projections, hidden states and caches are computed separately.
   prefix at each verified position. Block assistants compare the first
   tentative block with identical anchors and teacher-forced predecessors.
   DFlash2 includes both acceptance and rejection probes. Candidate masks
-  must agree exactly before a sparse vocabulary comparison can pass.
+  must agree exactly before a sparse vocabulary comparison can pass. For
+  tied logits the publisher's unsorted top-k can select different IDs
+  across CPU libraries. The adapter resolves equal logits in vocabulary
+  order and verifies that every selected ID still yields the exact value
+  returned in that slot by PyTorch. The publisher then applies its
+  transition scores and selects the greedy candidate.
 - Transformers supplies the MTP layers and caches for the single-token
   predictors other than DeepSeek V4. Qwen3.8-Flash-Next uses per-stream
   hidden normalization and a zero-based cache for physical QSA compression
   slots with the predictor's shifted rotary positions. The DeepSeek publisher
   supplies its V4 MTP and DSpark blocks, with dense eager attention and
-  hyper-connections from Transformers. The pinned Transformers V4 indexer
-  uses its deterministic top-k option so tied keys keep their source order
-  across prefill and incremental execution. The DSpark Markov head consumes
-  the anchor followed by the actual sampled predecessors. The
-  separate `confidence` input drives DeepSeek's auxiliary projection with
-  eight pairs of hidden states and Markov embeddings. Inkling 2 uses the
-  SGLang draft implementation co-authored by Thinking Machines and evaluates
-  the published kernel bodies with eager CPU tensor operations. Its
-  Markov sampler uses SGLang's PyTorch implementation. DFlash
-  uses the Transformers Glimmer assistant or the pinned Z Lab implementation
-  with the applicable publisher capture convention.
+  hyper-connections from Transformers. The pinned Qwen and DeepSeek V4
+  compression indexers use their deterministic top-k option so tied keys
+  keep their source order across prefill and incremental execution.
+  The DSpark Markov head consumes the anchor followed by the sampled
+  predecessors. The separate `confidence` input drives DeepSeek's auxiliary
+  projection with eight pairs of hidden states and Markov embeddings.
+  Inkling 2 uses the SGLang draft implementation co-authored by Thinking
+  Machines and evaluates the published kernel bodies with eager CPU tensor
+  operations. Its Markov sampler uses SGLang's PyTorch implementation.
+  DFlash uses the Transformers Glimmer assistant or the pinned Z Lab
+  implementation with the applicable publisher capture convention.
 - Prediction layers use the target embedding and readout only when the
   artifact shares them. Transformers' default MTP loader reties both after
   loading. The adapter binds a separately stored prediction vocabulary to
@@ -727,8 +732,10 @@ fresh interpreters and allow 900 seconds by default, including
 full-geometry tensor preparation. Large sparse LFM3 Audio and Omni backbones
 decode the complete GGUF payload in bounded chunks. Between operations, the
 reference retains nonzero rows and restores each matrix in dense FP32 for the
-publisher module. VoiceChat reads only the needed component or layer from
-each shard and streams the full Nemotron-H backbone one block at a time.
+publisher module. VoiceChat uses the SafeTensors `pread` backend for the
+index and each component or layer. This avoids reserving a mapping for
+the entire 44.4 GB sparse FP32 file. The reference streams the full
+Nemotron-H backbone one block at a time.
 Backend and device selection apply to the entire plan. The runner defaults
 MLX to full FP32 precision for operations
 that would otherwise use TF32.

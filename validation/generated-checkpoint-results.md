@@ -172,6 +172,8 @@ Media probes share prepared host inputs and independently execute learned
 components. The three VoiceChat admission cases include numerical probes.
 Qwen3.5 GGUF prediction uses a native FP32 view decoded from the retained
 tail. The publisher separately decodes the original GGUF. Direct execution
-of an attached GGUF tail remains unverified. These measurements cover
-generated artifacts. Released weights, full Linux execution, CUDA device
-execution and physical multi-GPU inference require separate validation.
+of an attached GGUF tail remains unverified. These local measurements cover
+generated artifacts. The [CI workflow](../.github/workflows/generated-checkpoints.yml)
+reports Linux CPU and macOS Metal results separately for each run. Released
+weights, CUDA device execution and physical multi-GPU inference require
+separate validation.
