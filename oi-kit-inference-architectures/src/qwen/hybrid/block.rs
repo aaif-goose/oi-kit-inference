@@ -3,8 +3,8 @@
 use oi_kit_inference_nn::{
     AttentionCache, Error, GatedProductGroupLayout, GroupScoring, GroupedGatedProductSpec,
     GroupedNeuralBackend, LinearSpec, NeuralBackend, NormalizationConstructionSpec,
-    NormalizationOperator, NormalizationScale, ParameterSpec, Parameterized, RotarySpec, Tensor,
-    TopKGroupSelectionSpec, TopKGroupSelectorSpec,
+    NormalizationOperator, NormalizationScale, ParameterSpec, Parameterized, RotaryPosition,
+    RotarySpec, Tensor, TopKGroupSelectionSpec, TopKGroupSelectorSpec,
 };
 use oi_kit_inference_runtime::{
     ParameterProvider, ResidentExpertProvider, RuntimeStateComponents,
@@ -267,6 +267,7 @@ impl<B: NeuralBackend> ReplicatedBlock<B> {
             &mut self.input_norm,
             hidden,
             mask,
+            None,
             state,
             context,
             instrumentation,
@@ -328,9 +329,28 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         P: ParameterProvider<B>,
         P::Error: std::fmt::Display,
     {
+        self.forward_with_provider_positioned(hidden, mask, None, state, context, provider)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_with_provider_positioned<S, P>(
+        &mut self,
+        hidden: &B::Tensor,
+        mask: Option<&B::Tensor>,
+        rotary_position: Option<RotaryPosition<'_, B::Tensor>>,
+        state: &mut S,
+        context: &<B::Tensor as Tensor>::Context,
+        provider: &mut P,
+    ) -> Result<B::Tensor, Error>
+    where
+        S: AttentionCache<B::Tensor> + RuntimeStateComponents<B>,
+        P: ParameterProvider<B>,
+        P::Error: std::fmt::Display,
+    {
         self.forward_instrumented_with_feed_forward(
             hidden,
             mask,
+            rotary_position,
             state,
             context,
             &mut ComponentInstrumentation::disabled(),
@@ -358,6 +378,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         self.forward_instrumented_with_feed_forward(
             hidden,
             mask,
+            None,
             state,
             context,
             &mut ComponentInstrumentation::disabled(),
@@ -374,6 +395,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         point: oi_kit_inference_runtime::RoutedObservationPoints,
         hidden: &B::Tensor,
         mask: Option<&B::Tensor>,
+        rotary_position: Option<RotaryPosition<'_, B::Tensor>>,
         state: &mut S,
         context: &<B::Tensor as Tensor>::Context,
         provider: &mut P,
@@ -390,6 +412,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         self.forward_instrumented_with_feed_forward(
             hidden,
             mask,
+            rotary_position,
             state,
             context,
             &mut instrumentation,
@@ -410,6 +433,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         &mut self,
         hidden: &B::Tensor,
         mask: Option<&B::Tensor>,
+        rotary_position: Option<RotaryPosition<'_, B::Tensor>>,
         state: &mut S,
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
@@ -429,6 +453,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
             &mut self.input_norm,
             hidden,
             mask,
+            rotary_position,
             state,
             context,
             instrumentation,
@@ -461,9 +486,29 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         P: oi_kit_inference_runtime::TensorParallelParameterProvider<B>,
         P::Error: std::fmt::Display,
     {
+        self.forward_parallel_positioned(hidden, mask, None, state, parallel, context, provider)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_parallel_positioned<S, P>(
+        &mut self,
+        hidden: &B::Tensor,
+        mask: Option<&B::Tensor>,
+        rotary_position: Option<RotaryPosition<'_, B::Tensor>>,
+        state: &mut S,
+        parallel: &B::ParallelContext,
+        context: &<B::Tensor as Tensor>::Context,
+        provider: &mut P,
+    ) -> Result<B::Tensor, Error>
+    where
+        S: AttentionCache<B::Tensor> + RuntimeStateComponents<B>,
+        P: oi_kit_inference_runtime::TensorParallelParameterProvider<B>,
+        P::Error: std::fmt::Display,
+    {
         self.forward_parallel_instrumented(
             hidden,
             mask,
+            rotary_position,
             state,
             parallel,
             context,
@@ -480,6 +525,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         points: oi_kit_inference_runtime::RoutedObservationPoints,
         hidden: &B::Tensor,
         mask: Option<&B::Tensor>,
+        rotary_position: Option<RotaryPosition<'_, B::Tensor>>,
         state: &mut S,
         parallel: &B::ParallelContext,
         context: &<B::Tensor as Tensor>::Context,
@@ -496,6 +542,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         self.forward_parallel_instrumented(
             hidden,
             mask,
+            rotary_position,
             state,
             parallel,
             context,
@@ -510,6 +557,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         &mut self,
         hidden: &B::Tensor,
         mask: Option<&B::Tensor>,
+        rotary_position: Option<RotaryPosition<'_, B::Tensor>>,
         state: &mut S,
         parallel: &B::ParallelContext,
         context: &<B::Tensor as Tensor>::Context,
@@ -547,7 +595,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
                             mask,
                             cache: Some(&mut *state),
                             allow_sliding_prefill: true,
-                            rotary_position: None,
+                            rotary_position,
                         },
                         Some(parallel),
                         context,
@@ -857,6 +905,7 @@ fn forward_mixer<B: NeuralBackend, S>(
     norm: &mut B::Normalization,
     hidden: &B::Tensor,
     mask: Option<&B::Tensor>,
+    rotary_position: Option<RotaryPosition<'_, B::Tensor>>,
     state: &mut S,
     context: &<B::Tensor as Tensor>::Context,
     instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
@@ -883,7 +932,7 @@ where
                         mask,
                         cache: Some(state),
                         allow_sliding_prefill: true,
-                        rotary_position: None,
+                        rotary_position,
                     },
                     None,
                     context,

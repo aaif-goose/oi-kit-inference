@@ -429,7 +429,7 @@ pub fn prepared_safetensors_floating_state_dtype_source(
                 .qwen4_exp_target_plan()
                 .and_then(|header| header.mlx_embedding_dtype_source())
             {
-                let tensor = tensors.get(key).ok_or_else(|| {
+                tensors.get(key).ok_or_else(|| {
                     invalid(format!(
                         "missing admitted floating-state dtype source {key}"
                     ))
@@ -437,7 +437,7 @@ pub fn prepared_safetensors_floating_state_dtype_source(
                 return Ok(FloatingStateDtypeSource::new(
                     "model.embed_tokens.weight".into(),
                     key.into(),
-                    tensor.dtype.clone(),
+                    TensorDtype::F32,
                 ));
             }
             "model.embed_tokens.weight".into()
@@ -458,8 +458,13 @@ pub fn prepared_safetensors_floating_state_dtype_source(
     if matches!(
         architecture.model(),
         SafetensorsModelConfig::Gemma4(_)
+            | SafetensorsModelConfig::QwenHybrid(_)
+            | SafetensorsModelConfig::Qwen4Exp(_, _)
+            | SafetensorsModelConfig::DeepSeekV4(_)
+            | SafetensorsModelConfig::MlaMoe(_)
             | SafetensorsModelConfig::GptOss(_)
             | SafetensorsModelConfig::DiffusionGemma(_)
+            | SafetensorsModelConfig::Inkling(_)
             | SafetensorsModelConfig::Inkling2Loop(_)
             | SafetensorsModelConfig::Lfm3(_)
             | SafetensorsModelConfig::Lfm3Vl(_)
@@ -513,10 +518,15 @@ pub fn prepared_gguf_floating_state_dtype_source(
     let dtype = match architecture.model() {
         GgufModelConfig::Gemma4(_)
         | GgufModelConfig::DiffusionGemma(_)
+        | GgufModelConfig::DeepSeekV4(_)
+        | GgufModelConfig::MlaMoe(_)
         | GgufModelConfig::GptOss(_)
+        | GgufModelConfig::Inkling(_)
         | GgufModelConfig::Inkling2Loop(_)
         | GgufModelConfig::Lfm3(_)
-        | GgufModelConfig::Muse(_) => TensorDtype::F32,
+        | GgufModelConfig::Muse(_)
+        | GgufModelConfig::Qwen(_)
+        | GgufModelConfig::QwenHybrid(_) => TensorDtype::F32,
         GgufModelConfig::Qwen4Exp(plan) => plan
             .text_plan()
             .parameter_declaration()

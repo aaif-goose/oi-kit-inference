@@ -1463,18 +1463,9 @@ where
         self.kernel_mut()
             .embed_prediction_shared(tokens, parallel, context)
     }
-    fn project_prediction(
-        &mut self,
-        hidden: &B::Tensor,
-        parallel: Option<&B::ParallelContext>,
-        context: &<B::Tensor as Tensor>::Context,
-        instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
-    ) -> Result<B::Tensor, Error> {
-        self.kernel_mut().static_modules.project_instrumented(
-            hidden,
-            parallel,
-            context,
-            instrumentation,
+    fn prediction_readout(&mut self) -> crate::decoder::DecoderResourcesMut<'_, B> {
+        crate::decoder::DecoderStaticResources::decoder_resources_mut(
+            &mut self.kernel_mut().static_modules,
         )
     }
 }

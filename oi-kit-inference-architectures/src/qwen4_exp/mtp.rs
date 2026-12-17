@@ -1,5 +1,5 @@
 //! Embedded prediction fusion over the retained target residual streams.
-//! SGLang equation reference: 7bdd8fe6ec2a94d6a0d11b885ca9fe6a9f610d53.
+//! Fusion follows Transformers 5.27 MtpLayerHC, including the per-stream RMS groups.
 use oi_kit_inference_nn::residual_streams::ResidualStreamGeometry;
 use oi_kit_inference_nn::{
     DeclareLogicalParameters, Error, LinearFormatSpec, LinearOperator, LinearSpec,
@@ -14,8 +14,7 @@ pub struct PredictionFusionSpec {
     pub geometry: ResidualStreamGeometry,
     /// Learned-offset RMS normalization of the ordinary token embedding.
     pub embedding_norm: NormalizationConstructionSpec,
-    /// Learned-offset RMS normalization across the **complete flattened residual**.
-    /// This deliberately has no per-stream groups.
+    /// Independent RMS statistics per stream, with a scale for each channel.
     pub hidden_norm: NormalizationConstructionSpec,
     /// Projection of normalized next-token embeddings.
     pub embedding_projection: LinearSpec,
@@ -34,11 +33,11 @@ impl PredictionFusionSpec {
             weight.group = Some("mtp.fusion".into());
             Ok::<_, Error>(weight)
         };
-        let norm = |name: &str, dimensions| -> Result<_, Error> {
+        let norm = |name: &str, dimensions, groups| -> Result<_, Error> {
             Ok(NormalizationConstructionSpec {
                 reduction: oi_kit_inference_nn::NormalizationReduction::Native,
                 dimensions,
-                groups: None,
+                groups,
                 epsilon: config.norm_epsilon,
                 scale: NormalizationScale::LearnedOffset {
                     weight: parameter(name)?,
@@ -57,15 +56,23 @@ impl PredictionFusionSpec {
         };
         let spec = Self {
             geometry,
-            embedding_norm: norm("mtp.pre_fc_norm_embedding.weight", geometry.hidden_size())?,
-            hidden_norm: norm("mtp.pre_fc_norm_hidden.weight", geometry.flattened_width())?,
+            embedding_norm: norm(
+                "mtp.pre_fc_norm_embedding.weight",
+                geometry.hidden_size(),
+                None,
+            )?,
+            hidden_norm: norm(
+                "mtp.pre_fc_norm_hidden.weight",
+                geometry.flattened_width(),
+                Some(geometry.streams()),
+            )?,
             embedding_projection: projection("mtp.fc_embedding.weight")?,
             hidden_projection: projection("mtp.fc_hidden.weight")?,
         };
         spec.validate()?;
         Ok(spec)
     }
-    /// Checks the distinct full-residual and per-stream arithmetic geometry.
+    /// Checks the embedding and per-stream reduction geometry.
     pub fn validate(&self) -> Result<(), Error> {
         self.embedding_norm.validate()?;
         self.hidden_norm.validate()?;
@@ -74,10 +81,10 @@ impl PredictionFusionSpec {
             || self.embedding_norm.dimensions != hidden
             || self.embedding_norm.groups.is_some()
             || self.hidden_norm.dimensions != self.geometry.flattened_width()
-            || self.hidden_norm.groups.is_some()
+            || self.hidden_norm.groups != Some(self.geometry.streams())
         {
             return Err(Error::backend(
-                "prediction fusion requires full residual normalization before per-stream projection",
+                "prediction fusion requires per-stream normalization and projection",
             ));
         }
         for linear in [&self.embedding_projection, &self.hidden_projection] {

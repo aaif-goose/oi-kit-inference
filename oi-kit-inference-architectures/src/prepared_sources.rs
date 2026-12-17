@@ -983,7 +983,8 @@ impl PreparedModelDiscovery {
                     Some(
                         SpeculativeCaptureScope::Prediction { .. }
                         | SpeculativeCaptureScope::PredictionContext
-                        | SpeculativeCaptureScope::FusedProposal,
+                        | SpeculativeCaptureScope::FusedProposal
+                        | SpeculativeCaptureScope::FusedReadout,
                     ) if layouts.observation_site(&point.path).is_some() => Status::Supported,
                     _ => Status::Unverified(
                         "selected prediction has no producer declaration for this point".into(),
@@ -1100,9 +1101,17 @@ impl PreparedModelSources {
             observation_context,
             intervention_points: self.architecture().intervention_points(),
             prediction: self.selected().prediction_realization().map(|_| {
-                let complete = self
+                // A split GGUF target does not declare the companion's layers.
+                // Its admitted extension retains the combined geometry.
+                let combined = self
                     .selected()
-                    .retained_architecture()
+                    .prediction_extension()
+                    .and_then(PredictionExtensionPlan::gguf_source)
+                    .cloned()
+                    .map(ArtifactArchitecturePlan::from_gguf_architecture);
+                let complete = combined
+                    .as_ref()
+                    .or_else(|| self.selected().retained_architecture())
                     .unwrap_or_else(|| self.architecture());
                 PreparedPredictionDiscovery {
                     resources: self

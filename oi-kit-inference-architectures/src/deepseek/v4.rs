@@ -145,6 +145,70 @@ where
     }
 }
 
+impl<B> DsparkStatic<B>
+where
+    B: HyperNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend,
+{
+    /// Every row of the bidirectional block has a causal transition from
+    /// the actual previous token, including when a sampler changes the ID.
+    pub(crate) fn condition_row(
+        &mut self,
+        logits: &B::Tensor,
+        predecessor: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+        instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
+    ) -> Result<B::Tensor, Error> {
+        if logits.shape().len() != 3
+            || logits.dim(1) != 1
+            || predecessor.shape() != [logits.dim(0), 1]
+        {
+            return Err(Error::backend(
+                "DSpark transition requires one predecessor per score row",
+            ));
+        }
+        let adjustment = instrumentation.with_scope("markov", |instrumentation| {
+            let input = self.markov_embedding.forward(predecessor, context)?;
+            let input = instrumentation.apply("input", input)?;
+            let scores = instrumentation.project::<B>(
+                "projection_input",
+                &mut self.markov_output,
+                &input,
+                None,
+                context,
+            )?;
+            instrumentation.apply("output", scores)
+        })?;
+        instrumentation.apply("logits", logits.add(&adjustment, context)?)
+    }
+
+    /// The low-level block API has no sampler. Follow the publisher's
+    /// temperature-zero transitions without publishing intermediate IDs.
+    fn greedy_block(
+        &mut self,
+        scores: &B::Tensor,
+        anchor: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+        instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
+    ) -> Result<B::Tensor, Error> {
+        let mut token = anchor.clone();
+        let mut rows = Vec::new();
+        for i in 0..scores.dim(1) {
+            let raw = oi_kit_inference_nn::sequence::row(scores, i as usize, true, context)?;
+            let row = self.condition_row(&raw, &token, context, instrumentation)?;
+            if i + 1 < scores.dim(1) {
+                token = B::Tensor::argmin_axis(
+                    &row.multiply_scalar(-1.0, context)?,
+                    -1,
+                    false,
+                    context,
+                )?;
+            }
+            rows.push(row);
+        }
+        B::Tensor::concatenate(&rows, 1, context)
+    }
+}
+
 /// One target, sequential MTP, or fused DSpark execution unit.
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
@@ -196,6 +260,13 @@ where
             dspark: self.dspark.clone(),
         }
     }
+}
+
+pub(crate) enum DsparkReadout {
+    /// Resolve transitions immediately when the caller requests a greedy block.
+    Greedy,
+    /// The shared sampler supplies the predecessor one row at a time.
+    Deferred,
 }
 
 /// V4 values retained for one target-model forward.
@@ -877,7 +948,7 @@ where
                 .lm_head
                 .as_mut()
                 .ok_or_else(|| Error::backend("V4 does not own vocabulary output storage"))?;
-            let mut logits = match parallel {
+            let logits = match parallel {
                 Some(parallel) => {
                     B::vocabulary_parallel_project(head, &normalized, parallel, context)?
                 }
@@ -890,11 +961,12 @@ where
                 ],
                 context,
             )?;
-            let markov = dspark.markov_embedding.forward(&anchor, context)?;
-            let adjustment = dspark.markov_output.forward(&markov, context)?;
-            let adjustment = adjustment.broadcast_to(logits.shape(), context)?;
-            logits = logits.add(&adjustment, context)?;
-            forward.draft_logits = Some(logits);
+            forward.draft_logits = Some(dspark.greedy_block(
+                &logits,
+                &anchor,
+                context,
+                &mut crate::decoder::ComponentInstrumentation::disabled(),
+            )?);
         }
         if group > 0 && matches!(forward.mode, ForwardMode::Draft(_)) {
             forward.draft_hidden = Some(hidden.clone());
@@ -1119,11 +1191,10 @@ where
                 let main = dspark
                     .main_norm
                     .forward(&dspark.main_projection.forward(captures, context)?, context)?;
-                let hidden = broadcast_streams::<B>(&main, &self.construction.args, context)?;
                 (
                     captures.clone(),
+                    main.clone(),
                     main,
-                    hidden,
                     None,
                     ForwardMode::DsparkContext,
                 )
@@ -1713,12 +1784,11 @@ where
         let main = dspark
             .main_norm
             .forward(&dspark.main_projection.forward(captures, context)?, context)?;
-        let hidden = broadcast_streams::<B>(&main, &self.construction.args, context)?;
         for (unit, cache) in units.iter_mut().zip(caches) {
             let Unit::Dspark(unit) = unit.as_mut() else {
                 return Err(Error::backend("DSpark context received a non-DSpark unit"));
             };
-            unit.prefill_attention_cache(&hidden, cache, context)?;
+            unit.prefill_attention_cache(&main, cache, context)?;
         }
         Ok(())
     }
@@ -1813,10 +1883,6 @@ where
         let main = instrumentation.apply("projected", main)?;
         let main = dspark.main_norm.forward(&main, context)?;
         let main = instrumentation.apply("normalized", main)?;
-        let hidden = instrumentation.apply(
-            "streams",
-            broadcast_streams::<B>(&main, &self.construction.args, context)?,
-        )?;
         for (depth, (unit, cache)) in units.iter_mut().zip(caches).enumerate() {
             I::invoke(
                 unit,
@@ -1829,12 +1895,12 @@ where
                     match instrumentation.observer() {
                         Some(observer) => unit.prefill_attention_cache_observed(
                             &format!("dspark.context.layers.{depth}"),
-                            &hidden,
+                            &main,
                             cache,
                             context,
                             observer,
                         )?,
-                        None => unit.prefill_attention_cache(&hidden, cache, context)?,
+                        None => unit.prefill_attention_cache(&main, cache, context)?,
                     }
                     Ok(())
                 },
@@ -1913,7 +1979,7 @@ where
         M: AsMut<Unit<B>>,
     {
         self.pipeline_dspark_extension_proposal_observed_with_modules::<C, crate::prediction_extension::invocation::ResidentPredictionModules<M>>(
-            strategy, dspark, units, anchor, capacity, caches, parallel, context, observer
+            strategy, dspark, units, anchor, capacity, caches, parallel, context, observer, DsparkReadout::Greedy
         )
     }
 
@@ -1929,6 +1995,7 @@ where
         parallel: Option<&B::ParallelContext>,
         context: &<B::Tensor as Tensor>::Context,
         observer: Option<&mut dyn oi_kit_inference_runtime::ActivationObserver<B::Tensor, Error>>,
+        readout: DsparkReadout,
     ) -> Result<B::Tensor, Error>
     where
         C: PoolingAttentionCache<B::Tensor>,
@@ -2065,20 +2132,12 @@ where
             };
             instrumentation.apply("linear", logits)
         })?;
-        let adjustment = instrumentation.with_scope("markov", |instrumentation| {
-            let input = dspark.markov_embedding.forward(anchor, context)?;
-            let input = instrumentation.apply("input", input)?;
-            let scores = instrumentation.project::<B>(
-                "projection_input",
-                &mut dspark.markov_output,
-                &input,
-                None,
-                context,
-            )?;
-            instrumentation.apply("output", scores)
-        })?;
-        let logits = logits.add(&adjustment.broadcast_to(logits.shape(), context)?, context)?;
-        instrumentation.apply("logits", logits)
+        match readout {
+            DsparkReadout::Greedy => {
+                dspark.greedy_block(&logits, anchor, context, &mut instrumentation)
+            }
+            DsparkReadout::Deferred => Ok(logits),
+        }
     }
 
     /// Executes one transactional fused DSpark proposal block.
@@ -2294,7 +2353,7 @@ where
             .expect("validated DSpark static modules");
         let collapsed = dspark.hyper_head.forward(&hidden, context)?;
         let normalized = dspark.output_norm.forward(&collapsed, context)?;
-        let mut logits = B::vocabulary_parallel_project(
+        let logits = B::vocabulary_parallel_project(
             self.static_modules
                 .text
                 .lm_head
@@ -2304,10 +2363,12 @@ where
             parallel,
             context,
         )?;
-        let markov = dspark.markov_embedding.forward(anchor, context)?;
-        let adjustment = dspark.markov_output.forward(&markov, context)?;
-        logits = logits.add(&adjustment.broadcast_to(logits.shape(), context)?, context)?;
-        Ok(logits)
+        dspark.greedy_block(
+            &logits,
+            anchor,
+            context,
+            &mut crate::decoder::ComponentInstrumentation::disabled(),
+        )
     }
 
     fn pipeline_dspark_proposal_inner<C, M, F>(
@@ -2376,17 +2437,19 @@ where
             .expect("validated DSpark static modules");
         let collapsed = dspark.hyper_head.forward(&hidden, context)?;
         let normalized = dspark.output_norm.forward(&collapsed, context)?;
-        let mut logits = self
+        let logits = self
             .static_modules
             .text
             .lm_head
             .as_mut()
             .ok_or_else(|| Error::backend("V4 does not own vocabulary output storage"))?
             .forward(&normalized, context)?;
-        let markov = dspark.markov_embedding.forward(anchor, context)?;
-        let adjustment = dspark.markov_output.forward(&markov, context)?;
-        logits = logits.add(&adjustment.broadcast_to(logits.shape(), context)?, context)?;
-        Ok(logits)
+        dspark.greedy_block(
+            &logits,
+            anchor,
+            context,
+            &mut crate::decoder::ComponentInstrumentation::disabled(),
+        )
     }
 
     /// Executes one target or prediction unit with runtime-supplied experts.

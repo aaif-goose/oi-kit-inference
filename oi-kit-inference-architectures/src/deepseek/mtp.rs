@@ -3,8 +3,8 @@
 
 use oi_kit_inference_nn::{
     BlockwiseAttentionBackend, CompressedAttentionCache, EmbeddingOperator, Error,
-    GroupedNeuralBackend, HyperHead, HyperNeuralBackend, Index, LinearOperator,
-    NormalizationOperator, Parameterized, PoolingAttentionCache, Tensor,
+    GroupedNeuralBackend, HyperHead, HyperNeuralBackend, LinearOperator, NormalizationOperator,
+    Parameterized, PoolingAttentionCache, Tensor,
 };
 use oi_kit_inference_runtime::{ExpertPass, ParameterProvider};
 
@@ -35,7 +35,7 @@ pub enum EmbeddedInput<'a, T> {
         /// Concatenated target captures in configured layer order.
         captures: &'a T,
     },
-    /// Execute one fused DSpark proposal block.
+    /// Execute one fused DSpark proposal block with greedy Markov transitions.
     DsparkProposal {
         /// One anchor token shaped `[batch, 1]`.
         anchor: &'a T,
@@ -202,7 +202,6 @@ impl<
             hidden,
             embedded,
             tokens,
-            cache.offset(),
             context,
             &mut ComponentInstrumentation::disabled(),
             |decoder, fused, context, _| decoder.forward(fused, None, Some(cache), context),
@@ -230,7 +229,6 @@ impl<
             hidden,
             embedded,
             tokens,
-            cache.offset(),
             context,
             &mut ComponentInstrumentation::disabled(),
             |decoder, fused, context, _| {
@@ -258,7 +256,6 @@ impl<
             hidden,
             embedded,
             tokens,
-            cache.offset(),
             context,
             &mut ComponentInstrumentation::disabled(),
             |decoder, fused, context, _| {
@@ -290,7 +287,6 @@ impl<
             hidden,
             embedded,
             tokens,
-            cache.offset(),
             context,
             &mut ComponentInstrumentation::disabled(),
             |decoder, fused, context, _| {
@@ -333,7 +329,6 @@ impl<
             hidden,
             embedded,
             tokens,
-            cache.offset(),
             context,
             &mut ComponentInstrumentation::new(path, &mut borrowed),
             |decoder, fused, context, instrumentation| {
@@ -376,7 +371,6 @@ impl<
             hidden,
             embedded,
             tokens,
-            cache.offset(),
             context,
             &mut ComponentInstrumentation::new(path, &mut borrowed),
             |decoder, fused, context, instrumentation| {
@@ -423,7 +417,6 @@ impl<
             hidden,
             embedded,
             tokens,
-            cache.offset(),
             context,
             &mut ComponentInstrumentation::new(path, &mut borrowed),
             |decoder, fused, context, instrumentation| {
@@ -449,7 +442,6 @@ impl<
         hidden: &B::Tensor,
         embedded: Option<&B::Tensor>,
         tokens: &B::Tensor,
-        position: i32,
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
         decoder: F,
@@ -462,26 +454,10 @@ impl<
             &mut ComponentInstrumentation<'_, B::Tensor>,
         ) -> Result<B::Tensor, Error>,
     {
-        // GLM's predictor owns its token table. Its first position has no preceding token.
+        // Inputs are already shifted by one token, including the first
+        // prefill pair. GLM looks them up in the predictor's own table.
         let prediction_input = if let Some(table) = &mut self.token_embedding {
-            let input = table.forward(tokens, context)?;
-            if position == 0 {
-                let sequence = input.dim(1);
-                let first = input
-                    .index(&[Index::Full, Index::Range(0, 1), Index::Full], context)?
-                    .zeros_like(context)?;
-                if sequence == 1 {
-                    first
-                } else {
-                    let remainder = input.index(
-                        &[Index::Full, Index::Range(1, sequence), Index::Full],
-                        context,
-                    )?;
-                    B::Tensor::concatenate(&[first, remainder], 1, context)?
-                }
-            } else {
-                input
-            }
+            table.forward(tokens, context)?
         } else {
             embedded
                 .cloned()

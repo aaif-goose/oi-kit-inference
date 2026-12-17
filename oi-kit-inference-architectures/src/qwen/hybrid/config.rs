@@ -751,8 +751,12 @@ pub fn model_args_from_config_value(
         }
         (None, _, _) => {}
     }
+    let mut text = HybridConfig::new(text).map_err(|e| invalid(e.to_string()))?;
+    if vision.is_some() {
+        text.media_rotary = Some(conditional_rotary(&text)?);
+    }
     Ok(ParsedHybridConfig {
-        text: HybridConfig::new(text).map_err(|e| invalid(e.to_string()))?,
+        text,
         image_token_id: top.image_token_id,
         video_token_id: top.video_token_id,
         vision: vision
@@ -858,6 +862,14 @@ pub(crate) fn gguf_config_and_prediction_blocks(
     let is_moe = variant == HybridVariant::Qwen35Moe || declared_experts.is_some_and(|n| n > 0);
     let rope_theta = gguf_optional_f32(metadata, &key("rope.freq_base"))?.unwrap_or(10_000_000.0);
     let mut rope_parameters = HashMap::new();
+    if let Some(value) = metadata.get(&key("rope.dimension_sections")) {
+        let sections = value
+            .as_array()
+            .and_then(|v| v.to_i64_vec())
+            .filter(|v| v.len() >= 3)
+            .ok_or_else(|| invalid("GGUF mRoPE requires three integer sections"))?;
+        rope_parameters.insert("mrope_section".into(), serde_json::json!(&sections[..3]));
+    }
     rope_parameters.insert("rope_theta".into(), serde_json::json!(rope_theta));
     rope_parameters.insert(
         "partial_rotary_factor".into(),
@@ -939,6 +951,32 @@ pub(crate) fn gguf_config_and_prediction_blocks(
     ))
 }
 
+// Qwen3.5 interleaves H and W frequencies into the partial text RoPE
+// band. The remaining frequencies use time. Section limits can exceed
+// the number of available pairs in a reduced head.
+fn conditional_rotary(
+    text: &HybridPolicy,
+) -> Result<oi_kit_inference_nn::multimodal::MultiAxisRotarySpec, HybridConfigError> {
+    let sections = text
+        .rope_parameters
+        .as_ref()
+        .or(text.rope_scaling.as_ref())
+        .and_then(|p| p.get("mrope_section"))
+        .map(|v| serde_json::from_value::<[u32; 3]>(v.clone()))
+        .transpose()
+        .map_err(|_| invalid("mrope_section requires three non-negative integers"))?
+        .unwrap_or([11, 11, 10]);
+    let pairs = text.rope_dimensions() / 2;
+    let height = sections[1].min(((pairs + 1) / 3) as u32) as i32;
+    let width = sections[2].min((pairs / 3) as u32) as i32;
+    crate::qwen::vl::mrope_spec(
+        text.rope_dimensions(),
+        text.rope_theta(),
+        &[pairs - height - width, height, width],
+    )
+    .map_err(|e| invalid(e.to_string()))
+}
+
 /// Attaches an independently validated shared-vision projector to a Qwen3.5
 /// text GGUF policy without interpreting facade-owned tokenizer metadata.
 pub fn with_gguf_vision_projector(
@@ -957,6 +995,7 @@ pub fn with_gguf_vision_projector(
             vision.out_hidden_size, parsed.text.hidden_size
         )));
     }
+    parsed.text.media_rotary = Some(conditional_rotary(&parsed.text)?);
     parsed.vision = Some(std::sync::Arc::new(
         crate::qwen::vision::Declaration::new(vision, "model.visual")
             .map_err(|e| invalid(e.to_string()))?,
@@ -1237,6 +1276,36 @@ pub fn state_layout_with_block_configs<'a>(
             .map_err(|error| invalid(error.to_string()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if config.media_rotary.is_some() {
+        use oi_kit_inference_core::cache::{
+            LayerCachePolicy, MutableStateResidency, StateTensorDimension, StateTensorDtype,
+            StateTensorPolicy, StateTensorRole,
+        };
+        let delta = StateTensorPolicy::new(
+            StateTensorRole::PositionDelta,
+            vec![StateTensorDimension::Scalar],
+            StateTensorDtype::Int32,
+            MutableStateResidency::AlwaysDeviceMutable,
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        match &mut policies[0] {
+            LayerCachePolicy::FixedState { tensors } => tensors.push(delta),
+            LayerCachePolicy::KeyValue {
+                attention,
+                num_key_value_heads,
+                head_dim,
+            } => {
+                policies[0] = LayerCachePolicy::KeyValueWithState {
+                    attention: *attention,
+                    num_key_value_heads: *num_key_value_heads,
+                    head_dim: *head_dim,
+                    tensors: vec![delta],
+                    streams: Vec::new(),
+                };
+            }
+            _ => return Err(invalid("invalid conditional Qwen position owner")),
+        }
+    }
     for (depth, local) in prediction.into_iter().enumerate() {
         policies.push(
             super::BlockParameters::prediction(local, depth)

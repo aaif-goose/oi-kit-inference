@@ -1300,6 +1300,23 @@ where
     }
 }
 
+// A materialized extension receives the target residual before readout.
+// Its first MTP layer consumes the final normalized hidden state, while
+// subsequent layers receive the preceding prediction.
+enum PredictionInput<'a, T> {
+    Target(&'a T),
+    Prediction(&'a T),
+}
+
+impl<'a, T> PredictionInput<'a, T> {
+    fn draft(hidden: &'a T, depth: usize) -> Self {
+        match depth {
+            0 => Self::Target(hidden),
+            _ => Self::Prediction(hidden),
+        }
+    }
+}
+
 trait InklingPredictionTarget<B>
 where
     B: BlockwiseAttentionBackend
@@ -1311,7 +1328,7 @@ where
         &mut self,
         unit: &mut crate::inkling::MtpDepth<B>,
         shared: Option<&mut crate::inkling::MtpShared<B>>,
-        hidden: &B::Tensor,
+        input: PredictionInput<'_, B::Tensor>,
         tokens: &B::Tensor,
         depth: usize,
         state: &mut M::ModelState,
@@ -1343,7 +1360,7 @@ where
         &mut self,
         unit: &mut crate::inkling::MtpDepth<B>,
         shared: Option<&mut crate::inkling::MtpShared<B>>,
-        hidden: &B::Tensor,
+        input: PredictionInput<'_, B::Tensor>,
         tokens: &B::Tensor,
         depth: usize,
         state: &mut M::ModelState,
@@ -1370,6 +1387,14 @@ where
                     "Inkling MTP state has no selected prediction depth",
                 )
             })?;
+        let normalized;
+        let hidden = match input {
+            PredictionInput::Target(residual) => {
+                normalized = self.prediction_target_hidden(residual, context)?;
+                &normalized
+            }
+            PredictionInput::Prediction(hidden) => hidden,
+        };
         let embeddings = match parallel {
             Some(parallel) => self.mtp_token_embeddings_parallel(tokens, parallel, context)?,
             None => self.mtp_token_embeddings(tokens, context)?,
@@ -1417,7 +1442,7 @@ where
         &mut self,
         unit: &mut crate::inkling::MtpDepth<B>,
         shared: Option<&mut crate::inkling::MtpShared<B>>,
-        hidden: &B::Tensor,
+        input: PredictionInput<'_, B::Tensor>,
         tokens: &B::Tensor,
         depth: usize,
         state: &mut M::ModelState,
@@ -1437,7 +1462,7 @@ where
         M: PredictionExtensionMaterializer<B>,
     {
         self.kernel_mut().prediction_step::<M>(
-            unit, shared, hidden, tokens, depth, state, observer, parallel, context,
+            unit, shared, input, tokens, depth, state, observer, parallel, context,
         )
     }
 }
@@ -1452,7 +1477,7 @@ where
 {
     unit: &'a mut PredictionModule<B, M, crate::inkling::MtpDepth<B>>,
     shared: Option<&'a mut PredictionModule<B, M, crate::inkling::MtpShared<B>>>,
-    hidden: &'a B::Tensor,
+    input: PredictionInput<'a, B::Tensor>,
     tokens: &'a B::Tensor,
     depth: usize,
     state: &'a mut M::ModelState,
@@ -1489,7 +1514,7 @@ where
             let outcome = architecture.prediction_step::<M>(
                 unit,
                 shared,
-                self.hidden,
+                self.input,
                 self.tokens,
                 self.depth,
                 self.state,
@@ -1522,13 +1547,7 @@ where
         parallel: Option<&B::ParallelContext>,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, oi_kit_inference_nn::Error>;
-    fn project_prediction(
-        &mut self,
-        hidden: &B::Tensor,
-        parallel: Option<&B::ParallelContext>,
-        context: &<B::Tensor as Tensor>::Context,
-        instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
-    ) -> Result<B::Tensor, oi_kit_inference_nn::Error>;
+    fn prediction_readout(&mut self) -> crate::decoder::DecoderResourcesMut<'_, B>;
 
     fn prediction_step<M>(
         &mut self,
@@ -1610,14 +1629,14 @@ where
         let logits = match observer {
             Some(observer) => {
                 let root = format!("{}.prediction.readout", path.expect("observed prediction"));
-                self.project_prediction(
+                self.prediction_readout().project(
                     &hidden,
                     parallel,
                     context,
                     &mut crate::decoder::ComponentInstrumentation::new(&root, observer),
                 )?
             }
-            None => self.project_prediction(
+            None => self.prediction_readout().project(
                 &hidden,
                 parallel,
                 context,
@@ -1652,17 +1671,10 @@ where
             None => self.kernel_mut().begin_partition_embedding(tokens, context),
         }
     }
-    fn project_prediction(
-        &mut self,
-        hidden: &B::Tensor,
-        parallel: Option<&B::ParallelContext>,
-        context: &<B::Tensor as Tensor>::Context,
-        instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
-    ) -> Result<B::Tensor, oi_kit_inference_nn::Error> {
+    fn prediction_readout(&mut self) -> crate::decoder::DecoderResourcesMut<'_, B> {
         crate::decoder::DecoderStaticResources::decoder_resources_mut(
             self.kernel_mut().static_modules_mut(),
         )
-        .project(hidden, parallel, context, instrumentation)
     }
 }
 
@@ -1688,19 +1700,8 @@ where
                 .begin_partition_prediction_embedding(tokens, context),
         }
     }
-    fn project_prediction(
-        &mut self,
-        hidden: &B::Tensor,
-        parallel: Option<&B::ParallelContext>,
-        context: &<B::Tensor as Tensor>::Context,
-        instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
-    ) -> Result<B::Tensor, oi_kit_inference_nn::Error> {
-        self.kernel_mut().project_prediction_instrumented(
-            hidden,
-            parallel,
-            context,
-            instrumentation,
-        )
+    fn prediction_readout(&mut self) -> crate::decoder::DecoderResourcesMut<'_, B> {
+        self.kernel_mut().prediction_readout()
     }
 }
 
@@ -1714,7 +1715,7 @@ where
 {
     unit: &'a mut PredictionModule<B, M, crate::qwen::hybrid::PredictionUnit<B>>,
     shared: &'a mut PredictionModule<B, M, crate::qwen::hybrid::PredictionShared<B>>,
-    hidden: &'a B::Tensor,
+    input: PredictionInput<'a, B::Tensor>,
     tokens: &'a B::Tensor,
     depth: usize,
     state: &'a mut M::ModelState,
@@ -1747,11 +1748,23 @@ where
         parallel: Option<&B::ParallelContext>,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self::Output, oi_kit_inference_nn::Error> {
+        let normalized;
+        let hidden = match self.input {
+            PredictionInput::Target(residual) => {
+                normalized = architecture.prediction_readout().normalize(
+                    residual,
+                    context,
+                    &mut crate::decoder::ComponentInstrumentation::disabled(),
+                )?;
+                &normalized
+            }
+            PredictionInput::Prediction(hidden) => hidden,
+        };
         M::invoke_module_with_shared(self.unit, Some(self.shared), context, |unit, shared| {
             let outcome = architecture.prediction_step::<M>(
                 unit,
                 shared.expect("Qwen prediction declares a shared owner"),
-                self.hidden,
+                hidden,
                 self.tokens,
                 self.depth,
                 self.state,
@@ -2282,6 +2295,35 @@ where
         }
     }
 
+    fn condition_fused_row(
+        &mut self,
+        logits: B::Tensor,
+        previous: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+        observer: Option<
+            &mut dyn oi_kit_inference_runtime::ActivationObserver<
+                B::Tensor,
+                oi_kit_inference_nn::Error,
+            >,
+        >,
+    ) -> Result<B::Tensor, oi_kit_inference_nn::Error> {
+        let Self::Dspark { static_modules, .. } = self else {
+            return Err(oi_kit_inference_nn::Error::backend(
+                "sequential V4 prediction has no fused readout",
+            ));
+        };
+        let mut instrumentation = match observer {
+            Some(observer) => {
+                crate::decoder::ComponentInstrumentation::new("dspark.proposal", observer)
+            }
+            None => crate::decoder::ComponentInstrumentation::disabled(),
+        };
+        M::invoke_module(static_modules, context, |dspark| {
+            let outcome = dspark.condition_row(&logits, previous, context, &mut instrumentation);
+            prediction_invocation(outcome, [], |output| [output])
+        })
+    }
+
     fn fused_logits<S, I>(
         &mut self,
         invoker: &mut I,
@@ -2414,7 +2456,7 @@ where
                     .invoke(InklingPredictionOperation::<B, M> {
                         unit,
                         shared: self.shared.as_mut(),
-                        hidden,
+                        input: PredictionInput::Target(hidden),
                         tokens,
                         depth,
                         state: lane,
@@ -2464,7 +2506,7 @@ where
             .invoke(InklingPredictionOperation::<B, M> {
                 unit: &mut self.units[draft_index],
                 shared: self.shared.as_mut(),
-                hidden,
+                input: PredictionInput::draft(hidden, draft_index),
                 tokens: token,
                 depth: draft_index,
                 state: lane,
@@ -2539,7 +2581,7 @@ where
                     .invoke(QwenHybridPredictionOperation::<B, M> {
                         unit,
                         shared: &mut self.shared,
-                        hidden,
+                        input: PredictionInput::Target(hidden),
                         tokens,
                         depth,
                         state: lane,
@@ -2584,7 +2626,7 @@ where
             .invoke(QwenHybridPredictionOperation::<B, M> {
                 unit,
                 shared: &mut self.shared,
-                hidden,
+                input: PredictionInput::draft(hidden, draft_index),
                 tokens: token,
                 depth: draft_index,
                 state: lane,
@@ -2830,6 +2872,7 @@ where
             parallel,
             context,
             self.observer,
+            crate::deepseek::v4::DsparkReadout::Deferred,
         );
             prediction_invocation(
                 outcome,

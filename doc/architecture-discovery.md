@@ -829,10 +829,11 @@ Inkling prediction scopes borrow fusion, normalization and readout identities fr
 the complete prediction and target declarations. Normalized `ModelArgs` retains
 all prediction scopes; discovery borrows their common and dense block specs,
 including local-attention geometry, without reconstructing depth overrides. Target
-and prediction readout discovery borrow the same retained token table, untied head,
-post-embedding gain and final normalization declaration. The two hidden-normalization
-invocations reference one learned slot; hidden-first fusion column ranges come
-from the declared geometry. Shared chain normalization remains separate from
+and prediction share the raw token table and untied head. The target normalizes
+text embeddings before inserting media features. Prediction applies its own
+embedding norm to raw token rows and its hidden norm to the final target features
+or the preceding prediction. Hidden-first fusion column ranges come from the
+declared geometry. Shared chain normalization remains separate from
 per-depth state and hooks. Declared parameters do not create additional capture
 points or change the component equations.
 

@@ -260,7 +260,7 @@ pub(in crate::discovery) fn declare(g: &mut Builder, c: &V4Args, target_output: 
     g.component_observation(
         &markov_embedding,
         markov_input.clone(),
-        "Anchor-dependent Markov embedding consumed by its vocabulary projection",
+        "Previous token embedding consumed by the Markov projection",
         anchor_axes.clone(),
     );
     g.projection_input_observation(
@@ -273,19 +273,27 @@ pub(in crate::discovery) fn declare(g: &mut Builder, c: &V4Args, target_output: 
     g.component_observation(
         &markov,
         markov_output.clone(),
-        "Dynamic anchor-dependent scores before proposal-row broadcast",
-        markov_axes,
+        "Markov scores for this predecessor",
+        markov_axes.clone(),
     );
     let scores = format!("{root}.scores");
     g.node(&scores, ArchitectureNodeKind::Sum, Some(root), None, None);
-    g.get_mut(&scores).output_axes = Some(vocabulary.clone());
+    for id in [&markov_embedding, &markov, &scores] {
+        g.descriptor
+            .speculative_invocations
+            .push(SpeculativeCaptureBinding {
+                node_id: id.clone(),
+                scope: SpeculativeCaptureScope::FusedReadout,
+            });
+    }
+    g.get_mut(&scores).output_axes = Some(markov_axes.clone());
     g.edge(&head, &scores, ArchitectureEdgeKind::Data);
     g.edge(&markov, &scores, ArchitectureEdgeKind::Data);
     g.component_observation(
         &scores,
         format!("{base}.logits"),
-        "Primary proposal scores plus broadcast Markov scores, before sampling",
-        vocabulary,
+        "Proposal row plus the predecessor's Markov scores, before sampling",
+        markov_axes,
     );
     g.descriptor.component_scopes.push(ComponentExecutionScope {
         id: "prediction.fused".into(),
@@ -365,7 +373,7 @@ pub(in crate::discovery) fn declare(g: &mut Builder, c: &V4Args, target_output: 
                     .map(|bias| bias.id.to_string()),
                 output: markov_output.clone(),
                 effective_output: format!("{markov_output}.effective"),
-                broadcast_axes: vec!["sequence".into()],
+                broadcast_axes: vec![],
             }],
             output_transform: ComponentOutputTransform::Identity,
             block_normalizations: vec![],
@@ -426,14 +434,8 @@ fn context(g: &mut Builder, c: &V4Args) {
     g.component_observation(
         &normalization,
         format!("{path}.normalized"),
-        "Normalized accepted context before stream broadcast",
+        "Normalized accepted context supplied directly to every K/V projection",
         axes(width),
-    );
-    g.component_observation(
-        root,
-        format!("{path}.streams"),
-        "Accepted context repeated over streams independently for each cache",
-        stream_axes(&spec.hyper_head),
     );
     for depth in 0..c.num_nextn_predict_layers as usize {
         let node = format!("{root}.layers.{depth}");
@@ -450,19 +452,13 @@ fn context(g: &mut Builder, c: &V4Args) {
             &node,
             format!("{prefix}.input"),
             "Independent context input used only to update this block's cache",
-            stream_axes(&spec.hyper_head),
-        );
-        g.component_observation(
-            &node,
-            format!("{prefix}.collapsed"),
-            "Hyper-connection collapse before context attention normalization",
             axes(width),
         );
         g.component_observation(
             &node,
-            format!("{prefix}.normalized"),
-            "Actual normalized input used to update context key/value cache",
-            axes(width),
+            format!("{prefix}.key_value.latent"),
+            "Normalized context key/value before rotary encoding",
+            axes(c.head_dim as usize),
         );
     }
 }

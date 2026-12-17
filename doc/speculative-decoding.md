@@ -114,7 +114,12 @@ the checkpoint's validated capability. For sequential MTP that capacity is the
 number of prediction layers, except that a one-layer Qwen4 head reuses its layer for up
 to three drafts. For a fused DSpark head it is
 `dspark_block_size`, which is independent of the number of DSpark layers used
-to compute the block.
+to compute the block. The DeepSeek V4 decoder computes the block projection
+once. Before each choice the Markov head conditions that row on the
+target anchor or the previous sampled proposal. Internal observations
+distinguish the raw block from these per-token scores. An admitted
+standalone GGUF draft contributes its own prediction geometry and
+observations alongside the target.
 
 Applications should query `speculative_capability` or run model inspection
 instead of assuming support from a family name. A declaration admits planning;

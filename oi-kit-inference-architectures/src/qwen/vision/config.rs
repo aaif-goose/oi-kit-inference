@@ -608,7 +608,7 @@ const fn default_vision_hidden_size() -> i32 {
     3584
 }
 fn default_vision_hidden_act() -> String {
-    "silu".into()
+    "gelu_pytorch_tanh".into()
 }
 const fn default_vision_intermediate_size() -> i32 {
     3420

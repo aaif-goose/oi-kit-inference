@@ -5,7 +5,6 @@ use checkpoint::{
     schema::{aliases, MlxAffinePolicy, VisionSafetensorsLayout},
 };
 use oi_kit_inference_checkpoint::{
-    recipe::RecipeDtype,
     schema::{
         SafetensorsCheckpointPlan, SafetensorsTensorConstraint as Constraint, StoredDtypeConstraint,
     },
@@ -161,16 +160,8 @@ fn claim(
         return Err(invalid("affine weights require a matrix or bank"));
     }
     let [scales, biases] = ["scales", "biases"].map(|slot| format!("{module}.{slot}"));
-    let scale = catalog
-        .0
-        .get(&scales)
-        .ok_or_else(|| invalid("missing scales"))?;
-    let dtype = match scale.stored_dtype {
-        StoredDtype::BF16 => RecipeDtype::BF16,
-        StoredDtype::F16 => RecipeDtype::F16,
-        StoredDtype::F32 => RecipeDtype::F32,
-        _ => return Err(invalid("invalid scale type")),
-    };
+    // DecodeAffine validates both companions and produces F32. The scale's
+    // storage type does not prescribe rounding of the reconstructed weights.
     let decoded = DerivedWeightRecipe::DecodeAffine {
         format: policy.format(module),
         operands: Box::new([
@@ -193,8 +184,5 @@ fn claim(
             StoredDtypeConstraint::Exact(meta.stored_dtype.clone()),
         ));
     }
-    Ok(DerivedWeightRecipe::Cast {
-        input: Box::new(decoded),
-        dtype,
-    })
+    Ok(decoded)
 }

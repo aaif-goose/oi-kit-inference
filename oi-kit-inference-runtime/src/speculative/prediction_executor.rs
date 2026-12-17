@@ -331,6 +331,20 @@ where
         self.fused_logits::<S, I>(invoker, anchor, capacity, lane)
     }
 
+    /// Applies the optional causal readout to one raw fused row. The
+    /// predecessor is supplied by the sampler, independently of the anchor.
+    fn condition_fused_row(
+        &mut self,
+        logits: B::Tensor,
+        _previous: &B::Tensor,
+        _context: &<B::Tensor as Tensor>::Context,
+        _observer: Option<
+            &mut dyn crate::ActivationObserver<B::Tensor, oi_kit_inference_nn::Error>,
+        >,
+    ) -> Result<B::Tensor, oi_kit_inference_nn::Error> {
+        Ok(logits)
+    }
+
     /// Advances extension state after committed target execution.
     fn advance<S, I>(
         &mut self,

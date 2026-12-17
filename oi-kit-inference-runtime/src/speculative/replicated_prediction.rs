@@ -977,6 +977,42 @@ where
         })
     }
 
+    fn fused_proposal_row<'a>(
+        &mut self,
+        scores: &B::Tensor,
+        row: usize,
+        last_token: u32,
+        cache: &mut Self::PredictionCache,
+        context: M::Context<'a>,
+        observer: Option<&mut dyn SpeculativeActivationObserver<B::Tensor, M::Error>>,
+    ) -> Result<M::Logits, M::Error> {
+        let tensor_context = N::target_context(context);
+        let token = N::token(last_token, tensor_context)?;
+        let raw = M::tensor_row(scores, row, context)?;
+        let conditioned = observation::neural(
+            observer,
+            SpeculativeActivationPhase::FusedReadout { row },
+            1,
+            N::target_failure,
+            |observer| {
+                Self::prediction_phase(
+                    self.session,
+                    self.extension,
+                    cache.prediction_mut(),
+                    crate::ExpertPass::Decode,
+                    tensor_context,
+                    observer,
+                    |extension, _, _, observer| {
+                        extension.condition_fused_row(raw, &token, tensor_context, observer)
+                            .map_err(N::target_failure)
+                    },
+                    |extension, lane, logits| extension.complete_state(lane, &[logits], tensor_context),
+                )
+            },
+        )?;
+        M::fused_logits_row(&conditioned, 0, context)
+    }
+
     fn advance_prediction_cache<'a>(
         &mut self,
         captures: &B::Tensor,

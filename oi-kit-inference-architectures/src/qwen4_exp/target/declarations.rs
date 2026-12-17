@@ -256,12 +256,22 @@ impl DeclareLogicalParameters for TargetParameters {
     }
 }
 
+/// FP8 blocks encode Qwen4 weights. Neither the residual stream nor the
+/// routed expert inputs carry an activation quantizer.
+fn projection_arithmetic(
+    source: &LinearFormatSpec,
+    selected: &LinearFormatSpec,
+) -> oi_kit_inference_nn::LinearArithmetic {
+    crate::linear_format::fp32_block_arithmetic(selected.encoding(), source.arithmetic())
+}
+
 /// Retains operator policy when projecting physical storage and its companions.
 pub(crate) fn storage_format(
     source: &LinearFormatSpec,
     selected: LinearFormatSpec,
 ) -> Result<LinearFormatSpec, Error> {
-    let mut selected = selected.with_arithmetic(source.arithmetic())?;
+    let arithmetic = projection_arithmetic(source, &selected);
+    let mut selected = selected.with_arithmetic(arithmetic)?;
     if source.exact_zero_inputs() {
         selected = selected.with_exact_zero_inputs();
     }
@@ -383,10 +393,14 @@ pub(crate) fn validate_format_projection(
             &logical != b.parameter
                 || a.shape != b.shape
                 || a.role != b.role
-                || a.linear_format
-                    .map(|f| (f.arithmetic(), f.exact_zero_inputs()))
-                    != b.linear_format
-                        .map(|f| (f.arithmetic(), f.exact_zero_inputs()))
+                || match (a.linear_format, b.linear_format) {
+                    (None, None) => false,
+                    (Some(source), Some(selected)) => {
+                        selected.arithmetic() != projection_arithmetic(source, selected)
+                            || selected.exact_zero_inputs() != source.exact_zero_inputs()
+                    }
+                    _ => true,
+                }
         })
     {
         return Err(Error::backend(

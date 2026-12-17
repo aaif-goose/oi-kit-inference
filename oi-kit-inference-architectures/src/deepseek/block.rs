@@ -438,8 +438,7 @@ where
     }
 
     /// Observes only the inputs that actually affect a context-cache update.
-    /// The discarded attention write and the unexecuted FFN are not exposed as
-    /// causal component seams in this invocation.
+    /// The context is already normalized by the shared encoder.
     pub fn prefill_attention_cache_observed<C: PoolingAttentionCache<B::Tensor>>(
         &mut self,
         path: &str,
@@ -468,17 +467,12 @@ where
         } else {
             None
         };
-        let state = self.attention_connection.collapse(
+        self.attention.append_context(
             effective.as_ref().unwrap_or(input),
-            self.normalization_epsilon,
+            cache,
             context,
-        )?;
-        let collapsed = instrumentation.apply("collapsed", state.collapsed)?;
-        let normalized = self.attention_norm.forward(&collapsed, context)?;
-        let normalized = instrumentation.apply("normalized", normalized)?;
-        self.attention
-            .forward(&normalized, None, Some(cache), context)?;
-        Ok(())
+            instrumentation,
+        )
     }
 
     /// Executes the V4 block with stable compressed-attention,

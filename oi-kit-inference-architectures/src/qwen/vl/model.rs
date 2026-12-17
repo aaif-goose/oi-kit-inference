@@ -305,6 +305,15 @@ where
         B::Tensor::concatenate(&parts, 1, context)
     }
 
+    fn prepared_decoder_batch_size(
+        &self,
+        _input: PreparedCompositeInput<'_, B::Tensor, Self::InputPartPlan>,
+    ) -> Result<i32, String> {
+        // Admission binds one sequence. A video span can run on its own,
+        // with [patches, features] as the first payload.
+        Ok(1)
+    }
+
     fn prepared_group_invocation(
         &self,
         group: usize,

@@ -166,18 +166,22 @@ parity is unvalidated unless explicitly recorded below.
 
 ## Prediction head acceptance
 
-The only runnable independent reference for the prediction head is llama.cpp
-`1579b02545274244eb159d204218d8dfab37baf0`. Its equations match the family's except in
-one place. The family normalizes the head's hidden input with one RMS over the
-flattened `hc_count × hidden` residual, as
-[SGLang](https://github.com/sgl-project/sglang/blob/436aaf05c23fb61b8ad17316c3a376a6334896c8/python/sglang/srt/models/qwen4_exp_mtp.py#L82-L116)
-and vLLM 0.34.0 do. llama.cpp
-[normalizes each residual stream](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/src/models/qwen4exp.cpp#L639-L649)
-separately. The checkpoint's 8,192 `pre_fc_norm_hidden` (`nextn.hnorm`) weights fit
-both equations, and no public source states which one trained the head.
-Verification keeps generated IDs independent of the head, so the equation changes
-only which drafts are accepted. Head score rows are therefore reported against
-llama.cpp, not gated; target rows and generated IDs are gated.
+The generated cases use Transformers 5.27.0 on CPU in eager F32 mode.
+`MtpLayerHC` applies the hidden-input RMS independently to each residual
+stream, with group width `hidden_size`. The scale still spans
+`hc_count × hidden_size`. The model uses a separate projection for the
+normalized next-token embedding. Generated acceptance compares target
+and prediction score rows and greedy IDs, including cached proposals.
+See [generated checkpoint validation](../validation/VALIDATION.md).
+
+### Released GGUF interoperability
+
+The following measurements describe the Candle CPU interoperability
+probe at `d08268d542c7a97a5c3e1525a600433768c4ad8a` with llama.cpp
+`1579b02545274244eb159d204218d8dfab37baf0`. That probe uses the
+[flattened input normalization in SGLang](https://github.com/sgl-project/sglang/blob/436aaf05c23fb61b8ad17316c3a376a6334896c8/python/sglang/srt/models/qwen4_exp_mtp.py#L82-L116).
+Its draft scores are specific to those builds. They supply no evidence
+for publisher parity of the grouped normalization on released weights.
 
 All files are from the Hugging Face repository `ggml-org/Qwen4-35B-A3B-GGUF` at
 revision `a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11`. Both stacks open the split target
@@ -199,7 +203,7 @@ with F32 K/V, flash attention off and eight threads. The
 `draft-mtp` implementation as `examples/speculative-simple` does, teacher-forced:
 each round drafts one token, discards it and lets the target evaluate the next
 forced token alone. Draft sampling stays on the host, so every row is complete.
-The runner is Candle CPU at this revision, fully resident, with eight Rayon
+The runner is Candle CPU at `d08268d54`, fully resident, with eight Rayon
 threads. The [Candle driver](../validation/qwen4_prediction_candle.rs) names the head
 file as the prediction source, drafts with `DraftingPlan::Embedded` and captures
 every `model.logits` row of the target and the head. Build it as an external Cargo
@@ -266,7 +270,7 @@ runs:
 - Head rows: relative L2, cosine, top-1 agreement, top-5 overlap and
   KL(reference ‖ Candle) per row. Reported.
 
-Measured on a 16-thread x86-64 CPU with AVX-512, at this revision, with these files:
+The measurements use a 16-thread x86-64 CPU with AVX-512 at `d08268d54` with these files.
 
 | | PS (49 prompt IDs) | LG (48 prompt IDs) |
 | --- | --- | --- |
@@ -334,7 +338,7 @@ Run the reference command on a suitable reference host using Transformers revisi
 for comparison. Use the same pinned checkpoint revision on both hosts. The probe also accepts
 `--teacher-forced-ids` and a residency-plan JSON. Replace the sample IDs with checkpoint-valid
 prompt IDs, including a prompt crossing the QSA selection budget for released validation.
-The MTP reference is the pinned SGLang implementation below. Both automatic and
+Generated MTP acceptance uses the pinned Transformers implementation above. Both automatic and
 manual CLI planning use admitted prediction capacity from SafeTensors or a GGUF
 file that embeds a head. A single Qwen4 head layer has depth 1 and capacity 3.
 Select separate SafeTensors or head-only GGUF companions through the public

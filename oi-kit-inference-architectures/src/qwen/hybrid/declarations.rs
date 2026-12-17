@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub struct HybridConfig {
     policy: HybridPolicy,
     scopes: Arc<Parameters>,
+    pub(super) media_rotary: Option<oi_kit_inference_nn::multimodal::MultiAxisRotarySpec>,
     local: bool,
 }
 #[derive(Debug, Clone)]
@@ -34,15 +35,11 @@ impl DeclareLogicalParameters for Parameters {
     }
 }
 impl HybridConfig {
-    pub(crate) fn with_gguf_lookup(mut self) -> Self {
-        Arc::make_mut(&mut self.scopes).statics.set_f32_lookup();
-        self
-    }
-
     /// Declares each source owner once after normalizing external configuration.
     pub fn new(policy: HybridPolicy) -> Result<Self, Error> {
         policy.validate().map_err(Error::invalid_input_source)?;
-        let statics = super::static_module_spec(&policy).construction_specs()?;
+        let mut statics = super::static_module_spec(&policy).construction_specs()?;
+        statics.set_f32_lookup();
         let target: Vec<_> = policy
             .layer_schedule
             .iter()
@@ -76,6 +73,7 @@ impl HybridConfig {
         Ok(Self {
             policy,
             scopes: Arc::new(scopes),
+            media_rotary: None,
             local: false,
         })
     }
@@ -161,6 +159,7 @@ impl HybridConfig {
         Ok(Self {
             policy,
             scopes: Arc::new(scopes),
+            media_rotary: self.media_rotary.clone(),
             local: self.local,
         })
     }
@@ -200,6 +199,7 @@ impl HybridConfig {
         Ok(Self {
             policy,
             scopes: self.scopes.clone(),
+            media_rotary: self.media_rotary.clone(),
             local: true,
         })
     }

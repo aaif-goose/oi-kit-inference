@@ -722,10 +722,9 @@ impl ArtifactArchitecturePlan {
                 std::sync::Arc::new(
                     crate::qwen::vl::Declaration::from_components(
                         source.clone(),
-                        projector
-                            .qwen_text_declaration()
-                            .ok_or("missing VL text declaration")?
-                            .clone(),
+                        // The primary GGUF owns the text scopes, including the
+                        // lookup precision and any projected weight formats.
+                        self.qwen_declaration(&source.text)?,
                         projector
                             .qwen_vision_declaration()
                             .ok_or("missing VL vision declaration")?

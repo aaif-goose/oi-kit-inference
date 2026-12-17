@@ -29,7 +29,7 @@ impl Parameters {
         let name = "audio.encoder.weight";
         let parameters = Self {
             embedding: EmbeddingSpec {
-                f32_lookup: false,
+                f32_lookup: true,
                 vocabulary: config
                     .num_codebooks
                     .checked_mul(config.codebook_size)

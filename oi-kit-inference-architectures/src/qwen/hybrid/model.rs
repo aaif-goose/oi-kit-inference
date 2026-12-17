@@ -166,6 +166,23 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend>
     }
 }
 
+// MTP consumes the last target hidden state after the final RMSNorm.
+// Normalize the entire verified prefix, including rows not scored by
+// the final-position-only vocabulary projection.
+pub(super) fn prediction_input<
+    B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend,
+>(
+    modules: &mut impl DecoderStaticResources<B>,
+    hidden: &B::Tensor,
+    context: &<B::Tensor as Tensor>::Context,
+) -> Result<B::Tensor, Error> {
+    modules.decoder_resources_mut().normalize(
+        hidden,
+        context,
+        &mut crate::decoder::ComponentInstrumentation::disabled(),
+    )
+}
+
 /// Typed target, prediction and partition equations over the selected resource owners.
 pub struct QwenKernel<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> {
     config: HybridConfig,
@@ -1020,10 +1037,17 @@ where
         hidden: &B::Tensor,
         _state: &mut S,
         forward: &mut Self::ForwardContext,
-        _context: &<B::Tensor as Tensor>::Context,
+        context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Self::Error> {
         if group == 0 || matches!(forward.mode, ForwardMode::Draft(depth) if group == depth + 1) {
-            forward.target_hidden = Some(hidden.clone());
+            forward.target_hidden = Some(
+                if group == 0 && self.prediction_steps > 0 && self.static_modules.boundary.is_some()
+                {
+                    super::model::prediction_input::<B>(&mut self.static_modules, hidden, context)?
+                } else {
+                    hidden.clone()
+                },
+            );
         }
         Ok(hidden.clone())
     }
@@ -1346,6 +1370,7 @@ where
                 points,
                 hidden,
                 forward.mask.as_ref(),
+                None,
                 lane,
                 context,
                 provider,
@@ -1437,6 +1462,7 @@ where
                 points,
                 hidden,
                 forward.mask.as_ref(),
+                None,
                 lane,
                 parallel,
                 context,
