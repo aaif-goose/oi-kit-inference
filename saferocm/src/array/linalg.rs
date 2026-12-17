@@ -12,7 +12,9 @@
 use crate::completion::Completion;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
-use crate::gemm::{stored, Gemm, GemmPath, Operand, Problem};
+use crate::gemm::{
+    accumulator_form_refused, stored, Gemm, GemmPath, Operand, Problem, MATRIX_INSTRUCTION_DTYPES,
+};
 use crate::gemv::GroupEpilogue;
 use crate::stream::Stream;
 
@@ -71,7 +73,12 @@ impl Gemm {
     /// `b`. With `beta == 0`, `c` is not read (NaN in `c` does not
     /// propagate). When hipBLASLt runs on more than one call (outer batch
     /// dimensions that do not merge), the returned path is the fallback
-    /// if any call fell back.
+    /// if any call fell back. Under [`GemmPolicy::MatrixInstructionOrder`]
+    /// an F16 or BF16 product may write an F32 `c`: the accumulator form,
+    /// which stores `alpha * acc + beta * c + bias` without rounding it to
+    /// the operands' dtype.
+    ///
+    /// [`GemmPolicy::MatrixInstructionOrder`]: crate::GemmPolicy::MatrixInstructionOrder
     pub fn array_matmul_into(
         &self,
         stream: &Stream,
@@ -95,41 +102,38 @@ impl Gemm {
         weight: &Array,
         bias: Option<&Array>,
     ) -> Result<(Array, GemmPath)> {
-        if input.rank() == 0 || weight.rank() != 2 {
-            return Err(Error::ShapeMismatch {
-                op: "linear",
-                lhs: input.shape().to_vec(),
-                rhs: weight.shape().to_vec(),
-            });
-        }
-        let features = weight.shape()[0];
-        let mut shape = input.shape().to_vec();
-        *shape.last_mut().expect("rank checked") = features;
-        let bias = match bias {
-            Some(bias) => {
-                if bias.shape() != [features] {
-                    return Err(Error::ShapeMismatch {
-                        op: "linear bias",
-                        lhs: bias.shape().to_vec(),
-                        rhs: vec![features],
-                    });
-                }
-                expect_dtype("linear bias", input.dtype, bias.dtype)?;
-                Some(bias.contiguous(stream)?)
-            }
-            None => None,
-        };
-        let inner = input.shape()[input.rank() - 1];
-        let rows = element_count(&shape[..shape.len() - 1])?;
-        let lhs = match input.reshape(&[rows, inner]) {
-            Ok(flat) => flat,
-            Err(_) => input.clone(),
-        };
-        let rhs = weight.transpose(0, 1)?;
+        let (lhs, rhs, bias, shape) = linear_operands(stream, input, weight, bias)?;
         let out = Array::empty_on(stream, input.dtype, &shape)?;
         let mut target = out.reshape(&product_shape(&lhs, &rhs)?)?;
         let (_, path) = self.product(stream, &lhs, &rhs, &mut target, 1.0, 0.0, bias.as_ref())?;
         Ok((out, path))
+    }
+
+    /// Writes [`Gemm::linear`]'s projection into `out` (`[..., out]`, a view
+    /// that can take the product's shape), of the input's dtype or, as the
+    /// accumulator form of [`Gemm::array_matmul_into`], F32.
+    pub fn linear_into(
+        &self,
+        stream: &Stream,
+        input: &Array,
+        weight: &Array,
+        bias: Option<&Array>,
+        out: &mut Array,
+    ) -> Result<(Completion, GemmPath)> {
+        let (lhs, rhs, bias, shape) = linear_operands(stream, input, weight, bias)?;
+        if out.shape() != shape.as_slice() {
+            return Err(Error::ShapeMismatch {
+                op: "linear output",
+                lhs: out.shape().to_vec(),
+                rhs: shape,
+            });
+        }
+        let mut target = out.reshape(&product_shape(&lhs, &rhs)?).map_err(|_| {
+            Error::InvalidArgument(
+                "linear_into: the output view cannot take the product's shape".into(),
+            )
+        })?;
+        self.product(stream, &lhs, &rhs, &mut target, 1.0, 0.0, bias.as_ref())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -151,7 +155,13 @@ impl Gemm {
             });
         }
         expect_dtype("matmul", dtype, b.dtype)?;
-        expect_dtype("matmul", dtype, c.dtype)?;
+        let accumulator_form = c.dtype == DType::F32 && MATRIX_INSTRUCTION_DTYPES.contains(&dtype);
+        if accumulator_form && !self.policy().matrix_instruction(dtype) {
+            return Err(accumulator_form_refused(dtype, c.dtype));
+        }
+        if !accumulator_form {
+            expect_dtype("matmul", dtype, c.dtype)?;
+        }
         for array in [a, b, &*c].into_iter().chain(bias) {
             array.check_device(stream)?;
         }
@@ -171,10 +181,16 @@ impl Gemm {
         )?;
         let rank = shape.len();
         let (m, n, k) = (shape[rank - 2], shape[rank - 1], a.shape()[a.rank() - 1]);
+        let matrix_instruction = self.policy().matrix_instruction(dtype);
+        if matrix_instruction {
+            crate::wmma::order(self.device())?;
+        }
         if c.element_count() == 0 {
             return Ok((Completion::ready(), empty_path()));
         }
-        if k == 0 {
+        // The matrix instruction kernels run an empty reduction as zero
+        // steps, so their epilogue computes it in the documented order.
+        if k == 0 && !matrix_instruction {
             return self.empty_reduction(stream, c, beta, bias);
         }
 
@@ -296,7 +312,8 @@ impl Gemm {
                 (base + shift) as usize
             };
             let problem = Problem {
-                dtype: c.dtype,
+                dtype: a.dtype,
+                out: c.dtype,
                 m,
                 n,
                 k,
@@ -323,6 +340,49 @@ impl Gemm {
         }
         Ok((completion, result.unwrap_or(GemmPath::HipBlasLt)))
     }
+}
+
+/// The operands of [`Gemm::linear`]: the input as rows (flattened where
+/// its layout allows), the transposed weight, the contiguous bias and the
+/// output shape.
+fn linear_operands(
+    stream: &Stream,
+    input: &Array,
+    weight: &Array,
+    bias: Option<&Array>,
+) -> Result<(Array, Array, Option<Array>, Vec<usize>)> {
+    if input.rank() == 0 || weight.rank() != 2 {
+        return Err(Error::ShapeMismatch {
+            op: "linear",
+            lhs: input.shape().to_vec(),
+            rhs: weight.shape().to_vec(),
+        });
+    }
+    let features = weight.shape()[0];
+    let mut shape = input.shape().to_vec();
+    *shape.last_mut().expect("rank checked") = features;
+    let bias = match bias {
+        Some(bias) => {
+            if bias.shape() != [features] {
+                return Err(Error::ShapeMismatch {
+                    op: "linear bias",
+                    lhs: bias.shape().to_vec(),
+                    rhs: vec![features],
+                });
+            }
+            expect_dtype("linear bias", input.dtype, bias.dtype)?;
+            Some(bias.contiguous(stream)?)
+        }
+        None => None,
+    };
+    let inner = input.shape()[input.rank() - 1];
+    let rows = element_count(&shape[..shape.len() - 1])?;
+    let lhs = match input.reshape(&[rows, inner]) {
+        Ok(flat) => flat,
+        Err(_) => input.clone(),
+    };
+    let rhs = weight.transpose(0, 1)?;
+    Ok((lhs, rhs, bias, shape))
 }
 
 /// The GEMM operand for `array`'s last two dimensions at element
@@ -464,7 +524,10 @@ pub const MAX_ROW_PROJECTIONS: usize = crate::gemv::MAX_GROUPS;
 
 impl Gemm {
     /// Whether [`Gemm::linear_rows`] takes `input` (one row: every
-    /// dimension but the last has extent 1) under this policy.
+    /// dimension but the last has extent 1) under this policy. F16 and BF16
+    /// rows under [`GemmPolicy::MatrixInstructionOrder`] are not taken.
+    ///
+    /// [`GemmPolicy::MatrixInstructionOrder`]: crate::GemmPolicy::MatrixInstructionOrder
     pub fn takes_row(&self, input: &Array) -> bool {
         let rank = input.rank();
         rank > 0
@@ -472,6 +535,7 @@ impl Gemm {
             && input.shape()[rank - 1] > 0
             && crate::kernels::FALLBACK_GEMM_DTYPES.contains(&input.dtype)
             && self.policy().matrix_vector(1, 2).unwrap_or(false)
+            && !self.policy().matrix_instruction(input.dtype)
     }
 
     /// Affine projections `input @ weightᵀ + bias` of one input row (see
@@ -591,6 +655,7 @@ impl Gemm {
                 let target = &targets[index.min(targets.len() - 1)];
                 Problem {
                     dtype,
+                    out: dtype,
                     m: 1,
                     n: rhs.shape()[1],
                     k: inner,
