@@ -6,11 +6,11 @@ of four placements. Each placement has **2,017 measured inputs** and
 **10,324 compared rows**. No case has a missing reference, reference error,
 native observation error, incomplete input or remaining conformance failure.
 
-These results combine a full run per placement with focused reruns of affected
-cases. The first column of counts records the full run. The rechecked
-column counts distinct cases, including controls that already passed.
-The latest complete measurement for each case supplies the final counts
-and errors. Row numbers start at zero.
+These local Apple silicon measurements at `e67dc947a` combine a full run per
+placement with focused reruns of affected cases. The first column of counts
+records the full run. The rechecked column counts distinct cases, including
+controls that already passed. The latest complete measurement for each case
+supplies the final counts and errors. Row numbers start at zero.
 
 | Placement | Passed in full run | Rechecked | Final passes | Peak relative L2 | Highest-error row |
 |---|---:|---:|---:|---:|---|
@@ -156,7 +156,11 @@ text and PersonaPlex BF16. Their generated comparisons run offline.
 
 ## Reproduction and limits
 
-Catalog SHA-256 is `fc4ee2435e6e2961db32bde0de4ea65e4bd37c30180af4fb513fbf48a674c089`.
+The local measurements use catalog SHA-256
+`fc4ee2435e6e2961db32bde0de4ea65e4bd37c30180af4fb513fbf48a674c089`.
+The current catalog has the same 1,106 case IDs and 2,017 required inputs,
+with an `audio` dependency tag on all 124 audio probes. Its SHA-256 is
+`f4334725c36c0190d70e9af208b014dd3d7a5221e7fbb2f0c8d4a6af8a31f608`.
 Use the [generated checkpoint commands](VALIDATION.md#running-the-generated-catalog),
 [pinned packages](generated_checkpoints/requirements.txt) and
 [verified publisher sources](generated_checkpoints/publisher_sources.py).

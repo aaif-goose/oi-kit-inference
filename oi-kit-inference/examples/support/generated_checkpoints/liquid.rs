@@ -34,7 +34,7 @@ fn bind(
 
 fn signal(samples: usize) -> Vec<f32> {
     (0..samples)
-        .map(|i| (i as f32 * 0.11).sin() * 0.15 + (i as f32 * 0.037).cos() * 0.05)
+        .map(|i| super::super::audio_sample(i) + libm::cosf(i as f32 * 0.037) * 0.05)
         .collect()
 }
 

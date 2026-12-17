@@ -108,6 +108,14 @@ and independent decoding for additional formats. Prepared host pixels,
 spectral inputs, masks, positions and token IDs can be shared. Learned
 towers, projections, hidden states and caches are computed separately.
 
+Generated waveforms, window coefficients and DSpark confidence inputs use
+Rust `libm` trigonometry at the original FP32 phases. The ordinary host
+log-mel and power-mel processors use portable elementary functions and
+fixed FFT operation order. The clamped HTK transform retains its explicit
+radix-2 butterflies. The other transforms use RustFFT's scalar planner.
+This keeps quiet frequency bins reproducible when the processor converts
+them to discrete Inkling audio codes.
+
 - Causal inputs compare the last full-vocabulary prefill row and four
   teacher-forced cached decode rows. The publisher runs the same continuation
   IDs even after a greedy disagreement. The adapter checks the publisher
@@ -236,7 +244,14 @@ and continuation IDs received by the publisher, plus draft positions,
 capacity and selector size when present. Its SHA-256 covers the request
 fields excluding artifact paths and null fields, encoded as compact JSON
 with sorted keys. It includes the prepared media or component inputs.
-Compare this field before attributing differences across placements.
+The four-placement CI matrix separately checks that the publisher receives
+identical inputs. Each job hashes the sorted triples of case ID, input name
+and replay SHA-256. A missing or unequal digest fails the matrix. To compare
+local reports for the same selection, run
+`python3 validation/generated_checkpoints/report.py results.json --input-digest`
+on each and use the component TSVs to locate any difference. This check
+is independent of model outputs and numerical thresholds.
+
 For a numerical failure, the component TSV gives the
 first row at the highest priority, the compared IDs where applicable and
 the most extreme metrics across the entire input. For exact code arrays it

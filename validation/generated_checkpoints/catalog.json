@@ -11978,6 +11978,7 @@
       "recipe": "inkling-small-gguf-bf16",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12012,6 +12013,7 @@
       "recipe": "inkling-small-gguf-q8-0",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12042,6 +12044,7 @@
       "recipe": "inkling-small-gguf-mxfp4-moe",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12070,6 +12073,7 @@
       "recipe": "inkling-small-gguf-ud-iq1-m",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12096,6 +12100,7 @@
       "recipe": "inkling-small-gguf-ud-iq1-s",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12122,6 +12127,7 @@
       "recipe": "inkling-small-gguf-ud-iq2-m",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12148,6 +12154,7 @@
       "recipe": "inkling-small-gguf-ud-iq2-xxs",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12174,6 +12181,7 @@
       "recipe": "inkling-small-gguf-ud-iq3-s",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12201,6 +12209,7 @@
       "recipe": "inkling-small-gguf-ud-iq3-xxs",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12227,6 +12236,7 @@
       "recipe": "inkling-small-gguf-ud-iq4-nl",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12254,6 +12264,7 @@
       "recipe": "inkling-small-gguf-ud-iq4-xs",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12281,6 +12292,7 @@
       "recipe": "inkling-small-gguf-ud-q2-k-xl",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12307,6 +12319,7 @@
       "recipe": "inkling-small-gguf-ud-q3-k-m",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12334,6 +12347,7 @@
       "recipe": "inkling-small-gguf-ud-q3-k-xl",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12361,6 +12375,7 @@
       "recipe": "inkling-small-gguf-ud-q4-k-m",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12389,6 +12404,7 @@
       "recipe": "inkling-small-gguf-ud-q4-k-s",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12417,6 +12433,7 @@
       "recipe": "inkling-small-gguf-ud-q4-k-xl",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12445,6 +12462,7 @@
       "recipe": "inkling-small-gguf-ud-q5-k-m",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12473,6 +12491,7 @@
       "recipe": "inkling-small-gguf-ud-q5-k-s",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12501,6 +12520,7 @@
       "recipe": "inkling-small-gguf-ud-q5-k-xl",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12529,6 +12549,7 @@
       "recipe": "inkling-small-gguf-ud-q6-k",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12558,6 +12579,7 @@
       "recipe": "inkling-small-gguf-ud-q6-k-xl",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12587,6 +12609,7 @@
       "recipe": "inkling-small-gguf-ud-q8-k-xl",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12617,6 +12640,7 @@
       "recipe": "inkling-small-projector-f16",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -12651,6 +12675,7 @@
       "recipe": "inkling-small-projector-f32",
       "reference_inputs": ["image", "audio", "text"],
       "tags": [
+        "audio",
         "inkling-checkpoint",
         "image-video"
       ],
@@ -16560,6 +16585,7 @@
       "recipe": "muse-spark-projector-gguf-bf16",
       "reference_inputs": ["image", "audio"],
       "tags": [
+        "audio",
         "muse-checkpoint",
         "image-video"
       ],
@@ -16591,6 +16617,7 @@
       "recipe": "muse-spark-projector-gguf-f16",
       "reference_inputs": ["image", "audio"],
       "tags": [
+        "audio",
         "muse-checkpoint",
         "image-video"
       ],
@@ -16622,6 +16649,7 @@
       "recipe": "muse-spark-projector-gguf-q8-0",
       "reference_inputs": ["image", "audio"],
       "tags": [
+        "audio",
         "muse-checkpoint",
         "image-video"
       ],
@@ -16653,6 +16681,7 @@
       "recipe": "muse-spark-media-bf16",
       "reference_inputs": ["image", "video", "audio", "text"],
       "tags": [
+        "audio",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
@@ -16681,6 +16710,7 @@
       "recipe": "muse-spark-text-nvfp4",
       "reference_inputs": ["image", "video", "audio", "text"],
       "tags": [
+        "audio",
         "muse-checkpoint",
         "image-video"
       ],
@@ -16716,6 +16746,7 @@
       "recipe": "muse-spark-unsloth-nvfp4",
       "reference_inputs": ["image", "video", "audio", "text"],
       "tags": [
+        "audio",
         "muse-checkpoint",
         "image-video"
       ],

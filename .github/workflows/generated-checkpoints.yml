@@ -19,6 +19,11 @@ permissions:
 jobs:
   generated:
     name: Generated checkpoints (${{ matrix.placement }})
+    outputs:
+      candle-cpu: ${{ steps.replay.outputs.candle-cpu }}
+      candle-metal: ${{ steps.replay.outputs.candle-metal }}
+      mlx-cpu: ${{ steps.replay.outputs.mlx-cpu }}
+      mlx-metal: ${{ steps.replay.outputs.mlx-metal }}
     strategy:
       fail-fast: false
       matrix:
@@ -167,6 +172,15 @@ jobs:
           else
             echo 'Generated checkpoint results unavailable for this run.' >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Hash publisher inputs
+        id: replay
+        env:
+          PLACEMENT: ${{ matrix.placement }}
+          RESULT_DIR: ${{ steps.run_cases.outputs.directory }}
+        run: |
+          digest=$(python3 validation/generated_checkpoints/report.py "$RESULT_DIR/results.json" --input-digest)
+          echo "$PLACEMENT=$digest" >> "$GITHUB_OUTPUT"
+          echo "Publisher input SHA-256 \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         # Case results remain available in the job log and summary.
@@ -182,3 +196,21 @@ jobs:
         with:
           key: ${{ steps.cache.outputs.rust-key }}
           hit: ${{ steps.cache.outputs.rust-hit }}
+
+  compare-inputs:
+    name: Identical publisher inputs across placements
+    needs: generated
+    if: inputs.placement == 'all'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Compare all four replay digests
+        env:
+          DIGESTS: ${{ toJSON(needs.generated.outputs) }}
+        run: |
+          echo "$DIGESTS"
+          if ! jq -e 'length == 4 and all(.[]; test("^[0-9a-f]{64}$")) and
+                     ([.[]] | unique | length == 1)' <<< "$DIGESTS"; then
+            echo "::error::Publisher inputs differ or are missing. Compare replay hashes by case and input in components.tsv."
+            exit 1
+          fi

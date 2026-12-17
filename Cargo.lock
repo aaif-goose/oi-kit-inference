@@ -2539,6 +2539,7 @@ dependencies = [
  "clap",
  "half",
  "jsonschema",
+ "libm",
  "llguidance",
  "oi-kit-inference-architectures",
  "oi-kit-inference-backend-candle",
@@ -2763,6 +2764,7 @@ version = "0.4.1"
 dependencies = [
  "cpal",
  "image",
+ "libm",
  "oi-kit-inference-core",
  "rtrb",
  "rubato",

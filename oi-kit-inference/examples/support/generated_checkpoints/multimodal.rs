@@ -1693,9 +1693,7 @@ fn media_outputs(
         } else {
             (4096, 16_000)
         };
-        let samples = (0..samples)
-            .map(|i| (i as f32 * 0.11).sin() * 0.15)
-            .collect();
+        let samples = (0..samples).map(super::audio_sample).collect();
         media.push(ChatPart::Audio(Audio::new(samples, rate)?));
     }
     let mut previous_media = None;

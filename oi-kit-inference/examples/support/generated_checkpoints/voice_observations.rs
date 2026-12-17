@@ -268,7 +268,7 @@ pub(super) fn full(
     let probe = VoiceProbe::new(root, ctx, false);
     let wave = |n: i32| {
         (0..n)
-            .map(|i| (i as f32 * 0.11).sin() * 0.1 + (i as f32 * 0.021).cos() * 0.03)
+            .map(|i| libm::sinf(i as f32 * 0.11) * 0.1 + libm::cosf(i as f32 * 0.021) * 0.03)
             .collect::<Vec<_>>()
     };
     check("publisher_fp32", "frontend", || {

@@ -54,6 +54,12 @@ use oi_kit_inference_gguf::GgmlType;
 use oi_kit_inference_runtime::text_session_driver::{PreparedTextPrompt, TextPromptView};
 use std::path::{Path, PathBuf};
 
+// Keep the sample phase in FP32 and use the same sine implementation
+// everywhere. Even one ULP of PCM can change discrete log-mel inputs.
+fn audio_sample(index: usize) -> f32 {
+    libm::sinf(index as f32 * 0.11) * 0.15
+}
+
 #[derive(Clone, Copy)]
 enum Encoding {
     F32,
