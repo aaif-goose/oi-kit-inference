@@ -16,6 +16,30 @@ pub fn causal_mask_with_bidirectional_spans<T: Tensor>(
     spans: &[Range<i32>],
     context: &T::Context,
 ) -> Result<T, Error> {
+    causal_mask_with_spans(sequence, offset, max_past, spans, true, context)
+}
+
+/// Overlays complete bidirectional spans on a causal window. Unlike
+/// [`causal_mask_with_bidirectional_spans`], all keys in the query's own
+/// span remain visible even when they fall outside the past limit.
+pub fn causal_mask_with_unrestricted_spans<T: Tensor>(
+    sequence: i32,
+    offset: i32,
+    max_past: Option<i32>,
+    spans: &[Range<i32>],
+    context: &T::Context,
+) -> Result<T, Error> {
+    causal_mask_with_spans(sequence, offset, max_past, spans, false, context)
+}
+
+fn causal_mask_with_spans<T: Tensor>(
+    sequence: i32,
+    offset: i32,
+    max_past: Option<i32>,
+    spans: &[Range<i32>],
+    limit_span: bool,
+    context: &T::Context,
+) -> Result<T, Error> {
     let geometry = CausalMaskGeometry::new(sequence, offset, max_past)?;
     let mut previous_end = 0;
     for span in spans {
@@ -32,13 +56,13 @@ pub fn causal_mask_with_bidirectional_spans<T: Tensor>(
             while spans.peek().is_some_and(|span| span.end <= query) {
                 spans.next();
             }
-            let end = spans
-                .peek()
-                .filter(|span| span.start <= query)
-                .map_or(query + 1, |span| span.end)
-                + geometry.offset();
+            let span = spans.peek().filter(|span| span.start <= query);
+            let end = span.map_or(query + 1, |span| span.end) + geometry.offset();
             let position = geometry.offset() + query;
-            let start = max_past.map_or(0, |distance| (position - distance).max(0));
+            let mut start = max_past.map_or(0, |distance| (position - distance).max(0));
+            if let Some(span) = span.filter(|_| !limit_span) {
+                start = start.min(span.start + geometry.offset());
+            }
             row[..start as usize].fill(f32::NEG_INFINITY);
             row[end as usize..].fill(f32::NEG_INFINITY);
         }

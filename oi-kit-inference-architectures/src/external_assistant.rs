@@ -472,7 +472,7 @@ impl ExternalAssistantArchitecture for Gemma4AssistantArchitecture {
             .iter()
             .map(|layer| {
                 (
-                    layer.attention,
+                    gemma4::config::assistant_history(layer.attention),
                     u64::from(layer.num_key_value_heads.get()) * u64::from(layer.head_dim.get()),
                 )
             })

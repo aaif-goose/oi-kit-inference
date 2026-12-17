@@ -127,11 +127,6 @@ pub(crate) struct Text {
     scoring_func: Option<String>,
     use_gate_bias: bool,
     loop_config: Loop,
-    #[serde(
-        skip_deserializing,
-        skip_serializing_if = "std::collections::BTreeSet::is_empty"
-    )]
-    q8_input_projections: std::collections::BTreeSet<String>,
     #[serde(skip)]
     packed_projections: std::collections::BTreeMap<String, oi_kit_inference_gguf::Endian>,
     #[serde(skip)]
@@ -147,12 +142,12 @@ pub(crate) struct Text {
     mlx: Option<std::sync::Arc<mlx::MlxPlan>>,
 }
 
-/// Decoder activation and reduction policy selected from the admitted
-/// embedding normalization gain encoding.
+/// Reduction order for mixed storage and full-precision parameter layouts.
+/// Both retain FP32 activations, including the recurrence between passes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum DecoderArithmetic {
     #[default]
-    Bfloat16,
+    Mixed,
     OrderedFloat32,
 }
 
@@ -162,18 +157,11 @@ impl DecoderArithmetic {
     ) -> Result<Self, CheckpointError> {
         use oi_kit_inference_checkpoint::StoredDtype;
         match dtype {
-            StoredDtype::BF16 => Ok(Self::Bfloat16),
+            StoredDtype::BF16 => Ok(Self::Mixed),
             StoredDtype::F16 | StoredDtype::F32 => Ok(Self::OrderedFloat32),
             dtype => Err(layout(format!(
                 "invalid Inkling 2 normalization gain dtype {dtype:?}"
             ))),
-        }
-    }
-
-    pub(crate) const fn activation(self) -> oi_kit_inference_nn::TensorElementType {
-        match self {
-            Self::Bfloat16 => oi_kit_inference_nn::TensorElementType::Bf16,
-            Self::OrderedFloat32 => oi_kit_inference_nn::TensorElementType::F32,
         }
     }
 }
@@ -199,8 +187,8 @@ pub(crate) fn prompt_cache_fingerprint(text: &Text) -> String {
             (
                 "arithmetic_revision",
                 match text.arithmetic {
-                    DecoderArithmetic::Bfloat16 => "bf16-2",
-                    DecoderArithmetic::OrderedFloat32 => "ordered-f32-8",
+                    DecoderArithmetic::Mixed => "mixed-f32-1",
+                    DecoderArithmetic::OrderedFloat32 => "ordered-f32-9",
                 }
                 .to_owned(),
             ),
@@ -210,8 +198,6 @@ pub(crate) fn prompt_cache_fingerprint(text: &Text) -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 struct Vision {
-    #[serde(skip)]
-    q8_input_projections: BTreeSet<String>,
     #[serde(skip)]
     packed_projections: gguf::PackedProjectorProjections,
     model_type: String,
@@ -344,7 +330,7 @@ impl Config {
         for physical in 0..text.num_hidden_layers {
             for projection in ["w13", "w2"] {
                 let weight = text.expert_projection_name(physical, projection);
-                if text.arithmetic == DecoderArithmetic::Bfloat16
+                if text.arithmetic == DecoderArithmetic::Mixed
                     && catalog.metadata(&weight).map_err(layout)?.stored_dtype
                         == oi_kit_inference_checkpoint::StoredDtype::U8
                 {
@@ -595,9 +581,8 @@ impl Text {
         })
     }
 
-    /// The full-width dot order is required by BF16 and by the ordered packed
-    /// expert kernels. Cutting their reduction dimension changes rounding
-    /// before subsequent routing and activation quantization.
+    /// Keep a full-width reduction for mixed storage and ordered expert
+    /// kernels whose channel partitions change the input to later routers.
     pub(crate) fn partitions_expert_intermediate(&self) -> bool {
         self.arithmetic == DecoderArithmetic::OrderedFloat32
             && !self.packed_expert_projections.values().any(|format| {

@@ -244,6 +244,7 @@ pub struct ForwardContext<T> {
     phase: TextInvocationPhase,
     mask: Option<T>,
     position: i32,
+    pub(super) image_spans: Vec<std::ops::Range<i32>>,
     shared: SharedAttentionStates<T>,
 }
 
@@ -297,71 +298,73 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Te
         if forward.phase != TextInvocationPhase::Context {
             return Ok(forward.mask.clone());
         }
-        if let Some(mask) = &forward.mask {
-            let Some(window) = window else {
-                return Ok(Some(mask.clone()));
-            };
+        let symmetric = self.config.encoder_attention == super::EncoderAttention::Bidirectional;
+        if !symmetric && forward.mask.is_none() {
+            let max_past = window.map(|n| n - 1);
+            if self.config.text.bidirectional_vision && !forward.image_spans.is_empty() {
+                // In the encoder, vision keys remain visible to the entire
+                // image, including on layers with a sliding text window.
+                return oi_kit_inference_nn::attention_mask::causal_mask_with_unrestricted_spans(
+                    query,
+                    forward.position,
+                    max_past,
+                    &forward.image_spans,
+                    context,
+                )
+                .map(Some);
+            }
+            return B::causal_mask(query, forward.position, max_past, context).map(Some);
+        }
+        let Some(window) = window else {
+            return Ok(forward.mask.clone());
+        };
+        let zero;
+        let (mask, keys) = if let Some(mask) = &forward.mask {
             let keys = *mask
                 .shape()
                 .last()
                 .ok_or_else(|| Error::backend("context visibility has no key axis"))?;
-            // The first query's position on the key axis is keys - query.
-            // The window's left edge advances one column per query.
-            let first = i64::from(keys) - i64::from(query) + 1 - i64::from(window);
-            let expired = (0..query)
-                .map(|row| (first + i64::from(row)).clamp(0, i64::from(keys)) as i32)
+            (mask, keys)
+        } else {
+            zero = B::Tensor::full_f32(0.0, &[], context)?;
+            let keys = forward
+                .position
+                .checked_add(query)
+                .ok_or_else(|| Error::backend("context key count overflows"))?;
+            (&zero, keys)
+        };
+        let denied = match mask.element_type() {
+            Some(oi_kit_inference_nn::TensorElementType::Bool) => {
+                B::Tensor::from_i32_slice(&[0], &[], context)?.equal_i32(1, context)?
+            }
+            Some(
+                oi_kit_inference_nn::TensorElementType::F16
+                | oi_kit_inference_nn::TensorElementType::Bf16
+                | oi_kit_inference_nn::TensorElementType::F32
+                | oi_kit_inference_nn::TensorElementType::F64,
+            ) => B::Tensor::full_f32(f32::NEG_INFINITY, &[], context)?,
+            _ => {
+                return Err(Error::backend(
+                    "context mask requires known boolean visibility or floating attention bias",
+                ));
+            }
+        };
+        // Query zero starts at keys - query. A causal window counts the
+        // current token, while the bidirectional radius includes both endpoints.
+        let prefix = |edge: i64| {
+            let start = i64::from(keys) - i64::from(query) + edge;
+            let lengths = (0..query)
+                .map(|row| (start + i64::from(row)).clamp(0, i64::from(keys)) as i32)
                 .collect::<Vec<_>>();
-            let expired = B::Tensor::prefix_mask(&expired, keys, context)?
-                .reshape(&[1, 1, query, keys], context)?;
-            let denied = match mask.element_type() {
-                Some(oi_kit_inference_nn::TensorElementType::Bool) => {
-                    B::Tensor::from_i32_slice(&[0], &[], context)?.equal_i32(1, context)?
-                }
-                Some(
-                    oi_kit_inference_nn::TensorElementType::F16
-                    | oi_kit_inference_nn::TensorElementType::Bf16
-                    | oi_kit_inference_nn::TensorElementType::F32
-                    | oi_kit_inference_nn::TensorElementType::F64,
-                ) => B::Tensor::full_f32(f32::NEG_INFINITY, &[], context)?,
-                _ => {
-                    return Err(Error::backend(
-                        "context mask requires known boolean visibility or floating attention bias",
-                    ));
-                }
-            };
-            let merged = B::Tensor::where_condition(&expired, &denied, mask, context)?;
-            return Ok(Some(merged));
+            B::Tensor::prefix_mask(&lengths, keys, context)?.reshape(&[1, 1, query, keys], context)
+        };
+        let expired = prefix(i64::from(!symmetric) - i64::from(window))?;
+        let merged = B::Tensor::where_condition(&expired, &denied, mask, context)?;
+        if symmetric {
+            let included = prefix(i64::from(window) + 1)?;
+            return B::Tensor::where_condition(&included, &merged, &denied, context).map(Some);
         }
-        if self.config.encoder_attention == super::EncoderAttention::CausalWithVisionSpans {
-            return Ok(Some(B::causal_mask(
-                query,
-                forward.position,
-                window.map(|n| n - 1),
-                context,
-            )?));
-        }
-        Ok(None)
-    }
-
-    pub(super) fn begin_context_embeddings<S>(
-        &self,
-        hidden: B::Tensor,
-        mask: Option<B::Tensor>,
-        state: &mut S,
-    ) -> Result<LayeredForwardState<B::Tensor, ForwardContext<B::Tensor>>, Error>
-    where
-        S: LayerRuntimeState<B>,
-        S::LayerState: ReadOnlyAttentionCache<B::Tensor>,
-    {
-        Ok(LayeredForwardState {
-            hidden,
-            context: ForwardContext {
-                phase: TextInvocationPhase::Context,
-                mask,
-                position: self.position(state)?,
-                shared: SharedAttentionStates::new(),
-            },
-        })
+        Ok(Some(merged))
     }
 
     pub(super) fn begin_invocation_embeddings<S>(
@@ -381,6 +384,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Te
                 phase,
                 mask,
                 position: self.position(state)?,
+                image_spans: Vec::new(),
                 shared: SharedAttentionStates::new(),
             },
         })
@@ -862,6 +866,7 @@ where
                 phase,
                 mask: mask.cloned(),
                 position,
+                image_spans: Vec::new(),
                 shared: SharedAttentionStates::new(),
             },
         })
@@ -1075,6 +1080,7 @@ where
                 phase,
                 mask: mask.cloned(),
                 position,
+                image_spans: Vec::new(),
                 shared: SharedAttentionStates::new(),
             },
         })
@@ -1344,6 +1350,7 @@ where
                         phase,
                         position,
                         mask: mask.cloned(),
+                        image_spans: Vec::new(),
                         shared: SharedAttentionStates::new(),
                     },
                 })

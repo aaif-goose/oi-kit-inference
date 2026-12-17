@@ -7,8 +7,7 @@ use oi_kit_inference_core::checkpoint_mechanisms::CheckpointParameterBackend;
 use oi_kit_inference_nn::arithmetic::{ordered_f32, recurrent_rotary_tables};
 use oi_kit_inference_nn::{
     publish_parameter_replacements, AttentionArithmetic, AttentionRequest, Error, Index,
-    LayerNormalizationArithmetic, LinearArithmetic, LinearOperator, LinearSpec, NeuralBackend,
-    ParameterSpec, Tensor, TensorElementType,
+    LayerNormalizationArithmetic, LinearOperator, NeuralBackend, Tensor, TensorElementType,
 };
 use oi_kit_inference_runtime::vision_traversal::{VisionAdvance, VisionContinuation};
 
@@ -419,7 +418,6 @@ impl<'a, B: NeuralBackend> VisionOperators<'a, B> {
             context,
             ..
         } = *self;
-        let rounded_bf16 = dtype == TensorElementType::Bf16;
         let key = vision_key(layout, &format!("{path}.weight"))?;
         let bias_key = biased
             .then(|| vision_key(layout, &format!("{path}.bias")))
@@ -428,49 +426,22 @@ impl<'a, B: NeuralBackend> VisionOperators<'a, B> {
             &vision.packed_projections,
             &key,
             bias_key.as_deref(),
-            Some(input.dim(0)),
         )?;
         let weight = load_weight(&key)?;
         let bias = bias_key
             .as_deref()
             .map(|key| load_weight(key)?.cast_float(dtype, context))
             .transpose()?;
-        let (spec, weight, input) = if let Some(spec) = packed {
-            (
-                spec,
-                weight,
-                input.cast_float(TensorElementType::F32, context)?,
-            )
-        } else {
+        let Some(spec) = packed else {
             let weight = weight.cast_float(dtype, context)?;
-            let input = if vision.q8_input_projections.contains(&key) {
-                oi_kit_inference_nn::arithmetic::gguf_q8_dot_input(input, context)?
-            } else {
-                input.clone()
-            };
-            let Some(bias_name) = bias_key.as_deref().filter(|_| rounded_bf16) else {
-                return B::Tensor::linear(&input, &weight, bias.as_ref(), context);
-            };
-            let spec = LinearSpec {
-                input: weight.dim(1),
-                output: weight.dim(0),
-                weight: ParameterSpec::trainable(&key).map_err(Error::invalid_input_source)?,
-                bias: Some(
-                    ParameterSpec::trainable(bias_name).map_err(Error::invalid_input_source)?,
-                ),
-                format: oi_kit_inference_nn::LinearFormatSpec::unscaled(
-                    oi_kit_inference_checkpoint::LinearFormat::Dense,
-                )?
-                .with_arithmetic(LinearArithmetic::RowMajorAffine)?,
-            };
-            (spec, weight, input)
+            return B::Tensor::linear(input, &weight, bias.as_ref(), context);
         };
         let mut projection = B::linear(spec, context)?;
         let mut parameters = std::collections::BTreeMap::from([(key, weight)]);
         parameters.extend(bias_key.zip(bias));
         publish_parameter_replacements(&mut projection, &parameters);
         projection
-            .forward(&input, context)?
+            .forward(input, context)?
             .cast_float(dtype, context)
     }
 
@@ -533,8 +504,9 @@ fn prepare_tower<B: NeuralBackend>(
     let normalization = projector_normalization(patch_dtype, patch_weight.shape());
     let ordered = normalization == LayerNormalizationArithmetic::BlockedFloat32;
     let dtype = match patch_dtype {
-        Some(TensorElementType::Bf16) => TensorElementType::Bf16,
-        Some(TensorElementType::F16 | TensorElementType::F32) => TensorElementType::F32,
+        Some(TensorElementType::Bf16 | TensorElementType::F16 | TensorElementType::F32) => {
+            TensorElementType::F32
+        }
         _ => {
             return Err(Error::backend(
                 "Inkling 2 image patch weights require floating values",
@@ -542,11 +514,8 @@ fn prepare_tower<B: NeuralBackend>(
         }
     };
     let planar_patches = patch_weight.shape() == [width, 3, patch, patch];
-    let ordered_planar = planar_patches && patch_dtype == Some(TensorElementType::F32);
     let patch_weight = patch_weight.cast_float(dtype, context)?;
-    let patch_weight = if ordered_planar {
-        patch_weight.reshape(&[width, patch_width], context)?
-    } else if planar_patches {
+    let patch_weight = if planar_patches {
         patch_weight
             .transpose_axes(&[0, 2, 3, 1], context)?
             .reshape(&[width, patch_width], context)?
@@ -555,32 +524,13 @@ fn prepare_tower<B: NeuralBackend>(
     } else {
         return Err(malformed());
     };
-    let rounded_bf16 = dtype == TensorElementType::Bf16;
     let ops = VisionOperators::<B>::new(vision, layout, dtype, normalization, load_weight, context);
     let patches = tiles
         .cast_float(dtype, context)?
         .reshape(&[tile_count, merge, patch, merge, patch, 3], context)?
         .swap_axes(2, 3, context)?
-        .reshape(&[patch_count, patch, patch, 3], context)?;
-    let patches = if ordered_planar {
-        patches.transpose_axes(&[0, 3, 1, 2], context)?
-    } else {
-        patches
-    }
-    .reshape(&[patch_count, patch_width], context)?;
-    let patches = if planar_patches && !rounded_bf16 {
-        // Planar convolution uses binary16 samples in its explicitly lowered patch matrix.
-        patches
-            .cast_float(TensorElementType::F16, context)?
-            .cast_float(dtype, context)?
-    } else {
-        patches
-    };
-    let patches = if ordered_planar {
-        ordered_f32::project_half_rounded_rows(&patches, &patch_weight, context)?
-    } else {
-        B::Tensor::linear(&patches, &patch_weight, None, context)?
-    };
+        .reshape(&[patch_count, patch_width], context)?;
+    let patches = B::Tensor::linear(&patches, &patch_weight, None, context)?;
     let merge_size = vision.adapter_merge_size;
     let mut positions = (0..grid_height)
         .flat_map(move |row| {
@@ -669,11 +619,7 @@ fn prepare_tower<B: NeuralBackend>(
     let frequencies = (0..quarter)
         .map(|index| {
             let exponent = index as f32 / quarter as f32;
-            if rounded_bf16 {
-                base.powf(exponent).recip()
-            } else {
-                base.powf(-exponent)
-            }
+            base.powf(-exponent)
         })
         .collect::<Vec<_>>();
     for (row, col) in class_and_patches {
@@ -740,7 +686,6 @@ fn tower_block<B: NeuralBackend>(
         ..
     } = tower;
     let (dtype, sequence, width, heads, dim) = (*dtype, *sequence, *width, *heads, *dim);
-    let rounded_bf16 = dtype == TensorElementType::Bf16;
     let ordered = *normalization == LayerNormalizationArithmetic::BlockedFloat32;
     let attention_scale = (dim as f32).sqrt().recip();
     let context = ops.context;
@@ -771,11 +716,7 @@ fn tower_block<B: NeuralBackend>(
     } else {
         B::attention_with_sinks(
             AttentionRequest {
-                arithmetic: if rounded_bf16 {
-                    AttentionArithmetic::InputScores
-                } else {
-                    AttentionArithmetic::Fused
-                },
+                arithmetic: AttentionArithmetic::Fused,
                 queries: q,
                 keys: k,
                 values: v,

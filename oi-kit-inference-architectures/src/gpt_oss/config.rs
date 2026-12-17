@@ -79,6 +79,7 @@ struct ModelArgsSource {
     rope_theta: f32,
     #[serde(default)]
     rope_scaling: Option<HashMap<String, RopeValue>>,
+    rope_parameters: Option<HashMap<String, RopeValue>>,
     #[serde(default)]
     layer_types: Option<Vec<String>>,
     quantization_config: MxFp4Config,
@@ -290,7 +291,7 @@ pub fn model_args_from_config_value(config: &Value) -> Result<ModelArgs, ConfigE
     let layers = positive_usize(source.num_hidden_layers, "num_hidden_layers")?;
     let attention_schedule =
         normalize_attention_schedule(layers, source.sliding_window, source.layer_types.as_deref())?;
-    let rope_scaling = normalize_rope_scaling(source.rope_scaling, source.max_position_embeddings)?;
+    let (rope_theta, rope_scaling) = transformer_rope(config, &source)?;
     let gated_product_policy = gpt_oss_gated_product_policy(source.swiglu_limit)?;
     let args = ModelArgs {
         model_type: source.model_type,
@@ -306,7 +307,7 @@ pub fn model_args_from_config_value(config: &Value) -> Result<ModelArgs, ConfigE
         num_experts_per_tok: source.num_experts_per_tok,
         rms_norm_eps: source.rms_norm_eps,
         max_position_embeddings: source.max_position_embeddings,
-        rope_theta: source.rope_theta,
+        rope_theta,
         rope_scaling,
         attention_schedule,
         quantization_config: source.quantization_config,
@@ -675,6 +676,52 @@ fn gpt_oss_gated_product_policy(bound: f32) -> Result<GatedProductPolicy, Config
     .map_err(|error| invalid(error.to_string()))
 }
 
+fn transformer_rope(
+    config: &serde_json::Value,
+    source: &ModelArgsSource,
+) -> Result<(f32, Option<HashMap<String, RopeValue>>), ConfigError> {
+    let mut theta = source.rope_theta;
+    let scaling = if let Some(mut parameters) = source.rope_parameters.clone() {
+        if let Some(base) = optional_rope_number(&parameters, "rope_theta")? {
+            if config.get("rope_theta").is_some() && theta != base {
+                return Err(invalid(
+                    "GPT-OSS rope_theta and rope_parameters.rope_theta disagree",
+                ));
+            }
+            theta = base;
+            parameters.remove("rope_theta");
+        }
+        if !parameters.contains_key("rope_type") && !parameters.contains_key("type") {
+            parameters.insert("rope_type".into(), RopeValue::String("default".into()));
+        }
+        let policy = normalize_rope_scaling(Some(parameters), source.max_position_embeddings)?;
+        if let Some(legacy) = &source.rope_scaling {
+            if normalize_rope_scaling(Some(legacy.clone()), source.max_position_embeddings)?
+                != policy
+            {
+                return Err(invalid("GPT-OSS rope_scaling and rope_parameters disagree"));
+            }
+        }
+        policy
+    } else {
+        // GptOssConfig defaults to the publisher's 32x YaRN schedule.
+        // GGUF instead records scaling explicitly in its own metadata.
+        let parameters = source.rope_scaling.clone().unwrap_or_else(|| {
+            HashMap::from([
+                ("rope_type".into(), RopeValue::String("yarn".into())),
+                ("factor".into(), RopeValue::Float(32.0)),
+                (
+                    "original_max_position_embeddings".into(),
+                    RopeValue::Float(4096.0),
+                ),
+                ("truncate".into(), RopeValue::Bool(false)),
+            ])
+        });
+        normalize_rope_scaling(Some(parameters), source.max_position_embeddings)?
+    };
+    Ok((theta, scaling))
+}
+
 fn normalize_rope_scaling(
     scaling: Option<HashMap<String, RopeValue>>,
     max_positions: i32,
@@ -793,7 +840,8 @@ fn validate_yarn_scalars(
         ));
     }
     let expanded = original * factor;
-    if !expanded.is_finite() || original > max_positions as f32 || max_positions as f32 > expanded {
+    // A shorter context limit does not change the rotary training length.
+    if !expanded.is_finite() || max_positions as f32 > expanded {
         return Err(invalid(format!(
             "GPT-OSS max positions {max_positions} are incompatible with YaRN original={original} factor={factor}"
         )));

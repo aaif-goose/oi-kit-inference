@@ -56,6 +56,20 @@ pub struct LayerPolicy {
     pub feed_forward: FeedForwardPolicy,
 }
 
+// Single-position drafting uses an inclusive distance from the last
+// committed key. One extra key is retained only by the last local owner.
+// A decoder can address at most i32::MAX positions.
+pub(crate) fn assistant_history(attention: AttentionPolicy) -> AttentionPolicy {
+    match attention {
+        AttentionPolicy::Sliding { window } if window.get() < i32::MAX as u32 => {
+            AttentionPolicy::Sliding {
+                window: window.saturating_add(1),
+            }
+        }
+        _ => attention,
+    }
+}
+
 impl LayerPolicy {
     /// Stable schedule component used by prompt/cache identity.
     pub fn fingerprint_component(self) -> String {
@@ -98,6 +112,8 @@ pub struct ModelArgs {
     pub float32_normalization: bool,
     /// Select tanh-approximated rather than exact GELU in dense branches.
     pub approximate_gelu: bool,
+    /// Apply the vision block mask to contiguous image and video tokens.
+    pub bidirectional_vision: bool,
     /// Explicit attention score rounding boundaries.
     pub attention_arithmetic: oi_kit_inference_nn::AttentionArithmetic,
     /// Weighted expert accumulation and rounding order.
@@ -174,6 +190,19 @@ impl ModelArgs {
         }
         source.enable_moe_block = source.num_experts.is_some();
         source.attention_k_eq_v = true;
+        // DiffusionGemma serializes the full symmetric window. Its encoder
+        // and decoder cache use the publisher's normalized one-sided extent.
+        if let (Some("all"), Some(width)) = (
+            source.use_bidirectional_attention.as_deref(),
+            source.sliding_window,
+        ) {
+            if !(1..=i64::from(i32::MAX)).contains(&width) {
+                return Err(invalid(
+                    "DiffusionGemma sliding_window must be positive and fit i32",
+                ));
+            }
+            source.sliding_window = Some(width / 2 + 1);
+        }
         let mut args = normalize_geometry(source, false)?;
         args.apply_diffusion_equations();
         Ok(args)
@@ -195,11 +224,7 @@ impl ModelArgs {
     }
 
     pub(crate) const fn approximate_gelu_policy(&self) -> oi_kit_inference_nn::GatedProductPolicy {
-        if self.gguf_source {
-            oi_kit_inference_nn::GatedProductPolicy::gelu_approximate_f16()
-        } else {
-            oi_kit_inference_nn::GatedProductPolicy::ordinary_gelu_approximate()
-        }
+        oi_kit_inference_nn::GatedProductPolicy::ordinary_gelu_approximate()
     }
 
     pub(crate) const fn dense_gated_product(&self) -> oi_kit_inference_nn::GatedProductPolicy {
@@ -365,6 +390,9 @@ impl ModelArgs {
             }
         });
         let mut args = normalize(serde_json::from_value(value)?, external_kv)?;
+        // GGUF omits use_bidirectional_attention. E2B and E4B are the
+        // per-layer-embedding variants and use a causal vision span.
+        args.bidirectional_vision = args.hidden_size_per_layer_input == 0;
         args.gguf_source = true;
         Ok(args)
     }
@@ -385,6 +413,21 @@ impl ModelArgs {
                 policy.attention == attention && policy.key_value.value().is_some()
             })
             .last()
+    }
+
+    pub(super) fn retained_attention(
+        &self,
+        layer: usize,
+        policy: AttentionPolicy,
+    ) -> AttentionPolicy {
+        if self
+            .assistant_attention_owner(policy)
+            .is_some_and(|(owner, _)| owner == layer)
+        {
+            assistant_history(policy)
+        } else {
+            policy
+        }
     }
 
     /// Balances decoder layers across pipeline stages. Shared publications use
@@ -499,11 +542,16 @@ impl ModelArgs {
             "gemma4",
             [
                 ("model_type", self.model_type.clone()),
+                ("activation_dtype", "f32".to_string()),
                 (
                     "float32_normalization",
                     self.float32_normalization.to_string(),
                 ),
                 ("approximate_gelu", self.approximate_gelu.to_string()),
+                (
+                    "bidirectional_vision",
+                    self.bidirectional_vision.to_string(),
+                ),
                 (
                     "attention_arithmetic",
                     format!("{:?}", self.attention_arithmetic),
@@ -661,6 +709,8 @@ struct ModelArgsSource {
     num_attention_heads: i32,
     #[serde(default, alias = "hidden_act")]
     hidden_activation: Option<String>,
+    #[serde(default)]
+    use_bidirectional_attention: Option<String>,
     rms_norm_eps: f32,
     vocab_size: i32,
     #[serde(default)]
@@ -669,8 +719,8 @@ struct ModelArgsSource {
     #[serde(default)]
     num_global_key_value_heads: Option<i32>,
     max_position_embeddings: i32,
-    #[serde(default = "default_rope_theta")]
-    rope_theta: f32,
+    #[serde(default)]
+    rope_theta: Option<f32>,
     head_dim: i32,
     #[serde(default)]
     global_head_dim: Option<i32>,
@@ -724,7 +774,7 @@ fn default_true() -> bool {
     true
 }
 
-fn normalize(source: ModelArgsSource, external_kv: bool) -> Result<ModelArgs, ConfigError> {
+fn normalize(mut source: ModelArgsSource, external_kv: bool) -> Result<ModelArgs, ConfigError> {
     if !matches!(
         source.model_type.as_str(),
         "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text"
@@ -734,6 +784,21 @@ fn normalize(source: ModelArgsSource, external_kv: bool) -> Result<ModelArgs, Co
             source.model_type
         )));
     }
+    // The local default is ordinary 10k RoPE. The global default rotates
+    // one quarter of the pairs using the full head's frequency denominator.
+    if source.rope_parameters.is_none()
+        && source.rope_scaling.is_none()
+        && source.rope_theta.is_none()
+    {
+        source.rope_parameters = Some(HashMap::from([(
+            "full_attention".into(),
+            HashMap::from([
+                ("rope_type".into(), RopeValue::String("proportional".into())),
+                ("rope_theta".into(), RopeValue::Float(1_000_000.0)),
+                ("partial_rotary_factor".into(), RopeValue::Float(0.25)),
+            ]),
+        )]));
+    }
     normalize_geometry(source, external_kv)
 }
 
@@ -741,6 +806,7 @@ fn normalize_geometry(
     source: ModelArgsSource,
     external_kv: bool,
 ) -> Result<ModelArgs, ConfigError> {
+    let rope_theta = source.rope_theta.unwrap_or_else(default_rope_theta);
     let layers = usize::try_from(source.num_hidden_layers)
         .ok()
         .filter(|layers| *layers > 0)
@@ -760,8 +826,8 @@ fn normalize_geometry(
     }
     if !source.rms_norm_eps.is_finite()
         || source.rms_norm_eps <= 0.0
-        || !source.rope_theta.is_finite()
-        || source.rope_theta <= 0.0
+        || !rope_theta.is_finite()
+        || rope_theta <= 0.0
         || source
             .final_logit_softcapping
             .is_some_and(|value| !value.is_finite() || value <= 0.0)
@@ -853,8 +919,9 @@ fn normalize_geometry(
         float32_normalization: true,
         approximate_gelu: matches!(
             source.hidden_activation.as_deref(),
-            Some("gelu_pytorch_tanh")
+            None | Some("gelu_pytorch_tanh")
         ),
+        bidirectional_vision: source.use_bidirectional_attention.as_deref() == Some("vision"),
         attention_arithmetic: oi_kit_inference_nn::AttentionArithmetic::Fused,
         expert_reduction: oi_kit_inference_nn::GroupReduction::Sum,
         routing_arithmetic: oi_kit_inference_nn::RoutingArithmetic::uniform(
@@ -870,7 +937,7 @@ fn normalize_geometry(
         vocab_size: source.vocab_size,
         pad_token_id: source.pad_token_id,
         max_position_embeddings: source.max_position_embeddings,
-        rope_theta: source.rope_theta,
+        rope_theta,
         tie_word_embeddings: source.tie_word_embeddings,
         attention_bias: source.attention_bias,
         hidden_size_per_layer_input: source.hidden_size_per_layer_input,

@@ -2,7 +2,7 @@
 
 use super::{layout, CheckpointError, Config, Text};
 use oi_kit_inference_checkpoint::{
-    recipe::{DerivedWeightRecipe as Recipe, RecipeDtype},
+    recipe::DerivedWeightRecipe as Recipe,
     schema::{SafetensorsTensorConstraint, StoredDtypeConstraint, TensorRole},
     store::TensorSelection,
     validation::SafetensorsCatalog,
@@ -51,15 +51,12 @@ impl PackedVocabularyMatrix {
     }
 
     fn recipe(&self) -> Recipe {
-        Recipe::Cast {
-            dtype: RecipeDtype::BF16,
-            input: Box::new(Recipe::DecodeAffine {
-                format: self.format,
-                operands: Box::new(
-                    self.keys()
-                        .map(|name| Recipe::source(name, TensorSelection::Full)),
-                ),
-            }),
+        Recipe::DecodeAffine {
+            format: self.format,
+            operands: Box::new(
+                self.keys()
+                    .map(|name| Recipe::source(name, TensorSelection::Full)),
+            ),
         }
     }
 }

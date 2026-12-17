@@ -162,10 +162,6 @@ pub struct ModalityProjector<B: NeuralBackend + oi_kit_inference_nn::Distributed
     projection: B::Linear,
     #[parameter(skip)]
     epsilon: f32,
-    #[parameter(skip)]
-    rounded_weight_inputs: bool,
-    #[parameter(skip)]
-    normalize_at_weight_precision: bool,
 }
 
 impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> ModalityProjector<B> {
@@ -178,19 +174,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> ModalityP
         Ok(Self {
             projection: B::linear(spec.projection, context)?,
             epsilon: spec.epsilon,
-            rounded_weight_inputs: false,
-            normalize_at_weight_precision: false,
         })
-    }
-
-    pub(crate) fn with_rounded_weight_inputs(mut self, enabled: bool) -> Self {
-        self.rounded_weight_inputs = enabled;
-        self
-    }
-
-    pub(crate) fn with_normalization_at_weight_precision(mut self, enabled: bool) -> Self {
-        self.normalize_at_weight_precision = enabled;
-        self
     }
 
     /// Normalizes encoder features and projects them into decoder hidden space.
@@ -199,36 +183,9 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> ModalityP
         input: &B::Tensor,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
-        let input = match self
-            .projection
-            .parameter_element_type()
-            .filter(|_| self.normalize_at_weight_precision)
-        {
-            Some(element) => input.cast_float(element, context)?,
-            None => input.clone(),
-        };
+        let input = input.cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?;
         let normalized = B::rms_norm_without_weight(&input, self.epsilon, context)?;
-        forward_linear(
-            &mut self.projection,
-            &normalized,
-            self.rounded_weight_inputs,
-            context,
-        )
-    }
-}
-
-// GGUF floating dot products round activations to the stored row precision,
-// then accumulate and return the caller's FP32 activation precision.
-pub(crate) fn forward_linear<T: Tensor>(
-    linear: &mut impl LinearOperator<T>,
-    input: &T,
-    rounded_weight_inputs: bool,
-    context: &T::Context,
-) -> Result<T, Error> {
-    if rounded_weight_inputs {
-        linear.forward_with_rounded_weight_inputs(input, context)
-    } else {
-        linear.forward(input, context)
+        self.projection.forward(&normalized, context)
     }
 }
 

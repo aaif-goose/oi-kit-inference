@@ -260,8 +260,8 @@ fn gemma_greedy_proposals_and_verification_match_materialized_replay() {
         assert_eq!(trace.traffic.peak_source_workspace_bytes, physical_peak);
         assert!(trace.rounds.len() >= 2);
         if edit == AssistantEdit::SlidingValues {
-            // Five rows of two F32 K/V heads with eight channels each.
-            let publication = 5 * 2 * 2 * 8 * 4;
+            // Inclusive distance five retains six rows of two F32 K/V heads.
+            let publication = 6 * 2 * 2 * 8 * 4;
             assert!(trace.traffic.materialized_bytes >= publication);
             assert_eq!(trace.traffic.materialized_bytes % publication, 0);
             assert!(physical_peak >= publication);
@@ -269,7 +269,7 @@ fn gemma_greedy_proposals_and_verification_match_materialized_replay() {
             // The sliding publisher stays live while the full publisher is packed.
             let frontier = (30 + trace.output.len() - 1) as u64;
             let full = frontier * 128;
-            let expected = 5 * 128 + full + (frontier - frontier % 2) * 128;
+            let expected = 6 * 128 + full + (frontier - frontier % 2) * 128;
             assert!(
                 physical_peak > expected,
                 "the previous seed overlaps the new realization"
@@ -313,6 +313,8 @@ struct AssistantTrace {
 #[cfg_attr(feature = "metal", ignore = "CPU fixture")]
 fn gemma_bounded_target_reads_committed_history() {
     use oi_kit_inference_core::ResidencyPlan;
+    // Exercises both immediate rejection and a rejection after an accepted proposal.
+    let seed = 0;
     for residency in [
         ResidencyPlan::LayerwiseHost {
             device_layer_window: 1,
@@ -336,7 +338,7 @@ fn gemma_bounded_target_reads_committed_history() {
             true,
             0.8,
             ("cpu:0", "cpu:0"),
-            2,
+            seed,
         );
         let (target, draft) = artifacts();
         let trace = speculative_control_artifacts(
@@ -348,7 +350,7 @@ fn gemma_bounded_target_reads_committed_history() {
             true,
             0.8,
             ("cpu:0", "cpu:0"),
-            2,
+            seed,
         );
         assert!(trace.rounds.len() > 1);
         assert_direct_scan(trace.traffic);

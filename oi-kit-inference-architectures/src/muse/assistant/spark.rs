@@ -667,6 +667,7 @@ impl SparkAssistantConfig {
             rope_theta: self.rope_theta,
             sliding_window: self.window as i32,
             attention_windows: vec![Some(self.window as i32); self.num_hidden_layers()],
+            sliding_attention: super::ProposalAttentionPolicy::Bidirectional,
             target_readout_softcap: None,
             block_size: self.block_size,
             target_layer_ids: self.capture_layers.clone(),

@@ -24,9 +24,10 @@ pub(crate) fn linear_spec(
             .then(|| ParameterSpec::trainable(format!("{prefix}.bias")))
             .transpose()
             .map_err(Error::backend)?,
-        format: crate::linear_format::standard_linear_format(
+        format: projection_format(
+            args,
             weight_name,
-            args.linear_format_for(weight_name),
+            oi_kit_inference_nn::LinearArithmetic::Native,
         )?,
     })
 }
@@ -404,6 +405,15 @@ impl AttentionSpec {
         range: Option<std::ops::Range<usize>>,
         tensors: Vec<oi_kit_inference_core::cache::StateTensorPolicy>,
     ) -> Result<oi_kit_inference_core::cache::LayerCachePolicy, Error> {
+        self.state_policy_with_retention(self.policy.attention, range, tensors)
+    }
+
+    pub(in crate::gemma4) fn state_policy_with_retention(
+        &self,
+        retained: oi_kit_inference_core::AttentionPolicy,
+        range: Option<std::ops::Range<usize>>,
+        tensors: Vec<oi_kit_inference_core::cache::StateTensorPolicy>,
+    ) -> Result<oi_kit_inference_core::cache::LayerCachePolicy, Error> {
         use oi_kit_inference_core::cache::LayerCachePolicy;
         validate(self)?;
         // One projection can feed distinct normalized key and value cache payloads.
@@ -420,14 +430,10 @@ impl AttentionSpec {
             return Ok(LayerCachePolicy::NoState);
         }
         if tensors.is_empty() {
-            LayerCachePolicy::key_value(
-                self.policy.attention,
-                heads.key_value_heads(),
-                heads.key_dimensions(),
-            )
+            LayerCachePolicy::key_value(retained, heads.key_value_heads(), heads.key_dimensions())
         } else {
             LayerCachePolicy::key_value_with_state(
-                self.policy.attention,
+                retained,
                 heads.key_value_heads(),
                 heads.key_dimensions(),
                 tensors,
@@ -696,13 +702,23 @@ impl ParameterNamespace<'_> {
         Ok(projected)
     }
 }
+// A channel scale describes the stored E4M3 weights. Keep the FP32
+// residual stream through the projection without rounding inputs to E4M3.
+fn projection_format(
+    args: &ModelArgs,
+    name: &str,
+    arithmetic: oi_kit_inference_nn::LinearArithmetic,
+) -> Result<oi_kit_inference_nn::LinearFormatSpec, Error> {
+    let encoding = args.linear_format_for(name);
+    let format = crate::linear_format::standard_linear_format(name, encoding)?;
+    format.with_arithmetic(crate::linear_format::fp32_block_arithmetic(
+        encoding, arithmetic,
+    ))
+}
+
 fn project_linear_format(linear: &mut LinearSpec, args: &ModelArgs) -> Result<(), Error> {
     let old = &linear.format;
-    let mut format = crate::linear_format::standard_linear_format(
-        linear.weight.id.as_str(),
-        args.linear_format_for(linear.weight.id.as_str()),
-    )?
-    .with_arithmetic(old.arithmetic())?;
+    let mut format = projection_format(args, linear.weight.id.as_str(), old.arithmetic())?;
     if old.exact_zero_inputs() {
         format = format.with_exact_zero_inputs();
     }

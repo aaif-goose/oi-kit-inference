@@ -102,7 +102,7 @@ pub enum MediaEmbeddingPrecision {
 pub enum VisionArithmetic {
     /// Established patch, rotary and fused-attention arithmetic.
     Native,
-    /// Parameter-precision patches and positions, FP32 rotary, and explicitly
+    /// Native patches and positions, FP32 rotary, and explicitly
     /// rounded attention scores and probabilities.
     Rounded,
 }
@@ -117,13 +117,6 @@ pub enum VisionPositionLayout {
 }
 
 impl VisionArithmetic {
-    pub(crate) fn input_precision(self) -> MediaInputPrecision {
-        match self {
-            Self::Native => MediaInputPrecision::Preserve,
-            Self::Rounded => MediaInputPrecision::Parameter,
-        }
-    }
-
     pub(crate) fn attention(self) -> oi_kit_inference_nn::AttentionArithmetic {
         match self {
             Self::Native => oi_kit_inference_nn::AttentionArithmetic::Fused,

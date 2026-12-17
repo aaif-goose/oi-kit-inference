@@ -8,9 +8,9 @@ use crate::gemma4::{ModelArgs, VisionConfig, VisionOwner, VisionPolicy};
 /// Context-encoder visibility selected independently from bidirectional refinement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderAttention {
-    /// Text is causal; a prepared image span has bidirectional visibility.
+    /// Text is causal. The text configuration selects whether to open vision spans.
     CausalWithVisionSpans,
-    /// All encoded positions attend bidirectionally within their supplied span.
+    /// The encoder attends in both directions, within a symmetric radius on local layers.
     Bidirectional,
 }
 

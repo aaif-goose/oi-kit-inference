@@ -484,6 +484,8 @@ struct DFlashAttention<B: NeuralBackend + oi_kit_inference_nn::DistributedNeural
     scale: f32,
     #[parameter(skip)]
     arithmetic: oi_kit_inference_nn::AttentionArithmetic,
+    #[parameter(skip)]
+    proposal: ProposalAttentionPolicy,
 }
 
 impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashAttention<B> {
@@ -524,6 +526,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashAtt
             key_value_heads: heads.key_value_heads(),
             head_dim: heads.key_dimensions(),
             scale: (heads.key_dimensions() as f32).sqrt().recip(),
+            proposal: config.sliding_attention,
             arithmetic: match config.equation {
                 DFlashDecoderEquation::InputRounded => {
                     oi_kit_inference_nn::AttentionArithmetic::Fused
@@ -602,7 +605,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashAtt
                     block,
                     absolute_end,
                     window,
-                    ProposalAttentionPolicy::Bidirectional,
+                    self.proposal,
                     context,
                 )
             })
@@ -968,10 +971,15 @@ fn retain_sequence_tail<T: Tensor>(
     value.index(&indexes, context)?.compact(context)
 }
 
-#[derive(Clone, Copy)]
-enum ProposalAttentionPolicy {
+/// Direction and endpoint convention for local proposal attention.
+#[derive(Debug, Clone, Copy)]
+pub enum ProposalAttentionPolicy {
+    /// Earlier positions within a window including the current position.
     Causal,
+    /// All proposals plus the local committed prefix.
     Bidirectional,
+    /// Both directions up to and including the configured distance.
+    SymmetricInclusive,
 }
 
 fn proposal_attention_mask<T: Tensor>(
@@ -994,6 +1002,9 @@ fn proposal_attention_mask<T: Tensor>(
             let key_position = context_start + key;
             let in_block = key >= context_len;
             let allowed = match policy {
+                ProposalAttentionPolicy::SymmetricInclusive => {
+                    (query_position - key_position).abs() <= window
+                }
                 ProposalAttentionPolicy::Bidirectional if in_block => true,
                 _ => key_position <= query_position && query_position - key_position < window,
             };

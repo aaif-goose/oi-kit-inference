@@ -298,6 +298,9 @@ impl Declaration {
     ) -> Result<Self, Error> {
         args.validate().map_err(Error::invalid_input_source)?;
         let mut statics = super::static_spec(&args).construction_specs()?;
+        if !decision {
+            statics.set_f32_lookup();
+        }
         if eight_lane_rms {
             let mut norm = statics.normalization_spec().clone();
             norm.reduction = oi_kit_inference_nn::NormalizationReduction::EightLaneInputPrecision;

@@ -52,12 +52,6 @@ impl GgufDecoderConfig {
             }
         };
         text.arithmetic = DecoderArithmetic::from_gain(&dtype)?;
-        text.q8_input_projections = checkpoint
-            .tensors()
-            .map(|tensor| tensor.descriptor())
-            .filter(|tensor| matches!(tensor.ggml_type, GgmlType::Q8_0 | GgmlType::IQ4NL))
-            .map(|tensor| tensor.name.clone())
-            .collect();
         text.packed_projections = checkpoint
             .shards()
             .iter()
@@ -158,23 +152,12 @@ impl Text {
         let Some(&endian) = self.packed_projections.get(name) else {
             return Ok(None);
         };
-        let mut format = oi_kit_inference_nn::LinearFormatSpec::unscaled(
+        let format = oi_kit_inference_nn::LinearFormatSpec::unscaled(
             oi_kit_inference_checkpoint::LinearFormat::GgufIQuant {
                 ggml_type: GgmlType::Q8_0,
                 endian,
             },
         )?;
-        if endian == Endian::Little
-            && (name == "output.weight" || self.arithmetic == DecoderArithmetic::OrderedFloat32)
-        {
-            let reduction = if name == "output.weight" {
-                oi_kit_inference_nn::Q8BlockReduction::Pairs
-            } else {
-                oi_kit_inference_nn::Q8BlockReduction::Serial
-            };
-            format = format
-                .with_arithmetic(oi_kit_inference_nn::LinearArithmetic::Q8Blocks(reduction))?;
-        }
         Ok(Some(oi_kit_inference_nn::LinearSpec {
             input,
             output,
@@ -183,19 +166,6 @@ impl Text {
             bias: None,
             format,
         }))
-    }
-
-    pub(super) fn uses_q8_input(
-        &self,
-        layout: DecoderLayout,
-        name: &str,
-    ) -> Result<bool, oi_kit_inference_nn::Error> {
-        if self.q8_input_projections.is_empty() {
-            return Ok(false);
-        }
-        Ok(self
-            .q8_input_projections
-            .contains(layout.parameter_key(name)?.as_ref()))
     }
 }
 
@@ -548,7 +518,6 @@ fn decoder_config(metadata: &Metadata) -> Result<Text, CheckpointError> {
         .ok_or_else(|| layout("missing GGUF repeat-count policy"))?;
     let text = Text {
         arithmetic: DecoderArithmetic::default(),
-        q8_input_projections: Default::default(),
         packed_projections: Default::default(),
         packed_expert_projections: Default::default(),
         scaled_expert_projections: Default::default(),
@@ -1000,7 +969,6 @@ pub(super) fn projector_declaration(
     add("mm.1.weight", &[projector, projector], Encoding::Matrix);
     add("mm.2.weight", &[output, projector], Encoding::Matrix);
     let config = Vision {
-        q8_input_projections: Default::default(),
         packed_projections: Default::default(),
         model_type: "inkling2_vision".into(),
         text_hidden_size: output,
@@ -1045,20 +1013,10 @@ pub(super) fn packed_projector_spec(
     projections: &PackedProjectorProjections,
     name: &str,
     bias: Option<&str>,
-    rows: Option<i32>,
 ) -> Result<Option<oi_kit_inference_nn::LinearSpec>, oi_kit_inference_nn::Error> {
-    use oi_kit_inference_nn::{
-        Error, LinearArithmetic, LinearFormatSpec, LinearSpec, ParameterSpec,
-    };
+    use oi_kit_inference_nn::{Error, LinearFormatSpec, LinearSpec, ParameterSpec};
     let Some(&[input, output]) = projections.get(name) else {
         return Ok(None);
-    };
-    // The transformer always processes CLS plus whole patch groups. After
-    // merging, the projection span depends on the admitted image grid.
-    let arithmetic = if name.starts_with("v.blk.") || rows.is_some_and(|rows| rows % 2 != 0) {
-        LinearArithmetic::Q8Blocks(oi_kit_inference_nn::Q8BlockReduction::Pairs)
-    } else {
-        LinearArithmetic::Q8Blocks(oi_kit_inference_nn::Q8BlockReduction::Serial)
     };
     Ok(Some(LinearSpec {
         input: i32::try_from(input).map_err(Error::from)?,
@@ -1073,21 +1031,13 @@ pub(super) fn packed_projector_spec(
                 ggml_type: GgmlType::Q8_0,
                 endian: Endian::Little,
             },
-        )?
-        .with_arithmetic(arithmetic)?,
+        )?,
     }))
 }
 
 impl Vision {
     pub(super) fn with_gguf_projection_encodings(mut self, checkpoint: &Checkpoint) -> Self {
         self.packed_projections = packed_projector_projections(checkpoint);
-        self.q8_input_projections = checkpoint
-            .tensors()
-            .map(|tensor| tensor.descriptor())
-            .filter(|tensor| matches!(tensor.ggml_type, GgmlType::Q8_0 | GgmlType::IQ4NL))
-            .filter(|tensor| !self.packed_projections.contains_key(&tensor.name))
-            .map(|tensor| tensor.name.clone())
-            .collect();
         self
     }
 }

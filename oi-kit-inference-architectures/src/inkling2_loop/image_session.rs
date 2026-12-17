@@ -341,7 +341,7 @@ impl<T: Tensor> TextKernel<T> {
         input: PreparedCompositeInput<'_, T, ImagePart>,
         context: &T::Context,
     ) -> Result<T, Error> {
-        let dtype = self.text.arithmetic.activation();
+        let dtype = TensorElementType::F32;
         let mut chunks = Vec::with_capacity(input.prepared().len());
         for (part, plan) in input
             .prepared()

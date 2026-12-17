@@ -452,12 +452,9 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Te
         embeddings: &B::Tensor,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
-        let format = embeddings
-            .element_type()
-            .ok_or_else(|| Error::backend("embedding arithmetic requires a known floating type"))?;
-        let scale = B::Tensor::from_f32_slice(&[self.embedding_scale], &[1], context)?
-            .cast_float(format, context)?;
-        embeddings.multiply(&scale, context)
+        embeddings
+            .cast_float(TensorElementType::F32, context)?
+            .multiply_scalar(self.embedding_scale, context)
     }
 
     /// Softmax uses FP32; weighted row access rounds probabilities to embedding

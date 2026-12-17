@@ -156,7 +156,12 @@ impl MuseAssistantConfig {
                     .map(
                         |&layer| oi_kit_inference_runtime::speculative::TargetActivationTap {
                             layer,
-                            path: format!("model.language_model.layers.{layer}.output"),
+                            // The last entry of the target hidden-state tuple is normalized.
+                            path: if layer + 1 == target.text.num_hidden_layers() {
+                                "readout.normalized".into()
+                            } else {
+                                format!("model.language_model.layers.{layer}.output")
+                            },
                         },
                     )
                     .collect(),
@@ -178,16 +183,12 @@ impl MuseAssistantConfig {
             .map_err(|error| error.to_string())
     }
 
-    /// Target-owned embedding equation selected by the trained assistant.
+    /// Draft noise uses the raw target table, bypassing input normalization.
     pub fn embedding_operation<'a, T>(
         &self,
         ids: &'a T,
     ) -> crate::composite_execution::ExternalPredictionTargetOperation<'a, T> {
-        use crate::composite_execution::ExternalPredictionTargetOperation as Op;
-        match self {
-            Self::Glimmer(_) | Self::GemmaDFlash(_) => Op::TokenEmbeddings(ids),
-            Self::Spark(_) => Op::RawTokenEmbeddings(ids),
-        }
+        crate::composite_execution::ExternalPredictionTargetOperation::RawTokenEmbeddings(ids)
     }
 }
 
@@ -686,19 +687,17 @@ where
     P::Error: std::error::Error + Send + Sync + 'static,
 {
     /// Declares the target-owned projection required by this proposal equation.
-    /// DSpark owns its head, DFlash2 borrows raw projection, and Glimmer uses normal readout.
+    /// DSpark owns its head. DFlash bodies normalize their own states and borrow only the raw vocabulary projection.
     pub fn target_projection<'a>(
         &self,
         states: &'a B::Tensor,
     ) -> Option<crate::composite_execution::ExternalPredictionTargetOperation<'a, B::Tensor>> {
         use crate::composite_execution::ExternalPredictionTargetOperation as Op;
         match &self.definition.equation {
-            Equation::Glimmer(body) if body.target_readout_softcap().is_some() => {
+            Equation::DSpark { .. } => None,
+            Equation::Glimmer(_) | Equation::DFlash2 { .. } => {
                 Some(Op::RawVocabularyProjection(states))
             }
-            Equation::Glimmer(_) => Some(Op::ProjectLogits(states)),
-            Equation::DSpark { .. } => None,
-            Equation::DFlash2 { .. } => Some(Op::RawVocabularyProjection(states)),
         }
     }
 
@@ -716,10 +715,11 @@ where
         }
         match &self.definition.equation {
             Equation::Glimmer(body) => {
-                let scores = target_projection
-                    .ok_or_else(|| Error::backend("Glimmer proposal requires target readout"))?;
+                let scores = target_projection.ok_or_else(|| {
+                    Error::backend("DFlash proposal requires the target projection")
+                })?;
                 if scores.shape().len() != 3 || scores.shape()[..2] != states.shape()[..2] {
-                    return Err(Error::backend("invalid Glimmer proposal score geometry"));
+                    return Err(Error::backend("invalid DFlash proposal score geometry"));
                 }
                 let scores = match body.target_readout_softcap() {
                     Some(cap) => scores

@@ -137,12 +137,7 @@ impl<B: NeuralBackend> VisionPatchifier<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<(B::Tensor, VisionState<B::Tensor>), Error> {
         let state = VisionState::prepare(&self.config, &input, context)?;
-        let pixels = match self.projection.parameter_element_type() {
-            Some(dtype) if input.pixels.element_type() != Some(dtype) => {
-                input.pixels.cast_float(dtype, context)?
-            }
-            _ => input.pixels.clone(),
-        };
+        let pixels = input.pixels.cast_float(TensorElementType::F32, context)?;
         let hidden = self.projection.forward(&pixels, context)?;
         Ok((self.norm.forward(&hidden, context)?, state))
     }

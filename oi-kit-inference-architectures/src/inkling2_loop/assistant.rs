@@ -55,7 +55,7 @@ impl DsparkAssistantGeometry {
         u64::try_from(self.vocabulary)
             .ok()?
             .checked_mul(columns)?
-            .checked_mul(2)
+            .checked_mul(4)
     }
 }
 
@@ -487,7 +487,7 @@ impl ExternalAssistantArchitecture for Inkling2DsparkAssistant {
                 context_storage: ConditionedContextStorage::LayerKvAndAnchor {
                     full_layers: full_layers as u64,
                     pending_rows: (CONTEXT_BLOCK - 1) as u64,
-                    scalar_bytes: std::num::NonZeroU8::new(2).expect("BF16 occupies two bytes"),
+                    scalar_bytes: std::num::NonZeroU8::new(4).expect("FP32 occupies four bytes"),
                 },
                 block_positions: draft.block_size as u64,
                 convolution: None,
@@ -620,8 +620,7 @@ impl ExternalAssistantArchitecture for Inkling2DsparkAssistant {
         String,
     > {
         use oi_kit_inference_checkpoint::{
-            recipe::{DerivedWeightRecipe as Recipe, RecipeDtype},
-            store::TensorSelection,
+            recipe::DerivedWeightRecipe as Recipe, store::TensorSelection,
         };
         let Some(format) = definition.affine_readout else {
             return Ok(Default::default());
@@ -634,10 +633,7 @@ impl ExternalAssistantArchitecture for Inkling2DsparkAssistant {
         };
         Ok(std::collections::BTreeMap::from([(
             TARGET_HEAD.into(),
-            Recipe::Cast {
-                dtype: RecipeDtype::BF16,
-                input: Box::new(decode),
-            },
+            decode,
         )]))
     }
 }
@@ -859,7 +855,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
                         tap
                     };
                     M::transfer(tap, ExternalAssistantTransfer::TargetToDraft, context)?
-                        .cast_float(oi_kit_inference_nn::TensorElementType::Bf16, neural)
+                        .cast_float(oi_kit_inference_nn::TensorElementType::F32, neural)
                         .map_err(M::neural_error)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -933,7 +929,7 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M> for Inklin
                 embedding
             } else {
                 embedding
-                    .cast_float(oi_kit_inference_nn::TensorElementType::Bf16, neural)
+                    .cast_float(oi_kit_inference_nn::TensorElementType::F32, neural)
                     .map_err(M::neural_error)?
             };
             Some(

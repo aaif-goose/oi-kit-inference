@@ -452,7 +452,26 @@ pub fn prepared_safetensors_floating_state_dtype_source(
         | SafetensorsModelConfig::Lfm3(_)
         | SafetensorsModelConfig::QwenHybrid(_) => "model.embed_tokens.weight".into(),
     };
-    resolve_floating_state_dtype_source(architecture.checkpoint(), &parameter, tensors)
+    let source =
+        resolve_floating_state_dtype_source(architecture.checkpoint(), &parameter, tensors)?;
+    // These decoders widen the selected embedding rows before the first block.
+    if matches!(
+        architecture.model(),
+        SafetensorsModelConfig::Gemma4(_)
+            | SafetensorsModelConfig::GptOss(_)
+            | SafetensorsModelConfig::DiffusionGemma(_)
+            | SafetensorsModelConfig::Inkling2Loop(_)
+            | SafetensorsModelConfig::Lfm3(_)
+            | SafetensorsModelConfig::Lfm3Vl(_)
+            | SafetensorsModelConfig::Muse(_)
+    ) {
+        return Ok(FloatingStateDtypeSource::new(
+            source.parameter().into(),
+            source.checkpoint_tensor().into(),
+            TensorDtype::F32,
+        ));
+    }
+    Ok(source)
 }
 
 /// Resolves generic floating-state dtype from the exact GGUF plan retained at admission.
@@ -492,15 +511,17 @@ pub fn prepared_gguf_floating_state_dtype_source(
     let source =
         resolve_gguf_floating_state_dtype_source(architecture.checkpoint(), parameter, tensors)?;
     let dtype = match architecture.model() {
+        GgufModelConfig::Gemma4(_)
+        | GgufModelConfig::DiffusionGemma(_)
+        | GgufModelConfig::GptOss(_)
+        | GgufModelConfig::Inkling2Loop(_)
+        | GgufModelConfig::Lfm3(_)
+        | GgufModelConfig::Muse(_) => TensorDtype::F32,
         GgufModelConfig::Qwen4Exp(plan) => plan
             .text_plan()
             .parameter_declaration()
             .static_parameters
             .floating_state_source(source.dtype()),
-        GgufModelConfig::Inkling2Loop(config) => match config.text().arithmetic() {
-            crate::inkling2_loop::DecoderArithmetic::Bfloat16 => TensorDtype::Bf16,
-            crate::inkling2_loop::DecoderArithmetic::OrderedFloat32 => TensorDtype::F32,
-        },
         _ => return Ok(source),
     };
     Ok(FloatingStateDtypeSource::new(

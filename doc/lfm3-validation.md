@@ -8,8 +8,11 @@ rotate the highest-frequency half. Rotary tables are computed in F32 and stored
 in the activation dtype. The products and sums use F32 before the final cast.
 The causal convolution uses four-lane FP32 tap accumulation and rounds its
 affine output once. Carry stays in the activation dtype.
-The text SafeTensors declaration uses an eight-lane FP32 RMS cascade and
-rounds the normalized value before applying the learned gain.
+The ordinary text and vision-language decoders look up embeddings in FP32.
+The text SafeTensors declaration uses an eight-lane FP32 RMS cascade.
+The [generated results](../validation/generated-checkpoint-results.md) cover
+these activation policies and the packed projection paths. Released-payload
+measurements below apply to the stated precisions and configurations.
 
 Resident, host-layerwise and disk-streamed execution use independently leased decoder
 layers. TP/PP construction consumes the same declaration and local state geometry.
@@ -472,14 +475,10 @@ native tool grammar activation and decoded semantic events, not model tool quali
 
 `lfm3::vision` contains the released encoder's linear patchifier, gated spatial
 depthwise-convolution blocks, frame-local bidirectional GQA blocks with axial RoPE,
-and LayerNorm/spatial-merge/GELU projector. The projector's two affine layers
-accumulate the dot product and add bias before rounding to the activation dtype.
-For BF16 input, projector LayerNorm runs in FP32 and rounds its affine output
-once to BF16.
-The BF16 spatial mixer accumulates convolution products in F32 and rounds the
-convolution output to BF16 before applying its output gate.
-BF16 frame attention rounds query-key products, scaled scores and softmax
-probabilities to BF16, with softmax computed in F32.
+and LayerNorm/spatial-merge/GELU projector. The patchifier uses FP32 pixels
+even for BF16 projection weights. The vision stack and projector keep FP32
+activations. The projector's two affine layers accumulate the dot product
+and add bias before returning their results.
 Each encoder layer and each input/output unit is constructible independently.
 The host patch-packing utility accepts already normalized frames. It duplicates
 still images across temporal slots and repeats the last frame when a video ends
@@ -1158,15 +1157,15 @@ done
 GGML type 40 stores four unsigned E4M3 block scales and 64 E2M1 weights
 per 36-byte block. The VL declaration binds the F32 matrix multiplier
 and retains the input scale as checkpoint metadata. MLX consumes the
-packed blocks and applies the multiplier to the F32 projection. On Metal,
-the NVFP4 dot quantizes each 32-value activation group to Q8_0 and accumulates
-integer products with the block scales in F32. The pinned llama.cpp graph
+packed blocks and applies the multiplier to the F32 projection. Metal
+decodes the NVFP4 weights and multiplies them by floating-point inputs.
+The pinned llama.cpp interoperability graph
 dispatches these projections to its CPU Q8_0 dot implementation, including
 when the rest of the graph uses Metal.
 
 The released NVFP4 backbone and F16 projector run the pre-sized fixture on
-oi-kit-inference CPU. The independent reference uses the same artifacts with
-single-row Metal decoding and a CPU projector. Both generate
+oi-kit-inference CPU. The llama.cpp interoperability measurement uses the
+same artifacts with single-row Metal decoding and a CPU projector. Both generate
 `[440, 1008, 4145, 3926, 267, 4309, 302, 3553]`. The shared logit profile
 passes all eight cached rows and fails prefill. Maximum absolute score
 errors are `1.318984` in prefill and `0.373202` over the cached rows. The

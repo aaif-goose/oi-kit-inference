@@ -120,24 +120,12 @@ impl MuseAssistantDefinition {
                 "selected proposal capacity exceeds assistant block geometry",
             ));
         }
-        let (embedding, projection) = match &self.equation {
-            Equation::Glimmer(body) => (
-                Kind::TokenEmbeddings,
-                Some(if body.target_readout_softcap().is_some() {
-                    Kind::RawVocabularyProjection
-                } else {
-                    Kind::ProjectLogits
-                }),
-            ),
-            Equation::DSpark { .. } => (Kind::RawTokenEmbeddings, None),
-            Equation::DFlash2 { .. } => (
-                Kind::RawTokenEmbeddings,
-                Some(Kind::RawVocabularyProjection),
-            ),
-        };
-        let mut invocations = vec![(embedding, vec![1, positions])];
-        if let Some(projection) = projection {
-            invocations.push((projection, vec![1, proposals, geometry.hidden]));
+        let mut invocations = vec![(Kind::RawTokenEmbeddings, vec![1, positions])];
+        if !matches!(&self.equation, Equation::DSpark { .. }) {
+            invocations.push((
+                Kind::RawVocabularyProjection,
+                vec![1, proposals, geometry.hidden],
+            ));
         }
         Ok(invocations)
     }

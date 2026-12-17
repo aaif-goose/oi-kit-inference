@@ -292,10 +292,7 @@ fn packed_rows(
     let selection = rows.map_or(TensorSelection::Full, |(first, len, _)| {
         range(0, first, len)
     });
-    Ok(Recipe::Cast {
-        dtype: RecipeDtype::BF16,
-        input: Box::new(raw(selection)),
-    })
+    Ok(raw(selection))
 }
 
 fn parameter_recipe(

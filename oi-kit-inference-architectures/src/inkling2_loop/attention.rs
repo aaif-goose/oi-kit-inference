@@ -11,8 +11,7 @@ use oi_kit_inference_core::{
 };
 use oi_kit_inference_nn::{
     publish_parameter_replacements, AttentionArithmetic, Error, L2ClipArithmetic, LinearOperator,
-    NeuralBackend, NormalizationConstructionSpec, NormalizationOperator, NormalizationReduction,
-    NormalizationScale, RelativeAttentionInput, Tensor, TensorElementType,
+    NeuralBackend, RelativeAttentionInput, Tensor, TensorElementType,
 };
 use oi_kit_inference_runtime::{FixedShapeRegion, StateLayout};
 
@@ -29,7 +28,6 @@ pub(super) const ROW_PROJECTIONS: [&str; 7] =
     [QUERY, KEY, VALUE, OUTPUT, HEAD_GATE, SINK, RELATIVE];
 
 struct HeadGeometry {
-    grouped_value_channels: bool,
     query_heads: i32,
     kv_heads: i32,
     dimensions: i32,
@@ -46,7 +44,7 @@ enum Convolution<B: NeuralBackend> {
 }
 
 pub(super) enum BoundProjection<B: NeuralBackend> {
-    Decoded(Projection<B::Tensor>),
+    Decoded(B::Tensor),
     Packed(B::Linear),
 }
 
@@ -54,7 +52,6 @@ impl<B: NeuralBackend> BoundProjection<B> {
     pub(super) fn bind(
         weight: B::Tensor,
         packed: Option<oi_kit_inference_nn::LinearSpec>,
-        q8_dot_input: bool,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         if let Some(spec) = packed {
@@ -63,7 +60,7 @@ impl<B: NeuralBackend> BoundProjection<B> {
             publish_parameter_replacements(&mut projection, &[(key, weight)].into());
             return Ok(Self::Packed(projection));
         }
-        Ok(Self::Decoded(Projection::new(weight, q8_dot_input)))
+        Ok(Self::Decoded(weight))
     }
 
     fn replay_weight(
@@ -73,13 +70,11 @@ impl<B: NeuralBackend> BoundProjection<B> {
     ) -> Option<B::Tensor> {
         match self {
             Self::Packed(operator) => operator.fixed_shape_replay_weight(input, context).cloned(),
-            Self::Decoded(projection)
-                if !projection.gguf_q8_dot
-                    && projection.weight.element_type() == Some(TensorElementType::Bf16)
-                    && input.element_type() == Some(TensorElementType::Bf16)
+            Self::Decoded(weight)
+                if weight.element_type() == input.element_type()
                     && B::Tensor::supports_fixed_shape_replay(context) =>
             {
-                Some(projection.weight.clone())
+                Some(weight.clone())
             }
             Self::Decoded(_) => None,
         }
@@ -91,31 +86,8 @@ impl<B: NeuralBackend> BoundProjection<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
         match self {
-            Self::Decoded(projection) => projection.apply(input, context),
+            Self::Decoded(weight) => project(input, weight, context),
             Self::Packed(projection) => projection.forward(input, context),
-        }
-    }
-}
-
-pub(super) struct Projection<T> {
-    weight: T,
-    gguf_q8_dot: bool,
-}
-
-impl<T: Tensor> Projection<T> {
-    pub(super) fn new(weight: T, gguf_q8_dot: bool) -> Self {
-        Self {
-            weight,
-            gguf_q8_dot,
-        }
-    }
-
-    pub(super) fn apply(&self, input: &T, context: &T::Context) -> Result<T, Error> {
-        if self.gguf_q8_dot {
-            let rounded = oi_kit_inference_nn::arithmetic::gguf_q8_dot_input(input, context)?;
-            project(&rounded, &self.weight, context)
-        } else {
-            project(input, &self.weight, context)
         }
     }
 }
@@ -163,20 +135,10 @@ impl Text {
 
     pub(crate) fn partitioned_state_layout(&self, partitions: usize) -> Result<StateLayout, Error> {
         let expert_partitions = self.expert_tensor_partitions(partitions);
-        let alignment = if self
-            .q8_input_projections
-            .iter()
-            .any(|key| key.ends_with(".ffn_down_exps.weight"))
-        {
-            32
-        } else {
-            1
-        };
-        if expert_partitions == 0
-            || !self.intermediate_size.is_multiple_of(expert_partitions)
-            || !(self.intermediate_size / expert_partitions).is_multiple_of(alignment)
-        {
-            return Err(Error::backend("Inkling 2 tensor ranks require equal expert channels aligned to the down projection's activation blocks"));
+        if expert_partitions == 0 || !self.intermediate_size.is_multiple_of(expert_partitions) {
+            return Err(Error::backend(
+                "Inkling 2 tensor ranks require equal expert channels",
+            ));
         }
         self.tensor_state_layout(partitions)
     }
@@ -308,7 +270,6 @@ impl Text {
                 .map_err(|_| Error::backend("Inkling 2 attention dimension exceeds i32"))
         };
         Ok(HeadGeometry {
-            grouped_value_channels: kv_heads > 1,
             query_heads: dimension(query_heads / partitions)?,
             kv_heads: dimension(kv_heads / partitions)?,
             dimensions: dimension(dimensions)?,
@@ -346,7 +307,6 @@ impl Text {
             BoundProjection::bind(
                 weight,
                 self.packed_projection_spec(&key, input, output)?,
-                self.q8_input_projections.contains(key.as_ref()),
                 context,
             )
         };
@@ -525,7 +485,7 @@ impl<B: NeuralBackend<Tensor = T>, T: Tensor> DecoderAttention<B> {
             .reshape(&[batch, tokens, h.query_heads, h.dimensions], context)?;
         let clip = match self.arithmetic {
             DecoderArithmetic::OrderedFloat32 => L2ClipArithmetic::Blocked,
-            DecoderArithmetic::Bfloat16 => L2ClipArithmetic::FourLane,
+            DecoderArithmetic::Mixed => L2ClipArithmetic::FourLane,
         };
         let outputs = [
             T::ordered_f32_l2_clip(
@@ -617,12 +577,12 @@ impl<B: NeuralBackend<Tensor = T>, T: Tensor> DecoderAttention<B> {
             .reshape(&[batch, tokens, h.kv_heads, h.dimensions], context)?;
         let key_clip = match self.arithmetic {
             DecoderArithmetic::OrderedFloat32 => L2ClipArithmetic::Blocked,
-            DecoderArithmetic::Bfloat16
+            DecoderArithmetic::Mixed
                 if tokens > 1 && matches!(self.key_convolution, Convolution::Static(_)) =>
             {
                 L2ClipArithmetic::Serial
             }
-            DecoderArithmetic::Bfloat16 => L2ClipArithmetic::FourLane,
+            DecoderArithmetic::Mixed => L2ClipArithmetic::FourLane,
         };
         let keys =
             T::ordered_f32_l2_clip(&keys, None, self.qk_clip, 1e-6, key_clip, dtype, context)?
@@ -640,25 +600,7 @@ impl<B: NeuralBackend<Tensor = T>, T: Tensor> DecoderAttention<B> {
                 context,
             )?
             .reshape(&[batch, tokens, h.kv_heads, h.dimensions], context)?;
-        let values = if dtype == TensorElementType::Bf16
-            && tokens > 1
-            && matches!(self.value_convolution, Convolution::Static(_))
-        {
-            let values = values.swap_axes(1, 2, context)?;
-            let norm = NormalizationConstructionSpec {
-                reduction: NormalizationReduction::ChannelMajor {
-                    grouped_channels: h.grouped_value_channels,
-                },
-                groups: Some(1),
-                dimensions: h.dimensions,
-                epsilon: self.epsilon,
-                scale: NormalizationScale::Unit,
-            };
-            let rows = values.reshape(&[-1, tokens, h.dimensions], context)?;
-            B::normalization(norm, context)?
-                .forward(&rows, context)?
-                .reshape(values.shape(), context)?
-        } else if self.arithmetic == DecoderArithmetic::OrderedFloat32 {
+        let values = if self.arithmetic == DecoderArithmetic::OrderedFloat32 {
             B::ordered_f32_unit_rms(&values, self.epsilon, context)?.swap_axes(1, 2, context)?
         } else {
             B::rms_norm_without_weight(&values, self.epsilon, context)?.swap_axes(1, 2, context)?
@@ -669,7 +611,7 @@ impl<B: NeuralBackend<Tensor = T>, T: Tensor> DecoderAttention<B> {
             DecoderArithmetic::OrderedFloat32 => {
                 B::ordered_f32_projection(&relative, &self.profile, context)?
             }
-            DecoderArithmetic::Bfloat16 => {
+            DecoderArithmetic::Mixed => {
                 T::linear_projection(&relative, &self.profile.transpose(context)?, false, context)?
             }
         }

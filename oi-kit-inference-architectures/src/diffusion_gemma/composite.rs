@@ -6,7 +6,7 @@ use super::{
     model::{ForwardContext as TextForward, TextInput, TextKernel},
     text::TextLayer,
     vision::ImageStatic,
-    EncoderAttention, FamilyConfig,
+    FamilyConfig,
 };
 use crate::{
     composite_execution::{PreparedCompositeInput, SingleCompositePrefillRequest},
@@ -17,7 +17,7 @@ use crate::{
     media_plan::{AdmittedCompositeInput, Gemma4InputPartPlan},
 };
 use oi_kit_inference_nn::{
-    AttentionCache, DistributedNeuralBackend, Error, GroupedNeuralBackend, Index, Parameterized,
+    DistributedNeuralBackend, Error, GroupedNeuralBackend, Index, Parameterized,
     ReadOnlyAttentionCache, Tensor,
 };
 use oi_kit_inference_runtime::{
@@ -32,34 +32,30 @@ use oi_kit_inference_runtime::{
     ParallelRoutedComponentKernel as _,
 };
 
-/// Cached keys precede every query. A text row sees through itself and an
-/// image row sees through the end of its own span.
-fn context_visibility<T: Tensor>(
-    attention: EncoderAttention,
-    frontier: i32,
-    spans: &[(i32, i32)],
-    context: &T::Context,
-) -> Result<T, Error> {
-    let sequence = i32::try_from(spans.len()).map_err(Error::backend)?;
-    let geometry =
-        oi_kit_inference_nn::operation_geometry::CausalMaskGeometry::new(sequence, frontier, None)?;
-    let keys = geometry.keys();
-    let mut ends = Vec::with_capacity(spans.len());
-    for (query, &(start, end)) in spans.iter().enumerate() {
-        let query = query as i32;
-        let end = if (start, end) == (-1, -1) {
-            query + 1
-        } else if start >= 0 && end <= sequence && (start..end).contains(&query) {
-            end
-        } else {
+/// Recover the image intervals carried on the composite pipeline boundary.
+/// Every row in an interval must declare the same range.
+fn image_intervals(rows: &[(i32, i32)]) -> Result<Vec<std::ops::Range<i32>>, Error> {
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < rows.len() {
+        let (start, end) = rows[index];
+        if (start, end) == (-1, -1) {
+            index += 1;
+            continue;
+        }
+        if start != index as i32
+            || end <= start
+            || end as usize > rows.len()
+            || rows[index..end as usize]
+                .iter()
+                .any(|&range| range != (start, end))
+        {
             return Err(Error::backend("transported image span is invalid"));
-        };
-        ends.push(match attention {
-            EncoderAttention::Bidirectional => keys,
-            EncoderAttention::CausalWithVisionSpans => frontier + end,
-        });
+        }
+        spans.push(start..end);
+        index = end as usize;
     }
-    T::prefix_mask(&ends, keys, context)?.reshape(&[1, 1, sequence, keys], context)
+    Ok(spans)
 }
 
 /// Independently traversable image stack.
@@ -470,11 +466,6 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> CompositeKernel<B> {
             } else {
                 self.statics.text.encode_context_tokens(&tokens, context)?
             };
-            let frontier = if state.optional_layout().is_none() {
-                0
-            } else {
-                state.layer(0).map_err(Error::backend)?.offset()
-            };
             let mut start = 0;
             for (part, (tokens, _, _)) in input.admitted().parts().iter().zip(&segments) {
                 let end = start + tokens.dim(1);
@@ -491,15 +482,14 @@ impl<B: GroupedNeuralBackend + DistributedNeuralBackend> CompositeKernel<B> {
                 }
                 start = end;
             }
-            let mask = context_visibility::<B::Tensor>(
-                self.config.encoder_attention,
-                frontier,
-                &row_spans,
-                context,
+            let mut prepared = self.statics.text.begin_invocation_embeddings(
+                placeholder,
+                None,
+                super::TextInvocationPhase::Context,
+                state,
             )?;
-            self.statics
-                .text
-                .begin_context_embeddings(placeholder, Some(mask), state)?
+            prepared.context.image_spans = image_intervals(&row_spans)?;
+            prepared
         };
         let (vision_initial, vision) = if input.refinement().is_none() {
             ingress
