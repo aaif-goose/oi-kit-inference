@@ -919,6 +919,32 @@ pub(super) fn grouped_projection(
         Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16
     );
     let cpu = is_cpu_stream(stream)?;
+    // Keep the dense gather's FP32 reduction across both prefill and decode.
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    if !cpu
+        && preserve_fp32
+        && output_dtype == Dtype::Float32
+        && weight.dtype() == Dtype::Uint8
+        && scale.dtype() == Dtype::Float32
+        && block == [1, 32]
+        && in_dim % 32 == 0
+        && out_dim % 32 == 0
+    {
+        let gathered;
+        let rows = if let Some(indices) = token_indices {
+            gathered = input.take_axis(indices, 0, stream)?;
+            &gathered
+        } else {
+            input
+        };
+        return super::grouping::grouped_mixed_f32(
+            rows,
+            &weight.swap_axes(-1, -2, stream)?,
+            group_ids,
+            Some(scale),
+            stream,
+        );
+    }
     let tiled = !cpu && (preserve_fp32 || block == STANDARD_BLOCK);
     let share_tokens = !cfg!(feature = "cuda") && tiled && !floating_bank && input.dim(0) < routes;
     let gathered;
@@ -1522,7 +1548,7 @@ fn segmented_transposed_linear_kernel() -> Result<CudaKernel, Exception> {
 }
 
 #[cfg(not(feature = "cuda"))]
-const METAL_HEADER: &str = concat!(
+pub(super) const METAL_HEADER: &str = concat!(
     "float fp8_e4m3_to_float(uint8_t bits) {",
     " if ((bits & 127) == 127) return as_type<float>(0x7fc00000u);",
     " uint16_t v = uint16_t(bits & 127) << 7;",

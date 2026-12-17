@@ -8,7 +8,7 @@ use oi_kit_inference_checkpoint::{
     },
     recipe::{ArtifactCatalog, DerivedWeightRecipe, RecipeCatalog},
     store::{RestrictedCheckpointSource, SharedCheckpointSource, TensorSelection},
-    StoredDtype,
+    LinearFormat, StoredDtype,
 };
 use oi_kit_inference_core::residency::parameter_binding::{OffloadUnit, WeightBinding};
 use oi_kit_inference_nn::{
@@ -283,9 +283,10 @@ impl Text {
             .packed_expert_projections
             .get(key.as_ref())
             .copied()
-            .filter(|format| {
-                *format != oi_kit_inference_checkpoint::LinearFormat::NvFp4
-                    || self.direct_nvfp4_experts
+            .filter(|format| match format {
+                LinearFormat::NvFp4 => self.direct_nvfp4_experts,
+                LinearFormat::E4M3BlockFp8(_) => self.direct_mxfp8_experts,
+                _ => true,
             })
             .unwrap_or(oi_kit_inference_checkpoint::LinearFormat::Dense))
     }
@@ -297,22 +298,18 @@ impl Text {
     ) -> Result<GroupedGatedProductSpec, Error> {
         let projection = |part, raw| {
             let name = self.expert_cache_name(physical, part);
+            let encoding = self.expert_linear_format(layout, physical, raw)?;
+            let rows = if raw == "w13" {
+                oi_kit_inference_nn::LinearRowLayout::equal_partitions(2)?
+            } else {
+                oi_kit_inference_nn::LinearRowLayout::Contiguous
+            };
+            let format = crate::linear_format::standard_expert_format(&name, encoding, rows)?;
             GroupedProjectionSpec::new(
                 ParameterSpec::trainable(&name).map_err(Error::invalid_input_source)?,
                 None,
-                crate::linear_format::standard_expert_format(
-                    &name,
-                    self.expert_linear_format(layout, physical, raw)?,
-                    if raw == "w13" {
-                        oi_kit_inference_nn::LinearRowLayout::equal_partitions(2)?
-                    } else {
-                        oi_kit_inference_nn::LinearRowLayout::Contiguous
-                    },
-                )?
-                .with_nvfp4_outer_factor(
-                    self.expert_linear_format(layout, physical, raw)?
-                        == oi_kit_inference_checkpoint::LinearFormat::NvFp4,
-                )?,
+                crate::linear_format::fp32_block_format(format)?
+                    .with_nvfp4_outer_factor(encoding == LinearFormat::NvFp4)?,
             )
         };
         let dimension = |size| i32::try_from(size).map_err(Error::from);
@@ -534,19 +531,27 @@ impl Text {
                     catalog, layout, physical, projection, rows, columns,
                 )?;
                 let key = self.expert_cache_name(physical, part);
-                if self.expert_linear_format(layout, physical, projection)?
-                    == oi_kit_inference_checkpoint::LinearFormat::NvFp4
-                {
-                    let [words, scales, global] = recipe
-                        .packed_nvfp4_members(if projection == "w13" { 2 } else { 1 })
-                        .map_err(Error::from)?;
-                    use crate::linear_format::standard_expert_companion_name as companion;
-                    use oi_kit_inference_nn::LinearCompanionRole as Role;
-                    outputs.insert(companion(&key, Role::Scale), scales);
-                    outputs.insert(companion(&key, Role::GlobalScale), global);
-                    outputs.insert(key, words);
-                } else {
-                    outputs.insert(key, recipe);
+                use crate::linear_format::standard_expert_companion_name as companion;
+                use oi_kit_inference_nn::LinearCompanionRole as Role;
+                match self.expert_linear_format(layout, physical, projection)? {
+                    LinearFormat::E4M3BlockFp8(_) => {
+                        let [weights, scales] =
+                            recipe.packed_mxfp8_members().map_err(Error::from)?;
+                        outputs.insert(companion(&key, Role::Scale), scales);
+                        outputs.insert(key, weights);
+                    }
+                    LinearFormat::NvFp4 => {
+                        let [words, scales, global] = recipe
+                            .packed_nvfp4_members(if projection == "w13" { 2 } else { 1 })
+                            .map_err(Error::from)?;
+
+                        outputs.insert(companion(&key, Role::Scale), scales);
+                        outputs.insert(companion(&key, Role::GlobalScale), global);
+                        outputs.insert(key, words);
+                    }
+                    _ => {
+                        outputs.insert(key, recipe);
+                    }
                 }
             }
         }

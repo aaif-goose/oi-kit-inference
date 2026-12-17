@@ -444,9 +444,10 @@ fn slots(
                         oi_kit_inference_checkpoint::LinearFormat::GgufIQuant {
                             ggml_type, ..
                         } => ggml_type.block_and_bytes().map_err(Error::other_source)?,
-                        oi_kit_inference_checkpoint::LinearFormat::NvFp4 => {
+                        oi_kit_inference_checkpoint::LinearFormat::NvFp4
+                        | oi_kit_inference_checkpoint::LinearFormat::E4M3BlockFp8(_) => {
                             return Ok(LinearSpec {
-                                input: 16,
+                                input: 32,
                                 output: format.row_layout().partitions() as i32,
                                 weight: ParameterSpec::trainable(primary.target())
                                     .map_err(Error::invalid_input_source)?,

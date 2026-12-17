@@ -55,7 +55,16 @@ impl ReplicatedTextMechanismSupport for MlxReplicatedTextSupport {
     }
 
     fn prefers_original_encoding(&self, descriptor: &WeightLoweringDescriptor) -> bool {
-        if descriptor.executable() == oi_kit_inference_checkpoint::LinearFormat::NvFp4 {
+        use oi_kit_inference_checkpoint::{BlockFp8Format, BlockFp8ScaleEncoding, LinearFormat};
+        if matches!(
+            descriptor.executable(),
+            LinearFormat::NvFp4
+                | LinearFormat::E4M3BlockFp8(BlockFp8Format {
+                    block_rows: 1,
+                    block_columns: 32,
+                    scale_encoding: BlockFp8ScaleEncoding::FloatingPoint
+                })
+        ) {
             return cfg!(all(feature = "metal", not(feature = "cuda")))
                 && self.metal
                 && descriptor.has_valid_direct_geometry()

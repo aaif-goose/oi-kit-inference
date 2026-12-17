@@ -522,6 +522,7 @@ fn decoder_config(metadata: &Metadata) -> Result<Text, CheckpointError> {
         packed_expert_projections: Default::default(),
         scaled_expert_projections: Default::default(),
         direct_nvfp4_experts: false,
+        direct_mxfp8_experts: false,
         packed_vocabulary: Default::default(),
         mlx: None,
         model_type: "inkling2_loop_text".into(),

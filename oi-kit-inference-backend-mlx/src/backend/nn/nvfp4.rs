@@ -22,6 +22,8 @@ fn error(detail: impl ToString) -> Exception {
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 mod metal_decode;
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+pub(super) use metal_decode::grouped_f32;
 
 fn decode_tile(
     weight: &Array,
@@ -179,10 +181,31 @@ pub(crate) struct BankDecoder {
     pub outer_factor: bool,
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     palette: Option<(Array, Array, bool)>,
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    checked_factors: Option<(Array, bool)>,
 }
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 impl BankDecoder {
+    /// Recheck geometry and immutable scale identity before replaying a
+    /// single-token projection in selection order.
+    pub(super) fn supports_f32_slots(
+        &mut self,
+        weight: &Array,
+        scales: &Array,
+        global: &Array,
+        shape: [i32; 3],
+        layout: LinearRowLayout,
+    ) -> Result<bool, Exception> {
+        if weight.dtype().is_float() || !self.outer_factor {
+            return Ok(false);
+        }
+        validate_packed_bank(weight, scales, global, shape, layout)?;
+        Ok(shape[1] % 32 == 0
+            && (shape[1] / layout.partitions() as i32) % 4 == 0
+            && self.ordinary_factors(global)?)
+    }
+
     pub(super) fn slot_tile<'a>(
         &'a mut self,
         weight: &Array,
@@ -208,6 +231,24 @@ impl BankDecoder {
             palette: self.palette(global, stream)?,
             partitions: layout.partitions() as i32,
         })
+    }
+
+    // Check once per immutable binding, never per route or per decoded tile.
+    // Extreme values retain the checked scalar decoder's range handling.
+    fn ordinary_factors(&mut self, global: &Array) -> Result<bool, Exception> {
+        if let Some((binding, ordinary)) = &self.checked_factors {
+            if binding.graph_identity() == global.graph_identity() {
+                return Ok(*ordinary);
+            }
+        }
+        let ordinary = global
+            .evaluated()?
+            .try_as_cow::<f32>()
+            .map_err(error)?
+            .iter()
+            .all(|&v| v == 0.0 || metal_decode::ordinary_factor(v));
+        self.checked_factors = Some((global.clone(), ordinary));
+        Ok(ordinary)
     }
 
     fn palette(&mut self, global: &Array, stream: &Stream) -> Result<&Array, Exception> {
@@ -330,6 +371,27 @@ impl BankDecoder {
         let groups = weight.dim(0);
         let outputs = weight.dim(1);
         validate_packed_bank(weight, scales, global, [groups, outputs, columns], layout)?;
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        if self.outer_factor
+            && input.dtype() == Dtype::Float32
+            && ids.dim(0) > 0
+            && outputs % 32 == 0
+            && (outputs / layout.partitions() as i32) % 4 == 0
+            && stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu
+            && self.ordinary_factors(global)?
+        {
+            let ids = routes.validated_ids(groups, stream)?;
+            return metal_decode::grouped_f32(
+                &gather()?,
+                weight,
+                scales,
+                global,
+                &ids,
+                outputs / layout.partitions() as i32,
+                stream,
+            )
+            .and_then(finish);
+        }
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
         if self.outer_factor
             && input.dtype() == Dtype::Bfloat16

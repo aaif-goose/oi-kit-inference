@@ -419,7 +419,7 @@ pub(crate) fn wide_square_rms(
             if (2048..=4096).contains(&width) && (1..=4).contains(&rows) {
                 // Small batches have little row-level parallelism. Wide rows share
                 // work across groups with at most 16 KiB of staged squares.
-                const SIMD_GROUPS: i32 = 8;
+                const SIMD_GROUPS: i32 = 24;
                 let threads = SIMD_WIDTH * SIMD_GROUPS;
                 (
                     &MULTI_KERNEL,
@@ -626,7 +626,7 @@ pub(crate) fn f32_cascade_rms(
         let width = input.dim(-1);
         let rows = i32::try_from(input.size() / width as usize)
             .map_err(|_| Exception::custom("normalization row count overflow"))?;
-        let chunks = if rows <= 4 && lanes == 4 {
+        let chunks = if rows <= 8 && lanes == 4 {
             rms_cascade_chunks(width, lanes)
         } else {
             1
@@ -935,7 +935,7 @@ pub(super) fn tanh_gated_rms(
     use std::cell::RefCell;
     let output = match profile {
         GatedRmsArithmetic::PairedBf16 => Dtype::Bfloat16,
-        GatedRmsArithmetic::OrderedF32 => Dtype::Float32,
+        GatedRmsArithmetic::OrderedF32 | GatedRmsArithmetic::PairedF32 => Dtype::Float32,
     };
     let [banks, batch, tokens, width] = *input.shape() else {
         return Ok(None);
@@ -966,28 +966,62 @@ pub(super) fn tanh_gated_rms(
     {
         return Ok(None);
     }
-    let paired = output == Dtype::Bfloat16;
+    let paired = profile == GatedRmsArithmetic::PairedBf16;
+    let wide_gate = profile == GatedRmsArithmetic::PairedF32;
     let chunks = if paired && rows <= 4 {
         rms_cascade_chunks(width, 4)
     } else {
         1
     };
-    let threads = if chunks > 1 { chunks * 32 } else { 128 };
-    let config = CustomKernelConfig::new()
-        .with_template_arg_dtype("Output", output)
-        .with_template_arg_int("WIDTH", width)
-        .with_template_arg_bool("PAIRED", paired)
-        .with_template_arg_int("CHUNKS", chunks)
-        .with_template_arg_int("THREADS", threads)
+    // Spread both paired tanhs over the row. The same wide reduction
+    // certifies the FP32 mean as for the unfused weighted normalization.
+    let config = CustomKernelConfig::new().with_template_arg_int("WIDTH", width);
+    let (config, threads) = if wide_gate {
+        let groups = ((width + 95) / 96).clamp(1, 24);
+        (
+            config
+                .with_template_arg_int("SIMD_GROUPS", groups)
+                .with_template_arg_bool("WEIGHTED", true),
+            groups * 32,
+        )
+    } else {
+        let threads = if chunks > 1 { chunks * 32 } else { 128 };
+        (
+            config
+                .with_template_arg_dtype("Output", output)
+                .with_template_arg_bool("PAIRED", paired)
+                .with_template_arg_int("CHUNKS", chunks)
+                .with_template_arg_int("THREADS", threads),
+            threads,
+        )
+    };
+    let config = config
         .with_grid([threads, rows, banks])
         .with_thread_group([threads, 1, 1])
         .with_output_arg(input.shape(), output);
     thread_local! {
+        static WIDE_GATE: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
     let gain = safemlx::ops::stack_axis(gains, 0, stream)?;
     let epsilon = Array::from_slice(&[epsilon], &[1]);
-    KERNEL.with_borrow_mut(|slot| {
+    let (kernel, name, source) = if wide_gate {
+        (
+            &WIDE_GATE,
+            "paired_f32_gated_rms",
+            concat!(
+                "#define PAIRED_GATE 1\n",
+                include_str!("ordered_f32_rms_multi.metal")
+            ),
+        )
+    } else {
+        (
+            &KERNEL,
+            "tanh_gated_rms",
+            include_str!("tanh_gated_rms.metal"),
+        )
+    };
+    kernel.with_borrow_mut(|slot| {
         if slot.is_none() {
             let header = [
                 super::arithmetic::metal_arithmetic_header(),
@@ -999,10 +1033,10 @@ pub(super) fn tanh_gated_rms(
             ]
             .concat();
             *slot = Some(MetalKernel::new(
-                "tanh_gated_rms",
+                name,
                 ["input", "message", "gates", "gain", "epsilon"],
                 ["out"],
-                include_str!("tanh_gated_rms.metal"),
+                source,
                 header,
                 true,
                 false,

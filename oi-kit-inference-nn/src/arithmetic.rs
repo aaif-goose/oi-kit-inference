@@ -21,6 +21,8 @@ pub enum RowMixArithmetic {
 pub enum GatedRmsArithmetic {
     /// Paired tanh, (1 − forget) × input, cascade RMS and final BF16 rounding.
     PairedBf16,
+    /// Paired tanh, (1 − forget) × input and wide FP32 RMS without narrowing.
+    PairedF32,
     /// Ordered scalar tanh, input − forget × input and wide FP32 RMS.
     OrderedF32,
 }

@@ -52,6 +52,14 @@ pub enum MxFp8Error {
     },
 }
 
+pub(crate) fn decode_scale(scale: u8) -> Option<f32> {
+    match scale {
+        0 => Some(f32::from_bits(1 << 22)),
+        255 => None,
+        value => Some(f32::from_bits(u32::from(value) << 23)),
+    }
+}
+
 impl MxFp8MatrixFormat {
     /// Validates the logical matrix geometry without accessing its payload.
     pub fn new(rows: usize, columns: usize) -> Result<Self, MxFp8Error> {
@@ -124,11 +132,8 @@ impl MxFp8MatrixFormat {
             let blocks = weight_blocks[span.clone()].iter().zip(&scales[span]);
             for (block, (weights, &scale)) in blocks.enumerate() {
                 let column = block * BLOCK_COLUMNS;
-                let multiplier = match scale {
-                    0 => f32::from_bits(1 << 22),
-                    255 => return Err(MxFp8Error::NonFinite { row, column }),
-                    value => f32::from_bits(u32::from(value) << 23),
-                };
+                let multiplier =
+                    decode_scale(scale).ok_or(MxFp8Error::NonFinite { row, column })?;
                 let values = weights.map(|bits| E4M3FN[usize::from(bits)] * multiplier);
                 if let Some(offset) = values.iter().position(|v| !v.is_finite()) {
                     return Err(MxFp8Error::NonFinite {

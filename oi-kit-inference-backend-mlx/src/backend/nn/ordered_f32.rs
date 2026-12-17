@@ -497,11 +497,8 @@ fn metal_decode_values(
     } else {
         scores.clone()
     };
-    let (threads, columns) = if layout.zero_sink {
-        (128, 32)
-    } else {
-        (256, 16)
-    };
+    // Both layouts assign sixteen ordered chains to each of sixteen columns.
+    let (threads, columns) = (256, 16);
     let config = CustomKernelConfig::new()
         .with_template_arg_bool("NORMALIZED", layout.normalized)
         .with_template_arg_bool("ZERO_SINK", layout.zero_sink)
@@ -1327,6 +1324,7 @@ pub(super) fn attention_row_header() -> String {
 fn scalar_tail_softmax_header() -> String {
     let mut header = row_arithmetic_header();
     header.push_str(super::arithmetic::ordered_sigmoid_header());
+    header.push_str(include_str!("ordered_f32_softmax_guard.metal"));
     header
 }
 

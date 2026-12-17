@@ -25,7 +25,7 @@ storage dtype; homogeneous kernels use the ordinary native keys.
 The native operation admits settled row-contiguous rank-two weights and
 rank-two-or-higher F32 activations with
 `2 <= M <= 2000` (total logical input rows),
-`2 <= N <= 65536`, `1 <= K <= 8192`, and native SIMD GEMM dispatch.
+`2 <= N <= 262144`, `1 <= K <= 32768`, `N × K < 2^31`, and native SIMD GEMM dispatch.
 Unsupported inputs return `None` without evaluation.
 There is no GPU model-name allowlist. MLX retains its device-specific tile and
 split-K selection. Contiguous views with offsets are supported.

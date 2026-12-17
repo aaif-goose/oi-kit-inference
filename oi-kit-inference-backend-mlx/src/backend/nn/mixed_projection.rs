@@ -53,7 +53,12 @@ pub(crate) fn project(
         } else {
             (if outputs >= 4096 { 8 } else { 4 }, 1, 1, 32)
         };
-        let tm = if outputs < 4 { 1 } else { 4 };
+        // Long, narrow matrices otherwise leave very few independent groups.
+        // BM and TM only distribute output rows. Keep BN, SN and the fold
+        // over input columns identical to the native FP32 reduction.
+        let narrow = width >= 2048 && outputs <= 1024;
+        let bm = if narrow && bn == 1 { 2 } else { bm };
+        let tm = if narrow || outputs < 4 { 1 } else { 4 };
         let block_rows = bm * sm * tm;
         let blocks = outputs / block_rows + i32::from(outputs % block_rows != 0);
         let Some(grid_x) = 32_i32.checked_mul(blocks) else {
@@ -125,9 +130,7 @@ pub(crate) fn storage_facts(
             || !matches!(weight.dtype(), Dtype::Float16 | Dtype::Bfloat16)
             || !weight.is_available()?
             || weight.dim(0) <= 1
-            || weight.dim(0) > 65536
             || weight.dim(1) <= 0
-            || weight.dim(1) > 8192
             || weight.strides() != [weight.dim(1) as usize, 1]
             || stream.get_device()?.get_type()? != DeviceType::Gpu
         {

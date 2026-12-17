@@ -13,7 +13,7 @@ threadgroup float probabilities[CAPACITY];
 threadgroup float masses[CAPACITY / 4];
 threadgroup float group_maxima[THREADS / 32];
 threadgroup float row_inverse;
-threadgroup float partials[ZERO_SINK ? THREADS : 1];
+threadgroup float partials[ZERO_SINK ? THREADS / 2 : 1];
 
 if (!NORMALIZED) {
     normalize_attention_row<THREADS, ZERO_SINK>(score_positions, tid,
@@ -22,39 +22,32 @@ if (!NORMALIZED) {
 }
 
 if (ZERO_SINK) {
-    // Each SIMD group handles one residue modulo four in the sixteen
-    // ordered value chains. Its lanes load adjacent output columns.
-    uint residue = tid / 32;
-    uint channel = tid % 32;
-    uint column = threadgroup_position_in_grid.z * 32 + channel;
+    // One thread per ordered value chain and output column. The two
+    // halves of each SIMD group pair chains eight positions apart.
+    uint channel = tid % 16;
+    uint residue = tid / 32 + ((tid % 32) / 16) * 8;
+    uint column = threadgroup_position_in_grid.z * 16 + channel;
     size_t base = batch * values_strides[0] + kv_head * values_strides[1]
                 + column * values_strides[3];
-    float sums[4] = {};
+    float sum = 0.0f;
     if (column < outputs) {
-        uint complete = positions / 16 * 16;
         #pragma clang loop unroll_count(8)
-        for (uint position = 0; position < complete; position += 16) {
-            #pragma unroll
-            for (uint k = 0; k < 4; ++k) {
-                uint i = position + ((4 * k + residue - leading) & 15);
-                float probability = NORMALIZED ? attention_rows[score_base + i + leading] : probabilities[i + leading];
-                sums[k] = fma(probability, values[base + i * values_strides[2]], sums[k]);
-            }
-        }
-        #pragma unroll
-        for (uint k = 0; k < 4; ++k) {
-            uint i = complete + ((4 * k + residue - leading) & 15);
-            if (i < positions) {
-                float probability = NORMALIZED ? attention_rows[score_base + i + leading] : probabilities[i + leading];
-                sums[k] = fma(probability, values[base + i * values_strides[2]], sums[k]);
-            }
+        for (uint i = (residue - leading) & 15; i < positions; i += 16) {
+            float p = NORMALIZED ? attention_rows[score_base + i + leading] : probabilities[i + leading];
+            sum = fma(p, values[base + i * values_strides[2]], sum);
         }
     }
-    partials[tid] = (sums[0] + sums[2]) + (sums[1] + sums[3]);
+    sum += simd_shuffle_down(sum, 16);
+    if (residue < 8) partials[residue * 16 + channel] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (residue == 0 && column < outputs) {
-        float value = (partials[channel] + partials[channel + 32])
-                    + (partials[channel + 64] + partials[channel + 96]);
+        float terms[4];
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            uint index = channel + j * 16;
+            terms[j] = partials[index] + partials[index + 64];
+        }
+        float value = (terms[0] + terms[1]) + (terms[2] + terms[3]);
         if (GATED) {
             size_t gate_index = batch * gate_logits_strides[0]
                 + head * gate_logits_strides[1] + (row % query_rows) * gate_logits_strides[2]

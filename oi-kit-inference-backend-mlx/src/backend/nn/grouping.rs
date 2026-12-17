@@ -133,6 +133,28 @@ pub fn grouped_matmul(
     {
         return grouped_matmul_cpu(inputs, weights, group_ids, stream);
     }
+    // MLX promotes both operands before gathering. With FP32 activations
+    // this otherwise converts every expert, even for one selected row.
+    // For small banks the native cast and gather cost less than the
+    // extra device index validation. Limit that FP32 scratch to 1 MiB
+    // for layouts eligible for direct mixed projection.
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    if sorted_indices
+        && device == safemlx::DeviceType::Gpu
+        && inputs.dtype() == Dtype::Float32
+        && matches!(weights.dtype(), Dtype::Bfloat16 | Dtype::Float16)
+        && weights.size() > (1 << 20) / size_of::<f32>()
+        && inputs.ndim() == 2
+        && weights.ndim() == 3
+        && inputs.dim(0) > 0
+        && inputs.dim(1) > 0
+        && weights.dim(1) == inputs.dim(1)
+        && inputs.dim(1) % 8 == 0
+        && weights.dim(2) > 0
+        && weights.dim(2) % 32 == 0
+    {
+        return grouped_mixed_f32(inputs, weights, group_ids, None, stream);
+    }
     if let Some(output) = super::matrix::bf16_row_projection(
         inputs,
         &weights.swap_axes(-1, -2, stream)?,
@@ -154,6 +176,58 @@ pub fn grouped_matmul(
         stream,
     )?
     .reshape(&[selections, out_dim], stream)
+}
+
+/// Widen narrow weight fragments using the sorted FP32 gather reduction.
+/// Optional scales address one E4M3 output row and 32 input columns.
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+pub(super) fn grouped_mixed_f32(
+    inputs: &Array,
+    weights: &Array,
+    group_ids: &Array,
+    scales: Option<&Array>,
+    stream: &Stream,
+) -> Result<Array> {
+    use safemlx::fast::{CustomKernelConfig, MetalKernel};
+    use std::cell::RefCell;
+    thread_local! { static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) }; }
+    let rows = inputs.dim(0);
+    let outputs = weights.dim(2);
+    let ids = super::matrix::validate_projection_groups(group_ids, rows, weights.dim(0), stream)?;
+
+    let config = CustomKernelConfig::new()
+        .with_template_arg_bool("FP8", scales.is_some())
+        .with_template_arg_int("WIDTH", inputs.dim(1))
+        .with_template_arg_int("OUTPUTS", outputs)
+        .with_grid([
+            outputs
+                .checked_mul(4)
+                .ok_or_else(|| Exception::custom("grouped projection grid overflow"))?,
+            rows,
+            1,
+        ])
+        .with_thread_group([128, 1, 1])
+        .with_output_arg([rows, outputs], Dtype::Float32);
+    KERNEL.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = Some(MetalKernel::new(
+                "grouped_mixed_f32",
+                ["input", "weight", "ids", "scales"],
+                ["output"],
+                include_str!("grouped_mixed.metal"),
+                super::fp8::METAL_HEADER,
+                false,
+                false,
+            )?);
+        }
+        slot.as_ref()
+            .expect("grouped projection kernel initialized")
+            .apply_one_device(
+                [inputs, weights, &ids, scales.unwrap_or(inputs)],
+                &config,
+                stream,
+            )
+    })
 }
 
 /// Sorted rows shared by the projections of one grouped batch.

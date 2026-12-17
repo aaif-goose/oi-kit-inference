@@ -20,6 +20,7 @@ if (THREADS > 32) {
     for (uint group = 1; group < THREADS / 32; ++group) peak = max(peak, maxima[group]);
 }
 
+float inverse = -1.0f;
 float high = 0.0f, low = 0.0f;
 for (uint begin = 0; begin < groups; begin += GROUP_CAPACITY) {
     uint count = min(groups - begin, uint(GROUP_CAPACITY));
@@ -34,7 +35,9 @@ for (uint begin = 0; begin < groups; begin += GROUP_CAPACITY) {
     }
     if (THREADS == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
     else threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) {
+    if (ZERO_SINK && groups <= GROUP_CAPACITY && groups >= 32 && lane < 32)
+        inverse = certified_sink_inverse(masses, groups, ordered_exp_f32(-peak), lane);
+    if (lane == 0 && inverse < 0.0f) {
         for (uint slot = 0; slot < count; ++slot)
             add_softmax_mass(masses[slot], high, low);
     }
@@ -44,10 +47,11 @@ for (uint begin = 0; begin < groups; begin += GROUP_CAPACITY) {
     }
 }
 
-float inverse = 0.0f;
 if (lane == 0) {
-    if (ZERO_SINK) add_softmax_mass(ordered_exp_f32(-peak), high, low);
-    inverse = softmax_inverse(high, low);
+    if (inverse < 0.0f) {
+        if (ZERO_SINK) add_softmax_mass(ordered_exp_f32(-peak), high, low);
+        inverse = softmax_inverse(high, low);
+    }
     if (THREADS > 32) row_inverse = inverse;
 }
 if (THREADS == 32) {
