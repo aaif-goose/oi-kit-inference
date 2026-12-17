@@ -13,21 +13,29 @@ inline void normalize_attention_row(uint score_positions, uint tid, ScoreAt scor
     for (uint group = 1; group < THREADS / 32; ++group) peak = max(peak, group_maxima[group]);
 
     uint groups = (score_positions + 3) / 4;
-    for (uint group = tid; group < groups; group += THREADS) {
-        uint i = group * 4;
-        float4 exps = 0.0f;
-        for (uint j = 0; j < 4 && i + j < score_positions; ++j) {
-            exps[j] = vector_exp_f32(score_at(i + j) - peak);
-            probabilities[i + j] = exps[j];
-        }
-        masses[group] = softmax_mass(exps);
+    for (uint i = tid; i < groups * 4; i += THREADS) {
+        float x = i < score_positions ? vector_exp_f32(score_at(i) - peak) : 0.0f;
+        if (i < score_positions) probabilities[i] = x;
+        float y = simd_shuffle_down(x, 1);
+        float z = simd_shuffle_down(x, 2);
+        float w = simd_shuffle_down(x, 3);
+        if (i % 4 == 0) masses[i / 4] = softmax_mass(float4(x, y, z, w));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        float high = 0.0f, low = 0.0f;
-        for (uint group = 0; group < groups; ++group) add_softmax_mass(masses[group], high, low);
-        if (ZERO_SINK) add_softmax_mass(ordered_exp_f32(-peak), high, low);
-        *row_inverse = softmax_inverse(high, low);
+    if (tid < 32) {
+        float sink = ZERO_SINK ? ordered_exp_f32(-peak) : 0.0f;
+        float inverse = ZERO_SINK && groups >= 32 && groups <= 2048
+            ? certified_sink_inverse(masses, groups, sink, tid) : -1.0f;
+        if (tid == 0) {
+            if (inverse < 0.0f) {
+                float high = 0.0f, low = 0.0f;
+                for (uint group = 0; group < groups; ++group)
+                    add_softmax_mass(masses[group], high, low);
+                if (ZERO_SINK) add_softmax_mass(sink, high, low);
+                inverse = softmax_inverse(high, low);
+            }
+            *row_inverse = inverse;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < score_positions; i += THREADS) probabilities[i] *= *row_inverse;

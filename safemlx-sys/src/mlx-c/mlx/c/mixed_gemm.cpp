@@ -12,7 +12,9 @@ namespace {
 using namespace mlx::core;
 bool supported_geometry(size_t rows, int outputs, int width, const Stream& s) {
   return s.device.type == Device::gpu && rows > 1 && rows <= 2000 &&
-      outputs > 1 && outputs <= 65536 && width > 0 && width <= 8192 &&
+      outputs > 1 && outputs <= 262144 && width > 0 && width <= 32768 &&
+      // Bound signed element offsets for wide feed-forward and vocabulary matrices.
+      int64_t(outputs) * width < (int64_t{1} << 31) &&
       !metal::use_nax_matmul(float32);
 }
 // A distinct inference-only primitive prevents native Matmul transforms or
@@ -77,7 +79,6 @@ extern "C" int mlx_try_mixed_storage_gemm(
     if (s.device.type != Device::gpu || a.ndim() < 2 || w.ndim() != 2 ||
         a.dtype() != float32 || (w.dtype() != float16 && w.dtype() != bfloat16) ||
         w.shape(0) <= 1 || a.shape(-1) <= 0 ||
-        w.shape(0) > 65536 || a.shape(-1) > 8192 ||
         a.shape(-1) != w.shape(1) || !w.is_available() ||
         !w.flags().row_contiguous) {
       return 0;

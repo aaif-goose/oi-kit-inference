@@ -71,7 +71,12 @@ impl<B: NeuralBackend> BoundProjection<B> {
         match self {
             Self::Packed(operator) => operator.fixed_shape_replay_weight(input, context).cloned(),
             Self::Decoded(weight)
-                if weight.element_type() == input.element_type()
+                if (weight.element_type() == input.element_type()
+                    || (input.element_type() == Some(TensorElementType::F32)
+                        && matches!(
+                            weight.element_type(),
+                            Some(TensorElementType::Bf16 | TensorElementType::F16)
+                        )))
                     && B::Tensor::supports_fixed_shape_replay(context) =>
             {
                 Some(weight.clone())

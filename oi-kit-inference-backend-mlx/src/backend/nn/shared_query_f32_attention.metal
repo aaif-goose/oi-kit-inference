@@ -97,31 +97,33 @@ if (vector_dot || compact_dot) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-if (local == 0) {
-    float maximum = -INFINITY;
-    for (uint entry = 0; entry < ENTRIES; ++entry) {
-        float score = partials[entry * chunks];
+// One lane per entry. There are at most eight, so the four mass
+// chains each have at most two terms. Preserve their original fold.
+if (local < 32) {
+    float score = -INFINITY;
+    if (local < ENTRIES) {
+        score = partials[local * chunks];
         for (uint chunk = 1; chunk < chunks; ++chunk)
-            score += partials[entry * chunks + chunk];
-        probabilities[entry] = score * scale[0];
-        maximum = max(maximum, probabilities[entry]);
+            score += partials[local * chunks + chunk];
+        score *= scale[0];
     }
-    float4 mass = 0.0f;
-    for (uint entry = 0; entry < ENTRIES; ++entry) {
-        float probability = stable_exp_f32(probabilities[entry] - maximum);
-        probabilities[entry] = probability;
-        mass[entry % 4] += probability;
-    }
-    float inverse = ENTRIES < 4 ? metal::precise::divide(1.0f, (mass[0] + mass[1]) + mass[2])
-                                : bf16_softmax_inverse(mass[0], mass[1], mass[2], mass[3]);
-    for (uint entry = 0; entry < ENTRIES; ++entry)
-        probabilities[entry] *= inverse;
+    float maximum = simd_max(score);
+    float p = local < ENTRIES ? stable_exp_f32(score - maximum) : 0.0f;
+    float m = p + simd_shuffle_down(p, 4);
+    float a = simd_shuffle(m, 0), b = simd_shuffle(m, 1);
+    float c = simd_shuffle(m, 2), d = simd_shuffle(m, 3);
+    float inverse = ENTRIES < 4 ? metal::precise::divide(1.0f, (a + b) + c)
+                                : bf16_softmax_inverse(a, b, c, d);
+    if (local < ENTRIES) probabilities[local] = p * inverse;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-
-for (uint column = local; column < WIDTH; column += THREADS) {
-    float value = 0.0f;
-    for (uint entry = 0; entry < ENTRIES; ++entry)
-        value = fma(probabilities[entry], values[bank + size_t(entry) * WIDTH + column], value);
-    out[(size_t(position) * QUERIES + query) * WIDTH + column] = value;
+// Adjacent features share probabilities but have independent FMA chains.
+// The admitted widths are multiples of 128.
+for (uint column = local * 4; column < WIDTH; column += THREADS * 4) {
+    float4 value = 0.0f;
+    for (uint entry = 0; entry < ENTRIES; ++entry) {
+        float4 v = *reinterpret_cast<const device packed_float4*>(values + bank + size_t(entry) * WIDTH + column);
+        value = fma(float4(probabilities[entry]), v, value);
+    }
+    *reinterpret_cast<device packed_float4*>(out + (size_t(position) * QUERIES + query) * WIDTH + column) = value;
 }

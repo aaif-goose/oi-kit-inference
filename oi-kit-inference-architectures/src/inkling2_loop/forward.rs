@@ -1086,8 +1086,15 @@ fn mix_messages<B: NeuralBackend>(
             B::rms_norm_f32(value, None, epsilon, TensorElementType::F32, context)
         }
     };
-    let features =
-        B::Tensor::concatenate(&[normalize(&input)?, normalize(&message)?], -1, context)?;
+    let features = if arithmetic == DecoderArithmetic::Mixed && input.dim(2) == 1 {
+        // Keep the two RMS denominators independent while batching the
+        // input and message rows in their final controller feature order.
+        let width = input.dim(3);
+        let joined = B::Tensor::concatenate(&[input.clone(), message.clone()], -1, context)?;
+        normalize(&joined.reshape(&[-1, width], context)?)?.reshape(joined.shape(), context)?
+    } else {
+        B::Tensor::concatenate(&[normalize(&input)?, normalize(&message)?], -1, context)?
+    };
     let projection = if ordered {
         ProjectionArithmetic::OrderedF32
     } else {
@@ -1122,6 +1129,7 @@ fn mix_messages<B: NeuralBackend>(
     };
     let banks = controllers.len() as i32;
     let gated_rms = match arithmetic {
+        DecoderArithmetic::Mixed if input.dim(2) == 1 => Some(GatedRmsArithmetic::PairedF32),
         DecoderArithmetic::OrderedFloat32 if ordered => Some(GatedRmsArithmetic::OrderedF32),
         _ => None,
     };

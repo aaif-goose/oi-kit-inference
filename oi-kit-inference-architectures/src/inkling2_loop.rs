@@ -137,6 +137,8 @@ pub(crate) struct Text {
     #[serde(skip)]
     direct_nvfp4_experts: bool,
     #[serde(skip)]
+    direct_mxfp8_experts: bool,
+    #[serde(skip)]
     packed_vocabulary: BTreeMap<String, packed_vocabulary::PackedVocabularyMatrix>,
     #[serde(skip)]
     mlx: Option<std::sync::Arc<mlx::MlxPlan>>,
@@ -324,23 +326,41 @@ impl Config {
             .map_err(layout)?;
         let text = &mut self.text_config;
         text.arithmetic = DecoderArithmetic::from_gain(&gain.stored_dtype)?;
-        if text.mlx.is_some() {
+        if text.mlx.is_some() || text.arithmetic != DecoderArithmetic::Mixed {
             return Ok(());
         }
+        use oi_kit_inference_checkpoint::{LinearFormat, StoredDtype};
         for physical in 0..text.num_hidden_layers {
-            for projection in ["w13", "w2"] {
-                let weight = text.expert_projection_name(physical, projection);
-                if text.arithmetic == DecoderArithmetic::Mixed
-                    && catalog.metadata(&weight).map_err(layout)?.stored_dtype
-                        == oi_kit_inference_checkpoint::StoredDtype::U8
-                {
-                    text.packed_expert_projections
-                        .insert(weight, oi_kit_inference_checkpoint::LinearFormat::NvFp4);
-                }
-            }
+            let names =
+                ["w13", "w2"].map(|projection| text.expert_projection_name(physical, projection));
+            let dtype = |name: &str| {
+                catalog
+                    .metadata(name)
+                    .map(|meta| meta.stored_dtype.clone())
+                    .map_err(layout)
+            };
+            // Block-FP8 grouped execution needs both projections. Keep the
+            // dense decoder available for banks with unlike encodings.
+            let format = match (dtype(&names[0])?, dtype(&names[1])?) {
+                (StoredDtype::U8, StoredDtype::U8) => LinearFormat::NvFp4,
+                (StoredDtype::F8E4M3, StoredDtype::F8E4M3) => Self::MXFP8_EXPERT,
+                _ => continue,
+            };
+            text.packed_expert_projections
+                .extend(names.map(|name| (name, format)));
         }
         Ok(())
     }
+
+    const MXFP8_EXPERT: oi_kit_inference_checkpoint::LinearFormat =
+        oi_kit_inference_checkpoint::LinearFormat::E4M3BlockFp8(
+            oi_kit_inference_checkpoint::BlockFp8Format {
+                block_rows: 1,
+                block_columns: 32,
+                scale_encoding: oi_kit_inference_checkpoint::BlockFp8ScaleEncoding::FloatingPoint,
+            },
+        );
+
     pub(crate) fn select_expert_representation(
         &mut self,
         support: Option<&dyn oi_kit_inference_runtime::ReplicatedTextMechanismSupport>,
@@ -349,28 +369,32 @@ impl Config {
             lowering::WeightLoweringDescriptor, LinearFormat, SourceTensorEncoding, StoredDtype,
         };
         let text = &mut self.text_config;
-        let direct = text
-            .packed_expert_projections
-            .values()
-            .any(|format| *format == LinearFormat::NvFp4)
-            && support.is_some_and(|support| {
-                let prefers = |rows, columns: usize| {
-                    WeightLoweringDescriptor::new(
-                        SourceTensorEncoding::RecipeOutput(StoredDtype::U32),
-                        LinearFormat::NvFp4,
-                        vec![text.n_routed_experts, rows, columns / 8],
-                        vec![text.n_routed_experts, rows, columns],
-                        Some(2),
-                    )
-                    .is_ok_and(|bank| support.prefers_original_encoding(&bank))
-                };
-                text.intermediate_size
-                    .checked_mul(2)
-                    .is_some_and(|rows| prefers(rows, text.hidden_size))
-                    && prefers(text.hidden_size, text.intermediate_size)
-            });
-        let changed = direct != text.direct_nvfp4_experts;
-        text.direct_nvfp4_experts = direct;
+        let direct = |format, dtype: StoredDtype, packing| {
+            text.packed_expert_projections
+                .values()
+                .any(|candidate| *candidate == format)
+                && support.is_some_and(|support| {
+                    let prefers = |rows, columns: usize| {
+                        WeightLoweringDescriptor::new(
+                            SourceTensorEncoding::RecipeOutput(dtype.clone()),
+                            format,
+                            vec![text.n_routed_experts, rows, columns / packing],
+                            vec![text.n_routed_experts, rows, columns],
+                            Some(2),
+                        )
+                        .is_ok_and(|bank| support.prefers_original_encoding(&bank))
+                    };
+                    text.intermediate_size
+                        .checked_mul(2)
+                        .is_some_and(|rows| prefers(rows, text.hidden_size))
+                        && prefers(text.hidden_size, text.intermediate_size)
+                })
+        };
+        let nvfp4 = direct(LinearFormat::NvFp4, StoredDtype::U32, 8);
+        let mxfp8 = direct(Self::MXFP8_EXPERT, StoredDtype::F8E4M3, 1);
+        let changed = nvfp4 != text.direct_nvfp4_experts || mxfp8 != text.direct_mxfp8_experts;
+        text.direct_nvfp4_experts = nvfp4;
+        text.direct_mxfp8_experts = mxfp8;
         changed
     }
 

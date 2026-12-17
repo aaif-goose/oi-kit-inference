@@ -68,7 +68,7 @@ pub fn mixed_storage_gemm_workspace(
 /// Returns `None` without evaluation for unsupported device, dtype, shape or
 /// weight layout. Requires settled row-contiguous rank-two weights and F32
 /// activations of rank >= 2 (which may be lazy or strided), at
-/// `2 <= M <= 2000`, `2 <= N <= 65536`, `1 <= K <= 8192`, and the vendored
+/// `2 <= M <= 2000`, `2 <= N <= 262144`, `1 <= K <= 32768`, `N × K < 2^31`, and the vendored
 /// Metal JIT build. All devices using native SIMD GEMM are eligible; devices
 /// selecting NAX/TF32 return `None` because that loader is not implemented.
 /// NAX-capable hardware can use this operation when native FP32 dispatch uses

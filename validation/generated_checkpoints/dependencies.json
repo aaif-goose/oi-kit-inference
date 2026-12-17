@@ -203,7 +203,43 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/layers.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-nn/src/arithmetic.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/tensor.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/normalization.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_f32_rms_multi.metal",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/gated_arithmetic.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/nvfp4.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-backend-mlx/src/backend/nn/nvfp4/",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/shared_query_f32_attention.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/mixed_projection.rs",
       "all": true
     },
     {
@@ -216,6 +252,18 @@
     },
     {
       "prefix": "oi-kit-inference-backend-mlx/src/backend/nn/matrix/",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/fp8.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/grouping.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/grouped_mixed.metal",
       "all": true
     },
     {
@@ -259,11 +307,31 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_f32_attention_row.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_f32_decode_values.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_f32_softmax.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_f32_softmax_guard.metal",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_f32.rs",
       "all": true
     },
     {
       "path": "oi-kit-inference-backend-mlx/src/backend/runtime/cache/kv/attention.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/composition/mlx/replicated_text/capability.rs",
       "all": true
     },
     {
@@ -1399,6 +1467,10 @@
       "tags": [
         "qwen4-exp-checkpoint"
       ]
+    },
+    {
+      "path": "oi-kit-inference-checkpoint/src/mxfp8.rs",
+      "all": true
     },
     {
       "path": "oi-kit-inference-checkpoint/src/expert/projection.rs",

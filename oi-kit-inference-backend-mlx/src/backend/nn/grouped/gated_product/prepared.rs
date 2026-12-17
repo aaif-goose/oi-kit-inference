@@ -13,6 +13,7 @@ pub(super) enum SlotEncoding {
     Integer([GgmlType; 2]),
     Bfloat16,
     NvFp4(LinearRowLayout),
+    NvFp4F32(LinearRowLayout),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,6 +63,8 @@ impl PreparedDecode {
                 "gguf_gated_dot_activations",
                 "bf16_dense_tile",
                 "bf16_nvfp4_tile",
+                "nvfp4_grouped_f32",
+                "ordered_softcapped_silu",
                 "bf16_softcapped_silu",
             ];
             *self = ReplayGraph::record(bindings, &[&output], stream, KERNELS, &[])?.map_or(
@@ -170,7 +173,7 @@ impl PackedGatedProductGroups {
         let Some((gate_cap, up_cap)) = gated_arithmetic::bf16_lookup_softcaps(policy) else {
             return Ok(None);
         };
-        if hidden.dtype() != Dtype::Bfloat16
+        if !matches!(hidden.dtype(), Dtype::Bfloat16 | Dtype::Float32)
             || self.gate_up_iquant.is_some()
             || self.down_iquant.is_some()
             || self.hidden_dim % 32 != 0
@@ -180,7 +183,8 @@ impl PackedGatedProductGroups {
         }
         let (encoding, gate, down) = match (self.gate_up_affine, self.down_affine) {
             (None, None)
-                if gate_weights.dtype() == Dtype::Bfloat16
+                if hidden.dtype() == Dtype::Bfloat16
+                    && gate_weights.dtype() == Dtype::Bfloat16
                     && down_weights.dtype() == Dtype::Bfloat16
                     && gate_weights.shape() == gate_shape
                     && down_weights.shape() == down_shape
@@ -204,6 +208,76 @@ impl PackedGatedProductGroups {
                 };
                 let [gate_decoder, down_decoder] = &mut self.nvfp4;
                 let layout = self.gate_up_row_layout;
+                if hidden.dtype() == Dtype::Float32 {
+                    use super::super::super::nvfp4;
+                    if !gate_decoder.supports_f32_slots(
+                        gate_weights,
+                        gate_scales,
+                        gate_global,
+                        gate_shape,
+                        layout,
+                    )? || !down_decoder.supports_f32_slots(
+                        down_weights,
+                        down_scales,
+                        down_global,
+                        down_shape,
+                        LinearRowLayout::Contiguous,
+                    )? {
+                        return Ok(None);
+                    }
+                    let groups = matrix::validate_projection_groups(
+                        &indices.reshape(&[slots], stream)?,
+                        slots,
+                        self.group_count,
+                        stream,
+                    )?;
+                    let bindings = [
+                        hidden,
+                        &groups,
+                        coefficients,
+                        gate_weights,
+                        down_weights,
+                        gate_scales,
+                        gate_global,
+                        down_scales,
+                        down_global,
+                    ];
+                    return self.prepared_decode[0].run(
+                        &bindings,
+                        SlotEncoding::NvFp4F32(layout),
+                        policy,
+                        coefficients,
+                        stream,
+                        || {
+                            let gate_up = nvfp4::grouped_f32(
+                                hidden,
+                                gate_weights,
+                                gate_scales,
+                                gate_global,
+                                &groups,
+                                gate_shape[1] / layout.partitions() as i32,
+                                stream,
+                            )?;
+                            let width = down_shape[2];
+                            let activated = gated_arithmetic::softcapped_silu(
+                                &gate_up.try_index_device((.., ..width), stream)?,
+                                &gate_up.try_index_device((.., width..), stream)?,
+                                policy,
+                                stream,
+                            )?
+                            .ok_or_else(|| Exception::custom("invalid FP32 slot activation"))?;
+                            nvfp4::grouped_f32(
+                                &activated,
+                                down_weights,
+                                down_scales,
+                                down_global,
+                                &groups,
+                                down_shape[1],
+                                stream,
+                            )
+                        },
+                    );
+                }
                 let gate = gate_decoder.slot_tile(
                     gate_weights,
                     gate_scales,

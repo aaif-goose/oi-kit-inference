@@ -74,6 +74,8 @@ pub enum ExpertProjectionEncoding {
 enum ProjectionOutput {
     Matrix,
     Words,
+    Fp8Weights,
+    Fp8Scales,
     BlockScales,
     GlobalScales(usize),
 }
@@ -300,6 +302,21 @@ impl ExpertProjection {
         }))
     }
 
+    /// Exposes canonical E4M3FN bytes and exact FP32 powers of two per 32 columns.
+    pub fn packed_mxfp8_members(self) -> Result<[Self; 2], StoreError> {
+        if !matches!(self.encoding, ExpertProjectionEncoding::MxFp8 { .. }) {
+            return Err(StoreError::InvalidPreparation(
+                "invalid MXFP8 expert declaration".into(),
+            ));
+        }
+        Ok(
+            [ProjectionOutput::Fp8Weights, ProjectionOutput::Fp8Scales].map(|output| Self {
+                output,
+                ..self.clone()
+            }),
+        )
+    }
+
     fn output_metadata(&self, key: &str, dtype: ExpertProjectionDtype) -> TensorMetadata {
         let logical = vec![self.experts, self.rows, self.columns];
         let (shape, stored_dtype, element_bytes) = match self.output {
@@ -307,6 +324,12 @@ impl ExpertProjection {
                 ExpertProjectionDtype::Bf16 => (logical.clone(), StoredDtype::BF16, 2),
                 ExpertProjectionDtype::F32 => (logical.clone(), StoredDtype::F32, 4),
             },
+            ProjectionOutput::Fp8Weights => (logical.clone(), StoredDtype::F8E4M3, 1),
+            ProjectionOutput::Fp8Scales => (
+                vec![self.experts, self.rows, self.columns / 32],
+                StoredDtype::F32,
+                4,
+            ),
             ProjectionOutput::Words => (
                 vec![self.experts, self.rows, self.columns / 8],
                 StoredDtype::U32,
@@ -403,10 +426,23 @@ impl ExpertProjection {
                     Some(factor.to_le_bytes().repeat(parts))
                 }
                 ProjectionOutput::Matrix => None,
+                _ => return Err(invalid("unexpected NVFP4 output")),
             };
             if let Some(data) = data {
                 return Ok((data, proof));
             }
+        }
+        if let (ExpertProjectionEncoding::MxFp8 { scale }, ProjectionOutput::Fp8Scales) =
+            (&self.encoding, self.output)
+        {
+            let lease = read(scale, axis())?;
+            let mut data = Vec::with_capacity(required / 32);
+            for &byte in encoded(&lease)? {
+                let value = crate::mxfp8::decode_scale(byte)
+                    .ok_or_else(|| invalid("nonfinite MXFP8 scale"))?;
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            return Ok((data, proof));
         }
         let weight = read(&self.weight, axis())?;
 
@@ -482,6 +518,14 @@ impl ExpertProjection {
                 let scales = encoded(&scale)?;
                 let format =
                     MxFp8MatrixFormat::new(rows, columns).map_err(|e| invalid(&e.to_string()))?;
+                if matches!(self.output, ProjectionOutput::Fp8Weights) {
+                    // Validate every scaled value, including overflow, without
+                    // allocating a decoded bank. Row ordering applies to the bytes.
+                    format
+                        .decode_rows_as(weights, scales, decode_rows, required, |_| ())
+                        .map_err(|e| invalid(&e.to_string()))?;
+                    return Ok((into_encoded(weight)?, proof));
+                }
                 match dtype {
                     ExpertProjectionDtype::F32 => format
                         .decode_rows_as(weights, scales, decode_rows, required, f32::to_le_bytes)
@@ -796,7 +840,8 @@ impl ArtifactCatalog for ExpertSourceProjection {
     fn source_provenance(&self, key: &str) -> Result<TensorSourceProvenance, StoreError> {
         let projection = self.projection(key)?;
         let physical = match (&projection.encoding, projection.output) {
-            (ExpertProjectionEncoding::NvFp4Amax { scale, .. }, ProjectionOutput::BlockScales) => {
+            (ExpertProjectionEncoding::MxFp8 { scale }, ProjectionOutput::Fp8Scales)
+            | (ExpertProjectionEncoding::NvFp4Amax { scale, .. }, ProjectionOutput::BlockScales) => {
                 scale
             }
             (

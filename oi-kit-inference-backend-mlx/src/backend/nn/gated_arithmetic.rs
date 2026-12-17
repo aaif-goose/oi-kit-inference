@@ -78,7 +78,7 @@ pub(super) fn sigmoid_weighted_stream_mean(
     })
 }
 
-/// Caps supported by the BF16 Metal lookup kernel and its bounded batch sizing.
+/// Caps for the divided SiLU policy shared by FP32 and the BF16 lookup path.
 pub(super) fn bf16_lookup_softcaps(
     policy: oi_kit_inference_nn::GatedProductPolicy,
 ) -> Option<(f32, f32)> {
@@ -87,10 +87,10 @@ pub(super) fn bf16_lookup_softcaps(
         .then_some((gate, up))
 }
 
-/// Each BF16 projection has a finite input domain. Retain the two FP32
-/// factors for each bit pattern so routed batches consume only device arrays.
+/// Evaluate FP32 projections directly on device. For the finite BF16 domain,
+/// retain the two FP32 factors for each input bit pattern.
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
-pub(crate) fn bf16_softcapped_silu(
+pub(crate) fn softcapped_silu(
     gate: &Array,
     up: &Array,
     policy: oi_kit_inference_nn::GatedProductPolicy,
@@ -99,6 +99,9 @@ pub(crate) fn bf16_softcapped_silu(
     let Some((gate_cap, up_cap)) = bf16_lookup_softcaps(policy) else {
         return Ok(None);
     };
+    if gate.dtype() == Dtype::Float32 {
+        return f32_softcapped_silu(gate, up, gate_cap, up_cap, true, stream);
+    }
     if gate.dtype() != Dtype::Bfloat16
         || up.dtype() != Dtype::Bfloat16
         || gate.ndim() != 2
@@ -198,6 +201,17 @@ pub(crate) fn ordered_softcapped_silu(
     up_cap: f32,
     stream: &Stream,
 ) -> Result<Option<Array>, Exception> {
+    f32_softcapped_silu(gate, up, gate_cap, up_cap, false, stream)
+}
+
+fn f32_softcapped_silu(
+    gate: &Array,
+    up: &Array,
+    gate_cap: f32,
+    up_cap: f32,
+    divided: bool,
+    stream: &Stream,
+) -> Result<Option<Array>, Exception> {
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     {
         use std::cell::RefCell;
@@ -218,6 +232,7 @@ pub(crate) fn ordered_softcapped_silu(
             .map_err(|_| Exception::custom("ordered expert activation size overflows"))?;
         let caps = Array::from_slice(&[gate_cap, up_cap, gate_cap.recip(), up_cap.recip()], &[4]);
         let config = CustomKernelConfig::new()
+            .with_template_arg_bool("DIVIDED", divided)
             .with_grid([size, 1, 1])
             .with_thread_group([256, 1, 1])
             .with_output_arg(gate.shape(), Dtype::Float32);
@@ -233,10 +248,23 @@ pub(crate) fn ordered_softcapped_silu(
                     uint column = i % uint(gate_shape[1]);
                     float g = gate[row * gate_strides[0] + column * gate_strides[1]];
                     float u = up[row * up_strides[0] + column * up_strides[1]];
-                    out[i] = ordered_softcapped_product_f32(g, u,
-                        float4(caps[0], caps[1], caps[2], caps[3]));
+                    if constexpr (DIVIDED) {
+                        // The ordinary SiLU policy divides before tanh and
+                        // takes the stable sigmoid of the uncapped gate.
+                        float cg = ordered_tanh_f32(metal::precise::divide(g, caps[0])) * caps[0];
+                        float cu = ordered_tanh_f32(metal::precise::divide(u, caps[1])) * caps[1];
+                        float prob = metal::precise::divide(1.0f, 1.0f + stable_exp_f32(-g));
+                        out[i] = (cg * prob) * cu;
+                    } else {
+                        out[i] = ordered_softcapped_product_f32(g, u,
+                            float4(caps[0], caps[1], caps[2], caps[3]));
+                    }
                     "#,
-                    ordered_softcap_header(),
+                    [
+                        super::arithmetic::metal_arithmetic_header(),
+                        &ordered_softcap_header(),
+                    ]
+                    .concat(),
                     false,
                     false,
                 )?);
@@ -255,7 +283,7 @@ pub(crate) fn ordered_softcapped_silu(
     }
     #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
     {
-        let _ = (gate, up, gate_cap, up_cap, stream);
+        let _ = (gate, up, gate_cap, up_cap, divided, stream);
         Ok(None)
     }
 }
