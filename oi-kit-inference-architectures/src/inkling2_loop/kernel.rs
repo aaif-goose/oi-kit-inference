@@ -301,7 +301,7 @@ impl<T: Tensor> TextKernel<T> {
             .transpose()?
             .unwrap_or_default();
         let mut projection_rows = std::collections::BTreeSet::new();
-        if text.arithmetic == super::DecoderArithmetic::Bfloat16 {
+        if text.arithmetic == super::DecoderArithmetic::Mixed {
             for block in 0..text.num_hidden_layers {
                 for suffix in super::attention::ROW_PROJECTIONS {
                     let name = format!("model.llm.layers.{block}.{suffix}");
@@ -786,7 +786,7 @@ impl<T: Tensor> TextKernel<T> {
             .as_ref()
             .ok_or_else(|| Error::backend("Inkling 2 rank does not own token embedding"))?
             .get("model.llm.embed_norm.weight")?;
-        let dtype = self.text.arithmetic.activation();
+        let dtype = oi_kit_inference_nn::TensorElementType::F32;
         let embedded = embedded.cast_float(dtype, context)?;
         super::forward::norm::<B>(&embedded, gain, self.text.rms_norm_eps, dtype, context)
     }
@@ -928,7 +928,7 @@ impl<T: Tensor> TextKernel<T> {
                     |hidden| {
                         let rows = hidden.reshape(&[-1, hidden.dim(2)], context)?;
                         let routes = if cached_decode
-                            && self.text.arithmetic == super::DecoderArithmetic::Bfloat16
+                            && self.text.arithmetic == super::DecoderArithmetic::Mixed
                             && rows.dim(0) > 1
                         {
                             router.select_independent_rows(&rows, context)?
@@ -944,20 +944,6 @@ impl<T: Tensor> TextKernel<T> {
                             transient = self.build_expert_bank::<B>(step.physical, context)?;
                             &mut transient
                         };
-                        let rows =
-                            if self
-                                .text
-                                .expert_linear_format(self.layout, step.physical, "w13")?
-                                == oi_kit_inference_checkpoint::LinearFormat::Dense
-                                && self.text.uses_q8_input(
-                                    self.layout,
-                                    &self.text.expert_projection_name(step.physical, "w13"),
-                                )?
-                            {
-                                oi_kit_inference_nn::arithmetic::gguf_q8_dot_input(&rows, context)?
-                            } else {
-                                rows
-                            };
                         let dtype = hidden
                             .element_type()
                             .ok_or_else(|| Error::backend("expert activation dtype unavailable"))?;

@@ -194,15 +194,6 @@ impl PreparedDecoder {
     }
 }
 
-impl super::DecoderArithmetic {
-    fn expert_dtype(self) -> ExpertProjectionDtype {
-        match self {
-            Self::Bfloat16 => ExpertProjectionDtype::Bf16,
-            Self::OrderedFloat32 => ExpertProjectionDtype::F32,
-        }
-    }
-}
-
 impl Text {
     pub(super) fn admit_expert_projection(
         &self,
@@ -325,18 +316,12 @@ impl Text {
             )
         };
         let dimension = |size| i32::try_from(size).map_err(Error::from);
-        let mut policy = match self.arithmetic {
-            super::DecoderArithmetic::Bfloat16 => GatedProductPolicy::softcapped_silu,
+        let policy = match self.arithmetic {
+            super::DecoderArithmetic::Mixed => GatedProductPolicy::softcapped_silu,
             super::DecoderArithmetic::OrderedFloat32 => {
                 GatedProductPolicy::softcapped_silu_ordered_f32
             }
         }(self.mlp_gate_softcap, self.mlp_up_softcap)?;
-        if self.expert_linear_format(layout, physical, "w2")?
-            == oi_kit_inference_checkpoint::LinearFormat::Dense
-            && self.uses_q8_input(layout, &self.expert_projection_name(physical, "w2"))?
-        {
-            policy = policy.with_gguf_q8_down_input()?;
-        }
         GroupedGatedProductSpec::new(
             dimension(self.n_routed_experts)?,
             dimension(self.hidden_size)?,
@@ -385,7 +370,7 @@ impl Text {
         )?
         .with_weight_policy(1e-20, self.route_scale)?
         .with_order(match self.arithmetic {
-            super::DecoderArithmetic::Bfloat16 => GroupSelectionOrder::Partition,
+            super::DecoderArithmetic::Mixed => GroupSelectionOrder::Partition,
             super::DecoderArithmetic::OrderedFloat32 => GroupSelectionOrder::Ranked,
         });
         let parameter =
@@ -566,7 +551,7 @@ impl Text {
             }
         }
         Ok(Arc::new(
-            ExpertSourceProjection::new(catalog, outputs, self.arithmetic.expert_dtype())
+            ExpertSourceProjection::new(catalog, outputs, ExpertProjectionDtype::F32)
                 .map_err(Error::from)?,
         ))
     }

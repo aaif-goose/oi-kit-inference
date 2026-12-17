@@ -206,7 +206,7 @@ impl AudioPolicy {
             ));
         }
         let config = Self {
-            input_precision: super::config::MediaInputPrecision::Parameter,
+            input_precision: super::config::MediaInputPrecision::Preserve,
             hidden_sizes: source.hidden_sizes,
             depths: source.depths,
             patch_sizes: source.patch_sizes,

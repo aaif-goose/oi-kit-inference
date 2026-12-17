@@ -413,12 +413,8 @@ pub fn model_args_from_gguf_catalog(
         num_key_value_heads,
         max_position_embeddings: gguf_i32(metadata, &key("context_length"))?,
         rope_theta,
-        // llama_ftype MOSTLY_Q4_K_M. Individual matrix encodings are checked at binding.
-        packed_activation_dots: architecture == "llama"
-            && matches!(
-                metadata.get("general.file_type"),
-                Some(MetadataValue::Uint32(15))
-            ),
+        // A GGUF file type describes weight storage, not activation precision.
+        packed_activation_dots: false,
         rotary_arithmetic: if matches!(
             crate::rotary::normalize_algorithm(rope_scaling.as_ref()),
             Ok(oi_kit_inference_nn::RotaryAlgorithm::Default

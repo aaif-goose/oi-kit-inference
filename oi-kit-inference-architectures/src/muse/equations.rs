@@ -28,7 +28,7 @@ pub enum RmsNormEquation {
     /// Normalize first, then multiply by the checkpoint's effective scale.
     OutputScaled(WeightConvention),
     /// Normalize and apply the effective gain in FP32, then round once.
-    /// Centered gains are formed in the stored parameter dtype first.
+    /// Widen the stored offset before forming a centered gain.
     OutputScaledFp32(WeightConvention),
     /// Scale in FP32, round to the input dtype, then normalize in FP32.
     InputScaled(WeightConvention),
@@ -136,15 +136,7 @@ impl<B: NeuralBackend> LearnedRmsNorm<B> {
                     .as_ref()
                     .cast_float(TensorElementType::F32, context)?;
                 let scale = if gain == RmsGain::Centered {
-                    let centered =
-                        weight.add(&B::Tensor::full_f32(1.0, weight.shape(), context)?, context)?;
-                    match self.equation {
-                        RmsNormEquation::OutputScaledComputeFp32(_)
-                        | RmsNormEquation::InputScaledFp32(_) => centered,
-                        _ => centered
-                            .cast_float(weight_type, context)?
-                            .cast_float(TensorElementType::F32, context)?,
-                    }
+                    weight.add(&B::Tensor::full_f32(1.0, weight.shape(), context)?, context)?
                 } else {
                     weight
                 };

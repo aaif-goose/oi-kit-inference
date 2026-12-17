@@ -20,9 +20,30 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
             .attention
             .window()
             .map(|window| window.get() as i32 - 1);
-        let mask = if forward.mask.is_some() || hidden.dim(1) <= 1 {
+        // The last sliding publisher retains one more key for drafting.
+        // On single-token decode the target still attends to at most w keys.
+        let mask_single = window.is_some_and(|past| forward.position_offset > past);
+        let mask = if forward.mask.is_some() || (hidden.dim(1) <= 1 && !mask_single) {
             None
-        } else if forward.image_spans.is_empty() {
+        } else if !forward.image_spans.is_empty()
+            && self
+                .args
+                .vision
+                .as_ref()
+                .is_some_and(|vision| vision.is_unified())
+        {
+            // Unified overlays each complete vision block on both causal
+            // masks, including earlier block tokens outside a local window.
+            Some(
+                oi_kit_inference_nn::attention_mask::causal_mask_with_unrestricted_spans(
+                    hidden.dim(1),
+                    forward.position_offset,
+                    window,
+                    &forward.image_spans,
+                    context,
+                )?,
+            )
+        } else if forward.image_spans.is_empty() || window.is_none() {
             Some(B::causal_mask(
                 hidden.dim(1),
                 forward.position_offset,

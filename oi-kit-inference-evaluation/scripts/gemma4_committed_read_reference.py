@@ -38,14 +38,16 @@ def rms(x, eps):
     return [v * scale for v in x]
 
 
-def rotate(x, pos):
+def rotate(x, pos, full):
     half = len(x) // 2
-    angles = [pos / 10000 ** (i / half) for i in range(half)]
+    base = 1_000_000 if full else 10_000
+    pairs = half // 4 if full else half
+    angles = [pos / base ** (i / half) if i < pairs else 0 for i in range(half)]
     return ([a * math.cos(t) - b * math.sin(t) for a, b, t in zip(x, x[half:], angles)]
             + [a * math.sin(t) + b * math.cos(t) for a, b, t in zip(x, x[half:], angles)])
 
 
-def block(weights, layer, hidden, history, pos, publish):
+def block(weights, layer, hidden, history, pos, publish, *, draft=False):
     root = f"layers.{layer}."
     attn = root + "self_attn."
     x = weights.norm(root + "input_layernorm", hidden)
@@ -55,11 +57,13 @@ def block(weights, layer, hidden, history, pos, publish):
         return [flat[i:i + 8] for i in range(0, len(flat), 8)]
 
     def rotated(projection):
-        return [rotate(weights.norm(attn + projection + "_norm", h), pos) for h in heads(projection)]
+        return [rotate(weights.norm(attn + projection + "_norm", h), pos, layer % 2) for h in heads(projection)]
 
     if publish:
-        history.append((rotated("k"), [rms(h, 1e-6) for h in heads("v")]))
-    visible = [kv for index, kv in enumerate(history) if layer % 2 or abs(index - pos) < 5]
+        history.append((rotated("k"), [rms(h, 1e-5) for h in heads("v")]))
+    # The target window counts the current key. An assistant query uses
+    # the last committed key and up to five preceding keys.
+    visible = history if layer % 2 else history[-6 if draft else -5:]
     channels = []
     for head, q in enumerate(rotated("q")):
         scores = [dot(q, k[head // 2]) for k, _ in visible]
@@ -73,7 +77,7 @@ def block(weights, layer, hidden, history, pos, publish):
     x = weights.norm(root + "pre_feedforward_layernorm", hidden)
     gate = weights.linear(root + "mlp.gate_proj", x)
     up = weights.linear(root + "mlp.up_proj", x)
-    units = [a * 0.5 * (1 + math.erf(a / math.sqrt(2))) * b for a, b in zip(gate, up)]
+    units = [a * 0.5 * (1 + math.tanh(math.sqrt(2 / math.pi) * (a + 0.044715 * a**3))) * b for a, b in zip(gate, up)]
     write = weights.norm(root + "post_feedforward_layernorm", weights.linear(root + "mlp.down_proj", units))
     scalar, = weights.tensors[root + "layer_scalar"]
     return [(a + b) * scalar for a, b in zip(hidden, write)]
@@ -95,13 +99,14 @@ def replay(target, inputs):
 
 def proposal(target, draft, inputs, predecessors, zero_sliding_values=False):
     history, hidden = replay(target, inputs)
+    hidden = target.norm("norm", hidden)
     if zero_sliding_values:
         history[0] = [(k, [[0.] * len(h) for h in values]) for k, values in history[0]]
     rows = []
-    for depth, token in enumerate(predecessors):
+    for token in predecessors:
         x = draft.linear("pre_projection", embedding(target, token) + hidden)
         for layer in range(2):
-            x = block(draft, layer, x, history[layer], len(inputs) - 1 + depth, False)
+            x = block(draft, layer, x, history[layer], len(inputs), False, draft=True)
         x = draft.norm("norm", x)
         rows.append(draft.linear("lm_head", x))
         hidden = draft.linear("post_projection", x)

@@ -235,7 +235,7 @@ impl Text {
                 "Inkling 2 embedding geometry differs from the checkpoint",
             ));
         }
-        let activation_dtype = self.arithmetic.activation();
+        let activation_dtype = TensorElementType::F32;
         if embedded.element_type() != Some(activation_dtype) {
             return Err(Error::backend(format!(
                 "Inkling 2 embedding dtype {:?} differs from the selected {activation_dtype:?} activation policy",
@@ -287,7 +287,7 @@ impl Text {
             TensorSelection::Indices { axis: 0, indices },
         )?
         .reshape(&[batch, rows, width], context)?;
-        let dtype = self.arithmetic.activation();
+        let dtype = TensorElementType::F32;
         let input = input.cast_float(dtype, context)?;
         let gain = bind("model.llm.embed_norm.weight", TensorSelection::Full)?;
         norm::<B>(&input, &gain, self.rms_norm_eps, dtype, context)
@@ -319,12 +319,7 @@ impl Text {
         Ok(DecoderReadout {
             query: bind("model.llm.attn_res.output_query", TensorSelection::Full)?,
             norm: bind("model.llm.norm.weight", TensorSelection::Full)?,
-            projection: BoundProjection::bind(
-                bind(name, selection)?,
-                packed,
-                self.uses_q8_input(layout, name)?,
-                context,
-            )?,
+            projection: BoundProjection::bind(bind(name, selection)?, packed, context)?,
             vocabulary,
             softcap: self.final_logit_softcapping,
         })
@@ -613,7 +608,7 @@ impl<T: Tensor> DecoderChunk<T> {
                 _ => return false,
             };
             let arithmetic = match self.arithmetic {
-                DecoderArithmetic::Bfloat16 => {
+                DecoderArithmetic::Mixed => {
                     oi_kit_inference_nn::arithmetic::RowMixArithmetic::SharedQuery
                 }
                 DecoderArithmetic::OrderedFloat32 => {
@@ -641,13 +636,7 @@ impl<T: Tensor> DecoderChunk<T> {
                         ));
                     }
                     Ok((
-                        read_residuals(
-                            queries,
-                            values,
-                            self.activation_dtype,
-                            self.arithmetic,
-                            context,
-                        )?,
+                        read_residuals(queries, values, self.arithmetic, context)?,
                         controllers,
                     ))
                 })
@@ -662,13 +651,7 @@ impl<T: Tensor> DecoderChunk<T> {
                         self.arithmetic,
                         context,
                     )?;
-                    read_residuals(
-                        query,
-                        &values,
-                        self.activation_dtype,
-                        self.arithmetic,
-                        context,
-                    )
+                    read_residuals(query, &values, self.arithmetic, context)
                 })
                 .transpose()?;
             let inputs = match &attention_input {
@@ -821,13 +804,7 @@ impl<T: Tensor> DecoderChunk<T> {
             let values =
                 residual_values::<B>(&frame.completed, &residual, self.arithmetic, context)?;
             let input = message_at(
-                &read_residuals(
-                    &weights.mlp_query,
-                    &values,
-                    self.activation_dtype,
-                    self.arithmetic,
-                    context,
-                )?,
+                &read_residuals(&weights.mlp_query, &values, self.arithmetic, context)?,
                 0,
                 context,
             )?;
@@ -916,13 +893,7 @@ impl<T: Tensor> DecoderChunk<T> {
         let values =
             residual_values::<B>(&frame.completed, &frame.hidden, self.arithmetic, context)?;
         let input = message_at(
-            &read_residuals(
-                output_query,
-                &values,
-                self.activation_dtype,
-                self.arithmetic,
-                context,
-            )?,
+            &read_residuals(output_query, &values, self.arithmetic, context)?,
             0,
             context,
         )?;
@@ -1044,7 +1015,6 @@ fn stack_residuals<T: Tensor>(
 fn read_residuals<T: Tensor>(
     queries: &T,
     values: &T,
-    activation_dtype: TensorElementType,
     arithmetic: DecoderArithmetic,
     context: &T::Context,
 ) -> Result<T, Error> {
@@ -1057,7 +1027,7 @@ fn read_residuals<T: Tensor>(
     if arithmetic == DecoderArithmetic::OrderedFloat32 {
         return T::ordered_f32_row_mix(
             values,
-            queries,
+            &queries.cast_float(TensorElementType::F32, context)?,
             query_count,
             (width as f32).sqrt().recip(),
             context,
@@ -1067,13 +1037,7 @@ fn read_residuals<T: Tensor>(
         .cast_float(TensorElementType::F32, context)?
         .reshape(&[1, 1, query_count, width], context)?;
     let scale = (width as f32).sqrt().recip();
-    if activation_dtype == TensorElementType::Bf16 {
-        return T::shared_query_f32_attention(&queries, values, scale, context);
-    }
-    let scores = T::matmul(&queries, &values.swap_axes(2, 3, context)?, context)?
-        .multiply_scalar(scale, context)?;
-    let probabilities = scores.softmax_axis(-1, true, context)?;
-    T::matmul(&probabilities, values, context)
+    T::shared_query_f32_attention(&queries, values, scale, context)
 }
 
 fn message_at<T: Tensor>(stack: &T, index: i32, context: &T::Context) -> Result<T, Error> {
@@ -1108,21 +1072,18 @@ fn mix_messages<B: NeuralBackend>(
     use oi_kit_inference_nn::arithmetic::{
         project_banks, GatedRmsArithmetic, ProjectionArithmetic,
     };
-    let output_dtype = arithmetic.activation();
-    let input =
-        B::Tensor::stack(inputs, 0, context)?.cast_float(TensorElementType::F32, context)?;
-    let message =
-        B::Tensor::stack(messages, 0, context)?.cast_float(TensorElementType::F32, context)?;
+    let output_dtype = TensorElementType::F32;
+    let input = B::Tensor::stack(inputs, 0, context)?;
+    let message = B::Tensor::stack(messages, 0, context)?;
     let [down_dtype, forget_dtype, gain_dtype] = controllers[0].precision();
-    let dtype =
-        down_dtype.ok_or_else(|| Error::backend("Inkling 2 controller precision is absent"))?;
+
     let ordered = arithmetic == DecoderArithmetic::OrderedFloat32
         && [down_dtype, forget_dtype, gain_dtype] == [Some(TensorElementType::F32); 3];
     let normalize = |value: &B::Tensor| {
         if ordered {
             B::ordered_f32_unit_rms(value, epsilon, context)
         } else {
-            B::rms_norm_f32(value, None, epsilon, dtype, context)
+            B::rms_norm_f32(value, None, epsilon, TensorElementType::F32, context)
         }
     };
     let features =
@@ -1140,7 +1101,7 @@ fn mix_messages<B: NeuralBackend>(
         .chain(controllers.iter().map(|c| &c.gain))
         .collect::<Vec<_>>();
     // A verifier block uses the same gate reduction as one cached position.
-    let gates = if arithmetic == DecoderArithmetic::Bfloat16 && cached_prefix {
+    let gates = if arithmetic == DecoderArithmetic::Mixed && cached_prefix {
         project_banks::<B>(
             &low_rank,
             &gates,
@@ -1161,7 +1122,6 @@ fn mix_messages<B: NeuralBackend>(
     };
     let banks = controllers.len() as i32;
     let gated_rms = match arithmetic {
-        DecoderArithmetic::Bfloat16 => Some(GatedRmsArithmetic::PairedBf16),
         DecoderArithmetic::OrderedFloat32 if ordered => Some(GatedRmsArithmetic::OrderedF32),
         _ => None,
     };
@@ -1176,7 +1136,7 @@ fn mix_messages<B: NeuralBackend>(
     }
     use oi_kit_inference_nn::arithmetic::ScalarF32Activation;
     let activated = match arithmetic {
-        DecoderArithmetic::Bfloat16 => {
+        DecoderArithmetic::Mixed => {
             B::Tensor::scalar_f32_activation(&gates, ScalarF32Activation::PairedTanh, context)
         }
         DecoderArithmetic::OrderedFloat32 if ordered => {

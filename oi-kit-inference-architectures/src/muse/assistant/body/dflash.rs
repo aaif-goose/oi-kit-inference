@@ -3,13 +3,11 @@
 use super::super::{
     DFlashBlock, DFlashContext, DFlashDecoderConfig, DFlashLayerContext, ProposalLayout,
 };
-use super::{
-    parameter_projection, AssistantBodyDefinition, AssistantBodyGeometry, AssistantBodyState,
-};
+use super::{AssistantBodyDefinition, AssistantBodyGeometry, AssistantBodyState};
 use crate::decoder::ComponentInstrumentation;
 use oi_kit_inference_nn::{
-    DeclareLogicalParameters, DistributedNeuralBackend, Error, LogicalParameterDeclaration,
-    NeuralBackend, NormalizationOperator, Parameterized, Tensor,
+    DeclareLogicalParameters, DistributedNeuralBackend, Error, LinearOperator,
+    LogicalParameterDeclaration, NeuralBackend, NormalizationOperator, Parameterized, Tensor,
 };
 
 /// Validated direct/convolved DFlash body geometry, without resident parameters.
@@ -183,7 +181,9 @@ impl<B: NeuralBackend + DistributedNeuralBackend> AssistantBodyDefinition<B>
         let Module::Context(encoder) = &mut unit.module else {
             return Err(Error::backend("DFlash context unit required"));
         };
-        let encoded = parameter_projection::<B>(&mut encoder.projection, pending, context)?;
+        // The target taps already carry the activation dtype. Rounding them to
+        // the stored projection dtype also narrows every draft layer.
+        let encoded = encoder.projection.forward(pending, context)?;
         encoder.normalization.forward(&encoded, context)
     }
     fn project_context(

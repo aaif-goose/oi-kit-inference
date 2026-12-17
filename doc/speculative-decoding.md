@@ -140,14 +140,16 @@ only the final span acquires the requested histories.
 Gemma 4 pairs each query-only assistant layer with the target publisher for its
 attention policy. Pairing checks the head geometry, visibility window and rotary
 configuration. The retained plan records the distinct publishing layers in
-consumer order. A target invocation also captures the final decoder activation.
+consumer order. The target captures the final normalized decoder activation.
 The assistant takes the hidden row at the accepted input boundary as its first
 private hidden state.
 
-Let `f` count inputs incorporated into the target. Full attention exposes
-`[0, f)` and a window of width `w` exposes `[max(0, f-w), f)`. The first
-assistant query uses rotary position `f-1`. Subsequent proposal steps advance
-their own query position and apply the sliding mask to those same absolute keys.
+Let `f` count inputs incorporated into the target. Each query in the block
+uses rotary position `f` while the proposal hidden state advances. Full
+attention exposes `[0, f)`. The assistant's local mask includes keys at
+distance at most `w` from the last committed key. Its publisher retains
+`[max(0, f-w-1), f)`. Target queries still see at most `w` keys including
+the current token. The cache plan accounts for the extra retained key.
 A bonus or replacement remains the next target input until verification consumes
 it. After partial acceptance the target restores the pre-verification checkpoint
 and replays the accepted inputs before publishing a new read. When the target

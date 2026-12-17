@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use oi_kit_inference_nn::{
     multimodal::{assemble_ordered_inputs, OrderedInputPart},
     AttentionCache, EmbeddingLookupPolicy, EmbeddingOperator, Error, GroupedNeuralBackend, Index,
-    NormalizationOperator, PadMode, Parameterized, RotaryPosition, Tensor,
+    LinearOperator, NormalizationOperator, PadMode, Parameterized, RotaryPosition, Tensor,
 };
 use oi_kit_inference_runtime::{
     ExpertPass, LayerRuntimeState, LayeredForwardState, LayeredPartitionInput,
@@ -61,7 +61,7 @@ fn committed_publisher(
             key_path: format!("model.language_model.layers.{layer}.shared_attention.keys").into(),
             value_path: format!("model.language_model.layers.{layer}.shared_attention.values")
                 .into(),
-            policy: policy.attention,
+            policy: super::config::assistant_history(policy.attention),
             key_value_heads: policy.num_key_value_heads.get() as i32,
             head_dim: policy.head_dim.get() as i32,
         },
@@ -92,7 +92,7 @@ pub fn external_assistant_capture_request(
         taps: Box::new(
             [oi_kit_inference_runtime::speculative::TargetActivationTap {
                 layer: last,
-                path: format!("model.language_model.layers.{last}.output"),
+                path: "readout.normalized".into(),
             }],
         ),
         sources,
@@ -810,7 +810,9 @@ where
             .any(|source| committed_publisher(config, source.layer).as_ref() != Some(source))
             || request.taps.iter().any(|tap| {
                 tap.layer >= config.text.num_hidden_layers()
-                    || tap.path != format!("model.language_model.layers.{}.output", tap.layer)
+                    || (tap.path != format!("model.language_model.layers.{}.output", tap.layer)
+                        && !(tap.layer + 1 == config.text.num_hidden_layers()
+                            && tap.path == "readout.normalized"))
             })
         {
             return Ok(None);
@@ -839,8 +841,12 @@ where
             .map(|source| {
                 let (keys, values) = forward
                     .assistant_attention
-                    .get(&source.policy)
-                    .or_else(|| forward.shared.get(&source.policy))
+                    .iter()
+                    .chain(&forward.shared)
+                    .find_map(|(&attention, tensors)| {
+                        (super::config::assistant_history(attention) == source.policy)
+                            .then_some(tensors)
+                    })
                     .ok_or_else(|| Error::backend("missing declared attention publisher"))?;
                 let cache = state.layer(source.layer).map_err(Error::backend)?;
                 if cache.offset() != end
@@ -870,7 +876,8 @@ where
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Option<B::Tensor>, Self::Error> {
         match operation {
-            ExternalPredictionTargetOperation::TokenEmbeddings(tokens) => match parallel {
+            ExternalPredictionTargetOperation::RawTokenEmbeddings(tokens)
+            | ExternalPredictionTargetOperation::TokenEmbeddings(tokens) => match parallel {
                 Some(parallel) => B::vocabulary_parallel_lookup(
                     self.static_modules.text.embeddings_mut()?,
                     tokens,
@@ -910,6 +917,9 @@ where
             ExternalPredictionTargetOperation::TokenEmbeddings(_) => {
                 scale_embedding(&combined, self.args.text.hidden_size, context).map(Some)
             }
+            ExternalPredictionTargetOperation::RawTokenEmbeddings(_) => combined
+                .cast_float(oi_kit_inference_nn::TensorElementType::F32, context)
+                .map(Some),
             ExternalPredictionTargetOperation::RawVocabularyProjection(_) => Ok(Some(combined)),
             _ => Ok(None),
         }
@@ -1382,21 +1392,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
             .transpose()?;
         let vision_projection = args
             .projector(super::media::ProjectionKind::Vision)
-            .map(|spec| {
-                ModalityProjector::new(spec.clone(), context).map(|projector| {
-                    projector
-                        .with_rounded_weight_inputs(
-                            args.vision
-                                .as_ref()
-                                .is_some_and(|vision| vision.published_gguf),
-                        )
-                        .with_normalization_at_weight_precision(
-                            args.vision.as_ref().is_some_and(|vision| {
-                                vision.is_unified() && !vision.published_gguf
-                            }),
-                        )
-                })
-            })
+            .map(|spec| ModalityProjector::new(spec.clone(), context))
             .transpose()?;
         let audio = args
             .audio
@@ -1405,19 +1401,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
             .transpose()?;
         let audio_projection = args
             .projector(super::media::ProjectionKind::Audio)
-            .map(|spec| {
-                ModalityProjector::new(spec.clone(), context).map(|projector| {
-                    projector
-                        .with_rounded_weight_inputs(
-                            args.audio
-                                .as_ref()
-                                .is_some_and(|audio| audio.published_gguf),
-                        )
-                        .with_normalization_at_weight_precision(args.audio.as_ref().is_some_and(
-                            |audio| audio.waveform_width().is_some() && !audio.published_gguf,
-                        ))
-                })
-            })
+            .map(|spec| ModalityProjector::new(spec.clone(), context))
             .transpose()?;
         Ok(Self {
             args,
@@ -2425,13 +2409,8 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
         &self,
         parts: &[DecoderInputPart<'_, B::Tensor>],
     ) -> Result<Vec<std::ops::Range<i32>>, Error> {
-        let mut spans = Vec::new();
-        if self
-            .args
-            .vision
-            .as_ref()
-            .is_some_and(|vision| vision.published_gguf)
-        {
+        let mut spans: Vec<std::ops::Range<i32>> = Vec::new();
+        if self.args.text.bidirectional_vision {
             let mut start = 0_i32;
             for part in parts {
                 let tokens = match part {
@@ -2444,8 +2423,19 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
                 let end = start
                     .checked_add(tokens.dim(1))
                     .ok_or_else(|| Error::backend("Gemma 4 attention span overflows"))?;
-                if start < end && matches!(part, DecoderInputPart::Image(_)) {
-                    spans.push(start..end);
+                if start < end
+                    && matches!(
+                        part,
+                        DecoderInputPart::Image(_) | DecoderInputPart::Video(_)
+                    )
+                {
+                    if let Some(previous) =
+                        spans.last_mut().filter(|previous| previous.end == start)
+                    {
+                        previous.end = end;
+                    } else {
+                        spans.push(start..end);
+                    }
                 }
                 start = end;
             }
@@ -2566,10 +2556,10 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
         let token_identity =
             scale_embedding(&embeddings.forward(&token_ids, context)?, width, context)?
                 .reshape(&[batch, sequence, layers, width], context)?;
-        let projected =
-            super::media::forward_linear(projection, hidden, self.args.text.gguf_source, context)?
-                .multiply_scalar((self.args.text.hidden_size as f32).sqrt().recip(), context)?
-                .reshape(&[batch, sequence, layers, width], context)?;
+        let projected = projection
+            .forward(hidden, context)?
+            .multiply_scalar((self.args.text.hidden_size as f32).sqrt().recip(), context)?
+            .reshape(&[batch, sequence, layers, width], context)?;
         let projected = norm.forward(&projected, context)?;
         let inputs = projected
             .add(&token_identity, context)?
@@ -2596,16 +2586,11 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ge
 
 fn scale_embedding<T: Tensor>(embedding: &T, width: i32, context: &T::Context) -> Result<T, Error> {
     let scale = (width as f32).sqrt();
-    match embedding.element_type() {
-        Some(
-            dtype @ (oi_kit_inference_nn::TensorElementType::F16
-            | oi_kit_inference_nn::TensorElementType::Bf16),
-        ) => {
-            let scale = T::full_f32(scale, &[1], context)?.cast_float(dtype, context)?;
-            embedding.multiply(&scale, context)
-        }
-        _ => embedding.multiply_scalar(scale, context),
-    }
+    // Retain narrow table storage. Widen selected rows before scaling
+    // so the residual stream, per-layer inputs and K/V stay in FP32.
+    embedding
+        .cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?
+        .multiply_scalar(scale, context)
 }
 
 fn token_count<T: Tensor>(

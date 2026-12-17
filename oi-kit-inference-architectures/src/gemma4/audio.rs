@@ -190,7 +190,7 @@ impl AudioConfig {
         pinned
             .subsampling
             .iter()
-            .fold(C::FUSED_F16_PROJECTION, |capabilities, layer| {
+            .fold(C::NONE, |capabilities, layer| {
                 capabilities.union(layer.norm.arithmetic.required_operator_capabilities())
             })
     }
@@ -396,19 +396,15 @@ struct SubsampleLayer<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralB
     #[parameter(skip)]
     epsilon: f32,
     #[parameter(skip)]
-    published_gguf: bool,
-    #[parameter(skip)]
     arithmetic: oi_kit_inference_nn::LayerNormalizationArithmetic,
 }
 
 impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> SubsampleLayer<B> {
     fn new(
         spec: specs::SubsampleSpec,
-        published_gguf: bool,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         Ok(Self {
-            published_gguf,
             weight: Parameter::unloaded(spec.weight, &spec.shape, context)?,
             norm_weight: Parameter::unloaded(
                 spec.norm
@@ -427,20 +423,12 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Subsample
         input: &B::Tensor,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
-        let weight = self.weight.as_ref();
-        let input = match weight.element_type() {
-            Some(dtype) if input.element_type() != Some(dtype) => {
-                input.cast_float(dtype, context)?
-            }
-            _ => input.clone(),
-        };
-        let convolved = if self.published_gguf
-            && weight.element_type() == Some(oi_kit_inference_nn::TensorElementType::F32)
-        {
-            published_subsample_convolution(&input, weight, context)?
-        } else {
-            B::Tensor::conv2d(&input, weight, (2, 2), (1, 1), (1, 1), 1, context)?
-        };
+        let input = input.cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?;
+        let weight = self
+            .weight
+            .as_ref()
+            .cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?;
+        let convolved = B::Tensor::conv2d(&input, &weight, (2, 2), (1, 1), (1, 1), 1, context)?;
         B::Tensor::layer_norm(
             &convolved,
             Some(self.norm_weight.as_ref()),
@@ -451,55 +439,6 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Subsample
         )?
         .maximum_scalar(0.0, context)
     }
-}
-
-fn published_subsample_convolution<T: Tensor>(
-    input: &T,
-    weight: &T,
-    context: &T::Context,
-) -> Result<T, Error> {
-    let [batch, time, frequency, channels] = <[i32; 4]>::try_from(input.shape())
-        .map_err(|_| Error::backend("invalid audio subsampling input"))?;
-    let outputs = weight.dim(0);
-    // Convolutions unfold in channel, time, frequency order.
-    let out_time = (time + 1) / 2;
-    let out_frequency = (frequency + 1) / 2;
-    let padded_frequency = frequency + 2;
-    let positions = out_time * out_frequency;
-    let mut offsets = Vec::with_capacity(positions as usize * 9);
-    for row in 0..out_time {
-        for column in 0..out_frequency {
-            for dy in 0..3 {
-                for dx in 0..3 {
-                    offsets.push((2 * row + dy) * padded_frequency + 2 * column + dx);
-                }
-            }
-        }
-    }
-    let offsets = T::from_i32_slice(&offsets, &[positions, 9], context)?;
-    let patches = T::pad(
-        input,
-        &[(0, 0), (1, 1), (1, 1), (0, 0)],
-        PadMode::Constant,
-        context,
-    )?
-    .reshape(&[batch, (time + 2) * padded_frequency, channels], context)?
-    .take_axis(&offsets, 1, context)?
-    .transpose_axes(&[0, 1, 3, 2], context)?
-    .compact(context)?
-    .reshape(&[batch * positions, 9 * channels], context)?;
-    let weight = weight
-        .transpose_axes(&[0, 3, 1, 2], context)?
-        .compact(context)?
-        .reshape(&[outputs, 9 * channels], context)?;
-    // The nine-tap projection uses a wide reduction. The second projection
-    // rounds each of its eight accumulation lanes to binary16.
-    let projected = if channels == 1 {
-        T::linear_f16_operands(&patches, &weight, context)?
-    } else {
-        T::linear_f16_fused_accumulation(&patches, &weight, context)?
-    };
-    projected.reshape(&[batch, out_time, out_frequency, outputs], context)
 }
 
 #[derive(Debug, Clone, Parameterized)]
@@ -516,14 +455,13 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Subsample
     fn new(
         layers: [specs::SubsampleSpec; 2],
         input: LinearSpec,
-        published_gguf: bool,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         let [first, second] = layers;
         let input_width = input.input;
         Ok(Self {
-            layer0: SubsampleLayer::new(first, published_gguf, context)?,
-            layer1: SubsampleLayer::new(second, published_gguf, context)?,
+            layer0: SubsampleLayer::new(first, context)?,
+            layer1: SubsampleLayer::new(second, context)?,
             input_projection: B::linear(input, context)?,
             input_width,
         })
@@ -567,7 +505,6 @@ struct AudioFeedForward<B: NeuralBackend + oi_kit_inference_nn::DistributedNeura
 impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioFeedForward<B> {
     fn new(
         spec: specs::FeedForwardSpec,
-        published_gguf: bool,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         oi_kit_inference_nn::DeclareLogicalParameters::logical_parameters(&spec)?;
@@ -579,16 +516,14 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioFeed
                     bounds: spec.first_bounds,
                 },
                 context,
-            )?
-            .with_rounded_weight_inputs(published_gguf),
+            )?,
             second: MediaLinear::new(
                 oi_kit_inference_nn::ClippedLinearSpec {
                     linear: spec.network.down,
                     bounds: spec.second_bounds,
                 },
                 context,
-            )?
-            .with_rounded_weight_inputs(published_gguf),
+            )?,
             post_norm: B::normalization(spec.post, context)?,
             residual_weight: spec.residual_weight,
             activation: spec.network.activation,
@@ -632,18 +567,15 @@ struct LightConv1d<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBack
 impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> LightConv1d<B> {
     fn new(
         spec: specs::ConvolutionSpec,
-        published_gguf: bool,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         let shape = spec.depthwise.shape();
         Ok(Self {
             pre_norm: B::normalization(spec.pre, context)?,
-            linear_start: MediaLinear::new(spec.input, context)?
-                .with_rounded_weight_inputs(published_gguf),
+            linear_start: MediaLinear::new(spec.input, context)?,
             depthwise_weight: Parameter::unloaded(spec.depthwise.weight, &shape, context)?,
             conv_norm: B::normalization(spec.norm, context)?,
-            linear_end: MediaLinear::new(spec.output, context)?
-                .with_rounded_weight_inputs(published_gguf),
+            linear_end: MediaLinear::new(spec.output, context)?,
             kernel_size: spec.depthwise.kernel_size,
             hidden_size: spec.depthwise.channels,
         })
@@ -678,7 +610,10 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> LightConv
         )?;
         let hidden = B::Tensor::conv1d(
             &padded,
-            self.depthwise_weight.as_ref(),
+            &self
+                .depthwise_weight
+                .as_ref()
+                .cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?,
             1,
             0,
             1,
@@ -728,10 +663,10 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioAtte
         let hidden_size = spec.projections.projection.query.input;
         let [query, key, value, output] = spec.projections.into_projections()?;
         Ok(Self {
-            query: MediaLinear::new(query, context)?.with_rounded_weight_inputs(published_gguf),
-            key: MediaLinear::new(key, context)?.with_rounded_weight_inputs(published_gguf),
-            value: MediaLinear::new(value, context)?.with_rounded_weight_inputs(published_gguf),
-            output: MediaLinear::new(output, context)?.with_rounded_weight_inputs(published_gguf),
+            query: MediaLinear::new(query, context)?,
+            key: MediaLinear::new(key, context)?,
+            value: MediaLinear::new(value, context)?,
+            output: MediaLinear::new(output, context)?,
             relative_key: B::linear(spec.relative_key, context)?,
             per_dimension_scale: Parameter::unloaded(
                 spec.scale.weight,
@@ -784,7 +719,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioAtte
             }
             _ => Ok(value),
         };
-        let query_scale = self.per_dimension_scale.as_ref().clone();
+        let query_scale = fp32(self.per_dimension_scale.as_ref().clone())?;
         let query_scale = if self.published_gguf {
             query_scale
         } else {
@@ -799,7 +734,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioAtte
             )?
             .transpose_axes(&[0, 2, 1, 3], context)?
             .multiply_scalar(query_coefficient, context)?
-            .multiply(&fp32(query_scale)?, context)?;
+            .multiply(&query_scale, context)?;
         let key = fp32(self.key.forward(&hidden, context)?)?
             .reshape(
                 &[batch, padded_sequence, self.heads, self.head_dim],
@@ -820,16 +755,11 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioAtte
             }
             _ => relative_embeddings,
         };
-        let relative = fp32(super::media::forward_linear(
-            &mut self.relative_key,
-            &relative_embeddings,
-            self.published_gguf,
-            context,
-        )?)?
-        .reshape(&[self.past + 1, self.heads, self.head_dim], context)?
-        .transpose_axes(&[1, 0, 2], context)?
-        .expand_dims(0, context)?
-        .swap_axes(2, 3, context)?;
+        let relative = fp32(self.relative_key.forward(&relative_embeddings, context)?)?
+            .reshape(&[self.past + 1, self.heads, self.head_dim], context)?
+            .transpose_axes(&[1, 0, 2], context)?
+            .expand_dims(0, context)?
+            .swap_axes(2, 3, context)?;
         let mut outputs = Vec::new();
         for start in (0..padded_sequence).step_by(self.chunk_size as usize) {
             let key_start = (start - self.past).max(0);
@@ -935,12 +865,12 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioLaye
     ) -> Result<Self, Error> {
         let spec = config.layer(layer)?.clone();
         Ok(Self {
-            feed_forward1: AudioFeedForward::new(spec.first, config.published_gguf, context)?,
+            feed_forward1: AudioFeedForward::new(spec.first, context)?,
             pre_attention_norm: B::normalization(spec.pre_attention, context)?,
             attention: AudioAttention::new(spec.attention, config.published_gguf, context)?,
             post_attention_norm: B::normalization(spec.post_attention, context)?,
-            light_convolution: LightConv1d::new(spec.convolution, config.published_gguf, context)?,
-            feed_forward2: AudioFeedForward::new(spec.second, config.published_gguf, context)?,
+            light_convolution: LightConv1d::new(spec.convolution, context)?,
+            feed_forward2: AudioFeedForward::new(spec.second, context)?,
             output_norm: B::normalization(spec.output, context)?,
         })
     }
@@ -987,12 +917,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioStat
         let (subsampling, output_projection) = match config.pinned().cloned() {
             Some(spec) => {
                 let output = B::linear(spec.output_construction(), context)?;
-                let subsampling = SubsampleProjection::new(
-                    spec.subsampling,
-                    spec.input,
-                    config.published_gguf,
-                    context,
-                )?;
+                let subsampling = SubsampleProjection::new(spec.subsampling, spec.input, context)?;
                 (Some(subsampling), Some(output))
             }
             None => (None, None),
@@ -1052,12 +977,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> AudioStat
             .collect::<Result<Vec<_>, _>>()?;
         let hidden = B::Tensor::concatenate(&hidden, 1, context)?;
         match &mut self.output_projection {
-            Some(projection) => super::media::forward_linear(
-                projection,
-                &hidden,
-                self.config.published_gguf,
-                context,
-            ),
+            Some(projection) => projection.forward(&hidden, context),
             None => Ok(hidden),
         }
     }

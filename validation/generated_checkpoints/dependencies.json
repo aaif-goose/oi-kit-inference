@@ -390,6 +390,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-architectures/src/muse/assistant.rs",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference-architectures/src/muse/assistant/",
       "all": true
     },
@@ -517,8 +521,21 @@
       ]
     },
     {
+      "path": "oi-kit-inference-architectures/src/linear_format.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-architectures/src/format_references.rs",
       "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/lfm3/declarations.rs",
+      "tags": [
+        "lfm3-checkpoint",
+        "lfm3-vision",
+        "lfm3-audio",
+        "lfm3-omni"
+      ]
     },
     {
       "path": "oi-kit-inference-architectures/src/lfm3/config.rs",
@@ -675,6 +692,19 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-evaluation/scripts/gemma4_committed_read_reference.py",
+      "tags": [
+        "gemma4-assistant"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/llama/config.rs",
+      "tags": [
+        "llama-checkpoint",
+        "nemotron-labs-diffusion-checkpoint"
+      ]
+    },
+    {
       "path": "oi-kit-inference-architectures/src/llama/checkpoint.rs",
       "tags": [
         "llama-checkpoint",
@@ -729,13 +759,7 @@
       ]
     },
     {
-      "path": "oi-kit-inference-architectures/src/diffusion_gemma/checkpoint.rs",
-      "tags": [
-        "diffusion-gemma-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/diffusion_gemma/composite.rs",
+      "prefix": "oi-kit-inference-architectures/src/diffusion_gemma/",
       "tags": [
         "diffusion-gemma-checkpoint"
       ]
@@ -800,19 +824,13 @@
       ]
     },
     {
-      "path": "oi-kit-inference-architectures/src/gpt_oss/checkpoint.rs",
+      "prefix": "oi-kit-inference-architectures/src/gpt_oss/",
       "tags": [
         "gpt-oss-checkpoint"
       ]
     },
     {
-      "path": "oi-kit-inference-architectures/src/moshi/checkpoint.rs",
-      "tags": [
-        "moshi-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/moshi/config.rs",
+      "prefix": "oi-kit-inference-architectures/src/moshi/",
       "tags": [
         "moshi-checkpoint"
       ]

@@ -220,7 +220,7 @@ impl VisionConfig {
         let pinned =
             specs::StaticSpec::at(&policy, owner.root()).map_err(vision_declaration_error)?;
         let layers = (0..policy.num_hidden_layers as usize)
-            .map(|layer| specs::BlockSpec::at(&policy, layer, owner.root(), published_gguf))
+            .map(|layer| specs::BlockSpec::at(&policy, layer, owner.root()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(vision_declaration_error)?;
         let exact = Self {
@@ -426,8 +426,6 @@ pub struct MediaLinear<B: NeuralBackend + oi_kit_inference_nn::DistributedNeural
     pub linear: B::Linear,
     /// Learned clipping selected by the artifact's equations.
     pub bounds: Option<ClipBounds<B::Tensor>>,
-    #[parameter(skip)]
-    rounded_weight_inputs: bool,
 }
 
 impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> MediaLinear<B> {
@@ -439,7 +437,6 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> MediaLine
         spec.validate()?;
         Ok(Self {
             linear: B::linear(spec.linear, context)?,
-            rounded_weight_inputs: false,
             bounds: spec
                 .bounds
                 .map(|bounds| {
@@ -455,11 +452,6 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> MediaLine
         })
     }
 
-    pub(crate) fn with_rounded_weight_inputs(mut self, enabled: bool) -> Self {
-        self.rounded_weight_inputs = enabled;
-        self
-    }
-
     /// Applies input clip, projection, and output clip without host access.
     pub fn forward(
         &mut self,
@@ -473,24 +465,13 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> MediaLine
                     bounds.input_max.as_ref(),
                     context,
                 )?;
-                super::media::forward_linear(
-                    &mut self.linear,
-                    &input,
-                    self.rounded_weight_inputs,
-                    context,
-                )?
-                .clip(
+                self.linear.forward(&input, context)?.clip(
                     bounds.output_min.as_ref(),
                     bounds.output_max.as_ref(),
                     context,
                 )
             }
-            None => super::media::forward_linear(
-                &mut self.linear,
-                input,
-                self.rounded_weight_inputs,
-                context,
-            ),
+            None => self.linear.forward(input, context),
         }
     }
 }
@@ -615,24 +596,21 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> PatchEmbe
         };
         let x_table = coordinate_table(0)?;
         let y_table = coordinate_table(1)?;
-        let positions = x_table
-            .take_axis(&x, 0, context)?
-            .add(&y_table.take_axis(&y, 0, context)?, context)?
+        let coordinate = |table: B::Tensor, indices: &B::Tensor| {
+            table
+                .take_axis(indices, 0, context)?
+                .cast_float(TensorElementType::F32, context)
+        };
+        let positions = coordinate(x_table, &x)?
+            .add(&coordinate(y_table, &y)?, context)?
             .multiply(
-                &input.position_valid.cast_float(
-                    self.position_table
-                        .as_ref()
-                        .element_type()
-                        .ok_or_else(|| Error::backend("unknown vision position precision"))?,
-                    context,
-                )?,
+                &input
+                    .position_valid
+                    .cast_float(TensorElementType::F32, context)?,
                 context,
             )?;
+        let patches = input.patches.cast_float(TensorElementType::F32, context)?;
         if let Some(norms) = &self.norms {
-            let patches = match self.input_projection.parameter_element_type() {
-                Some(element) => input.patches.cast_float(element, context)?,
-                None => input.patches.clone(),
-            };
             let patches = norms.before_projection.forward(&patches, context)?;
             let hidden = self.input_projection.forward(&patches, context)?;
             let hidden = norms
@@ -641,26 +619,9 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> PatchEmbe
                 .add(&positions, context)?;
             return norms.after_position.forward(&hidden, context);
         }
-        let patches = input
-            .patches
-            .subtract(
-                &B::Tensor::full_f32(0.5, &[1], context)?.cast_float(
-                    input
-                        .patches
-                        .element_type()
-                        .ok_or_else(|| Error::backend("unknown vision patch precision"))?,
-                    context,
-                )?,
-                context,
-            )?
-            .multiply_scalar(2.0, context)?
-            .cast_float(
-                self.position_table
-                    .as_ref()
-                    .element_type()
-                    .ok_or_else(|| Error::backend("unknown vision working precision"))?,
-                context,
-            )?;
+        let patches = patches
+            .subtract(&B::Tensor::full_f32(0.5, &[1], context)?, context)?
+            .multiply_scalar(2.0, context)?;
         self.input_projection
             .forward(&patches, context)?
             .add(&positions, context)
@@ -689,7 +650,6 @@ struct VisionAttention<B: NeuralBackend + oi_kit_inference_nn::DistributedNeural
 impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> VisionAttention<B> {
     fn new(
         spec: specs::AttentionSpec,
-        rounded_weight_inputs: bool,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         spec.logical_parameters()?;
@@ -700,13 +660,10 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> VisionAtt
             input_score_arithmetic: spec.input_score_arithmetic,
             key_value_heads: heads.key_value_heads(),
             head_dim: heads.key_dimensions(),
-            query: MediaLinear::new(query, context)?
-                .with_rounded_weight_inputs(rounded_weight_inputs),
-            key: MediaLinear::new(key, context)?.with_rounded_weight_inputs(rounded_weight_inputs),
-            value: MediaLinear::new(value, context)?
-                .with_rounded_weight_inputs(rounded_weight_inputs),
-            output: MediaLinear::new(output, context)?
-                .with_rounded_weight_inputs(rounded_weight_inputs),
+            query: MediaLinear::new(query, context)?,
+            key: MediaLinear::new(key, context)?,
+            value: MediaLinear::new(value, context)?,
+            output: MediaLinear::new(output, context)?,
             query_norm: B::normalization(spec.query_norm, context)?,
             key_norm: B::normalization(spec.key_norm, context)?,
         })
@@ -784,20 +741,14 @@ struct VisionMlp<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBacken
 }
 
 impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> VisionMlp<B> {
-    fn new(
-        spec: specs::MlpSpec,
-        rounded_weight_inputs: bool,
-        context: &<B::Tensor as Tensor>::Context,
-    ) -> Result<Self, Error> {
+    fn new(spec: specs::MlpSpec, context: &<B::Tensor as Tensor>::Context) -> Result<Self, Error> {
         let policy = spec.product.policy;
         let [gate, up, down] = spec.into_projections()?;
         Ok(Self {
             policy,
-            gate: MediaLinear::new(gate, context)?
-                .with_rounded_weight_inputs(rounded_weight_inputs),
-            up: MediaLinear::new(up, context)?.with_rounded_weight_inputs(rounded_weight_inputs),
-            down: MediaLinear::new(down, context)?
-                .with_rounded_weight_inputs(rounded_weight_inputs),
+            gate: MediaLinear::new(gate, context)?,
+            up: MediaLinear::new(up, context)?,
+            down: MediaLinear::new(down, context)?,
         })
     }
 
@@ -845,8 +796,8 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> VisionLay
         let spec = config.layer(layer, root)?.clone();
         let [input, post_attention, pre_feed_forward, post_feed_forward] = spec.norms;
         Ok(Self {
-            attention: VisionAttention::new(spec.attention, config.published_gguf, context)?,
-            mlp: VisionMlp::new(spec.mlp, config.published_gguf, context)?,
+            attention: VisionAttention::new(spec.attention, context)?,
+            mlp: VisionMlp::new(spec.mlp, context)?,
             input_norm: B::normalization(input, context)?,
             post_attention_norm: B::normalization(post_attention, context)?,
             pre_feed_forward_norm: B::normalization(pre_feed_forward, context)?,

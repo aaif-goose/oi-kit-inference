@@ -783,10 +783,7 @@ where
         let width = self
             .text
             .attention_feature_width(visit.physical_block, self.tensor_size)?;
-        let dtype = match self.text.arithmetic() {
-            super::super::DecoderArithmetic::Bfloat16 => TensorElementType::Bf16,
-            super::super::DecoderArithmetic::OrderedFloat32 => TensorElementType::F32,
-        };
+        let dtype = TensorElementType::F32;
         let mut after = Vec::new();
         if routed && self.text.expert_tensor_partitions(self.tensor_size) > 1 {
             let dim = |size| i32::try_from(size).map_err(Error::from);

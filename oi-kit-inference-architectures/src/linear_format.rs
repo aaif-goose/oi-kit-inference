@@ -87,6 +87,19 @@ fn companion(
     Ok(companion)
 }
 
+/// Retain FP32 activations when using E4M3 as a weight encoding. Other
+/// formats retain the arithmetic specified by the family.
+pub(crate) fn fp32_block_arithmetic(
+    encoding: LinearFormat,
+    otherwise: oi_kit_inference_nn::LinearArithmetic,
+) -> oi_kit_inference_nn::LinearArithmetic {
+    if matches!(encoding, LinearFormat::E4M3BlockFp8(_)) {
+        oi_kit_inference_nn::LinearArithmetic::Compute(oi_kit_inference_nn::TensorElementType::F32)
+    } else {
+        otherwise
+    }
+}
+
 /// Projects ordinary matrix storage while preserving retained operator arithmetic.
 pub(crate) fn project_matrix_format(
     weight: &ParameterSpec,

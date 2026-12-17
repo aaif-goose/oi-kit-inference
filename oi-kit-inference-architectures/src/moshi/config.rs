@@ -1026,7 +1026,11 @@ fn normalize(
         .checked_sub(generated_codebooks)
         .ok_or_else(|| invalid("input/generated audio partition underflowed"))?;
 
+    let personaplex = effective_model_type == EffectiveModelType::PersonaPlex;
+    // The realtime schedule seeds history with the initial embedding row.
+    // PersonaPlex's in-vocabulary padding ID is only for prompt frames.
     let text_padding_token = match source.existing_text_padding_id {
+        _ if personaplex => text_vocabulary_size,
         Some(token) if token >= 0 && token <= i64::from(text_vocabulary_size) => token as i32,
         Some(token) => {
             return Err(invalid(format!(
@@ -1066,7 +1070,10 @@ fn normalize(
         num_heads: source.num_heads,
         feed_forward_size: source.dim_feedforward,
         context: source.context,
-        attention_window_delta: 1,
+        // NVIDIA's streaming ring marks its oldest slot as the following
+        // position once full. The causal mask excludes it. The MLX Moshi
+        // context counts previous frames, excluding the current frame.
+        attention_window_delta: if personaplex { -1 } else { 1 },
         rope_base: source.max_period,
         rms_norm_epsilon: source.rms_norm_epsilon,
         positional_encoding: PositionalEncoding::Rope,
@@ -1081,8 +1088,14 @@ fn normalize(
         num_layers: source.depformer_num_layers,
         num_heads: source.depformer_num_heads,
         feed_forward_size: source.depformer_dim_feedforward,
-        context: source.depformer_context.unwrap_or(8),
-        attention_window_delta: 0,
+        // PersonaPlex disables the depth context override. Its streaming
+        // cache has one slot per predicted codebook and the same mask.
+        context: if personaplex {
+            source.dep_q
+        } else {
+            source.depformer_context.unwrap_or(8)
+        },
+        attention_window_delta: if personaplex { -1 } else { 0 },
         rope_base: source.depformer_max_period.unwrap_or(8.0),
         rms_norm_epsilon: source.depformer_rms_norm_epsilon,
         positional_encoding: PositionalEncoding::None,

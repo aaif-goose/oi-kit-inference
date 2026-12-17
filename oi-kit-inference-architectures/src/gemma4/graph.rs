@@ -202,7 +202,8 @@ fn declared_state_layout(
                 })
                 .transpose()
                 .map_err(|error| StateError::InvalidResidency(error.to_string()))?;
-            spec.state_policy(range, tensors)
+            let retained = args.retained_attention(layer, spec.policy.attention);
+            spec.state_policy_with_retention(retained, range, tensors)
                 .map_err(|error| StateError::InvalidResidency(error.to_string()))
         })
         .collect::<Result<Vec<_>, _>>()?;

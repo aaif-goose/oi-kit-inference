@@ -768,7 +768,7 @@ pub(in crate::muse) fn project_dense_formats(
 pub(in crate::muse) fn pinned_parameters(
     args: &DecoderPolicy,
 ) -> Result<crate::decoder::StaticModuleConstruction, Error> {
-    crate::decoder::StaticModuleSpec {
+    let mut statics = crate::decoder::StaticModuleSpec {
         normalization_groups: match args.vocabulary_arithmetic() {
             crate::muse::VocabularyArithmetic::Backend => None,
             _ => Some(1),
@@ -784,7 +784,9 @@ pub(in crate::muse) fn pinned_parameters(
         head_format: args.linear_format_for("lm_head.weight"),
         tied_head: args.tie_word_embeddings,
     }
-    .construction_specs()
+    .construction_specs()?;
+    statics.set_f32_lookup();
+    Ok(statics)
 }
 pub(in crate::muse) fn project_pinned_formats(
     source: &crate::decoder::StaticModuleConstruction,

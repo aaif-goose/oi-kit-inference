@@ -66,7 +66,7 @@ impl DFlashContextProjectionLayout {
     }
 }
 
-/// Backend-neutral construction contract for a bidirectional DFlash body.
+/// Backend-neutral construction contract for a DFlash body.
 /// Released checkpoint admission supplies this geometry separately from target
 /// compatibility and proposal sampling policy.
 #[derive(Debug, Clone)]
@@ -93,6 +93,8 @@ pub struct DFlashDecoderConfig {
     pub sliding_window: i32,
     /// Per-block span. Full-attention blocks use the checkpoint context limit.
     pub attention_windows: Vec<Option<i32>>,
+    /// Mask semantics for layers with a local attention window.
+    pub sliding_attention: super::ProposalAttentionPolicy,
     /// Softcap applied to the borrowed vocabulary projection after draft normalization.
     pub target_readout_softcap: Option<f32>,
     /// Anchor plus mask positions per proposal block.
@@ -199,6 +201,11 @@ impl From<super::DFlashConfig> for DFlashDecoderConfig {
                 .into_iter()
                 .map(|sliding| sliding.then_some(config.sliding_window))
                 .collect(),
+            sliding_attention: if config.gemma4_sparse_target.is_some() {
+                super::ProposalAttentionPolicy::Causal
+            } else {
+                super::ProposalAttentionPolicy::SymmetricInclusive
+            },
             target_readout_softcap: config.gemma4_sparse_target.map(|_| 30.0),
             block_size: config.block_size,
             target_layer_ids: config.target_layer_ids,

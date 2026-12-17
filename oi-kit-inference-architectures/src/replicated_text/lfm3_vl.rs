@@ -188,35 +188,10 @@ pub fn lfm3_vl_requirements(
         .map(|group| component.group_transport(group).cloned().map_err(invalid))
         .collect::<Result<_, _>>()?;
     let state = component.state_layout();
-    let floating = if gguf {
-        let dtype = catalog
-            .source_metadata(embedding)
-            .map_err(invalid)?
-            .stored_dtype;
-        match dtype {
-            oi_kit_inference_checkpoint::StoredDtype::F16 => {
-                oi_kit_inference_core::checkpoint::TensorDtype::F16
-            }
-            oi_kit_inference_checkpoint::StoredDtype::BF16 => {
-                oi_kit_inference_core::checkpoint::TensorDtype::Bf16
-            }
-            oi_kit_inference_checkpoint::StoredDtype::F32
-            | oi_kit_inference_checkpoint::StoredDtype::U8
-            | oi_kit_inference_checkpoint::StoredDtype::U32 => {
-                oi_kit_inference_core::checkpoint::TensorDtype::F32
-            }
-            _ => {
-                return Err(invalid(
-                    "VL GGUF embedding has no floating-point representation",
-                ))
-            }
-        }
-    } else {
-        crate::preparation::prepared_floating_state_dtype_source(inspection)
-            .map_err(|error| ReplicatedTextRequirementsError::InvalidArtifact(error.to_string()))?
-            .dtype()
-            .clone()
-    };
+    let floating = crate::preparation::prepared_floating_state_dtype_source(inspection)
+        .map_err(|error| ReplicatedTextRequirementsError::InvalidArtifact(error.to_string()))?
+        .dtype()
+        .clone();
     let topology = crate::lfm3::execution_topology(&declaration.language).map_err(invalid)?;
     let execution = ReplicatedTextRequirements::new(
         identity,

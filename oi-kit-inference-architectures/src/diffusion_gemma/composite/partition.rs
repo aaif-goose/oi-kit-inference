@@ -199,16 +199,6 @@ impl<B: TensorParallelGroupedNeuralBackend + DistributedNeuralBackend> Composite
                     .chunks_exact(2)
                     .map(|row| (row[0], row[1]))
                     .collect::<Vec<_>>();
-                let visibility = if words[0] == 0 {
-                    Some(context_visibility::<B::Tensor>(
-                        self.config.encoder_attention,
-                        words[1],
-                        &spans,
-                        context,
-                    )?)
-                } else {
-                    None
-                };
                 (
                     LayeredPartitionInput::Hidden {
                         hidden,
@@ -217,11 +207,11 @@ impl<B: TensorParallelGroupedNeuralBackend + DistributedNeuralBackend> Composite
                         },
                     },
                     spans,
-                    visibility,
+                    None,
                 )
             }
         };
-        let prepared = self.statics.text.resume_partition(
+        let mut prepared = self.statics.text.resume_partition(
             input,
             visibility.as_ref(),
             state,
@@ -230,6 +220,7 @@ impl<B: TensorParallelGroupedNeuralBackend + DistributedNeuralBackend> Composite
             parallel,
             context,
         )?;
+        prepared.context.image_spans = image_intervals(&spans)?;
         let tokens = B::Tensor::from_i32_slice(
             &vec![0; prepared.hidden.dim(1) as usize],
             &[1, prepared.hidden.dim(1)],

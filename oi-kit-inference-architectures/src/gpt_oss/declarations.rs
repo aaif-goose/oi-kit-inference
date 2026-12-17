@@ -17,9 +17,9 @@ impl Declaration {
         let projections = crate::decoder::ProjectionDeclarations::new(&args, |layer| {
             super::moe::routed_spec(&args, layer)
         })?;
-        let common = std::sync::Arc::new(crate::decoder::DecoderDeclaration::without_feed_forward(
-            &args,
-        )?);
+        let mut common = crate::decoder::DecoderDeclaration::without_feed_forward(&args)?;
+        common.set_f32_lookup();
+        let common = std::sync::Arc::new(common);
         Self::from_scopes(args, common, projections)
     }
     pub(crate) fn from_scopes(

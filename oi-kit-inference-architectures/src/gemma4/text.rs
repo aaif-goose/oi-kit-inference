@@ -68,6 +68,8 @@ pub struct Attention<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBa
     #[parameter(skip)]
     rotary_dimensions: i32,
     #[parameter(skip)]
+    value_norm_epsilon: f32,
+    #[parameter(skip)]
     policy: AttentionPolicy,
     #[parameter(skip)]
     state_source: AttentionStateSource,
@@ -112,6 +114,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Attention
             query_heads: spec.geometry.query_heads(),
             key_value_heads: spec.geometry.key_value_heads(),
             rotary_dimensions: spec.rotary.dimensions,
+            value_norm_epsilon: spec.query_norm.epsilon,
             policy: spec.policy.attention,
             state_source: spec.policy.key_value,
             arithmetic,
@@ -234,8 +237,9 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Attention
                     )?;
                     let values = value_projection
                         .reshape(&[batch, sequence, self.key_value_heads, -1], context)?;
-                    let values = B::rms_norm_without_weight(&values, 1e-6, context)?
-                        .transpose_axes(&[0, 2, 1, 3], context)?;
+                    let values =
+                        B::rms_norm_without_weight(&values, self.value_norm_epsilon, context)?
+                            .transpose_axes(&[0, 2, 1, 3], context)?;
                     let (keys, values) = match cache.as_deref_mut() {
                         Some(cache) => cache.update_for_attention(keys, values, context)?,
                         None => (keys, values),

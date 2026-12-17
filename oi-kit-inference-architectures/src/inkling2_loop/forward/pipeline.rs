@@ -49,10 +49,7 @@ impl crate::processor_plan::ArtifactArchitecturePlan {
         let Some((text, _)) = self.inkling2_decoder_geometry().filter(|_| stages > 1) else {
             return Ok(execution);
         };
-        let required = match text.arithmetic {
-            super::DecoderArithmetic::Bfloat16 => PipelineActivationDtype::Bfloat16,
-            super::DecoderArithmetic::OrderedFloat32 => PipelineActivationDtype::Float32,
-        };
+        let required = PipelineActivationDtype::Float32;
         if activation != required {
             return Err(Error::backend(format!(
                 "Inkling 2 loop boundaries require {required:?} activation transport"
@@ -132,7 +129,7 @@ impl Text {
             prefix_completed,
             previous_rows,
             width: i32::try_from(self.hidden_size).map_err(Error::from)?,
-            dtype: self.arithmetic.activation(),
+            dtype: TensorElementType::F32,
         };
         schema.wire_schema().map_err(Error::invalid_input_source)?;
         Ok(schema)

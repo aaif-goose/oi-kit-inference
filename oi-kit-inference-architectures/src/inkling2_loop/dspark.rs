@@ -10,7 +10,6 @@ use super::{assistant::DsparkAssistantGeometry, attention::project, forward::nor
 use oi_kit_inference_runtime::{LayerwiseAcquireError, LayerwisePolicy, LayerwisePolicyForward};
 use std::collections::BTreeMap;
 
-const BF16: TensorElementType = TensorElementType::Bf16;
 const F32: TensorElementType = TensorElementType::F32;
 
 /// An Inkling 2 draft driven by its installed shared parameter policy.
@@ -277,7 +276,7 @@ where
                 &rows,
                 &grouped_basis,
                 TensorElementType::F64,
-                BF16,
+                F32,
                 context,
             )?);
             start = end;
@@ -321,9 +320,9 @@ where
         if batch <= 0
             || tokens <= 0
             || taps.len() != draft.target_layer_ids.len()
-            || taps.iter().any(|tap| {
-                tap.shape() != [batch, tokens, width] || tap.element_type() != Some(BF16)
-            })
+            || taps
+                .iter()
+                .any(|tap| tap.shape() != [batch, tokens, width] || tap.element_type() != Some(F32))
             || previous.is_some_and(|state| {
                 state.layers.len() != draft.num_hidden_layers || state.last_context.dim(0) != batch
             })
@@ -342,8 +341,7 @@ where
             let weights = stem
                 .weight("fuse_weight")?
                 .cast_float(F32, context)?
-                .softmax_axis(-1, true, context)?
-                .cast_float(BF16, context)?;
+                .softmax_axis(-1, true, context)?;
             forward
                 .complete(&weights, std::iter::empty(), taps.iter())
                 .map_err(Into::into)?;
@@ -439,7 +437,7 @@ where
         let rank = dim(draft.markov_rank)?;
         let batch = committed.last_context.dim(0);
         if anchor_embedding.shape() != [batch, 1, width]
-            || !geometry.mainline && anchor_embedding.element_type() != Some(BF16)
+            || !geometry.mainline && anchor_embedding.element_type() != Some(F32)
             || maximum == 0
             || maximum > self.proposal_capacity()
             || committed.layers.len() != draft.num_hidden_layers
@@ -458,21 +456,23 @@ where
                 anchor_embedding,
                 stem.weight("token_embd_norm.weight")?,
                 draft.rms_norm_eps,
-                BF16,
+                F32,
                 context,
             )?;
-            let masks = stem.weight("mask_embed")?.expand_dims(0, context)?;
+            let masks = stem
+                .weight("mask_embed")?
+                .cast_float(F32, context)?
+                .expand_dims(0, context)?;
             (anchor, masks)
         } else {
             (
                 anchor_embedding.clone(),
                 stem.weight("mask_embed")?
+                    .cast_float(F32, context)?
                     .reshape(&[1, 1, width], context)?,
             )
         };
-        let masks = masks
-            .broadcast_to(&[batch, block - 1, width], context)?
-            .cast_float(BF16, context)?;
+        let masks = masks.broadcast_to(&[batch, block - 1, width], context)?;
         let mut sum = B::Tensor::concatenate(&[anchor, masks], 1, context)?;
         forward
             .complete(&sum, std::iter::empty(), std::iter::once(anchor_embedding))
@@ -482,14 +482,14 @@ where
         for (index, prior) in committed.layers.iter().enumerate() {
             let unit = acquire(geometry, &mut forward, index + 1)?;
             let layer = unit.layer(index)?;
-            let input = norm::<B>(&sum, &layer.input_gain, draft.rms_norm_eps, BF16, context)?;
+            let input = norm::<B>(&sum, &layer.input_gain, draft.rms_norm_eps, F32, context)?;
             let query = heads_view(
                 &project(&input, &layer.query, context)?,
                 heads,
                 dim_head,
                 context,
             )?;
-            let query = norm::<B>(&query, &layer.query_gain, draft.rms_norm_eps, BF16, context)?;
+            let query = norm::<B>(&query, &layer.query_gain, draft.rms_norm_eps, F32, context)?;
             let query = rotate::<B>(&mut self.rotary, &query, committed.end, context)?;
             let current = kv::<B>(
                 &layer.block,
@@ -522,32 +522,20 @@ where
             } else {
                 (attention, sum.clone())
             };
-            // Each add/RMSNorm observes the FP32 sum while the carried residual
-            // is rounded to BF16.
-            let residual = residual
-                .cast_float(BF16, context)?
-                .cast_float(F32, context)?;
-            let attention =
-                project(&attention, &layer.output, context)?.cast_float(F32, context)?;
+            let attention = project(&attention, &layer.output, context)?;
             let attention_sum = residual.add(&attention, context)?;
             let input = norm::<B>(
                 &attention_sum,
                 &layer.output_gain,
                 draft.rms_norm_eps,
-                BF16,
+                F32,
                 context,
             )?;
-            let gate = project(&input, &layer.gate, context)?.cast_float(F32, context)?;
-            let up = project(&input, &layer.up, context)?.cast_float(F32, context)?;
-            let expanded = B::silu(gate, context)?
-                .multiply(&up, context)?
-                .cast_float(BF16, context)?;
-            let residual = attention_sum
-                .cast_float(BF16, context)?
-                .cast_float(F32, context)?;
-            let feed_forward =
-                project(&expanded, &layer.down, context)?.cast_float(F32, context)?;
-            let next = residual.add(&feed_forward, context)?;
+            let gate = project(&input, &layer.gate, context)?;
+            let up = project(&input, &layer.up, context)?;
+            let expanded = B::silu(gate, context)?.multiply(&up, context)?;
+            let feed_forward = project(&expanded, &layer.down, context)?;
+            let next = attention_sum.add(&feed_forward, context)?;
             forward
                 .complete(&next, prior.iter(), std::iter::once(&sum))
                 .map_err(Into::into)?;
@@ -558,14 +546,13 @@ where
             &sum,
             readout.weight("norm.weight")?,
             draft.rms_norm_eps,
-            BF16,
+            F32,
             context,
         )?;
         let features = committed
             .last_context
             .broadcast_to(&[batch, count, width], context)?;
-        let input = B::Tensor::concatenate(&[hidden.clone(), features], 2, context)?
-            .cast_float(F32, context)?;
+        let input = B::Tensor::concatenate(&[hidden.clone(), features], 2, context)?;
         let recurrent_context = recurrent_columns(readout, rank * 2, None, context)?;
         let recurrent = project(&input, &recurrent_context, context)?.add(
             &readout
@@ -596,7 +583,7 @@ where
             })
             .transpose()?;
         let target_head = head.index(&[Index::Range(0, dim(geometry.vocabulary)?)], context)?;
-        let base = project(&hidden, &target_head, context)?.cast_float(BF16, context)?;
+        let base = project(&hidden, &target_head, context)?;
         forward
             .complete(
                 &base,
@@ -608,7 +595,7 @@ where
         if let Some(folded) = folded {
             self.folded_head = Some(folded);
         }
-        let state = B::Tensor::full_f32(0., &[batch, rank], context)?.cast_float(BF16, context)?;
+        let state = B::Tensor::full_f32(0., &[batch, rank], context)?;
         Ok(DsparkProposal {
             base,
             recurrent,
@@ -640,42 +627,31 @@ where
         let token_table = readout
             .weight("markov_head.markov_w1.weight")?
             .index(&[Index::Range(0, dim(geometry.vocabulary)?)], context)?;
-        let token = token_table.take_axis(previous_ids, 0, context)?;
+        let token = token_table
+            .take_axis(previous_ids, 0, context)?
+            .cast_float(F32, context)?;
         let projection = recurrent_columns(readout, 0, Some(rank * 2), context)?;
-        let recurrent_input = B::Tensor::concatenate(&[proposal.state.clone(), token], 1, context)?
-            .cast_float(F32, context)?;
-        let raw = project(&recurrent_input, &projection, context)?
-            .add(
-                &proposal
-                    .recurrent
-                    .index(&[Index::Full, Index::At(proposal.next)], context)?,
-                context,
-            )?
-            .cast_float(BF16, context)?;
-        let gate_input = raw
-            .index(&[Index::Full, Index::Range(0, rank)], context)?
-            .cast_float(F32, context)?;
-        let gate = B::sigmoid(gate_input, context)?.cast_float(BF16, context)?;
+        let recurrent_input = B::Tensor::concatenate(&[proposal.state.clone(), token], 1, context)?;
+        let raw = project(&recurrent_input, &projection, context)?.add(
+            &proposal
+                .recurrent
+                .index(&[Index::Full, Index::At(proposal.next)], context)?,
+            context,
+        )?;
+        let gate_input = raw.index(&[Index::Full, Index::Range(0, rank)], context)?;
+        let gate = B::sigmoid(gate_input, context)?;
         let candidate = raw
             .index(&[Index::Full, Index::Range(rank, 2 * rank)], context)?
-            .cast_float(F32, context)?
-            .tanh(context)?
-            .cast_float(BF16, context)?;
+            .tanh(context)?;
         let latent = raw
             .index(&[Index::Full, Index::Range(2 * rank, 3 * rank)], context)?
-            .cast_float(F32, context)?
-            .tanh(context)?
-            .cast_float(BF16, context)?;
-        let retained = gate
-            .multiply(&proposal.state, context)?
-            .cast_float(BF16, context)?;
+            .tanh(context)?;
+        let retained = gate.multiply(&proposal.state, context)?;
         let one = B::Tensor::full_f32(1., &[1], context)?;
         let update = one
-            .subtract(&gate.cast_float(F32, context)?, context)?
-            .cast_float(BF16, context)?
-            .multiply(&candidate, context)?
-            .cast_float(BF16, context)?;
-        let state = retained.add(&update, context)?.cast_float(BF16, context)?;
+            .subtract(&gate, context)?
+            .multiply(&candidate, context)?;
+        let state = retained.add(&update, context)?;
         let (correction_weight, correction_bias) = if geometry.mainline {
             (
                 readout.weight("markov_head.fold.weight")?.clone(),
@@ -688,25 +664,16 @@ where
                 .ok_or_else(|| Error::backend("DSpark projected vocabulary is absent"))?;
             (folded.weight.clone(), folded.bias.clone())
         };
-        let correction = project(
-            &latent.cast_float(F32, context)?,
-            &correction_weight,
-            context,
-        )?
-        .add(&correction_bias.cast_float(F32, context)?, context)?
-        .cast_float(BF16, context)?;
+        let correction = project(&latent, &correction_weight, context)?
+            .add(&correction_bias.cast_float(F32, context)?, context)?;
         let base = proposal
             .base
             .index(&[Index::Full, Index::At(proposal.next)], context)?;
         let scores = base
             .add(&correction, context)?
-            .cast_float(BF16, context)?
-            .cast_float(F32, context)?
             .multiply_scalar(geometry.softcap.recip(), context)?
             .tanh(context)?
-            .multiply_scalar(geometry.softcap, context)?
-            .cast_float(BF16, context)?;
-        let scores = scores.cast_float(F32, context)?;
+            .multiply_scalar(geometry.softcap, context)?;
         forward
             .complete(
                 &scores,
@@ -798,7 +765,7 @@ fn head_tiles<T: Tensor>(
         .map(|start| {
             let end = (start + 4096).min(vocabulary);
             let rows = head.index(&[Index::Range(dim(start)?, dim(end)?)], context)?;
-            T::matmul_cast(&rows, basis, TensorElementType::F64, BF16, context)
+            T::matmul_cast(&rows, basis, TensorElementType::F64, F32, context)
         })
         .collect()
 }
@@ -816,8 +783,6 @@ fn join_head_tiles<T: Tensor>(tiles: &[T], context: &T::Context) -> Result<Folde
         weights.push(row.index(&[Index::Full, Index::Range(0, rank)], context)?);
         biases.push(row.index(&[Index::Full, Index::At(rank)], context)?);
     }
-    // Keep the BF16 matrix dense so mixed-precision projections can widen
-    // coefficients as they are loaded for each proposal.
     Ok(FoldedHead {
         weight: T::concatenate(&weights, 0, context)?.compact(context)?,
         bias: T::concatenate(&biases, 0, context)?.compact(context)?,
@@ -849,13 +814,9 @@ fn mix<B: NeuralBackend>(
         .enumerate()
         .try_fold(initial, |sum, (index, tap)| {
             let coefficient = alpha.index(&[Index::At(dim(index)?)], context)?;
-            sum.add(
-                &tap.cast_float(F32, context)?
-                    .multiply(&coefficient, context)?,
-                context,
-            )
+            sum.add(&tap.multiply(&coefficient, context)?, context)
         })?;
-    norm::<B>(&value, gain, epsilon, BF16, context)
+    norm::<B>(&value, gain, epsilon, F32, context)
 }
 
 fn heads_view<T: Tensor>(
@@ -875,13 +836,7 @@ fn rotate<B: NeuralBackend>(
     start: i32,
     context: &<B::Tensor as Tensor>::Context,
 ) -> Result<B::Tensor, Error> {
-    rotary
-        .forward(
-            &input.cast_float(F32, context)?,
-            RotaryPosition::Offset(start),
-            context,
-        )?
-        .cast_float(BF16, context)
+    rotary.forward(input, RotaryPosition::Offset(start), context)
 }
 
 fn kv<B: NeuralBackend>(
@@ -905,12 +860,12 @@ fn kv<B: NeuralBackend>(
         &keys,
         &projection.key_gain,
         draft.rms_norm_eps,
-        BF16,
+        F32,
         context,
     )?;
     Ok([
         rotate::<B>(rotary, &keys, start, context)?,
-        view(&project(input, &projection.value, context)?)?.cast_float(BF16, context)?,
+        view(&project(input, &projection.value, context)?)?,
     ])
 }
 

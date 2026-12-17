@@ -189,12 +189,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> PatchEmbe
         config: &VisionConfig,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
-        let pixels =
-            config
-                .arithmetic
-                .input_precision()
-                .prepare(pixels, &self.projection, context)?;
-        let hidden = self.projection.forward(&pixels, context)?;
+        let hidden = self.projection.forward(pixels, context)?;
         let transposed;
         let position_grid = match config.position_layout {
             super::config::VisionPositionLayout::Raster => grid,

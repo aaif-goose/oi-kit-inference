@@ -933,7 +933,7 @@ pub struct AssistantState<T> {
     /// Immutable target publications selected for each attention policy.
     pub(crate) reads:
         std::collections::HashMap<AttentionPolicy, oi_kit_inference_nn::RetainedAttention<T>>,
-    /// Position following the current private proposal query.
+    /// Fixed query position following the committed prefix for the entire proposal block.
     pub kv_offset: i32,
     /// Target-width hidden capture from the prior position.
     pub hidden: T,
@@ -1024,11 +1024,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> MaskedHea
                 .forward(&ids, context)?
                 .reshape(&[batch, tokens, selected, width], context)?
                 .swap_axes(-1, -2, context)?;
-            let hidden = hidden.cast_float(
-                rows.element_type()
-                    .ok_or_else(|| Error::backend("unknown ordered output dtype"))?,
-                context,
-            )?;
+            let rows = rows.cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?;
             let logits = B::Tensor::matmul(&hidden.expand_dims(-2, context)?, &rows, context)?
                 .squeeze_axes(&[-2], context)?;
             let flat = logits.reshape(&[-1], context)?;
@@ -1131,11 +1127,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> As
         state: &mut AssistantState<B::Tensor>,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
-        let dtype = self
-            .pre_projection
-            .parameter_element_type()
-            .or_else(|| scaled_target_token_embedding.element_type())
-            .ok_or_else(|| Error::backend("unknown Gemma 4 assistant fusion precision"))?;
+        let dtype = oi_kit_inference_nn::TensorElementType::F32;
         let input = B::Tensor::concatenate(
             &[
                 scaled_target_token_embedding.cast_float(dtype, context)?,
@@ -1146,7 +1138,6 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> As
         )?;
         let output = self.forward::<C>(&input, state, context)?;
         state.hidden = output.hidden;
-        state.kv_offset = state.kv_offset.saturating_add(1);
         Ok(output.logits)
     }
 
@@ -1157,7 +1148,8 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> As
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<AssistantOutput<B::Tensor>, Error> {
         let mut hidden = self.pre_projection.forward(input, context)?;
-        let query_offset = state.kv_offset.saturating_sub(1);
+        // All steps query at the same next-token position. The publication
+        // is already the exact suffix selected by the inclusive draft mask.
         for (layer_index, layer) in self.layers.iter_mut().enumerate() {
             let policy = self
                 .config
@@ -1166,23 +1158,16 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> As
                 .ok_or_else(|| Error::backend("missing assistant layer policy"))?;
             let read = state
                 .reads
-                .get(&policy.attention)
+                .get(&super::config::assistant_history(policy.attention))
                 .ok_or_else(|| Error::backend("missing committed attention publisher"))?;
-            let mask = drafter_mask::<B::Tensor>(
-                policy.attention,
-                hidden.dim(1),
-                query_offset,
-                read.positions(),
-                context,
-            )?;
             hidden = layer.forward::<C>(
                 BlockInput {
                     hidden: &hidden,
-                    mask: mask.as_ref(),
+                    mask: None,
                     cache: None,
                     shared: super::AttentionPublications::Committed(read),
                     per_layer_input: None,
-                    rotary_position: Some(RotaryPosition::Offset(query_offset)),
+                    rotary_position: Some(RotaryPosition::Offset(state.kv_offset)),
                 },
                 context,
             )?;
@@ -1204,39 +1189,4 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> As
             logits,
         })
     }
-}
-
-fn drafter_mask<T: Tensor>(
-    policy: oi_kit_inference_core::AttentionPolicy,
-    query_length: i32,
-    query_offset: i32,
-    keys: std::ops::Range<i32>,
-    context: &T::Context,
-) -> Result<Option<T>, Error> {
-    let Some(window) = policy.window().map(|window| window.get() as i32) else {
-        return Ok(None);
-    };
-    let key_length = keys.end - keys.start;
-    if i64::from(query_offset) + i64::from(query_length) - 1 - i64::from(keys.start)
-        < i64::from(window)
-        && i64::from(keys.end - 1) - i64::from(query_offset) < i64::from(window)
-    {
-        return Ok(None);
-    }
-    let mut values = Vec::with_capacity((query_length * key_length) as usize);
-    for query in query_offset..query_offset + query_length {
-        for key in keys.clone() {
-            let distance = query - key;
-            values.push(if distance > -window && distance < window {
-                0.0
-            } else {
-                f32::NEG_INFINITY
-            });
-        }
-    }
-    Ok(Some(T::from_f32_slice(
-        &values,
-        &[1, 1, query_length, key_length],
-        context,
-    )?))
 }
