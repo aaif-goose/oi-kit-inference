@@ -449,6 +449,12 @@ fn difference(a: &[f32], b: &[f32]) -> RowDifference {
 }
 
 fn violation(limit: Limit, row: &RowDifference) -> Option<String> {
+    if !row.max_abs.is_finite() || !row.relative_l2.is_finite() || !row.cosine.is_finite() {
+        return Some(format!(
+            "nonfinite metrics: max abs {}, relative L2 {}, cosine {}",
+            row.max_abs, row.relative_l2, row.cosine
+        ));
+    }
     match limit {
         Limit::MaxAbs(bound) => {
             (row.max_abs > bound).then(|| format!("max abs {:.3e} > {bound:e}", row.max_abs))
@@ -518,6 +524,15 @@ fn accept(variable: &'static str, expected: FileClass) {
                 "{} scored positions",
                 schedule.name()
             );
+            for (position, row) in &scored.rows {
+                if let Some(token) = row.iter().position(|value| !value.is_finite()) {
+                    panic!(
+                        "{} position {position} token {token}: nonfinite logit {}",
+                        schedule.name(),
+                        row[token]
+                    );
+                }
+            }
             let tail = &prefix[schedule.prompt()..];
             let greedy = run(
                 &mut model,
