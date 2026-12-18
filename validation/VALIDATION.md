@@ -800,13 +800,15 @@ bash validation/generated_checkpoints/setup.sh
 python3 validation/generated_checkpoints/plan.py --full --output "$scores/plan.json"
 cargo build --locked --profile conformance -p oi-kit-inference \
   --no-default-features --features candle,image,audio,tensor-capture --example generated_checkpoint
-status=0
+run_status=0
 python3 validation/generated_checkpoints/run.py --plan "$scores/plan.json" \
-  --executable target/conformance/examples/generated_checkpoint --results "$scores/results" || status=$?
+  --executable target/conformance/examples/generated_checkpoint \
+  --results "$scores/results" || run_status=$?
 python3 validation/generated_checkpoints/report.py "$scores/results/results.json"
 python3 validation/generated_checkpoints/report.py "$scores/results/results.json" --tsv > "$scores/inventory.tsv"
 python3 validation/generated_checkpoints/report.py "$scores/results/results.json" --components > "$scores/components.tsv"
-test "$status" -eq 0
+python3 validation/generated_checkpoints/report.py "$scores/results/results.json" --input-digest \
+  && test "$run_status" -eq 0
 ```
 
 CI uses Python 3.12. Linux x86-64 audio analysis requires AVX2, FMA and

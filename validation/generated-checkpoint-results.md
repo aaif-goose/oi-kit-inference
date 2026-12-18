@@ -1,182 +1,212 @@
 # Generated checkpoint numerical results
 
-The [catalog](generated_checkpoints/catalog.json) covers **1,106 cases in 30
-families**. The four-placement measurement at `e67dc947a` covers the learned
-components with shared prepared media. All 1,106 pass independent publisher
-FP32 acceptance at that boundary. Each placement has **2,017 measured inputs** and
-**10,324 compared rows**. No case has a missing reference, reference error,
-native observation error, incomplete input or remaining conformance failure.
+The [catalog](generated_checkpoints/catalog.json) has **1,106 cases across
+30 families**. All 1,106 cases pass independent publisher comparison on
+both CPU and Metal with Candle and MLX. Each placement measures **2,605
+inputs and 104,798 model output rows**, plus **3,874 processor tensors**.
+There are no missing inputs, reference errors, native observation errors
+or conformance failures in these runs.
 
-These local Apple silicon measurements at `e67dc947a` combine a full run per
-placement with focused reruns of affected cases. The first column of counts
-records the full run. The rechecked column counts distinct cases, including
-controls that already passed. The latest complete measurement for each case
-supplies the final counts and errors. Row numbers start at zero.
+| Placement | Passed | Peak relative L2 | Highest-error output | Minimum cosine |
+|---|---:|---:|---|---:|
+| Candle CPU | 1,106 | 1.212% | `voicechat-generated-complete-gguf-f16`, voicechat row 2 | 0.9999273 |
+| MLX CPU | 1,106 | 1.012% | `gemma2-safetensors-bf16`, text row 6 | 0.9999490 |
+| Candle Metal | 1,106 | 0.9386% | `gemma2-safetensors-bf16`, text row 2 | 0.9999560 |
+| MLX Metal | 1,106 | 0.9435% | `gemma2-safetensors-bf16`, text row 5 | 0.9999601 |
 
-| Placement | Passed in full run | Rechecked | Final passes | Peak relative L2 | Highest-error row |
-|---|---:|---:|---:|---:|---|
-| Candle CPU | 1,106 | 246 | 1,106 | 1.106% | `gemma2-safetensors-bf16`, text row 3 |
-| MLX CPU | 1,106 | 165 | 1,106 | 1.012% | `gemma2-safetensors-bf16`, text row 2 |
-| Candle Metal | 1,050 | 366 | 1,106 | 0.9501% | `qwen35-moe-safetensors-fp8`, draft row 4 |
-| MLX Metal | 1,105 | 189 | 1,106 | 0.9928% | `qwen3-vl-moe-split-experts-safetensors-bf16`, video row 1 |
+Row indices are zero-based. The [acceptance policy](VALIDATION.md#independent-acceptance)
+requires relative L2 at most 2%, cosine similarity at least 0.999 and at
+least four shared top-five IDs for vocabulary rows, or all candidates
+when fewer than four are compared. Greedy IDs and sparse
+candidate support must agree. Each of the 54 waveform comparisons also
+checks an absolute bound of 0.05 per sample. The largest measured PCM
+difference is 1.233e-06 across 398,808 samples per placement.
 
-All 347 Gemma 4 cases pass. The largest relative L2 over Gemma 4 on the
-two CPU backends is 0.1818%, compared with 215.63% at the phase 1 baseline.
-The MLX Metal reruns cover the LFM3 VL NVFP4 discrepancy. Candle Metal
-reruns cover 50 Gemma 4 audio and six DeepSeek V4 attention discrepancies.
-All 90 Gemma 4 audio probes pass on Candle Metal with a maximum relative
-L2 below 0.0016%.
+## Coverage per placement
 
-## What the measurements cover
+- **Generation.** 2,190 causal inputs cover 93,721 full-vocabulary prefill
+  rows and 8,784 teacher-forced cached rows. They include every prompt
+  position, the ordinary final prefill and four decode steps, or six
+  for VoiceChat. In total, including drafts and categorical outputs,
+  104,369 rows have matching greedy IDs. There are also 398 continuous
+  outputs and 31 exact arrays containing 2,094 discrete IDs.
+- **Preprocessing.** 1,206 inputs use independent publisher processors on
+  raw media in 380 cases. There are 374 visual and 135 audio cases with
+  overlap. All 3,743 exact tensors match, including pixels, grids,
+  timestamp text, masks, waveform blocks and Inkling codes. The remaining
+  131 spectral tensors have peak relative L2 0.001263%.
+  All 28 Inkling audio layouts agree on both the ordinary and quiet clips.
+  The largest score error on their 728 audio rows is 0.0005587%.
+  The 90 Gemma 4 audio layouts have a peak of 0.04599% over
+  2,700 raw-audio rows. Alongside raw inputs, 101 probes isolate the
+  learned towers with shared prepared features.
+- **Drafts and cache boundaries.** All 144 draft cases also measure their
+  targets. The 40 cached MTP inputs include direct execution of both
+  attached Qwen3.5 GGUF prediction tails. Seven DSpark cases check confidence
+  on live proposals as well as controlled hidden inputs. All 59 DeepSeek V4
+  text cases check compression across the pooled selection cutoff.
+- **Speech and codecs.** All 12 VoiceChat cases, including three admission
+  fixtures, compare streaming RNNT rows, TTS decisions and reconstructed
+  PCM. Nine full-geometry cases include raw PCM through the frontend and
+  independent EAR encode/decode. LFM3 Audio SafeTensors includes a
+  LiquidCodec round trip. Its ten GGUF codec companions contain decoders only.
+- **Conformance.** There are 718 native cache checks, 72 storage comparisons,
+  1,153 controlled-session checks, 150 speculative checks, 22 realtime
+  checks and one residency check. MLX CPU also passes nine tensor-parallel
+  and two pipeline-parallel Ring loopback checks. None contributes publisher rows.
 
-- Each placement compares 9,966 score rows with matching greedy IDs, 327
-  continuous outputs and 31 exact ID arrays. The 1,642 causal probes compare
-  the final prefill row and four teacher-forced cached rows over the entire
-  vocabulary. All 144 draft cases include a target comparison. The catalog
-  also has 40 cached MTP inputs and seven DSpark confidence probes.
-- The [acceptance policy](VALIDATION.md#independent-acceptance) requires
-  relative L2 at most 2%, cosine similarity at least 0.999 and at least
-  four shared top-five IDs for score rows. Greedy IDs and sparse candidate
-  support must match. The minimum measured cosine is 0.9999412.
-  Maximum PCM error is 1.233e-06 against the 0.05 bound.
-- Separately, each placement passes 718 cache comparisons, 69 storage
-  comparisons, 1,153 controlled-session checks, 150 speculative checks,
-  22 realtime checks and one residency check. MLX CPU also passes nine
-  Ring loopback cases. These checks contribute no publisher scores.
+## Error distribution
 
-### Magnitude by case
-
-Each case counts once at its largest row relative L2. Each lower bound is
-inclusive and each upper bound exclusive, except for the 2% policy limit.
+Each case counts once at its largest model output relative L2. Each lower
+bound is inclusive. The last band includes the 2% limit.
 
 | Placement | Below 0.01% | 0.01% to 0.1% | 0.1% to 1% | 1% to 2% |
 |---|---:|---:|---:|---:|
-| Candle CPU | 1,025 | 53 | 27 | 1 |
-| MLX CPU | 1,031 | 50 | 24 | 1 |
-| Candle Metal | 1,026 | 53 | 27 | 0 |
-| MLX Metal | 1,030 | 49 | 27 | 0 |
+| Candle CPU | 1,011 | 76 | 17 | 2 |
+| MLX CPU | 1,022 | 68 | 15 | 1 |
+| Candle Metal | 1,012 | 76 | 18 | 0 |
+| MLX Metal | 1,022 | 66 | 18 | 0 |
+| Worst across placements | 998 | 89 | 17 | 2 |
 
-Taking each case's worst row across all four placements, 1,021 cases
-are below 0.01%, 57 are between 0.01% and 0.1%, and 27 are between 0.1%
-and 1%. Only Gemma 2 BF16 exceeds 1%.
+## Family and storage coverage
 
-### Coverage by family and storage
-
-SafeTensors includes MLX formats. The error columns give the largest relative
-L2 over both backends on each device. The baseline is the CPU measurement
-at `4efdf505d`. It counts a case once if either backend fails acceptance.
-Of 729 such cases, 411 change a decision, 103 exceed 100% relative L2
-and 25 fail despite relative L2 below 2%. These categories overlap.
-The baseline includes reference and fixture defects as well as native
-differences. The complete baseline results are available with
+SafeTensors includes MLX formats. The error columns give the largest model
+output relative L2 across both backends. Input and row counts are per
+placement. The CPU baseline at `4efdf505d` counts a case once if either
+backend fails its original acceptance checks. Those failures include
+fixture and reference errors. In that baseline 411 cases change a
+decision, 103 exceed 100% relative L2 and 25 fail below 2% relative L2.
+These categories overlap. See the baseline with
 `git show 4efdf505d:validation/generated-checkpoint-results.md`.
+The current runs cover the additional processor, prefill and component
+checks above.
 
-| Family | GGUF | SafeTensors | Inputs | Baseline failures | CPU peak | Metal peak |
-|---|---:|---:|---:|---:|---:|---:|
-| `deepseek_v3` | 31 | 3 | 40 | 15 | 0.0003605% | 0.0003079% |
-| `deepseek_v4` | 36 | 28 | 104 | 42 | 0.00249% | 0.002377% |
-| `diffusion_gemma` | 5 | 9 | 32 | 14 | 0.00311% | 0.002884% |
-| `gemma2` | 0 | 1 | 1 | 0 | 1.106% | 0.9435% |
-| `gemma4` | 174 | 173 | 663 | 331 | 0.1818% | 0.1467% |
-| `glm4_moe_lite` | 57 | 11 | 74 | 24 | 0.006055% | 0.006088% |
-| `gpt_oss` | 17 | 1 | 18 | 5 | 0.0001048% | 0.0001079% |
-| `inkling` | 25 | 4 | 94 | 28 | 0.0004973% | 0.0004806% |
-| `inkling2_loop` | 29 | 14 | 110 | 35 | 0.002067% | 0.002269% |
-| `k2_horizon` | 0 | 4 | 4 | 0 | 8.832e-05% | 0.0001236% |
-| `kimi_linear` | 0 | 6 | 6 | 2 | 0.8598% | 0.823% |
-| `lfm2` | 38 | 11 | 49 | 27 | 0.8891% | 0.8891% |
-| `lfm3` | 8 | 2 | 10 | 8 | 0.0003829% | 0.001419% |
-| `lfm3_audio` | 10 | 1 | 66 | 7 | 0.0006308% | 0.0006434% |
-| `lfm3_vl` | 8 | 2 | 20 | 9 | 0.0004042% | 0.0002982% |
-| `llama` | 15 | 6 | 21 | 2 | 0.8767% | 0.8911% |
-| `moshi` | 0 | 2 | 2 | 1 | 3.077e-05% | 3.077e-05% |
-| `muse_glimmer` | 27 | 9 | 58 | 27 | 0.002543% | 0.007197% |
-| `muse_spark` | 15 | 8 | 43 | 17 | 0.001106% | 0.001318% |
-| `nanbeige` | 0 | 2 | 2 | 0 | 0.9446% | 0.8851% |
-| `nemotron_h` | 50 | 7 | 57 | 7 | 0.8062% | 0.8078% |
-| `nemotron_labs_diffusion` | 0 | 2 | 4 | 0 | 0.8143% | 0.8143% |
-| `nemotron_voicechat` | 2 | 10 | 99 | 0 | 0.8156% | 0.2959% |
-| `qwen2` | 0 | 2 | 2 | 0 | 0.627% | 0.6118% |
-| `qwen3` | 90 | 12 | 102 | 22 | 0.7171% | 0.9124% |
-| `qwen3_5` | 50 | 7 | 129 | 56 | 0.9501% | 0.9501% |
-| `qwen3_next` | 0 | 5 | 8 | 1 | 0.0001439% | 0.0001385% |
-| `qwen3_vl` | 30 | 1 | 62 | 12 | 0.7583% | 0.7583% |
-| `qwen3_vl_moe` | 1 | 1 | 4 | 2 | 0.9928% | 0.9928% |
-| `qwen4_exp` | 32 | 12 | 133 | 35 | 0.07023% | 0.07025% |
-| **All families** | 750 | 356 | 2,017 | 729 | 1.106% | 0.9928% |
+| Family | GGUF | SafeTensors | Inputs | Rows | Baseline failures | CPU peak | Metal peak |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `deepseek_v3` | 31 | 3 | 40 | 360 | 15 | 0.0003856% | 0.0003709% |
+| `deepseek_v4` | 36 | 28 | 170 | 8,997 | 42 | 0.002633% | 0.002377% |
+| `diffusion_gemma` | 5 | 9 | 32 | 256 | 14 | 0.004718% | 0.00494% |
+| `gemma2` | 0 | 1 | 1 | 9 | 0 | 1.106% | 0.9435% |
+| `gemma4` | 174 | 173 | 992 | 78,552 | 331 | 0.1818% | 0.1467% |
+| `glm4_moe_lite` | 57 | 11 | 74 | 665 | 24 | 0.006055% | 0.006088% |
+| `gpt_oss` | 17 | 1 | 18 | 162 | 5 | 0.0001271% | 0.0001126% |
+| `inkling` | 25 | 4 | 122 | 1,297 | 28 | 0.0005683% | 0.0005977% |
+| `inkling2_loop` | 29 | 14 | 110 | 1,069 | 35 | 0.06005% | 0.06037% |
+| `k2_horizon` | 0 | 4 | 4 | 36 | 0 | 0.0001165% | 0.00017% |
+| `kimi_linear` | 0 | 6 | 6 | 54 | 2 | 0.5868% | 0.6374% |
+| `lfm2` | 38 | 11 | 49 | 441 | 27 | 0.8891% | 0.8891% |
+| `lfm3` | 8 | 2 | 10 | 90 | 8 | 0.0003829% | 0.001419% |
+| `lfm3_audio` | 10 | 1 | 87 | 604 | 7 | 0.000642% | 0.0006563% |
+| `lfm3_vl` | 8 | 2 | 30 | 594 | 9 | 0.0004042% | 0.0004805% |
+| `llama` | 15 | 6 | 21 | 189 | 2 | 8.84e-05% | 8.519e-05% |
+| `moshi` | 0 | 2 | 2 | 305 | 1 | 3.077e-05% | 3.077e-05% |
+| `muse_glimmer` | 27 | 9 | 67 | 874 | 27 | 0.0122% | 0.01828% |
+| `muse_spark` | 15 | 8 | 50 | 743 | 17 | 0.001795% | 0.001777% |
+| `nanbeige` | 0 | 2 | 2 | 18 | 0 | 0.9446% | 0.89% |
+| `nemotron_h` | 50 | 7 | 57 | 513 | 7 | 0.8062% | 0.8078% |
+| `nemotron_labs_diffusion` | 0 | 2 | 4 | 26 | 0 | 0.8143% | 0.8143% |
+| `nemotron_voicechat` | 2 | 10 | 111 | 618 | 0 | 1.212% | 0.2959% |
+| `qwen2` | 0 | 2 | 2 | 18 | 0 | 0.627% | 0.6118% |
+| `qwen3` | 90 | 12 | 102 | 918 | 22 | 0.7426% | 0.9124% |
+| `qwen3_5` | 50 | 7 | 186 | 3,605 | 56 | 0.001118% | 0.001115% |
+| `qwen3_next` | 0 | 5 | 8 | 72 | 1 | 0.0001632% | 0.0001507% |
+| `qwen3_vl` | 30 | 1 | 93 | 1,935 | 12 | 0.8889% | 0.8684% |
+| `qwen3_vl_moe` | 1 | 1 | 6 | 108 | 2 | 0.05858% | 0.0586% |
+| `qwen4_exp` | 32 | 12 | 149 | 1,670 | 35 | 0.0702% | 0.07022% |
+| **All families** | 750 | 356 | 2,605 | 104,798 | 729 | 1.212% | 0.9435% |
 
-## Independent checks on reference interpretation
+## Reference cross-checks
 
-- Gemma 4 checks use direct Transformers loads, full-prefix replay and the
-  publisher candidate generator. They cover normalized target hidden states,
-  fixed-position assistant queries and inclusive local history. Independent
-  MXFP4 and NVFP4 decoding for the E2B assistants gives the same 50 tensors
-  and reproduces all three proposal rows exactly. With the same retained
-  keys, a change to publisher prefill chunking alone moves the last row
-  by about 0.205% relative L2 without changing its greedy ID.
-- Direct publisher checks cover the vision, waveform and projector paths,
-  including the channel order of both Gemma audio convolutions. Joint
-  DiffusionGemma forwards check the retained context on two refinement
-  passes. Inkling 2 checks cover time-ordered short-convolution taps and the
-  folded Markov head. Muse Spark checks retain both stored residual gains.
-- Independent DeepSeek loads check all 64 V4 targets and 23 prediction probes.
-  Maximum relative L2 between the two publisher paths is below 4.48e-6 for
-  target rows and 7.70e-6 for prediction. Ties use source order after checking
-  equality of the selected scores. The DSpark check uses actual predecessors.
-  Full-prefix Qwen3.8-Flash-Next replay checks 45 inputs across nine layouts
-  against cached and media probes within 1.28e-6 relative L2.
-- For the Gemma 2 BF16 case, a direct load verifies all 25 parameter
-  entries. Uncached joint and per-prefix forwards agree with the cached
-  publisher within 4.8e-7 relative L2. The 1.106% Candle CPU residual is
-  consistent with native BF16 activations. Widening only the lookup and
-  matching state precision in a diagnostic run gives 4.09e-7 or less.
-- For the Qwen3-VL BF16 GGUF and F16 projector, a direct Transformers load
-  verifies all 99 parameter entries, including the tied head. An uncached
-  forward agrees with the 10 cached image and video rows within 9.2e-7.
-  All placements include a focused check of the 121 Qwen3 and Qwen3-VL
-  GGUF cases with the primary checkpoint's text declaration.
-- Additional MLX CPU loopback checks send prepared Qwen3-VL and Qwen3.5
-  image and video features across two pipeline stages. They compare 40
-  rows on the publishing rank with one or two tensor partitions. All
-  greedy IDs agree. Maximum relative L2 is below 0.041%.
-- NVIDIA's streaming PersonaPlex generator reproduces all 289 categorical
-  rows. LiquidAI's encoder and codec checks include 48 discrete codes and
-  19,200 PCM samples. Linux x86-64 Candle CPU checks under emulation pass
-  40 cases, 77 inputs and 392 rows, including the compact LFM3 Audio case
-  using the pinned non-MKL PyTorch spectral operators.
-  The [validation guide](VALIDATION.md#generated-layouts) describes
-  artifact layouts and the separate storage checks.
+- Direct CPU FP32 Transformers loads of Kimi Linear BF16 and MLX affine4,
+  TinyLlama BF16, Qwen3-VL MoE split experts BF16 and Qwen3.5 MoE FP8
+  use independent name and scale conversion. Joint and individual uncached
+  prefix forwards reproduce the cached reference on 49 rows with matching
+  greedy IDs and relative L2 below 5.8e-7. The corresponding probes cover
+  early prompt rows and a cached step after frame selection.
+- The Gemma 2 BF16 direct load accounts for 25 parameter entries. The
+  uncached joint and individual prefix checks agree with the reference
+  within 4.8e-7 relative L2. The 1.106% Candle CPU residual is consistent
+  with native BF16 activations. Widening the lookup and matching state
+  precision in a Candle CPU diagnostic gives at most 4.09e-7 relative L2.
+- Direct Gemma 4 loads and the publisher candidate generator cover target
+  normalization, fixed assistant positions and local history. Independent
+  MXFP4 and NVFP4 decoding for E2B assistants reproduces the same 50 tensors
+  and all three proposal rows exactly. Changing prefill chunk size with
+  the same retained keys can move the final publisher row by about 0.205%
+  relative L2 with the same greedy ID. The Unified projector comparison
+  restores interleaved RGB for both planar weights and affine vectors.
+  The publisher checks both Gemma audio convolution channel orders.
+  Joint DiffusionGemma forwards cover two passes with retained context.
+- Direct checks of the Qwen3-VL BF16 GGUF and F16 projector account for 99
+  parameters, including the tied head. An uncached forward agrees with ten
+  cached image and video rows within 9.2e-7 relative L2. Inkling 2 checks
+  cover short-convolution tap order and folded Markov weights. Muse Spark
+  checks include both stored residual gains.
+- Independent DeepSeek loads check 64 V4 targets and 23 prediction probes.
+  Maximum relative L2 between the publisher paths is below 4.48e-6 for
+  target rows and 7.70e-6 for prediction. Ties use source order after
+  checking equality of the selected scores. Full-prefix Qwen3.8-Flash-Next
+  checks cover 45 inputs across nine layouts within 1.28e-6 relative L2.
+  NVIDIA's streaming PersonaPlex generator reproduces 289 categorical rows.
+- MLX CPU loopback checks send Qwen3-VL and Qwen3.5 image and video features
+  through two pipeline stages. The 40 rows on the publishing rank with one
+  or two tensor partitions agree within 0.041% relative L2, with matching
+  greedy IDs. The attached Qwen3.5 predictor also runs across two pipeline
+  stages under the ordinary budget and residency checks.
 
-The catalog has 3,111 layout file declarations at 454 pinned revisions.
-The [selection rules](VALIDATION.md#selecting-cases) cover primary and
-companion artifacts. The baseline audit at `4efdf505d` verifies the
-same publication inventory. Optional upstream header checks require
-authentication for six cases across five repositories. These are Gemma 2
-BF16, Llama 3.2 BF16, Muse Spark BF16 text and media, Muse Spark NVFP4
-text and PersonaPlex BF16. Their generated comparisons run offline.
+## Measurement and reproduction
 
-## Reproduction and limits
-
-The local measurements use catalog SHA-256
-`fc4ee2435e6e2961db32bde0de4ea65e4bd37c30180af4fb513fbf48a674c089`.
-The 2,017 inputs exclude the 118 additional `audio-tail` probes. Processor
-parity requires the [raw media checks](VALIDATION.md#independent-acceptance).
-Use the [generated checkpoint commands](VALIDATION.md#running-the-generated-catalog),
-[pinned packages](generated_checkpoints/requirements.txt) and
-[verified publisher sources](generated_checkpoints/publisher_sources.py).
-Measurements use Rust 1.100.1, the conformance profile, Python 3.12.13,
-PyTorch 2.15.0 and macOS 27.2.1 on Apple silicon. The reference always
-executes on CPU with FP32 weights and activations in eager evaluation mode.
-The full runs use seven Candle CPU workers, six MLX CPU workers and two
-workers per Metal placement with `RAYON_NUM_THREADS=4`. The 20 exclusive
-cases run singly within each placement. MLX CPU uses
+The Apple silicon full runs at `8dedd4ab8` use macOS 27.2.1, Rust 1.100.1,
+the conformance profile, Python 3.12.13 and PyTorch 2.15.0. Candle CPU
+uses six jobs, MLX CPU five and each Metal placement two. The 20 exclusive
+cases run singly per placement with `RAYON_NUM_THREADS=4`. MLX CPU uses
 `accelerate,distributed` and `--ring-loopback`.
 
-The three VoiceChat admission cases include numerical probes.
-Qwen3.5 GGUF prediction uses a native FP32 view decoded from the retained
-tail. The publisher separately decodes the original GGUF. Direct execution
-of an attached GGUF tail remains unverified. These local measurements cover
-generated artifacts. The [CI workflow](../.github/workflows/generated-checkpoints.yml)
-reports Linux CPU and macOS Metal results separately for each run. Released
-weights, CUDA device execution and physical multi-GPU inference require
-separate validation.
+Focused runs at `16f82405b` cover 408 cases on Candle CPU and 61 on each
+other placement. These include all 42 DeepSeek V4 and Inkling 2 SafeTensors
+cases and all 40 distinct combinations of processor, role and prepared
+tensor identity. Replayed inputs, per-row metrics, decisions and
+processor measurements agree with the full runs. The Candle CPU
+selection covers every raw media case. MLX CPU at `a2001064f` and
+Candle CPU at `ca51c7cd4` each cover 134 GGUF cases with 2,833 matching
+row measurements.
+
+The catalog SHA-256 is
+`8fc6f63740de2289d805863fd9551ef548f119c6bc2456a45b96e906ffa1c698`.
+All four [input digests](VALIDATION.md#reading-results) agree at
+`d5ea14f546f7e14b41a4af18f7f93696d72517f4d736820e48cb6845db0c61c7`.
+The digest covers replay and native processor tensors. Artifact paths
+and model outputs are excluded. Both sides of an individual comparison
+read the same generated weights.
+
+Focused checks under Linux x86-64 CPU emulation cover 71 cases, 267 inputs
+and 6,251 rows on Candle, including all 40 prepared input combinations and
+all 28 Inkling audio cases. MLX covers 14 cases, 42 inputs and 464 rows,
+including the seven Inkling cases with known platform sensitivity.
+Input digests match the same macOS selections. On Linux, 25 Candle cases
+covering 645 rows agree before and after the packed projection dispatch
+change.
+
+A separate check of those seven cases and the two mainline Inkling 2
+DSpark GGUF cases verifies the generated weights on macOS and Linux.
+All 13 distinct artifacts match, using SHA-256 over complete GGUF
+files and over sorted names, types, shapes and tensor digests for
+SafeTensors. The catalog-wide input digest does not cover weight bytes.
+
+The [validation guide](VALIDATION.md#generated-layouts) covers storage
+layouts and [case selection](VALIDATION.md#selecting-cases). The
+[CI workflow](../.github/workflows/generated-checkpoints.yml) reports
+Linux CPU and macOS Metal results separately for each run.
+Use the [catalog commands](VALIDATION.md#running-the-generated-catalog),
+[pinned packages](generated_checkpoints/requirements.txt) and
+[verified publisher sources](generated_checkpoints/publisher_sources.py).
+References run on CPU with dense FP32 weights and activations in eager
+evaluation mode. The check starts with supplied prompt IDs. Tokenization,
+arbitrary long rollouts, released weights, CUDA, ROCm and physical
+multi-GPU execution need separate evidence.
+
+The catalog identifies 3,111 layout file declarations at 454 pinned
+repository revisions. Optional upstream header checks require authentication
+for Gemma 2 BF16, Llama 3.2 BF16, Muse Spark BF16 text and media, Muse
+Spark NVFP4 text and PersonaPlex BF16. Their generated comparisons run
+offline.
