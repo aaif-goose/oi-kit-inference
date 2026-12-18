@@ -160,7 +160,10 @@ def compact_batch(cases, executable, placement, directory, timeout, supervisor, 
     return results
 
 
-CAUSAL = {"text", "image", "video", "audio", "audio-tail", "audio-prepared", "voicechat", "target", "target-accept"}
+CAUSAL = {
+    "text", "pool-transition", "image", "video", "audio", "audio-tail",
+    "audio-prepared", "voicechat", "target", "target-accept",
+}
 ACTIVATIONS = {
     "confidence",
     "speech",
@@ -394,6 +397,12 @@ def measurement(data: dict, row: dict, family: str) -> dict:
     replay = execution["replay"]
     if not isinstance(replay, dict) or not re.fullmatch(r"[a-f0-9]{64}", replay["sha256"]):
         raise ValueError("invalid publisher input digest")
+    if role == "pool-transition" and (
+        family != "deepseek_v4"
+        or replay["prompt"] != list(range(1, 10))
+        or replay["continuation"] != [10, 11, 12, 13]
+    ):
+        raise ValueError("incomplete pooled selection transition")
     for field in ("prompt", "continuation", "positions"):
         ids = replay.get(field, [])
         if not isinstance(ids, list) or any(type(i) is not int or i < 0 for i in ids):

@@ -2673,7 +2673,7 @@
       "format": "safetensors",
       "quantization": "MXFP4-FP8-UE8M0",
       "recipe": "deepseek-v4-flash-0731",
-      "reference_inputs": ["text", "target", "draft", "confidence"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence"],
       "tags": [
         "deepseek-v4-checkpoint",
         "embedded-prediction"
@@ -2715,7 +2715,7 @@
       "format": "safetensors",
       "quantization": "MXFP4-FP8-UE8M0",
       "recipe": "deepseek-v4-pro",
-      "reference_inputs": ["text", "target", "draft", "draft-cache"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "draft-cache"],
       "tags": [
         "cached-mtp",
         "deepseek-v4-checkpoint",
@@ -2740,7 +2740,7 @@
       "format": "safetensors",
       "quantization": "MXFP4-FP8-UE8M0",
       "recipe": "deepseek-v4-pro-0813",
-      "reference_inputs": ["text", "target", "draft", "confidence"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence"],
       "tags": [
         "deepseek-v4-checkpoint",
         "embedded-prediction"
@@ -2773,7 +2773,7 @@
       "format": "safetensors",
       "quantization": "FP8-UE8M0",
       "recipe": "deepseek-v4-pro-base",
-      "reference_inputs": ["text", "target", "draft", "draft-cache"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "draft-cache"],
       "tags": [
         "cached-mtp",
         "deepseek-v4-checkpoint",
@@ -2798,7 +2798,7 @@
       "format": "safetensors",
       "quantization": "MXFP4-FP8-UE8M0",
       "recipe": "deepseek-v4-flash",
-      "reference_inputs": ["text", "target", "draft", "draft-cache"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "draft-cache"],
       "tags": [
         "cached-mtp",
         "deepseek-v4-checkpoint",
@@ -2832,7 +2832,7 @@
       "format": "safetensors",
       "quantization": "FP8-UE8M0",
       "recipe": "deepseek-v4-flash-base",
-      "reference_inputs": ["text", "target", "draft", "draft-cache"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "draft-cache"],
       "tags": [
         "cached-mtp",
         "deepseek-v4-checkpoint",
@@ -2987,7 +2987,7 @@
       "format": "gguf",
       "quantization": "UD-IQ1_M",
       "recipe": "deepseek-v4-flash-gguf-ud-iq1-m",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3011,7 +3011,7 @@
       "format": "gguf",
       "quantization": "UD-IQ1_S",
       "recipe": "deepseek-v4-flash-gguf-ud-iq1-s",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3035,7 +3035,7 @@
       "format": "gguf",
       "quantization": "UD-IQ2_M",
       "recipe": "deepseek-v4-flash-gguf-ud-iq2-m",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3059,7 +3059,7 @@
       "format": "gguf",
       "quantization": "UD-IQ2_XXS",
       "recipe": "deepseek-v4-flash-gguf-ud-iq2-xxs",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3083,7 +3083,7 @@
       "format": "gguf",
       "quantization": "UD-IQ3_S",
       "recipe": "deepseek-v4-flash-gguf-ud-iq3-s",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3108,7 +3108,7 @@
       "format": "gguf",
       "quantization": "UD-IQ3_XXS",
       "recipe": "deepseek-v4-flash-gguf-ud-iq3-xxs",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3133,7 +3133,7 @@
       "format": "gguf",
       "quantization": "UD-IQ4_NL",
       "recipe": "deepseek-v4-flash-gguf-ud-iq4-nl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3158,7 +3158,7 @@
       "format": "gguf",
       "quantization": "UD-IQ4_XS",
       "recipe": "deepseek-v4-flash-gguf-ud-iq4-xs",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3183,7 +3183,7 @@
       "format": "gguf",
       "quantization": "UD-Q2_K_XL",
       "recipe": "deepseek-v4-flash-gguf-ud-q2-k-xl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3207,7 +3207,7 @@
       "format": "gguf",
       "quantization": "UD-Q3_K_M",
       "recipe": "deepseek-v4-flash-gguf-ud-q3-k-m",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3232,7 +3232,7 @@
       "format": "gguf",
       "quantization": "UD-Q3_K_XL",
       "recipe": "deepseek-v4-flash-gguf-ud-q3-k-xl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3257,7 +3257,7 @@
       "format": "gguf",
       "quantization": "UD-Q4_K_XL",
       "recipe": "deepseek-v4-flash-gguf-ud-q4-k-xl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3283,7 +3283,7 @@
       "format": "gguf",
       "quantization": "UD-Q8_K_XL",
       "recipe": "deepseek-v4-flash-gguf-ud-q8-k-xl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3309,7 +3309,7 @@
       "format": "gguf",
       "quantization": "UD-IQ1_M",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-iq1-m",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3333,7 +3333,7 @@
       "format": "gguf",
       "quantization": "UD-IQ1_S",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-iq1-s",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3357,7 +3357,7 @@
       "format": "gguf",
       "quantization": "UD-IQ2_M",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-iq2-m",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3381,7 +3381,7 @@
       "format": "gguf",
       "quantization": "UD-IQ2_XXS",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-iq2-xxs",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3405,7 +3405,7 @@
       "format": "gguf",
       "quantization": "UD-IQ3_S",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-iq3-s",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3430,7 +3430,7 @@
       "format": "gguf",
       "quantization": "UD-IQ3_XXS",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-iq3-xxs",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3455,7 +3455,7 @@
       "format": "gguf",
       "quantization": "UD-IQ4_NL",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-iq4-nl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3480,7 +3480,7 @@
       "format": "gguf",
       "quantization": "UD-IQ4_XS",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-iq4-xs",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3505,7 +3505,7 @@
       "format": "gguf",
       "quantization": "UD-Q2_K_XL",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-q2-k-xl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3529,7 +3529,7 @@
       "format": "gguf",
       "quantization": "UD-Q3_K_M",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-q3-k-m",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3554,7 +3554,7 @@
       "format": "gguf",
       "quantization": "UD-Q3_K_XL",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-q3-k-xl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3579,7 +3579,7 @@
       "format": "gguf",
       "quantization": "UD-Q4_K_XL",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-q4-k-xl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3605,7 +3605,7 @@
       "format": "gguf",
       "quantization": "UD-Q8_K_XL",
       "recipe": "deepseek-v4-flash-0731-gguf-ud-q8-k-xl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3631,7 +3631,7 @@
       "format": "gguf",
       "quantization": "MXFP4",
       "recipe": "deepseek-v4-gguf-mxfp4",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3663,7 +3663,7 @@
       "format": "gguf",
       "quantization": "Q2_K",
       "recipe": "deepseek-v4-gguf-q2-k",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -3695,7 +3695,7 @@
       "format": "gguf",
       "quantization": "Q2_K_S",
       "recipe": "deepseek-v4-gguf-q2-k-s",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -24314,7 +24314,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64-MXFP4",
       "recipe": "deepseek-v4-mlx-pro-8bit",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint",
         "prediction-metadata"
@@ -24347,7 +24347,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64-MXFP4",
       "recipe": "deepseek-v4-mlx-flash-8bit",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint",
         "prediction-metadata"
@@ -24380,7 +24380,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "deepseek-v4-mlx-legacy-8bit",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint",
         "prediction-metadata"
@@ -24404,7 +24404,7 @@
       "format": "safetensors",
       "quantization": "MXFP4",
       "recipe": "deepseek-v4-mlx-mxfp4",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint",
         "prediction-metadata"
@@ -24428,7 +24428,7 @@
       "format": "safetensors",
       "quantization": "MXFP8-MXFP4",
       "recipe": "deepseek-v4-mlx-mxfp8",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint",
         "prediction-metadata"
@@ -24452,7 +24452,7 @@
       "format": "safetensors",
       "quantization": "NVFP4-MXFP4",
       "recipe": "deepseek-v4-mlx-nvfp4",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint",
         "prediction-metadata"
@@ -24576,7 +24576,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE2-G128-MIXED",
       "recipe": "deepseek-v4-mlx-mixed-2bit",
-      "reference_inputs": ["text", "target", "draft", "confidence"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence"],
       "tags": [
         "deepseek-v4-checkpoint",
         "embedded-prediction"
@@ -24600,7 +24600,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE2-G128-OPTIQ",
       "recipe": "deepseek-v4-mlx-optiq-2bit",
-      "reference_inputs": ["text", "target", "draft", "confidence"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence"],
       "tags": [
         "deepseek-v4-checkpoint",
         "embedded-prediction"
@@ -24624,7 +24624,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64-MXFP4",
       "recipe": "deepseek-v4-mlx-flash-4bit",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -24647,7 +24647,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE5-G64-MXFP4",
       "recipe": "deepseek-v4-mlx-flash-5bit",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -24670,7 +24670,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE6-G64-MXFP4",
       "recipe": "deepseek-v4-mlx-flash-6bit",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -24693,7 +24693,7 @@
       "format": "safetensors",
       "quantization": "BF16-MXFP4",
       "recipe": "deepseek-v4-mlx-flash-bf16",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -24716,7 +24716,7 @@
       "format": "safetensors",
       "quantization": "BF16-MXFP4-MTP-MXFP8-MXFP4",
       "recipe": "deepseek-v4-mlx-standalone-mtp",
-      "reference_inputs": ["text", "target", "draft", "draft-cache"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "draft-cache"],
       "tags": [
         "cached-mtp",
         "deepseek-v4-checkpoint",
@@ -24750,7 +24750,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64-MXFP4",
       "recipe": "deepseek-v4-mlx-pro-4bit",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -24773,7 +24773,7 @@
       "format": "safetensors",
       "quantization": "BF16-MXFP4",
       "recipe": "deepseek-v4-mlx-pro-bf16",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -24796,7 +24796,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE3-G64",
       "recipe": "deepseek-v4-mlx-legacy-3bit",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -24819,7 +24819,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "deepseek-v4-mlx-legacy-4bit",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -24842,7 +24842,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "deepseek-v4-mlx-legacy-6bit",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -24865,7 +24865,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64-EXPERT2-G32-G64",
       "recipe": "deepseek-v4-mlx-flash-2bit-m-dq",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -24888,7 +24888,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64-EXPERT3",
       "recipe": "deepseek-v4-mlx-flash-3bit-dq",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -28059,7 +28059,7 @@
       "format": "gguf",
       "quantization": "UD-Q4_K_XL",
       "recipe": "deepseek-v4-pro-0813-gguf-ud-q4-k-xl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -28100,7 +28100,7 @@
       "format": "gguf",
       "quantization": "UD-Q8_K_XL",
       "recipe": "deepseek-v4-pro-0813-gguf-ud-q8-k-xl",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],
@@ -28141,7 +28141,7 @@
       "format": "safetensors",
       "quantization": "MXFP4-FP8-UE8M0",
       "recipe": "deepseek-v4-pro-unsloth",
-      "reference_inputs": ["text", "target", "draft", "draft-cache"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "draft-cache"],
       "tags": [
         "cached-mtp",
         "deepseek-v4-checkpoint",
@@ -28166,7 +28166,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64-EXPERT2-SPLIT-G32-G64",
       "recipe": "deepseek-v4-mlx-flash-2bit-dq",
-      "reference_inputs": ["text"],
+      "reference_inputs": ["text", "pool-transition"],
       "tags": [
         "deepseek-v4-checkpoint"
       ],

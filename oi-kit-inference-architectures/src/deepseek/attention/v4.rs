@@ -383,7 +383,9 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Indexer<B
         let pooled = self
             .compressor
             .forward(input, Some(cache), 1, offset, context)?;
-        if pooled.dim(1) == 0 {
+        // Both compressors must advance even when every position fits. Until
+        // the pool overflows, the caller uses its full mask and needs no ranking.
+        if pooled.dim(1) <= self.top_k {
             return Ok((pooled, None));
         }
         let batch = input.dim(0);
@@ -402,7 +404,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Indexer<B
                 pooled_keys: &pooled,
                 head_weights: &head_weights,
                 mask: mask.as_ref(),
-                top_k: self.top_k.min(pooled.dim(1)),
+                top_k: self.top_k,
                 scale: (self.head_dimensions as f32).sqrt().recip(),
                 head_scale: (self.heads as f32).sqrt().recip(),
             },
@@ -680,40 +682,38 @@ impl<
                             context,
                         )?
                     }
-                    V4AttentionPolicy::Compressed { ratio: 4 } => {
+                    V4AttentionPolicy::Compressed { ratio } => {
                         let pooled = self
                             .compressor
                             .as_mut()
-                            .expect("ratio-four V4 layer has a compressor")
+                            .expect("compressed V4 layer has a compressor")
                             .forward(input, Some(cache), 0, offset, context)?;
-                        let (_, positions) = self
-                            .indexer
-                            .as_mut()
-                            .expect("ratio-four V4 layer has an indexer")
-                            .forward(input, &query_residual, &self.rope, cache, offset, context)?;
-                        if pooled.dim(1) == 0
-                            || pooled.dim(1) <= self.indexer.as_ref().expect("indexer").top_k
-                        {
-                            let pooled_mask = cache.pooling_mask(0, tokens, offset, context)?;
-                            B::pooled_attention(
-                                PooledAttentionInput {
-                                    queries: &query,
-                                    local: &local,
-                                    pooled: &pooled,
-                                    scale: self.scale,
-                                    local_mask: Some(local_mask),
-                                    pooled_mask: pooled_mask.as_ref(),
-                                    sinks: Some(self.sinks.as_ref()),
-                                },
-                                context,
-                            )?
+                        let positions = if ratio == 4 {
+                            let (keys, positions) = self
+                                .indexer
+                                .as_mut()
+                                .expect("ratio-four V4 layer has an indexer")
+                                .forward(
+                                    input,
+                                    &query_residual,
+                                    &self.rope,
+                                    cache,
+                                    offset,
+                                    context,
+                                )?;
+                            if keys.dim(1) != pooled.dim(1) {
+                                return Err(Error::backend(
+                                    "V4 indexer and attention pools differ in length",
+                                ));
+                            }
+                            positions
                         } else {
-                            let positions = positions
-                                .as_ref()
-                                .expect("non-empty V4 pool has selected positions");
+                            None
+                        };
+                        let pooled_mask = cache.pooling_mask(0, tokens, offset, context)?;
+                        if let Some(positions) = positions.as_ref() {
                             instrumentation.observe("selected_indexes", positions)?;
-                            let full_pool_mask = cache.pooling_mask(0, tokens, offset, context)?;
-                            let selected_pool_mask = full_pool_mask
+                            let selected_pool_mask = pooled_mask
                                 .as_ref()
                                 .map(|mask| B::gather_pooled_mask(mask, positions, context))
                                 .transpose()?;
@@ -739,27 +739,20 @@ impl<
                                 },
                                 context,
                             )?
+                        } else {
+                            B::pooled_attention(
+                                PooledAttentionInput {
+                                    queries: &query,
+                                    local: &local,
+                                    pooled: &pooled,
+                                    scale: self.scale,
+                                    local_mask: Some(local_mask),
+                                    pooled_mask: pooled_mask.as_ref(),
+                                    sinks: Some(self.sinks.as_ref()),
+                                },
+                                context,
+                            )?
                         }
-                    }
-                    V4AttentionPolicy::Compressed { .. } => {
-                        let pooled = self
-                            .compressor
-                            .as_mut()
-                            .expect("compressed V4 layer has a compressor")
-                            .forward(input, Some(cache), 0, offset, context)?;
-                        let pooled_mask = cache.pooling_mask(0, tokens, offset, context)?;
-                        B::pooled_attention(
-                            PooledAttentionInput {
-                                queries: &query,
-                                local: &local,
-                                pooled: &pooled,
-                                scale: self.scale,
-                                local_mask: Some(local_mask),
-                                pooled_mask: pooled_mask.as_ref(),
-                                sinks: Some(self.sinks.as_ref()),
-                            },
-                            context,
-                        )?
                     }
                 }
             }

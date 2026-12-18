@@ -61,12 +61,27 @@ impl Rows {
         }
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if input.device().is_metal() {
+            let (kernel, grid, group) =
+                if matches!(self.stage, Stage::TopIndices) && self.stride <= 512 {
+                    // One group per row. A full merge retains the leading 512
+                    // positions and admits the next 512 candidates.
+                    let group = self.width.clamp(64, 512).next_power_of_two() as usize / 2;
+                    let mut grid = crate::metal::size(group);
+                    grid.height = self.rows as usize;
+                    ("f32_top_indices_tiled", grid, group)
+                } else {
+                    (
+                        self.stage.kernel(),
+                        crate::metal::size(self.rows as usize),
+                        32,
+                    )
+                };
             return crate::metal::Launch {
-                kernel: self.stage.kernel(),
+                kernel,
                 shape: &shape,
                 dtype: self.stage.dtype(),
-                grid: crate::metal::size(self.rows as usize),
-                group: 32,
+                grid,
+                group,
             }
             .unary(
                 input,
