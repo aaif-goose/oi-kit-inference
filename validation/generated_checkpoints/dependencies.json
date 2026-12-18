@@ -604,6 +604,10 @@
       "all": true
     },
     {
+      "path": "safemlx-sys/src/mlx-c/patches/mlx-metal-affine-projection.patch",
+      "all": true
+    },
+    {
       "path": "safemlx-sys/src/mlx-c/patches/mlx-metal-aligned-projection.patch",
       "all": true
     },
