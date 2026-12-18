@@ -1105,6 +1105,130 @@ pub(crate) enum GroupEpilogue<'a> {
     Gated(GatedValues),
 }
 
+/// What a grouped launch of `problems` with an epilogue runs, after the
+/// checks every grouped kernel shares.
+pub(crate) struct GroupLaunch<'a> {
+    /// 0 stores each value, 1 the residual sum, 2 the gated value.
+    pub mode: i32,
+    pub residual: Option<(&'a DeviceBuffer, usize)>,
+    pub gated: GatedValues,
+    /// The problems with blocks of their own: all of them, or the gate
+    /// alone, whose blocks also run the up problem.
+    pub count: usize,
+}
+
+/// The shared checks of a grouped launch (`what` names the kernel in the
+/// errors): one to [`MAX_GROUPS`] problems with `m == 1` sharing one input
+/// row (buffer, offset and stride), dtypes and `k`; a residual epilogue
+/// takes one problem; a gated one a gate and an up problem of equal `n`,
+/// `alpha` and bias presence. Each kernel also checks that the gate and up
+/// weights have the same strides.
+pub(crate) fn group_launch<'a>(
+    what: &str,
+    problems: &[Problem<'_>],
+    epilogue: GroupEpilogue<'a>,
+) -> Result<GroupLaunch<'a>> {
+    let invalid = |reason: &str| Err(Error::InvalidArgument(format!("{what}: {reason}")));
+    let Some(first) = problems.first() else {
+        return invalid("no problems");
+    };
+    if problems.len() > MAX_GROUPS {
+        return invalid("too many problems");
+    }
+    let shares_input = |problem: &Problem<'_>| {
+        problem.m == 1
+            && problem.batch == 1
+            && problem.dtype == first.dtype
+            && problem.out == first.out
+            && problem.k == first.k
+            && std::ptr::eq(problem.a.buffer, first.a.buffer)
+            && problem.a.offset == first.a.offset
+            && problem.a.col == first.a.col
+    };
+    if !problems.iter().all(shares_input) {
+        return invalid("problems must be single rows of one shared input");
+    }
+    let mut launch = GroupLaunch {
+        mode: 0,
+        residual: None,
+        gated: GatedValues::default(),
+        count: problems.len(),
+    };
+    match epilogue {
+        GroupEpilogue::Plain => {}
+        GroupEpilogue::Residual(buffer, offset) => {
+            if problems.len() != 1 {
+                return invalid("a residual epilogue takes one problem");
+            }
+            launch.mode = 1;
+            launch.residual = Some((buffer, offset));
+        }
+        GroupEpilogue::Gated(values) => {
+            let [gate, up] = problems else {
+                return invalid("a gated epilogue takes a gate and an up problem");
+            };
+            if gate.n != up.n || gate.alpha != up.alpha || gate.bias.is_some() != up.bias.is_some()
+            {
+                return invalid("gate and up projections differ in geometry");
+            }
+            launch.mode = 2;
+            launch.gated = values;
+            launch.count = 1;
+        }
+    }
+    Ok(launch)
+}
+
+/// Packs the grouped kernels' leading arguments: `x`, then the output,
+/// weight and bias of each of [`MAX_GROUPS`] groups (null for a missing
+/// group, and for the up problem's output in the gated mode unless
+/// `up_output`), then the residual.
+pub(crate) fn pack_group_arguments(
+    args: &mut KernelArgs,
+    problems: &[Problem<'_>],
+    launch: &GroupLaunch<'_>,
+    up_output: bool,
+) -> Result<()> {
+    let first = &problems[0];
+    let (size, out_size) = (first.dtype.size(), first.out.size());
+    args.input_at(
+        first.a.buffer,
+        mul(first.a.offset, size, "grouped operand offset")?,
+    )?;
+    for index in 0..MAX_GROUPS {
+        match problems.get(index) {
+            Some(problem) => {
+                if launch.mode == 2 && index == 1 && !up_output {
+                    args.value(0u64);
+                } else {
+                    args.buffer_at(
+                        problem.c.buffer,
+                        mul(problem.c.offset, out_size, "grouped operand offset")?,
+                    )?;
+                }
+                args.input_at(
+                    problem.b.buffer,
+                    mul(problem.b.offset, size, "grouped operand offset")?,
+                )?;
+                match problem.bias {
+                    Some((buffer, offset)) => {
+                        args.input_at(buffer, mul(offset, size, "bias offset")?)?
+                    }
+                    None => args.value(0u64),
+                };
+            }
+            None => {
+                args.value(0u64).value(0u64).value(0u64);
+            }
+        }
+    }
+    match launch.residual {
+        Some((buffer, offset)) => args.input_at(buffer, mul(offset, size, "residual offset")?)?,
+        None => args.value(0u64),
+    };
+    Ok(())
+}
+
 /// The matrix-vector grouped kernel for `dtype` with or without 16-byte
 /// loads.
 pub(crate) fn grouped_source(dtype: DType, vector: bool) -> Result<&'static KernelSource> {
@@ -1155,31 +1279,8 @@ pub(crate) fn launch_grouped(
     problems: &[Problem<'_>],
     epilogue: GroupEpilogue<'_>,
 ) -> Result<Completion> {
-    let invalid = |reason: &str| {
-        Err(Error::InvalidArgument(format!(
-            "grouped matrix-vector: {reason}"
-        )))
-    };
-    let Some(first) = problems.first() else {
-        return invalid("no problems");
-    };
-    if problems.len() > MAX_GROUPS {
-        return invalid("too many problems");
-    }
-    let dtype = first.dtype;
-    let size = dtype.size();
-    let shares_input = |problem: &Problem<'_>| {
-        problem.m == 1
-            && problem.batch == 1
-            && problem.dtype == dtype
-            && problem.k == first.k
-            && std::ptr::eq(problem.a.buffer, first.a.buffer)
-            && problem.a.offset == first.a.offset
-            && problem.a.col == first.a.col
-    };
-    if !problems.iter().all(shares_input) {
-        return invalid("problems must be single rows of one shared input");
-    }
+    let launch = group_launch("grouped matrix-vector", problems, epilogue)?;
+    let dtype = problems[0].dtype;
     let mut set = GroupSet::default();
     let mut vector = true;
     let mut blocks = 0u32;
@@ -1195,68 +1296,23 @@ pub(crate) fn launch_grouped(
         set.geometry[index] = plan.geometry;
         set.block_end[index] = blocks as i32;
     }
-    set.count = problems.len() as i32;
-    let mut residual = None;
-    match epilogue {
-        GroupEpilogue::Plain => {}
-        GroupEpilogue::Residual(buffer, offset) => {
-            if problems.len() != 1 {
-                return invalid("a residual epilogue takes one problem");
-            }
-            set.mode = 1;
-            residual = Some((buffer, offset));
+    if launch.mode == 2 {
+        let (g, u) = (set.geometry[0], set.geometry[1]);
+        if (g.w_row, g.w_col, g.bias_stride) != (u.w_row, u.w_col, u.bias_stride) {
+            return Err(Error::InvalidArgument(
+                "grouped matrix-vector: gate and up projections differ in geometry".into(),
+            ));
         }
-        GroupEpilogue::Gated(values) => {
-            let (gate, up) = match problems {
-                [gate, up] => (gate, up),
-                _ => return invalid("a gated epilogue takes a gate and an up problem"),
-            };
-            let (g, u) = (set.geometry[0], set.geometry[1]);
-            if gate.n != up.n
-                || (g.w_row, g.w_col, g.bias_stride) != (u.w_row, u.w_col, u.bias_stride)
-                || gate.bias.is_some() != up.bias.is_some()
-            {
-                return invalid("gate and up projections differ in geometry");
-            }
-            set.mode = 2;
-            set.gated = values;
-            // The up problem runs inside the gate problem's blocks.
-            set.count = 1;
-            blocks = set.block_end[0] as u32;
-        }
+        blocks = set.block_end[0] as u32;
     }
+    set.count = launch.count as i32;
+    set.mode = launch.mode;
+    set.gated = launch.gated;
     let block = block_threads(device);
     let (function, _) =
         device.load_kernel(grouped_source(dtype, vector)?, &KernelCompiler::global())?;
     let mut args = KernelArgs::new();
-    args.input_at(first.a.buffer, address(&first.a, size)?)?;
-    for index in 0..MAX_GROUPS {
-        match problems.get(index) {
-            Some(problem) => {
-                let map = mapping(problem);
-                let (w, _, _) = map.w;
-                if matches!(epilogue, GroupEpilogue::Gated(_)) && index == 1 {
-                    args.value(0u64);
-                } else {
-                    args.buffer_at(problem.c.buffer, address(&problem.c, size)?)?;
-                }
-                args.input_at(w.buffer, address(w, size)?)?;
-                match problem.bias {
-                    Some((buffer, offset)) => {
-                        args.input_at(buffer, mul(offset, size, "bias offset")?)?
-                    }
-                    None => args.value(0u64),
-                };
-            }
-            None => {
-                args.value(0u64).value(0u64).value(0u64);
-            }
-        }
-    }
-    match residual {
-        Some((buffer, offset)) => args.input_at(buffer, mul(offset, size, "residual offset")?)?,
-        None => args.value(0u64),
-    };
+    pack_group_arguments(&mut args, problems, &launch, false)?;
     args.value(set);
     let accumulator = if dtype == DType::F64 { 8 } else { 4 };
     let copies = if set.mode == 2 { 2 } else { 1 };
