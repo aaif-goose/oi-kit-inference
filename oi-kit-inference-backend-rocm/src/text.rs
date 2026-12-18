@@ -236,6 +236,11 @@ impl oi_kit_inference_core::preparation::NativePreparation for RocmPreparation {
             .with_input_modalities(oi_kit_inference_core::InputModalities::TEXT)
             .with_replicated_text_facts(&self.facts(StateComponentPlacement::Device));
         facts.eager_layer_workspace = true;
+        facts.gated_delta_scan = Some(
+            oi_kit_inference_core::recurrent::GatedDeltaScanWorkspace::Chunked(
+                crate::recurrent::SCAN,
+            ),
+        );
         facts
     }
 

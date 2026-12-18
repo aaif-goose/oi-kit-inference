@@ -697,6 +697,18 @@ impl GenerationSampler {
         B::sample_raw(&logits, temperature, random, context)
     }
 
+    /// Whether selection at temperature zero is the first largest admitted
+    /// score of the unprocessed row: the penalties leave the row unchanged
+    /// and truncation keeps that score (top-k and top-p always keep the
+    /// first maximum; min-p keeps it unless it exceeds one).
+    pub(crate) fn keeps_first_maximum(&self) -> bool {
+        let penalties = self.penalty_config();
+        (penalties.is_identity()
+            || self.generated_tokens.is_empty()
+            || penalties.repeat_last_n == 0)
+            && (self.min_p <= 1.0 || self.min_p.is_nan())
+    }
+
     fn process_for<B: SamplingBackend>(
         &self,
         logits: &B::Logits,
@@ -946,6 +958,20 @@ fn validate_positive_finite(name: &str, value: f32) -> Result<(), SamplingConfig
     }
 }
 
+/// The number of leading vocabulary ids `filter` admits when it admits
+/// exactly those (`usize::MAX` for no filter), or `None` when it admits no
+/// id or excludes one before an admitted one.
+pub(crate) fn admitted_prefix(filter: &oi_kit_inference_core::TokenFilter) -> Option<usize> {
+    let Some(mask) = filter.allowed_mask() else {
+        return Some(usize::MAX);
+    };
+    let admitted = mask
+        .iter()
+        .position(|allowed| !allowed)
+        .unwrap_or(mask.len());
+    (admitted > 0 && !mask[admitted..].iter().any(|allowed| *allowed)).then_some(admitted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::MirostatV2Sampler;
@@ -959,5 +985,108 @@ mod tests {
         sampler.reset();
         assert_eq!(sampler.mu(), 10.0);
         assert!(sampler.generated_tokens().is_empty());
+    }
+
+    /// Wherever `keeps_first_maximum` holds, selection at temperature zero
+    /// equals the greedy rule over the unprocessed row, errors included.
+    #[test]
+    fn plain_greedy_selection_is_the_first_maximum() {
+        use super::GenerationSampler;
+        use oi_kit_inference_core::sampling::host::{GreedyOutcome, HostSampling, HostScores};
+        use oi_kit_inference_core::sampling::SamplingBackend as _;
+        use oi_kit_inference_core::TokenFilter;
+
+        fn rule(row: &[f32]) -> GreedyOutcome {
+            if row
+                .iter()
+                .any(|&s| s != f32::NEG_INFINITY && !s.is_finite())
+            {
+                return GreedyOutcome::NonFinite;
+            }
+            let mut best: Option<(u32, f32)> = None;
+            for (i, &s) in row.iter().enumerate() {
+                if s != f32::NEG_INFINITY && best.is_none_or(|(_, m)| s > m) {
+                    best = Some((i as u32, s));
+                }
+            }
+            best.map_or(GreedyOutcome::Empty, |(i, _)| GreedyOutcome::Token(i))
+        }
+
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let samplers = [
+            GenerationSampler::new(),
+            GenerationSampler::new().top_k(1).top_p(0.0).min_p(1.0),
+            GenerationSampler::new().top_k(0).top_p(1.0).min_p(0.0),
+            GenerationSampler::new().top_p(f32::NAN).min_p(f32::NAN),
+            GenerationSampler::new().penalties(1.3, 64, 0.5, 0.5),
+            GenerationSampler::new()
+                .penalties(1.3, 0, 0.5, 0.5)
+                .with_generated_tokens([1, 2, 3]),
+            GenerationSampler::new()
+                .penalties(1.3, 64, 0.5, 0.5)
+                .with_generated_tokens([1, 2, 3]),
+            GenerationSampler::new().min_p(1.5),
+        ];
+        let mut plain_checked = 0;
+        for case in 0..4000 {
+            let len = 1 + (next() % 70) as usize;
+            let mut row: Vec<f32> = (0..len).map(|_| (next() % 9) as f32 - 4.0).collect();
+            match case % 7 {
+                0 => row[(next() as usize) % len] = f32::NAN,
+                1 => row[(next() as usize) % len] = f32::INFINITY,
+                2 => row.iter_mut().for_each(|s| *s = f32::NEG_INFINITY),
+                3 => row
+                    .iter_mut()
+                    .for_each(|s| *s = if *s > 0.0 { -0.0 } else { 0.0 }),
+                4 => row[(next() as usize) % len] = f32::NEG_INFINITY,
+                _ => {}
+            }
+            let sampler = &samplers[case % samplers.len()];
+            let filter = match next() % 4 {
+                0 => TokenFilter::All,
+                1 => {
+                    let admitted = 1 + (next() as usize) % (len + 3);
+                    TokenFilter::allowed((0..admitted).map(|_| true).collect()).unwrap()
+                }
+                2 => {
+                    let width = 1 + (next() as usize) % (len + 3);
+                    let mut mask: Vec<bool> = (0..width).map(|_| next() % 4 != 0).collect();
+                    mask[0] = true;
+                    TokenFilter::allowed(mask).unwrap()
+                }
+                _ => {
+                    let width = len + (next() as usize) % 3;
+                    let cut = (next() as usize) % width;
+                    TokenFilter::allowed((0..width).map(|i| i <= cut).collect()).unwrap()
+                }
+            };
+            let scores = HostScores::from_row(row.clone()).unwrap();
+            let host = HostSampling::apply_token_filter(&scores, &filter, &())
+                .and_then(|scores| sampler.select::<HostSampling>(&scores, 0.0, None, &()));
+            if let (true, Some(admitted)) = (
+                sampler.keeps_first_maximum(),
+                super::admitted_prefix(&filter),
+            ) {
+                plain_checked += 1;
+                let device = rule(&row[..len.min(admitted)]).token();
+                match (&host, &device) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "row {row:?}"),
+                    (Err(a), Err(b)) => {
+                        assert_eq!(a.kind(), b.kind());
+                        assert_eq!(a.to_string(), b.to_string(), "row {row:?}");
+                    }
+                    _ => panic!("row {row:?}: host {host:?}, greedy {device:?}"),
+                }
+            }
+        }
+        assert!(plain_checked > 1500);
+        assert!(!samplers[6].keeps_first_maximum());
+        assert!(!samplers[7].keeps_first_maximum());
     }
 }

@@ -647,34 +647,7 @@ impl IndexStatus {
     /// not from the staging pool, so live observations hold four bytes
     /// each.
     pub fn observe(&self, stream: &Stream) -> Result<StatusObservation> {
-        self.word.check_device(stream)?;
-        let offset = mul(
-            self.word.layout.offset(),
-            DType::U32.size(),
-            "status offset",
-        )?;
-        let mut mailbox = lock(&self.mailbox);
-        let (slab, slot) = mailbox.acquire(stream)?;
-        let copied = stream.copy_device_to_host(
-            &self.word.buffer,
-            offset,
-            &mut mailbox.slabs[slab],
-            slot * 4,
-            4,
-        );
-        let completion = match copied {
-            Ok(completion) => completion,
-            Err(error) => {
-                mailbox.free.push((slab, slot));
-                return Err(error);
-            }
-        };
-        Ok(StatusObservation {
-            mailbox: Arc::clone(&self.mailbox),
-            slot: Mutex::new(Some((slab, slot))),
-            completion,
-            flags: OnceLock::new(),
-        })
+        observe_word(&self.mailbox, stream, &self.word)
     }
 
     /// [`Self::observe`], then clears the flags after the copy on
@@ -687,6 +660,57 @@ impl IndexStatus {
     }
 }
 
+/// Enqueues a copy of the U32 element of `word` into a slot of `mailbox`.
+fn observe_word(
+    mailbox: &Arc<Mutex<Mailbox>>,
+    stream: &Stream,
+    word: &Array,
+) -> Result<StatusObservation> {
+    word.check_device(stream)?;
+    let offset = mul(word.layout.offset(), DType::U32.size(), "word offset")?;
+    let mut slots = lock(mailbox);
+    let (slab, slot) = slots.acquire(stream)?;
+    let copied =
+        stream.copy_device_to_host(&word.buffer, offset, &mut slots.slabs[slab], slot * 4, 4);
+    let completion = match copied {
+        Ok(completion) => completion,
+        Err(error) => {
+            slots.free.push((slab, slot));
+            return Err(error);
+        }
+    };
+    Ok(StatusObservation {
+        mailbox: Arc::clone(mailbox),
+        slot: Mutex::new(Some((slab, slot))),
+        completion,
+        flags: OnceLock::new(),
+    })
+}
+
+/// Four-byte pinned slots that single U32 words are copied into without
+/// waiting, as [`IndexStatus::observe`] copies its flags. Clones share the
+/// slots.
+#[derive(Clone, Debug, Default)]
+pub struct WordMailbox {
+    mailbox: Arc<Mutex<Mailbox>>,
+}
+
+impl WordMailbox {
+    /// Enqueues a copy of `word`, a U32 array of one element, as written by
+    /// the work enqueued before on `stream`, and returns without waiting;
+    /// the observation's [`StatusObservation::flags`] is the copied word.
+    pub fn observe(&self, stream: &Stream, word: &Array) -> Result<StatusObservation> {
+        word.expect_dtype("observe word", DType::U32)?;
+        if word.element_count() != 1 {
+            return Err(Error::InvalidArgument(format!(
+                "a word observation copies one element, got shape {:?}",
+                word.shape()
+            )));
+        }
+        observe_word(&self.mailbox, stream, word)
+    }
+}
+
 fn flags_result(flags: u32) -> Result<()> {
     match flags {
         0 => Ok(()),
@@ -695,9 +719,10 @@ fn flags_result(flags: u32) -> Result<()> {
 }
 
 /// A pending host copy of an [`IndexStatus`] word, from
-/// [`IndexStatus::observe`]. Its pinned slot is released when the flags
-/// are first read; dropping it unread releases the slot once the copy is
-/// releasable.
+/// [`IndexStatus::observe`], or of another word, from
+/// [`WordMailbox::observe`] (its "flags" are then that word). Its pinned
+/// slot is released when the flags are first read; dropping it unread
+/// releases the slot once the copy is releasable.
 pub struct StatusObservation {
     mailbox: Arc<Mutex<Mailbox>>,
     slot: Mutex<Option<(usize, usize)>>,
@@ -1500,8 +1525,11 @@ impl Array {
         Ok(out)
     }
 
-    /// [`Self::concatenate`] into `dst`, one copy per non-empty input into
-    /// its range of `dst` along `axis`. No input may overlap `dst`.
+    /// [`Self::concatenate`] into `dst`: each non-empty input is copied
+    /// into its range of `dst` along `axis`, all in one launch when there
+    /// are at most [`MAX_COPY_PAIRS`](super::MAX_COPY_PAIRS) of them and
+    /// their ranges occupy disjoint byte spans (as with a single leading
+    /// row), otherwise one copy per input. No input may overlap `dst`.
     pub fn concatenate_into(
         stream: &Stream,
         inputs: &[&Array],
@@ -1519,6 +1547,30 @@ impl Array {
             input.check_device(stream)?;
         }
         check_disjoint(OP, dst, inputs)?;
+        let filled: Vec<&Array> = inputs
+            .iter()
+            .copied()
+            .filter(|input| input.element_count() > 0)
+            .collect();
+        if (2..=super::MAX_COPY_PAIRS).contains(&filled.len()) {
+            let mut parts = Vec::with_capacity(filled.len());
+            let mut start = 0;
+            for input in inputs {
+                let len = input.shape()[axis];
+                if input.element_count() > 0 {
+                    parts.push(dst.narrow(axis, start, len)?);
+                }
+                start += len;
+            }
+            let mut pairs: Vec<(&Array, &mut Array)> =
+                filled.iter().copied().zip(parts.iter_mut()).collect();
+            // Parts whose byte spans interleave (several leading rows) are
+            // refused before anything is enqueued; they copy one by one.
+            match Self::copy_pairs(stream, &mut pairs) {
+                Err(Error::Layout { .. }) => {}
+                result => return result,
+            }
+        }
         // Every copy is prepared before the first is enqueued.
         let mut copies = Vec::with_capacity(inputs.len());
         let mut start = 0;

@@ -60,13 +60,12 @@ struct Application {
     rounding: RotaryRounding,
 }
 
-fn apply(
+fn params(
     input: &RocmTensor,
     angles: Angles<'_>,
     application: &Application,
     offset: i32,
-    context: &RocmContext,
-) -> Result<RocmTensor, Error> {
+) -> Result<(RotaryParams, Option<f32>), Error> {
     require_float(input, "rotary position encoding")?;
     let dims = size(application.dims)?;
     let rank = input.rank();
@@ -76,25 +75,80 @@ fn apply(
     if !application.scale.is_finite() {
         return Err(invalid("invalid rotary base or position scale"));
     }
-    let angles = match angles {
-        Angles::Table(table) => RotaryAngles::Table(table),
-        Angles::Recurrent { base } => RotaryAngles::Recurrent {
-            step: base.powf(-2. / dims as f32),
+    let step = match angles {
+        Angles::Table(_) => None,
+        Angles::Recurrent { base } => Some(base.powf(-2. / dims as f32)),
+    };
+    Ok((
+        RotaryParams {
+            dims,
+            adjacent: application.adjacent,
+            offset: i64::from(offset),
+            scale: application.scale,
+            amplitude: application.amplitude,
+            rounding: application.rounding,
         },
-    };
-    let params = RotaryParams {
-        dims,
-        adjacent: application.adjacent,
-        offset: i64::from(offset),
-        scale: application.scale,
-        amplitude: application.amplitude,
-        rounding: application.rounding,
-    };
+        step,
+    ))
+}
+
+fn device_angles<'a>(angles: &Angles<'a>, step: Option<f32>) -> RotaryAngles<'a> {
+    match (angles, step) {
+        (Angles::Table(table), _) => RotaryAngles::Table(table),
+        (Angles::Recurrent { .. }, step) => RotaryAngles::Recurrent {
+            step: step.unwrap_or(0.0),
+        },
+    }
+}
+
+fn apply(
+    input: &RocmTensor,
+    angles: Angles<'_>,
+    application: &Application,
+    offset: i32,
+    context: &RocmContext,
+) -> Result<RocmTensor, Error> {
+    let (params, step) = params(input, angles_ref(&angles), application, offset)?;
     wrap(
-        input.array().rotary(context.stream(), angles, &params),
+        input
+            .array()
+            .rotary(context.stream(), device_angles(&angles, step), &params),
         context,
         "rotary position encoding",
     )
+}
+
+/// [`apply`] to two inputs of one dtype in one launch.
+fn apply_pair(
+    first: &RocmTensor,
+    second: &RocmTensor,
+    angles: Angles<'_>,
+    application: &Application,
+    offset: i32,
+    context: &RocmContext,
+) -> Result<(RocmTensor, RocmTensor), Error> {
+    let (params, step) = params(first, angles_ref(&angles), application, offset)?;
+    self::params(second, angles_ref(&angles), application, offset)?;
+    let (a, b) = first
+        .array()
+        .rotary_pair(
+            context.stream(),
+            second.array(),
+            device_angles(&angles, step),
+            &params,
+        )
+        .map_err(native(context, "rotary position encoding"))?;
+    Ok((
+        wrap(Ok(a), context, "rotary position encoding")?,
+        wrap(Ok(b), context, "rotary position encoding")?,
+    ))
+}
+
+fn angles_ref<'a>(angles: &Angles<'a>) -> Angles<'a> {
+    match angles {
+        Angles::Table(table) => Angles::Table(table),
+        Angles::Recurrent { base } => Angles::Recurrent { base: *base },
+    }
 }
 
 /// The `Tensor::rope` contract: generated frequencies, native arithmetic.
@@ -168,6 +222,18 @@ impl RocmRotary {
         offset: i32,
         context: &RocmContext,
     ) -> Result<RocmTensor, Error> {
+        self.offset_with(input, None, offset, context)
+            .map(|(output, _)| output)
+    }
+
+    /// The offset rotation of `input` and, in the same launch, of `second`.
+    fn offset_with(
+        &self,
+        input: &RocmTensor,
+        second: Option<&RocmTensor>,
+        offset: i32,
+        context: &RocmContext,
+    ) -> Result<(RocmTensor, Option<RocmTensor>), Error> {
         let spec = &self.spec;
         let recurrent = spec.arithmetic.is_recurrent();
         let rounding = match spec.arithmetic {
@@ -185,24 +251,25 @@ impl RocmRotary {
             amplitude: self.amplitude,
             rounding,
         };
-        if recurrent {
-            return apply(
-                input,
-                Angles::Recurrent { base: spec.base },
-                &application,
-                offset,
-                context,
-            );
-        }
         let generated;
-        let table = match &self.table {
-            Some(table) => table,
-            None => {
-                generated = generated_table(spec.base, size(spec.dimensions)?, context)?;
-                &generated
-            }
+        let angles = if recurrent {
+            Angles::Recurrent { base: spec.base }
+        } else {
+            Angles::Table(match &self.table {
+                Some(table) => table,
+                None => {
+                    generated = generated_table(spec.base, size(spec.dimensions)?, context)?;
+                    &generated
+                }
+            })
         };
-        apply(input, Angles::Table(table), &application, offset, context)
+        match second {
+            None => Ok((apply(input, angles, &application, offset, context)?, None)),
+            Some(second) => {
+                let (a, b) = apply_pair(input, second, angles, &application, offset, context)?;
+                Ok((a, Some(b)))
+            }
+        }
     }
 
     /// Explicit cosine and sine tables `[tokens, dims]` or
@@ -344,6 +411,28 @@ impl RotaryOperator<RocmTensor> for RocmRotary {
             RotaryPosition::Embeddings { cosine, sine } => {
                 self.embeddings(input, cosine, sine, context)
             }
+        }
+    }
+    /// One launch for both at an offset when they share a float dtype;
+    /// each output equals its own rotation.
+    fn forward_pair(
+        &mut self,
+        queries: &RocmTensor,
+        keys: &RocmTensor,
+        position: RotaryPosition<'_, RocmTensor>,
+        context: &RocmContext,
+    ) -> Result<(RocmTensor, RocmTensor), Error> {
+        match position {
+            RotaryPosition::Offset(offset)
+                if queries.dtype() == keys.dtype() && queries.dtype().is_float() =>
+            {
+                let (queries, keys) = self.offset_with(queries, Some(keys), offset, context)?;
+                Ok((queries, keys.expect("a second rotation was requested")))
+            }
+            _ => Ok((
+                self.forward(queries, position, context)?,
+                self.forward(keys, position, context)?,
+            )),
         }
     }
 }

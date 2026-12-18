@@ -36,6 +36,10 @@ mod gated;
 pub use gated::{FusedGatedProductSpec, GatedProductSpec};
 mod gated_delta_geometry;
 pub use gated_delta_geometry::GatedDeltaHeadGeometry;
+mod projected_gated_delta;
+pub use projected_gated_delta::{
+    compose_projected_gated_delta_scan, GatedDeltaScanArithmetic, ProjectedGatedDeltaScanInput,
+};
 mod latent_attention;
 pub use latent_attention::LatentAttentionGeometry;
 mod attention_projection;
@@ -2557,6 +2561,23 @@ pub trait RotaryOperator<T: Tensor>: Clone + Debug + Parameterized<T> {
             pieces.push(input.index(&indexes, context)?);
         }
         T::concatenate(&pieces, -1, context)
+    }
+
+    /// Rotates queries and keys over their complete final axes at the same
+    /// positions: `(forward_subspace(queries, Full), forward_subspace(keys,
+    /// Full))`. A backend may rotate both in one operation; each output
+    /// keeps the arithmetic and rounding of its own rotation.
+    fn forward_pair(
+        &mut self,
+        queries: &T,
+        keys: &T,
+        position: RotaryPosition<'_, T>,
+        context: &T::Context,
+    ) -> Result<(T, T), Error> {
+        Ok((
+            self.forward_subspace(queries, RotarySubspace::Full, position, context)?,
+            self.forward_subspace(keys, RotarySubspace::Full, position, context)?,
+        ))
     }
 }
 
@@ -5764,6 +5785,30 @@ pub trait NeuralBackend: Sized + 'static {
             "gated-delta scan is not implemented by this backend",
         ))
     }
+    /// Executes [`Self::gated_delta_scan`] on a gated-delta mixer's projected
+    /// and convolved inputs, with the preprocessing between them (query and
+    /// key normalization, the update sigmoid, the biased
+    /// softplus decay and its transition, and the scaling of the arithmetic)
+    /// as [`compose_projected_gated_delta_scan`] composes it. A backend may
+    /// run them together but must return the composition's values.
+    fn projected_gated_delta_scan(
+        input: ProjectedGatedDeltaScanInput<'_, Self::Tensor>,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<GatedDeltaScanOutput<Self::Tensor>, Error> {
+        compose_projected_gated_delta_scan::<Self>(input, context)
+    }
+    /// Applies `convolution` to `input` after the retained `history` and
+    /// returns its output and replacement history, as
+    /// [`CausalDepthwiseConvolution::forward`] composes them. A backend may
+    /// run the composition together but must return its values.
+    fn causal_depthwise_convolution(
+        convolution: &CausalDepthwiseConvolution<Self>,
+        input: &Self::Tensor,
+        history: Option<&Self::Tensor>,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<CausalDepthwiseConvolutionOutput<Self::Tensor>, Error> {
+        convolution.forward(input, history, context)
+    }
     /// Executes a grouped selective state-space recurrence in FP32 state.
     fn selective_state_space_scan(
         input: SelectiveStateSpaceScanInput<'_, Self::Tensor>,
@@ -6006,6 +6051,45 @@ pub trait NeuralBackend: Sized + 'static {
     ) -> Result<Self::Tensor, Error> {
         arithmetic::ordered_f32::unit_rms::<Self>(input, epsilon, context)
     }
+    /// Applies several projections to one common input and returns their
+    /// outputs in order. Each output equals `projection.forward(input)`, with
+    /// that projection's own arithmetic and rounding; a backend may run the
+    /// projections together but must not change any output value beyond the
+    /// summation order the projection contract already leaves open. The
+    /// default projects the first two through `LinearOperator::forward_pair`
+    /// and each further one through its own forward.
+    fn project_shared_input(
+        projections: &mut [&mut Self::Linear],
+        input: &Self::Tensor,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Vec<Self::Tensor>, Error> {
+        let mut outputs = Vec::with_capacity(projections.len());
+        let rest = match projections {
+            [first, second, rest @ ..] => {
+                let (first, second) = first.forward_pair(second, input, context)?;
+                outputs.extend([first, second]);
+                rest
+            }
+            rest => rest,
+        };
+        for projection in rest {
+            outputs.push(projection.forward(input, context)?);
+        }
+        Ok(outputs)
+    }
+    /// Adds a projected branch to a residual stream:
+    /// `residual.add(projection.forward(input))`. The projection is rounded
+    /// to its output type before the addition, which rounds once, so a
+    /// backend that fuses the addition into the projection keeps both
+    /// rounding points; only the projection's summation order stays open.
+    fn project_residual(
+        projection: &mut Self::Linear,
+        input: &Self::Tensor,
+        residual: &Self::Tensor,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Self::Tensor, Error> {
+        residual.add(&projection.forward(input, context)?, context)
+    }
     /// Applies two linear projections to a common input and combines them with
     /// the selected gated-product equation.
     fn project_gated_product(
@@ -6017,6 +6101,23 @@ pub trait NeuralBackend: Sized + 'static {
     ) -> Result<Self::Tensor, Error> {
         let gate = gate.forward(input, context)?;
         let up = up.forward(input, context)?;
+        Self::gated_product(gate, up, policy, context)
+    }
+
+    /// Applies the separate gate and up projections of a dense gated MLP to
+    /// a common input and combines them with the selected gated-product
+    /// equation, `gated_product` of `gate.forward_pair(up, input)`.
+    /// Each projection is rounded to its output type before the gated
+    /// product, so a backend that runs the three steps together keeps those
+    /// rounding points; only the projections' summation order stays open.
+    fn project_split_gated_product(
+        gate: &mut Self::Linear,
+        up: &mut Self::Linear,
+        input: &Self::Tensor,
+        policy: GatedProductPolicy,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Self::Tensor, Error> {
+        let (gate, up) = gate.forward_pair(up, input, context)?;
         Self::gated_product(gate, up, policy, context)
     }
 
@@ -8203,6 +8304,26 @@ impl<B: NeuralBackend> CausalDepthwiseConvolution<B> {
     /// Returns the exact retained causal-history length.
     pub const fn history_len(&self) -> i32 {
         self.history_len
+    }
+
+    /// Number of independent channels.
+    pub const fn channels(&self) -> i32 {
+        self.channels
+    }
+
+    /// Spacing between consecutive kernel taps in token positions.
+    pub const fn dilation(&self) -> i32 {
+        self.dilation
+    }
+
+    /// Convolution and additive-bias rounding boundary.
+    pub const fn arithmetic(&self) -> ConvolutionArithmetic {
+        self.arithmetic
+    }
+
+    /// Activation applied after convolution and bias.
+    pub const fn activation(&self) -> ConvolutionActivation {
+        self.activation
     }
 
     /// Applies the convolution and returns the replacement bounded history.
