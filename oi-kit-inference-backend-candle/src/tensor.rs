@@ -1313,9 +1313,19 @@ impl Tensor for CandleTensor {
                 candle_core::bail!("linear input feature count differs from weight");
             }
             let rows = input.value.elem_count() / input_width;
-            let (input, native_weight) = floating_operands(&input.value, &weight.value)?;
-            let result =
-                crate::matmul::project(&input.reshape((rows, input_width))?, &native_weight)?;
+            let result = if crate::float_cpu::applies(&input.value)
+                && weight.value.dtype() == DType::BF16
+                && weight.value.device().is_cpu()
+                && weight.value.is_contiguous()
+            {
+                crate::float_cpu::project_bf16_weights(
+                    &input.value.reshape((rows, input_width))?,
+                    &weight.value,
+                )?
+            } else {
+                let (input, native_weight) = floating_operands(&input.value, &weight.value)?;
+                crate::matmul::project(&input.reshape((rows, input_width))?, &native_weight)?
+            };
             *last = weight.value.dim(0)?;
             let result = match bias {
                 Some(bias) => {

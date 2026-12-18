@@ -153,6 +153,13 @@ during prefill. Each worker uses at most four buffers. MLX stages at most
 row contractions when a tile would exceed that limit. The weights remain
 packed. Direct Metal kernels operate on the packed weights.
 
+For FP32 activations and contiguous BF16 projection matrices on ARM CPUs,
+Candle widens coefficients during contraction. It preserves the dense FP32
+lane count, reduction order and scalar tail. Four-lane prefill can batch up to
+16 tokens and uses at most 2 MiB of transposed input and 512 KiB of output
+scratch per projection. Wider inputs, short batches and scalar projection
+scopes use direct dot products.
+
 ## Follow one operator from a loaded model to Metal
 
 1. **Load the selected session.** The facade's selected plan calls `realize_text`. The portable model loader installs the prepared text driver and returns a model with its tokenizer and generation configuration. [Selected plan](../oi-kit-inference/src/api/prepared.rs) · [Session installation](../oi-kit-inference/src/runtime/model_loading.rs)

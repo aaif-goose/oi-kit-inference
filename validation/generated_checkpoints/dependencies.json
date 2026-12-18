@@ -518,10 +518,6 @@
       ]
     },
     {
-      "prefix": "oi-kit-inference-backend-candle/src/",
-      "all": true
-    },
-    {
       "path": "oi-kit-inference-architectures/src/replicated_model.rs",
       "all": true
     },
