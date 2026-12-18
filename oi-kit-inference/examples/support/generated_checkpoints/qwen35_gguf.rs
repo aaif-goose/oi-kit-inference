@@ -234,7 +234,13 @@ pub(super) fn exercise(root: &Path, recipe: &str) -> Result<()> {
         parsed,
         &layouts.projectors[projector],
     )?;
-    multimodal::compare_media(&target, "qwen3_5", true)?;
+    // The additional Ring run partitions the target and its attached
+    // predictor. The ordinary run always exercises the projector as well.
+    if crate::selected_ring_rank().is_some() {
+        multimodal::write_chat_template(&target)?;
+    } else {
+        multimodal::compare_media(&target, "qwen3_5", true)?;
+    }
     if !profile.tail.is_empty() {
         ensure!(!profile.moe && profile.tail.len() == 1 && profile.layers.len() == 4);
         super::speculative::compare_embedded(&target, 1)?;

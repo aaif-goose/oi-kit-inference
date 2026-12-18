@@ -853,18 +853,25 @@ It records admission separately from end-to-end session execution.
 
 Generated-checkpoint CI runs every selected case on a single device.
 The `ring-loopback` tag marks cases that also support an optional local
-two-rank run. These include three Flash Next DFlash2 GGUF cases and six
-VoiceChat facade cases. To run them, build the example with
+two-rank run. Three Flash Next DFlash2 GGUF and six VoiceChat facade cases
+use tensor parallelism. The two Qwen3.5 GGUF cases with an attached MTP
+tail also carry `ring-pipeline`. Their two stages run controlled speculative
+generation against the target to verify that both ranks own the shared
+normalization and vocabulary parameters. The ordinary run independently
+checks the target, predictor and projector. To run both, build the example with
 `--features mlx,distributed,image,audio,tensor-capture` and pass
 `--backend mlx --device cpu:0 --ring-loopback` to `run.py`.
 After the ordinary cases, the runner executes the selected tagged cases
 serially on two local processes and reports them in `ring_cases`.
 Distributed-enabled MLX loads also query the current Ring rank during
 ordinary execution, so changes to the shared Ring helper select the entire catalog.
-For a single recipe, pass `--ring 2x1x1` directly to the MLX executable.
-The three numbers select tensor, pipeline, and expert rank counts. The
-launcher requires every local rank to complete successfully. Its deadline is
-180 seconds for DFlash2 and 900 seconds for VoiceChat. The Python runner also
+For a single recipe, pass `--ring 2x1x1` or `--ring 1x2x1` directly to the
+MLX executable. The three numbers select tensor, pipeline and expert rank
+counts. The compact Q8_0 projector has 32 features. A two-way input split
+would leave 16 features per rank, less than one 32-value block. Its pipeline
+run keeps complete blocks. The launcher requires every local rank to complete
+successfully. Its deadline is 180 seconds for DFlash2 and Qwen3.5 and 900
+seconds for VoiceChat. The Python runner also
 bounds the whole process group with `--exclusive-timeout` (default 900 seconds)
 and kills remaining ranks on launcher exit, timeout or interruption.
 For VoiceChat, each rank materializes its Nemotron-H backbone partition and the

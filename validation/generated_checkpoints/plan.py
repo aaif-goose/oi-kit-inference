@@ -226,7 +226,11 @@ def read_catalog(data: dict) -> dict:
             required.add("draft")
         if "cached-mtp" in tags:
             required.add("draft-cache")
+        if "ring-pipeline" in tags and "ring-loopback" not in tags:
+            raise ValueError(f"{case_id} must enable Ring to run pipeline ranks")
         if "attached-gguf-mtp" in tags:
+            if not {"ring-loopback", "ring-pipeline"} <= tags:
+                raise ValueError(f"{case_id} needs a pipeline run of its attached GGUF predictor")
             if case["format"] != "gguf" or not {"embedded-prediction", "cached-mtp"} <= tags:
                 raise ValueError(f"{case_id} needs an attached GGUF predictor and its cached probes")
             required.update({"target", "draft", "draft-cache"})

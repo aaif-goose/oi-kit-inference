@@ -154,7 +154,12 @@ fn run() -> Result<()> {
     });
     let recipe = args.recipe.as_deref().unwrap_or_default();
     let voicechat = recipe.starts_with("voicechat-facade-");
-    let ring_eligible = recipe.starts_with("flash-next-dflash2-gguf-") || voicechat;
+    let ring_eligible = recipe.starts_with("flash-next-dflash2-gguf-")
+        || voicechat
+        || matches!(
+            recipe,
+            "qwen35-ggml-org-dense-bf16" | "qwen35-ggml-org-dense-q8-0"
+        );
     if let Some(planned) = args.ring_eligible {
         anyhow::ensure!(
             planned == ring_eligible,
@@ -165,7 +170,7 @@ fn run() -> Result<()> {
     if let Some(topology) = &args.ring {
         anyhow::ensure!(
             matches!(backend, Backend::Mlx) && ring_eligible,
-            "Ring checkpoint execution requires an MLX Flash Next DFlash2 or VoiceChat facade case"
+            "Ring execution requires an eligible MLX checkpoint"
         );
         match &args.ring_workdir {
             Some(workdir) => ring::select_rank(topology, workdir.clone())?,

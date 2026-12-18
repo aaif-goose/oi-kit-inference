@@ -1540,6 +1540,19 @@ pub(super) fn gemma4_safetensors(
     Ok(())
 }
 
+pub(super) fn write_chat_template(path: &Path) -> Result<()> {
+    fs::write(
+        if path.is_file() {
+            path.parent().context("missing GGUF directory")?
+        } else {
+            path
+        }
+        .join("chat_template.jinja"),
+        "{{ messages[0].content }}",
+    )?;
+    Ok(())
+}
+
 pub(super) fn compare_media(path: &Path, family: &str, include_video: bool) -> Result<()> {
     compare_media_with_companions(path, family, include_video, Default::default())
 }
@@ -1655,16 +1668,7 @@ fn media_outputs(
     expected_audio_positions: Option<u64>,
     probe: bool,
 ) -> Result<Vec<(Vec<u32>, FinishReason)>> {
-    fs::write(
-        if path.is_file() {
-            path.parent().context("missing GGUF directory")?
-        } else {
-            path
-        }
-        .join("chat_template.jinja"),
-        "{{ messages[0].content }}",
-    )?;
-
+    write_chat_template(path)?;
     let artifact = inspect_artifact(&ArtifactSource::new(path))?;
     ensure!(
         artifact.configuration().family() == family,
