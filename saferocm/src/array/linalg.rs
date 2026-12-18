@@ -515,7 +515,9 @@ pub enum RowEpilogue<'a> {
     Gated(GatedParams),
     /// Select among the first `admitted` outputs of one projection. The
     /// result is one [`Array::greedy_rows`] word in a U32 array of shape
-    /// `[1]`. The projection stores one key per block instead of scores.
+    /// `[1]`. Matrix-vector kernels store one key per block. Matrix
+    /// instruction kernels project the admitted rows and reduce their
+    /// rounded scores on the same stream.
     Greedy { admitted: usize },
 }
 
@@ -524,10 +526,7 @@ pub const MAX_ROW_PROJECTIONS: usize = crate::gemv::MAX_GROUPS;
 
 impl Gemm {
     /// Whether [`Gemm::linear_rows`] takes `input` (one row: every
-    /// dimension but the last has extent 1) under this policy. F16 and BF16
-    /// rows under [`GemmPolicy::MatrixInstructionOrder`] are not taken.
-    ///
-    /// [`GemmPolicy::MatrixInstructionOrder`]: crate::GemmPolicy::MatrixInstructionOrder
+    /// dimension but the last has extent 1) under this policy.
     pub fn takes_row(&self, input: &Array) -> bool {
         let rank = input.rank();
         rank > 0
@@ -535,15 +534,19 @@ impl Gemm {
             && input.shape()[rank - 1] > 0
             && crate::kernels::FALLBACK_GEMM_DTYPES.contains(&input.dtype)
             && self.policy().matrix_vector(1, 2).unwrap_or(false)
-            && !self.policy().matrix_instruction(input.dtype)
     }
 
     /// Affine projections `input @ weightᵀ + bias` of one input row (see
-    /// [`Gemm::takes_row`]) in one matrix-vector launch, each output `[...,
-    /// out]` as a new contiguous array, followed by the epilogue. Every
-    /// projection keeps the decomposition and fold of its own matrix-vector
-    /// launch ([`Gemm::linear`] of the same operands), so each projected
-    /// value is bit-identical to that call's.
+    /// [`Gemm::takes_row`]) in one launch, each output `[..., out]` as a
+    /// new contiguous array, followed by the epilogue. Every projection
+    /// keeps the order of its own launch ([`Gemm::linear`] of the same
+    /// operands under this policy), so each projected value is
+    /// bit-identical to that call's: the matrix-vector kernel's
+    /// decomposition and fold, or under
+    /// [`GemmPolicy::MatrixInstructionOrder`] for F16 and BF16 the matrix
+    /// instruction order.
+    ///
+    /// [`GemmPolicy::MatrixInstructionOrder`]: crate::GemmPolicy::MatrixInstructionOrder
     pub fn linear_rows(
         &self,
         stream: &Stream,
@@ -551,7 +554,42 @@ impl Gemm {
         projections: &[RowProjection<'_>],
         epilogue: RowEpilogue<'_>,
     ) -> Result<Vec<Array>> {
+        self.rows_launch(stream, input, projections, epilogue, false)
+    }
+
+    /// The F32 accumulators of [`Gemm::linear_rows`]' projections, from the
+    /// same launch with the epilogue replaced by a store of each
+    /// accumulator: one F32 array per projection (gate and up separately
+    /// for [`RowEpilogue::Gated`]; the epilogue selects the launch, its
+    /// residual is not read). Only F16 and BF16 rows under
+    /// [`GemmPolicy::MatrixInstructionOrder`], for checks of the order.
+    ///
+    /// [`GemmPolicy::MatrixInstructionOrder`]: crate::GemmPolicy::MatrixInstructionOrder
+    #[cfg(feature = "row-accumulators")]
+    pub fn linear_rows_accumulators(
+        &self,
+        stream: &Stream,
+        input: &Array,
+        projections: &[RowProjection<'_>],
+        epilogue: RowEpilogue<'_>,
+    ) -> Result<Vec<Array>> {
+        self.rows_launch(stream, input, projections, epilogue, true)
+    }
+
+    fn rows_launch(
+        &self,
+        stream: &Stream,
+        input: &Array,
+        projections: &[RowProjection<'_>],
+        epilogue: RowEpilogue<'_>,
+        accumulators: bool,
+    ) -> Result<Vec<Array>> {
         let invalid = |reason: &str| Error::InvalidArgument(format!("linear_rows: {reason}"));
+        if accumulators && !self.policy().matrix_instruction(input.dtype) {
+            return Err(invalid(
+                "accumulators need F16 or BF16 rows under GemmPolicy::MatrixInstructionOrder",
+            ));
+        }
         if !self.takes_row(input) {
             return Err(invalid("the input is not one row of a matrix-vector dtype"));
         }
@@ -591,6 +629,28 @@ impl Gemm {
                 bias.check_device(stream)?;
             }
         }
+        // The matrix-vector candidate kernel has a different summation
+        // order. Project the prefix in the selected order, then reduce
+        // its rounded scores. Accumulator diagnostics keep the full row.
+        let epilogue = match epilogue {
+            RowEpilogue::Greedy { admitted } if self.policy().matrix_instruction(dtype) => {
+                let projection = &projections[0];
+                if admitted == 0 || admitted > projection.weight.shape()[0] {
+                    return Err(invalid("invalid greedy prefix"));
+                }
+                if !accumulators {
+                    let weight = projection.weight.narrow(0, 0, admitted)?;
+                    let bias = projection
+                        .bias
+                        .map(|b| b.narrow(0, 0, admitted))
+                        .transpose()?;
+                    let (scores, _) = self.linear(stream, &lhs, &weight, bias.as_ref())?;
+                    return Ok(vec![scores.greedy_rows(stream)?]);
+                }
+                RowEpilogue::Plain
+            }
+            other => other,
+        };
         let output_shape = |weight: &Array| {
             let mut shape = input.shape().to_vec();
             *shape.last_mut().expect("rank checked") = weight.shape()[0];
@@ -627,20 +687,23 @@ impl Gemm {
                     .map(|bias| bias.contiguous(stream))
                     .transpose()?,
             );
-            // The gated epilogue emits a single result. Never allocate
+            // The gated epilogue emits a single result. Only diagnostics allocate
             // storage for the second projected activation.
             if let RowEpilogue::Greedy { admitted } = epilogue {
                 outputs.push(super::greedy::candidates(stream, admitted)?);
-            } else if outputs.is_empty() || !matches!(epilogue, RowEpilogue::Gated(_)) {
+            } else if accumulators
+                || outputs.is_empty()
+                || !matches!(epilogue, RowEpilogue::Gated(_))
+            {
                 outputs.push(Array::empty_on(
                     stream,
-                    dtype,
+                    if accumulators { DType::F32 } else { dtype },
                     &output_shape(projection.weight),
                 )?);
             }
         }
         let residual = match epilogue {
-            RowEpilogue::Residual(residual) => Some(residual.contiguous(stream)?),
+            RowEpilogue::Residual(residual) if !accumulators => Some(residual.contiguous(stream)?),
             _ => None,
         };
         let targets = outputs
@@ -655,7 +718,7 @@ impl Gemm {
                 let target = &targets[index.min(targets.len() - 1)];
                 Problem {
                     dtype,
-                    out: dtype,
+                    out: target.dtype,
                     m: 1,
                     n: rhs.shape()[1],
                     k: inner,
@@ -679,7 +742,11 @@ impl Gemm {
             (RowEpilogue::Gated(params), _) => GroupEpilogue::Gated(gated_values(&params)?),
             _ => GroupEpilogue::Plain,
         };
-        crate::gemv::launch_grouped(self.device(), stream, &problems, group_epilogue)?;
+        if self.policy().matrix_instruction(dtype) {
+            crate::wmma::launch_grouped(self.device(), stream, &problems, group_epilogue)?;
+        } else {
+            crate::gemv::launch_grouped(self.device(), stream, &problems, group_epilogue)?;
+        }
         if matches!(epilogue, RowEpilogue::Greedy { .. }) {
             outputs[0] = outputs[0].reduce_candidates(stream)?;
         }

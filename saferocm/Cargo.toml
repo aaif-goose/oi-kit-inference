@@ -22,12 +22,18 @@ targets = ["x86_64-unknown-linux-gnu"]
 submit-race-check = []
 # Test hooks that make selected ROCm calls fail (`fail_next_*` functions).
 fault-injection = []
+# `Gemm::linear_rows_accumulators` and its kernels, for checks of the
+# matrix instruction order (the smoke example enables it).
+row-accumulators = []
 
 [dependencies]
 saferocm-sys.workspace = true
 half.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+saferocm = { path = ".", features = ["row-accumulators"] }
 
 # The safe wrapper around the runtime-loaded ROCm libraries requires the
 # crate-local unsafe-code exception.
