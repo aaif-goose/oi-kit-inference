@@ -127,13 +127,13 @@ and SafeTensors. Gemma 4 Unified packs waveform blocks directly. Muse
 Spark uses 3,841 samples at 24 kHz. LFM3 compares Liquid's published
 feature extractor, encoder and projector on the same 8,400 samples.
 
-Generated waveforms, window coefficients and DSpark confidence inputs use
-Rust `libm` trigonometry at the original FP32 phases. The ordinary host
-log-mel and power-mel processors use portable elementary functions and
-fixed FFT operation order. The clamped HTK transform retains its explicit
-radix-2 butterflies. The other transforms use RustFFT's scalar planner.
-This keeps quiet frequency bins reproducible when the processor converts
-them to discrete Inkling audio codes.
+Generated signals use Rust `libm` trigonometry at FP32 phases. The ordinary
+host processor and codec share explicit FP32 real FFT butterflies and a
+periodic Hann polynomial for PyTorch windows. The 400, 512, 1,280 and
+1,600 sample transforms keep the same operation order across hosts.
+This keeps low-power bins reproducible during dMel quantization. The
+clamped HTK transform uses explicit radix-2 butterflies. Other lengths
+outside the supported real factorizations use RustFFT's host planner.
 
 - Causal inputs compare the last full-vocabulary prefill row and four
   teacher-forced cached decode rows. The publisher runs the same continuation

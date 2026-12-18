@@ -16,7 +16,9 @@ pub mod system;
 pub mod wav;
 
 #[cfg(feature = "audio")]
-use rustfft::{num_complex::Complex32, FftPlannerScalar};
+use oi_kit_inference_nn::host_fft::RealFftPlan;
+#[cfg(feature = "audio")]
+use rustfft::num_complex::Complex32;
 
 use crate::{MediaError, ProcessedMediaDtype};
 
@@ -213,9 +215,9 @@ pub enum AudioFeatureRequest {
 
 /// Executes a log-mel request on a validated mono waveform.
 ///
-/// The FFT operation order and elementary functions are independent of
-/// host SIMD dispatch. Quiet bins can cross a discrete feature boundary
-/// when the same PCM is processed with different FFT factorizations.
+/// The real transforms used for 400, 512 and 1,600 sample analysis windows
+/// have a fixed operation order. A different factorization can move quiet
+/// bins across discrete feature boundaries.
 pub fn extract_audio_features(
     waveform: AudioWaveform<'_>,
     request: &AudioFeatureRequest,
@@ -306,29 +308,25 @@ fn extract_log_mel_enabled(
             "radix-2 log-mel analysis requires a power-of-two FFT",
         ));
     }
-    let window = periodic_hann(config.frame_length);
-    let weights = htk_mel_filters(config, clamped);
+    let window = periodic_hann(config.frame_length, arithmetic);
+    let mel_filters = htk_mel_filters(config, clamped);
     let frequency_bins = config.fft_length / 2 + 1;
-    let mel_filters = if clamped {
-        mel_filters::MelFilters::from_groups_of_four(weights, frequency_bins)
+    let plan = if clamped {
+        None
     } else {
-        mel_filters::MelFilters::from_dense(weights, frequency_bins)
+        Some(RealFftPlan::new(config.fft_length).map_err(|e| MediaError::invalid(e.to_string()))?)
     };
-    let twiddles = clamped.then(|| {
-        (0..config.fft_length / 2)
-            .map(|bin| {
-                let angle = (std::f64::consts::TAU * bin as f64 / config.fft_length as f64) as f32;
-                Complex32::new(libm::cosf(angle), -libm::sinf(angle))
-            })
-            .collect::<Vec<_>>()
-    });
-    let fft = FftPlannerScalar::<f32>::new().plan_fft_forward(config.fft_length);
-    let mut spectrum = vec![Complex32::default(); config.fft_length];
-    let mut scratch = if clamped {
-        Vec::new()
-    } else {
-        vec![Complex32::default(); fft.get_inplace_scratch_len()]
-    };
+    let mut fft = plan.as_ref().map(RealFftPlan::workspace);
+    let mut samples = vec![0.0; config.fft_length];
+    let mut clamped_spectrum = Vec::new();
+    let mut twiddles = Vec::new();
+    if clamped {
+        clamped_spectrum.resize(config.fft_length, Complex32::default());
+        twiddles.extend((0..config.fft_length / 2).map(|bin| {
+            let angle = (std::f64::consts::TAU * bin as f64 / config.fft_length as f64) as f32;
+            Complex32::new(libm::cosf(angle), -libm::sinf(angle))
+        }));
+    }
     let mut magnitudes = Vec::with_capacity(frequency_bins);
     let mut values = vec![0.0f32; frames * config.mel_bins];
     let mut mask = vec![false; frames];
@@ -340,19 +338,24 @@ fn extract_log_mel_enabled(
             left_padding,
             start,
             &window,
-            &mut spectrum,
+            &mut samples,
         );
-        if let Some(twiddles) = &twiddles {
-            radix2_fft(&mut spectrum, twiddles);
+        let spectrum = if let Some(fft) = &mut fft {
+            fft.forward(&samples)
+                .map_err(|e| MediaError::invalid(e.to_string()))?
         } else {
-            fft.process_with_scratch(&mut spectrum, &mut scratch);
-        }
+            for (bin, &sample) in clamped_spectrum.iter_mut().zip(&samples) {
+                *bin = Complex32::from(sample);
+            }
+            radix2_fft(&mut clamped_spectrum, &twiddles);
+            &clamped_spectrum[..frequency_bins]
+        };
         magnitudes.clear();
-        magnitudes.extend(spectrum[..frequency_bins].iter().map(|value| {
+        magnitudes.extend(spectrum.iter().map(|value| {
             if clamped {
                 value.re.mul_add(value.re, value.im * value.im).sqrt()
             } else {
-                libm::hypotf(value.re, value.im)
+                spectrum_magnitude(*value)
             }
         }));
         let row = &mut values[frame * config.mel_bins..(frame + 1) * config.mel_bins];
@@ -478,11 +481,11 @@ fn extract_leading_slaney_log_mel_enabled(
         config.max_frequency,
     );
     let frequency_bins = config.fft_length / 2 + 1;
-    let filters = mel_filters::MelFilters::from_dense(filters, frequency_bins);
-    let fft = FftPlannerScalar::<f32>::new().plan_fft_forward(config.fft_length);
-    let mut spectrum = vec![Complex32::default(); config.fft_length];
-    let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
-    let window = periodic_hann(config.fft_length);
+    let plan =
+        RealFftPlan::new(config.fft_length).map_err(|e| MediaError::invalid(e.to_string()))?;
+    let mut fft = plan.workspace();
+    let mut samples = vec![0.0; config.fft_length];
+    let window = oi_kit_inference_nn::arithmetic::periodic_hann(config.fft_length);
     let mut magnitudes = vec![0.0; frequency_bins];
     let mut values = vec![0.0f32; frames * config.mel_bins];
     for frame in 0..frames {
@@ -492,13 +495,15 @@ fn extract_leading_slaney_log_mel_enabled(
             config.leading_zeros,
             start,
             &window,
-            &mut spectrum,
+            &mut samples,
         );
-        fft.process_with_scratch(&mut spectrum, &mut scratch);
-        for (magnitude, bin) in magnitudes.iter_mut().zip(&spectrum) {
+        let spectrum = fft
+            .forward(&samples)
+            .map_err(|e| MediaError::invalid(e.to_string()))?;
+        for (magnitude, bin) in magnitudes.iter_mut().zip(spectrum) {
             *magnitude = match power_floor {
                 Some(floor) => (bin.re * bin.re + bin.im * bin.im).max(floor).sqrt(),
-                None => libm::hypotf(bin.re, bin.im),
+                None => spectrum_magnitude(*bin),
             };
         }
         for (mel, energy) in filters.energies(&magnitudes).enumerate() {
@@ -520,28 +525,41 @@ fn window_pcm_frame(
     leading_zeros: usize,
     frame_start: usize,
     window: &[f32],
-    spectrum: &mut [Complex32],
+    frame: &mut [f32],
 ) {
     let first_tap = leading_zeros.saturating_sub(frame_start).min(window.len());
     let first_sample = frame_start.saturating_sub(leading_zeros).min(samples.len());
     let count = (window.len() - first_tap).min(samples.len() - first_sample);
     let end_tap = first_tap + count;
-    spectrum[..first_tap].fill(Complex32::default());
-    for ((bin, sample), weight) in spectrum[first_tap..end_tap]
+    frame[..first_tap].fill(0.0);
+    for ((value, sample), weight) in frame[first_tap..end_tap]
         .iter_mut()
         .zip(&samples[first_sample..])
         .zip(&window[first_tap..])
     {
-        *bin = Complex32::new(sample * weight, 0.0);
+        *value = sample * weight;
     }
-    spectrum[end_tap..].fill(Complex32::default());
+    frame[end_tap..].fill(0.0);
 }
 
 #[cfg(feature = "audio")]
-fn periodic_hann(length: usize) -> Vec<f32> {
+fn spectrum_magnitude(value: Complex32) -> f32 {
+    // Both squares of finite FP32 inputs fit in FP64 without rescaling.
+    let (r, i) = (f64::from(value.re), f64::from(value.im));
+    (r * r + i * i).sqrt() as f32
+}
+
+#[cfg(feature = "audio")]
+fn periodic_hann(length: usize, arithmetic: LogMelArithmetic) -> Vec<f32> {
     (0..length)
-        .map(|index| {
-            0.5 - 0.5 * libm::cosf(2.0 * std::f32::consts::PI * index as f32 / length as f32)
+        .map(|index| match arithmetic {
+            // The additive processor casts the completed window to FP32.
+            LogMelArithmetic::AdditiveFloor => {
+                (0.5 - 0.5 * libm::cos(std::f64::consts::TAU * index as f64 / length as f64)) as f32
+            }
+            LogMelArithmetic::ClampedFloor => {
+                0.5 - 0.5 * libm::cosf(std::f32::consts::TAU * index as f32 / length as f32)
+            }
         })
         .collect()
 }
@@ -578,7 +596,7 @@ fn radix2_fft(spectrum: &mut [Complex32], twiddles: &[Complex32]) {
 }
 
 #[cfg(feature = "audio")]
-fn htk_mel_filters(config: &LogMelConfig, clamped: bool) -> Vec<f32> {
+fn htk_mel_filters(config: &LogMelConfig, clamped: bool) -> mel_filters::MelFilters {
     if clamped {
         let hertz_to_mel = |hertz: f64| 2595.0 * libm::log10(1.0 + hertz / 700.0);
         let mel_low = hertz_to_mel(f64::from(config.min_frequency));
@@ -591,17 +609,13 @@ fn htk_mel_filters(config: &LogMelConfig, clamped: bool) -> Vec<f32> {
             })
             .collect::<Vec<_>>();
         let step = f64::from(config.sample_rate) / config.fft_length as f64;
-        return centers
-            .windows(3)
-            .flat_map(|edges| {
-                (0..=config.fft_length / 2).map(move |bin| {
-                    let frequency = bin as f64 * step;
-                    let rise = (frequency - edges[0]) / (edges[1] - edges[0]);
-                    let fall = (edges[2] - frequency) / (edges[2] - edges[1]);
-                    rise.min(fall).max(0.0) as f32
-                })
-            })
-            .collect();
+        return mel_filters::MelFilters::triangles(
+            &centers,
+            config.fft_length / 2 + 1,
+            4,
+            |i| i as f64 * step,
+            |[a, b, c], f| (((f - a) / (b - a)).min((c - f) / (c - b)).max(0.0)) as f32,
+        );
     }
     let frequency_bins = config.fft_length / 2 + 1;
     let hertz_to_mel = |frequency: f32| 2595.0 * libm::log10f(1.0 + frequency / 700.0);
@@ -614,20 +628,13 @@ fn htk_mel_filters(config: &LogMelConfig, clamped: bool) -> Vec<f32> {
             mel_to_hertz(mel)
         })
         .collect::<Vec<_>>();
-    let mut filters = vec![0.0f32; frequency_bins * config.mel_bins];
-    for (filter, edges) in filters
-        .chunks_exact_mut(frequency_bins)
-        .zip(centers.windows(3))
-    {
-        for (frequency, weight) in filter.iter_mut().enumerate() {
-            let hertz =
-                config.sample_rate as f32 * 0.5 * frequency as f32 / (frequency_bins - 1) as f32;
-            let down = (hertz - edges[0]) / (edges[1] - edges[0]);
-            let up = (edges[2] - hertz) / (edges[2] - edges[1]);
-            *weight = down.min(up).max(0.0);
-        }
-    }
-    filters
+    mel_filters::MelFilters::triangles(
+        &centers,
+        frequency_bins,
+        1,
+        |i| config.sample_rate as f32 * 0.5 * i as f32 / (frequency_bins - 1) as f32,
+        |[a, b, c], f| ((f - a) / (b - a)).min((c - f) / (c - b)).max(0.0),
+    )
 }
 
 #[cfg(feature = "audio")]
@@ -637,7 +644,7 @@ fn slaney_mel_filters(
     mel_bins: usize,
     min_frequency: f32,
     max_frequency: f32,
-) -> Vec<f32> {
+) -> mel_filters::MelFilters {
     let log_step = libm::log(6.4) / 27.0;
     let hz_to_mel = |hz: f64| {
         if hz < 1_000.0 {
@@ -660,19 +667,17 @@ fn slaney_mel_filters(
             mel_to_hz(mel_min + (mel_max - mel_min) * index as f64 / (mel_bins + 1) as f64)
         })
         .collect::<Vec<_>>();
-    let frequency_bins = fft_length / 2 + 1;
-    let mut filters = vec![0.0f32; mel_bins * frequency_bins];
-    for mel in 0..mel_bins {
-        let normalization = 2.0 / (edges[mel + 2] - edges[mel]);
-        for frequency in 0..frequency_bins {
-            let hz = sample_rate as f64 * frequency as f64 / fft_length as f64;
-            let lower = (hz - edges[mel]) / (edges[mel + 1] - edges[mel]);
-            let upper = (edges[mel + 2] - hz) / (edges[mel + 2] - edges[mel + 1]);
-            filters[mel * frequency_bins + frequency] =
-                (lower.min(upper).max(0.0) * normalization) as f32;
-        }
-    }
-    filters
+    mel_filters::MelFilters::triangles(
+        &edges,
+        fft_length / 2 + 1,
+        1,
+        |i| f64::from(sample_rate) * i as f64 / fft_length as f64,
+        |[low, center, high], hz| {
+            let lower = (hz - low) / (center - low);
+            let upper = (high - hz) / (high - center);
+            (lower.min(upper).max(0.0) * (2.0 / (high - low))) as f32
+        },
+    )
 }
 
 #[cfg(all(test, feature = "audio"))]

@@ -14,7 +14,7 @@ readme = "README.md"
 [features]
 default = []
 image = ["dep:image"]
-audio = ["dep:libm", "dep:rustfft"]
+audio = ["dep:libm", "dep:rustfft", "dep:oi-kit-inference-nn"]
 system-audio = ["audio", "audio-processing", "dep:cpal", "dep:rtrb", "dep:rubato"]
 audio-processing = ["audio", "dep:webrtc-audio-processing"]
 
@@ -23,6 +23,7 @@ workspace = true
 
 [dependencies]
 oi-kit-inference-core.workspace = true
+oi-kit-inference-nn = { workspace = true, features = ["host-fft"], optional = true }
 thiserror.workspace = true
 image = { version = "0.25.10", default-features = false, optional = true }
 libm = { version = "0.2", optional = true }
