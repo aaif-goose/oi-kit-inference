@@ -156,20 +156,16 @@ checks above.
 
 ## Measurement and reproduction
 
-The Apple silicon full runs at `8dedd4ab8` use macOS 27.2.1, Rust 1.100.1,
+The Apple silicon full runs at `93ef8e8f0` use macOS 27.2.1, Rust 1.100.1,
 the conformance profile, Python 3.12.13 and PyTorch 2.15.0. Candle CPU
 uses six jobs, MLX CPU five and each Metal placement two. The 20 exclusive
 cases run singly per placement with `RAYON_NUM_THREADS=4`. MLX CPU uses
 `accelerate,distributed` and `--ring-loopback`.
 
-Focused runs at `16f82405b` cover 408 cases on Candle CPU and 61 on each
-other placement. These include all 42 DeepSeek V4 and Inkling 2 SafeTensors
-cases and all 40 distinct combinations of processor, role and prepared
-tensor identity. Replayed inputs, per-row metrics, decisions and
-processor measurements agree with the full runs. The Candle CPU
-selection covers every raw media case. MLX CPU at `a2001064f` and
-Candle CPU at `ca51c7cd4` each cover 134 GGUF cases with 2,833 matching
-row measurements.
+Across all four placements, the replay digests, processor measurements,
+model row metrics and decisions match those at `8dedd4ab8`. A separate
+calculation using the recorded metrics and IDs reproduces each acceptance
+decision for model rows and processor tensors.
 
 The catalog SHA-256 is
 `8fc6f63740de2289d805863fd9551ef548f119c6bc2456a45b96e906ffa1c698`.
@@ -179,15 +175,29 @@ The digest covers replay and native processor tensors. Artifact paths
 and model outputs are excluded. Both sides of an individual comparison
 read the same generated weights.
 
-Focused checks under Linux x86-64 CPU emulation cover 71 cases, 267 inputs
-and 6,251 rows on Candle, including all 40 prepared input combinations and
-all 28 Inkling audio cases. MLX covers 14 cases, 42 inputs and 464 rows,
-including the seven Inkling cases with known platform sensitivity.
-Input digests match the same macOS selections. On Linux, 25 Candle cases
-covering 645 rows agree before and after the packed projection dispatch
-change.
+Linux x86-64 CPU checks under emulation at `93ef8e8f0` cover 169 Candle
+cases across all 30 families. All 538 inputs, 9,479 model rows and 395
+processor tensors pass. The largest model relative L2 is 1.106% for
+Gemma 2 BF16. The selection includes a full-geometry VoiceChat F32 case
+and LFM3 Omni BF16. MLX also runs 30 of those cases, including the seven
+Inkling cases sensitive to host arithmetic. Both backends pass all 792
+model rows and 74 processor tensors in the shared selection.
 
-A separate check of those seven cases and the two mainline Inkling 2
+Grouping the 2,605 inputs by role, request digest, processor class and
+the names, shapes and native digests of prepared tensors gives 281
+distinct replays, including 69 with raw media and processor outputs.
+Each group has a matching Linux Candle case. The Linux input digests
+agree with the corresponding selections on all four macOS placements.
+Multiple weight layouts share replays, so Linux numerical coverage
+remains a subset of the catalog.
+
+An overlapping 71-case Linux Candle sample covers all 28 Inkling audio
+layouts and all 40 combinations of processor, role and prepared tensor
+identity. The samples together cover 189 distinct Linux Candle cases.
+Generic and hardware fused multiply-add dispatch for Candle packed
+projections give matching metrics on all 645 rows in 25 Linux cases.
+
+A separate check of the seven Inkling cases and two mainline Inkling 2
 DSpark GGUF cases verifies the generated weights on macOS and Linux.
 All 13 distinct artifacts match, using SHA-256 over complete GGUF
 files and over sorted names, types, shapes and tensor digests for
