@@ -445,22 +445,22 @@ impl NativeQuantizedTensor {
             .checked_mul(output_width as usize)
             .ok_or_else(|| Exception::custom("packed matrix output size overflows"))?;
         let mut output = vec![0.0; count];
-        let mut scratch = [0.0; oi_kit_inference_gguf::BlockDecoder::MAX_BLOCK_VALUES];
-        for row in 0..self.rows {
-            let physical = self.physical_row(0, row)?;
-            packed
-                .visit_row_blocks(physical, &mut scratch, |column, weights| {
-                    if transpose {
-                        project_decoded_block(
-                            inputs,
-                            self.columns as usize,
-                            column,
-                            weights,
-                            &mut output,
-                            self.rows as usize,
-                            row as usize,
-                        );
-                    } else {
+        if transpose {
+            super::weight_only::project(
+                &packed,
+                self.physical_row(0, 0)?,
+                self.rows as usize,
+                self.columns as usize,
+                inputs,
+                &mut output,
+            )
+            .map_err(block_decode_error)?;
+        } else {
+            let mut scratch = [0.0; oi_kit_inference_gguf::BlockDecoder::MAX_BLOCK_VALUES];
+            for row in 0..self.rows {
+                let physical = self.physical_row(0, row)?;
+                packed
+                    .visit_row_blocks(physical, &mut scratch, |column, weights| {
                         for (input, output) in inputs
                             .chunks_exact(expected as usize)
                             .zip(output.chunks_exact_mut(output_width as usize))
@@ -470,9 +470,9 @@ impl NativeQuantizedTensor {
                                 *value += scale * weight;
                             }
                         }
-                    }
-                })
-                .map_err(block_decode_error)?;
+                    })
+                    .map_err(block_decode_error)?;
+            }
         }
         let mut shape = input.shape()[..input.ndim() - 1].to_vec();
         shape.push(output_width);

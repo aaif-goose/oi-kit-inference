@@ -375,6 +375,22 @@ pub(crate) fn matrix_slot(
     }
 }
 
+// Specialize complete GGML blocks so the compiler can vectorize the
+// sixteen-lane dot. Keep the final reduction and block boundaries intact.
+#[inline(always)]
+fn accumulate_block(
+    values: &[f32],
+    columns: usize,
+    column: usize,
+    weights: &[f32],
+    outputs: &mut [f32],
+) {
+    use oi_kit_inference_nn::arithmetic::ordered_f32::unpacked_dot;
+    for (output, token) in outputs.iter_mut().zip(values.chunks_exact(columns)) {
+        *output += unpacked_dot(&token[column..column + weights.len()], weights);
+    }
+}
+
 impl PackedMatrix {
     fn with_blocks<R>(
         &self,
@@ -572,7 +588,6 @@ impl PackedMatrix {
         weight: &NativeTensor,
     ) -> candle_core::Result<NativeTensor> {
         use oi_kit_inference_gguf::BlockDecoder;
-        use oi_kit_inference_nn::arithmetic::ordered_f32::unpacked_dot;
 
         let (storage, layout) = input.storage_and_layout();
         let (Storage::Cpu(CpuStorage::F32(values)), Some((start, end))) =
@@ -607,14 +622,23 @@ impl PackedMatrix {
                     || [0.; BlockDecoder::MAX_BLOCK_VALUES],
                     |scratch, (row, outputs)| {
                         matrix
-                            .visit_row_blocks(row, scratch, |column, weights| {
-                                for (output, token) in
-                                    outputs.iter_mut().zip(values.chunks_exact(self.columns))
-                                {
-                                    *output += unpacked_dot(
-                                        &token[column..column + weights.len()],
-                                        weights,
-                                    );
+                            .visit_row_blocks(row, scratch, |column, weights| match weights.len() {
+                                32 => accumulate_block(
+                                    values,
+                                    self.columns,
+                                    column,
+                                    &weights[..32],
+                                    outputs,
+                                ),
+                                256 => accumulate_block(
+                                    values,
+                                    self.columns,
+                                    column,
+                                    &weights[..256],
+                                    outputs,
+                                ),
+                                _ => {
+                                    accumulate_block(values, self.columns, column, weights, outputs)
                                 }
                             })
                             .map_err(candle_core::Error::wrap)
