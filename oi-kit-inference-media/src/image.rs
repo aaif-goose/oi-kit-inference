@@ -339,8 +339,9 @@ pub fn rgb_preparation_buffers(
     } else {
         let source = product(source_width.into(), source_height.into(), 3)?;
         let intermediate = product(source_width.into(), height.into(), 16)?;
-        // At most one source axis of F32 weights, including old/new Vec growth
-        // and the minimum allocation capacity. Both passes are sequential.
+        // Interpolation weights cover at most one source axis. This also
+        // bounds two F64 buffers during growth, or F64 taps alongside
+        // their fixed-point i16 coefficients during filtering.
         let weights = u64::from(source_width.max(source_height).max(4))
             .checked_mul(16)
             .ok_or_else(overflow)?;
@@ -791,14 +792,22 @@ fn resize_antialiased(
     let x_bits = weight_bits(kernel, source_width, width, &mut weights);
     let y_bits = weight_bits(kernel, source_height, height, &mut weights);
 
+    // Both passes reuse the largest support found while choosing precision.
+    // Quantize once per position and widen the signed taps only in the
+    // accumulator. Reducing a very large image can require many taps.
+    let mut fixed = Vec::with_capacity(weights.capacity());
     // Keep only the horizontal rows needed by the vertical filter for this strip.
     const STRIP_ROWS: usize = 32;
     let mut horizontal = Vec::new();
     for first in (0..height).step_by(STRIP_ROWS) {
         let end = (first + STRIP_ROWS).min(height);
-        let source_first = filter_weights(kernel, source_height, height, first, &mut weights);
-        let source_end =
-            filter_weights(kernel, source_height, height, end - 1, &mut weights) + weights.len();
+        let (source_first, source_end) = if height == source_height {
+            (first, end)
+        } else {
+            let from = filter_weights(kernel, source_height, height, first, &mut weights);
+            let last = filter_weights(kernel, source_height, height, end - 1, &mut weights);
+            (from, last + weights.len())
+        };
         let size = (source_end - source_first)
             .checked_mul(row_bytes)
             .ok_or_else(overflow)?;
@@ -806,27 +815,40 @@ fn resize_antialiased(
             .try_reserve_exact(size.saturating_sub(horizontal.len()))
             .map_err(|_| overflow())?;
         horizontal.resize(size, 0);
-        for x in 0..width {
-            let start = filter_weights(kernel, source_width, width, x, &mut weights);
-            quantize_weights(&mut weights, x_bits);
+        if width == source_width {
             for (row, y) in horizontal
                 .chunks_exact_mut(row_bytes)
                 .zip(source_first..source_end)
             {
-                let source = y * image.row_stride + 3 * start;
-                let samples = &image.pixels[source..source + 3 * weights.len()];
-                row[3 * x..3 * x + 3].copy_from_slice(&filtered_rgb(samples, &weights, x_bits));
+                row.copy_from_slice(image.row(y));
             }
+        } else {
+            for x in 0..width {
+                let start = filter_weights(kernel, source_width, width, x, &mut weights);
+                quantize_weights(&weights, x_bits, &mut fixed);
+                for (row, y) in horizontal
+                    .chunks_exact_mut(row_bytes)
+                    .zip(source_first..source_end)
+                {
+                    let source = y * image.row_stride + 3 * start;
+                    let samples = &image.pixels[source..source + 3 * weights.len()];
+                    row[3 * x..3 * x + 3].copy_from_slice(&filtered_rgb(samples, &fixed, x_bits));
+                }
+            }
+        }
+        if height == source_height {
+            pixels.extend_from_slice(&horizontal);
+            continue;
         }
         for y in first..end {
             let start =
                 filter_weights(kernel, source_height, height, y, &mut weights) - source_first;
-            quantize_weights(&mut weights, y_bits);
+            quantize_weights(&weights, y_bits, &mut fixed);
             append_filtered_row(
                 &mut pixels,
                 &horizontal[start * row_bytes..],
                 row_bytes,
-                &weights,
+                &fixed,
                 y_bits,
             );
         }
@@ -838,10 +860,10 @@ fn resize_antialiased(
     })
 }
 
-fn filtered_rgb(samples: &[u8], weights: &[f64], bits: u32) -> [u8; 3] {
+fn filtered_rgb(samples: &[u8], weights: &[i16], bits: u32) -> [u8; 3] {
     let mut sums = [1_i64 << (bits - 1); 3];
     for (rgb, &weight) in samples.chunks_exact(3).zip(weights) {
-        let coefficient = weight as i64;
+        let coefficient = i64::from(weight);
         for channel in 0..3 {
             sums[channel] += i64::from(rgb[channel]) * coefficient;
         }
@@ -853,7 +875,7 @@ fn append_filtered_row(
     pixels: &mut Vec<u8>,
     source: &[u8],
     row_bytes: usize,
-    weights: &[f64],
+    weights: &[i16],
     bits: u32,
 ) {
     // Accumulate adjacent channels together so every tap reads contiguous bytes.
@@ -862,7 +884,7 @@ fn append_filtered_row(
         let mut sums = [1_i64 << (bits - 1); BLOCK];
         let sums = &mut sums[..(row_bytes - offset).min(BLOCK)];
         for (row, &weight) in source.chunks_exact(row_bytes).zip(weights) {
-            let coefficient = weight as i64;
+            let coefficient = i64::from(weight);
             for (sum, &sample) in sums.iter_mut().zip(&row[offset..]) {
                 *sum += i64::from(sample) * coefficient;
             }
@@ -885,6 +907,8 @@ fn filter_weights(
     let end = ((center + support + 0.5) as usize).min(source);
     let inverse = scale.max(1.0).recip();
     weights.clear();
+    // Keep the scratch bound to one axis during both passes.
+    weights.reserve_exact(end - start);
     weights.extend((start..end).map(|index| {
         let x = ((index as f64 - center + 0.5) * inverse).abs();
         kernel.weight(x)
@@ -900,7 +924,7 @@ fn weight_bits(kernel: Kernel, source: usize, target: usize, weights: &mut Vec<f
     let mut peak = 0.0f64;
     for position in 0..target {
         filter_weights(kernel, source, target, position, weights);
-        peak = weights.iter().copied().fold(peak, f64::max);
+        peak = weights.iter().fold(peak, |v, w| v.max(w.abs()));
     }
     // Use the greatest fractional precision that fits the largest signed
     // 16-bit coefficient on this axis.
@@ -909,11 +933,14 @@ fn weight_bits(kernel: Kernel, source: usize, target: usize, weights: &mut Vec<f
         .unwrap_or(22)
 }
 
-fn quantize_weights(weights: &mut [f64], bits: u32) {
+fn quantize_weights(weights: &[f64], bits: u32, fixed: &mut Vec<i16>) {
     let scale = f64::from(1 << bits);
-    for weight in weights {
-        *weight = (*weight * scale).round();
-    }
+    fixed.clear();
+    fixed.extend(weights.iter().map(|w| {
+        let value = (*w * scale).round();
+        debug_assert!(value.abs() <= f64::from(i16::MAX));
+        value as i16
+    }));
 }
 
 #[cfg(test)]

@@ -90,11 +90,11 @@
     },
     {
       "path": "oi-kit-inference-media/src/image.rs",
-      "tags": ["visual-processor", "image-video", "image", "video", "lfm3-omni", "draft-media"]
+      "tags": ["visual-processor", "image-video", "image", "video", "qwen-vision", "lfm3-vision", "lfm3-omni", "draft-media"]
     },
     {
       "path": "oi-kit-inference-media/src/patches.rs",
-      "tags": ["visual-processor", "image-video", "image", "video", "lfm3-omni", "draft-media"]
+      "tags": ["visual-processor", "image-video", "image", "video", "qwen-vision", "lfm3-vision", "lfm3-omni", "draft-media"]
     },
     {
       "path": "oi-kit-inference-media/src/audio/power_mel.rs",
