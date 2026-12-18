@@ -24,9 +24,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use half::{bf16, f16};
+use saferocm::array::{GateActivation, GatedParams, RowEpilogue, RowProjection};
 use saferocm::{
-    kernels, sys, Array, CacheOutcome, Completion, DType, Device, DeviceBuffer, Gemm, GemmPath,
-    GemmPolicy, KernelArgs, KernelCompiler, KernelSource, KernelTemplate, KernelValue,
+    kernels, sys, Array, BinaryOp, CacheOutcome, Completion, DType, Device, DeviceBuffer, Gemm,
+    GemmPath, GemmPolicy, KernelArgs, KernelCompiler, KernelSource, KernelTemplate, KernelValue,
     LaunchConfig, Layout, MatrixOrder, PinnedBuffer, Stream, TemplateArg,
 };
 
@@ -1038,10 +1039,98 @@ fn report(failures: &mut Vec<String>, ok: bool, line: String, failure: String) {
     }
 }
 
+/// Grouped row projections (`linear_rows`) under the matrix instruction
+/// order: the F32 accumulators of every chain (each projection, and the
+/// gate and up chains of the gated epilogue) against the reference kernel,
+/// and the 16-bit results against the reference rounded by a cast followed
+/// by the separate residual addition and gated product. The shapes take
+/// whole and partial output tiles, `k` past whole strips of weight steps
+/// and a final half step.
+fn grouped_rows(
+    stream: &Stream,
+    gemm: &Gemm,
+    reference: &Reference,
+    dtype: DType,
+    failures: &mut Vec<String>,
+) -> Result<(), Failure> {
+    let silu = GatedParams {
+        activation: GateActivation::Silu,
+        gate_upper_bound: None,
+        up_absolute_bound: None,
+        up_offset: 0.0,
+    };
+    for k in [2064, 1000] {
+        let mut rng = Rng(0x0dde_7000 + k as u64);
+        let x = Bits::random(dtype, 1, k, 1.0, &mut rng);
+        let ws: Vec<Bits> = [80, 17, 1, 80]
+            .iter()
+            .map(|&n| Bits::random(dtype, n, k, 1.0 / (k as f32).sqrt(), &mut rng))
+            .collect();
+        let residual = Bits::random(dtype, 1, 80, 1.0, &mut rng).array(stream)?;
+        let xd = x.array(stream)?;
+        let wds = ws
+            .iter()
+            .map(|w| w.array(stream))
+            .collect::<Result<Vec<_>, _>>()?;
+        let projection = |i: usize| RowProjection {
+            weight: &wds[i],
+            bias: None,
+        };
+        let want =
+            |i: usize| -> Result<Array, Failure> { reference.accumulators(stream, &x, &ws[i]) };
+        let cases: [(&str, Vec<usize>, RowEpilogue<'_>); 3] = [
+            ("plain", vec![0, 1, 2], RowEpilogue::Plain),
+            ("residual", vec![0], RowEpilogue::Residual(&residual)),
+            ("gated", vec![0, 3], RowEpilogue::Gated(silu)),
+        ];
+        for (label, parts, epilogue) in cases {
+            let projections: Vec<RowProjection<'_>> =
+                parts.iter().map(|&i| projection(i)).collect();
+            let accumulators =
+                gemm.linear_rows_accumulators(stream, &xd, &projections, epilogue)?;
+            let mut chains = 0;
+            for (acc, &i) in accumulators.iter().zip(&parts) {
+                chains += usize::from(acc.to_bytes(stream)? != want(i)?.to_bytes(stream)?);
+            }
+            let rounded = |i: usize| -> Result<Array, Failure> {
+                Ok(want(i)?.cast(stream, dtype)?.reshape(&[ws[i].rows])?)
+            };
+            let outputs = gemm.linear_rows(stream, &xd, &projections, epilogue)?;
+            let expected: Vec<Array> = match epilogue {
+                RowEpilogue::Plain => parts
+                    .iter()
+                    .map(|&i| rounded(i))
+                    .collect::<Result<_, _>>()?,
+                RowEpilogue::Residual(r) => {
+                    vec![r.binary(stream, BinaryOp::Add, &rounded(0)?.reshape(&[1, 80])?)?]
+                }
+                RowEpilogue::Gated(params) => {
+                    vec![rounded(0)?.gated_product(stream, &rounded(3)?, &params)?]
+                }
+            };
+            let mut results = 0;
+            for (got, want) in outputs.iter().zip(&expected) {
+                results += usize::from(got.to_bytes(stream)? != want.to_bytes(stream)?);
+            }
+            report(
+                failures,
+                chains == 0 && results == 0,
+                format!(
+                    "grouped dtype={dtype} epilogue={label} k={k} differing_chains={chains} \
+                     differing_results={results}"
+                ),
+                format!("grouped {label} {dtype} k={k}"),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// F16 and BF16 products in the device's matrix instruction order: the
 /// product's F32 accumulators against the reference kernel for row counts
 /// that select different kernels and tiles and for a strided, misaligned
-/// input, NaN and infinity confined to their rows,
+/// input, grouped row projections (see [`grouped_rows`]), NaN and
+/// infinity confined to their rows,
 /// the 16-bit result against the reference rounded by a cast, and the
 /// recorded hashes.
 fn matrix_order(device: &Device, stream: &Stream) -> Result<(), Failure> {
@@ -1148,6 +1237,7 @@ fn matrix_order(device: &Device, stream: &Stream) -> Result<(), Failure> {
                 format!("nan isolation {dtype} n={n} k={k}"),
             );
         }
+        grouped_rows(stream, &gemm, &reference, dtype, &mut failures)?;
         for (label, x, w) in hash_cases(dtype) {
             let want = fnv1a(&reference.accumulators(stream, &x, &w)?.to_bytes(stream)?);
             let (acc, _) = product(stream, &gemm, &x.array(stream)?, &w.array(stream)?)?;

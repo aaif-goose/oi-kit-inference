@@ -13,18 +13,22 @@
 //! operands reach its registers; none splits `k` or merges partial sums.
 //! The tiled kernel stages `k` 32 values at a time through shared memory
 //! for many rows; the rows kernel takes up to 16 rows in one instruction
-//! tile per wavefront and keeps several steps of loads in flight. Operands
-//! are read through their own signed strides, 16 bytes at a time where the
-//! `k` stride is 1 and row starts are 16-byte aligned, element by element
-//! otherwise.
+//! tile per wavefront and keeps several steps of loads in flight; the
+//! grouped kernel runs up to three projections of one row in one launch,
+//! each from its own 16-output tile, with the residual or gated epilogue.
+//! Operands are read through their own signed strides, 16 bytes at a time
+//! where the `k` stride is 1 and row starts are 16-byte aligned, element by
+//! element otherwise.
 
 use std::sync::OnceLock;
 
+use crate::array::{GatedValues, GATED_VALUE};
 use crate::completion::Completion;
 use crate::device::{Device, MatrixOrder};
 use crate::dtype::DType;
 use crate::error::{mul, Error, Result};
 use crate::gemm::{Operand, Problem, MATRIX_INSTRUCTION_DTYPES};
+use crate::gemv::{group_launch, pack_group_arguments, GroupEpilogue};
 use crate::kernel::{
     KernelArgs, KernelCompiler, KernelSource, KernelValue, LaunchConfig, TemplateArg,
 };
@@ -358,6 +362,207 @@ extern "C" __global__ void __launch_bounds__(WPB * 32) ENTRY(
 }
 "#;
 
+/// Projections of one shared input row (`linear_rows`): up to three
+/// groups, each from its own 16-output tile, `WPB` wavefronts per block,
+/// each wavefront 16 outputs with the one-row chain of the rows kernel.
+/// `mode` 0 stores each value, 1 `residual + value` with the value rounded
+/// first. With GATED the block is two wavefronts of one tile: the gate
+/// chain in the first, the up chain (`w1`, the gate's geometry) in the
+/// second, which hands its accumulators over through shared memory; the
+/// gate wavefront stores the gated value of the two rounded results. With
+/// STRIP each wavefront of a complete tile stages `SU` steps of its 16
+/// weight rows (`32 SU` bytes per row) at a time through shared memory,
+/// the next strip's loads in flight while a strip's steps run; remaining
+/// steps take the direct loads. With ACC_OUT every chain's accumulator is
+/// stored as it is (F32), the gated up chain into `y1`.
+const GROUPED_ENTRY: &str = r#"
+typedef float C;
+#define GATED_STORAGE T
+#define F(name) name##f
+GATED_VALUE_TEXT
+struct saferocm_wmma_group {
+    long long n;
+    long long w_out;
+    long long w_k;
+    long long y_stride;
+    float alpha;
+    int pad;
+};
+struct saferocm_wmma_set {
+    saferocm_wmma_group g[3];
+    long long k;
+    long long x_stride;
+    saferocm_gated gated;
+    int count;
+    int mode;
+    int block_end[3];
+};
+#if STRIP
+#define SAFEROCM_SLOTS SLOTS
+#define SAFEROCM_FENCE() do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront"); \
+    __builtin_amdgcn_wave_barrier(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront"); } while (0)
+/* The first `nb` strips of `SU` steps of a complete tile's 16 weight rows
+   (row `i` at `w + i * w_out`, unit `k` stride, 16-byte aligned). Load `i`
+   of lane `l` reads 16 bytes of row `i / IPR`, chunk `32 (i % IPR) + l`
+   of the strip (step `c / 2`, lane half `c % 2`); the strip is stored in
+   operand order, `SAFEROCM_SLOTS` slots per step, and each lane reads its
+   own slot of a step. */
+__device__ inline saferocm_f8 saferocm_strips(
+    saferocm_f8 acc, const T* __restrict__ w, long long w_out, saferocm_v8* strip,
+    const T* __restrict__ x, long long x_stride, long long k, long long nb, int lane, bool live,
+    int half)
+{
+    const int ipr = SU / 16;
+    const int wl = (lane >> 1) * SAFEROCM_SLOTS + 16 * (lane & 1);
+    saferocm_v8 r[SU];
+    if (nb > 0) {
+        _Pragma("unroll") for (int i = 0; i < SU; ++i) {
+            r[i] = *(const saferocm_v8*)(w + (i / ipr) * w_out + 256 * (i % ipr) + 8 * lane);
+        }
+    }
+    for (long long b = 0; b < nb; ++b) {
+        _Pragma("unroll") for (int i = 0; i < SU; ++i) {
+            strip[wl + 16 * SAFEROCM_SLOTS * (i % ipr) + i / ipr] = r[i];
+        }
+        SAFEROCM_FENCE();
+        if (b + 1 < nb) {
+            const long long off = (b + 1) * SU * 16;
+            _Pragma("unroll") for (int i = 0; i < SU; ++i) {
+                r[i] = *(const saferocm_v8*)(w + (i / ipr) * w_out + off + 256 * (i % ipr) + 8 * lane);
+            }
+        }
+        _Pragma("unroll") for (int t = 0; t < SU; ++t) {
+            acc = SAFEROCM_WMMA(saferocm_act_full(x, x_stride, b * SU + t, live, half),
+                                strip[t * SAFEROCM_SLOTS + lane], acc);
+            /* Keeps the strip reads from being hoisted far ahead of their
+               steps, which would double the registers. */
+            if (t % 8 == 7) {
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+        SAFEROCM_FENCE();
+    }
+    return acc;
+}
+#endif
+extern "C" __global__ void __launch_bounds__(WPB * 32) ENTRY(
+    const T* __restrict__ x,
+    OUT* y0, const T* __restrict__ w0, const T* __restrict__ b0,
+    OUT* y1, const T* __restrict__ w1, const T* __restrict__ b1,
+    OUT* y2, const T* __restrict__ w2, const T* __restrict__ b2,
+    const T* __restrict__ residual, saferocm_wmma_set s)
+{
+    int grp = 0;
+    if (s.count > 1 && (int)blockIdx.x >= s.block_end[0]) {
+        grp = 1;
+    }
+    if (s.count > 2 && (int)blockIdx.x >= s.block_end[1]) {
+        grp = 2;
+    }
+    const saferocm_wmma_group g = grp == 0 ? s.g[0] : (grp == 1 ? s.g[1] : s.g[2]);
+    OUT* y = grp == 0 ? y0 : (grp == 1 ? y1 : y2);
+    const T* w = grp == 0 ? w0 : (grp == 1 ? w1 : w2);
+    const T* bias = grp == 0 ? b0 : (grp == 1 ? b1 : b2);
+    const int first = grp == 0 ? 0 : s.block_end[grp - 1];
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+#if GATED
+    const long long tile = (long long)blockIdx.x - first;
+    const bool up_wave = wave == 1;
+    const T* wa = up_wave ? w1 : w;
+#else
+    const long long tile = ((long long)blockIdx.x - first) * WPB + wave;
+    const T* wa = w;
+#endif
+    const long long o0 = tile * 16;
+    const bool active = o0 < g.n;
+    const int l16 = lane & 15;
+    const int half = (lane >> 4) * 8;
+    const bool col_live = active && o0 + l16 < g.n;
+    saferocm_f8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#if STRIP
+    __shared__ saferocm_v8 saferocm_strip_slots[WPB * SU * SAFEROCM_SLOTS];
+#endif
+    if (active) {
+        long long st = 0;
+#if STRIP
+        if (o0 + 16 <= g.n) {
+            const long long nb = s.k / (SU * 16);
+            acc = saferocm_strips(acc, wa + o0 * g.w_out, g.w_out,
+                                  saferocm_strip_slots + wave * SU * SAFEROCM_SLOTS, x, s.x_stride,
+                                  s.k, nb, lane, l16 == 0, half);
+            st = nb * SU;
+        }
+#endif
+        acc = saferocm_chain1(acc, wa + (col_live ? (o0 + l16) * g.w_out : 0), g.w_k, col_live,
+                              o0 + 16 <= g.n, x, s.x_stride, s.k, st, l16 == 0, half);
+    }
+    const long long j = o0 + l16;
+    const long long at = j * g.y_stride;
+#if GATED
+    __shared__ float saferocm_up[16];
+    if (up_wave && lane < 16) {
+        saferocm_up[lane] = acc[0];
+    }
+    __syncthreads();
+    if (up_wave || lane >= 16 || !col_live) {
+        return;
+    }
+    const float up = saferocm_up[lane];
+#else
+    if (lane >= 16 || !col_live) {
+        return;
+    }
+#endif
+#if ACC_OUT
+    y[at] = acc[0];
+#if GATED
+    y1[at] = up;
+#endif
+#else
+    float v = g.alpha * acc[0];
+    if (bias != nullptr) {
+        v = v + T_TO_F32(bias[j]);
+    }
+    if (s.mode == 1) {
+        v = T_TO_F32(residual[at]) + ROUND(v);
+    }
+#if GATED
+    float u = g.alpha * up;
+    if (b1 != nullptr) {
+        u = u + T_TO_F32(b1[j]);
+    }
+    v = saferocm_gated_value(ROUND(v), ROUND(u), s.gated);
+#endif
+    y[at] = OUT_FROM_F32(saferocm_float(v));
+#endif
+}
+"#;
+
+/// Waves per block of the grouped kernel's plain and residual modes (one
+/// tile each), chosen by measurement on gfx1201.
+const GROUP_WAVES: u32 = 4;
+
+/// Waves per block of the grouped kernel's gated mode: the gate and the up
+/// chain of one tile.
+const GATED_WAVES: u32 = 2;
+
+/// Steps per strip of the gated mode's shared-memory staging: 1 KiB of
+/// each weight row. It never reaches the bits; bounded by the register
+/// file (one 4-register operand per step, 170 registers at 32) and chosen
+/// by measurement on gfx1201 (512 bytes per row is slower, 48 steps
+/// spill).
+const STRIP_STEPS: usize = 32;
+
+/// 16-byte slots per strip step: one per lane and one of padding, so the
+/// lanes' stores of one load fall on different banks.
+const STRIP_SLOTS: usize = 33;
+
+/// Static shared memory of the gated mode with 16-byte loads: one strip
+/// per wave, and the up chain's 16 F32 accumulators handed to the gate
+/// wave.
+const STRIP_BYTES: usize = GATED_WAVES as usize * STRIP_STEPS * STRIP_SLOTS * 16 + 16 * 4;
+
 /// The most rows the rows kernel takes: one instruction tile.
 const ROWS_LIMIT: usize = 16;
 
@@ -389,7 +594,11 @@ const TILED_SHARED_BYTES: usize = 2 * 2 * TILE * STAGE_PITCH * 2;
 
 /// Shared memory per block the matrix instruction kernels need, the
 /// largest of their needs ([`crate::MatrixOrder::SHARED_MEMORY_PER_BLOCK`]).
-pub(crate) const SHARED_BYTES: usize = TILED_SHARED_BYTES;
+pub(crate) const SHARED_BYTES: usize = if TILED_SHARED_BYTES > STRIP_BYTES {
+    TILED_SHARED_BYTES
+} else {
+    STRIP_BYTES
+};
 
 /// The device's matrix instruction order, or why it has none.
 pub(crate) fn order(device: &Device) -> Result<MatrixOrder> {
@@ -489,6 +698,48 @@ pub(crate) fn rows_source(
     )
 }
 
+/// The grouped kernel for `dtype`, with 16-byte loads when `vector`, the
+/// gated mode when `gated` (with shared-memory strips when also
+/// `vector`), and F32 accumulators as its result when `accumulators`.
+pub(crate) fn grouped_source(
+    dtype: DType,
+    vector: bool,
+    gated: bool,
+    accumulators: bool,
+) -> Result<&'static KernelSource> {
+    let out = if accumulators { DType::F32 } else { dtype };
+    check_dtypes(dtype, out)?;
+    static TEXT: OnceLock<String> = OnceLock::new();
+    static TABLE: OnceLock<SourceTable> = OnceLock::new();
+    let [t, o, f, v] = base_params(dtype, out, vector);
+    instantiated(
+        &TABLE,
+        TEXT.get_or_init(|| {
+            format!(
+                "{WMMA_HEAD}{}",
+                GROUPED_ENTRY.replace("GATED_VALUE_TEXT", GATED_VALUE)
+            )
+        }),
+        "saferocm_wmma_grouped",
+        &[
+            t,
+            o,
+            f,
+            v,
+            ("U", TemplateArg::Int(ROWS_STEPS)),
+            ("SU", TemplateArg::Int(STRIP_STEPS as i64)),
+            (
+                "WPB",
+                TemplateArg::Int(i64::from(if gated { GATED_WAVES } else { GROUP_WAVES })),
+            ),
+            ("GATED", TemplateArg::Int(i64::from(gated))),
+            ("STRIP", TemplateArg::Int(i64::from(gated && vector))),
+            ("SLOTS", TemplateArg::Int(STRIP_SLOTS as i64)),
+            ("ACC_OUT", TemplateArg::Int(i64::from(accumulators))),
+        ],
+    )
+}
+
 /// Every matrix instruction kernel of `order`, for ahead-of-time
 /// compilation for the processors that have it.
 pub(crate) fn sources(order: MatrixOrder) -> Result<Vec<&'static KernelSource>> {
@@ -500,6 +751,12 @@ pub(crate) fn sources(order: MatrixOrder) -> Result<Vec<&'static KernelSource>> 
                 sources.push(tiled_source(dtype, out, vector)?);
                 for one in [false, true] {
                     sources.push(rows_source(dtype, out, vector, one)?);
+                }
+                let accumulators = out == DType::F32;
+                if !accumulators || cfg!(feature = "row-accumulators") {
+                    for gated in [false, true] {
+                        sources.push(grouped_source(dtype, vector, gated, accumulators)?);
+                    }
                 }
             }
         }
@@ -655,4 +912,123 @@ pub(crate) fn launch(
     // kernel has none.
     let completion = unsafe { function.launch(stream, config, &args)? };
     Ok((completion, order))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct GroupGeometry {
+    n: i64,
+    w_out: i64,
+    w_k: i64,
+    y_stride: i64,
+    alpha: f32,
+    pad: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct GroupSet {
+    geometry: [GroupGeometry; crate::gemv::MAX_GROUPS],
+    k: i64,
+    x_stride: i64,
+    gated: GatedValues,
+    count: i32,
+    mode: i32,
+    block_end: [i32; crate::gemv::MAX_GROUPS],
+}
+
+impl KernelValue for GroupSet {}
+
+/// Runs up to three F16 or BF16 problems with `m == 1` that share their `x`
+/// operand as one launch of the grouped kernel, each output in the device's
+/// matrix instruction order (see [`GroupEpilogue`] for what is stored).
+/// Problems with an F32 `C` store their accumulators: every problem's,
+/// including the up problem of the gated epilogue.
+pub(crate) fn launch_grouped(
+    device: &Device,
+    stream: &Stream,
+    problems: &[Problem<'_>],
+    epilogue: GroupEpilogue<'_>,
+) -> Result<Completion> {
+    order(device)?;
+    let launch = group_launch("grouped matrix instruction kernel", problems, epilogue)?;
+    let first = &problems[0];
+    let (dtype, out) = (first.dtype, first.out);
+    check_dtypes(dtype, out)?;
+    let accumulators = out == DType::F32;
+    let size = dtype.size();
+    let a = &first.a;
+    let mut vector = a.col == 1 && aligned(a, size, &[])?;
+    let mut set = GroupSet {
+        k: to_i64(first.k)?,
+        x_stride: a.col,
+        count: launch.count as i32,
+        mode: launch.mode,
+        gated: launch.gated,
+        ..GroupSet::default()
+    };
+    for (index, problem) in problems.iter().enumerate() {
+        let b = &problem.b;
+        vector &= b.row == 1 && aligned(b, size, &[(problem.n, b.col)])?;
+        set.geometry[index] = GroupGeometry {
+            n: to_i64(problem.n)?,
+            w_out: b.col,
+            w_k: b.row,
+            y_stride: problem.c.col,
+            alpha: problem.alpha,
+            pad: 0,
+        };
+    }
+    let gated = launch.mode == 2;
+    if gated {
+        let (g, u) = (set.geometry[0], set.geometry[1]);
+        if (g.w_out, g.w_k, g.y_stride) != (u.w_out, u.w_k, u.y_stride) {
+            return Err(Error::InvalidArgument(
+                "grouped matrix instruction kernel: gate and up projections differ in geometry"
+                    .into(),
+            ));
+        }
+        if vector {
+            check_shared(device, STRIP_BYTES)?;
+        }
+    }
+    let waves = if gated { 1 } else { GROUP_WAVES as usize };
+    let mut blocks = 0usize;
+    for index in 0..launch.count {
+        blocks += problems[index].n.div_ceil(16).div_ceil(waves);
+        set.block_end[index] = i32::try_from(blocks)
+            .ok()
+            .filter(|&end| end as u32 <= device.info().limits.max_grid[0])
+            .ok_or(Error::Overflow("grouped matrix instruction blocks"))?;
+    }
+    let (function, _) = device.load_kernel(
+        grouped_source(dtype, vector, gated, accumulators)?,
+        &KernelCompiler::global(),
+    )?;
+    let mut args = KernelArgs::new();
+    pack_group_arguments(&mut args, problems, &launch, accumulators)?;
+    args.value(set);
+    let config = LaunchConfig {
+        grid: [
+            u32::try_from(blocks.max(1)).map_err(|_| Error::Overflow("grid"))?,
+            1,
+            1,
+        ],
+        block: [32 * if gated { GATED_WAVES } else { GROUP_WAVES }, 1, 1],
+        shared_memory_bytes: 0,
+    };
+    // SAFETY: the kernel takes (x, then output, weight and bias of each
+    // group, residual, set). Each group reads `x` at `p * a.col` and its
+    // weight at `j * b.col + p * b.row` for `j < n`, `p < k`, its bias at
+    // `j`, and writes its output at `j * c.col`: within their buffers by
+    // the problems' invariants; outputs are distinct arrays that overlap no
+    // input. In gated mode the up weight and bias are read with the gate's
+    // geometry, which the check above found equal to their own, and with
+    // accumulators the up output is written with it too. The residual is
+    // read at the output's addresses, within its buffer by the caller's
+    // contract. 16-byte and strip loads are used only for unit `k` strides
+    // and 16-byte aligned rows; the strips' static shared memory fits the
+    // device's limit (checked above).
+    let completion = unsafe { function.launch(stream, config, &args)? };
+    Ok(completion)
 }

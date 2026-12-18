@@ -1090,8 +1090,20 @@ strides. Under `MatrixInstructionOrder` an F16 or BF16 product may also
 write an F32 result (`array_matmul_into`, `Gemm::linear_into`), the
 accumulator form: `v` above stored without the rounding to the dtype. It
 exists on processors with a matrix instruction order only; other policies
-refuse an F32 result for 16-bit operands. `Gemm::linear_rows` does not
-take F16 and BF16 rows under `MatrixInstructionOrder`.
+refuse an F32 result for 16-bit operands.
+
+Under `MatrixInstructionOrder`, `Gemm::linear_rows` runs F16 and BF16
+rows in a grouped matrix instruction kernel: each projection starts on
+its own 16-output tile, so a value has the bits of `Gemm::linear` of the
+same operands, and the epilogues are those of the matrix-vector kernel's
+row projections (each value rounded to the dtype before the residual
+addition or the gated product). The gated epilogue runs the gate and up
+chains of a tile in two wavefronts of one block, which stage strips of
+their weight rows through shared memory in operand order; the up
+wavefront hands its accumulators to the gate wavefront through shared
+memory. With the `row-accumulators` feature,
+`Gemm::linear_rows_accumulators` returns the F32 accumulators of the same
+launch, gate and up separately, for checks of the order.
 
 The smoke example's recorded FNV-1a (64 bit) hashes of the F32
 accumulators (seeded operands; 1, 17 and 2,048 rows of two shapes, and 17
@@ -1170,8 +1182,10 @@ the fallback kernel against a host reference. On a device with a matrix
 instruction order it compares 16-bit products under
 `MatrixInstructionOrder` with the order's reference kernel (F32
 accumulators bit for bit at row counts that select different kernels and
-tiles, the 16-bit results against the reference rounded by a cast, NaN
-and infinity confined to their rows) and with the recorded hashes. With
+tiles and a strided input, the 16-bit results against the reference
+rounded by a cast, grouped row projections with each epilogue, both
+chains of the gated one, NaN and infinity confined to their rows) and
+with the recorded hashes. With
 `--compile-only <arch>...` it compiles every shipped kernel and the smoke
 kernels without a device, and the matrix instruction kernels and the
 reference kernel for the processors of a matrix instruction order only.
