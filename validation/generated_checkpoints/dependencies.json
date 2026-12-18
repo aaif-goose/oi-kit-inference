@@ -1226,6 +1226,7 @@
       "path": "oi-kit-inference/examples/support/generated_checkpoints/multimodal.rs",
       "tags": [
         "visual-processor",
+        "lfm3-omni",
         "audio-processor",
         "muse-checkpoint",
         "draft-media",

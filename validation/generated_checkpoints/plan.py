@@ -29,6 +29,7 @@ REFERENCE_INPUTS = {
     "pool-transition",
     "image",
     "video",
+    "video-sampled",
     "audio",
     "audio-tail",
     "audio-prepared",
@@ -214,6 +215,8 @@ def read_catalog(data: dict) -> dict:
         if ("visual-processor" in tags) != any("image" in role or "video" in role for role in inputs):
             raise ValueError(f"{case_id} needs consistent raw visual processor coverage")
         required = tags & {"image", "video", "audio"}
+        if ("video" in inputs) != ("video-sampled" in inputs):
+            raise ValueError(f"{case_id} must check both consecutive and sampled video frames")
         required.update(storage_inputs(case))
         if "audio" in required and case["family"] in {"gemma4", "inkling"}:
             required.add("audio-tail")

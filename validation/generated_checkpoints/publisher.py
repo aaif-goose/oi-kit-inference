@@ -1003,6 +1003,8 @@ def reference(request):
     if modality.endswith("-prepared"):
         modality = modality.removesuffix("-prepared")
         request = {**request, "input": modality}
+    if modality == "video-sampled":
+        modality = "video"
     if modality == "audio-tail":
         modality = "audio"
     prompt, continuation = request.get("prompt", []), request.get("continuation", [])
@@ -1155,7 +1157,11 @@ def replay_inputs(request):
     keys = ("prompt", "continuation", "prefill_positions", "positions", "capacity", "selector_top_k")
     if request["input"] in {"speech-rnnt", "frontend-rnnt"}:
         keys += ("labels",)
-    return {"sha256": hashlib.sha256(encoded).hexdigest(), **{k: fields[k] for k in keys if k in fields}}
+    replay = {"sha256": hashlib.sha256(encoded).hexdigest(), **{k: fields[k] for k in keys if k in fields}}
+    if request["input"] in {"video", "video-sampled", "diffusion-video"}:
+        raw = request["raw_media"]
+        replay["video"] = {"source_frames": len(raw["frames"]), **raw["sampling"]}
+    return replay
 
 
 def deterministic_indexer(family):
@@ -1198,7 +1204,8 @@ def checked_reference(request):
     elif "raw_media" in request:
         from processors import Media
 
-        processor = Media(request["raw_media"])
+        capture_text = request["input"] in {"video", "video-sampled", "diffusion-video"}
+        processor = Media(request["raw_media"], capture_video_text=capture_text)
         request = {**request, "media": processor}
     bindings.reset()
     executed = Counter()

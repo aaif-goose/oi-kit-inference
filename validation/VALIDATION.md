@@ -112,10 +112,17 @@ sampling request. Transformers selects frames and performs resize, rescale,
 normalization, patchification and padding. Native pixels, grids, extents
 and positions must match exactly. The publisher expands placeholder
 spans for the language prompt. The adapter checks their lengths and the
-framing IDs declared by Gemma and Qwen-style configurations. Prompt text
-and tokenization remain shared inputs. This includes diffusion frames and
-media-conditioned draft probes. Gemma 4 GGUF uses aligned variable-resolution
-images. For Unified projectors the reference converts both planar patch
+framing IDs declared by Gemma and Qwen-style configurations. Causal
+video probes use both consecutive frames and four frames sampled from six
+at 1.5 fps. Gemma selects the start of each interval. Qwen and LFM round
+an inclusive FP64 grid to even, while Muse truncates an inclusive FP32
+grid. For each of these probes and for diffusion video, the timestamp
+and separator text must also match byte for byte before tokenization.
+The publisher processes each clip with its original whole-video grid.
+Only the observation splits the grid into timestamped groups for comparison.
+Tokenization and the surrounding prompt IDs remain shared inputs.
+Media-conditioned drafts use the same raw pixel checks. Gemma 4 GGUF
+uses aligned variable-resolution images. For Unified projectors the reference converts both planar patch
 weights and affine vectors back to RGB and feeds interleaved pixels to
 Transformers. Only the pixel observation uses the stored planar order.
 

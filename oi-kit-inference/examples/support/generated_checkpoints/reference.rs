@@ -186,6 +186,16 @@ impl MediaObservation {
         }
     }
 
+    /// The fixtures tokenize the publisher's timestamp and separator text
+    /// but insert the actual media marker IDs separately.
+    pub(super) fn video_text(&mut self, text: &str) -> Result<()> {
+        self.append(
+            "video_text",
+            vec![text.len()],
+            text.bytes().map(f32::from).collect(),
+        )
+    }
+
     /// Consecutive frame parts share the leading frame dimension in the
     /// publisher batch. Preserve padding, grid rows and coordinates verbatim.
     pub(super) fn append(&mut self, name: &str, shape: Vec<usize>, values: Vec<f32>) -> Result<()> {

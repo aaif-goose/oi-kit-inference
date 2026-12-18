@@ -493,7 +493,11 @@ pub(super) fn publisher_scores(fixture: &Fixture, input: &str) -> Result<()> {
                     Default::default(),
                 )?
                 .load()?;
-            let mut encode = |text: &str| session.model().encode(text, false);
+            let mut video_text = String::new();
+            let mut encode = |text: &str| {
+                video_text.push_str(text);
+                session.model().encode(text, false)
+            };
             let tokens = request.tokenize(&mut encode)?;
             let prompt = <super::TextDriver as MultimodalPreparationSession<
                 super::backend::TextBackend,
@@ -502,8 +506,11 @@ pub(super) fn publisher_scores(fixture: &Fixture, input: &str) -> Result<()> {
             )
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             let ids = super::TextDriver::prepared_input_token_ids(&runtime, &prompt)?;
-            let observation =
+            let mut observation =
                 super::multimodal::observe_media(&runtime, &prompt, &source, fixture.family)?;
+            if matches!(source, ChatPart::Video(_)) {
+                observation.video_text(&video_text)?;
+            }
             (prompt, ids, Some(observation))
         }
     } else {
