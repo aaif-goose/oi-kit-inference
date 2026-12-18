@@ -12081,6 +12081,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text", "target", "draft", "draft-cache"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "cached-mtp",
@@ -12113,6 +12114,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text", "target", "draft", "draft-cache"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "cached-mtp",
@@ -12143,6 +12145,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "inkling-checkpoint",
         "image-video",
@@ -12170,6 +12173,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12207,6 +12211,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12240,6 +12245,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12271,6 +12277,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12300,6 +12307,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12329,6 +12337,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12358,6 +12367,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12387,6 +12397,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12417,6 +12428,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12446,6 +12458,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12476,6 +12489,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12506,6 +12520,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12535,6 +12550,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12565,6 +12581,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12595,6 +12612,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12626,6 +12644,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12657,6 +12676,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12688,6 +12708,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12719,6 +12740,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12750,6 +12772,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12781,6 +12804,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12813,6 +12837,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12845,6 +12870,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12878,6 +12904,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12915,6 +12942,7 @@
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
         "visual-processor",
+        "image",
         "audio-processor",
         "audio",
         "inkling-checkpoint",

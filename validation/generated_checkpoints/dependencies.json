@@ -1377,6 +1377,10 @@
       ]
     },
     {
+      "path": "oi-kit-inference-architectures/src/media_plan.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-architectures/src/processor_plan.rs",
       "all": true
     },

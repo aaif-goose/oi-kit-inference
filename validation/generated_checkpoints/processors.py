@@ -133,9 +133,6 @@ class Media:
         boundaries = np.diff(np.asarray(ids) == token, prepend=False, append=False)
         spans = np.flatnonzero(boundaries).reshape(-1, 2)
         lengths = (spans[:, 1] - spans[:, 0]).tolist()
-        if family == "inkling" and lengths:
-            # The first occurrence is the separately embedded opening token.
-            lengths[0] -= 1
         if lengths != self.expansion:
             raise ValueError(f"{kind}: prompt has {lengths} positions, publisher requires {self.expansion}")
         if family == "gemma4":
@@ -144,6 +141,11 @@ class Media:
                 if kind == "audio"
                 else (config.boi_token_id, config.eoi_token_id)
             )
+        elif family == "inkling":
+            opening = getattr(config, kind + "_bos_token_id")
+            if opening == token or any(start == 0 or ids[start - 1] != opening for start, _ in spans):
+                raise ValueError(f"{kind}: expected a distinct Inkling opening marker {opening}")
+            return
         elif family.startswith("qwen") or family == "lfm3_vl":
             edges = config.vision_start_token_id, config.vision_end_token_id
         else:

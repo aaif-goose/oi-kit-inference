@@ -21,6 +21,11 @@ use std::{
 // The released hMLP selects its spatial-stage width from the decoder width.
 const DECODER_WIDTH: u32 = 4096;
 
+// Only content slots are replaced by the publisher. Keep the separately
+// embedded opening markers at 60 and 61 in both artifact formats.
+const IMAGE_SLOT: u32 = 58;
+const AUDIO_SLOT: u32 = 59;
+
 pub(super) fn small_config(width: u32) -> Value {
     let text = json!({
         "model_max_length": 128, "torch_dtype": "bfloat16",
@@ -40,7 +45,7 @@ pub(super) fn small_config(width: u32) -> Value {
     });
     json!({
         "model_type": "inkling_mm_model", "architectures": ["InklingForConditionalGeneration"],
-        "image_token_id": 60, "audio_token_id": 61, "text_config": text,
+        "image_token_id": IMAGE_SLOT, "audio_token_id": AUDIO_SLOT, "text_config": text,
         "mtp_config": {"num_nextn_predict_layers": 1, "chain_hidden_post_norm": false, "local_layer_ids": [0]}
     })
 }
@@ -368,6 +373,8 @@ pub(super) fn small_gguf(root: &Path, target: Encoding, projector: GgmlType) -> 
     let expert_width = if published.is_some() { 256 } else { 64 };
     let attention_width = if published.is_some() { 64 } else { 16 };
     let mut tokens = vocabulary();
+    tokens[IMAGE_SLOT as usize] = "<|unused_200054|>".into();
+    tokens[AUDIO_SLOT as usize] = "<|unused_200053|>".into();
     tokens[60] = "<|content_image|>".into();
     tokens[61] = "<|content_audio_input|>".into();
     let mut metadata = BTreeMap::from([
@@ -416,8 +423,8 @@ pub(super) fn small_gguf(root: &Path, target: Encoding, projector: GgmlType) -> 
         ("expert_shared_count", 2),
         ("expert_feed_forward_length", expert_width),
         ("feed_forward_length", expert_width * 2),
-        ("image_token_id", 60),
-        ("audio_token_id", 61),
+        ("image_token_id", IMAGE_SLOT),
+        ("audio_token_id", AUDIO_SLOT),
     ] {
         metadata.insert(format!("inkling.{name}"), U(value));
     }
