@@ -27,6 +27,17 @@ const TOKENS: usize = 16;
 const MAX_INPUTS: usize = 32_768;
 const MAX_OUTPUTS: usize = 8_192;
 
+// Keep short projections on the calling thread. Splitting them costs
+// more than the dot products, particularly for narrow decoder heads.
+// Count multiplies per output, including the independent token lanes.
+fn minimum_chunk(outputs: usize, products: usize, parallel_min: usize) -> usize {
+    if outputs.saturating_mul(products) <= 128 * 1024 {
+        outputs.max(1)
+    } else {
+        parallel_min
+    }
+}
+
 // Transpose up to sixteen independent tokens, leaving each score's
 // four-lane accumulation in feature order. Only populated lanes are read
 // back. The two workspaces are bounded by 2 MiB and 512 KiB respectively.
@@ -52,9 +63,10 @@ fn project_batch(
         for (panel_index, panel) in weights.chunks(width * scores.len()).enumerate() {
             let start = panel_index * scores.len();
             let results = &mut scores[..panel.len() / width];
+            let chunk = minimum_chunk(results.len(), width * TOKENS, 8);
             results
                 .par_iter_mut()
-                .with_min_len(8)
+                .with_min_len(chunk)
                 .zip(panel.par_chunks_exact(width))
                 .for_each(|(dest, weights)| {
                     let mut sums = [[0f32; TOKENS]; 4];
@@ -113,7 +125,7 @@ pub(crate) fn project_bf16_weights(input: &Tensor, weight: &Tensor) -> Result<Te
     } else {
         output
             .par_iter_mut()
-            .with_min_len(32)
+            .with_min_len(minimum_chunk(length, width, 32))
             .enumerate()
             .for_each(|(index, out)| {
                 let row = &x[(index / columns) * width..][..width];
