@@ -1,0 +1,17 @@
+diff --git a/mlx/backend/metal/quantized.cpp b/mlx/backend/metal/quantized.cpp
+--- a/mlx/backend/metal/quantized.cpp
++++ b/mlx/backend/metal/quantized.cpp
+@@ -1518,6 +1518,13 @@ void qmm_splitk(
+   int k_align = group_size > 32 ? group_size : 32;
+   split_k = std::min(split_k, K / k_align);
+ 
++  // Keep short FP32 affine dots in one accumulator. Splitting up to four
++  // 32-feature tiles rounds the partial sums before their reduction and adds
++  // an intermediate buffer and a second dispatch.
++  if (mode == "affine" && x.dtype() == float32 && K <= 4 * 32) {
++    split_k = 1;
++  }
++
+   // Ensure K divides evenly by split_k * k_align
+   while (split_k > 1 && (K % (split_k * k_align) != 0)) {
+     split_k--;
