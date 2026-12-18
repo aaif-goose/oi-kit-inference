@@ -109,22 +109,6 @@
       "all": true
     },
     {
-      "path": "oi-kit-inference-nn/src/arithmetic/window.rs",
-      "all": true
-    },
-    {
-      "path": "oi-kit-inference-nn/Cargo.toml",
-      "all": true
-    },
-    {
-      "path": "oi-kit-inference-nn/src/host_fft.rs",
-      "all": true
-    },
-    {
-      "prefix": "oi-kit-inference-nn/src/host_fft/",
-      "all": true
-    },
-    {
       "path": "oi-kit-inference-architectures/src/processor_execution.rs",
       "all": true
     },
@@ -256,10 +240,6 @@
     },
     {
       "path": "oi-kit-inference-nn/src/arithmetic.rs",
-      "all": true
-    },
-    {
-      "path": "oi-kit-inference-nn/src/arithmetic/ordered_f32.rs",
       "all": true
     },
     {

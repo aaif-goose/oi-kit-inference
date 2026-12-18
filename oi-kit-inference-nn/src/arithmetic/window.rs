@@ -36,6 +36,7 @@
     clippy::excessive_precision,
     reason = "Keep the coefficients directly comparable to the pinned SLEEF source"
 )]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn cosine(mut angle: f32) -> f32 {
     let quadrant =
         2 * ((angle * (1.0 / std::f64::consts::PI) as f32 - 0.5).round_ties_even() as i32) + 1;
@@ -59,7 +60,24 @@ pub fn periodic_hann(length: usize) -> Vec<f32> {
         return vec![1.0];
     }
     let step = (std::f64::consts::TAU / length as f64) as f32;
-    (0..length)
-        .map(|i| -0.5 * cosine(i as f32 * step) + 0.5)
-        .collect()
+    // Keep the polynomial in the same FMA-enabled function as the loop.
+    // Dispatching individual products would add six calls per coefficient.
+    #[cfg(all(
+        feature = "host-fft",
+        target_arch = "x86_64",
+        not(target_feature = "fma")
+    ))]
+    if let Some(simd) = pulp::x86::V3::try_new() {
+        return simd.vectorize(|| coefficients(length, step));
+    }
+    coefficients(length, step)
+}
+
+#[inline(always)]
+fn coefficients(length: usize, step: f32) -> Vec<f32> {
+    let mut window = vec![0.0; length];
+    for (i, coefficient) in window.iter_mut().enumerate() {
+        *coefficient = -0.5 * cosine(i as f32 * step) + 0.5;
+    }
+    window
 }

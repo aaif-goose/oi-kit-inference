@@ -155,7 +155,10 @@ Generated signals use Rust `libm` trigonometry at FP32 phases. The ordinary
 host processor and codec share explicit FP32 real FFT butterflies and a
 periodic Hann polynomial for PyTorch windows. The 400, 512, 1,280 and
 1,600 sample transforms keep the same operation order across hosts.
-This keeps low-power bins reproducible during dMel quantization. The
+Generic x86-64 builds use hardware fused products for the transform
+stages and window on x86-64-v3 CPUs. The fallback uses the same
+explicit FP32 fused products. This keeps low-power bins reproducible
+during dMel quantization. The
 clamped HTK transform uses explicit radix-2 butterflies. Other lengths
 outside the supported real factorizations use RustFFT's host planner.
 
