@@ -26,6 +26,7 @@ REFERENCE_INPUTS = {
     "draft-image-accept",
     "draft-video",
     "text",
+    "pool-transition",
     "image",
     "video",
     "audio",
@@ -212,6 +213,8 @@ def read_catalog(data: dict) -> dict:
             required.add("draft-cache")
         if case["family"] == "deepseek_v4" and "draft" in inputs and "cached-mtp" not in tags:
             required.add("confidence")
+        if case["family"] == "deepseek_v4" and "text" in inputs:
+            required.add("pool-transition")
         if "dflash2-text-commit-rollback" in tags:
             required.add("draft-accept")
             if "image" in tags:

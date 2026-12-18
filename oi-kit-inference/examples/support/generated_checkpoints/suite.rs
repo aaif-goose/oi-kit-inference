@@ -1369,6 +1369,25 @@ fn causal_probe(fixture: Fixture, audio: Option<&Path>) -> Result<()> {
         }
         Ok(())
     });
+    if fixture.family == "deepseek_v4" {
+        // The ratio-four indexer keeps two entries. Decode the same IDs as
+        // the long prompt through completion of the third window, then use
+        // the new selection again without completing another window.
+        check("publisher_fp32", "pool-transition", || {
+            actual.reset()?;
+            let (prompt, following) = prefix[..13].split_at(9);
+            let scores = prefill(&mut actual, prompt)?;
+            let rows = cached_rows(&mut actual, scores, following)?;
+            publisher(
+                &fixture.checkpoint,
+                fixture.family,
+                prompt,
+                following,
+                &rows,
+                "pool-transition",
+            )
+        });
+    }
     drop(actual);
     if fixture.checkpoint != fixture.reference_checkpoint {
         check("storage_equivalence", "text", || {

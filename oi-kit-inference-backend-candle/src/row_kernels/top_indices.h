@@ -1,9 +1,13 @@
 // Compare in descending FP32 order, then by ascending source position.
 // route_key gives the same order to the two signs of zero.
+ROUTE_INLINE uint position_key(float score) {
+    return route_key(isnan(score) ? -INFINITY : score);
+}
+
 template <typename Scores>
 ROUTE_INLINE bool earlier_position(Scores scores, uint a, uint b) {
-    uint x = route_key(isnan(scores[a]) ? -INFINITY : scores[a]);
-    uint y = route_key(isnan(scores[b]) ? -INFINITY : scores[b]);
+    uint x = position_key(scores[a]);
+    uint y = position_key(scores[b]);
     return x < y || (x == y && a < b);
 }
 

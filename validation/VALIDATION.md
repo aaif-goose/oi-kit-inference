@@ -161,7 +161,10 @@ outside the supported real factorizations use RustFFT's host planner.
   0.02, cosine similarity at least 0.999 and at least four shared top-five IDs.
   Ordinary text and VoiceChat use prompt `[1, 17, 7, 4, 17]`. DeepSeek V4
   text uses 129 IDs, each position from 1 to 129 modulo 64, to activate
-  both compression ratios. Speculative target probes append
+  both compression ratios. Its `pool-transition` probe checks the earlier
+  prefix of nine IDs and feeds IDs 10 through 13 into the cache. The third
+  ratio-four window first exceeds the two selected slots at ID 12.
+  Speculative target probes append
   `[5, 6, 8, 41, 12, 31, 33, 14]` to the ordinary prompt. These probes
   and media generation use continuation `[21, 12, 31, 4]`. LFM3 Audio
   and Omni text use prompt `[1, 0, 62, 61, 60]` and continuation

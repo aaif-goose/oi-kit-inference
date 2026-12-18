@@ -447,3 +447,50 @@ kernel void f32_top_indices(
 {
     top_positions(scores + size_t(row) * args[0], output + size_t(row) * args[1], args[0], args[1]);
 }
+
+// Sort (descending FP32 key, ascending position) pairs in threadgroup
+// memory. For a long row the lower half holds the best 512 seen so far.
+// The upper half is sorted in reverse before the final bitonic merge.
+kernel void f32_top_indices_tiled(
+    device const float* scores [[buffer(0)]],
+    device uint* output [[buffer(1)]],
+    constant uint* args [[buffer(2)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint2 dimensions [[threads_per_threadgroup]])
+{
+    const uint threads = dimensions.x;
+    const uint width = args[0];
+    const uint count = args[1];
+    const uint size = width > 512 ? 1024 : 2 * threads;
+    const uint pairs = size / 2;
+    scores += size_t(group.y) * width;
+    output += size_t(group.y) * count;
+    threadgroup uint2 keys[1024];
+    for (uint base = 0; ; base += pairs) {
+        const uint fresh = base == 0 ? 0 : pairs;
+        for (uint i = fresh + lane; i < size; i += threads) {
+            uint id = base + i;
+            keys[i] = id < width ? uint2(position_key(scores[id]), id) : uint2(0xffffffffu);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint span = 2; span <= size; span *= 2) {
+            const uint first = span == size ? 0 : fresh / 2;
+            for (uint step = span / 2; step; step /= 2) {
+                for (uint pair = first + lane; pair < pairs; pair += threads) {
+                    // Insert a zero bit at the comparison distance.
+                    uint i = 2 * pair - (pair & (step - 1));
+                    uint j = i + step;
+                    uint2 a = keys[i], b = keys[j];
+                    bool earlier = b.x < a.x || (b.x == a.x && b.y < a.y);
+                    bool swap = earlier != ((i & span) != 0);
+                    keys[i] = swap ? b : a;
+                    keys[j] = swap ? a : b;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        if (width - base <= size) break;
+    }
+    for (uint i = lane; i < count; i += threads) output[i] = keys[i].y;
+}

@@ -1091,7 +1091,7 @@ def reference(request):
         )
     if modality in {"image", "video", "audio"}:
         model, kwargs = load_media(path, family, prompt, modality, media, companion)
-    elif modality in ("text", "voicechat", "masked"):
+    elif modality in ("text", "pool-transition", "voicechat", "masked"):
         model = load_model(path, family)
     else:
         raise MissingReference(f"unknown reference input {modality}")
